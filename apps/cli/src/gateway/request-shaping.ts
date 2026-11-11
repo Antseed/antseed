@@ -17,7 +17,13 @@ export function presetSlug(model: string | null): string | null {
  * would route around the preset's model.
  */
 export function applyPreset(body: Record<string, unknown>, preset: PresetRecord, routePrefix: string): Record<string, unknown> {
-  const merged: Record<string, unknown> = { ...preset.params, ...body, model: preset.model }
+  const params = { ...preset.params }
+  // Chat has two names for the output limit: the client's own, under either, replaces the preset's.
+  if (typeof body['max_tokens'] === 'number' || typeof body['max_completion_tokens'] === 'number') {
+    delete params['max_tokens']
+    delete params['max_completion_tokens']
+  }
+  const merged: Record<string, unknown> = { ...params, ...body, model: preset.model }
   delete merged['service']
   const prompt = preset.systemPrompt?.trim()
   if (!prompt) return merged
