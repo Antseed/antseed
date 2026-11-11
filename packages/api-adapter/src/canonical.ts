@@ -182,6 +182,8 @@ export function renderCanonicalRequestToOpenAIChatBody(
     stream: request.stream,
     ...(request.stream ? { stream_options: { include_usage: true } } : {}),
   };
+  // `max_tokens` on purpose, though deprecated: an upstream that refuses it says
+  // so, while one that doesn't know `max_completion_tokens` can ignore the limit.
   if (typeof request.maxOutputTokens === 'number') body.max_tokens = request.maxOutputTokens;
   if (request.reasoningEffort !== undefined) body.reasoning_effort = request.reasoningEffort;
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
@@ -481,7 +483,9 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
     }
   }
 
+  // The current name wins over the deprecated one when a client sends both.
   if (typeof body.max_tokens === 'number') request.maxOutputTokens = body.max_tokens;
+  if (typeof body.max_completion_tokens === 'number') request.maxOutputTokens = body.max_completion_tokens;
   if (typeof body.reasoning_effort === 'string' && body.reasoning_effort.length > 0) {
     request.reasoningEffort = body.reasoning_effort;
   }
