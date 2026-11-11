@@ -4491,6 +4491,41 @@ test('non-stream transformed responses requests force upstream stream without st
   assert.equal(body.content?.[0]?.text, 'hi')
 })
 
+for (const { protocol, limitField, answer } of [
+  {
+    protocol: 'anthropic-messages',
+    limitField: 'max_tokens',
+    answer: { id: 'msg_1', type: 'message', role: 'assistant', model: 'model-a', content: [{ type: 'text', text: 'hi' }], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } },
+  },
+  {
+    protocol: 'openai-responses',
+    limitField: 'max_output_tokens',
+    answer: { id: 'resp_1', object: 'response', model: 'model-a', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hi' }] }], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } },
+  },
+] as const) {
+  test(`a chat request's max_completion_tokens reaches a ${protocol} seller as ${limitField}`, async () => {
+    const peer = makePeer('a', ['seller'])
+    peer.providerServiceApiProtocols = { seller: { services: { 'model-a': [protocol] } } }
+    const proxy = makeBuyerProxyWithPeers([peer], [peer])
+    const dispatched: Array<Record<string, unknown>> = []
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+      dispatched.push(parseJsonBody(request.body))
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(answer)) }
+    }
+
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      headers: { 'x-antseed-pin-peer': peer.peerId },
+      body: { model: 'model-a', max_completion_tokens: 50, messages: [{ role: 'user', content: 'hello' }] },
+    }))
+
+    assert.equal(res.statusCode, 200, res.body)
+    assert.equal(dispatched.length, 1)
+    assert.equal(dispatched[0]![limitField], 50)
+    const body = JSON.parse(res.body) as { choices?: Array<{ message?: { content?: string } }> }
+    assert.equal(body.choices?.[0]?.message?.content, 'hi')
+  })
+}
+
 test('accept-sse transformed responses requests stream adapted client events without body stream flag', async () => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = {
