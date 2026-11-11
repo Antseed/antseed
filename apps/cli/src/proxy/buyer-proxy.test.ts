@@ -38,6 +38,7 @@ import {
   mergeJsonStateFile,
   parsePeerPinnedService,
   parsePersistedPeers,
+  requestShape,
   rewritePeerPinnedServiceInBody,
   sanitizePeerBuyerFaultMarker,
   selectCandidatePeersForRouting,
@@ -5242,6 +5243,19 @@ function parseJsonBody(body: Uint8Array): Record<string, unknown> {
 }
 
 const jsonHeaders: Record<string, string> = { 'content-type': 'application/json' }
+
+test('requestShape sizes the answer by the limit translation applies', () => {
+  const outputTokens = (limits: Record<string, unknown>) => requestShape({
+    requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: jsonHeaders,
+    body: makeJsonBody({ model: 'm', messages: [], ...limits }),
+  }).outputTokens
+  assert.equal(outputTokens({ max_tokens: 20, max_completion_tokens: 1000 }), 1000)
+  assert.equal(outputTokens({ max_tokens: 1000, max_completion_tokens: 20 }), 20)
+  assert.equal(outputTokens({ max_tokens: 20 }), 20)
+  assert.equal(outputTokens({ max_completion_tokens: 20 }), 20)
+  assert.equal(outputTokens({ max_output_tokens: 20 }), 20)
+  assert.equal(outputTokens({ max_completion_tokens: null, max_tokens: 20 }), 20)
+})
 
 test('extractRequestedService reads the model from multipart image edits', () => {
   const boundary = 'image-edit-boundary'
