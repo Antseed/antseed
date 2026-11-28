@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Gateway: `GET /v1/models/<id>` returns one model, with its providers and prices, like the buyer does. A key limited to certain models gets `404 model_not_found` for any other model.
+
 ## 2026-11-28 — CLI 0.1.267, Node 0.2.196, Desktop 0.2.101
 
 ### Packages
