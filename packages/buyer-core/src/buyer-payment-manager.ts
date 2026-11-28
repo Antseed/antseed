@@ -2626,7 +2626,7 @@ export class BuyerPaymentManager {
    * the channel at 0; an older one took the fee before the create was sent.
    * The channel is retired at once; then `readSettled` (one chain read) says
    * what was settled, which is reported and stored on the row. Without a
-   * read, or when it fails, the fee is reported in full. Never rejects.
+   * read, or when it fails, the fee is reported in full.
    */
   async retireRefusedOneOffChannel(channelId: string, readSettled: (() => Promise<bigint>) | null): Promise<void> {
     const state = this._oneOffChannels.get(channelId);

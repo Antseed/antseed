@@ -289,7 +289,7 @@ export class SellerPaymentManager {
    *  before a retry succeeds, we keep the most recent higher ceiling because it
    *  subsumes the older request. */
   private readonly _pendingTopUp = new Map<string, PendingTopUp>();
-  /** Channels whose stored top-up could not be checked at startup (RPC failed): the periodic check restores it. */
+  /** Channels whose stored top-up is still to be checked since startup (a one-off channel's, or one whose RPC read failed): the periodic check restores it. */
   private readonly _topUpRestoreDeferred = new Set<string>();
   /** Channels with a background topUp() running, and those asked for another meanwhile. */
   private readonly _topUpsRunning = new Map<string, Promise<void>>();
@@ -454,10 +454,10 @@ export class SellerPaymentManager {
    */
   async validateHydratedChannels(): Promise<void> {
     // Listed before anything awaits: a channel opened in this process holds its top-up from before its row is written.
-    const restoredTopUps = this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER, CHANNEL_KIND.ONE_OFF)
-      .filter((channel) => channel.latestReserveAuthSig && !this._heldOneOffTopUps.has(channel.sessionId));
+    for (const channel of this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER, CHANNEL_KIND.ONE_OFF)) {
+      if (channel.latestReserveAuthSig && !this._heldOneOffTopUps.has(channel.sessionId)) this._topUpRestoreDeferred.add(channel.sessionId);
+    }
     await this._restoreSignedZeroMetadata();
-    await this._recoverOneOffTopUps(restoredTopUps);
     await this._checkOneOffChannels();
     const activeChannels = this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER);
     if (activeChannels.length === 0) return;
@@ -1677,29 +1677,6 @@ export class SellerPaymentManager {
   }
 
   /**
-   * At startup, the one-off channels stored with a top-up whose held part the
-   * restart lost: one whose create was not accepted before the stop earns
-   * nothing and closes at 0; one accepted before it finishes its top-up. A
-   * channel the chain shows closed, or does not show yet, is left to the
-   * one-off check.
-   */
-  private async _recoverOneOffTopUps(channels: StoredChannel[]): Promise<void> {
-    for (const channel of channels) {
-      try {
-        const state = classifyOnChainChannel(await this._channelsClient.getSession(channel.sessionId));
-        if (!state.exists || (state.status !== 'active' && state.status !== 'unknown')) continue;
-        if (!channel.latestSpendingAuthSig) {
-          await this.closeOneOffChannel(channel.sessionId, 'restarted before the create was accepted');
-        } else {
-          this._resumeOneOffTopUp(channel, state.channel.deposit);
-        }
-      } catch (err) {
-        debugWarn(`[SellerPayment] Failed to recover one-off top-up of ${channel.sessionId.slice(0, 18)}...: ${this._formatError(err)}`);
-      }
-    }
-  }
-
-  /**
    * After a restart, finish the top-up of a one-off channel whose create was
    * accepted before the stop: one the chain already applied is recorded, one
    * it did not is sent again with the stored signatures.
@@ -1795,7 +1772,19 @@ export class SellerPaymentManager {
           );
           continue;
         }
+        // The chain read awaited: the create may have been claimed, or the channel closed, meanwhile.
+        const live = this._channelStore.getChannel(channel.sessionId);
+        if (!live || live.status !== CHANNEL_STATUS.ACTIVE) continue;
         this._oneOffChannelIds.add(channel.sessionId);
+        // Stored with a top-up before this start: the restart lost its held part. Kept until a read shows the channel.
+        if (this._topUpRestoreDeferred.delete(channel.sessionId)) {
+          if (!live.latestSpendingAuthSig) {
+            // Its create was not accepted before the stop: the channel earns nothing.
+            await this.closeOneOffChannel(channel.sessionId, 'restarted before the create was accepted');
+            continue;
+          }
+          this._resumeOneOffTopUp(live, state.channel.deposit);
+        }
         const age = now - channel.reservedAt;
         const spent = this._spent.get(channel.sessionId) ?? 0n;
         const accepted = this._acceptedCumulative.get(channel.sessionId) ?? 0n;
@@ -1806,7 +1795,7 @@ export class SellerPaymentManager {
           await this.closeOneOffChannel(channel.sessionId, pendingClose);
         } else if (age > ONE_OFF_CHANNEL_TTL_MS) {
           await this.closeOneOffChannel(channel.sessionId, 'unpaid past TTL');
-        } else if (channel.requestCount === 0 && age > ONE_OFF_UNCLAIMED_TTL_MS) {
+        } else if (live.requestCount === 0 && age > ONE_OFF_UNCLAIMED_TTL_MS) {
           await this.closeOneOffChannel(channel.sessionId, 'request never started');
         }
       } catch (err) {

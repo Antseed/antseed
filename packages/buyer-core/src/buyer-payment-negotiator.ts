@@ -1203,10 +1203,10 @@ export class BuyerPaymentNegotiator {
           const oneOffChannelId = this._bpm.getOneOffChannelForRequest(peer.peerId, requestId);
           const channels = this._channelsClient;
           if (oneOffChannelId) {
-            void this._bpm.retireRefusedOneOffChannel(
+            this._bpm.retireRefusedOneOffChannel(
               oneOffChannelId,
               channels ? async () => (await channels.getSession(oneOffChannelId)).settled : null,
-            );
+            ).catch((err) => debugWarn(`[BuyerNegotiator] Could not retire refused one-off channel: ${err instanceof Error ? err.message : err}`));
           }
         }
       }

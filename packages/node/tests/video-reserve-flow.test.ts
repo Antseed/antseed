@@ -969,6 +969,37 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.close.mock.calls.map((call) => call[2])).toEqual([VIDEO_PRICE]);
   });
 
+  it('keeps a channel whose create was claimed while the periodic check was reading the chain', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const h = setup();
+    const readChain = vi.mocked(h.seller.channelsClient.getSession).getMockImplementation()!;
+    let releaseRead!: () => void;
+    const readHeld = new Promise<void>((resolve) => { releaseRead = resolve; });
+    let check: Promise<void> | undefined;
+    // The check lists its rows as the channel opens, past the unclaimed TTL, then waits on the chain read.
+    const sendAuthAck = PaymentMux.prototype.sendAuthAck;
+    vi.spyOn(PaymentMux.prototype, 'sendAuthAck').mockImplementation(function (this: PaymentMux, payload) {
+      if (!check) {
+        vi.mocked(h.seller.channelsClient.getSession).mockImplementationOnce(async (id) => { await readHeld; return readChain(id); });
+        advanceClock(11 * 60_000);
+        check = h.seller.checkTimeouts();
+        advanceClock(-11 * 60_000);
+      }
+      return sendAuthAck.call(this, payload);
+    });
+
+    // Meanwhile the create is claimed and accepted, and its topUp lands.
+    expect((await h.send(h.videoRequest('video-1'))).statusCode).toBe(200);
+    const { channelId } = onlyOneOff(h);
+    await vi.waitFor(() => expect(h.seller.getReserveMax(channelId)).toBe(VIDEO_PRICE));
+    releaseRead();
+    await check;
+    await h.settle();
+
+    expect(h.close).not.toHaveBeenCalled();
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: VIDEO_PRICE, settled: SERIOUS_FEE, status: 1 });
+  });
+
   it('runs only as many parallel creates as the buyer deposits can top up', async () => {
     const h = setup();
     // Deposits cover the rest of one price beyond its opening reserve; a landed topUp locks it.
@@ -1122,6 +1153,32 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.close).not.toHaveBeenCalled();
   });
 
+  it('tops up on the next check after a seller restart whose first chain read of the accepted channel failed', async () => {
+    const h = setup();
+    const landOnChain = h.topUp.getMockImplementation()!;
+    h.topUp.mockImplementationOnce(() => new Promise<string>(() => {}));
+    const pending = h.send(h.videoRequest('video-1'));
+    pending.catch(() => undefined);
+    await vi.waitFor(() => expect(h.topUp).toHaveBeenCalledOnce(), { timeout: 3_000 });
+    const { channelId } = onlyOneOff(h);
+
+    h.topUp.mockImplementation(landOnChain);
+    const readChain = vi.mocked(h.seller.channelsClient.getSession).getMockImplementation()!;
+    let failNext = true;
+    vi.mocked(h.seller.channelsClient.getSession).mockImplementation(async (id) => {
+      if (failNext && id === channelId) { failNext = false; throw new Error('rpc unavailable'); }
+      return readChain(id);
+    });
+    const restarted = h.restartSeller();
+    await restarted.validateHydratedChannels();
+    await restarted.checkTimeouts();
+
+    await vi.waitFor(() => expect(h.topUp).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(restarted.getReserveMax(channelId)).toBe(VIDEO_PRICE));
+    expect(h.chain.get(channelId)).toMatchObject({ deposit: VIDEO_PRICE, settled: SERIOUS_FEE, status: 1 });
+    expect(h.close).not.toHaveBeenCalled();
+  });
+
   it('retries a top-up whose RPC node has not seen the reserve yet', async () => {
     const h = setup();
     await openChannelWithChat(h);
@@ -1198,6 +1255,20 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
 
     expect(h.chain.get(onlyOneOff(h).channelId)).toMatchObject({ settled: 0n, status: 2 });
     expect(spends).toEqual([]);
+  });
+
+  it('leaves no unhandled rejection when the buyer store fails while a refused create is retired', async () => {
+    const h = setup({ createResponse: 'rejected' });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    cleanups.push(() => { process.off('unhandledRejection', onUnhandled); });
+    Object.assign((h.buyer as unknown as { _channelStore: object })._channelStore, { updateChannelStatus: () => { throw new Error('database is locked'); } });
+
+    expect((await h.send(h.videoRequest('video-1'))).statusCode).toBe(400);
+    await h.settle();
+
+    expect(unhandled).toEqual([]);
   });
 
   it('reports the serious fee for a refused create an older seller had already taken it for', async () => {
