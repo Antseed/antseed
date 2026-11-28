@@ -6,16 +6,54 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
-### Changed
+### Added
 
-- Website: the `/brand/` page is rebuilt in the site's design, with sections for the logo, colour, type, the ant (its full spec and the $ANTS coin), example pieces, backgrounds and the watercolour prompt, and new downloads (ant examples, a profile picture, the pixel font and a one-file brand summary). The repo gains a brand kit for agents making Antseed pages and pictures outside the site: `apps/website/brand-kit/`, starting at `DESIGN.md`, with a starter page that renders whole on its own.
+- Gateway: `GET /v1/models/<id>` returns one model, with its providers and prices, like the buyer does. A key limited to certain models gets `404 model_not_found` for any other model.
 
 ### Fixed
 
 - Seller and buyer (`@antseed/node`, `@antseed/buyer-core`, `@antseed/web-sdk`, CLI, desktop): a paid video priced above the first-sign cap no longer costs its buyer the serious fee when the seller's upstream refuses the create. The video's one-off channel still opens at the first-sign cap, but the seller now holds the buyer's top-up and sends `topUp()`, which settles the fee, only once the upstream accepts the create. Before, it sent `topUp()` before the create, so during an upstream outage every buyer creating such a video paid the fee for nothing. A create that is refused or errors now closes the channel at 0, and so does a seller restart before the create is accepted. An accepted job costs what it did before: the fee if it fails or is never downloaded, the full price once delivered. When the create starts, just before it reaches the upstream, the seller checks that the buyer's available deposits cover the rest of the price, counting the buyer's other videos still waiting for their top-up, so two creates can't both count on the same deposits; a create they don't cover is refused with `409 one_off_channel_unfunded` and its channel closed at 0. If the top-up still fails after accept, the job can earn the seller only the fee from the opening reserve, and it counts against the buyer like a video it hasn't paid for. Refused creates now count toward the backoff for buyers whose video channels earn the seller nothing, like any other unpaid video channel. The buyer now reports the fee as spent once the seller has taken it or may have: when the upstream accepts the create, or when a create it sent gets no answer. For a create answered without a job, it reports what the chain shows the channel settled. A create a seller with this fix refuses no longer shows as spent or counts against a gateway key's spending caps; one refused by a seller on an older release, which keeps the fee, still does. The desktop's spend from before the gateway counts a closed video channel at what it settled. When the seller's confirmation of the channel is lost, the buyer now confirms it from the opening reserve on chain at the end of its wait, since a seller with this fix tops up only after the create is accepted.
+
+## 2026-11-28 — CLI 0.1.267, Node 0.2.196, Desktop 0.2.101
+
+### Packages
+
+- `@antseed/cli@0.1.267`
+- `@antseed/node@0.2.196`
+- `@antseed/api-adapter@0.1.69`
+- `@antseed/buyer-core@0.1.58`
+- `@antseed/gateway-console@0.1.38`
+- `@antseed/web-sdk@0.1.52`
+- `@antseed/payments@0.1.123`
+- `@antseed/ants@0.1.81`
+- `@antseed/provider-alibaba-video@0.1.18`
+- `@antseed/provider-fal-image@0.1.14`
+- `@antseed/provider-fal-video@0.1.30`
+- `@antseed/provider-venice-video@0.1.31`
+
+### Desktop
+
+- `@antseed/desktop@0.2.101`
+
+### Added
+
+- Gateway alerts: each workspace can get a signed webhook, a Telegram message (through its own bot) or an email (through the host's SMTP server, `ANTSEED_GATEWAY_SMTP_URL` and `ANTSEED_GATEWAY_SMTP_FROM`) when its credits drop below a threshold or run out, when a key, member or workspace spend limit is near or reached, or when spend tracking stops. Low-credit alerts carry the wallet address and a suggested top-up amount, so a webhook can automate deposits. Set them up under **Alerts** in the Gateway Console; see the Alerts guide.
+
+### Changed
+
+- Website: the `/brand/` page is rebuilt in the site's design, with sections for the logo, colour, type, the ant (its full spec and the $ANTS coin), example pieces, backgrounds and the watercolour prompt, and new downloads (ant examples, a profile picture, the pixel font and a one-file brand summary). The repo gains a brand kit for agents making Antseed pages and pictures outside the site: `apps/website/brand-kit/`, starting at `DESIGN.md`, with a starter page that renders whole on its own.
+- Website: the closing "Ask anything, on any model." band shows a dot mosaic of a meadow with ants that follow the pointer and answer a click or a tap.
+- Website: true night paintings for the Colony sign-up steps and for the Coding, Apps and Get started first screens, in place of dimmed day paintings.
+
+### Fixed
+
+- Website: the Get started page (`/get-started/`) no longer goes blank when you press **Continue**, or open `/get-started/#instructions` directly, in current Chrome.
+- Website: a polish pass, mostly for phones and tablets. One side margin on every page; buttons and links large enough to tap; titles and sub lines no longer end on a single word; the network steps, the featured blog card, the Ecosystem Build section and the Foundation staking card no longer break at tablet and small laptop widths; docs tables, code blocks and inline code hold on narrow screens; hover styles no longer stick after a tap; live figures no longer show, drop and count back up; a `#hash` link opens at its section.
+- Website: the homepage hero shows the ant on phones and tablets, with the seed on the ground beside it. A tap no longer brings up the seed under the finger.
 - CLI (`antseed verifier run`, `watch`): a model's audit window no longer stays open to the end of the epoch because one seller's retry can never run. A seller whose first look failed and that a run now skips although it still lists the model (it raised its price above the model's cap, fell under the reputation floor or lost ResponseAuth) is given up once its retry is due, like a seller that stopped listing the model, and keeps its result. Before, the planner skipped it every run while its retry kept the window open, so the model's other results were held back and the model passed to a stand-in auditor at the halfway point. The retry comes back if the seller is auditable again before the window closes.
 - Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a `POST /v1/responses` request with tools, sent to a seller that speaks only OpenAI Chat Completions, now reaches the model as the client sent it. An assistant message and the tool calls that follow it become one chat assistant message with `content` and `tool_calls`, and assistant messages no longer carry `name: "commentary"`. Before, each preamble went as a separate assistant reply ahead of its call, which reads as a turn that ended without acting. The adapter no longer adds a `final_answer` tool or its own system instructions, and a tool the client named `final_answer` is no longer dropped from answers, streamed or not, for Responses and Messages clients alike. A translated answer's `end_turn` is now `true` when it makes no tool call and `false` when it makes one, streamed and buffered alike; before, a streamed answer always said `true` and a buffered one said `false` unless the model called the added `final_answer` tool.
 - Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a chat model's reasoning now reaches `POST /v1/responses` clients served by a Chat Completions seller, and goes back to the model it came from. When the request's `include` lists `reasoning.encrypted_content`, as Codex does, the `reasoning_content` (or `reasoning`) an answer carries becomes a `reasoning` item ahead of the message and tool calls, with the text as `reasoning_text` content and, in `encrypted_content`, the model it came from. That item comes first in `output`, so read `output_text` or find items by type, not `output[0]`. A request that does not ask gets the same answer as before. Encrypted reasoning a seller passes through (`reasoning_encrypted: true`, or text starting `__ENCRYPTED_REASONING__`) is neither sent to the client nor replayed. In a stream it arrives as it is written (`response.reasoning_text.delta`), so a client no longer sees a silent stream while the model thinks; Codex gave up on such a stream after 5 minutes and sent the turn again. When the client sends the item back in a request for the same model (by the rule routing uses, so `kimi-k3.1-pro`, `kimi-k3-1-pro` and `moonshotai/Kimi-K3.1-Pro` are one model while `kimi-k3-fast` is another), the text goes to the seller as `reasoning_content` on the assistant message it led to, which models such as Kimi K3 need in tool-call loops: without it Kimi K3 stopped thinking for the rest of the loop. Reasoning from another model, and reasoning items the adapter did not make, are not sent to a chat seller. Requests passed through to a Responses seller now have the adapter's own reasoning items removed, since no provider can resolve them; nothing else in those requests changes.
+- Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a `POST /v1/messages` request that switches `thinking` on (`enabled` or `adaptive`), sent to a seller that speaks only OpenAI Chat Completions, now gets the model's reasoning back as a `thinking` block ahead of the answer, streamed as it is written (`thinking_delta`). Before, the seller's `reasoning_content` was dropped. A request without `thinking`, or with it disabled, gets the same answer as before, and no reasoning effort is made up: only an `output_config.effort` the client names reaches the seller. The block's `signature` is the adapter's own tag, naming the model the request asked for. When the client sends the block back in a request for the same model (by the rule routing uses), its text goes to the seller as `reasoning_content` on the assistant message it led to, so replayed thinking counts as input tokens on every later request of the conversation; thinking from another model, unsigned blocks and blocks a provider signed are not sent to a chat seller. Encrypted reasoning a seller passes through (`reasoning_encrypted: true`, or text starting `__ENCRYPTED_REASONING__`) never becomes a `thinking` block. Requests passed through to a seller that speaks Messages now have the adapter's own thinking blocks removed, since their signature is one that seller cannot verify; nothing else in those requests changes. A Messages seller's `thinking` now also reaches a Chat Completions client that names a `reasoning_effort` (as `reasoning_content`) and a Responses client that keeps reasoning state (as a `reasoning` item).
 
 ## 2026-11-27 — CLI 0.1.266, Desktop 0.2.100
 
