@@ -42,36 +42,38 @@ export default function Navbar(): JSX.Element {
         // Infima shows the mobile sidebar under an ancestor with this class
         sidebar.shown && 'navbar-sidebar--show',
       )}>
-      {/* "navbar": Docusaurus' TOC highlighting reads this element's height */}
-      <nav ref={nav} aria-label="Main" className={clsx('navbar', styles.nav)} data-analytics-section="nav">
-        <Logo />
-        <div className={styles.links}>
-          <NavLink item={NETWORK} className={styles.link} />
-          <ProvidersMenu />
-          <NavLink item={ECOSYSTEM} className={styles.link} />
-          <NavLink item={LIVE_PRICES} className={styles.link} arrow />
-          <NavLink item={DOCS} className={styles.link} />
-        </div>
-        <div className={styles.actions}>
-          {/* mounted everywhere so ⌘K works on every page; the button only shows on doc-like pages */}
-          <div className={clsx(styles.search, !docs && styles.searchHidden)}>
-            <SearchBar />
+      <div className={styles.bar}>
+        {/* "navbar": Docusaurus' TOC highlighting reads this element's height */}
+        <nav ref={nav} aria-label="Main" className={clsx('navbar', styles.nav)} data-analytics-section="nav">
+          <Logo />
+          <div className={styles.links}>
+            <NavLink item={NETWORK} className={styles.link} />
+            <ProvidersMenu />
+            <NavLink item={ECOSYSTEM} className={styles.link} />
+            <NavLink item={LIVE_PRICES} className={styles.link} arrow />
+            <NavLink item={DOCS} className={styles.link} />
           </div>
-          {SOCIAL_LINKS.map(({label, href, viewBox, path}) => (
-            <a key={href} href={href} aria-label={label} title={label} className={clsx(styles.link, styles.social)} target="_blank" rel="noopener noreferrer">
-              <svg width="18" height="18" viewBox={viewBox} fill="currentColor" aria-hidden="true"><path d={path} /></svg>
-            </a>
-          ))}
-          <ThemeSwitch className={styles.themeSwitch} />
-          <GatewayCta className={styles.barGateway} />
-          <MenuButton
-            buttonRef={menuButton}
-            open={menu.expanded}
-            controls={menu.usesSidebar ? undefined : PHONE_MENU_ID}
-            onToggle={menu.toggle}
-          />
-        </div>
-      </nav>
+          <div className={styles.actions}>
+            {/* mounted everywhere so ⌘K works on every page; the button only shows on doc-like pages */}
+            <div className={clsx(styles.search, !docs && styles.searchHidden)}>
+              <SearchBar />
+            </div>
+            {SOCIAL_LINKS.map(({label, href, viewBox, path}) => (
+              <a key={href} href={href} aria-label={label} title={label} className={clsx(styles.link, styles.social)} target="_blank" rel="noopener noreferrer">
+                <svg width="18" height="18" viewBox={viewBox} fill="currentColor" aria-hidden="true"><path d={path} /></svg>
+              </a>
+            ))}
+            <ThemeSwitch className={styles.themeSwitch} />
+            <GatewayCta className={styles.barGateway} />
+            <MenuButton
+              buttonRef={menuButton}
+              open={menu.expanded}
+              controls={menu.usesSidebar ? undefined : PHONE_MENU_ID}
+              onToggle={menu.toggle}
+            />
+          </div>
+        </nav>
+      </div>
       {/* outside the nav: its backdrop filter would hold a fixed sheet inside it */}
       <PhoneMenu phase={menu.phase} sheetRef={sheet} onNavigate={menu.close} />
       {sidebar.shouldRender && <div role="presentation" className="navbar-sidebar__backdrop" onClick={sidebar.toggle} />}

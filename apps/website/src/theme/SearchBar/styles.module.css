@@ -57,7 +57,7 @@
   .trigger::after {
     content: '';
     position: absolute;
-    inset: -4px calc(var(--nav-action-gap, 8px) / -2);
+    inset: -4px var(--nav-action-reach, -4px);
   }
 
   .triggerKbd {

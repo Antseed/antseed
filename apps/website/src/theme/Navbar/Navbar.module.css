@@ -1,8 +1,9 @@
-/* --nav-action-gap: the space between the bar's actions; their touch areas, the search's margins and the burger's offset are half of it */
-.frame { position: relative; z-index: 10; --nav-action-gap: 8px; }
+.frame { position: relative; z-index: 10; }
 /* doc-like pages: the docs sidebar and TOC are laid out under a nav that stays put */
 .frame.sticky { position: sticky; top: 0; z-index: var(--ifm-z-index-fixed, 200); }
 .home { padding: 16px 16px 0; background: var(--site-bg-hero); }
+/* the bar is as wide as the room the nav has (the window's less a scrollbar and the homepage's frame): the narrow rows below go by it */
+.bar { container-type: inline-size; }
 
 /* .frame raises it over Infima's .navbar rules, which the same element carries */
 .frame .nav {
@@ -10,6 +11,8 @@
   width: 100%; height: var(--site-nav-height); margin: 0; padding: 0 16px;
   background: rgba(255, 255, 255, .78); backdrop-filter: blur(2.5px); -webkit-backdrop-filter: blur(2.5px); box-shadow: 0 20px 12px rgba(0, 0, 0, .02);
   color: var(--site-ink); font-family: var(--site-font);
+  /* the space between the bar's actions, and how far each one's touch area and the burger reach into it: half of it, where neighbours meet */
+  --nav-action-gap: 8px; --nav-action-reach: calc(var(--nav-action-gap) / -2);
 }
 :global(:root[data-theme='dark']) .frame .nav { background: rgba(24, 29, 27, .78); }
 /* on the homepage the nav is the hero frame's solid top edge */
@@ -38,9 +41,9 @@
 
 /* a touch screen: the icons beside the burger get 44 tall touch areas, which meet in the gaps without overlapping */
 @media (max-width: 1079px) {
-  .themeSwitch::after { content: ''; position: absolute; inset: -8px calc(var(--nav-action-gap) / -2); }
+  .themeSwitch::after { content: ''; position: absolute; inset: -8px var(--nav-action-reach); }
   .social { position: relative; }
-  .social::after { content: ''; position: absolute; inset: -4px calc(var(--nav-action-gap) / -2); }
+  .social::after { content: ''; position: absolute; inset: -4px var(--nav-action-reach); }
 }
 /* a phone: the marketing pages' nav on the sections' content line (the rail's edge + 20); the homepage's sits in the hero's frame */
 @media (max-width: 760px) {
@@ -49,11 +52,18 @@
   .frame.page .nav { padding-inline: calc((100% - var(--site-rail)) / 2 + 20px); }
 }
 /* the blog index's and the integrations' row also carries the search: beside the three icons it only fits in the docs' gutter, until the rail
-   leaves it room on a 384px wide page (a 390px window with the site's 6px scrollbar) */
-@media (max-width: 389px) {
+   leaves it room in a 384px bar */
+@container (max-width: 383.9px) {
   .frame.page.searchRow .nav { padding-inline: 16px; }
 }
-/* the smallest phones: the actions a little closer, so the burger still fits beside the docs search and the three icons at 320px */
-@media (max-width: 359px) {
-  .frame { --nav-action-gap: 2px; }
+/* a bar too narrow for its actions 8px apart keeps them 2px apart: under 347px with the docs search and the three icons, and under 298px
+   on the homepage, whose row has no search. Under 311px (a 320px window with a classic 17px scrollbar) they sit side by side */
+@container (max-width: 346.9px) {
+  .frame:not(.home) .nav { --nav-action-gap: 2px; }
+}
+@container (max-width: 310.9px) {
+  .frame:not(.home) .nav { --nav-action-gap: 0px; }
+}
+@container (max-width: 297.9px) {
+  .frame.home .nav { --nav-action-gap: 2px; }
 }

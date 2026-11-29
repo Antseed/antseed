@@ -6,5 +6,5 @@
 /* a touch screen: a 44 tall touch area, which stops short of the search beside it */
 @media (max-width: 1079px) {
   .logo { position: relative; }
-  .logo::after { content: ''; position: absolute; inset: -6px calc(var(--nav-action-gap, 8px) / -2) -6px -4px; }
+  .logo::after { content: ''; position: absolute; inset: -6px var(--nav-action-reach, -4px) -6px -4px; }
 }
