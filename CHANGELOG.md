@@ -16,6 +16,11 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Added
 
 - Gateway: `GET /v1/models/<id>` returns one model, with its providers and prices, like the buyer does. A key limited to certain models gets `404 model_not_found` for any other model.
+- Docs: buyer configuration explains how to run a long-lived buyer on Linux or in a container, with the glibc memory settings and how to keep plugin packages fixed.
+
+### Fixed
+
+- CLI: plugins install with the `@antseed/node` version the CLI ships with. Plugins declare it as an open peer dependency, so npm installed the newest release next to any CLI, and a restart in a container with an empty plugins folder could silently move a buyer onto a new node release. Startup also treats a plugins-folder node that differs from the CLI's as drift and reinstalls it.
 
 ## 2026-11-28 — CLI 0.1.267, Node 0.2.196, Desktop 0.2.101
 
