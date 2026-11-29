@@ -26,9 +26,13 @@
  *    bundles (the "expected" version).
  * 2. Read the version each installed trusted plugin has pinned in its own
  *    `package.json` `dependencies` map (the "actual" version).
- * 3. If any plugin pins a stale core version, run `npm install <plugin>@latest`
- *    in `~/.antseed/plugins/` for each affected plugin. That naturally pulls
- *    in the matching core version because workspace pinning is exact.
+ * 3. Plugins declare `@antseed/node` as a peer with an open range, so it is
+ *    not in their `dependencies`: compare the copy installed in the plugins
+ *    dir with the CLI's own version instead.
+ * 4. If anything is stale, run `npm install <plugin>@latest @antseed/node@<cli>`
+ *    in `~/.antseed/plugins/` for each affected plugin. Exact workspace pins
+ *    bring the matching provider-core/router-core, and the explicit spec keeps
+ *    npm from resolving the open peer range to the newest node release.
  *
  * The check is best-effort: any failure (network down, registry 5xx, npm
  * timeout, permission denied) logs a warning and lets startup continue with
@@ -39,11 +43,13 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { existsSync, readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import chalk from 'chalk'
-import { getPluginsDir } from './manager.js'
+import { getCliBundledVersion, HOST_PEER_PACKAGE, hostPeerInstallSpecs } from './bundled-versions.js'
+import { getPluginsDir, pluginInstallArgs } from './manager.js'
 import { TRUSTED_PLUGINS } from './registry.js'
+
+export { getCliBundledVersion }
 
 const execFileAsync = promisify(execFile)
 
@@ -58,12 +64,10 @@ const TRACKED_CORE_PACKAGES = [
 /** Hard timeout for a single `npm install` invocation during auto-refresh. */
 const NPM_INSTALL_TIMEOUT_MS = 60_000
 
-const requireFromHere = createRequire(import.meta.url)
-
 export interface PluginDrift {
   /** Plugin package name, e.g. `@antseed/provider-openai`. */
   plugin: string
-  /** Core packages on which this plugin pins a stale version. */
+  /** Core packages this plugin pins, or (for `@antseed/node`) gets installed, at a version other than the CLI's. */
   staleCorePackages: Array<{
     pkg: string
     pluginPinnedVersion: string
@@ -83,86 +87,6 @@ export interface RefreshResult {
   refreshed: string[]
   /** Plugins where `npm install` failed; arr of `{plugin, reason}`. */
   failed: Array<{ plugin: string; reason: string }>
-}
-
-/**
- * Read the version of a package as bundled inside the CLI's own
- * `node_modules`. For `@antseed/*` packages, this is the version the CLI
- * was built against and the "source of truth" we want plugins to match.
- *
- * Resolution starts from this module's URL and walks up via Node's module
- * resolution, so it always finds the CLI's own bundled copy (not a hoisted
- * copy from elsewhere).
- *
- * Implementation note: many modern packages (e.g. chalk) declare `"exports"`
- * fields that block direct resolution of `<pkg>/package.json`. To handle
- * those, we first try `require.resolve('<pkg>/package.json')`, and on failure
- * fall back to resolving the package's main entry and walking up its parent
- * directories until we find a `package.json` whose `name` matches.
- *
- * Returns `null` if the package is not bundled with the CLI (which would be
- * a build-time error for `@antseed/*` deps, but we don't want to crash the
- * CLI over it at runtime).
- */
-export function getCliBundledVersion(pkgName: string): string | null {
-  // Fast path: works for any package whose `exports` allows reading
-  // `package.json` directly (most packages, including all `@antseed/*` ones).
-  try {
-    const pkgJsonPath = requireFromHere.resolve(`${pkgName}/package.json`)
-    return readVersionFromPackageJson(pkgJsonPath)
-  } catch {
-    // Fall through to the entry-point resolution path.
-  }
-
-  // Second fallback: search the standard Node `node_modules` lookup paths
-  // directly for `<lookupPath>/<pkgName>/package.json`. This handles
-  // workspace packages that have an `exports` field WITHOUT a default
-  // resolvable entry (like @antseed/node, which only exposes named
-  // subpaths) — those fail BOTH `resolve('<pkg>/package.json')` AND
-  // `resolve('<pkg>')`, but the package.json is still on disk.
-  const lookupPaths = (requireFromHere.resolve.paths(pkgName) ?? []) as string[]
-  for (const dir of lookupPaths) {
-    const candidate = join(dir, ...pkgName.split('/'), 'package.json')
-    if (!existsSync(candidate)) continue
-    const v = readVersionFromPackageJson(candidate)
-    if (v) return v
-  }
-
-  // Third fallback: resolve the package's main entry and walk up to its
-  // package.json. Last resort for unusual layouts.
-  let entry: string
-  try {
-    entry = requireFromHere.resolve(pkgName)
-  } catch {
-    return null
-  }
-  let cur = entry
-  for (let i = 0; i < 16; i += 1) {
-    const parent = resolve(cur, '..')
-    if (parent === cur) break
-    cur = parent
-    const candidate = join(cur, 'package.json')
-    if (!existsSync(candidate)) continue
-    try {
-      const parsed = JSON.parse(readFileSync(candidate, 'utf-8')) as { name?: unknown; version?: unknown }
-      if (parsed.name === pkgName && typeof parsed.version === 'string') {
-        return parsed.version
-      }
-    } catch {
-      // try next ancestor
-    }
-  }
-  return null
-}
-
-function readVersionFromPackageJson(pkgJsonPath: string): string | null {
-  try {
-    const raw = readFileSync(pkgJsonPath, 'utf-8')
-    const parsed = JSON.parse(raw) as { version?: unknown }
-    return typeof parsed.version === 'string' ? parsed.version : null
-  } catch {
-    return null
-  }
 }
 
 /**
@@ -257,12 +181,43 @@ export function detectPluginDrift(
         stale.push({ pkg: corePkg, pluginPinnedVersion: pluginPin, cliBundledVersion: cliVersion })
       }
     }
+    const hostVersion = bundledVersions[HOST_PEER_PACKAGE]
+    if (hostVersion && !stale.some((entry) => entry.pkg === HOST_PEER_PACKAGE) && pluginDeclaresPeer(pluginPkgJsonPath, HOST_PEER_PACKAGE)) {
+      const installed = getInstalledPackageVersion(HOST_PEER_PACKAGE, pluginsDir)
+      if (installed !== hostVersion) {
+        stale.push({ pkg: HOST_PEER_PACKAGE, pluginPinnedVersion: installed ?? 'none', cliBundledVersion: hostVersion })
+      }
+    }
     if (stale.length > 0) {
       driftedPlugins.push({ plugin, staleCorePackages: stale })
     }
   }
 
   return { driftedPlugins, missingPlugins }
+}
+
+function pluginDeclaresPeer(pluginPkgJsonPath: string, pkg: string): boolean {
+  try {
+    const parsed = JSON.parse(readFileSync(pluginPkgJsonPath, 'utf-8')) as { peerDependencies?: Record<string, string> }
+    return typeof parsed.peerDependencies?.[pkg] === 'string'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The version of a package installed at the top of the plugins dir: the copy
+ * a plugin's peer import resolves to. Null when it isn't installed.
+ */
+export function getInstalledPackageVersion(pkg: string, pluginsDir: string = getPluginsDir()): string | null {
+  const pkgJsonPath = resolve(join(pluginsDir, 'node_modules', ...pkg.split('/'), 'package.json'))
+  if (!pkgJsonPath.startsWith(resolve(pluginsDir)) || !existsSync(pkgJsonPath)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(pkgJsonPath, 'utf-8')) as { version?: unknown }
+    return typeof parsed.version === 'string' ? parsed.version : null
+  } catch {
+    return null
+  }
 }
 
 function computeBundledVersions(): Record<string, string | null> {
@@ -275,7 +230,8 @@ function computeBundledVersions(): Record<string, string | null> {
 
 /**
  * Reinstall the given plugins at `@latest` to pull in fresh transitive deps
- * (notably the right `@antseed/provider-core` pin).
+ * (notably the right `@antseed/provider-core` pin), with `@antseed/node` at
+ * the CLI's own version.
  *
  * Best-effort: each plugin is installed independently; one failure does not
  * abort the others. Each install has a 60-second timeout.
@@ -288,12 +244,13 @@ function computeBundledVersions(): Record<string, string | null> {
 export async function refreshPlugins(plugins: string[]): Promise<RefreshResult> {
   const refreshed: string[] = []
   const failed: Array<{ plugin: string; reason: string }> = []
+  const hostSpecs = hostPeerInstallSpecs()
 
   for (const plugin of plugins) {
     try {
       await execFileAsync(
         'npm',
-        ['install', '--ignore-scripts', `${plugin}@latest`],
+        pluginInstallArgs(`${plugin}@latest`, hostSpecs),
         { cwd: getPluginsDir(), timeout: NPM_INSTALL_TIMEOUT_MS },
       )
       refreshed.push(plugin)
@@ -380,7 +337,7 @@ export async function ensurePluginsUpToDate(
     log(chalk.yellow(`   ${drift.plugin}:`))
     for (const stale of drift.staleCorePackages) {
       log(chalk.yellow(
-        `     ${stale.pkg}: plugin pins ${stale.pluginPinnedVersion}, CLI bundles ${stale.cliBundledVersion}`,
+        `     ${stale.pkg}: plugin uses ${stale.pluginPinnedVersion}, CLI bundles ${stale.cliBundledVersion}`,
       ))
     }
   }
@@ -403,7 +360,7 @@ export async function ensurePluginsUpToDate(
       `   Continuing startup with the previously-installed plugin version(s).`,
     ))
     warn(chalk.dim(
-      `   To retry manually: cd ${getPluginsDir()} && npm install ${result.failed.map((f) => `${f.plugin}@latest`).join(' ')}`,
+      `   To retry manually: cd ${getPluginsDir()} && npm install --ignore-scripts ${[...result.failed.map((f) => `${f.plugin}@latest`), ...hostPeerInstallSpecs(opts.bundledVersions?.[HOST_PEER_PACKAGE])].join(' ')}`,
     ))
   }
 }

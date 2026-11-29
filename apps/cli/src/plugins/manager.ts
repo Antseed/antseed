@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile, access } from 'node:fs/promises'
 import { constants, existsSync } from 'node:fs'
 import { join, win32 } from 'node:path'
 import { homedir } from 'node:os'
+import { hostPeerInstallSpecs } from './bundled-versions.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -92,18 +93,36 @@ export function normalizePluginInstallError(packageName: string, error: unknown)
   return error instanceof Error ? error : new Error(String(error))
 }
 
-export async function installPlugin(packageName: string): Promise<void> {
+/**
+ * npm arguments for installing a plugin. `hostSpecs` (from
+ * `hostPeerInstallSpecs`) go in the same install so npm resolves the plugin's
+ * open `@antseed/node` peer range to the CLI's own version, not the newest.
+ */
+export function pluginInstallArgs(packageSpec: string, hostSpecs: readonly string[] = []): string[] {
+  return ['install', '--ignore-scripts', packageSpec, ...hostSpecs]
+}
+
+export async function installPlugin(
+  packageName: string,
+  hostSpecs: readonly string[] = hostPeerInstallSpecs(),
+): Promise<void> {
   const existing = inflightInstalls.get(packageName)
   if (existing) return existing
   const run = (async () => {
     await ensurePluginsDir()
+    const options = { cwd: getPluginsDir(), timeout: INSTALL_TIMEOUT_MS }
     try {
-      await runNpm(['install', '--ignore-scripts', packageName], {
-        cwd: getPluginsDir(),
-        timeout: INSTALL_TIMEOUT_MS,
-      })
+      await runNpm(pluginInstallArgs(packageName, hostSpecs), options)
     } catch (error) {
-      throw normalizePluginInstallError(packageName, error)
+      if (hostSpecs.length === 0) throw normalizePluginInstallError(packageName, error)
+      // The CLI's own node version may be missing from the registry (an
+      // unpublished dev build); a plugin install with npm's own peer
+      // resolution beats no plugin at all.
+      try {
+        await runNpm(pluginInstallArgs(packageName), options)
+      } catch (retryError) {
+        throw normalizePluginInstallError(packageName, retryError)
+      }
     }
   })()
   inflightInstalls.set(packageName, run)

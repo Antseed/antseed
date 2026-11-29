@@ -125,6 +125,18 @@ Sellers can also pass `--base-rpc-url` to `antseed seller start`. The order is: 
 
 The buyer's identity key comes from `ANTSEED_IDENTITY_HEX` when set, otherwise from `identity.key` in the data directory, which is created on first run. The desktop app keeps its key in the operating system keychain. To encrypt the key file with a passphrase, see [Protecting wallet keys](/docs/gateway/wallet-keys).
 
+## Long-running buyers on Linux
+
+A buyer that runs for days on a Linux server or in a container should start with these variables in its environment. Without them glibc keeps memory the buyer has freed, so its memory climbs over time even when nothing leaks. The [server installer](/docs/gateway/server) sets them itself.
+
+```bash
+export MALLOC_ARENA_MAX=2
+export MALLOC_MMAP_THRESHOLD_=131072
+export MALLOC_TRIM_THRESHOLD_=131072
+```
+
+The buyer installs its router plugin into `~/.antseed/plugins` on first start, together with the `@antseed/node` version the CLI ships with. A container whose home directory starts empty installs the plugin again on every start. To keep a container's packages fixed, install the plugins when you build the image and set `ANTSEED_SKIP_PLUGIN_UPDATE_CHECK=1`.
+
 ## Environment variables
 
 Environment variables are for secrets and per-process overrides. The full list is in [Global flags and environment variables](/docs/flags).
