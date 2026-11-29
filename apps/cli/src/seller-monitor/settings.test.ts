@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { readSellerAlertSettings, readSellerSettings, resetSellerConfigOverrides, resolveSellerConfigPath, updateSellerAlerts, updateSellerSettings } from './settings.js'
+import { applySellerSettingsPatch, readSellerAlertSettings, readSellerSettings, resetSellerConfigOverrides, resolveSellerConfigPath, updateSellerAlerts, updateSellerSettings } from './settings.js'
 import { loadSellerConfig } from '../config/overrides.js'
 
 test('a read-only config (a ConfigMap mount) saves settings as overrides in the data dir, and reset drops them', async (t) => {
@@ -280,4 +280,9 @@ test('an output-only price edit is kept beside a cached-input price saved above 
   // Changing the input or cached price still has to fix the pair.
   await assert.rejects(updateSellerSettings(configPath, dir, { pricing: [{ provider: 'openai', service: 'glm-5.3', inputUsdPerMillion: 0.2 }] }), /above the input price \$0\.2/)
   await updateSellerSettings(configPath, dir, { pricing: [{ provider: 'openai', service: 'glm-5.3', cachedInputUsdPerMillion: null }] })
+})
+
+test('the dashboard adds no model to a provider whose plugin needs unit pricing, even one without models yet', () => {
+  const raw = { seller: { providers: { runware: { plugin: 'runware-video', services: {} } } } }
+  assert.throws(() => applySellerSettingsPatch(raw, { addServices: [{ provider: 'runware', service: 'seedance', inputUsdPerMillion: 1, outputUsdPerMillion: 1 }] }), /runware bills per image or video/)
 })

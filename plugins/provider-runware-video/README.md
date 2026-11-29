@@ -43,7 +43,7 @@ The plugin serves the `fal-video` protocol, Antseed's queue paths for video, so 
 
 The plugin keeps no state. A `request_id` is the Runware task UUID followed by the time the job was accepted, and the seller lets a buyer fetch only the jobs it accepted for that buyer. Runware answers `processing` for a task it does not know, so from 60 minutes after acceptance a poll reports the job `FAILED` without asking Runware, whatever it would report, success included: `FAILED` releases the job's payment channel, after which a delivery could not be paid for. Before then, a job Runware reports as not found is `FAILED`, and so is one with an error that names the task; a temporary error, an account error or an unreadable answer leaves it open, and so does a result link that answers 404 or 410: the buyer polls again for a fresh one.
 
-Runware bills the seller for every job it runs, so a create whose answer is lost (a timeout, a server error, or no acknowledgement) is checked with one free `getResponse`: a task Runware took is handed to the buyer like any other.
+Runware bills the seller for every job it runs, so a create whose answer is lost (a timeout, a server error without a reason, or no acknowledgement) is looked up with a free `getResponse`, up to three times two seconds apart: a task Runware took is handed to the buyer like any other.
 
 Images, videos and audio can be public https URLs or inline `data:` URLs. Inline media goes inside the Runware task itself, so the plugin stores no buyer media in the seller's Runware account and has nothing to clean up. Any other value (plain http, a URL with credentials, a bare UUID) is refused: Runware would read a UUID as media stored in the seller's own account.
 
@@ -60,7 +60,7 @@ Images, videos and audio can be public https URLs or inline `data:` URLs. Inline
 | `resolution`, `aspect_ratio` | `width` and `height` from the model's size table (16:9 for `auto`), or `resolution` beside a start image or a source video |
 | `generate_audio`, `audio` | `settings.audio` (Runware's default is on, like fal's) |
 | `draft` | `settings.draft` (Seedance 2.5, 480p only) |
-| `seed` | `seed` (Seedance 2.5) |
+| `seed` | `seed` (Seedance 2.5, 0 to 2147483647) |
 | `bitrate_mode: high` | `outputQuality: 99` |
 
 ### Kling fields
@@ -77,7 +77,7 @@ Images, videos and audio can be public https URLs or inline `data:` URLs. Inline
 | `aspect_ratio`, `duration` | `width` and `height`, `duration` |
 | `bitrate_mode: high` | `outputQuality: 99` |
 
-Fields Runware has no equivalent for are not sent: `cfg_scale`, `enable_safety_checker`, `return_last_frame`, `end_user_id`.
+Fields Runware has no equivalent for are not sent: `cfg_scale`, `enable_safety_checker`, `return_last_frame`, `end_user_id`, and `seed` on Seedance 2.0, 2.0 Fast and Kling. None of them changes the price.
 
 ### Refused before payment
 
@@ -87,7 +87,7 @@ A reference video, edit or extension (anything in `video_urls` or `reference_vid
 - a create without `resolution` when the service is priced by resolution (billing prices the resolution a create names, so the model's default would match no price), and a resolution not spelled as the model lists it (`720p`, `4k`, never `720P`)
 - `video_url` and `audio_url`: a bare source would be billed on top of the output without a price; Seedance sources go in `video_urls`
 - media that is neither a public https URL nor an inline `data:` URL, and a media list (`video_urls`, `image_urls`, an element's `reference_image_urls`, ...) holding anything but non-empty strings: billing counts the list as given, so an entry left out would be paid for
-- `seed` on Seedance 2.0 and 2.0 Fast, which take none, and a seed that is not a non-negative whole number
+- a seed on Seedance 2.5 that is not a whole number from 0 to 2147483647, Runware's range
 - `task: editing` with a source that is not an inline MP4 whose length in whole seconds, rounded down, is `duration`: the edit is as long as its source
 - an `output_format` other than `mp4`, or `codec: H265`: only an MP4 counts as delivered, so another container would never be paid for
 - an `aspect_ratio` other than `auto` beside a start image on Seedance 2.5 or Kling, or with an edit or extension: the video keeps the image's or the source's ratio, so the requested ratio, which billing prices, would not hold

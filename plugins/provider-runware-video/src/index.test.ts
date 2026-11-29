@@ -5,9 +5,18 @@ import plugin, { RUNWARE_DEFAULT_BASE_URL } from './index.js';
 import { RUNWARE_VIDEO_MODELS, runwareRequestProblem, runwareTask, supportedParameters } from './translate.js';
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
+
+/** Settles a create whose lost answer is looked up several times, a few seconds apart, without the wait. */
+async function withoutWaiting<T>(pending: Promise<T>): Promise<T> {
+  let settled = false;
+  pending.then(() => { settled = true; }, () => { settled = true; });
+  while (!settled) await vi.advanceTimersByTimeAsync(1_000);
+  return pending;
+}
 
 const SERVICE = 'bytedance/seedance-2.5/text-to-video';
 const KLING = 'kling/v3/standard/text-to-video';
@@ -168,12 +177,15 @@ describe('runwareRequestProblem', () => {
     expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, codec: 'H265' })).toContain('codec');
   });
 
-  it('takes a seed only on Seedance 2.5, as a whole number', () => {
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, seed: 7 })).toBeNull();
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, seed: 1.5 })).toContain('whole number');
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, seed: '7' })).toContain('whole number');
-    expect(runwareRequestProblem(SEEDANCE_2_0, { prompt: 'x', duration: 5, seed: 7 })).toBe('seed is not supported by this service');
-    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, seed: 7 })).not.toBeNull();
+  it('sends a seed in Runware\'s range on Seedance 2.5, and drops it on models that take none, as it does cfg_scale', () => {
+    for (const seed of [0, 7, 2_147_483_647]) expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, seed })).toBeNull();
+    for (const seed of [-1, 1.5, '7', 2_147_483_648]) {
+      expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, seed })).toBe('seed must be a whole number from 0 to 2147483647');
+    }
+    expect(runwareRequestProblem(SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '720p', seed: 7 })).toBeNull();
+    expect(runwareTask('bytedance:seedance@2.0', SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '720p', seed: 7 }, 'u')).not.toHaveProperty('seed');
+    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, seed: 7 })).toBeNull();
+    expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, seed: 7 }, 'u')).not.toHaveProperty('seed');
   });
 
   it('refuses a media list with an entry it would not send, since billing counts the list as given', () => {
@@ -288,6 +300,12 @@ describe('runwareTask', () => {
       .toMatchObject({ width: 720, height: 1280, providerSettings: { klingai: { sound: false } } });
   });
 
+  it('sends Kling the same output quality as Seedance (Runware prices it the same: measured at the plain per-second rate)', () => {
+    expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, bitrate_mode: 'high', output_format: 'mp4', codec: 'H264' }, 'u'))
+      .toMatchObject({ outputQuality: 99 });
+    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, output_format: 'webm' })).toContain('output_format must be mp4');
+  });
+
   it('translates Kling elements, their prompt names, shots and the intelligent shot type', () => {
     const task = runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, {
       image_url: 'https://a/1.png', prompt: '@Element1 meets @Element2', duration: 5,
@@ -362,14 +380,15 @@ describe('create', () => {
   });
 
   it('answers 502 on a rejected key, a server error, a missing acknowledgment or a network failure', async () => {
+    vi.useFakeTimers();
     vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 401)));
     expect((await provider().handleRequest(create())).statusCode).toBe(502);
     vi.stubGlobal('fetch', vi.fn(async () => new Response('oops', { status: 500 })));
-    expect((await provider().handleRequest(create())).statusCode).toBe(502);
+    expect((await withoutWaiting(provider().handleRequest(create()))).statusCode).toBe(502);
     vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [] })));
-    expect((await provider().handleRequest(create())).statusCode).toBe(502);
+    expect((await withoutWaiting(provider().handleRequest(create()))).statusCode).toBe(502);
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('down'); }));
-    expect((await provider().handleRequest(create())).statusCode).toBe(502);
+    expect((await withoutWaiting(provider().handleRequest(create()))).statusCode).toBe(502);
   });
 
   /** Runware's answer to a poll: a task it took is its own `videoInference`, any other a `getResponse` that is `processing`. */
@@ -392,18 +411,36 @@ describe('create', () => {
     expect(sentTasks(fetchMock, 1)).toEqual([{ taskType: 'getResponse', taskUUID: sentTasks(fetchMock)[0].taskUUID }]);
   });
 
-  it('reports a create Runware did not take: 504 after a timeout, 502 otherwise', async () => {
+  it('reports a create Runware did not take after looking it up three times: 504 after a timeout, 502 otherwise', async () => {
+    vi.useFakeTimers();
     const answers = (createAnswer: () => Response) => vi.fn(async (_url: string, init?: RequestInit) => JSON.parse(init!.body as string)[0].taskType === 'videoInference' ? createAnswer() : knowsTask(false)(init));
-    vi.stubGlobal('fetch', answers(timedOut));
-    expect(parse((await provider().handleRequest(create())).body).error.code).toBe('upstream_upload_timeout');
-    vi.stubGlobal('fetch', answers(() => runware({ data: [] })));
-    expect(parse((await provider().handleRequest(create())).body).error.code).toBe('runware_request_failed');
+    let fetchMock = answers(timedOut);
+    vi.stubGlobal('fetch', fetchMock);
+    expect(parse((await withoutWaiting(provider().handleRequest(create()))).body).error.code).toBe('upstream_upload_timeout');
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    fetchMock = answers(() => runware({ data: [] }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(parse((await withoutWaiting(provider().handleRequest(create()))).body).error.code).toBe('runware_request_failed');
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
-  it('asks nothing more after an explicit refusal', async () => {
-    const fetchMock = vi.fn(async () => runware({ data: [], errors: [{ code: 'invalidDuration', message: 'Invalid value for duration.' }] }, 400));
+  it('finds a task Runware registers only after the first look', async () => {
+    vi.useFakeTimers();
+    let looks = 0;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => JSON.parse(init!.body as string)[0].taskType === 'videoInference' ? timedOut() : knowsTask(++looks > 1)(init)));
+    expect((await withoutWaiting(provider().handleRequest(create()))).statusCode).toBe(200);
+    expect(looks).toBe(2);
+  });
+
+  it.each([
+    ['an explicit refusal', () => runware({ data: [], errors: [{ code: 'invalidDuration', message: 'Invalid value for duration.' }] }, 400)],
+    ['a rejected key', () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 401)],
+    ['a rate limit', () => runware({ errors: [{ code: 'tooManyRequests', message: 'Slow down.' }] }, 429)],
+    ['a server error that gives a reason', () => runware({ data: [], errors: [{ code: 'internalError', message: 'Try again.' }] }, 500)],
+  ])('looks nothing up after %s, a clear no', async (_name, answer) => {
+    const fetchMock = vi.fn(async () => answer());
     vi.stubGlobal('fetch', fetchMock);
-    expect((await provider().handleRequest(create())).statusCode).toBe(400);
+    await provider().handleRequest(create());
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 

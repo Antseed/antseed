@@ -89,6 +89,8 @@ const SEEDANCE_REFERENCE_FIELDS = {
   audios: ['reference_audio_urls', 'audio_urls'],
 } as const;
 const SEEDANCE_REFERENCE_NAMES = Object.values(SEEDANCE_REFERENCE_FIELDS).flat();
+/** Runware's largest seed (it refuses a larger one). */
+const MAX_SEED = 2_147_483_647;
 
 const COMMON_PARAMETERS = [
   'aspect_ratio', 'audio', 'bitrate_mode', 'codec', 'duration', 'end_image_url', 'generate_audio', 'image_url', 'output_format', 'prompt', 'resolution', 'start_image_url',
@@ -104,7 +106,7 @@ export function supportedParameters(model: RunwareVideoModel): string[] {
 }
 
 /** Seedance-only inputs, refused by Kling services. */
-const SEEDANCE_ONLY_INPUTS = [...SEEDANCE_REFERENCE_NAMES, 'draft', 'task', 'seed'];
+const SEEDANCE_ONLY_INPUTS = [...SEEDANCE_REFERENCE_NAMES, 'draft', 'task'];
 /** Kling-only inputs, refused by Seedance services. */
 const KLING_ONLY_INPUTS = ['elements', 'multi_prompt', 'shot_type'];
 
@@ -265,9 +267,8 @@ function seedanceProblem(model: RunwareVideoModel, input: Record<string, unknown
   if (max && references.images.length > max.images) return `at most ${max.images} reference images are supported`;
   if (max && references.videos.length > max.videos) return `at most ${max.videos} reference videos are supported`;
   if (max && references.audios.length > max.audios) return `at most ${max.audios} reference audio files are supported`;
-  if (present(input.seed)) {
-    if (!model.seedance25) return 'seed is not supported by this service';
-    if (!Number.isSafeInteger(input.seed) || (input.seed as number) < 0) return 'seed must be a non-negative whole number';
+  if (model.seedance25 && present(input.seed) && !(Number.isInteger(input.seed) && (input.seed as number) >= 0 && (input.seed as number) <= MAX_SEED)) {
+    return `seed must be a whole number from 0 to ${MAX_SEED}`;
   }
   if (!TASKS.has(taskOf(input))) return 'task must be reference, auto, editing or extension';
   if (input.draft === true) {
@@ -384,7 +385,8 @@ function seedanceTask(model: RunwareVideoModel, input: Record<string, unknown>):
     // An edit follows its source's length, which Runware takes only as `auto`; the buyer's `duration` was checked against it.
     duration: sourceTask === 'edit' ? 'auto' : durationSeconds(input.duration),
     ...(size ? { width: size[0], height: size[1] } : { resolution }),
-    ...(typeof input.seed === 'number' ? { seed: input.seed } : {}),
+    // Seedance 2.0 takes no seed. Like cfg_scale it changes no price, so it is dropped rather than refused: a fal client may always send one.
+    ...(model.seedance25 && typeof input.seed === 'number' ? { seed: input.seed } : {}),
     ...(Object.keys(inputs).length > 0 ? { inputs } : {}),
     ...(Object.keys(settings).length > 0 ? { settings } : {}),
   };

@@ -1466,11 +1466,18 @@ test('an edit is refused when it leaves a service of a unit-priced plugin withou
   const edited = structuredClone(providers);
   edited.runware!.services.kling = { unitBillingModels: { 'venice-video': perSecond } };
   edited.alibaba!.services.wan = {};
+  edited.alibaba!.services.happyhorse = { enabled: false };
   assert.deepEqual(sellerUnitPricingProblems(edited), [
-    'runware/kling: the runware-video plugin needs unit pricing for the fal-video protocol (--unit-billing-models), or the seller refuses to start',
-    'alibaba/wan: the @antseed/provider-alibaba-video plugin needs unit pricing for the fal-video protocol (--unit-billing-models), or the seller refuses to start',
+    'runware/kling needs unit pricing for the fal-video protocol (--unit-billing-models), or the seller refuses to start',
+    'alibaba/wan needs unit pricing for the fal-video protocol (--unit-billing-models), or the seller refuses to start',
   ]);
   assert.throws(() => assertNoNewSellerPriceProblems(providers, edited), /runware\/kling/);
-  // A problem saved earlier never blocks another edit.
-  assert.doesNotThrow(() => assertNoNewSellerPriceProblems(edited, structuredClone(edited)));
+  // A problem saved earlier never blocks another edit, a respelled plugin included.
+  const respelled = structuredClone(edited);
+  respelled.runware!.plugin = '@antseed/provider-runware-video';
+  assert.doesNotThrow(() => assertNoNewSellerPriceProblems(edited, respelled));
+  // A disabled service is dropped before start, so turning it on is the edit that adds the problem.
+  const enabled = structuredClone(edited);
+  delete enabled.alibaba!.services.happyhorse!.enabled;
+  assert.throws(() => assertNoNewSellerPriceProblems(edited, enabled), /alibaba\/happyhorse/);
 });

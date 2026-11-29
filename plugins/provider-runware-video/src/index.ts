@@ -26,6 +26,9 @@ export const RUNWARE_DEFAULT_BASE_URL = 'https://api.runware.ai';
 
 const API_PATH = '/v1';
 const HEALTH_CHECK_TIMEOUT_MS = 15_000;
+/** How often, and how far apart, a create with a lost answer is looked up: Runware may still be registering the task. */
+const TASK_LOOKUP_ATTEMPTS = 3;
+const TASK_LOOKUP_DELAY_MS = 2_000;
 
 /** Codes that describe the seller's account, not the job: the job may still finish once the seller fixes them. */
 const ACCOUNT_ERROR_CODES = new Set(['insufficientCredits', 'invalidApiKey']);
@@ -93,16 +96,20 @@ const plugin: AntseedProviderPlugin = {
     });
 
     /**
-     * Whether Runware took a task whose create got no clear answer (a timeout, or no acknowledgement). It answers a
-     * task it knows as its own `videoInference`, and one it doesn't as a `getResponse` that is `processing`.
+     * Whether Runware took a task whose create got no clear answer (a timeout, a server error, or no acknowledgement).
+     * It answers a task it knows as its own `videoInference`, and one it doesn't as a `getResponse` that is `processing`.
      */
     const runwareHasTask = async (taskUUID: string): Promise<boolean> => {
-      try {
-        const response = await call([{ taskType: 'getResponse', taskUUID }], AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS));
-        return runwareData(await readJson(response)).some(entry => entry.taskUUID === taskUUID && entry.taskType === 'videoInference');
-      } catch {
-        return false;
+      for (let attempt = 0; attempt < TASK_LOOKUP_ATTEMPTS; attempt += 1) {
+        if (attempt > 0) await new Promise(resolve => setTimeout(resolve, TASK_LOOKUP_DELAY_MS));
+        try {
+          const response = await call([{ taskType: 'getResponse', taskUUID }], AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS));
+          if (runwareData(await readJson(response)).some(entry => entry.taskUUID === taskUUID && entry.taskType === 'videoInference')) return true;
+        } catch {
+          // Looked up again after the delay.
+        }
       }
+      return false;
     };
 
     /**
@@ -157,9 +164,11 @@ const plugin: AntseedProviderPlugin = {
         if (upstream.status >= 400 && upstream.status < 500 && upstream.status !== 401 && upstream.status !== 403 && upstream.status !== 429) {
           return json(request, upstream.status, { error: { code: 'runware_request_rejected', message: runwareErrorReason(rejection) ?? `Runware answered HTTP ${upstream.status}` } });
         }
-        const acknowledged = upstream.ok && !rejection && runwareData(answer).some(entry => entry.taskUUID === taskUUID);
-        // A job Runware runs is billed to the seller, so one it took without saying so is still handed to the buyer.
-        if (acknowledged || await runwareHasTask(taskUUID)) return accepted();
+        if (upstream.ok && !rejection && runwareData(answer).some(entry => entry.taskUUID === taskUUID)) return accepted();
+        // A job Runware runs is billed to the seller, so one it may have taken without saying so is looked up and still
+        // handed to the buyer. A refused key or a rate limit is a clear no.
+        const unclear = !rejection && (upstream.ok || upstream.status >= 500);
+        if (unclear && await runwareHasTask(taskUUID)) return accepted();
         return error(request, 502, 'runware_request_failed', 'Runware did not accept the request');
       } catch (cause) {
         if (await runwareHasTask(taskUUID)) return accepted();

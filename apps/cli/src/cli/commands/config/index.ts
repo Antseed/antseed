@@ -17,7 +17,7 @@ import {
   parseServiceUnitBillingModelsInput,
 } from '../../../config/service-metadata.js';
 import { installPlugin } from '../../../plugins/manager.js';
-import { resolvePluginPackage } from '../../../plugins/registry.js';
+import { requiredUnitBillingProtocol, resolvePluginPackage } from '../../../plugins/registry.js';
 
 /**
  * Register the `antseed config` command and its subcommands.
@@ -233,7 +233,10 @@ export function registerConfigCommand(program: Command): void {
         assertNoNewSellerPriceProblems(before, config.seller.providers);
         await saveConfig(globalOpts.config, config);
         console.log(chalk.green(`Added provider "${name}" (plugin: ${pluginName})`));
-        console.log(chalk.dim(`Next: antseed config seller add-service ${name} <serviceId> --input <usd> --output <usd>`));
+        const unitProtocol = requiredUnitBillingProtocol(pluginName);
+        console.log(chalk.dim(unitProtocol
+          ? `Next: antseed config seller add-service ${name} <serviceId> --unit-billing-models '<JSON with ${unitProtocol} pricing>'`
+          : `Next: antseed config seller add-service ${name} <serviceId> --input <usd> --output <usd>`));
       } catch (err) {
         console.error(chalk.red(`Error: ${(err as Error).message}`));
         process.exitCode = 1;

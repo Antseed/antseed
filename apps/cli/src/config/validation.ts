@@ -83,12 +83,12 @@ export function sellerCachedPriceProblems(providers: Record<string, SellerProvid
 export function sellerUnitPricingProblems(providers: Record<string, SellerProviderConfig>): string[] {
   const problems: string[] = [];
   for (const [providerName, providerCfg] of Object.entries(providers)) {
-    const plugin = providerCfg.plugin?.trim() ?? '';
-    const protocol = requiredUnitBillingProtocol(plugin);
+    const protocol = requiredUnitBillingProtocol(providerCfg.plugin?.trim() ?? '');
     if (!protocol) continue;
     for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services ?? {})) {
-      if (serviceCfg.unitBillingModels?.[protocol]) continue;
-      problems.push(`${providerName}/${serviceId}: the ${plugin} plugin needs unit pricing for the ${protocol} protocol (--unit-billing-models), or the seller refuses to start`);
+      // The seller drops a disabled service before start, so turning one on is what adds the problem.
+      if (serviceCfg.enabled === false || serviceCfg.unitBillingModels?.[protocol]) continue;
+      problems.push(`${providerName}/${serviceId} needs unit pricing for the ${protocol} protocol (--unit-billing-models), or the seller refuses to start`);
     }
   }
   return problems;

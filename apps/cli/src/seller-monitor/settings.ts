@@ -8,6 +8,7 @@ import { configFromObject, resolveConfigPath } from '../config/loader.js'
 import { isPricedSellerService } from '../config/effective.js'
 import type { AntseedConfig, SellerFreeTierCLIConfig, TokenPricingUsdPerMillion } from '../config/types.js'
 import { cachedPriceProblem } from '../config/validation.js'
+import { requiredUnitBillingProtocol } from '../plugins/registry.js'
 import { ConsoleError } from '../console-error.js'
 import type { FreeTierProgramView, SellerUnitComponent, SellerAlertSettings, SellerAlertsPatch, SellerFreeTierProgramSettings, SellerSettings, SellerSettingsPatch } from '../gateway/console-api/types.js'
 import { configWritable, patchValidatedConfig } from '../config/patch.js'
@@ -439,8 +440,11 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
       if (!/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/.test(id) || ['__proto__', 'constructor', 'prototype'].includes(id)) bad(`addServices: "${id}" is not a model id (letters, digits and . _ : / @ + -, up to 128)`)
       const services = (provider.services ??= {})
       if (Object.hasOwn(services, id)) bad(`addServices: ${id} is already offered under ${String(item.provider)}`)
-      if (Object.values(services).some((service) => service.unitBillingModels !== undefined)) bad(`addServices: ${String(item.provider)} bills per image or video; add its models in the config file, with their capabilities and unit prices`)
-      if (singleServicePlugin((provider as { plugin?: unknown }).plugin)) bad(`addServices: ${String(item.provider)} is a routing provider that offers exactly one service`)
+      const plugin = (provider as { plugin?: unknown }).plugin
+      const unitPriced = (typeof plugin === 'string' && requiredUnitBillingProtocol(plugin.trim()) !== undefined)
+        || Object.values(services).some((service) => service.unitBillingModels !== undefined)
+      if (unitPriced) bad(`addServices: ${String(item.provider)} bills per image or video; add its models in the config file, with their capabilities and unit prices`)
+      if (singleServicePlugin(plugin)) bad(`addServices: ${String(item.provider)} is a routing provider that offers exactly one service`)
       const added: JsonObject = {}
       if (item.upstreamModel !== undefined && item.upstreamModel !== null && item.upstreamModel !== '') {
         if (typeof item.upstreamModel !== 'string' || item.upstreamModel.trim().length > 200) bad(`addServices: ${id} upstreamModel must be text`)

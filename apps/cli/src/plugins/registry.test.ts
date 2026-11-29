@@ -34,6 +34,7 @@ test('requiredUnitBillingProtocol names the pricing a unit-priced provider needs
 
 test('the registry asks for the unit-pricing protocol each plugin requires, for every plugin that requires one', () => {
   // The plugins are not CLI dependencies, so read what each passes to parseRequiredUnitPricing from its source.
+  // A call this can't read fails the test rather than being skipped.
   const pluginsDir = fileURLToPath(new URL('../../../../plugins/', import.meta.url))
   const required = new Map<string, string>()
   for (const dir of readdirSync(pluginsDir)) {
@@ -43,10 +44,17 @@ test('the registry asks for the unit-pricing protocol each plugin requires, for 
       .filter((file) => file.endsWith('.ts') && !file.endsWith('.test.ts'))
       .map((file) => readFileSync(join(srcDir, file), 'utf8'))
       .join('\n')
-    if (!/parseRequiredUnitPricing\([^)]*,\s*PROTOCOL\)/.test(source)) continue
-    const protocol = /const PROTOCOL(?::\s*\w+)?\s*=\s*'([a-z0-9-]+)'/.exec(source)?.[1]
-    assert.ok(protocol, `${dir} names its PROTOCOL`)
-    required.set(`@antseed/${dir}`, protocol)
+    const calls = source.split('parseRequiredUnitPricing(').length - 1
+    if (calls === 0) continue
+    const protocols = [...source.matchAll(/parseRequiredUnitPricing\(([^;]*?)\);/g)].map(([, args]) => {
+      const last = args!.split(',').at(-1)!.trim()
+      const literal = /^'([a-z0-9-]+)'$/.exec(last)?.[1]
+      const constant = /^[A-Za-z_]\w*$/.test(last) ? new RegExp(`const ${last}\\s*(?::[^=]+)?=\\s*'([a-z0-9-]+)'`).exec(source)?.[1] : undefined
+      return literal ?? constant
+    })
+    assert.equal(protocols.length, calls, `${dir}: every parseRequiredUnitPricing call is readable`)
+    assert.ok(protocols.every((protocol) => protocol !== undefined && protocol === protocols[0]), `${dir}: one protocol, resolved from each call`)
+    required.set(`@antseed/${dir}`, protocols[0]!)
   }
   assert.ok(required.size >= 5)
   const registered = new Map(TRUSTED_PROVIDER_PLUGINS.filter((plugin) => plugin.unitBillingProtocol).map((plugin) => [plugin.package, plugin.unitBillingProtocol]))
