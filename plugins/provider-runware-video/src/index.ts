@@ -112,8 +112,8 @@ const plugin: AntseedProviderPlugin = {
         if (attempt > 0) await new Promise(resolve => setTimeout(resolve, TASK_LOOKUP_DELAY_MS));
         try {
           const response = await call([{ taskType: 'getResponse', taskUUID }], AbortSignal.timeout(TASK_LOOKUP_TIMEOUT_MS));
-          // A refused key answers the same every time; a rate limit or a server error may not.
-          if (response.status === 401 || response.status === 403) return false;
+          // A refused key answers the same every time; a rate limit, a server error or an edge's 403 may not.
+          if (response.status === 401) return false;
           if (runwareData(await readJson(response)).some(entry => entry.taskUUID === taskUUID && entry.taskType === 'videoInference')) return true;
         } catch {
           // Looked up again after the delay.
@@ -181,6 +181,7 @@ const plugin: AntseedProviderPlugin = {
         if (unclear && await runwareHasTask(taskUUID)) return accepted();
         return error(request, 502, 'runware_request_failed', 'Runware did not accept the request');
       } catch (cause) {
+        // A timeout can't tell whether Runware got the request, so it is looked up; a connection that never opened is not.
         if (!neverReachedRunware(cause) && await runwareHasTask(taskUUID)) return accepted();
         if (cause instanceof Error && cause.name === 'TimeoutError') {
           return error(request, 504, 'upstream_upload_timeout', `Sending the request to Runware timed out (${(request.body.length / 1_000_000).toFixed(1)} MB). Send media as public https URLs or smaller files`);

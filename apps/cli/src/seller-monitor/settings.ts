@@ -7,8 +7,8 @@ import { resolveGasRefuelConfig } from '../config/gas-refuel.js'
 import { configFromObject, resolveConfigPath } from '../config/loader.js'
 import { isPricedSellerService } from '../config/effective.js'
 import type { AntseedConfig, SellerFreeTierCLIConfig, TokenPricingUsdPerMillion } from '../config/types.js'
-import type { SellerProviderConfig } from '../config/types.js'
-import { cachedPriceProblem, newSellerPriceProblems } from '../config/validation.js'
+import { cachedPriceProblem, problemsAdded, sellerUnitPricingProblems } from '../config/validation.js'
+import { requiredUnitBillingProtocol } from '../plugins/registry.js'
 import { ConsoleError } from '../console-error.js'
 import type { FreeTierProgramView, SellerUnitComponent, SellerAlertSettings, SellerAlertsPatch, SellerFreeTierProgramSettings, SellerSettings, SellerSettingsPatch } from '../gateway/console-api/types.js'
 import { configWritable, patchValidatedConfig } from '../config/patch.js'
@@ -262,8 +262,16 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
   for (const key of Object.keys(patch)) if (!known.has(key)) bad(`Unknown setting: ${key}`)
   const fields: string[] = []
   const seller = () => child(raw, 'seller')
-  const providers = () => structuredClone((seller().providers ?? {}) as Record<string, SellerProviderConfig>)
-  const providersBefore = providers()
+  // The providers the seller would start with, as the loader reads them; undefined for a config the caller refuses as
+  // invalid anyway. Only model adds and pricing edits change which services need unit pricing, so only those are checked.
+  const effectiveProviders = () => {
+    try {
+      return configFromObject(structuredClone(raw)).seller.providers
+    } catch {
+      return undefined
+    }
+  }
+  const providersBefore = patch.pricing !== undefined || patch.addServices !== undefined ? effectiveProviders() : undefined
 
   if (patch.displayName !== undefined) {
     if (typeof patch.displayName !== 'string' || patch.displayName.trim().length > 64) bad('displayName must be text of at most 64 characters')
@@ -442,8 +450,11 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
       if (!/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/.test(id) || ['__proto__', 'constructor', 'prototype'].includes(id)) bad(`addServices: "${id}" is not a model id (letters, digits and . _ : / @ + -, up to 128)`)
       const services = (provider.services ??= {})
       if (Object.hasOwn(services, id)) bad(`addServices: ${id} is already offered under ${String(item.provider)}`)
-      if (Object.values(services).some((service) => service.unitBillingModels !== undefined)) bad(`addServices: ${String(item.provider)} bills per image or video; add its models in the config file, with their capabilities and unit prices`)
-      if (singleServicePlugin((provider as { plugin?: unknown }).plugin)) bad(`addServices: ${String(item.provider)} is a routing provider that offers exactly one service`)
+      const plugin = (provider as { plugin?: unknown }).plugin
+      const unitPriced = (typeof plugin === 'string' && requiredUnitBillingProtocol(plugin.trim()) !== undefined)
+        || Object.values(services).some((service) => service.unitBillingModels !== undefined)
+      if (unitPriced) bad(`addServices: ${String(item.provider)} bills per image or video; add its models in the config file, with their capabilities and unit prices`)
+      if (singleServicePlugin(plugin)) bad(`addServices: ${String(item.provider)} is a routing provider that offers exactly one service`)
       const added: JsonObject = {}
       if (item.upstreamModel !== undefined && item.upstreamModel !== null && item.upstreamModel !== '') {
         if (typeof item.upstreamModel !== 'string' || item.upstreamModel.trim().length > 200) bad(`addServices: ${id} upstreamModel must be text`)
@@ -474,9 +485,12 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
     const offered = counted.some((provider) => Object.values(provider.services ?? {}).some((service) => service.enabled !== false))
     if (!offered) bad(`At least one model must stay offered${started.length > 0 ? ` by the providers this seller starts (${started.join(', ')})` : ''}: the seller does not start without one (and this dashboard with it)`)
   }
-  // Checked once on the whole edit, as the CLI's config commands do: a model turned on or added without the unit pricing its plugin needs.
-  const added = newSellerPriceProblems(providersBefore, providers())
-  if (added.length > 0) bad(added.join('; '))
+  // Checked once on the whole edit, as the CLI's config commands do: a model turned on without the unit pricing its plugin needs.
+  const providersAfter = providersBefore && effectiveProviders()
+  if (providersBefore && providersAfter) {
+    const unpriced = problemsAdded(sellerUnitPricingProblems, providersBefore, providersAfter)
+    if (unpriced.length > 0) bad(`${unpriced.join('; ')}. Add its unit prices in the config file first.`)
+  }
   return fields
 }
 

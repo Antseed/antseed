@@ -95,20 +95,28 @@ export function sellerUnitPricingProblems(providers: Record<string, SellerProvid
 }
 
 /**
- * The prices buyers would skip and the services the seller can't start with
- * that a seller config edit adds. Only problems the edit adds count, so a bad
- * price saved earlier never blocks changing something else.
+ * The problems `check` finds after a seller config edit that it did not find
+ * before. Only problems the edit adds count, so a bad price saved earlier never
+ * blocks changing something else.
  */
-export function newSellerPriceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): string[] {
-  const problems = (providers: Record<string, SellerProviderConfig>) => [...sellerCachedPriceProblems(providers), ...sellerUnitPricingProblems(providers)];
-  const existing = new Set(problems(before));
-  return problems(after).filter((problem) => !existing.has(problem));
+export function problemsAdded(
+  check: (providers: Record<string, SellerProviderConfig>) => string[],
+  before: Record<string, SellerProviderConfig>,
+  after: Record<string, SellerProviderConfig>,
+): string[] {
+  const existing = new Set(check(before));
+  return check(after).filter((problem) => !existing.has(problem));
 }
 
-/** Refuses a seller config edit that adds a price problem (see `newSellerPriceProblems`). */
+/** Refuses a CLI seller config edit that adds a price buyers would skip or a service the seller can't start with. */
 export function assertNoNewSellerPriceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): void {
-  const added = newSellerPriceProblems(before, after);
-  if (added.length > 0) throw new Error(added.join('\n'));
+  const unpriced = problemsAdded(sellerUnitPricingProblems, before, after);
+  const lines = [
+    ...problemsAdded(sellerCachedPriceProblems, before, after),
+    ...unpriced,
+    ...(unpriced.length > 0 ? ['Add the unit pricing with --unit-billing-models, or as unitBillingModels on the service.'] : []),
+  ];
+  if (lines.length > 0) throw new Error(lines.join('\n'));
 }
 
 function validateHierarchicalPricing(

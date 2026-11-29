@@ -288,8 +288,12 @@ test('the dashboard neither adds nor turns on a model without the unit pricing i
     openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
   } } })
   assert.throws(() => applySellerSettingsPatch(raw(), { addServices: [{ provider: 'runware', service: 'seedance', inputUsdPerMillion: 1, outputUsdPerMillion: 1 }] }),
-    /runware\/seedance needs unit pricing for the fal-video protocol/)
-  assert.throws(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }), /runware\/kling needs unit pricing/)
-  // Other edits still save.
+    /runware bills per image or video; add its models in the config file/)
+  assert.throws(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }),
+    /runware\/kling needs unit pricing for the fal-video protocol[^]*config file/)
+  // Other edits still save, and leave no seller block behind in a config without one.
   assert.deepEqual(applySellerSettingsPatch(raw(), { maxConcurrentBuyers: 4 }), ['maxConcurrentBuyers'])
+  const noSeller: Record<string, unknown> = { identity: {} }
+  applySellerSettingsPatch(noSeller, { displayName: 'Example Seller' })
+  assert.equal(noSeller.seller, undefined)
 })

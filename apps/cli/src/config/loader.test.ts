@@ -1471,7 +1471,7 @@ test('an edit is refused when it leaves a service of a unit-priced plugin withou
     'runware/kling needs unit pricing for the fal-video protocol, or the seller refuses to start',
     'alibaba/wan needs unit pricing for the fal-video protocol, or the seller refuses to start',
   ]);
-  assert.throws(() => assertNoNewSellerPriceProblems(providers, edited), /runware\/kling/);
+  assert.throws(() => assertNoNewSellerPriceProblems(providers, edited), /runware\/kling needs unit pricing[^]*--unit-billing-models/);
   // A problem saved earlier never blocks another edit, a respelled plugin included.
   const respelled = structuredClone(edited);
   respelled.runware!.plugin = '@antseed/provider-runware-video';
