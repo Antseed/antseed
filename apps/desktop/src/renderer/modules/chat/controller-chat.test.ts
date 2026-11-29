@@ -454,17 +454,17 @@ describe('chat controller', () => {
     expect(uiState.chatReplyCompletionVersion).toBe(1);
   });
 
-  type IncompleteReply = { label: string; kept: string; blockType?: 'text' | 'thinking'; unfinished?: 'cut_off' | 'length'; narration?: string };
-  it.each<IncompleteReply>([
+  type IncompleteReply = { kept: string; blockType?: 'text' | 'thinking'; unfinished?: 'cut_off' | 'length'; narration?: string };
+  it.each<[string, IncompleteReply]>([
     // The stream ends before the reply does: done keeps the part that arrived, then an error says so.
-    { label: 'cut off by a dropped connection', kept: 'Partial answer', unfinished: 'cut_off' },
+    ['cut off by a dropped connection', { kept: 'Partial answer', unfinished: 'cut_off' }],
     // Half an answer, then the model's output limit: the words stay, with no error to follow.
-    { label: 'that reached the output limit', kept: 'The first half of an', unfinished: 'length' },
+    ['that reached the output limit', { kept: 'The first half of an', unfinished: 'length' }],
     // The model ran out of room while still reasoning: the stream ends without an answer.
-    { label: 'with only reasoning', kept: 'Weighing the options', blockType: 'thinking' },
+    ['with only reasoning', { kept: 'Weighing the options', blockType: 'thinking' }],
     // Words, a tool, then a last turn with only reasoning: the words narrated the work.
-    { label: 'whose words came before its last tool', kept: 'Weighing the options', blockType: 'thinking', narration: 'I will run the tests.' },
-  ])('keeps a reply $label, without counting it as a finished answer', async ({ kept, blockType = 'text', unfinished, narration }) => {
+    ['whose words came before its last tool', { kept: 'Weighing the options', blockType: 'thinking', narration: 'I will run the tests.' }],
+  ])('keeps a reply %s, without counting it as a finished answer', async (_label, { kept, blockType = 'text', unfinished, narration }) => {
     const answer = deferred<{ ok: boolean }>();
     const chatAiSendStream = vi.fn<SendStream>(() => answer.promise);
     const { api, uiState, emit, emitReplyStart } = setup(undefined, { chatAiSendStream });
