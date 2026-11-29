@@ -22,7 +22,7 @@ describe('videoProviderBaseUrl', () => {
     expect(videoProviderBaseUrl(undefined, 'https://default.example', 'X_BASE_URL')).toBe('https://default.example');
   });
 
-  it.each(['https://user:pass@up.example', 'https://up.example?x=1', 'https://up.example#a', 'ftp://up.example'])('refuses %s', (value) => {
+  it.each(['https://user:pass@up.example', 'https://up.example?x=1', 'https://up.example#a', 'https://up.example/?', 'https://up.example/#', 'ftp://up.example'])('refuses %s', (value) => {
     expect(() => videoProviderBaseUrl(value, 'https://default.example', 'X_BASE_URL')).toThrow('X_BASE_URL must be an HTTP(S) URL');
   });
 });

@@ -22,6 +22,9 @@ export function runwareErrorReason(entry: RunwareError | undefined): string | un
   return typeof entry?.code === 'string' && entry.code.trim() ? entry.code.slice(0, 500) : undefined;
 }
 
+/** A job is reported failed on its first readable poll this long after it was accepted, whatever Runware says: Runware answers `processing` forever for a task it lost. */
+export const JOB_DEADLINE_MS = 60 * 60_000;
+
 const TASK_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**

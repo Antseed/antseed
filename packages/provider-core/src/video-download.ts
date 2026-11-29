@@ -189,11 +189,12 @@ export async function retrieveVideo(
   // A file can still fail before the response starts (a refused or broken upstream body), and that is still a clean error.
   let started = false;
   const tracked: ProviderStreamCallbacks = {
-    ...callbacks,
+    signal: callbacks.signal,
     onResponseStart: (response) => {
       started = true;
-      return callbacks.onResponseStart(response);
+      callbacks.onResponseStart(response);
     },
+    onResponseChunk: (chunk) => callbacks.onResponseChunk(chunk),
   };
   try {
     const answer = await poll(download.signal);

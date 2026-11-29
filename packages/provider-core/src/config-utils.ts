@@ -113,6 +113,17 @@ function normalizeUnitBillingModel(raw: Record<string, unknown>, field: string):
   return { version: 1, components };
 }
 
+/**
+ * Unit pricing for services that cannot be served without it (the media plugins): parsed like
+ * {@link parseServiceUnitBillingModelsJson}, and every service must have a model for `protocol`.
+ */
+export function parseRequiredUnitPricing(raw: string | undefined, services: readonly string[], protocol: ServiceApiProtocol): ServiceUnitBillingModelsV1 {
+  const models = parseServiceUnitBillingModelsJson(raw) ?? {};
+  const missing = services.find(service => !models[service]?.[protocol]);
+  if (missing) throw new Error(`Missing ${protocol} unit pricing for ${missing}`);
+  return models;
+}
+
 export function parseCsv(raw: string | undefined): string[] {
   if (!raw) return [];
   return Array.from(

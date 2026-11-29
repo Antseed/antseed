@@ -9,7 +9,8 @@ import { parseCsv } from './config-utils.js';
 export function videoProviderBaseUrl(value: string | undefined, fallback: string, key: string): string {
   const baseUrl = (value?.trim() || fallback).replace(/\/+$/, '');
   const url = new URL(baseUrl);
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+  // A bare `?` or `#` leaves `search` and `hash` empty, but a path appended to the URL would land after it.
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /[?#]/.test(baseUrl)) {
     throw new Error(`${key} must be an HTTP(S) URL without credentials, query, or fragment`);
   }
   return baseUrl;

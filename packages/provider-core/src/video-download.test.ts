@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { VIDEO_DOWNLOAD_BUSY_CODE as NODE_BUSY_CODE } from '@antseed/node';
 import type { SerializedHttpRequest } from '@antseed/node';
-import { DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, VideoFile, createVideoResponseStreamer, parseMaxVideoDownloads, retrieveVideo, videoDownloadSignal, videoJsonResponse } from './video-download.js';
+import { DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, VideoFile, createVideoResponseStreamer, parseMaxVideoDownloads, retrieveVideo, type streamVideoResponse, videoDownloadSignal, videoJsonResponse } from './video-download.js';
 
 const request: SerializedHttpRequest = { requestId: 'r', method: 'POST', path: '/fal/v1/video/retrieve', headers: {}, body: new Uint8Array(0) };
 
@@ -53,8 +53,11 @@ describe('retrieveVideo', () => {
     const failsEarly = vi.fn(async () => { throw new Error('body errored'); });
     const early = await retrieveVideo(retrieve, callbacks(), failsEarly, 'Upstream', async () => new VideoFile(new Response('mp4')));
     expect(early.statusCode).toBe(502);
-    const failsLate = vi.fn(async (_req, _res, cb: { onResponseStart: (r: unknown) => void }) => { cb.onResponseStart({}); throw new Error('cut off'); });
-    await expect(retrieveVideo(retrieve, callbacks(), failsLate as never, 'Upstream', async () => new VideoFile(new Response('mp4')))).rejects.toThrow('cut off');
+    const failsLate: typeof streamVideoResponse = async (req, _upstream, cb) => {
+      cb.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'video/mp4' }, body: new Uint8Array(0) });
+      throw new Error('cut off');
+    };
+    await expect(retrieveVideo(retrieve, callbacks(), failsLate, 'Upstream', async () => new VideoFile(new Response('mp4')))).rejects.toThrow('cut off');
   });
 
   it('streams a returned video file', async () => {

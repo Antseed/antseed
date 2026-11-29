@@ -8,7 +8,7 @@ import { getGlobalOptions } from '../types.js';
 import { loadConfig, saveConfig } from '../../../config/loader.js';
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js';
 import { assertValidConfig } from '../../../config/validation.js';
-import { TRUSTED_PLUGINS, resolvePluginPackage } from '../../../plugins/registry.js';
+import { TRUSTED_PLUGINS, requiredUnitBillingProtocol } from '../../../plugins/registry.js';
 import { installPlugin } from '../../../plugins/manager.js';
 import type { AntseedConfig, SellerProviderConfig, SellerServiceConfig } from '../../../config/types.js';
 import { isImageModelId } from '@antseed/provider-core';
@@ -54,22 +54,6 @@ export function setupCachedPriceProblem(cached: number, input: number): string |
   return cached > input
     ? `At most the input price ($${input}): buyers skip an offer whose cached input costs more than its input.`
     : null;
-}
-
-type UnitBillingProtocol = keyof NonNullable<SellerServiceConfig['unitBillingModels']>;
-
-/** Plugin packages that refuse to start without unit pricing for every service, and the protocol that pricing must cover. */
-const UNIT_PRICED_PLUGINS: Readonly<Record<string, UnitBillingProtocol>> = {
-  '@antseed/provider-fal-video': 'fal-video',
-  '@antseed/provider-alibaba-video': 'fal-video',
-  '@antseed/provider-runware-video': 'fal-video',
-  '@antseed/provider-venice-video': 'venice-video',
-  '@antseed/provider-fal-image': 'openai-images',
-};
-
-/** The protocol a plugin's services must be unit-priced for, whether it is named by alias or npm package. */
-function requiredUnitBillingProtocol(pluginName: string): UnitBillingProtocol | undefined {
-  return UNIT_PRICED_PLUGINS[resolvePluginPackage(pluginName)];
 }
 
 /**

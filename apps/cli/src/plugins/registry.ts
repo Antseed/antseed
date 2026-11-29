@@ -1,3 +1,5 @@
+import type { ServiceApiProtocol } from '@antseed/node'
+
 export interface TrustedPlugin {
   name: string
   type: 'provider' | 'router' | 'verifier'
@@ -5,14 +7,16 @@ export interface TrustedPlugin {
   package: string
   /** Exact npm version for trusted verifier packages. */
   version?: string
+  /** A provider that refuses to start unless every service has unit pricing for this protocol. */
+  unitBillingProtocol?: ServiceApiProtocol
 }
 
 export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
-  { name: 'venice-video', type: 'provider', description: 'Venice video API', package: '@antseed/provider-venice-video' },
-  { name: 'fal-video', type: 'provider', description: 'fal.ai video models (queue API)', package: '@antseed/provider-fal-video' },
-  { name: 'fal-image', type: 'provider', description: 'fal.ai image models (OpenAI Images API)', package: '@antseed/provider-fal-image' },
-  { name: 'alibaba-video', type: 'provider', description: 'Alibaba Cloud Model Studio video models (Wan, HappyHorse)', package: '@antseed/provider-alibaba-video' },
-  { name: 'runware-video', type: 'provider', description: 'Runware video models (Seedance, Kling)', package: '@antseed/provider-runware-video' },
+  { name: 'venice-video', type: 'provider', description: 'Venice video API', package: '@antseed/provider-venice-video', unitBillingProtocol: 'venice-video' },
+  { name: 'fal-video', type: 'provider', description: 'fal.ai video models (queue API)', package: '@antseed/provider-fal-video', unitBillingProtocol: 'fal-video' },
+  { name: 'fal-image', type: 'provider', description: 'fal.ai image models (OpenAI Images API)', package: '@antseed/provider-fal-image', unitBillingProtocol: 'openai-images' },
+  { name: 'alibaba-video', type: 'provider', description: 'Alibaba Cloud Model Studio video models (Wan, HappyHorse)', package: '@antseed/provider-alibaba-video', unitBillingProtocol: 'fal-video' },
+  { name: 'runware-video', type: 'provider', description: 'Runware video models (Seedance, Kling)', package: '@antseed/provider-runware-video', unitBillingProtocol: 'fal-video' },
   {
     name: 'anthropic',
     type: 'provider',
@@ -93,6 +97,11 @@ export const TRUSTED_PLUGINS: TrustedPlugin[] = [
   ...TRUSTED_ROUTER_PLUGINS,
   ...TRUSTED_VERIFIER_PLUGINS,
 ]
+
+/** The protocol a trusted provider's services must be unit-priced for, named by alias or npm package. */
+export function requiredUnitBillingProtocol(nameOrPackage: string): ServiceApiProtocol | undefined {
+  return TRUSTED_PLUGINS.find((plugin) => plugin.name === nameOrPackage || plugin.package === nameOrPackage)?.unitBillingProtocol
+}
 
 export function resolvePluginPackage(nameOrPackage: string): string {
   const trusted = TRUSTED_PLUGINS.find((plugin) => plugin.name === nameOrPackage)

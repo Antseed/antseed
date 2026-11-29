@@ -1,6 +1,6 @@
 # @antseed/provider-runware-video
 
-Relays video generation requests to Runware's Seedance and Kling models through Runware's [task API](https://runware.ai/docs/models-api/task-polling). Buyers send fal's request fields for the same models, so a service moved from fal keeps its options, apart from the few listed under [Refused before payment](#refused-before-payment).
+Relays video generation requests to Runware's Seedance and Kling models through Runware's [task API](https://runware.ai/docs/models-api/task-polling). Buyers send fal's request fields for the same models. The plugin translates the subset of them listed under [Seedance fields](#seedance-fields) and [Kling fields](#kling-fields); a service moved from fal keeps those options, while a few fal fields are not sent and a few creates are [refused before payment](#refused-before-payment).
 
 ## Configuration
 
@@ -41,9 +41,9 @@ The plugin serves the `fal-video` protocol, Antseed's queue paths for video, so 
 | `POST /fal/v1/video/queue` | a `videoInference` task with `deliveryMethod: async`; returns `{model, request_id, status}` |
 | `POST /fal/v1/video/retrieve` with `{model, request_id}` | a `getResponse` task, then the result's `videoURL` |
 
-The plugin keeps no state. A `request_id` is the Runware task UUID followed by the time the job was accepted, and the seller lets a buyer fetch only the jobs it accepted for that buyer. Runware answers `processing` for a task it does not know, so a job still queued or processing 60 minutes after it was accepted is reported `FAILED`, which releases its payment channel; so is a job Runware reports as not found. A temporary error, an account error or an unreadable answer leaves the job open, and so does a result link that answers 404 or 410: the buyer polls again for a fresh one.
+The plugin keeps no state. A `request_id` is the Runware task UUID followed by the time the job was accepted, and the seller lets a buyer fetch only the jobs it accepted for that buyer. Runware answers `processing` for a task it does not know, so from 60 minutes after acceptance a job is reported `FAILED` on its next readable poll, whatever Runware reports, success included: `FAILED` releases the job's payment channel, after which a delivery could not be paid for. A job Runware reports as not found is `FAILED` too. Only an error that names the task ends a job; a temporary error, an account error or an unreadable answer leaves it open, and so does a result link that answers 404 or 410: the buyer polls again for a fresh one.
 
-Reference videos and audio, an extension's source and a Kling element's video must be public https URLs. Runware takes those only by URL or as an upload stored in the seller's account, and the plugin stores no buyer media upstream. Images can be public URLs or inline `data:image/...;base64` URLs.
+Images, videos and audio can be public https URLs or inline `data:` URLs. Inline media goes inside the Runware task itself, so the plugin stores no buyer media in the seller's Runware account and has nothing to clean up. Any other value (plain http, a URL with credentials, a bare UUID) is refused: Runware would read a UUID as media stored in the seller's own account.
 
 ### Seedance fields
 
@@ -52,9 +52,9 @@ Reference videos and audio, an extension's source and a Kling element's video mu
 | `prompt` | `positivePrompt` |
 | `start_image_url`, `image_url` / `end_image_url` | first / last of `inputs.frameImages` |
 | `image_urls`, `reference_image_urls` | `inputs.referenceImages` |
-| `video_urls`, `reference_video_urls` | `inputs.referenceVideos`; with `task: extension`, the one source in `inputs.video` and `settings.operation: extend` |
+| `video_urls`, `reference_video_urls` | `inputs.referenceVideos`; with `task: editing` or `extension`, the one source in `inputs.video` and `settings.operation` |
 | `audio_urls`, `reference_audio_urls` | `inputs.referenceAudios` |
-| `duration` | `duration` (for an extension, the length added) |
+| `duration` | `duration` (`auto` for an edit, whose length follows its source; for an extension, the length added) |
 | `resolution`, `aspect_ratio` | `width` and `height` from the model's size table (16:9 for `auto`), or `resolution` beside a start image or a source video |
 | `generate_audio`, `audio` | `settings.audio` (Runware's default is on, like fal's) |
 | `draft` | `settings.draft` (Seedance 2.5, 480p only) |
@@ -74,24 +74,25 @@ Reference videos and audio, an extension's source and a Kling element's video mu
 | `generate_audio`, `audio` | `providerSettings.klingai.sound`: on unless the create sets `false`, like fal |
 | `aspect_ratio`, `duration` | `width` and `height`, `duration` |
 
-Fields Runware has no equivalent for are not sent: `cfg_scale`, `enable_safety_checker`, `return_last_frame`, `end_user_id`.
+Fields Runware has no equivalent for are not sent: `cfg_scale`, `enable_safety_checker`, `return_last_frame`, `end_user_id`, and `seed` on Seedance 2.0 and 2.0 Fast.
 
 ### Refused before payment
 
-A reference video or an extension (anything in `video_urls` or `reference_video_urls`) is answered `400 unsupported_video_input` when the service's pricing has no `reference_video: "true"` component whose every match applies to the create, because Runware bills the input video's seconds on top of the output. The others are answered `422 invalid_video_request`, all without calling Runware:
+A reference video, edit or extension (anything in `video_urls` or `reference_video_urls`) is answered `400 unsupported_video_input` when the service's pricing has no `reference_video: "true"` component whose every match applies to the create, because Runware bills the input video's seconds on top of the output. The others are answered `422 invalid_video_request`, all without calling Runware:
 
 - a create without `duration`, which the buyer pays for
 - a create without `resolution` when the service is priced by resolution (billing prices the resolution a create names, so the model's default would match no price), and a resolution not spelled as the model lists it (`720p`, `4k`, never `720P`)
 - `video_url` and `audio_url`: a bare source would be billed on top of the output without a price; Seedance sources go in `video_urls`
-- inline (`data:`) reference videos, audio and element videos, and `task: editing`, which needs a source the seller can measure: the plugin stores no buyer media upstream
+- media that is neither a public https URL nor an inline `data:` URL
+- `task: editing` with a source that is not an inline MP4 whose length in whole seconds, rounded down, is `duration`: the edit is as long as its source
 - an `output_format` other than `mp4`, or `codec: H265`: only an MP4 counts as delivered, so another container would never be paid for
-- an `aspect_ratio` other than `auto` beside a start image on Seedance 2.5 or Kling, or with an extension: the video keeps the image's or the source's ratio, so the requested ratio, which billing prices, would not hold
+- an `aspect_ratio` other than `auto` beside a start image on Seedance 2.5 or Kling, or with an edit or extension: the video keeps the image's or the source's ratio, so the requested ratio, which billing prices, would not hold
 - frame images together with reference images, videos or audio, and an end image without a start image
 - more references than the model takes: Seedance 2.5 up to 30 images, 10 videos and 10 audio files; Seedance 2.0 and 2.0 Fast up to 9, 3 and 3
 
 ### Pricing
 
-Seedance bills by pixels per second, so a ratio larger than 16:9 at the same resolution (4:3, 21:9) costs a little more: price each resolution at its largest size. Reference audio, Kling elements, multi-prompt and shot type add nothing. Reference videos and extensions are billed on the input video's seconds as well as the output's, at about half Runware's video-to-video rate per second each; Runware caps the input at 30 seconds (15.2 on Seedance 2.0), so add a flat `video_generations` component matched on `reference_video: "true"` for that cap, on top of the per-second price.
+Seedance bills by pixels per second, so a ratio larger than 16:9 at the same resolution (4:3, 21:9) costs a little more: price each resolution at its largest size. Reference audio, Kling elements, multi-prompt and shot type add nothing. Reference videos, edits and extensions are billed on the input video's seconds as well as the output's, at about half Runware's video-to-video rate per second each; Runware caps the input at 30 seconds (15.2 on Seedance 2.0), so add a flat `video_generations` component matched on `reference_video: "true"` for that cap, on top of the per-second price.
 
 Kling bills 1.5 times with sound. Sound is on unless the create turns it off, and a create that leaves `generate_audio` out has no `audio` billing attribute, so price Kling at the with-sound rate.
 
