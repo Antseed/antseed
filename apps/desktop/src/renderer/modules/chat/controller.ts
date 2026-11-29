@@ -185,6 +185,8 @@ export function initChatModule({
   let firstModelShownRecorded = false;
   const sendingConversationIds = new Set<string>();
   const streamStartedAtByConversation = new Map<string, number>();
+  /** While a request waits on its provider for output: since the send, or the agent turn's start. */
+  const providerWaitStartedAtByConversation = new Map<string, number>();
   const streamCompletedAtByConversation = new Map<string, number>();
   const streamFailedAtByConversation = new Map<string, number>();
   const localConversationMessages = new Map<string, ChatMessage[]>();
@@ -633,6 +635,7 @@ export function initChatModule({
     uiState.chatSending = sending;
     uiState.chatSendingConversationId = conversationSending ? activeConvId : null;
     uiState.chatThinkingStartedAt = conversationSending ? streamStartedAtByConversation.get(activeConvId!) ?? null : null;
+    uiState.chatProviderWaitStartedAt = conversationSending ? providerWaitStartedAtByConversation.get(activeConvId!) ?? null : null;
     uiState.chatInputDisabled = sending;
     uiState.chatSendDisabled = sending;
     uiState.chatAbortVisible = sending;
@@ -649,10 +652,12 @@ export function initChatModule({
       sendingConversationIds.add(convId);
       if (!streamStartedAtByConversation.has(convId)) {
         streamStartedAtByConversation.set(convId, Date.now());
+        providerWaitStartedAtByConversation.set(convId, Date.now());
       }
     } else {
       sendingConversationIds.delete(convId);
       streamStartedAtByConversation.delete(convId);
+      providerWaitStartedAtByConversation.delete(convId);
     }
     syncActiveConversationSendingState();
     notifyUiStateChangedSync();
@@ -1153,6 +1158,7 @@ export function initChatModule({
     streamingMessagesByConversation.delete(convId);
     sendingConversationIds.delete(convId);
     streamStartedAtByConversation.delete(convId);
+    providerWaitStartedAtByConversation.delete(convId);
     syncActiveConversationSendingState();
     if (convId === uiState.chatActiveConversation) startNewChat();
     else notifyUiStateChanged();
@@ -1943,9 +1949,13 @@ export function initChatModule({
         notifyUiStateChanged();
       }
       if (isConversationSending(data.conversationId)) {
-        streamStartedAtByConversation.set(data.conversationId, Date.now());
+        const turnStartedAt = Date.now();
+        streamStartedAtByConversation.set(data.conversationId, turnStartedAt);
+        // Each agent turn waits on the provider again until its first block.
+        providerWaitStartedAtByConversation.set(data.conversationId, turnStartedAt);
         if (data.conversationId === uiState.chatActiveConversation) {
-          uiState.chatThinkingStartedAt = streamStartedAtByConversation.get(data.conversationId) ?? null;
+          uiState.chatThinkingStartedAt = turnStartedAt;
+          uiState.chatProviderWaitStartedAt = turnStartedAt;
         }
         notifyUiStateChanged();
       }
@@ -1957,6 +1967,10 @@ export function initChatModule({
     bridge.onChatAiStreamBlockStart?.((data) => {
       if (isStaleReplyEvent(data)) return;
       if (!hasConversationStreamingMessage(data.conversationId)) return;
+      if (providerWaitStartedAtByConversation.delete(data.conversationId) && data.conversationId === uiState.chatActiveConversation) {
+        uiState.chatProviderWaitStartedAt = null;
+        notifyUiStateChanged();
+      }
       if (data.conversationId === uiState.chatActiveConversation && uiState.chatWaitingForStream) {
         uiState.chatWaitingForStream = false;
         uiState.chatThinkingPhase = null;

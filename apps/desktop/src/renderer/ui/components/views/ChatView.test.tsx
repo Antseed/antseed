@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createInitialUiState } from '../../../core/state';
 import { getUiStateRef, initStore } from '../../../core/store';
+import { SLOW_AFTER_MS, SLOW_MESSAGE } from '../chat/WalkingAnt';
 import walkingAntStyles from '../chat/WalkingAnt.module.scss';
 import { ChatView } from './ChatView';
 import chatViewStyles from './ChatView.module.scss';
@@ -51,6 +52,23 @@ it('names the real step in that line', () => {
   getUiStateRef().chatThinkingPhase = 'Co-signing request cost';
   const markup = renderToStaticMarkup(<ChatView embedded />);
   expect(markup).toContain(`<p class="${chatViewStyles.chatCoveredWorkLine}" aria-hidden="true">Co-signing request cost...</p>`);
+});
+
+it('says on the ant when the provider has sent nothing for a while, and in the line when the ant is covered', () => {
+  getUiStateRef().chatProviderWaitStartedAt = Date.now() - SLOW_AFTER_MS - 1_000;
+  const markup = renderToStaticMarkup(<ChatView embedded />);
+  expect(markup).toContain(`aria-hidden="true">${SLOW_MESSAGE}</span>`);
+  expect(markup).toContain(`aria-live="polite">${SLOW_MESSAGE}</span>`);
+
+  draft.attachmentWarning = 'This model cannot read images.';
+  const covered = renderToStaticMarkup(<ChatView embedded />);
+  expect(covered).toContain(`<p class="${chatViewStyles.chatCoveredWorkLine}" aria-hidden="true">${SLOW_MESSAGE}</p>`);
+});
+
+it('says nothing of a slow provider once output has arrived', () => {
+  getUiStateRef().chatProviderWaitStartedAt = null;
+  const markup = renderToStaticMarkup(<ChatView embedded />);
+  expect(markup).not.toContain(SLOW_MESSAGE);
 });
 
 it('adds no line while an approval card says what the agent waits on', () => {

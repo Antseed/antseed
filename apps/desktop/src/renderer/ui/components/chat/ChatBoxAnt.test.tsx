@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ChatBoxAnt, happyChange, pickFace } from './ChatBoxAnt';
+import { ChatBoxAnt, happyChange, isProviderSlow, pickFace, useProviderSlow } from './ChatBoxAnt';
+import { SLOW_AFTER_MS, SLOW_MESSAGE } from './WalkingAnt';
 import styles from './ChatBoxAnt.module.scss';
 
 /** The file name of the one face on show. */
@@ -93,4 +94,27 @@ test('a step is neither shown nor announced once the ant has stopped thinking', 
 test('the step hides with the ant when something sits where it peeks', () => {
   const markup = renderToStaticMarkup(<ChatBoxAnt {...replying} thinksUntilDone phaseLabel="Switching to Private" hidden />);
   assert.match(markup, new RegExp(`class="${styles.phase} ${styles.antHidden}"`));
+});
+
+test('a wait on the provider is slow once it lasts as long as the walking ant waits, and never without a wait', () => {
+  assert.equal(isProviderSlow(1_000, 1_000 + SLOW_AFTER_MS - 1), false);
+  assert.equal(isProviderSlow(1_000, 1_000 + SLOW_AFTER_MS), true);
+  assert.equal(isProviderSlow(null, Number.MAX_SAFE_INTEGER), false);
+});
+
+test('a request that has waited long on its provider reads as slow from the start', () => {
+  function Probe({ waitStartedAt }: { waitStartedAt: number | null }) {
+    return <>{String(useProviderSlow(waitStartedAt))}</>;
+  }
+  assert.equal(renderToStaticMarkup(<Probe waitStartedAt={Date.now() - SLOW_AFTER_MS - 1_000} />), 'true');
+  assert.equal(renderToStaticMarkup(<Probe waitStartedAt={Date.now()} />), 'false');
+  assert.equal(renderToStaticMarkup(<Probe waitStartedAt={null} />), 'false');
+});
+
+test('a slow provider is shown and announced beside the thinking ant, in place of the step', () => {
+  const markup = renderToStaticMarkup(<ChatBoxAnt {...replying} thinksUntilDone phaseLabel="Switching to Private" providerSlow />);
+  assert.match(markup, new RegExp(`class="${styles.phase}" aria-hidden="true">${SLOW_MESSAGE.replace(/\./g, '\\.')}<`));
+  assert.match(markup, new RegExp(`aria-live="polite">${SLOW_MESSAGE.replace(/\./g, '\\.')}<`));
+  const done = renderToStaticMarkup(<ChatBoxAnt {...replying} sending={false} answering={false} thinksUntilDone providerSlow />);
+  assert.doesNotMatch(done, /Still waiting/);
 });

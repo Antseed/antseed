@@ -23,12 +23,12 @@ import { useRetainedState } from '../../hooks/useRetainedState';
 import { ChatBubble } from '../chat/ChatBubble';
 import { isImageRequestPhase } from '../chat/chat-shared';
 import { hasSearchPhraseMatch, isToolResultOnlyMessage } from '../chat/chat-utils.js';
-import { WalkingAnt } from '../chat/WalkingAnt';
+import { SLOW_MESSAGE, WalkingAnt } from '../chat/WalkingAnt';
 import { ImageGenerationPlaceholder } from '../chat/ImageGenerationPlaceholder';
 import { ToolApprovalCard } from '../chat/ToolApprovalCard';
 import { FundingStatusNotice } from './FundingStatusNotice';
 import { useFundingStatus } from '../../hooks/useFundingStatus';
-import { ChatBoxAnt } from '../chat/ChatBoxAnt';
+import { ChatBoxAnt, useProviderSlow } from '../chat/ChatBoxAnt';
 import { ChatNote } from '../chat/ChatNote';
 import { ChatModelDropdown } from '../chat/ChatModelDropdown';
 import { ChatSellerPicker } from '../chat/ChatSellerPicker';
@@ -263,6 +263,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     chatStreamingMessage: state.chatStreamingMessage,
     chatThinkingPhase: state.chatThinkingPhase,
     chatThinkingStartedAt: state.chatThinkingStartedAt,
+    chatProviderWaitStartedAt: state.chatProviderWaitStartedAt,
     chatReplyCompletionVersion: state.chatReplyCompletionVersion,
     chatToolApprovalRequests: state.chatToolApprovalRequests,
     chatWorkspaceDefaultPath: state.chatWorkspaceDefaultPath,
@@ -946,8 +947,11 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   // Studio's ant is its sign of work: while the draft's warning or a menu
   // covers it, one line under the messages says so. An approval card already
   // says what the agent waits on.
+  // Studio has no walking ant to say a provider is slow, so the box ant (or
+  // this line) says it. An image request's placeholder covers its own wait.
+  const providerSlow = useProviderSlow(embedded && !imageRequestInProgress ? snap.chatProviderWaitStartedAt : null);
   const coveredWorkLine = embedded && showThinkingIndicator && obscuredByComposer && !activeToolApprovalRequest
-    ? `${snap.chatThinkingPhase ?? 'Thinking'}...`
+    ? providerSlow ? SLOW_MESSAGE : `${snap.chatThinkingPhase ?? 'Thinking'}...`
     : null;
   const chatComposerDisabled = noModelAvailable;
   const chatSendDisabled = chatComposerDisabled
@@ -1315,6 +1319,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                 thinksUntilDone={embedded}
                 // An image request's placeholder already says what it is doing.
                 phaseLabel={embedded && !imageRequestInProgress ? snap.chatThinkingPhase : null}
+                providerSlow={providerSlow}
                 replyCompletionVersion={snap.chatReplyCompletionVersion}
               />
               <input

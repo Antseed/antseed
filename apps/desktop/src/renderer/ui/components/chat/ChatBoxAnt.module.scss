@@ -18,17 +18,18 @@ $ant-width: 91px;
   opacity: 0;
 }
 
-/* A real step of the request, on one line to the ant's left while it thinks. */
+/* A real step of the request, or the slow-provider note, to the ant's left while it thinks. */
 .phase {
   position: absolute;
   right: $ant-right + $ant-width + 8px;
   bottom: calc(100% + 8px);
   max-width: calc(100% - #{$ant-right + $ant-width + 24px});
-  overflow: hidden;
   font-size: 11px;
+  line-height: 1.35;
   color: var(--text-muted);
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  // A long note, like the slow-provider one, wraps upward instead of being cut.
+  text-align: right;
+  text-wrap: balance;
   pointer-events: none;
   transition: opacity 0.2s ease;
 }

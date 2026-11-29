@@ -15,6 +15,7 @@ import { splitStudioMessage } from '../../../modules/studio/track-view';
 import {
   buildChatMetaParts,
   formatToolExecutionLabel,
+  getToolKind,
   toolMediaAttachmentBlock,
 } from './chat-shared';
 
@@ -30,10 +31,6 @@ type ToolRenderItem = {
   removals: number;
   previewUrl?: string;
 };
-
-function getToolKind(name: unknown): string {
-  return String(name || '').trim().toLowerCase();
-}
 
 function getToolInputString(input: unknown, keys: string[]): string {
   if (!input || typeof input !== 'object') return '';

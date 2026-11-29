@@ -332,10 +332,14 @@ export function buildDisplayMessages(messages: ChatMessage[]): ChatMessage[] {
   return display;
 }
 
+export function getToolKind(name: unknown): string {
+  return String(name || '').trim().toLowerCase();
+}
+
 /** Converts a successful show_media tool result into an inline generated file block. */
 export function toolMediaAttachmentBlock(block: ContentBlock): ContentBlock | null {
   if (block.type !== 'tool_use' || block.is_error || block.status === 'error') return null;
-  if (String(block.name || '').trim().toLowerCase() !== 'show_media') return null;
+  if (getToolKind(block.name) !== 'show_media') return null;
   const media = block.details?.mediaAttachment;
   if (!media || typeof media !== 'object') return null;
   const { attachmentId, fileName, mimeType, size } = media as Record<string, unknown>;
@@ -353,15 +357,21 @@ export function toolMediaAttachmentBlock(block: ContentBlock): ContentBlock | nu
 }
 
 /**
- * Whether a finished reply shows the user an answer: words, or media it made.
- * Reasoning and the agent's ordinary tool work don't count (Studio's chat
- * hides finished tools).
+ * Whether a finished reply shows the user an answer: words in its last turn,
+ * or media it made in any turn. Words before the agent's last tool narrate the
+ * work ("I'll check"), so they don't count, and neither do reasoning or the
+ * agent's ordinary tool work (Studio's chat hides finished tools).
  */
 export function hasAnswerContent(message: ChatMessage): boolean {
   if (typeof message.content === 'string') return message.content.trim().length > 0;
   if (!Array.isArray(message.content)) return false;
-  return (message.content as ContentBlock[]).some((block) => {
-    if (block.type === 'text') return Boolean(block.text?.trim());
+  const blocks = message.content as ContentBlock[];
+  let lastTool = -1;
+  blocks.forEach((block, index) => {
+    if (block.type === 'tool_use' || block.type === 'tool_result') lastTool = index;
+  });
+  return blocks.some((block, index) => {
+    if (block.type === 'text') return index > lastTool && Boolean(block.text?.trim());
     if (block.type === 'image' || block.type === 'file' || block.type === 'video') return true;
     return toolMediaAttachmentBlock(block) !== null;
   });
