@@ -80,18 +80,36 @@ export function sellerCachedPriceProblems(providers: Record<string, SellerProvid
 }
 
 /** Every service of a plugin that needs unit pricing without it for that plugin's protocol, one line each. The seller refuses to start with one. */
-export function sellerUnitPricingProblems(providers: Record<string, SellerProviderConfig>): string[] {
+export function sellerUnitPricingProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv = process.env): string[] {
   const problems: string[] = [];
   for (const [providerName, providerCfg] of Object.entries(providers)) {
     const protocol = requiredUnitBillingProtocol(providerCfg.plugin?.trim() ?? '');
     if (!protocol) continue;
+    const pricing = startingUnitPricing(providerCfg, env);
     for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services ?? {})) {
+      const servicePricing = pricing[serviceId];
       // The seller drops a disabled service before start, so turning one on is what adds the problem.
-      if (serviceCfg.enabled === false || serviceCfg.unitBillingModels?.[protocol]) continue;
+      if (serviceCfg.enabled === false || (isRecord(servicePricing) && servicePricing[protocol])) continue;
       problems.push(`${providerName}/${serviceId} needs unit pricing for the ${protocol} protocol, or the seller refuses to start`);
     }
   }
   return problems;
+}
+
+/**
+ * The unit pricing a provider's plugin starts with, as `seller start` passes it: its enabled services' own
+ * `unitBillingModels` when any has some, which replace `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` from the
+ * environment, and otherwise that map (an unreadable one prices nothing).
+ */
+function startingUnitPricing(providerCfg: SellerProviderConfig, env: NodeJS.ProcessEnv): Record<string, unknown> {
+  const inline = Object.entries(providerCfg.services ?? {}).filter(([, service]) => service.enabled !== false && service.unitBillingModels);
+  if (inline.length > 0) return Object.fromEntries(inline.map(([serviceId, service]) => [serviceId, service.unitBillingModels]));
+  try {
+    const fromEnv: unknown = JSON.parse(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] ?? '{}');
+    return isRecord(fromEnv) ? fromEnv : {};
+  } catch {
+    return {};
+  }
 }
 
 /**

@@ -4,6 +4,7 @@ import { nativeVideoRoute, parseJsonObject, requestService, videoDurationSeconds
 import {
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
+  parseMaxConcurrency,
   parseRequiredUnitPricing,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
@@ -18,6 +19,7 @@ import {
   videoProviderBaseUrl,
   videoProviderServices,
   videoUrlList,
+  fetchVideoFile,
 } from '@antseed/provider-core';
 
 /** Model Studio's Singapore endpoint. API keys belong to one region. */
@@ -116,8 +118,7 @@ const plugin: AntseedProviderPlugin = {
     const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     const serviceUnitBillingModels = parseRequiredUnitPricing(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'], services, PROTOCOL);
-    const maxConcurrency = Number(config['ANTSEED_MAX_CONCURRENCY'] ?? 10);
-    if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('ANTSEED_MAX_CONCURRENCY must be a positive integer');
+    const maxConcurrency = parseMaxConcurrency(config);
     const maxDownloads = parseMaxVideoDownloads(config);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Bearer ${apiKey}`;
@@ -247,7 +248,7 @@ const plugin: AntseedProviderPlugin = {
             return error(request, 502, 'video_download_unavailable', 'Model Studio result has no video');
           }
           // Result URLs are signed; never send the seller key to them.
-          return new VideoFile(await fetch(output.video_url, { headers: { 'accept-encoding': 'identity' }, signal }));
+          return new VideoFile(await fetchVideoFile(output.video_url, signal));
         });
       },
     };

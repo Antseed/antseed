@@ -14,6 +14,7 @@ import {
   VideoFile,
   retrieveVideo,
   videoDownloadError,
+  fetchVideoFile,
 } from '@antseed/provider-core';
 
 export const VENICE_DEFAULT_BASE_URL = 'https://api.venice.ai';
@@ -573,7 +574,7 @@ const plugin: AntseedProviderPlugin = {
           const downloadUrl = upstream.status === 200 && parseJsonObject(body)?.status === 'COMPLETED'
             ? takeDownloadUrl(queueId)
             : undefined;
-          if (downloadUrl) return new VideoFile(await fetch(downloadUrl, { headers: { 'accept-encoding': 'identity' }, redirect: 'error', signal }));
+          if (downloadUrl) return new VideoFile(await fetchVideoFile(downloadUrl, signal));
           const failed = terminalRetrieveFailure(upstream.status, body);
           if (failed) {
             // A refusal reason can describe the buyer's prompt or media.

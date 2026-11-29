@@ -121,6 +121,11 @@ function present(value: unknown): boolean {
   return value !== undefined && value !== null;
 }
 
+/** Whether an option is left out or is one of `values`, as a string: an array or object never passes for its text. */
+function isOption(value: unknown, values: readonly string[]): boolean {
+  return !present(value) || (typeof value === 'string' && values.includes(value));
+}
+
 /** The URLs of the first of `fields` that lists any, as billing counts a reference video in either of its two names. */
 function stringList(input: Record<string, unknown>, fields: readonly string[]): string[] {
   for (const field of fields) {
@@ -161,15 +166,16 @@ function forwardableMedia(value: string): boolean {
   }
 }
 
+type SeedanceReferences = ReturnType<typeof seedanceReferences>;
+
 /** Every media input of a create: frames, references and Kling elements' images and videos. */
-function mediaInputs(input: Record<string, unknown>): string[] {
-  const elementMedia = klingElements(input).flatMap(element => [
+function mediaInputs(input: Record<string, unknown>, references: SeedanceReferences, elements: KlingElement[]): string[] {
+  const elementMedia = elements.flatMap(element => [
     ...(typeof element.frontal_image_url === 'string' ? [element.frontal_image_url] : []),
     ...videoUrlList(element.reference_image_urls),
     ...(typeof element.video_url === 'string' ? [element.video_url] : []),
   ]);
-  const { images, videos, audios } = seedanceReferences(input);
-  return [...frameImagesOf(input), ...images, ...videos, ...audios, ...elementMedia];
+  return [...frameImagesOf(input), ...references.images, ...references.videos, ...references.audios, ...elementMedia];
 }
 
 /** The requested resolution as spelled (billing prices that spelling), or the model's default. */
@@ -258,8 +264,14 @@ function klingShotProblem(input: Record<string, unknown>, duration: number): str
   return total === duration ? null : `multi_prompt durations must add up to duration (${duration})`;
 }
 
-function seedanceProblem(model: RunwareVideoModel, input: Record<string, unknown>, resolution: string, aspectRatio: string | undefined, hasFrame: boolean): string | null {
-  const references = seedanceReferences(input);
+function seedanceProblem(
+  model: RunwareVideoModel,
+  input: Record<string, unknown>,
+  references: SeedanceReferences,
+  resolution: string,
+  aspectRatio: string | undefined,
+  hasFrame: boolean,
+): string | null {
   if (hasFrame && references.images.length + references.videos.length + references.audios.length > 0) {
     return 'a start or end image cannot be combined with reference images, videos or audio';
   }
@@ -300,13 +312,15 @@ export function runwareRequestProblem(model: RunwareVideoModel, input: Record<st
   if (!sizes) return `resolution must be one of ${Object.keys(model.dimensions).join(', ')}`;
 
   // Only MP4 counts as a delivered video, so another container would never be paid for.
-  if (present(input.output_format) && String(input.output_format).toLowerCase() !== 'mp4') return 'output_format must be mp4';
-  if (present(input.codec) && !['auto', 'H264', 'h264'].includes(String(input.codec))) return 'codec must be auto or H264';
-  if (present(input.bitrate_mode) && !['standard', 'high'].includes(String(input.bitrate_mode))) return 'bitrate_mode must be standard or high';
+  if (!isOption(input.output_format, ['mp4', 'MP4'])) return 'output_format must be mp4';
+  if (!isOption(input.codec, ['auto', 'H264', 'h264'])) return 'codec must be auto or H264';
+  if (!isOption(input.bitrate_mode, ['standard', 'high'])) return 'bitrate_mode must be standard or high';
 
   const malformed = SEEDANCE_REFERENCE_NAMES.find(field => present(input[field]) && !isUrlList(input[field]));
   if (malformed) return `${malformed} must be a list of URLs`;
-  if (!mediaInputs(input).every(forwardableMedia)) return 'send media as public https URLs or inline data: URLs';
+  const references = seedanceReferences(input);
+  const elements = klingElements(input);
+  if (!mediaInputs(input, references, elements).every(forwardableMedia)) return 'send media as public https URLs or inline data: URLs';
   const hasFrame = Boolean(firstString(input, FIRST_FRAME_FIELDS));
   if (firstString(input, LAST_FRAME_FIELDS) && !hasFrame) return 'end_image_url needs a start image (start_image_url or image_url)';
   const aspectRatio = aspectRatioOf(input);
@@ -315,9 +329,9 @@ export function runwareRequestProblem(model: RunwareVideoModel, input: Record<st
   if (aspectRatio && !Object.hasOwn(sizes, aspectRatio)) {
     return `aspect_ratio must be one of auto, ${Object.keys(sizes).join(', ')} at ${resolution}`;
   }
-  if (model.family === 'seedance') return seedanceProblem(model, input, resolution, aspectRatio, hasFrame);
-  return klingElementProblem(klingElements(input), hasFrame) ?? klingShotProblem(input, duration)
-    ?? (present(input.shot_type) && !['customize', 'intelligent'].includes(String(input.shot_type)) ? 'shot_type must be customize or intelligent' : null);
+  if (model.family === 'seedance') return seedanceProblem(model, input, references, resolution, aspectRatio, hasFrame);
+  return klingElementProblem(elements, hasFrame) ?? klingShotProblem(input, duration)
+    ?? (isOption(input.shot_type, ['customize', 'intelligent']) ? null : 'shot_type must be customize or intelligent');
 }
 
 /** Kling's part of a task: sizes, elements, shots and sound under `providerSettings.klingai`. */
@@ -333,7 +347,7 @@ function klingTask(model: RunwareVideoModel, input: Record<string, unknown>): Re
     return { id, description: `Element ${index + 1}`, frontalImage: element.frontal_image_url, ...(images.length > 0 ? { images } : {}) };
   });
   const shots = Array.isArray(input.multi_prompt)
-    ? (input.multi_prompt as KlingShot[]).map(shot => ({ prompt: klingPrompt(String(shot.prompt)), duration: durationSeconds(shot.duration) }))
+    ? (input.multi_prompt as KlingShot[]).map(shot => ({ prompt: klingPrompt(shot.prompt as string), duration: durationSeconds(shot.duration) }))
     : [];
   const inputs = {
     ...(frameImages.length > 0 ? { frameImages } : {}),
@@ -400,7 +414,7 @@ export function runwareTask(air: string, model: RunwareVideoModel, input: Record
     model: air,
     deliveryMethod: 'async',
     includeCost: true,
-    ...(String(input.bitrate_mode) === 'high' ? { outputQuality: 99 } : {}),
+    ...(input.bitrate_mode === 'high' ? { outputQuality: 99 } : {}),
     ...(model.family === 'kling' ? klingTask(model, input) : seedanceTask(model, input)),
   };
 }

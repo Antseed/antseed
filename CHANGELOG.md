@@ -8,6 +8,8 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Video sellers (`@antseed/provider-fal-video`, `@antseed/provider-alibaba-video`): a finished video is downloaded without following a redirect, as `@antseed/provider-venice-video` already did, so a result link can't point the seller's fetch anywhere else.
+
 - Node: chain configs carry `multicall3Address` (set for Base and Base Sepolia), and `@antseed/node/payments` exports the `MULTICALL3_AGGREGATE3` ABI fragment beside `MULTICALL3_ADDRESS`.
 - ANTS dashboard: far fewer RPC requests per page. Single contract reads issued together are sent as one Multicall3 call on chains whose config names one (`multicall3Address`; `null` turns it off) (a failed aggregate falls back to single calls), and the Stake page takes pool stake eligibility from Antscan's `/api/staking/eligibility` instead of reading every seller agent's owner and registration; agents Antscan does not cover, and every transaction, are still checked on chain. The Stake page also starts its Antscan reads together instead of one after another, and reads both epochs of every pool in one query.
 - ANTS dashboard: the Stake and Positions pages no longer fail now and then with "Antscan live position status is stale or incomplete". Live position status is accepted up to 30 seconds old (Antscan's 15-second cache plus the time to read a wallet's pages) instead of 15.
@@ -16,7 +18,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- New provider plugin `runware-video` (`@antseed/provider-runware-video`): sells Runware's Seedance 2.0, Seedance 2.0 Fast, Seedance 2.5 and Kling 3.0 video models over the `fal-video` protocol with fal's request fields: resolutions up to 4K, aspect ratios, frames, reference images, videos and audio, video editing and extension, draft previews, Kling elements and multi-shot prompts, and audio, with media as public https URLs or inline. The plugin keeps no state and stores no buyer media upstream (inline media goes inside the task), a job is reported failed from 60 minutes after it was accepted, and a free balance check stops advertising when the Runware account runs low.
+- New provider plugin `runware-video` (`@antseed/provider-runware-video`): sells Runware's Seedance 2.0, Seedance 2.0 Fast, Seedance 2.5 and Kling 3.0 video models over the `fal-video` protocol with fal's request fields: resolutions up to 4K, aspect ratios, frames, reference images, videos and audio, video editing and extension (Seedance 2.5), draft previews, Kling elements and multi-shot prompts, and audio, with media as public https URLs or inline. The plugin keeps no state and stores no buyer media upstream (inline media goes inside the task), a job is reported failed from 60 minutes after it was accepted, and a free balance check stops advertising when the Runware account runs low.
 - Gateway: `GET /v1/models/<id>` returns one model, with its providers and prices, like the buyer does. A key limited to certain models gets `404 model_not_found` for any other model.
 - Docs: buyer configuration explains how to run a long-lived buyer on Linux or in a container, with the glibc memory settings and how to keep plugin packages fixed.
 
@@ -26,7 +28,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- `antseed seller setup` asks again until each service of a plugin that needs unit pricing (`fal-video`, `fal-image`, `venice-video`, `alibaba-video`, `runware-video`) has pricing for that plugin's protocol, and `antseed config seller add-service`, `config set`, and the seller dashboard and `antseed seller settings` (adding a model or turning one on) refuse a change that leaves such a service without it, instead of saving a config the seller then refuses to start with.
+- `antseed seller setup` asks again until each service of a plugin that needs unit pricing (`fal-video`, `fal-image`, `venice-video`, `alibaba-video`, `runware-video`) has pricing for that plugin's protocol, and `antseed config seller add-service`, `config set`, and the seller dashboard and `antseed seller settings` (adding a model or turning one on) refuse a change that leaves such a service without it, instead of saving a config the seller then refuses to start with. Pricing in the seller's `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` counts for a provider whose services have none of their own, as at start, and the dashboard's Add model form leaves out providers whose plugin needs unit pricing.
 
 ## 2026-11-28 — CLI 0.1.267, Node 0.2.196, Desktop 0.2.101
 

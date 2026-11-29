@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { jobRequestId, parseJobRequestId, runwareErrorReason } from './api.js';
+import { classifyRunwarePoll, jobRequestId, parseJobRequestId, runwareErrorReason } from './api.js';
 
 const TASK = '0b8f9c3e-6a52-4c1f-9d55-2f0f6c1b7a10';
 
@@ -21,5 +21,30 @@ describe('runwareErrorReason', () => {
     expect(runwareErrorReason({ code: 'invalidDuration', message: 'Invalid value for duration.' })).toBe('Invalid value for duration.');
     expect(runwareErrorReason({ code: 'timeoutProvider' })).toBe('timeoutProvider');
     expect(runwareErrorReason(undefined)).toBeUndefined();
+  });
+});
+
+describe('classifyRunwarePoll', () => {
+  const entry = (status: string, extra: object = {}) => ({ data: [{ taskType: 'videoInference', taskUUID: TASK, status, ...extra }] });
+
+  it('reads where the job stands', () => {
+    expect(classifyRunwarePoll(200, { data: [] }, TASK)).toEqual({ state: 'queued' });
+    expect(classifyRunwarePoll(200, entry('processing'), TASK)).toEqual({ state: 'processing' });
+    expect(classifyRunwarePoll(200, entry('success', { videoURL: 'https://vm.example/v.mp4' }), TASK)).toEqual({ state: 'succeeded', videoURL: 'https://vm.example/v.mp4' });
+    expect(classifyRunwarePoll(200, entry('success', { videoURL: 'http://vm.example/v.mp4' }), TASK)).toEqual({ state: 'succeeded' });
+    expect(classifyRunwarePoll(200, entry('mystery'), TASK)).toEqual({ state: 'unavailable' });
+  });
+
+  it('ends a job only on an error that names it with a code', () => {
+    expect(classifyRunwarePoll(400, { errors: [{ code: 'taskNotFound', taskUUID: TASK }] }, TASK)).toEqual({ state: 'failed', reason: 'Runware no longer has this job' });
+    expect(classifyRunwarePoll(200, { data: [], errors: [{ code: 'timeoutProvider', message: 'The provider timed out.', taskUUID: TASK }] }, TASK))
+      .toEqual({ state: 'failed', reason: 'The provider timed out.' });
+    for (const code of ['', '   ', undefined, 42]) {
+      expect(classifyRunwarePoll(200, { data: [], errors: [{ code, taskUUID: TASK }] }, TASK)).toEqual({ state: 'unavailable' });
+    }
+    expect(classifyRunwarePoll(400, { errors: [{ code: 'insufficientCredits', taskUUID: TASK }] }, TASK)).toEqual({ state: 'unavailable' });
+    for (const status of [401, 403, 429, 503]) {
+      expect(classifyRunwarePoll(status, { errors: [{ code: 'timeoutProvider', taskUUID: TASK }] }, TASK)).toEqual({ state: 'unavailable' });
+    }
   });
 });

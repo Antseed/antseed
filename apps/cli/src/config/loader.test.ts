@@ -1476,6 +1476,13 @@ test('an edit is refused when it leaves a service of a unit-priced plugin withou
   const respelled = structuredClone(edited);
   respelled.runware!.plugin = '@antseed/provider-runware-video';
   assert.doesNotThrow(() => assertNoNewSellerPriceProblems(edited, respelled));
+  // Without inline prices the plugin starts with the environment's map, as seller start passes it; inline prices replace that map.
+  const envPriced = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ wan: { 'fal-video': perSecond }, kling: { 'fal-video': perSecond } }) };
+  assert.deepEqual(sellerUnitPricingProblems({ alibaba: edited.alibaba! }, envPriced), []);
+  assert.deepEqual(sellerUnitPricingProblems({ runware: edited.runware! }, envPriced), [
+    'runware/kling needs unit pricing for the fal-video protocol, or the seller refuses to start',
+  ]);
+  assert.deepEqual(sellerUnitPricingProblems({ alibaba: edited.alibaba! }, { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: '{not json' }).length, 1);
   // A disabled service is dropped before start, so turning it on is the edit that adds the problem.
   const enabled = structuredClone(edited);
   delete enabled.alibaba!.services.happyhorse!.enabled;

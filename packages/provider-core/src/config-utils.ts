@@ -113,6 +113,13 @@ function normalizeUnitBillingModel(raw: Record<string, unknown>, field: string):
   return { version: 1, components };
 }
 
+/** A media plugin's `ANTSEED_MAX_CONCURRENCY`: how many requests it serves at once, 10 unless set. */
+export function parseMaxConcurrency(config: Record<string, string | undefined>): number {
+  const maxConcurrency = Number(config['ANTSEED_MAX_CONCURRENCY'] ?? 10);
+  if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('ANTSEED_MAX_CONCURRENCY must be a positive integer');
+  return maxConcurrency;
+}
+
 /**
  * Unit pricing for services that cannot be served without it (the media plugins): parsed like
  * {@link parseServiceUnitBillingModelsJson}, and every service must have a model for `protocol`.

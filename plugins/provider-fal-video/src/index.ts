@@ -10,6 +10,7 @@ import {
   isFalEndpointId,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
+  parseMaxConcurrency,
   parseRequiredUnitPricing,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
@@ -24,6 +25,7 @@ import {
   videoSubmitTimeoutMs,
   videoProviderBaseUrl,
   videoProviderServices,
+  fetchVideoFile,
 } from '@antseed/provider-core';
 
 export const FAL_DEFAULT_BASE_URL = 'https://queue.fal.run';
@@ -334,8 +336,7 @@ const plugin: AntseedProviderPlugin = {
     const invalid = services.find(service => !isFalEndpointId(endpointOf(service)));
     if (invalid) throw new Error(`Invalid fal endpoint ID: ${endpointOf(invalid)}`);
     const serviceUnitBillingModels = parseRequiredUnitPricing(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'], services, PROTOCOL);
-    const maxConcurrency = Number(config['ANTSEED_MAX_CONCURRENCY'] ?? 10);
-    if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('ANTSEED_MAX_CONCURRENCY must be a positive integer');
+    const maxConcurrency = parseMaxConcurrency(config);
     const maxDownloads = parseMaxVideoDownloads(config);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Key ${apiKey}`;
@@ -573,7 +574,7 @@ const plugin: AntseedProviderPlugin = {
             return error(request, 502, 'video_download_unavailable', 'fal result has no video');
           }
           // fal media URLs are public; never send the seller key to them.
-          return new VideoFile(await fetch(video.url, { headers: { 'accept-encoding': 'identity' }, signal }));
+          return new VideoFile(await fetchVideoFile(video.url, signal));
         });
       },
     };

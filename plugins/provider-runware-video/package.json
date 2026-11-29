@@ -19,7 +19,7 @@
     "@antseed/provider-core": "workspace:*"
   },
   "peerDependencies": {
-    "@antseed/node": ">=0.1.0"
+    "@antseed/node": ">=0.2.196"
   },
   "devDependencies": {
     "@antseed/node": "workspace:*",

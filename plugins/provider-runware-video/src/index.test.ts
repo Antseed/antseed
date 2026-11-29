@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider, ProviderStreamCallbacks, SerializedHttpRequest } from '@antseed/node';
-import { JOB_DEADLINE_MS, jobRequestId } from './api.js';
+import { CREATE_BUDGET_MS, createSubmitTimeoutMs, JOB_DEADLINE_MS, jobRequestId } from './api.js';
 import plugin, { RUNWARE_DEFAULT_BASE_URL } from './index.js';
 import { RUNWARE_VIDEO_MODELS, runwareRequestProblem, runwareTask, supportedParameters } from './translate.js';
 
@@ -186,6 +186,14 @@ describe('runwareRequestProblem', () => {
     expect(runwareTask('bytedance:seedance@2.0', SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '720p', seed: 7 }, 'u')).not.toHaveProperty('seed');
     expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, seed: 7 })).toBeNull();
     expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, seed: 7 }, 'u')).not.toHaveProperty('seed');
+  });
+
+  it('refuses option fields that are not text, rather than read an array or object as its text', () => {
+    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, shot_type: ['intelligent'] })).toBe('shot_type must be customize or intelligent');
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, output_format: ['mp4'] })).toBe('output_format must be mp4');
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, codec: { toString: null } })).toBe('codec must be auto or H264');
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, bitrate_mode: ['high'] })).toBe('bitrate_mode must be standard or high');
+    expect(provider().checkRequest?.(create({ model: SERVICE, prompt: 'x', duration: 5, resolution: '720p', codec: { toString: null } }))).toMatchObject({ statusCode: 422 });
   });
 
   it('refuses a media list with an entry it would not send, since billing counts the list as given', () => {
@@ -455,6 +463,27 @@ describe('create', () => {
     expect(looks).toBe(2);
   });
 
+  it('looks a lost create up only within the create\'s budget, so a job found still reaches the buyer in time', async () => {
+    vi.useFakeTimers();
+    let looks = 0;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (JSON.parse(init!.body as string)[0].taskType !== 'videoInference') {
+        looks += 1;
+        return knowsTask(false)(init);
+      }
+      // A large create whose answer is lost almost at the end of the budget.
+      vi.setSystemTime(Date.now() + CREATE_BUDGET_MS - 1_000);
+      return timedOut();
+    }));
+    expect((await withoutWaiting(provider().handleRequest(create()))).statusCode).toBe(504);
+    expect(looks).toBe(1);
+  });
+
+  it('caps the submit time of a large create so its lookups still fit the budget', () => {
+    expect(createSubmitTimeoutMs(64 * 1024 * 1024)).toBeLessThanOrEqual(CREATE_BUDGET_MS - 19_000);
+    expect(createSubmitTimeoutMs(1_000)).toBe(61_000);
+  });
+
   it.each([
     ['an explicit refusal', () => runware({ data: [], errors: [{ code: 'invalidDuration', message: 'Invalid value for duration.' }] }, 400)],
     ['a rejected key', () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 401)],
@@ -612,6 +641,29 @@ describe('retrieve', () => {
     expect(fetchMock.mock.calls[0]![1]?.headers).toMatchObject({ authorization: 'Bearer seller-secret' });
     expect(fetchMock.mock.calls[1]![0]).toBe('https://vm.example/video.mp4');
     expect(JSON.stringify(fetchMock.mock.calls[1]![1]?.headers)).not.toContain('seller-secret');
+    // A redirect could send the seller anywhere, plain HTTP included.
+    expect(fetchMock.mock.calls[1]![1]?.redirect).toBe('error');
+  });
+
+  it('keeps a job open past its deadline while a retrieve admitted before it is still delivering the video', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const acceptedAt = Date.now() - JOB_DEADLINE_MS + 60_000;
+    const retrieveJob = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(TASK, acceptedAt) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
+    let finish!: () => void;
+    const video = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array(4)); finish = () => controller.close(); } });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] })
+      : new Response(video, { status: 200, headers: { 'content-type': 'video/mp4' } })));
+    const p = provider();
+    let started = false;
+    const first = stream(p, retrieveJob(), { onResponseStart() { started = true; } });
+    await vi.waitFor(() => expect(started).toBe(true));
+    // The deadline passes while the video is still on its way.
+    vi.spyOn(Date, 'now').mockReturnValue(acceptedAt + JOB_DEADLINE_MS + 1);
+    expect(parse((await stream(p, retrieveJob())).body)).toEqual({ status: 'IN_PROGRESS' });
+    finish();
+    await first;
+    expect(parse((await stream(p, retrieveJob())).body)).toMatchObject({ status: 'FAILED' });
   });
 
   it.each([404, 410])('keeps the job open when the result link answers %i, so the buyer polls for a fresh one', async (status) => {

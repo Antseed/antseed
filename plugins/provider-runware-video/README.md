@@ -5,7 +5,7 @@ Relays video generation requests to Runware's Seedance and Kling models through 
 ## Configuration
 
 ```bash
-export RUNWARE_VIDEO_API_KEY=<seller-runware-key>
+export RUNWARE_VIDEO_API_KEY='replace-with-your-runware-key'
 antseed config seller add-provider runware --plugin runware-video
 ```
 
@@ -54,8 +54,9 @@ Images, videos and audio can be public https URLs or inline `data:` URLs. Inline
 | `prompt` | `positivePrompt` |
 | `start_image_url`, `image_url` / `end_image_url` | first / last of `inputs.frameImages` |
 | `image_urls`, `reference_image_urls` | `inputs.referenceImages` |
-| `video_urls`, `reference_video_urls` | `inputs.referenceVideos`; with `task: editing` or `extension`, the one source in `inputs.video` and `settings.operation` |
+| `video_urls`, `reference_video_urls` | `inputs.referenceVideos`; with `task: editing` or `extension` (Seedance 2.5 only), the one source in `inputs.video` and `settings.operation` |
 | `audio_urls`, `reference_audio_urls` | `inputs.referenceAudios` |
+| `task` | `editing` or `extension` of one source video, on Seedance 2.5 only; `reference` and `auto` send the videos as references |
 | `duration` | `duration` (`auto` for an edit, whose length follows its source; for an extension, the length added) |
 | `resolution`, `aspect_ratio` | `width` and `height` from the model's size table (16:9 for `auto`), or `resolution` beside a start image or a source video |
 | `generate_audio`, `audio` | `settings.audio` (Runware's default is on, like fal's) |

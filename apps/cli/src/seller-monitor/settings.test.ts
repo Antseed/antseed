@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { applySellerSettingsPatch, readSellerAlertSettings, readSellerSettings, resetSellerConfigOverrides, resolveSellerConfigPath, updateSellerAlerts, updateSellerSettings } from './settings.js'
+import { applySellerSettingsPatch, readSellerAlertSettings, unitBilledProvider, readSellerSettings, resetSellerConfigOverrides, resolveSellerConfigPath, updateSellerAlerts, updateSellerSettings } from './settings.js'
 import { loadSellerConfig } from '../config/overrides.js'
 
 test('a read-only config (a ConfigMap mount) saves settings as overrides in the data dir, and reset drops them', async (t) => {
@@ -298,4 +298,25 @@ test('the dashboard neither adds nor turns on a model without the unit pricing i
   const noSeller: Record<string, unknown> = { identity: {} }
   applySellerSettingsPatch(noSeller, { displayName: 'Example Seller' })
   assert.equal(noSeller.seller, undefined)
+})
+
+test('a provider whose plugin needs unit pricing counts as unit-billed before its first model, so Add model leaves it out', () => {
+  assert.equal(unitBilledProvider({ plugin: 'runware-video', services: {} }), true)
+  assert.equal(unitBilledProvider({ plugin: 'openai', services: { chat: {} } }), false)
+  assert.equal(unitBilledProvider({ plugin: 'my-plugin', services: { image: { unitBillingModels: {} } } }), true)
+})
+
+test('the dashboard turns on a model priced through the seller\'s environment', () => {
+  const previous = process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']
+  process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = JSON.stringify({ kling: { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] } } })
+  try {
+    const raw = { seller: { providers: {
+      runware: { plugin: 'runware-video', services: { kling: { enabled: false } } },
+      openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+    } } }
+    assert.doesNotThrow(() => applySellerSettingsPatch(raw, { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }))
+  } finally {
+    if (previous === undefined) delete process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']
+    else process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = previous
+  }
 })

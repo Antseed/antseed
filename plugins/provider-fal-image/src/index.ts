@@ -13,6 +13,7 @@ import {
   parseCsv,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
+  parseMaxConcurrency,
   parseRequiredUnitPricing,
   readFalAccount,
   readFalModelStatuses,
@@ -301,8 +302,7 @@ const plugin: AntseedProviderPlugin = {
       editEndpoints.set(advertised, endpoint);
     }
 
-    const maxConcurrency = Number(config['ANTSEED_MAX_CONCURRENCY'] ?? 10);
-    if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('ANTSEED_MAX_CONCURRENCY must be a positive integer');
+    const maxConcurrency = parseMaxConcurrency(config);
     const minBalanceUsd = Number(config['FAL_IMAGE_MIN_BALANCE_USD'] ?? 0);
     if (!Number.isFinite(minBalanceUsd) || minBalanceUsd < 0) throw new Error('FAL_IMAGE_MIN_BALANCE_USD must be a non-negative number');
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);

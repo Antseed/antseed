@@ -190,7 +190,7 @@ function settingsView(raw: JsonObject, config: AntseedConfig, configPath: string
     providers: Object.entries(seller.providers ?? {}).map(([name, entry]) => ({
       name,
       plugin: entry.plugin,
-      unitBilled: Object.values(entry.services ?? {}).some((service) => unitComponentsOf(service.unitBillingModels).length > 0),
+      unitBilled: unitBilledProvider(entry),
       singleService: singleServicePlugin(entry.plugin),
       services: Object.keys(entry.services ?? {}).length,
     })),
@@ -253,6 +253,21 @@ function child(parent: JsonObject, key: string): JsonObject {
 }
 
 /**
+ * Whether a provider bills per image or video: its plugin needs unit pricing, or a model of it has unit prices. The
+ * dashboard adds no token-priced model to one, and its Add model form leaves it out.
+ */
+export function unitBilledProvider(entry: { plugin?: unknown; services?: Record<string, { unitBillingModels?: unknown }> }): boolean {
+  return (typeof entry.plugin === 'string' && requiredUnitBillingProtocol(entry.plugin.trim()) !== undefined)
+    || Object.values(entry.services ?? {}).some((service) => service.unitBillingModels !== undefined)
+}
+
+/** The providers the seller starts: those `startedProviders` names that the config has, or all of them when it names none. */
+function startedProvidersOf<T>(providers: Record<string, T>, startedProviders: readonly string[] | null): Record<string, T> {
+  const started = startedProviders?.filter((name) => Object.hasOwn(providers, name)) ?? []
+  return started.length > 0 ? Object.fromEntries(started.map((name) => [name, providers[name]!])) : providers
+}
+
+/**
  * Applies the patch to the raw config in place; only the fields it names change. Returns the changed field names.
  * `startedProviders`: the providers the seller runs with (`--provider`), when known; a model must stay on among them.
  */
@@ -267,9 +282,7 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
   // parse, before the edit (409) and after it (400), so undefined here only defers to that refusal.
   const effectiveProviders = () => {
     try {
-      const providers = configFromObject(structuredClone(raw)).seller.providers
-      const started = startedProviders?.filter((name) => Object.hasOwn(providers, name)) ?? []
-      return started.length > 0 ? Object.fromEntries(started.map((name) => [name, providers[name]!])) : providers
+      return startedProvidersOf(configFromObject(structuredClone(raw)).seller.providers, startedProviders)
     } catch {
       return undefined
     }
@@ -454,9 +467,7 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
       const services = (provider.services ??= {})
       if (Object.hasOwn(services, id)) bad(`addServices: ${id} is already offered under ${String(item.provider)}`)
       const plugin = (provider as { plugin?: unknown }).plugin
-      const unitPriced = (typeof plugin === 'string' && requiredUnitBillingProtocol(plugin.trim()) !== undefined)
-        || Object.values(services).some((service) => service.unitBillingModels !== undefined)
-      if (unitPriced) bad(`addServices: ${String(item.provider)} bills per image or video; add its models in the config file, with their capabilities and unit prices`)
+      if (unitBilledProvider({ plugin, services })) bad(`addServices: ${String(item.provider)} bills per image or video; add its models in the config file, with their capabilities and unit prices`)
       if (singleServicePlugin(plugin)) bad(`addServices: ${String(item.provider)} is a routing provider that offers exactly one service`)
       const added: JsonObject = {}
       if (item.upstreamModel !== undefined && item.upstreamModel !== null && item.upstreamModel !== '') {
@@ -483,10 +494,10 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
   if (fields.includes('services')) {
     // The seller does not start without a model to offer, and with it goes this dashboard: one stays on.
     const providers = (seller().providers ?? {}) as Record<string, { services?: Record<string, JsonObject> }>
-    const started = startedProviders?.filter((name) => Object.hasOwn(providers, name)) ?? []
-    const counted = started.length > 0 ? started.map((name) => providers[name]!) : Object.values(providers)
-    const offered = counted.some((provider) => Object.values(provider.services ?? {}).some((service) => service.enabled !== false))
-    if (!offered) bad(`At least one model must stay offered${started.length > 0 ? ` by the providers this seller starts (${started.join(', ')})` : ''}: the seller does not start without one (and this dashboard with it)`)
+    const counted = startedProvidersOf(providers, startedProviders)
+    const offered = Object.values(counted).some((provider) => Object.values(provider.services ?? {}).some((service) => service.enabled !== false))
+    const named = counted === providers ? '' : ` by the providers this seller starts (${Object.keys(counted).join(', ')})`
+    if (!offered) bad(`At least one model must stay offered${named}: the seller does not start without one (and this dashboard with it)`)
   }
   // Checked once on the whole edit, as the CLI's config commands do: a model turned on without the unit pricing its plugin needs.
   const providersAfter = providersBefore && effectiveProviders()

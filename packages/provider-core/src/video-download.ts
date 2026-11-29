@@ -40,6 +40,14 @@ export function videoJsonResponse(request: SerializedHttpRequest, statusCode: nu
   };
 }
 
+/**
+ * Fetches a finished video from the link an upstream returned: without the seller key, unencoded so its bytes can be
+ * checked, and without following a redirect, which could point the seller anywhere.
+ */
+export function fetchVideoFile(url: string, signal: AbortSignal): Promise<Response> {
+  return fetch(url, { headers: { 'accept-encoding': 'identity' }, redirect: 'error', signal });
+}
+
 /** An upstream's JSON object answer, or null when it is too large, not JSON, or not an object. */
 export async function readVideoJson(response: Response): Promise<Record<string, unknown> | null> {
   const body = Buffer.from(await response.arrayBuffer());

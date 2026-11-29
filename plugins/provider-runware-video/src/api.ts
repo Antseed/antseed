@@ -1,4 +1,6 @@
-/* Reading Runware's task API answers, and the job IDs this plugin hands buyers. */
+import { videoSubmitTimeoutMs } from '@antseed/provider-core';
+
+/* Reading Runware's task API answers, the job IDs this plugin hands buyers, and how long a create may take. */
 
 export interface RunwareError {
   code?: unknown;
@@ -43,4 +45,58 @@ export function parseJobRequestId(requestId: string): { taskUUID: string; accept
   if (!TASK_UUID.test(taskUUID) || !/^-[0-9a-z]{1,11}$/.test(stamp)) return null;
   const acceptedAt = parseInt(stamp.slice(1), 36);
   return Number.isSafeInteger(acceptedAt) ? { taskUUID, acceptedAt } : null;
+}
+
+/** Codes that describe the seller's account, not the job: the job may still finish once the seller fixes them. */
+export const ACCOUNT_ERROR_CODES = new Set(['insufficientCredits', 'invalidApiKey']);
+
+/** Where a job stands by one `getResponse` answer. `unavailable` (temporary, account or unreadable) leaves it open. */
+export type RunwarePoll =
+  | { state: 'unavailable' }
+  | { state: 'failed'; reason: string }
+  | { state: 'queued' }
+  | { state: 'processing' }
+  | { state: 'succeeded'; videoURL?: string };
+
+/**
+ * What a `getResponse` answer says about one task. Only an error that names the task with a code ends the job: FAILED
+ * releases its payment channel, so a temporary, account or unreadable answer must leave it open.
+ */
+export function classifyRunwarePoll(status: number, body: Record<string, unknown> | null, taskUUID: string): RunwarePoll {
+  const errors = runwareErrors(body);
+  const failure = errors.find(entry => entry.taskUUID === taskUUID && typeof entry.code === 'string' && entry.code.trim() !== '' && !ACCOUNT_ERROR_CODES.has(entry.code));
+  const rawData = body?.data;
+  if (status === 401 || status === 403 || status === 429 || status >= 500
+    || (!failure && (errors.length > 0 || !Array.isArray(rawData) || rawData.some(entry => typeof entry !== 'object' || entry === null)))) {
+    return { state: 'unavailable' };
+  }
+  if (failure) {
+    const reason = /not.?found/i.test(failure.code as string) ? 'Runware no longer has this job' : runwareErrorReason(failure) ?? 'Runware reports the job failed';
+    return { state: 'failed', reason };
+  }
+  const entries = runwareData(body);
+  const result = entries.find(entry => entry.taskUUID === taskUUID);
+  // Only a well-formed answer says where the job is: no entries yet, or this task's entry with its status.
+  if (status < 200 || status >= 300 || (entries.length > 0 && typeof result?.status !== 'string')) return { state: 'unavailable' };
+  if (!result) return { state: 'queued' };
+  if (result.status === 'processing') return { state: 'processing' };
+  if (result.status !== 'success') return { state: 'unavailable' };
+  return { state: 'succeeded', ...(typeof result.videoURL === 'string' && result.videoURL.startsWith('https://') ? { videoURL: result.videoURL } : {}) };
+}
+
+/** How often, how far apart and how long a create with a lost answer is looked up: Runware may still be registering the task. */
+export const TASK_LOOKUP_ATTEMPTS = 3;
+export const TASK_LOOKUP_DELAY_MS = 2_000;
+export const TASK_LOOKUP_TIMEOUT_MS = 5_000;
+const TASK_LOOKUP_RESERVE_MS = TASK_LOOKUP_ATTEMPTS * TASK_LOOKUP_TIMEOUT_MS + (TASK_LOOKUP_ATTEMPTS - 1) * TASK_LOOKUP_DELAY_MS;
+
+/**
+ * A create's whole time with Runware, its submit and any lookups. The buyer waits 5 minutes for the answer, and the
+ * upload to the seller takes part of that, so a job Runware took must be handed back well within it.
+ */
+export const CREATE_BUDGET_MS = 4 * 60_000;
+
+/** Time allowed to send a create of `bodyBytes`, leaving room in the create's budget to look it up. */
+export function createSubmitTimeoutMs(bodyBytes: number): number {
+  return Math.min(videoSubmitTimeoutMs(bodyBytes), CREATE_BUDGET_MS - TASK_LOOKUP_RESERVE_MS);
 }
