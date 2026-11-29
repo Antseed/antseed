@@ -7,6 +7,7 @@
  */
 
 import { fetchDisplaySnapshot, type DisplaySnapshot } from './display-snapshot.js';
+import type { StakeEligibility } from './stake-eligibility.js';
 import { fetchRewardPositions, type RewardPositions } from './position-feed.js';
 
 const FETCH_TIMEOUT_MS = 8_000;
@@ -16,6 +17,8 @@ const CACHE_TTL_MS = 15_000;
 /** Verdicts change at most once per audit round; one read covers every provider. */
 export const VERIFICATIONS_TTL_MS = 3 * 60_000;
 const VERIFICATIONS_RETRY_MS = 60_000;
+/** Antscan re-reads eligibility every 5 minutes; a failed read (an Antscan without the endpoint) is retried after a minute. */
+const ELIGIBILITY_TTL_MS = 60_000;
 
 export interface IndexedStakingEpoch {
   snapshotBlock?: number;
@@ -133,8 +136,12 @@ export interface IndexedVerificationProvider { agentId: number; sameCount: numbe
 /** Every provider's model-verification verdicts, keyed by agent id; `baseUrl` is the explorer they link to. */
 export interface IndexedVerifications { baseUrl: string; providers: Map<number, IndexedVerificationProvider>; }
 
+/** Whether the pools contract accepts stake for each agent, as Antscan last read it (`readAt`, ms). */
+export interface IndexedStakeEligibility { readAt: number; agents: Map<number, StakeEligibility>; }
+
 export interface Indexer {
   verifications?(): Promise<IndexedVerifications>;
+  stakeEligibility?(): Promise<IndexedStakeEligibility>;
   rewardPositions?(owner: string, outstanding?: boolean): Promise<RewardPositions>;
   displaySnapshot?(epoch: number): Promise<DisplaySnapshot>;
   invalidate?(): void;
@@ -291,6 +298,17 @@ export function parseVerifications(raw: unknown, baseUrl: string): IndexedVerifi
   return { baseUrl, providers };
 }
 
+function parseStakeEligibility(raw: { readAt?: unknown; agents?: unknown }): IndexedStakeEligibility {
+  if (!Array.isArray(raw.agents)) throw new SyntaxError('Explorer stake eligibility response has no agents.');
+  const agents = new Map<number, StakeEligibility>();
+  for (const row of raw.agents as Array<Record<string, unknown>>) {
+    const agentId = num(row['agentId']);
+    if (!Number.isSafeInteger(agentId) || agentId <= 0 || typeof row['stakeable'] !== 'boolean') continue;
+    agents.set(agentId, { owner: lower(row['owner']), stakeable: row['stakeable'] });
+  }
+  return { readAt: num(raw.readAt), agents };
+}
+
 export class AntscanIndexer implements Indexer {
   readonly baseUrl: string;
   private readonly cache = new Map<string, { at: number; value: Promise<unknown> }>();
@@ -302,6 +320,8 @@ export class AntscanIndexer implements Indexer {
 
   /** Kept apart from `cache` so a wallet refresh does not re-read every provider's verdicts. */
   private verificationsCache: { at: number; value: Promise<IndexedVerifications> } | null = null;
+  /** Kept apart from `cache` too: eligibility is display-only, and transactions check the chain. */
+  private eligibilityCache: { at: number; value: Promise<IndexedStakeEligibility> } | null = null;
 
   invalidate(): void { this.cache.clear(); this.pending.clear(); }
 
@@ -434,6 +454,16 @@ export class AntscanIndexer implements Indexer {
   async stakingEpochs(limit = 8): Promise<IndexedStakingEpoch[]> {
     const raw = await this.get<Record<string, unknown>[]>(`/api/staking/epochs?limit=${limit}`);
     return (raw ?? []).map((row) => toStakingEpoch(row)!);
+  }
+
+  stakeEligibility(): Promise<IndexedStakeEligibility> {
+    const hit = this.eligibilityCache;
+    if (hit && Date.now() - hit.at < ELIGIBILITY_TTL_MS) return hit.value;
+    const value = this.read<{ readAt?: unknown; agents?: unknown }>(`${this.baseUrl}/api/staking/eligibility`).then(parseStakeEligibility);
+    const entry = { at: Date.now(), value };
+    this.eligibilityCache = entry;
+    value.catch(() => { if (this.eligibilityCache === entry) entry.at = Date.now(); });
+    return value;
   }
 
   async sellerEpochs(epochs = 3): Promise<Map<string, IndexedSellerEpoch[]>> {
