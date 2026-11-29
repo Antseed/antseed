@@ -12,7 +12,7 @@ antseed config seller add-provider runware --plugin runware-video
 `add-provider` installs the plugin.
 
 - `RUNWARE_VIDEO_API_KEY`: Runware API key, sent as `Authorization: Bearer <key>`
-- `RUNWARE_VIDEO_BASE_URL`: optional, defaults to `https://api.runware.ai` (the plugin adds `/v1`) It must use https (plain http only for localhost), since the seller key and buyer media go to it.
+- `RUNWARE_VIDEO_BASE_URL`: optional, defaults to `https://api.runware.ai` (the plugin adds `/v1`). It must use https (plain http only for localhost), since the seller key and buyer media go to it.
 - `RUNWARE_VIDEO_MIN_BALANCE_USD`: optional, default `0`. The services stop being advertised when the Runware balance is at or below it
 - `ANTSEED_ALLOWED_SERVICES`: service IDs (64 characters at most)
 - `ANTSEED_SERVICE_ALIAS_MAP_JSON`: service ID to Runware model (AIR) when they differ (`upstreamModel` in the seller config)
