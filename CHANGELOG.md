@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- ANTS dashboard: the Stake and Rewards pages load faster. Pool verdicts come from Antscan's compact `/api/verifications/verdicts` (about 60 KB) instead of the full 8 MB verification view, which remains the fallback for an Antscan without that endpoint. Rewards reads its staker, usage, legacy, locked-pool and operator figures side by side instead of one after another, and stake eligibility checks every pool's owner and registration in one batched read each instead of chunks of 80.
+
 ### Added
 
 - Gateway: `GET /v1/models/<id>` returns one model, with its providers and prices, like the buyer does. A key limited to certain models gets `404 model_not_found` for any other model.
