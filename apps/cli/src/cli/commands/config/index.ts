@@ -56,10 +56,7 @@ export function registerConfigCommand(program: Command): void {
           }
         }
         // Only this key changes in the file (validated, atomic, previous file kept as config.json.bak).
-        let warnings: string[] = [];
-        await patchValidatedConfig(globalOpts.config, (raw) => { warnings = setValidatedConfigValue(raw, key, value); });
-        console.log(chalk.green(`Set ${key} = ${value}`));
-        for (const warning of warnings) console.warn(chalk.yellow(warning));
+        await saveConfigValue(globalOpts.config, key, value);
       } catch (err) {
         console.error(chalk.red(`Error: ${(err as Error).message}`));
         process.exitCode = 1;
@@ -581,10 +578,7 @@ async function setRoleScopedValue(
         return;
       }
     }
-    let warnings: string[] = [];
-    await patchValidatedConfig(globalOpts.config, (raw) => { warnings = setValidatedConfigValue(raw, fullKey, value); });
-    console.log(chalk.green(`Set ${fullKey} = ${value}`));
-    for (const warning of warnings) console.warn(chalk.yellow(warning));
+    await saveConfigValue(globalOpts.config, fullKey, value);
   } catch (err) {
     console.error(chalk.red(`Error: ${(err as Error).message}`));
     process.exitCode = 1;
@@ -596,6 +590,14 @@ async function setRoleScopedValue(
  * config: the loader swaps a malformed value (`maxConcurrentBuyers typo`) for
  * its default, so validating only the loaded file would let it through.
  */
+/** Saves one validated config value (only this key changes in the file) and reports it, with any warnings about it. */
+async function saveConfigValue(configPath: string, key: string, value: string): Promise<void> {
+  let warnings: string[] = [];
+  await patchValidatedConfig(configPath, (raw) => { warnings = setValidatedConfigValue(raw, key, value); });
+  console.log(chalk.green(`Set ${key} = ${value}`));
+  for (const warning of warnings) console.warn(chalk.yellow(warning));
+}
+
 /** Sets a config value after validating the edit; returns warnings about it (see `assertNoNewSellerPriceProblems`). */
 export function setValidatedConfigValue(raw: Record<string, unknown>, key: string, value: string): string[] {
   const effective = configFromObject(structuredClone(raw)) as unknown as Record<string, unknown>;

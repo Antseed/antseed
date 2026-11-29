@@ -56,18 +56,23 @@ export function setupCachedPriceProblem(cached: number, input: number): string |
     : null;
 }
 
+/** A provider's inline unit pricing replaces the environment's whole map at start, so its models can't mix the two. */
+const MIXED_UNIT_PRICING = 'A provider\'s models are priced all here or all in the seller\'s environment: one model priced here replaces the environment\'s whole map, leaving the others unpriced';
+
 /**
  * The unit pricing a service needs for its plugin, parsed from the wizard's answer, or why the answer can't be used.
+ * `earlier` is where the provider's earlier models took theirs from.
  * A plugin that refuses to start without pricing gets no blank answer; others may leave it out.
  */
 export function setupUnitBillingAnswer(
   pluginName: string,
   answer: string,
-): { models?: NonNullable<SellerServiceConfig['unitBillingModels']>; problem?: string } {
+  earlier?: 'env' | 'inline',
+): { models?: NonNullable<SellerServiceConfig['unitBillingModels']>; fromEnv?: true; problem?: string } {
   const protocol = requiredUnitBillingProtocol(pluginName);
   const text = answer.trim();
   // The seller's environment may price it instead (ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON), as a service manager can set.
-  if (protocol && text.toLowerCase() === 'env') return {};
+  if (protocol && text.toLowerCase() === 'env') return earlier === 'inline' ? { problem: MIXED_UNIT_PRICING } : { fromEnv: true };
   if (!text) {
     return protocol
       ? { problem: `${pluginName} needs unit pricing for the ${protocol} protocol: enter it as JSON, or type env when the seller's environment sets ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` }
@@ -80,6 +85,7 @@ export function setupUnitBillingAnswer(
     return { problem: (err as Error).message };
   }
   if (protocol && !models[protocol]) return { problem: `${pluginName} needs unit pricing for the ${protocol} protocol` };
+  if (protocol && earlier === 'env') return { problem: MIXED_UNIT_PRICING };
   return { models };
 }
 
@@ -258,6 +264,7 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
 
         console.log(chalk.bold('\nAdd your first service:\n'));
         const services: Record<string, SellerServiceConfig> = {};
+        let pricingSource: 'env' | 'inline' | undefined;
         let addMore = true;
         while (addMore) {
           const serviceIdInput = await rl.question('Service ID (e.g., claude-sonnet-4-6, gpt-4o): ');
@@ -284,12 +291,14 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
           for (;;) {
             const answer = setupUnitBillingAnswer(pluginName, await rl.question(unitPriced
               ? `Unit billing models JSON by protocol (required, with a ${unitPriced} model, or env to use the seller's environment): `
-              : 'Unit billing models JSON by protocol (optional): '));
+              : 'Unit billing models JSON by protocol (optional): '), pricingSource);
             if (answer.problem) {
               console.log(chalk.yellow(`  ${answer.problem}`));
               continue;
             }
             unitBillingModels = answer.models;
+            if (answer.fromEnv) pricingSource = 'env';
+            else if (answer.models) pricingSource = 'inline';
             break;
           }
 

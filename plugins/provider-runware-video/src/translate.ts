@@ -2,7 +2,7 @@
    `videoInference` task. Pure: no network, no state. */
 import type { ServiceApiProtocol } from '@antseed/node';
 import { REFERENCE_VIDEO_FIELDS as REFERENCE_VIDEO_FIELDS_BY_PROTOCOL, VIDEO_SOURCE_FIELDS, videoDurationSeconds, videoSourceLengthProblem } from '@antseed/api-adapter';
-import { firstVideoField as firstString, videoUrlList } from '@antseed/provider-core';
+import { videoFrames, videoUrlList } from '@antseed/provider-core';
 
 /** The buyer-facing protocol: Antseed's queue paths and fal's request fields. */
 export const PROTOCOL: ServiceApiProtocol = 'fal-video';
@@ -110,8 +110,6 @@ const SEEDANCE_ONLY_INPUTS = [...SEEDANCE_REFERENCE_NAMES, 'draft', 'task'];
 /** Kling-only inputs, refused by Seedance services. */
 const KLING_ONLY_INPUTS = ['elements', 'multi_prompt', 'shot_type'];
 
-const FIRST_FRAME_FIELDS = ['start_image_url', 'image_url'];
-const LAST_FRAME_FIELDS = ['end_image_url'];
 const DEFAULT_ASPECT_RATIO = '16:9';
 const TASKS = new Set(['reference', 'auto', 'editing', 'extension']);
 const KLING_MAX_ELEMENTS_WITH_FRAME = 3;
@@ -169,13 +167,13 @@ function forwardableMedia(value: string): boolean {
 type SeedanceReferences = ReturnType<typeof seedanceReferences>;
 
 /** Every media input of a create: frames, references and Kling elements' images and videos. */
-function mediaInputs(input: Record<string, unknown>, references: SeedanceReferences, elements: KlingElement[]): string[] {
+function mediaInputs(frameImages: string[], references: SeedanceReferences, elements: KlingElement[]): string[] {
   const elementMedia = elements.flatMap(element => [
     ...(typeof element.frontal_image_url === 'string' ? [element.frontal_image_url] : []),
     ...videoUrlList(element.reference_image_urls),
     ...(typeof element.video_url === 'string' ? [element.video_url] : []),
   ]);
-  return [...frameImagesOf(input), ...references.images, ...references.videos, ...references.audios, ...elementMedia];
+  return [...frameImages, ...references.images, ...references.videos, ...references.audios, ...elementMedia];
 }
 
 /** The requested resolution as spelled (billing prices that spelling), or the model's default. */
@@ -215,11 +213,10 @@ function sourceVideoTask(input: Record<string, unknown>): 'edit' | 'extend' | un
   return task === 'editing' ? 'edit' : task === 'extension' ? 'extend' : undefined;
 }
 
-/** One frame is the first, two are the first and the last. */
+/** One frame is the first, two are the first and the last (a last frame alone is refused before this). */
 function frameImagesOf(input: Record<string, unknown>): string[] {
-  const firstFrame = firstString(input, FIRST_FRAME_FIELDS);
-  const lastFrame = firstString(input, LAST_FRAME_FIELDS);
-  return firstFrame ? [firstFrame, ...(lastFrame ? [lastFrame] : [])] : [];
+  const { first, last } = videoFrames(input);
+  return first ? [first, ...(last ? [last] : [])] : [];
 }
 
 interface KlingElement { frontal_image_url?: unknown; reference_image_urls?: unknown; video_url?: unknown }
@@ -327,15 +324,17 @@ export function runwareRequestProblem(model: RunwareVideoModel, input: Record<st
   }
   const references = seedanceReferences(input);
   const elements = klingElements(input);
-  if (!mediaInputs(input, references, elements).every(forwardableMedia)) return 'send media as public https URLs or inline data: URLs';
-  const hasFrame = Boolean(firstString(input, FIRST_FRAME_FIELDS));
-  if (firstString(input, LAST_FRAME_FIELDS) && !hasFrame) return 'end_image_url needs a start image (start_image_url or image_url)';
+  const frames = videoFrames(input);
+  const hasFrame = Boolean(frames.first);
+  if (frames.last && !hasFrame) return 'end_image_url needs a start image (start_image_url or image_url)';
+  if (!mediaInputs(frameImagesOf(input), references, elements).every(forwardableMedia)) return 'send media as public https URLs or inline data: URLs';
   const aspectRatio = aspectRatioOf(input);
-  // Without a size beside a start image, the video keeps the image's ratio, so a requested ratio (which billing prices) would not hold.
-  if (hasFrame && aspectRatio && !model.sizeWithFrames) return 'aspect_ratio must be auto with a start image: the video keeps the image\'s ratio';
-  if (aspectRatio && !Object.hasOwn(sizes, aspectRatio)) {
+  // Any ratio sent but `auto` must be one the model sizes, an empty one included: an unknown ratio would leave the task without a size.
+  if (present(input.aspect_ratio) && input.aspect_ratio !== 'auto' && (aspectRatio === undefined || !Object.hasOwn(sizes, aspectRatio))) {
     return `aspect_ratio must be one of auto, ${Object.keys(sizes).join(', ')} at ${resolution}`;
   }
+  // Without a size beside a start image, the video keeps the image's ratio, so a requested ratio (which billing prices) would not hold.
+  if (hasFrame && aspectRatio && !model.sizeWithFrames) return 'aspect_ratio must be auto with a start image: the video keeps the image\'s ratio';
   if (model.family === 'seedance') return seedanceProblem(model, input, references, resolution, aspectRatio, hasFrame);
   return klingElementProblem(elements, hasFrame) ?? klingShotProblem(input, duration)
     ?? (isOption(input.shot_type, ['customize', 'intelligent']) ? null : 'shot_type must be customize or intelligent');

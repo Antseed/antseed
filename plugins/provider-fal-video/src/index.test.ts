@@ -231,6 +231,16 @@ it('reports a job as FAILED when fal refuses its result', async () => {
   });
 });
 
+it('keeps a job open when its result answer breaks off before its body arrives', async () => {
+  const broken = new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('connection reset')); } });
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))
+    .mockResolvedValueOnce(new Response(broken, { status: 422, headers: { 'content-type': 'application/json' } })));
+  const response = await stream(plugin.createProvider(config) as Provider);
+  expect(response.statusCode).toBe(502);
+  expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
+});
+
 it('reports a job as FAILED without a reason when fal gives none', async () => {
   vi.stubGlobal('fetch', vi.fn()
     .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))

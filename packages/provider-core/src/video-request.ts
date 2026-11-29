@@ -38,3 +38,14 @@ export function firstVideoField(input: Record<string, unknown>, fields: readonly
 export function videoUrlList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((url): url is string => typeof url === 'string' && url.length > 0) : [];
 }
+
+/** fal's names for a create's first frame, in order of precedence, and its last frame. */
+const FIRST_FRAME_FIELDS = ['start_image_url', 'image_url'] as const;
+const LAST_FRAME_FIELDS = ['end_image_url'] as const;
+
+/** A create's first and last frame images, by fal's names. */
+export function videoFrames(input: Record<string, unknown>): { first?: string; last?: string } {
+  const first = firstVideoField(input, FIRST_FRAME_FIELDS);
+  const last = firstVideoField(input, LAST_FRAME_FIELDS);
+  return { ...(first ? { first } : {}), ...(last ? { last } : {}) };
+}

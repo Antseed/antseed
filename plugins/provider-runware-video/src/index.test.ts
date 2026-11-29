@@ -197,6 +197,12 @@ describe('runwareRequestProblem', () => {
     expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: ['https://a/f.png'] })).toBe('elements must be a list of objects');
   });
 
+  it('refuses an aspect ratio that is empty or not text, which would leave the task without a size', () => {
+    for (const aspect_ratio of ['', ' ', 7, ['16:9']]) {
+      expect(runwareRequestProblem(SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '720p', aspect_ratio })).toContain('aspect_ratio must be one of auto');
+    }
+  });
+
   it('refuses option fields that are not text, rather than read an array or object as its text', () => {
     expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, shot_type: ['intelligent'] })).toBe('shot_type must be customize or intelligent');
     expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, output_format: ['mp4'] })).toBe('output_format must be mp4');
@@ -510,6 +516,20 @@ describe('create', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['aspect_ratio', { unit: 'video_seconds', priceUsd: 0.05, match: { aspect_ratio: '16:9' } }, [{}, { aspect_ratio: 'auto' }], { aspect_ratio: '16:9' }],
+    ['generate_audio', { unit: 'video_seconds', priceUsd: 0.05, match: { audio: 'true' } }, [{}], { generate_audio: false }],
+  ])('refuses a create that leaves out %s when the price depends on it, before payment', (field, surcharge, leftOut, named) => {
+    const priced = { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.27, match: { resolution: '720p' } }, surcharge] } };
+    const p = provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [SERVICE]: priced, [KLING]: priced }) });
+    for (const service of [SERVICE, KLING]) {
+      for (const body of leftOut) {
+        expect(p.checkRequest?.(create({ model: service, prompt: 'x', duration: 5, resolution: '720p', ...body }))).toMatchObject({ statusCode: 422, message: expect.stringContaining(`${field} is required`) });
+      }
+      expect(p.checkRequest?.(create({ model: service, prompt: 'x', duration: 5, resolution: '720p', ...named }))).toBeNull();
+    }
+  });
+
   it('refuses reference videos whose matching price is free, since Runware bills their seconds', async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
@@ -718,6 +738,23 @@ describe('retrieve', () => {
     expect(parse((await stream(p, retrieve())).body)).toEqual({ status: 'IN_PROGRESS' });
     finish();
     await first;
+  });
+
+  it('never delivers a job it reported failed, even when Runware later finds it', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let polls = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url !== `${RUNWARE_DEFAULT_BASE_URL}/v1`) return new Response(Buffer.from('mp4'), { status: 200, headers: { 'content-type': 'video/mp4' } });
+      return (polls += 1) === 1
+        ? runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: TASK }] }, 400)
+        : runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const p = provider();
+    expect(parse((await stream(p, retrieve())).body)).toEqual({ status: 'FAILED', error: 'Runware no longer has this job' });
+    // FAILED closed the job's payment channel: the next retrieve answers the same without asking Runware.
+    expect(parse((await stream(p, retrieve())).body)).toEqual({ status: 'FAILED', error: 'Runware no longer has this job' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('releases a job at the deadline when the video it fetched was never sent', async () => {

@@ -66,7 +66,8 @@ export async function fetchVideoFile(url: string, signal: AbortSignal, options: 
 
 /**
  * An upstream's JSON object answer, or null when it is too large, not JSON, or not an object. The body is read in
- * chunks and the read cancelled once it passes the limit, whatever Content-Length says.
+ * chunks and the read cancelled once it passes the limit, whatever Content-Length says. A body that fails to arrive
+ * throws, so the caller answers a retryable error rather than read it as a refusal.
  */
 export async function readVideoJson(response: Response): Promise<Record<string, unknown> | null> {
   const reader = response.body?.getReader();
@@ -84,8 +85,6 @@ export async function readVideoJson(response: Response): Promise<Record<string, 
       }
       chunks.push(value);
     }
-  } catch {
-    return null;
   } finally {
     reader.releaseLock();
   }

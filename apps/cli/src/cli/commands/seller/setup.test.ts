@@ -83,7 +83,12 @@ test('setupUnitBillingAnswer requires the pricing a unit-priced plugin needs to 
   const falVideo = JSON.stringify({ 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.27, match: { resolution: '720p' } }] } });
   assert.match(setupUnitBillingAnswer('runware-video', '').problem ?? '', /runware-video needs unit pricing for the fal-video protocol[^]*type env/);
   // The seller's environment may price it instead, as a service manager can set.
-  assert.deepEqual(setupUnitBillingAnswer('runware-video', ' ENV '), {});
+  assert.deepEqual(setupUnitBillingAnswer('runware-video', ' ENV '), { fromEnv: true });
+  // One model priced here replaces the environment's whole map at start, so a provider can't mix the two.
+  assert.match(setupUnitBillingAnswer('runware-video', 'env', 'inline').problem ?? '', /all here or all in the seller's environment/);
+  assert.match(setupUnitBillingAnswer('runware-video', falVideo, 'env').problem ?? '', /all here or all in the seller's environment/);
+  assert.deepEqual(setupUnitBillingAnswer('runware-video', 'env', 'env'), { fromEnv: true });
+  assert.deepEqual(Object.keys(setupUnitBillingAnswer('runware-video', falVideo, 'inline').models ?? {}), ['fal-video']);
   assert.match(setupUnitBillingAnswer('runware-video', '   ').problem ?? '', /fal-video/);
   assert.match(setupUnitBillingAnswer('runware-video', JSON.stringify({ 'venice-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.1 }] } })).problem ?? '', /fal-video/);
   assert.ok(setupUnitBillingAnswer('runware-video', '{not json').problem);

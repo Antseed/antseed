@@ -87,6 +87,11 @@ export function sellerCachedPriceProblems(providers: Record<string, SellerProvid
  * null when it can't be read (a dashboard beside a seller started elsewhere), and then a provider whose pricing would
  * come only from that environment is not judged.
  */
+/** The services the config itself leaves unpriced, judged without any environment (see `sellerUnitPricingProblems`). */
+export function configUnitPricingProblems(providers: Record<string, SellerProviderConfig>): string[] {
+  return sellerUnitPricingProblems(providers, null);
+}
+
 export function sellerUnitPricingProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null = process.env): string[] {
   return unpricedServices(providers, env).map(({ provider, service, protocol }) => `${provider}/${service} needs unit pricing for the ${protocol} protocol, or the seller refuses to start`);
 }
@@ -161,7 +166,7 @@ export function problemsAdded(
  * lines are those warnings.
  */
 export function assertNoNewSellerPriceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): string[] {
-  const unpriced = problemsAdded((providers) => sellerUnitPricingProblems(providers, null), before, after);
+  const unpriced = problemsAdded(configUnitPricingProblems, before, after);
   const lines = [
     ...problemsAdded(sellerCachedPriceProblems, before, after),
     ...unpriced,

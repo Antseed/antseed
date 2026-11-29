@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, UpstreamAccountStatus } from '@antseed/node';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, isContentFreeLogging } from '@antseed/node';
-import { nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem, requestService } from '@antseed/api-adapter';
+import { headerValue, nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem } from '@antseed/api-adapter';
 import {
   buildServiceApiProtocols,
   parseServiceAliasMap,
@@ -152,9 +152,17 @@ const plugin: AntseedProviderPlugin = {
       const paidReference = components?.filter(component => component.match?.reference_video !== 'true' || component.priceUsd > 0);
       const unpriced = referenceVideoPriceProblem(request, service, paidReference, undefined, body);
       if (unpriced) return { statusCode: 400, code: 'unsupported_video_input', message: unpriced };
-      // Billing prices the resolution a create names, so a service priced by resolution needs one; the model's default has no price.
-      if (typeof body.resolution !== 'string' && components?.some(component => component.match?.resolution !== undefined)) {
+      // Billing prices what a create names, so an option the price depends on must be named: left out, the plugin or
+      // Runware picks it (the model's resolution, a 16:9 size, Kling's sound), and that choice would match no price.
+      const pricedBy = (key: 'resolution' | 'aspect_ratio' | 'audio') => components?.some(component => component.match?.[key] !== undefined) ?? false;
+      if (typeof body.resolution !== 'string' && pricedBy('resolution')) {
         return { statusCode: 422, code: 'invalid_video_request', message: 'resolution is required: this service is priced by resolution' };
+      }
+      if (!(typeof body.aspect_ratio === 'string' && body.aspect_ratio !== 'auto') && pricedBy('aspect_ratio')) {
+        return { statusCode: 422, code: 'invalid_video_request', message: 'aspect_ratio is required: this service is priced by aspect ratio' };
+      }
+      if (body.generate_audio === undefined && body.audio === undefined && pricedBy('audio')) {
+        return { statusCode: 422, code: 'invalid_video_request', message: 'generate_audio is required: this service is priced by audio' };
       }
       const refused = runwareRequestProblem(model, body);
       return refused ? { statusCode: 422, code: 'invalid_video_request', message: refused } : null;
@@ -225,6 +233,17 @@ const plugin: AntseedProviderPlugin = {
     const streamUpstream = createVideoResponseStreamer(maxDownloads);
     /** Task UUID → retrieves of it past the deadline check and not yet done: polling, or streaming its video. */
     const delivering = new Map<string, number>();
+    /**
+     * Task UUID → a job reported FAILED, its acceptance time and reason. FAILED closes its payment channel, so a later
+     * retrieve answers the same and never delivers a video that could no longer be paid for. Kept past the deadline,
+     * after which every retrieve fails anyway.
+     */
+    const ended = new Map<string, { acceptedAt: number; reason: string }>();
+    const failJob = (request: SerializedHttpRequest, taskUUID: string, acceptedAt: number, reason: string) => {
+      for (const [id, job] of ended) if (Date.now() - job.acceptedAt > JOB_DEADLINE_MS) ended.delete(id);
+      ended.set(taskUUID, { acceptedAt, reason });
+      return json(request, 200, { status: 'FAILED', error: reason });
+    };
 
     return {
       name: 'runware-video',
@@ -264,7 +283,7 @@ const plugin: AntseedProviderPlugin = {
         const videoRoute = nativeVideoRoute(request);
         if (videoRoute?.action !== 'retrieve') return handleRequest(request);
         // A retrieve names its service in the `x-antseed-service` header.
-        const retrieve = targetOf(requestService(request));
+        const retrieve = targetOf(headerValue(request.headers, 'x-antseed-service').trim() || undefined);
         if (!retrieve || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or request_id');
         const { service } = retrieve;
         const job = parseJobRequestId(videoRoute.resourceId);
@@ -276,6 +295,8 @@ const plugin: AntseedProviderPlugin = {
           const response = await retrieveVideo(request, callbacks, streamUpstream, 'Runware', async (signal) => {
             if (!job) return error(request, 404, 'resource_not_found', 'Video job not found');
             const { taskUUID, acceptedAt } = job;
+            const over = ended.get(taskUUID);
+            if (over) return json(request, 200, { status: 'FAILED', error: over.reason });
             // A lost task would report `processing` forever, and an upstream that keeps failing would answer nothing. From the
             // deadline on, the job ends whatever Runware would say, success included: FAILED releases its payment channel,
             // after which a delivery could not be paid for. A retrieve admitted before the deadline may still be delivering
@@ -283,7 +304,7 @@ const plugin: AntseedProviderPlugin = {
             if (Date.now() - acceptedAt > JOB_DEADLINE_MS) {
               if (othersDelivering(taskUUID)) return json(request, 200, { status: 'IN_PROGRESS' });
               console.warn(`[runware-video] ${service} job ${taskUUID} is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`);
-              return json(request, 200, { status: 'FAILED', error: `The job is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline` });
+              return failJob(request, taskUUID, acceptedAt, `The job is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`);
             }
             claimed = taskUUID;
             delivering.set(taskUUID, (delivering.get(taskUUID) ?? 0) + 1);
@@ -296,7 +317,7 @@ const plugin: AntseedProviderPlugin = {
               // A moderation reason can describe the buyer's prompt or media.
               console.warn(`[runware-video] ${service} job ${taskUUID} failed${isContentFreeLogging() ? '' : `: ${poll.reason}`}`);
               // FAILED lets the seller release the job's one-off payment channel at once, also for a job Runware no longer knows.
-              return json(request, 200, { status: 'FAILED', error: poll.reason });
+              return failJob(request, taskUUID, acceptedAt, poll.reason);
             }
             if (poll.state === 'queued') return json(request, 200, { status: 'IN_QUEUE' });
             if (poll.state === 'processing') return json(request, 200, { status: 'IN_PROGRESS' });

@@ -25,10 +25,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - CLI: plugins install with the `@antseed/node` version the CLI ships with. Plugins declare it as an open peer dependency, so npm installed the newest release next to any CLI, and a restart in a container with an empty plugins folder could silently move a buyer onto a new node release. Startup also treats a plugins-folder node that differs from the CLI's as drift and reinstalls it.
-
-### Fixed
-
-- `antseed seller setup` asks again until each service of a plugin that needs unit pricing (`fal-video`, `fal-image`, `venice-video`, `alibaba-video`, `runware-video`) has pricing for that plugin's protocol, and `antseed config seller add-service`, `config set`, and the seller dashboard and `antseed seller settings` (adding a model or turning one on) refuse a change that leaves such a service without it, instead of saving a config the seller then refuses to start with. Pricing in the seller's `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` counts for a provider whose services have none of their own, as at start, and the dashboard's Add model form leaves out providers whose plugin needs unit pricing.
+- Sellers (CLI): a service of a plugin that needs unit pricing (`fal-video`, `fal-image`, `venice-video`, `alibaba-video`, `runware-video`) is no longer saved without it by mistake. `antseed seller setup` asks until each such service has pricing for its plugin's protocol, or `env` for pricing kept in the seller's environment (`ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON`), and refuses a provider whose models mix the two (one model priced in the config replaces the environment's whole map). `antseed config seller add-service`, `config set`, the seller dashboard and `antseed seller settings` refuse an edit that leaves a service unpriced when the config's own prices decide; when its pricing would come only from the seller's environment, the CLI warns if its own environment doesn't price it and the seller checks at start. The dashboard's Add model form leaves out providers whose plugin needs unit pricing.
 
 ## 2026-11-28 — CLI 0.1.267, Node 0.2.196, Desktop 0.2.101
 

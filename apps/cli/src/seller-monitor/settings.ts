@@ -7,7 +7,7 @@ import { resolveGasRefuelConfig } from '../config/gas-refuel.js'
 import { configFromObject, resolveConfigPath } from '../config/loader.js'
 import { isPricedSellerService } from '../config/effective.js'
 import type { AntseedConfig, SellerFreeTierCLIConfig, TokenPricingUsdPerMillion } from '../config/types.js'
-import { cachedPriceProblem, problemsAdded, sellerUnitPricingProblems } from '../config/validation.js'
+import { cachedPriceProblem, configUnitPricingProblems, problemsAdded } from '../config/validation.js'
 import { requiredUnitBillingProtocol } from '../plugins/registry.js'
 import { ConsoleError } from '../console-error.js'
 import type { FreeTierProgramView, SellerUnitComponent, SellerAlertSettings, SellerAlertsPatch, SellerFreeTierProgramSettings, SellerSettings, SellerSettingsPatch } from '../gateway/console-api/types.js'
@@ -504,7 +504,7 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
   if (providersBefore && providersAfter) {
     // The dashboard may run beside a seller started with another environment, so pricing only that environment would
     // supply is left to the seller to check at start.
-    const unpriced = problemsAdded((providers) => sellerUnitPricingProblems(providers, null), providersBefore, providersAfter)
+    const unpriced = problemsAdded(configUnitPricingProblems, providersBefore, providersAfter)
     if (unpriced.length > 0) bad(`${unpriced.join('; ')}. Unit prices for a model are set in the config file; set them there, then turn the model on.`)
   }
   return fields

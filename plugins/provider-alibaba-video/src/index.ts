@@ -9,7 +9,7 @@ import {
   parseRequiredUnitPricing,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
-  firstVideoField,
+  videoFrames,
   parseMaxVideoDownloads,
   readVideoJson as readJson,
   retrieveVideo,
@@ -62,8 +62,7 @@ export function alibabaRequestProblem(input: Record<string, unknown>): string | 
 
 /** Model Studio's task body for an Antseed create. */
 export function alibabaTaskBody(model: string, input: Record<string, unknown>): Record<string, unknown> {
-  const firstFrame = firstVideoField(input, ['start_image_url', 'image_url']);
-  const lastFrame = firstVideoField(input, ['end_image_url']);
+  const { first: firstFrame, last: lastFrame } = videoFrames(input);
   const references = videoUrlList(input.reference_image_urls);
   const media = [
     ...(firstFrame ? [{ type: 'first_frame', url: firstFrame }] : []),

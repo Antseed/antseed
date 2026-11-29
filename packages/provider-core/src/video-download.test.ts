@@ -109,6 +109,11 @@ describe('readVideoJson', () => {
     expect(await readVideoJson(new Response('not json'))).toBeNull();
   });
 
+  it('throws when the body breaks off, so the caller answers a retryable error rather than read it as a refusal', async () => {
+    const broken = new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('connection reset')); } });
+    await expect(readVideoJson(new Response(broken))).rejects.toThrow('connection reset');
+  });
+
   it('stops reading an answer without Content-Length once it passes 1 MiB', async () => {
     let cancelled = false;
     let sent = 0;
