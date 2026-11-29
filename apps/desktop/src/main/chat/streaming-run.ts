@@ -115,7 +115,7 @@ import type { AiChatMessage, AiMessageMeta } from './conversation-types.js';
 import type { ActiveRun, ChatStreamErrorPayload } from './engine-types.js';
 import type { GatewayEndpoint } from '../gateway/service.js';
 import { passPrivacyGate, requiresPrivate, type PrivacyGate } from './privacy-gate.js';
-import type { OutgoingPrivacy } from '../../shared/chat-gateway-types.js';
+import type { ChatAiStreamDonePayload, OutgoingPrivacy } from '../../shared/chat-gateway-types.js';
 import { runEventEmitter, sendTagOf } from './send-options.js';
 
 /** What the engine knows about a gateway model, for one send. */
@@ -869,7 +869,10 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       if (!streamDone) {
         streamDone = true;
         // A cut-off reply is kept, but it did not finish: the error below follows.
-        emitRunEvent('chat:ai-stream-done', { conversationId, ...(replyCutOff ? { cutOff: true } : {}) });
+        emitRunEvent('chat:ai-stream-done', {
+          conversationId,
+          ...(replyCutOff ? { cutOff: true } : {}),
+        } satisfies ChatAiStreamDonePayload);
       }
       // After done, which clears notes.
       if (replyCutOff) {

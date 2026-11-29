@@ -1674,6 +1674,7 @@ export function initChatModule({
       const current = messagesForConversation(convId);
       const messages = [...current, result.assistant as ChatMessage];
       projectConversationMessages(convId, messages, Date.now());
+      if (convId === uiState.chatActiveConversation) uiState.chatReplyCompletionVersion += 1;
       scheduleChatConversationsRefresh();
       notifyUiStateChanged();
       queueScrollChatToBottom();
@@ -2140,7 +2141,7 @@ export function initChatModule({
         if (finalized) {
           commitAssistantMessage(finalized);
           // A cut-off reply is kept, but it is not a finished one.
-          if (!data.cutOff) uiState.chatRepliesFinished += 1;
+          if (!data.cutOff) uiState.chatReplyCompletionVersion += 1;
         }
         setConversationStreamingMessage(data.conversationId, null);
         if (shouldClearSending) setConversationSending(data.conversationId, false);

@@ -243,6 +243,15 @@
   }
 }
 
+/* Studio's sign of work while something covers the ant on the chat box:
+   one muted line where the walking ant sits in the main chat. */
+.chat-covered-work-line {
+  margin: 0;
+  padding: 4px 16px 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .scroll-to-latest-button {
   position: absolute;
   left: 50%;

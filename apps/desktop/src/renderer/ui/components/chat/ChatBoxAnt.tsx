@@ -36,7 +36,7 @@ const HAPPY_MS = 2000;
 const OOPS_MS = 3700;
 
 /** What the ant watches to know when to look happy. */
-export type HappyWatch = { answering: boolean; sending: boolean; repliesFinished: number };
+export type HappyWatch = { answering: boolean; sending: boolean; replyCompletionVersion: number };
 
 /**
  * How the move from `prev` to `next` changes the happy face: true brings it,
@@ -48,7 +48,7 @@ export type HappyWatch = { answering: boolean; sending: boolean; repliesFinished
 export function happyChange(prev: HappyWatch, next: HappyWatch, thinksUntilDone: boolean): boolean | null {
   if (!thinksUntilDone) return next.answering && !prev.answering ? true : null;
   if (next.sending && !prev.sending) return false;
-  return next.repliesFinished > prev.repliesFinished ? true : null;
+  return next.replyCompletionVersion > prev.replyCompletionVersion ? true : null;
 }
 
 /**
@@ -67,11 +67,27 @@ export function pickFace({ oops, happy, sending, waiting, routing, typing, think
   thinksUntilDone: boolean;
 }): AntFace {
   if (oops) return 'oops';
-  if (thinksUntilDone && sending) return waiting && routing ? 'route' : 'think';
-  if (happy) return 'happy';
-  if (waiting) return routing ? 'route' : 'think';
+  const workComesFirst = thinksUntilDone && sending;
+  if (happy && !workComesFirst) return 'happy';
+  if (waiting || workComesFirst) return waiting && routing ? 'route' : 'think';
   if (typing) return 'listen';
   return 'idle';
+}
+
+/**
+ * The one quiet line Studio's chat shows under its messages while the
+ * request runs and something (a warning, an open menu) covers the ant at
+ * work, or null when it isn't needed. An approval card already says what
+ * the agent waits on, so it needs no line.
+ */
+export function coveredAntLine({ working, antHidden, awaitingApproval, phaseLabel }: {
+  working: boolean;
+  antHidden: boolean;
+  awaitingApproval: boolean;
+  phaseLabel: string | null;
+}): string | null {
+  if (!working || !antHidden || awaitingApproval) return null;
+  return `${phaseLabel ?? 'Thinking'}...`;
 }
 
 /**
@@ -87,7 +103,7 @@ export function ChatBoxAnt({
   hidden = false,
   thinksUntilDone = false,
   phaseLabel = null,
-  repliesFinished = 0,
+  replyCompletionVersion = 0,
 }: {
   typing: boolean;
   /** A request is in flight. */
@@ -106,14 +122,14 @@ export function ChatBoxAnt({
   thinksUntilDone?: boolean;
   /** A real step of the request (paying, switching mode): shown beside the ant and announced while it thinks. */
   phaseLabel?: string | null;
-  /** How many requests in the open chat have finished with a reply; it going up is what `thinksUntilDone` looks happy at. */
-  repliesFinished?: number;
+  /** Advances when a request in the open chat finishes with a reply; with `thinksUntilDone` the ant looks happy when it does. */
+  replyCompletionVersion?: number;
 }) {
   const [routing, setRouting] = useState(false);
   const [happy, setHappy] = useState(false);
   const [oops, setOops] = useState(false);
   // Replies finished before the ant appeared are old news: only a new one makes it happy.
-  const watched = useRef<HappyWatch>({ answering: false, sending: false, repliesFinished });
+  const watched = useRef<HappyWatch>({ answering: false, sending: false, replyCompletionVersion });
 
   const waiting = sending && !answering;
   useEffect(() => {
@@ -126,11 +142,11 @@ export function ChatBoxAnt({
   }, [waiting]);
 
   useEffect(() => {
-    const next = { answering, sending, repliesFinished };
+    const next = { answering, sending, replyCompletionVersion };
     const change = happyChange(watched.current, next, thinksUntilDone);
     if (change !== null) setHappy(change);
     watched.current = next;
-  }, [answering, sending, repliesFinished, thinksUntilDone]);
+  }, [answering, sending, replyCompletionVersion, thinksUntilDone]);
 
   // Its own effect: a reply can end (or be stopped) before the timer does.
   useEffect(() => {

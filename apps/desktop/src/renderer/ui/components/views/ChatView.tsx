@@ -28,7 +28,7 @@ import { ImageGenerationPlaceholder } from '../chat/ImageGenerationPlaceholder';
 import { ToolApprovalCard } from '../chat/ToolApprovalCard';
 import { FundingStatusNotice } from './FundingStatusNotice';
 import { useFundingStatus } from '../../hooks/useFundingStatus';
-import { ChatBoxAnt } from '../chat/ChatBoxAnt';
+import { ChatBoxAnt, coveredAntLine } from '../chat/ChatBoxAnt';
 import { ChatNote } from '../chat/ChatNote';
 import { ChatModelDropdown } from '../chat/ChatModelDropdown';
 import { ChatSellerPicker } from '../chat/ChatSellerPicker';
@@ -263,7 +263,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     chatStreamingMessage: state.chatStreamingMessage,
     chatThinkingPhase: state.chatThinkingPhase,
     chatThinkingStartedAt: state.chatThinkingStartedAt,
-    chatRepliesFinished: state.chatRepliesFinished,
+    chatReplyCompletionVersion: state.chatReplyCompletionVersion,
     chatToolApprovalRequests: state.chatToolApprovalRequests,
     chatWorkspaceDefaultPath: state.chatWorkspaceDefaultPath,
     chatWorkspaceLocked: state.chatWorkspaceLocked,
@@ -941,6 +941,16 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     activeConversationIsSending
   );
   const imageRequestInProgress = showThinkingIndicator && isImageRequestPhase(snap.chatThinkingPhase);
+  const boxAntHidden = Boolean(activeToolApprovalRequest) || Boolean(attachmentWarning) || modelMenuOpen || sellerMenuOpen;
+  // Studio's ant is its sign of work: while something covers it, one line under the messages says so.
+  const coveredWorkLine = embedded
+    ? coveredAntLine({
+      working: showThinkingIndicator,
+      antHidden: boxAntHidden,
+      awaitingApproval: Boolean(activeToolApprovalRequest),
+      phaseLabel: snap.chatThinkingPhase,
+    })
+    : null;
   const chatComposerDisabled = noModelAvailable;
   const chatSendDisabled = chatComposerDisabled
     || (imageMode ? snap.chatSendDisabled || inputValue.trim().length === 0 : snap.chatSendDisabled && attachedFiles.length === 0);
@@ -1147,6 +1157,9 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
             ) : showThinkingIndicator && !embedded ? (
               // Studio's chat shows the work on the ant above the box instead (thinksUntilDone below).
               <WalkingAnt phaseLabel={snap.chatThinkingPhase} startedAt={snap.chatThinkingStartedAt} />
+            ) : coveredWorkLine ? (
+              // The covered ant still tells screen readers, so this line stays silent.
+              <p className={styles.chatCoveredWorkLine} aria-hidden="true">{coveredWorkLine}</p>
             ) : null}
             {snap.chatError && <ChatNote>{snap.chatError}</ChatNote>}
             {/* The welcome screen's privacy note shows a failed switch; an open chat shows it here. */}
@@ -1300,11 +1313,11 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                 answering={Boolean(snap.chatStreamingMessage)}
                 error={snap.chatError ?? snap.chatFundsNotice?.message ?? null}
                 privateMode={privateMode}
-                hidden={Boolean(activeToolApprovalRequest) || Boolean(attachmentWarning) || modelMenuOpen || sellerMenuOpen}
+                hidden={boxAntHidden}
                 thinksUntilDone={embedded}
                 // An image request's placeholder already says what it is doing.
                 phaseLabel={embedded && !imageRequestInProgress ? snap.chatThinkingPhase : null}
-                repliesFinished={snap.chatRepliesFinished}
+                replyCompletionVersion={snap.chatReplyCompletionVersion}
               />
               <input
                 ref={fileInputRef}

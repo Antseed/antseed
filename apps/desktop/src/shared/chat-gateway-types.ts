@@ -125,3 +125,12 @@ export type OutgoingPrivacy = {
    */
   sendId?: number;
 };
+
+/** The `chat:ai-stream-done` event: a reply's stream has ended. */
+export type ChatAiStreamDonePayload = {
+  conversationId: string;
+  /** The send it ends (see `OutgoingPrivacy.sendId`). */
+  sendId?: number;
+  /** The reply stopped before its end and is kept as it is; a network error follows. */
+  cutOff?: boolean;
+};

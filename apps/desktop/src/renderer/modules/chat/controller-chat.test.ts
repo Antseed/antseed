@@ -56,7 +56,13 @@ function setup(conversations: Conv[] = [conv('conv-a', 'model-a'), conv('conv-b'
   };
   const api = initChatModule({ bridge: bridge as never, uiState, appendSystemLog: () => undefined });
   const emit = (name: string, data: unknown) => { for (const handler of handlers[name] ?? []) handler(data as never); };
-  return { api, uiState, sends, emit };
+  /** A text reply's stream opening with its first words; each test sends its own ending. */
+  const emitTextReply = (conversationId: string, text: string) => {
+    emit('start', { conversationId, turn: 0 });
+    emit('blockStart', { conversationId, index: 0, blockType: 'text' });
+    emit('delta', { conversationId, index: 0, blockType: 'text', text });
+  };
+  return { api, uiState, sends, emit, emitTextReply };
 }
 
 describe('chat controller', () => {
@@ -423,33 +429,29 @@ describe('chat controller', () => {
       (_convId: string, _content: string, _modelId: string, _attachments: unknown, _mode: unknown, _options?: { sendId?: number }) => second.promise,
     ).mockImplementationOnce(() => first.promise);
     const sendId = (index: number) => chatAiSendStream.mock.calls[index]?.[5]?.sendId;
-    const { api, uiState, emit } = setup(undefined, { chatAiSendStream, chatAiAbort: async () => undefined });
+    const { api, uiState, emit, emitTextReply } = setup(undefined, { chatAiSendStream, chatAiAbort: async () => undefined });
     await api.refreshChatConversations();
     await api.openConversation('conv-a');
-    expect(uiState.chatRepliesFinished).toBe(0);
+    expect(uiState.chatReplyCompletionVersion).toBe(0);
 
     api.sendMessage('first');
     await waitFor(() => chatAiSendStream.mock.calls.length === 1);
-    emit('start', { conversationId: 'conv-a', turn: 0 });
-    emit('blockStart', { conversationId: 'conv-a', index: 0, blockType: 'text' });
-    emit('delta', { conversationId: 'conv-a', index: 0, blockType: 'text', text: 'Partial' });
+    emitTextReply('conv-a', 'Partial');
     // The stream opening is not a finished reply.
-    expect(uiState.chatRepliesFinished).toBe(0);
+    expect(uiState.chatReplyCompletionVersion).toBe(0);
     await api.abortChat();
     emit('error', { conversationId: 'conv-a', error: 'Request aborted', stopReason: { kind: 'aborted', message: 'Request aborted' }, sendId: sendId(0) });
     first.resolve({ ok: false });
     await waitFor(() => !uiState.chatSending);
-    expect(uiState.chatRepliesFinished).toBe(0);
+    expect(uiState.chatReplyCompletionVersion).toBe(0);
 
     api.sendMessage('second');
     await waitFor(() => chatAiSendStream.mock.calls.length === 2);
-    emit('start', { conversationId: 'conv-a', turn: 0 });
-    emit('blockStart', { conversationId: 'conv-a', index: 0, blockType: 'text' });
-    emit('delta', { conversationId: 'conv-a', index: 0, blockType: 'text', text: 'Answer' });
+    emitTextReply('conv-a', 'Answer');
     emit('done', { conversationId: 'conv-a', sendId: sendId(1) });
     second.resolve({ ok: true });
     await waitFor(() => !uiState.chatSending);
-    expect(uiState.chatRepliesFinished).toBe(1);
+    expect(uiState.chatReplyCompletionVersion).toBe(1);
   });
 
   it('keeps a reply cut off by a dropped connection, without counting it as finished', async () => {
@@ -457,22 +459,50 @@ describe('chat controller', () => {
     const chatAiSendStream = vi.fn(
       (_convId: string, _content: string, _modelId: string, _attachments: unknown, _mode: unknown, _options?: { sendId?: number }) => answer.promise,
     );
-    const { api, uiState, emit } = setup(undefined, { chatAiSendStream });
+    const { api, uiState, emit, emitTextReply } = setup(undefined, { chatAiSendStream });
     await api.refreshChatConversations();
     await api.openConversation('conv-a');
     api.sendMessage('hello');
     await waitFor(() => chatAiSendStream.mock.calls.length === 1);
     const sendId = chatAiSendStream.mock.calls[0]?.[5]?.sendId;
-    emit('start', { conversationId: 'conv-a', turn: 0 });
-    emit('blockStart', { conversationId: 'conv-a', index: 0, blockType: 'text' });
-    emit('delta', { conversationId: 'conv-a', index: 0, blockType: 'text', text: 'Partial answer' });
+    emitTextReply('conv-a', 'Partial answer');
     // The stream ends before the reply does: done keeps the part that arrived, then an error says so.
     emit('done', { conversationId: 'conv-a', sendId, cutOff: true });
     emit('error', { conversationId: 'conv-a', error: 'The reply was cut off', stopReason: { kind: 'network_error', source: 'transport', retryable: true, message: 'The reply was cut off' }, sendId });
     answer.resolve({ ok: true });
     await waitFor(() => !uiState.chatSending);
     expect(JSON.stringify(uiState.chatMessages[uiState.chatMessages.length - 1])).toContain('Partial answer');
-    expect(uiState.chatRepliesFinished).toBe(0);
+    expect(uiState.chatReplyCompletionVersion).toBe(0);
+  });
+
+  it('counts a finished image in the open chat as a reply, and not a stopped or failed one', async () => {
+    const stopped = deferred<unknown>();
+    const reply = (content: string) => ({ ok: true, user: { role: 'user', content: 'prompt', createdAt: 1 }, assistant: { role: 'assistant', content, createdAt: 2 } });
+    const chatGenerateImage = vi.fn()
+      .mockImplementationOnce(() => stopped.promise)
+      .mockResolvedValueOnce({ ok: false, error: 'No image seller answered' })
+      .mockResolvedValueOnce(reply('new image reply'));
+    const { api, uiState } = setup(undefined, { chatGenerateImage, chatAiAbort: async () => ({ ok: true }) });
+    uiState.chatModels = [...uiState.chatModels, { ...model('image-model'), type: 'image' }] as never;
+    await api.refreshChatConversations();
+    await api.openConversation('conv-b');
+    uiState.chatImageModelId = 'image-model';
+
+    api.generateImage('stopped');
+    await waitFor(() => chatGenerateImage.mock.calls.length === 1);
+    await api.abortChat();
+    stopped.resolve(reply('old image reply'));
+    await waitFor(() => !uiState.chatSending);
+    expect(uiState.chatReplyCompletionVersion).toBe(0);
+
+    api.generateImage('failed');
+    await waitFor(() => chatGenerateImage.mock.calls.length === 2);
+    await waitFor(() => !uiState.chatSending);
+    expect(uiState.chatReplyCompletionVersion).toBe(0);
+
+    api.generateImage('made');
+    await waitFor(() => JSON.stringify(uiState.chatMessages).includes('new image reply'));
+    expect(uiState.chatReplyCompletionVersion).toBe(1);
   });
 
   it('a reply stopped mid-stream stays its own message when a follow-up starts before its abort arrives', async () => {

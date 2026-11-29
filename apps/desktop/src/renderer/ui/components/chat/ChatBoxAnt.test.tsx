@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ChatBoxAnt, happyChange, pickFace } from './ChatBoxAnt';
+import { ChatBoxAnt, coveredAntLine, happyChange, pickFace } from './ChatBoxAnt';
 import styles from './ChatBoxAnt.module.scss';
 
 /** The file name of the one face on show. */
@@ -34,23 +34,23 @@ test('in Studio the ant rests once the turn ends', () => {
 });
 
 test('in the main chat the reply starting makes the ant happy, as before', () => {
-  assert.equal(happyChange({ answering: false, sending: true, repliesFinished: 0 }, { answering: true, sending: true, repliesFinished: 0 }, false), true);
-  assert.equal(happyChange({ answering: true, sending: true, repliesFinished: 0 }, { answering: true, sending: true, repliesFinished: 0 }, false), null);
+  assert.equal(happyChange({ answering: false, sending: true, replyCompletionVersion: 0 }, { answering: true, sending: true, replyCompletionVersion: 0 }, false), true);
+  assert.equal(happyChange({ answering: true, sending: true, replyCompletionVersion: 0 }, { answering: true, sending: true, replyCompletionVersion: 0 }, false), null);
 });
 
 test('in Studio the stream opening keeps the ant thinking, and only a finished reply makes it happy', () => {
-  assert.equal(happyChange({ answering: false, sending: true, repliesFinished: 3 }, { answering: true, sending: true, repliesFinished: 3 }, true), null);
+  assert.equal(happyChange({ answering: false, sending: true, replyCompletionVersion: 3 }, { answering: true, sending: true, replyCompletionVersion: 3 }, true), null);
   // A stopped, failed or cut-off request ends without a finished reply.
-  assert.equal(happyChange({ answering: true, sending: true, repliesFinished: 3 }, { answering: false, sending: false, repliesFinished: 3 }, true), null);
-  assert.equal(happyChange({ answering: true, sending: true, repliesFinished: 3 }, { answering: false, sending: false, repliesFinished: 4 }, true), true);
+  assert.equal(happyChange({ answering: true, sending: true, replyCompletionVersion: 3 }, { answering: false, sending: false, replyCompletionVersion: 3 }, true), null);
+  assert.equal(happyChange({ answering: true, sending: true, replyCompletionVersion: 3 }, { answering: false, sending: false, replyCompletionVersion: 4 }, true), true);
 });
 
 test('in Studio a queued message sent as a reply finishes ends the happy face, and the ant thinks at once', () => {
   // The reply finishes and the ant looks happy...
-  const finished = { answering: false, sending: false, repliesFinished: 4 };
-  assert.equal(happyChange({ answering: true, sending: true, repliesFinished: 3 }, finished, true), true);
+  const finished = { answering: false, sending: false, replyCompletionVersion: 4 };
+  assert.equal(happyChange({ answering: true, sending: true, replyCompletionVersion: 3 }, finished, true), true);
   // ...then the queued message goes out before the happy face is over.
-  assert.equal(happyChange(finished, { answering: false, sending: true, repliesFinished: 4 }, true), false);
+  assert.equal(happyChange(finished, { answering: false, sending: true, replyCompletionVersion: 4 }, true), false);
   const next = { oops: false, happy: true, sending: true, waiting: true, typing: false, thinksUntilDone: true };
   assert.equal(pickFace({ ...next, routing: false }), 'think');
   assert.equal(pickFace({ ...next, routing: true }), 'route');
@@ -82,4 +82,15 @@ test('a step is neither shown nor announced once the ant has stopped thinking', 
 test('the step hides with the ant when something sits where it peeks', () => {
   const markup = renderToStaticMarkup(<ChatBoxAnt {...replying} thinksUntilDone phaseLabel="Switching to Private" hidden />);
   assert.match(markup, new RegExp(`class="${styles.phase} ${styles.antHidden}"`));
+});
+
+test('in Studio a covered ant leaves one quiet line saying the work goes on, with its real step', () => {
+  const covered = { working: true, antHidden: true, awaitingApproval: false };
+  assert.equal(coveredAntLine({ ...covered, phaseLabel: null }), 'Thinking...');
+  assert.equal(coveredAntLine({ ...covered, phaseLabel: 'Co-signing request cost' }), 'Co-signing request cost...');
+  // An approval card already says what the agent waits on.
+  assert.equal(coveredAntLine({ ...covered, awaitingApproval: true, phaseLabel: null }), null);
+  // Nothing to say when the ant can be seen or nothing runs.
+  assert.equal(coveredAntLine({ ...covered, antHidden: false, phaseLabel: null }), null);
+  assert.equal(coveredAntLine({ ...covered, working: false, phaseLabel: null }), null);
 });
