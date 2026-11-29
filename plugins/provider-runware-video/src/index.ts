@@ -26,9 +26,17 @@ export const RUNWARE_DEFAULT_BASE_URL = 'https://api.runware.ai';
 
 const API_PATH = '/v1';
 const HEALTH_CHECK_TIMEOUT_MS = 15_000;
-/** How often, and how far apart, a create with a lost answer is looked up: Runware may still be registering the task. */
+/** How often, how far apart and how long a create with a lost answer is looked up: Runware may still be registering the task. */
 const TASK_LOOKUP_ATTEMPTS = 3;
 const TASK_LOOKUP_DELAY_MS = 2_000;
+const TASK_LOOKUP_TIMEOUT_MS = 5_000;
+/** Connection errors from before a request reached Runware: such a create cannot have made a task. */
+const NOT_CONNECTED_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+
+function neverReachedRunware(cause: unknown): boolean {
+  const code = (cause as { cause?: { code?: unknown } } | undefined)?.cause?.code;
+  return typeof code === 'string' && NOT_CONNECTED_CODES.has(code);
+}
 
 /** Codes that describe the seller's account, not the job: the job may still finish once the seller fixes them. */
 const ACCOUNT_ERROR_CODES = new Set(['insufficientCredits', 'invalidApiKey']);
@@ -103,7 +111,9 @@ const plugin: AntseedProviderPlugin = {
       for (let attempt = 0; attempt < TASK_LOOKUP_ATTEMPTS; attempt += 1) {
         if (attempt > 0) await new Promise(resolve => setTimeout(resolve, TASK_LOOKUP_DELAY_MS));
         try {
-          const response = await call([{ taskType: 'getResponse', taskUUID }], AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS));
+          const response = await call([{ taskType: 'getResponse', taskUUID }], AbortSignal.timeout(TASK_LOOKUP_TIMEOUT_MS));
+          // A refused key answers the same every time; a rate limit or a server error may not.
+          if (response.status === 401 || response.status === 403) return false;
           if (runwareData(await readJson(response)).some(entry => entry.taskUUID === taskUUID && entry.taskType === 'videoInference')) return true;
         } catch {
           // Looked up again after the delay.
@@ -166,12 +176,12 @@ const plugin: AntseedProviderPlugin = {
         }
         if (upstream.ok && !rejection && runwareData(answer).some(entry => entry.taskUUID === taskUUID)) return accepted();
         // A job Runware runs is billed to the seller, so one it may have taken without saying so is looked up and still
-        // handed to the buyer. A refused key or a rate limit is a clear no.
-        const unclear = !rejection && (upstream.ok || upstream.status >= 500);
+        // handed to the buyer. A 4xx (a refusal, a refused key, a rate limit) is a clear no.
+        const unclear = upstream.status >= 500 || (upstream.ok && !rejection);
         if (unclear && await runwareHasTask(taskUUID)) return accepted();
         return error(request, 502, 'runware_request_failed', 'Runware did not accept the request');
       } catch (cause) {
-        if (await runwareHasTask(taskUUID)) return accepted();
+        if (!neverReachedRunware(cause) && await runwareHasTask(taskUUID)) return accepted();
         if (cause instanceof Error && cause.name === 'TimeoutError') {
           return error(request, 504, 'upstream_upload_timeout', `Sending the request to Runware timed out (${(request.body.length / 1_000_000).toFixed(1)} MB). Send media as public https URLs or smaller files`);
         }

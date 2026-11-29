@@ -402,6 +402,7 @@ describe('create', () => {
     ['a create that timed out', timedOut],
     ['a server error', () => new Response('busy', { status: 502 })],
     ['an answer without the task', () => runware({ data: [] })],
+    ['a server error that gives a reason', () => runware({ data: [], errors: [{ code: 'internalError', message: 'Try again.' }] }, 500)],
   ])('hands the buyer a job Runware took after %s, since Runware bills it to the seller', async (_name, createAnswer) => {
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => JSON.parse(init!.body as string)[0].taskType === 'videoInference' ? createAnswer() : knowsTask(true)(init));
     vi.stubGlobal('fetch', fetchMock);
@@ -424,6 +425,16 @@ describe('create', () => {
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
+  it('stops looking a task up once Runware refuses the key', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => JSON.parse(init!.body as string)[0].taskType === 'videoInference'
+      ? timedOut()
+      : runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 401));
+    vi.stubGlobal('fetch', fetchMock);
+    expect((await withoutWaiting(provider().handleRequest(create()))).statusCode).toBe(504);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('finds a task Runware registers only after the first look', async () => {
     vi.useFakeTimers();
     let looks = 0;
@@ -436,7 +447,7 @@ describe('create', () => {
     ['an explicit refusal', () => runware({ data: [], errors: [{ code: 'invalidDuration', message: 'Invalid value for duration.' }] }, 400)],
     ['a rejected key', () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 401)],
     ['a rate limit', () => runware({ errors: [{ code: 'tooManyRequests', message: 'Slow down.' }] }, 429)],
-    ['a server error that gives a reason', () => runware({ data: [], errors: [{ code: 'internalError', message: 'Try again.' }] }, 500)],
+    ['a connection that never opened', () => { throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }) }); }],
   ])('looks nothing up after %s, a clear no', async (_name, answer) => {
     const fetchMock = vi.fn(async () => answer());
     vi.stubGlobal('fetch', fetchMock);

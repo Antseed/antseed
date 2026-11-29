@@ -1468,8 +1468,8 @@ test('an edit is refused when it leaves a service of a unit-priced plugin withou
   edited.alibaba!.services.wan = {};
   edited.alibaba!.services.happyhorse = { enabled: false };
   assert.deepEqual(sellerUnitPricingProblems(edited), [
-    'runware/kling needs unit pricing for the fal-video protocol (--unit-billing-models), or the seller refuses to start',
-    'alibaba/wan needs unit pricing for the fal-video protocol (--unit-billing-models), or the seller refuses to start',
+    'runware/kling needs unit pricing for the fal-video protocol, or the seller refuses to start',
+    'alibaba/wan needs unit pricing for the fal-video protocol, or the seller refuses to start',
   ]);
   assert.throws(() => assertNoNewSellerPriceProblems(providers, edited), /runware\/kling/);
   // A problem saved earlier never blocks another edit, a respelled plugin included.

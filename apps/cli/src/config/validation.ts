@@ -88,21 +88,26 @@ export function sellerUnitPricingProblems(providers: Record<string, SellerProvid
     for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services ?? {})) {
       // The seller drops a disabled service before start, so turning one on is what adds the problem.
       if (serviceCfg.enabled === false || serviceCfg.unitBillingModels?.[protocol]) continue;
-      problems.push(`${providerName}/${serviceId} needs unit pricing for the ${protocol} protocol (--unit-billing-models), or the seller refuses to start`);
+      problems.push(`${providerName}/${serviceId} needs unit pricing for the ${protocol} protocol, or the seller refuses to start`);
     }
   }
   return problems;
 }
 
 /**
- * Refuses a seller config edit that leaves a price buyers would skip or a
- * service the seller can't start with. Only problems the edit adds count, so a
- * bad price saved earlier never blocks changing something else.
+ * The prices buyers would skip and the services the seller can't start with
+ * that a seller config edit adds. Only problems the edit adds count, so a bad
+ * price saved earlier never blocks changing something else.
  */
-export function assertNoNewSellerPriceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): void {
+export function newSellerPriceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): string[] {
   const problems = (providers: Record<string, SellerProviderConfig>) => [...sellerCachedPriceProblems(providers), ...sellerUnitPricingProblems(providers)];
   const existing = new Set(problems(before));
-  const added = problems(after).filter((problem) => !existing.has(problem));
+  return problems(after).filter((problem) => !existing.has(problem));
+}
+
+/** Refuses a seller config edit that adds a price problem (see `newSellerPriceProblems`). */
+export function assertNoNewSellerPriceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): void {
+  const added = newSellerPriceProblems(before, after);
   if (added.length > 0) throw new Error(added.join('\n'));
 }
 

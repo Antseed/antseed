@@ -44,9 +44,11 @@ test('the registry asks for the unit-pricing protocol each plugin requires, for 
       .filter((file) => file.endsWith('.ts') && !file.endsWith('.test.ts'))
       .map((file) => readFileSync(join(srcDir, file), 'utf8'))
       .join('\n')
+      // Comments name the function too; `//` after a colon is part of a URL.
+      .replace(/\/\*[\s\S]*?\*\/|(^|[^:])\/\/.*$/gm, '$1')
     const calls = source.split('parseRequiredUnitPricing(').length - 1
     if (calls === 0) continue
-    const protocols = [...source.matchAll(/parseRequiredUnitPricing\(([^;]*?)\);/g)].map(([, args]) => {
+    const protocols = [...source.matchAll(/parseRequiredUnitPricing\(([^()]*)\)/g)].map(([, args]) => {
       const last = args!.split(',').at(-1)!.trim()
       const literal = /^'([a-z0-9-]+)'$/.exec(last)?.[1]
       const constant = /^[A-Za-z_]\w*$/.test(last) ? new RegExp(`const ${last}\\s*(?::[^=]+)?=\\s*'([a-z0-9-]+)'`).exec(source)?.[1] : undefined

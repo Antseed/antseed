@@ -282,7 +282,14 @@ test('an output-only price edit is kept beside a cached-input price saved above 
   await updateSellerSettings(configPath, dir, { pricing: [{ provider: 'openai', service: 'glm-5.3', cachedInputUsdPerMillion: null }] })
 })
 
-test('the dashboard adds no model to a provider whose plugin needs unit pricing, even one without models yet', () => {
-  const raw = { seller: { providers: { runware: { plugin: 'runware-video', services: {} } } } }
-  assert.throws(() => applySellerSettingsPatch(raw, { addServices: [{ provider: 'runware', service: 'seedance', inputUsdPerMillion: 1, outputUsdPerMillion: 1 }] }), /runware bills per image or video/)
+test('the dashboard neither adds nor turns on a model without the unit pricing its plugin needs', () => {
+  const raw = () => ({ seller: { providers: {
+    runware: { plugin: 'runware-video', services: { kling: { enabled: false } } },
+    openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+  } } })
+  assert.throws(() => applySellerSettingsPatch(raw(), { addServices: [{ provider: 'runware', service: 'seedance', inputUsdPerMillion: 1, outputUsdPerMillion: 1 }] }),
+    /runware\/seedance needs unit pricing for the fal-video protocol/)
+  assert.throws(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }), /runware\/kling needs unit pricing/)
+  // Other edits still save.
+  assert.deepEqual(applySellerSettingsPatch(raw(), { maxConcurrentBuyers: 4 }), ['maxConcurrentBuyers'])
 })
