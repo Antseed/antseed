@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { TRUSTED_PLUGINS, TRUSTED_PROVIDER_PLUGINS, TRUSTED_ROUTER_PLUGINS, TRUSTED_VERIFIER_PLUGINS, requiredUnitBillingProtocol, resolvePluginPackage, servesKnownModelsOnly } from './registry.js'
+import { TRUSTED_PLUGINS, TRUSTED_PROVIDER_PLUGINS, TRUSTED_ROUTER_PLUGINS, TRUSTED_VERIFIER_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, resolvePluginPackage } from './registry.js'
 
 test('trusted plugin registry keeps typed lists and verifier invariants', () => {
   assert.deepEqual(TRUSTED_PLUGINS, [
@@ -29,9 +29,9 @@ test('requiredUnitBillingProtocol names the pricing a unit-priced provider needs
   assert.equal(requiredUnitBillingProtocol('@antseed/provider-runware-video'), 'fal-video')
   assert.equal(requiredUnitBillingProtocol('fal-image'), 'openai-images')
   assert.equal(requiredUnitBillingProtocol('openai'), undefined)
-  assert.equal(servesKnownModelsOnly('runware-video'), true)
-  assert.equal(servesKnownModelsOnly('@antseed/provider-runware-video'), true)
-  assert.equal(servesKnownModelsOnly('fal-video'), false)
+  assert.ok(knownUpstreamModels('runware-video')?.includes('bytedance:seedance@2.5'))
+  assert.equal(knownUpstreamModels('@antseed/provider-runware-video'), knownUpstreamModels('runware-video'))
+  assert.equal(knownUpstreamModels('fal-video'), undefined)
   assert.equal(requiredUnitBillingProtocol('@someone/other-plugin'), undefined)
 })
 
@@ -101,4 +101,22 @@ test('the registry asks for the unit-pricing protocol each plugin requires, for 
   assert.ok(required.size >= 5)
   const registered = new Map(TRUSTED_PROVIDER_PLUGINS.filter((plugin) => plugin.unitBillingProtocol).map((plugin) => [plugin.package, plugin.unitBillingProtocol]))
   assert.deepEqual(registered, required)
+})
+
+test('the registry lists the upstream models each plugin that serves only known models exports', async () => {
+  // Read from the built plugin (CI builds the plugins before the CLI tests), so the two lists never drift apart.
+  const pluginsDir = new URL('../../../../plugins/', import.meta.url)
+  const listed = TRUSTED_PROVIDER_PLUGINS.filter((plugin) => plugin.knownModels)
+  assert.ok(listed.length >= 1)
+  for (const plugin of listed) {
+    const dir = plugin.package.replace('@antseed/', '')
+    const module = await import(new URL(`${dir}/dist/index.js`, pluginsDir).href) as { KNOWN_UPSTREAM_MODELS?: readonly string[] }
+    assert.deepEqual(plugin.knownModels, module.KNOWN_UPSTREAM_MODELS, plugin.name)
+  }
+  // And a plugin that exports such a list is marked in the registry.
+  const exporting = readdirSync(fileURLToPath(pluginsDir))
+    .filter((dir) => existsSync(join(fileURLToPath(pluginsDir), dir, 'src', 'index.ts')))
+    .filter((dir) => /export const KNOWN_UPSTREAM_MODELS\b/.test(readFileSync(join(fileURLToPath(pluginsDir), dir, 'src', 'index.ts'), 'utf8')))
+    .map((dir) => `@antseed/${dir}`)
+  assert.deepEqual(exporting.sort(), listed.map((plugin) => plugin.package).sort())
 })

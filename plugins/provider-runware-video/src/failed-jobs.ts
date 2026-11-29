@@ -1,0 +1,91 @@
+import { readJsonRecordStrict, writeJsonFileAtomic } from '@antseed/provider-core';
+import { JOB_DEADLINE_MS } from './api.js';
+
+export const FAILED_JOBS_FILE = 'runware-video-failed-jobs.json';
+
+export interface FailedJob {
+  acceptedAt: number;
+  reason: string;
+}
+
+/**
+ * The jobs Runware reported failed. FAILED closes a job's payment channel, so a later retrieve answers the same and never
+ * delivers a video that could no longer be paid for. Kept in the seller's data directory, which every Runware provider of
+ * the seller shares, so a restart keeps them; without one, in memory only. A record is no use past the job's deadline,
+ * after which every retrieve fails anyway: it is removed when the file is next read or written.
+ */
+export interface FailedJobStore {
+  /** A job's failure, if it has one; `unreadable` while the saved file can't be read, when no job may be polled. */
+  lookup(taskUUID: string): FailedJob | undefined | 'unreadable';
+  /**
+   * Records a failure. A failure only counts once it is saved: forgotten after a restart, it would let a later retrieve
+   * deliver the video after FAILED closed its channel. False when it could not be saved, and then nothing is kept.
+   */
+  record(taskUUID: string, job: FailedJob): boolean;
+}
+
+export function failedJobStore(dataDir: string | undefined): FailedJobStore {
+  let unreadableWarned = false;
+  /** The saved failures, or null while the file can't be read (read again at the next lookup). */
+  const load = (): Map<string, FailedJob> | null => {
+    if (!dataDir) return new Map();
+    try {
+      const stored = readJsonRecordStrict(dataDir, FAILED_JOBS_FILE);
+      const jobs = current(stored);
+      unreadableWarned = false;
+      if (Object.keys(stored).length > jobs.size) save(jobs);
+      return jobs;
+    } catch (err) {
+      if (!unreadableWarned) console.warn(`[runware-video] Could not read ${FAILED_JOBS_FILE}; jobs before their deadline are not polled until it can be read: ${message(err)}`);
+      unreadableWarned = true;
+      return null;
+    }
+  };
+  /** Saves `jobs` merged with those the file holds, so one provider never drops another's; an unreadable file is kept. */
+  const save = (jobs: Map<string, FailedJob>): boolean => {
+    if (!dataDir) return true;
+    try {
+      const merged = new Map([...current(readJsonRecordStrict(dataDir, FAILED_JOBS_FILE)), ...jobs]);
+      writeJsonFileAtomic(dataDir, FAILED_JOBS_FILE, Object.fromEntries(merged));
+      return true;
+    } catch (err) {
+      console.warn(`[runware-video] Could not save failed jobs: ${message(err)}`);
+      return false;
+    }
+  };
+  let jobs = load();
+  return {
+    lookup(taskUUID) {
+      jobs ??= load();
+      return jobs ? jobs.get(taskUUID) : 'unreadable';
+    },
+    record(taskUUID, job) {
+      jobs ??= load();
+      if (!jobs) return false;
+      for (const [id, saved] of jobs) if (expired(saved)) jobs.delete(id);
+      jobs.set(taskUUID, job);
+      if (save(jobs)) return true;
+      jobs.delete(taskUUID);
+      return false;
+    },
+  };
+}
+
+/** The failures in `stored` (a saved file's contents) still before their deadline. */
+function current(stored: Record<string, unknown>): Map<string, FailedJob> {
+  const jobs = new Map<string, FailedJob>();
+  for (const [taskUUID, job] of Object.entries(stored as Record<string, { acceptedAt?: unknown; reason?: unknown }>)) {
+    if (typeof job?.acceptedAt === 'number' && typeof job.reason === 'string' && !expired({ acceptedAt: job.acceptedAt })) {
+      jobs.set(taskUUID, { acceptedAt: job.acceptedAt, reason: job.reason });
+    }
+  }
+  return jobs;
+}
+
+function expired(job: Pick<FailedJob, 'acceptedAt'>): boolean {
+  return Date.now() - job.acceptedAt > JOB_DEADLINE_MS;
+}
+
+function message(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}

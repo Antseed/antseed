@@ -7,8 +7,7 @@ import { resolveGasRefuelConfig } from '../config/gas-refuel.js'
 import { configFromObject, resolveConfigPath } from '../config/loader.js'
 import { isPricedSellerService } from '../config/effective.js'
 import type { AntseedConfig, SellerFreeTierCLIConfig, TokenPricingUsdPerMillion } from '../config/types.js'
-import { cachedPriceProblem, configUnitPricingProblems, problemsAdded, sellerUnitPricingProblems } from '../config/validation.js'
-import { servesKnownModelsOnly } from '../plugins/registry.js'
+import { cachedPriceProblem, configUnitPricingProblems, problemsAdded, sellerUnitPricingProblems, unknownUpstreamModelProblems } from '../config/validation.js'
 import type { SellerProviderConfig } from '../config/types.js'
 import { ConsoleError } from '../console-error.js'
 import type { FreeTierProgramView, SellerUnitComponent, SellerAlertSettings, SellerAlertsPatch, SellerFreeTierProgramSettings, SellerSettings, SellerSettingsPatch } from '../gateway/console-api/types.js'
@@ -254,14 +253,12 @@ function child(parent: JsonObject, key: string): JsonObject {
 }
 
 /**
- * Whether the dashboard adds no model to a provider, and its Add model form leaves it out: one whose models carry unit
- * prices in the config (those replace the seller environment's map at start, so an added model would be unpriced), or
- * whose plugin serves only the upstream models it knows (an added alias would stop the seller at start). A provider
- * priced only in the seller's environment otherwise takes added models, priced there.
+ * Whether a provider's models carry unit prices in the config. Those replace the seller environment's map at start, so a
+ * model added here without them would be unpriced: the dashboard adds none to such a provider, and its Add model form
+ * leaves it out. A provider priced only in the seller's environment takes added models, priced there.
  */
-export function unitBilledProvider(entry: { plugin?: unknown; services?: Record<string, { unitBillingModels?: unknown }> }): boolean {
-  return (typeof entry.plugin === 'string' && servesKnownModelsOnly(entry.plugin.trim()))
-    || Object.values(entry.services ?? {}).some((service) => service.unitBillingModels !== undefined)
+export function unitBilledProvider(entry: { services?: Record<string, { unitBillingModels?: unknown }> }): boolean {
+  return Object.values(entry.services ?? {}).some((service) => service.unitBillingModels !== undefined)
 }
 
 /** The providers the seller starts: those `startedProviders` names that the config has, or all of them when it names none. */
@@ -474,7 +471,7 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
       const services = (provider.services ??= {})
       if (Object.hasOwn(services, id)) bad(`addServices: ${id} is already offered under ${String(item.provider)}`)
       const plugin = (provider as { plugin?: unknown }).plugin
-      if (unitBilledProvider({ plugin, services })) bad(`addServices: ${String(item.provider)} bills per image or video; add its models in the config file, with their capabilities and unit prices`)
+      if (unitBilledProvider({ services })) bad(`addServices: ${String(item.provider)} bills per image or video; add its models in the config file, with their capabilities and unit prices`)
       if (singleServicePlugin(plugin)) bad(`addServices: ${String(item.provider)} is a routing provider that offers exactly one service`)
       const added: JsonObject = {}
       if (item.upstreamModel !== undefined && item.upstreamModel !== null && item.upstreamModel !== '') {
@@ -508,9 +505,12 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
     const named = started === loaded ? '' : ` by the providers this seller starts (${Object.keys(started).join(', ')})`
     if (!offered) bad(`At least one model must stay offered${named}: the seller does not start without one (and this dashboard with it)`)
   }
-  // Checked once on the whole edit, as the CLI's config commands do: a model turned on without the unit pricing its plugin needs.
+  // Checked once on the whole edit, as the CLI's config commands do: a model turned on that its plugin doesn't serve, or
+  // without the unit pricing its plugin needs.
   const providersAfter = started
   if (providersBefore && providersAfter) {
+    const unserved = problemsAdded(unknownUpstreamModelProblems, providersBefore, providersAfter)
+    if (unserved.length > 0) bad(unserved.join('; '))
     // A dashboard in the seller's own process checks prices its environment supplies too; one beside a seller started
     // elsewhere can't read that environment, so such prices are left to the seller to check at start.
     const check = sellerEnv ? (providers: Record<string, SellerProviderConfig>) => sellerUnitPricingProblems(providers, sellerEnv) : configUnitPricingProblems

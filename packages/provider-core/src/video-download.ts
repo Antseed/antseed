@@ -67,14 +67,35 @@ export async function fetchVideoFile(url: string, signal: AbortSignal, options: 
   }
 }
 
+/** A JSON answer too large to read in full: what it says is unknown, so it says nothing final about a job. */
+export class VideoJsonTooLargeError extends Error {
+  constructor() {
+    super(`Upstream JSON answer is over ${MAX_VIDEO_JSON_BYTES} bytes`);
+    this.name = 'VideoJsonTooLargeError';
+  }
+}
+
 /**
  * An upstream's JSON object answer, or null when it is too large, not JSON, or not an object. The body is read in
  * chunks and the read cancelled once it passes the limit, whatever Content-Length says. A body that fails to arrive
  * throws, so the caller answers a retryable error rather than read it as a refusal.
  */
 export async function readVideoJson(response: Response): Promise<Record<string, unknown> | null> {
+  try {
+    return await readCompleteVideoJson(response);
+  } catch (err) {
+    if (err instanceof VideoJsonTooLargeError) return null;
+    throw err;
+  }
+}
+
+/**
+ * `readVideoJson` for a caller that must tell an unread body from one with nothing in it (such as a refusal without a
+ * reason): a body too large to read throws `VideoJsonTooLargeError` instead of reading as null.
+ */
+export async function readCompleteVideoJson(response: Response): Promise<Record<string, unknown> | null> {
   const body = await readBounded(response, MAX_VIDEO_JSON_BYTES);
-  if (!body) return null;
+  if (!body) throw new VideoJsonTooLargeError();
   try {
     const parsed = JSON.parse(body.toString('utf8')) as unknown;
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;

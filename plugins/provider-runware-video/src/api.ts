@@ -59,7 +59,15 @@ export function parseJobRequestId(requestId: string): { taskUUID: string; accept
 /** Codes that describe the seller's account, not the job: the job may still finish once the seller fixes them. */
 export const ACCOUNT_ERROR_CODES = new Set(['insufficientCredits', 'invalidApiKey']);
 /** Codes of a temporary problem, which never end a job whatever else the answer says. */
-const RETRYABLE_ERROR_CODES = new Set(['tooManyRequests', 'rateLimitExceeded', 'timeoutRequest', 'serviceUnavailable']);
+const RATE_LIMIT_ERROR_CODES = new Set(['tooManyRequests', 'rateLimitExceeded']);
+const RETRYABLE_ERROR_CODES = new Set([...RATE_LIMIT_ERROR_CODES, 'timeoutRequest', 'serviceUnavailable']);
+
+/** A temporary Runware error code's kind: a rate limit, or another temporary problem; undefined for any other code. */
+export function runwareErrorKind(code: unknown): 'rate_limited' | 'temporary' | undefined {
+  if (typeof code !== 'string') return undefined;
+  if (RATE_LIMIT_ERROR_CODES.has(code)) return 'rate_limited';
+  return RETRYABLE_ERROR_CODES.has(code) ? 'temporary' : undefined;
+}
 /** Statuses of a status request that failed on its own: a timeout, a refused key, a rate limit. */
 const TEMPORARY_STATUSES = new Set([401, 403, 408, 429]);
 

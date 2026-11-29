@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { VIDEO_DOWNLOAD_BUSY_CODE as NODE_BUSY_CODE } from '@antseed/node';
 import type { SerializedHttpRequest } from '@antseed/node';
-import { DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, VideoFile, createVideoResponseStreamer, fetchVideoFile, readVideoJson, parseMaxVideoDownloads, retrieveVideo, streamVideoResponse, videoDownloadSignal, videoJsonResponse } from './video-download.js';
+import { DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, VideoFile, createVideoResponseStreamer, fetchVideoFile, readCompleteVideoJson, readVideoJson, parseMaxVideoDownloads, VideoJsonTooLargeError, retrieveVideo, streamVideoResponse, videoDownloadSignal, videoJsonResponse } from './video-download.js';
 
 const request: SerializedHttpRequest = { requestId: 'r', method: 'POST', path: '/fal/v1/video/retrieve', headers: {}, body: new Uint8Array(0) };
 
@@ -138,6 +138,14 @@ describe('readVideoJson', () => {
     expect(await readVideoJson(new Response(JSON.stringify({ status: 'ok' })))).toEqual({ status: 'ok' });
     expect(await readVideoJson(new Response('[1]'))).toBeNull();
     expect(await readVideoJson(new Response('not json'))).toBeNull();
+  });
+
+  it('tells a body too large to read from an empty one, for a caller that needs to', async () => {
+    const large = () => new Response('x'.repeat(2 * 1024 * 1024));
+    await expect(readCompleteVideoJson(large())).rejects.toBeInstanceOf(VideoJsonTooLargeError);
+    await expect(readCompleteVideoJson(new Response('x', { headers: { 'content-length': String(2 * 1024 * 1024) } }))).rejects.toBeInstanceOf(VideoJsonTooLargeError);
+    expect(await readCompleteVideoJson(new Response(''))).toBeNull();
+    expect(await readVideoJson(large())).toBeNull();
   });
 
   it('throws when the body breaks off, so the caller answers a retryable error rather than read it as a refusal', async () => {

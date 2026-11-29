@@ -1432,7 +1432,7 @@ test('loadConfig reads seller buyerLimits and rejects non-positive ones', async 
 });
 
 test('sellerCachedPriceProblems names each price buyers would skip, and an edit is refused only for one it adds', async () => {
-  const { assertNoNewSellerPriceProblems, sellerCachedPriceProblems } = await import('./validation.js');
+  const { assertNoNewSellerServiceProblems, sellerCachedPriceProblems } = await import('./validation.js');
   const providers = {
     openai: {
       plugin: 'openai',
@@ -1448,14 +1448,42 @@ test('sellerCachedPriceProblems names each price buyers would skip, and an edit 
   assert.equal(problems.length, 2);
   assert.match(problems[0]!, /^openai default prices: cached-input price \$3 per 1M tokens is above the input price \$1\. Buyers skip/);
   assert.match(problems[1]!, /^openai\/cheap: cached-input price \$50000/);
-  assert.doesNotThrow(() => assertNoNewSellerPriceProblems(providers, structuredClone(providers)));
+  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, structuredClone(providers)));
   const edited = structuredClone(providers);
   edited.openai.services.fine.pricing.inputUsdPerMillion = 0.5;
-  assert.throws(() => assertNoNewSellerPriceProblems(providers, edited), /openai\/fine: cached-input price \$1 per 1M tokens is above the input price \$0\.5/);
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, edited), /openai\/fine: cached-input price \$1 per 1M tokens is above the input price \$0\.5/);
+});
+
+test('an edit is refused when it maps a service to an upstream model its plugin refuses at start', async () => {
+  const { assertNoNewSellerServiceProblems, unknownUpstreamModelProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const pricing = { unitBillingModels: { 'fal-video': perSecond } };
+  const providers: Record<string, SellerProviderConfig> = {
+    runware: { plugin: 'runware-video', services: { seedance: { ...pricing, upstreamModel: 'bytedance:seedance@2.5' }, old: { ...pricing, enabled: false } } },
+    fal: { plugin: 'fal-video', services: { 'bytedance/seedance-2.5/text-to-video': pricing } },
+  };
+  assert.deepEqual(unknownUpstreamModelProblems(providers), []);
+  // The service id buyers know, with no upstream model, is not a Runware model.
+  const added = structuredClone(providers);
+  added.runware!.services['bytedance/seedance-2.5/text-to-video'] = pricing;
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, added), /runware\/bytedance\/seedance-2\.5\/text-to-video maps to bytedance\/seedance-2\.5\/text-to-video, which its plugin does not serve[^]*bytedance:seedance@2\.5/);
+  const mapped = structuredClone(providers);
+  mapped.runware!.services['bytedance/seedance-2.5/text-to-video'] = { ...pricing, upstreamModel: 'bytedance:seedance@2.5' };
+  assert.deepEqual(assertNoNewSellerServiceProblems(providers, mapped), []);
+  // Changing a model's upstream, or turning on a disabled one, is checked too; a respelled plugin is not a new problem.
+  const changed = structuredClone(providers);
+  changed.runware!.services.seedance!.upstreamModel = 'seedance';
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, changed), /runware\/seedance maps to seedance/);
+  const enabled = structuredClone(providers);
+  delete enabled.runware!.services.old!.enabled;
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, enabled), /runware\/old maps to old/);
+  const respelled = structuredClone(enabled);
+  respelled.runware!.plugin = '@antseed/provider-runware-video';
+  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(enabled, respelled));
 });
 
 test('an edit is refused when it leaves a service of a unit-priced plugin without pricing for its protocol', async () => {
-  const { assertNoNewSellerPriceProblems, sellerUnitPricingProblems } = await import('./validation.js');
+  const { assertNoNewSellerServiceProblems, sellerUnitPricingProblems } = await import('./validation.js');
   const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
   const providers: Record<string, SellerProviderConfig> = {
     runware: { plugin: 'runware-video', services: { seedance: { unitBillingModels: { 'fal-video': perSecond } } } },
@@ -1471,11 +1499,11 @@ test('an edit is refused when it leaves a service of a unit-priced plugin withou
     'runware/kling needs unit pricing for the fal-video protocol, or the seller refuses to start',
     'alibaba/wan needs unit pricing for the fal-video protocol, or the seller refuses to start',
   ]);
-  assert.throws(() => assertNoNewSellerPriceProblems(providers, edited), /runware\/kling needs unit pricing[^]*--unit-billing-models/);
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, edited), /runware\/kling needs unit pricing[^]*--unit-billing-models/);
   // A problem saved earlier never blocks another edit, a respelled plugin included.
   const respelled = structuredClone(edited);
   respelled.runware!.plugin = '@antseed/provider-runware-video';
-  assert.doesNotThrow(() => assertNoNewSellerPriceProblems(edited, respelled));
+  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(edited, respelled));
   // Without inline prices the plugin starts with the environment's map, as seller start passes it; inline prices replace that map.
   const envPriced = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ wan: { 'fal-video': perSecond }, kling: { 'fal-video': perSecond } }) };
   assert.deepEqual(sellerUnitPricingProblems({ alibaba: edited.alibaba! }, envPriced), []);
@@ -1495,16 +1523,16 @@ test('an edit is refused when it leaves a service of a unit-priced plugin withou
   try {
     const enabled = structuredClone(edited);
     delete enabled.alibaba!.services.happyhorse!.enabled;
-    assert.deepEqual(assertNoNewSellerPriceProblems(edited, enabled), [
+    assert.deepEqual(assertNoNewSellerServiceProblems(edited, enabled), [
       "alibaba/happyhorse has no fal-video unit pricing in the config; the seller starts only if its environment's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it",
     ]);
     // A plugin that needs another protocol's pricing is a new gap for every service; a respelled plugin is not.
     const switched = structuredClone(edited);
     switched.alibaba!.plugin = 'venice-video';
-    assert.deepEqual(assertNoNewSellerPriceProblems(edited, switched).map((line) => line.split(' has ')[0]), ['alibaba/wan']);
+    assert.deepEqual(assertNoNewSellerServiceProblems(edited, switched).map((line) => line.split(' has ')[0]), ['alibaba/wan']);
     const alias = structuredClone(edited);
     alias.alibaba!.plugin = 'alibaba-video';
-    assert.deepEqual(assertNoNewSellerPriceProblems(edited, alias), []);
+    assert.deepEqual(assertNoNewSellerServiceProblems(edited, alias), []);
   } finally {
     if (previous !== undefined) process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = previous;
   }

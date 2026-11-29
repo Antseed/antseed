@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolvePluginPackage } from '../../../plugins/registry.js';
-import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupUnitBillingAnswer } from './setup.js';
+import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupUnitBillingAnswer, setupUpstreamModelProblem } from './setup.js';
 
 test('resolvePluginPackage resolves trusted plugin aliases', () => {
   assert.equal(resolvePluginPackage('openai'), '@antseed/provider-openai');
@@ -77,6 +77,15 @@ test('seller setup asks again for a price that is not a number, or a cached-inpu
   assert.match(setupCachedPriceProblem(50000, 0.0001) ?? '', /At most the input price \(\$0\.0001\): buyers skip/);
   assert.equal(setupCachedPriceProblem(0.0001, 0.0001), null);
   assert.equal(setupCachedPriceProblem(0.05, 0.5), null);
+});
+
+test('setupUpstreamModelProblem keeps a Runware service off a model the plugin would refuse at start', () => {
+  // The service id buyers know, with the upstream answer left blank, is not a Runware model.
+  assert.match(setupUpstreamModelProblem('runware-video', 'bytedance/seedance-2.5/text-to-video', '') ?? '', /runware-video serves only bytedance:seedance@2\.5[^]*bytedance\/seedance-2\.5\/text-to-video would stop the seller/);
+  assert.equal(setupUpstreamModelProblem('runware-video', 'bytedance/seedance-2.5/text-to-video', ' bytedance:seedance@2.5 '), null);
+  assert.equal(setupUpstreamModelProblem('runware-video', 'klingai:kling-video@3-pro', ''), null);
+  // Other plugins take any upstream model.
+  assert.equal(setupUpstreamModelProblem('fal-video', 'bytedance/seedance-2.5/text-to-video', ''), null);
 });
 
 test('setupUnitBillingAnswer requires the pricing a unit-priced plugin needs to start, and keeps it optional for others', () => {

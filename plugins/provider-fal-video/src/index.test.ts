@@ -241,6 +241,17 @@ it('keeps a job open when its result answer breaks off before its body arrives',
   expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
 });
 
+it('keeps a job open when its refused result is too large to read, which is no answer without a reason', async () => {
+  for (const headers of [{ 'content-length': String(2 * 1024 * 1024) }, {}]) {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))
+      .mockResolvedValueOnce(new Response('x'.repeat(2 * 1024 * 1024), { status: 422, headers })));
+    const response = await stream(plugin.createProvider(config) as Provider);
+    expect(response.statusCode).toBe(502);
+    expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
+  }
+});
+
 it('reports a job as FAILED without a reason when fal gives none', async () => {
   vi.stubGlobal('fetch', vi.fn()
     .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))

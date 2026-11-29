@@ -8,7 +8,7 @@ import { getGlobalOptions } from '../types.js';
 import { loadConfig, saveConfig } from '../../../config/loader.js';
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js';
 import { assertValidConfig } from '../../../config/validation.js';
-import { TRUSTED_PLUGINS, requiredUnitBillingProtocol } from '../../../plugins/registry.js';
+import { TRUSTED_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol } from '../../../plugins/registry.js';
 import { installPlugin } from '../../../plugins/manager.js';
 import type { AntseedConfig, SellerProviderConfig, SellerServiceConfig } from '../../../config/types.js';
 import { isImageModelId } from '@antseed/provider-core';
@@ -53,6 +53,18 @@ export function parsePriceAnswer(text: string): number | undefined | null {
 export function setupCachedPriceProblem(cached: number, input: number): string | null {
   return cached > input
     ? `At most the input price ($${input}): buyers skip an offer whose cached input costs more than its input.`
+    : null;
+}
+
+/**
+ * Why the wizard's upstream model answer can't be used, or null. A blank answer maps the service to its own id; a plugin
+ * that serves only the models it knows refuses to start on another, so the answer (or that id) must be one of them.
+ */
+export function setupUpstreamModelProblem(pluginName: string, serviceId: string, answer: string): string | null {
+  const known = knownUpstreamModels(pluginName);
+  const upstream = answer.trim() || serviceId;
+  return known && !known.includes(upstream)
+    ? `${pluginName} serves only ${known.join(', ')}; ${upstream} would stop the seller at start. Enter one of them.`
     : null;
 }
 
@@ -271,7 +283,15 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
           const serviceId = serviceIdInput.trim();
           if (!serviceId) break;
 
-          const upstreamInput = await rl.question(`Upstream model [${serviceId}]: `);
+          const knownModels = knownUpstreamModels(pluginName);
+          if (knownModels) console.log(chalk.dim(`  ${pluginName} serves: ${knownModels.join(', ')}`));
+          let upstreamInput: string;
+          for (;;) {
+            upstreamInput = await rl.question(`Upstream model [${serviceId}]: `);
+            const problem = setupUpstreamModelProblem(pluginName, serviceId, upstreamInput);
+            if (!problem) break;
+            console.log(chalk.yellow(`  ${problem}`));
+          }
           const svcInput = await askPrice(rl, 'Input price (USD/1M, or enter for provider default): ');
           const svcOutput = await askPrice(rl, 'Output price (USD/1M, or enter for provider default): ');
           // A model with its own prices doesn't take the provider's cached-input price, so ask for its own.

@@ -224,7 +224,7 @@ test('after a start without --provider, a provider added since is checked too, s
   const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
   writeFileSync(configPath, JSON.stringify({ seller: { providers: {
     a: { plugin: 'openai', services: { one: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
-    runware: { plugin: 'runware-video', services: { seedance: { unitBillingModels: { 'fal-video': perSecond } }, kling: { enabled: false } } },
+    runware: { plugin: 'runware-video', services: { seedance: { upstreamModel: 'bytedance:seedance@2.5', unitBillingModels: { 'fal-video': perSecond } }, kling: { upstreamModel: 'klingai:kling-video@3-standard', enabled: false } } },
   } } }))
   // The seller started every provider configured then (only a); runware was added while it ran.
   writeFileSync(join(dir, 'daemon.state.json'), JSON.stringify({ updatedAt: Date.now(), selectedProviders: ['a'], providersChosen: false, providerPricing: { a: {} } }))
@@ -245,21 +245,32 @@ test('a draft provider the seller would not load never counts as the model that 
 test('the dashboard in the seller\'s own process checks prices its environment supplies', () => {
   const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
   const raw = () => ({ seller: { providers: {
-    runware: { plugin: 'runware-video', services: { seedance: {}, kling: { enabled: false } } },
+    runware: { plugin: 'runware-video', services: { seedance: { upstreamModel: 'bytedance:seedance@2.5' }, kling: { upstreamModel: 'klingai:kling-video@3-standard', enabled: false } } },
     openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
   } } })
   const sellerEnv = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ seedance: { 'fal-video': perSecond } }) }
   assert.throws(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }, null, sellerEnv), /runware\/kling needs unit pricing/)
-  // Runware serves only the models it knows, so none is added from here.
-  assert.throws(() => applySellerSettingsPatch(raw(), { addServices: [{ provider: 'runware', service: 'wan', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }] }, null, sellerEnv), /runware bills per image or video; add its models in the config file/)
-  const fal = () => ({ seller: { providers: {
-    fal: { plugin: 'fal-video', services: { wan: {} } },
+  const fast = { provider: 'runware', service: 'fast', upstreamModel: 'bytedance:seedance@2.0-fast', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
+  assert.throws(() => applySellerSettingsPatch(raw(), { addServices: [fast] }, null, sellerEnv), /runware\/fast needs unit pricing/)
+  const pricedEnv = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ seedance: { 'fal-video': perSecond }, kling: { 'fal-video': perSecond }, fast: { 'fal-video': perSecond } }) }
+  assert.doesNotThrow(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }, null, pricedEnv))
+  assert.deepEqual(applySellerSettingsPatch(raw(), { addServices: [fast] }, null, pricedEnv), ['services'])
+})
+
+test('the dashboard neither adds nor turns on a Runware model the plugin would refuse at start', () => {
+  const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
+  const raw = () => ({ seller: { providers: {
+    runware: { plugin: 'runware-video', services: { seedance: { upstreamModel: 'bytedance:seedance@2.5' }, old: { enabled: false } } },
     openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
   } } })
-  const falEnv = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ wan: { 'fal-video': perSecond } }) }
-  assert.throws(() => applySellerSettingsPatch(fal(), { addServices: [{ provider: 'fal', service: 'kling', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }] }, null, falEnv), /fal\/kling needs unit pricing/)
-  const pricedEnv = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ seedance: { 'fal-video': perSecond }, kling: { 'fal-video': perSecond } }) }
-  assert.doesNotThrow(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }, null, pricedEnv))
+  const sellerEnv = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify(Object.fromEntries(['seedance', 'old', 'bytedance/seedance-2.5/text-to-video'].map((id) => [id, { 'fal-video': perSecond }]))) }
+  // The service id buyers know, with no upstream model, is not a Runware model, priced or not.
+  const added = { provider: 'runware', service: 'bytedance/seedance-2.5/text-to-video', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
+  assert.throws(() => applySellerSettingsPatch(raw(), { addServices: [added] }, null, sellerEnv), /runware\/bytedance\/seedance-2\.5\/text-to-video maps to bytedance\/seedance-2\.5\/text-to-video, which its plugin does not serve/)
+  assert.deepEqual(applySellerSettingsPatch(raw(), { addServices: [{ ...added, upstreamModel: 'bytedance:seedance@2.5' }] }, null, sellerEnv), ['services'])
+  // An earlier model mapped to nothing Runware serves stays off.
+  assert.throws(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'old', enabled: true }] }, null, sellerEnv), /runware\/old maps to old/)
+  assert.throws(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'old', enabled: true }] }), /runware\/old maps to old/)
 })
 
 test('removing a model takes it out of the backup upstreams that list it', async () => {
@@ -330,8 +341,8 @@ test('the dashboard neither adds nor turns on a model without the unit pricing i
   // The seedance model's own prices replace any from the seller's environment, so kling's missing price is certain.
   const raw = () => ({ seller: { providers: {
     runware: { plugin: 'runware-video', services: {
-      seedance: { unitBillingModels: { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] } } },
-      kling: { enabled: false },
+      seedance: { upstreamModel: 'bytedance:seedance@2.5', unitBillingModels: { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] } } },
+      kling: { upstreamModel: 'klingai:kling-video@3-standard', enabled: false },
     } },
     openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
   } } })
@@ -362,7 +373,7 @@ test('a provider priced only in the seller\'s environment takes added models; on
 test('the dashboard leaves a price only the seller\'s environment would supply for the seller to check', () => {
   // The dashboard may serve a seller started with another environment, so it can't tell such a price is missing.
   const raw = { seller: { providers: {
-    runware: { plugin: 'runware-video', services: { kling: { enabled: false } } },
+    runware: { plugin: 'runware-video', services: { kling: { upstreamModel: 'klingai:kling-video@3-standard', enabled: false } } },
     openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
   } } }
   assert.doesNotThrow(() => applySellerSettingsPatch(raw, { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }))

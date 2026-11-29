@@ -10,10 +10,10 @@ export interface TrustedPlugin {
   /** A provider that refuses to start unless every service has unit pricing for this protocol. */
   unitBillingProtocol?: ServiceApiProtocol
   /**
-   * A provider that serves only the upstream models it knows and refuses to start on another: its models are added in
-   * the config file, each mapped to one of them, never from the seller dashboard.
+   * The only upstream models a provider serves (its plugin's `KNOWN_UPSTREAM_MODELS`): it refuses to start on another,
+   * so the CLI and the seller dashboard refuse to save a service mapped to one.
    */
-  knownModelsOnly?: true
+  knownModels?: readonly string[]
 }
 
 export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
@@ -21,7 +21,8 @@ export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
   { name: 'fal-video', type: 'provider', description: 'fal.ai video models (queue API)', package: '@antseed/provider-fal-video', unitBillingProtocol: 'fal-video' },
   { name: 'fal-image', type: 'provider', description: 'fal.ai image models (OpenAI Images API)', package: '@antseed/provider-fal-image', unitBillingProtocol: 'openai-images' },
   { name: 'alibaba-video', type: 'provider', description: 'Alibaba Cloud Model Studio video models (Wan, HappyHorse)', package: '@antseed/provider-alibaba-video', unitBillingProtocol: 'fal-video' },
-  { name: 'runware-video', type: 'provider', description: 'Runware video models (Seedance, Kling)', package: '@antseed/provider-runware-video', unitBillingProtocol: 'fal-video', knownModelsOnly: true },
+  { name: 'runware-video', type: 'provider', description: 'Runware video models (Seedance, Kling)', package: '@antseed/provider-runware-video', unitBillingProtocol: 'fal-video',
+    knownModels: ['bytedance:seedance@2.5', 'bytedance:seedance@2.0', 'bytedance:seedance@2.0-fast', 'klingai:kling-video@3-standard', 'klingai:kling-video@3-pro'] },
   {
     name: 'anthropic',
     type: 'provider',
@@ -108,9 +109,9 @@ export function requiredUnitBillingProtocol(nameOrPackage: string): ServiceApiPr
   return trustedPlugin(nameOrPackage)?.unitBillingProtocol
 }
 
-/** Whether a plugin serves only the upstream models it knows (see `TrustedPlugin.knownModelsOnly`). */
-export function servesKnownModelsOnly(nameOrPackage: string): boolean {
-  return trustedPlugin(nameOrPackage)?.knownModelsOnly === true
+/** The only upstream models a plugin serves, or undefined when it takes any (see `TrustedPlugin.knownModels`). */
+export function knownUpstreamModels(nameOrPackage: string): readonly string[] | undefined {
+  return trustedPlugin(nameOrPackage)?.knownModels
 }
 
 function trustedPlugin(nameOrPackage: string): TrustedPlugin | undefined {

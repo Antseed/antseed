@@ -14,8 +14,8 @@ import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
-import { requiredUnitBillingProtocol } from '../plugins/registry.js';
-import { parseServiceUnitBillingModelsJson } from '@antseed/provider-core';
+import { knownUpstreamModels, requiredUnitBillingProtocol } from '../plugins/registry.js';
+import { parseServiceUnitBillingModelsJson, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
 
 const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
@@ -102,7 +102,7 @@ type UnitPricingMap = ServiceUnitBillingModelsV1;
 /** `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` from `env`, read as the plugin reads it (a map it would refuse prices nothing). */
 function environmentUnitPricing(env: NodeJS.ProcessEnv): UnitPricingMap {
   try {
-    return parseServiceUnitBillingModelsJson(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']) ?? {};
+    return parseServiceUnitBillingModelsJson(env[UNIT_BILLING_MODELS_CONFIG_FIELD.key]) ?? {};
   } catch {
     return {};
   }
@@ -153,6 +153,26 @@ function startingUnitPricing(providerCfg: SellerProviderConfig, envPricing: Unit
 }
 
 /**
+ * The services a provider's plugin would refuse at start: mapped to an upstream model outside the only ones it serves
+ * (`knownModels` in the registry). A disabled service is dropped before start, so it counts only once turned on.
+ */
+export function unknownUpstreamModelProblems(providers: Record<string, SellerProviderConfig>): string[] {
+  const problems: string[] = [];
+  for (const [provider, providerCfg] of Object.entries(providers)) {
+    const known = knownUpstreamModels(providerCfg.plugin?.trim() ?? '');
+    if (!known) continue;
+    for (const [service, serviceCfg] of Object.entries(providerCfg.services ?? {})) {
+      // As `seller start` maps it: the service's own id unless it names another upstream model.
+      const upstream = serviceCfg.upstreamModel || service;
+      if (serviceCfg.enabled === false || known.includes(upstream)) continue;
+      // The plugin is left out of the text: respelling it (alias or package) is not a new problem.
+      problems.push(`${provider}/${service} maps to ${upstream}, which its plugin does not serve, so the seller refuses to start; set its upstream model to one of ${known.join(', ')}`);
+    }
+  }
+  return problems;
+}
+
+/**
  * The problems `check` finds after a seller config edit that it did not find
  * before. Only problems the edit adds count, so a bad price saved earlier never
  * blocks changing something else.
@@ -172,14 +192,15 @@ function addedEntries<T>(before: readonly T[], after: readonly T[], key: (entry:
 }
 
 /**
- * Refuses a CLI seller config edit that adds a price buyers would skip, or a service the config itself leaves
- * unpriced (its other services' prices replace the environment's). A service priced by neither the config nor this
- * shell's environment may still be priced in the seller's own environment, so it is only a warning; the returned
- * lines are those warnings.
+ * Refuses a CLI seller config edit that adds a price buyers would skip, a service the config itself leaves unpriced
+ * (its other services' prices replace the environment's), or a service mapped to an upstream model its plugin refuses.
+ * A service priced by neither the config nor this shell's environment may still be priced in the seller's own
+ * environment, so it is only a warning; the returned lines are those warnings.
  */
-export function assertNoNewSellerPriceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): string[] {
+export function assertNoNewSellerServiceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): string[] {
   const unpriced = problemsAdded(configUnitPricingProblems, before, after);
   const lines = [
+    ...problemsAdded(unknownUpstreamModelProblems, before, after),
     ...problemsAdded(sellerCachedPriceProblems, before, after),
     ...unpriced,
     ...(unpriced.length > 0 ? ['Set it with `antseed config seller add-service --unit-billing-models`, or as `unitBillingModels` on the service.'] : []),

@@ -20,7 +20,9 @@ import {
   parseMaxVideoDownloads,
   readFalAccount,
   readFalModelStatuses,
+  readCompleteVideoJson,
   readVideoJson as readJson,
+  VideoJsonTooLargeError,
   VideoFile,
   retrieveVideo,
   videoDownloadError as error,
@@ -555,7 +557,14 @@ const plugin: AntseedProviderPlugin = {
           }
 
           const resultResponse = await get(requestUrl);
-          const result = await readJson(resultResponse);
+          let result: Record<string, unknown> | null;
+          try {
+            result = await readCompleteVideoJson(resultResponse);
+          } catch (err) {
+            // A result too large to read is unread, not one without a reason: FAILED would release the job's channel.
+            if (err instanceof VideoJsonTooLargeError) return error(request, 502, 'video_result_unavailable', 'fal result is temporarily unavailable');
+            throw err;
+          }
           if (!resultResponse.ok) {
             // A temporary fal error must not end the job: FAILED releases its
             // payment channel, and the next retrieve may still deliver the video.

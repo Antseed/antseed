@@ -1,0 +1,57 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { JOB_DEADLINE_MS } from './api.js';
+import { FAILED_JOBS_FILE, failedJobStore } from './failed-jobs.js';
+
+const A = '0b8f9c3e-6a52-4c1f-9d55-2f0f6c1b7a10';
+const B = '1c9e0d4f-7b63-4d2a-8e66-3a1d7c2b8b21';
+let dir: string;
+const saved = () => JSON.parse(readFileSync(join(dir, FAILED_JOBS_FILE), 'utf8')) as Record<string, unknown>;
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'runware-failed-jobs-'));
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+  vi.restoreAllMocks();
+});
+
+describe('failedJobStore', () => {
+  it('keeps a failure across a restart, and merges with what another provider saved', () => {
+    const one = failedJobStore(dir);
+    const other = failedJobStore(dir);
+    expect(one.record(A, { acceptedAt: Date.now(), reason: 'refused' })).toBe(true);
+    expect(other.record(B, { acceptedAt: Date.now(), reason: 'timed out' })).toBe(true);
+    expect(Object.keys(saved()).sort()).toEqual([A, B].sort());
+    expect(failedJobStore(dir).lookup(A)).toMatchObject({ reason: 'refused' });
+    expect(failedJobStore(dir).lookup('unknown')).toBeUndefined();
+  });
+
+  it('removes failures past their deadline when the file is read', () => {
+    writeFileSync(join(dir, FAILED_JOBS_FILE), JSON.stringify({
+      [A]: { acceptedAt: Date.now(), reason: 'recent' },
+      [B]: { acceptedAt: Date.now() - JOB_DEADLINE_MS - 1, reason: 'expired' },
+    }));
+    expect(failedJobStore(dir).lookup(B)).toBeUndefined();
+    expect(Object.keys(saved())).toEqual([A]);
+  });
+
+  it('answers unreadable, records nothing and keeps the file while it cannot be read, then reads it again', () => {
+    writeFileSync(join(dir, FAILED_JOBS_FILE), '{not json');
+    const store = failedJobStore(dir);
+    expect(store.lookup(A)).toBe('unreadable');
+    expect(store.record(A, { acceptedAt: Date.now(), reason: 'refused' })).toBe(false);
+    expect(readFileSync(join(dir, FAILED_JOBS_FILE), 'utf8')).toBe('{not json');
+    writeFileSync(join(dir, FAILED_JOBS_FILE), JSON.stringify({ [A]: { acceptedAt: Date.now(), reason: 'refused' } }));
+    expect(store.lookup(A)).toMatchObject({ reason: 'refused' });
+  });
+
+  it('keeps failures in memory without a data directory', () => {
+    const store = failedJobStore(undefined);
+    expect(store.record(A, { acceptedAt: Date.now(), reason: 'refused' })).toBe(true);
+    expect(store.lookup(A)).toMatchObject({ reason: 'refused' });
+  });
+});
