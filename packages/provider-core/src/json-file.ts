@@ -3,19 +3,13 @@ import { join } from 'node:path';
 
 /* Small JSON files plugins keep in the seller's data directory (`ANTSEED_DATA_DIR`). */
 
-/** The parsed contents of `name` in `dir`, or undefined when it is missing or unreadable. */
-export function readJsonFile(dir: string, name: string): unknown {
-  try {
-    return JSON.parse(readFileSync(join(dir, name), 'utf8')) as unknown;
-  } catch {
-    return undefined;
-  }
-}
-
 /** The top-level object of `name` in `dir`, or an empty one when it is missing, unreadable or not an object. */
 export function readJsonRecord(dir: string, name: string): Record<string, unknown> {
-  const stored = readJsonFile(dir, name);
-  return stored && typeof stored === 'object' && !Array.isArray(stored) ? stored as Record<string, unknown> : {};
+  try {
+    return readJsonRecordStrict(dir, name);
+  } catch {
+    return {};
+  }
 }
 
 /**

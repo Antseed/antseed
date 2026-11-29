@@ -120,7 +120,7 @@ const plugin: AntseedProviderPlugin = {
 
     const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
-    const serviceUnitBillingModels = parseRequiredUnitPricing(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'], services, PROTOCOL);
+    const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
     const maxConcurrency = parseMaxConcurrency(config);
     const maxDownloads = parseMaxVideoDownloads(config);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);

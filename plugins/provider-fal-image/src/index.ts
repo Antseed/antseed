@@ -266,7 +266,7 @@ const plugin: AntseedProviderPlugin = {
     const endpointOf = (service: string) => aliases?.[service.toLowerCase()] ?? service;
     const invalid = services.find(service => !isFalEndpointId(endpointOf(service)));
     if (invalid) throw new Error(`Invalid fal endpoint ID: ${endpointOf(invalid)}`);
-    const serviceUnitBillingModels = parseRequiredUnitPricing(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'], services, PROTOCOL);
+    const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
 
     const editEndpoints = new Map<string, string>();
     const editMap = parseJsonObject(Buffer.from(config['ANTSEED_SERVICE_IMAGE_EDIT_MODEL_MAP_JSON'] ?? '{}'));

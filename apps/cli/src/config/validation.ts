@@ -162,8 +162,13 @@ export function problemsAdded(
   before: Record<string, SellerProviderConfig>,
   after: Record<string, SellerProviderConfig>,
 ): string[] {
-  const existing = new Set(check(before));
-  return check(after).filter((problem) => !existing.has(problem));
+  return addedEntries(check(before), check(after), (problem) => problem);
+}
+
+/** The entries of `after` whose key no entry of `before` has. */
+function addedEntries<T>(before: readonly T[], after: readonly T[], key: (entry: T) => string): T[] {
+  const existing = new Set(before.map(key));
+  return after.filter((entry) => !existing.has(key(entry)));
 }
 
 /**
@@ -183,9 +188,7 @@ export function assertNoNewSellerPriceProblems(before: Record<string, SellerProv
   // By protocol too: a service whose plugin now needs another protocol's pricing is a new gap.
   const key = ({ provider, service, protocol }: UnpricedService) => `${provider}/${service}/${protocol}`;
   const envPricing = environmentUnitPricing(process.env);
-  const already = new Set(unpricedServices(before, envPricing).map(key));
-  return unpricedServices(after, envPricing)
-    .filter((entry) => !already.has(key(entry)))
+  return addedEntries(unpricedServices(before, envPricing), unpricedServices(after, envPricing), key)
     .map((entry) => `${entry.provider}/${entry.service} has no ${entry.protocol} unit pricing in the config; the seller starts only if its environment's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it`);
 }
 

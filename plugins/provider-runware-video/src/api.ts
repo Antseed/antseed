@@ -58,6 +58,8 @@ export function parseJobRequestId(requestId: string): { taskUUID: string; accept
 
 /** Codes that describe the seller's account, not the job: the job may still finish once the seller fixes them. */
 export const ACCOUNT_ERROR_CODES = new Set(['insufficientCredits', 'invalidApiKey']);
+/** Codes of a temporary problem, which never end a job whatever else the answer says. */
+const RETRYABLE_ERROR_CODES = new Set(['tooManyRequests', 'rateLimitExceeded', 'timeoutRequest', 'serviceUnavailable']);
 /** Statuses of a status request that failed on its own: a timeout, a refused key, a rate limit. */
 const TEMPORARY_STATUSES = new Set([401, 403, 408, 429]);
 
@@ -76,9 +78,11 @@ export type RunwarePoll =
 export function classifyRunwarePoll(status: number, body: Record<string, unknown> | null, taskUUID: string): RunwarePoll {
   // A timed-out, refused, rate-limited or failing status request says nothing about the job.
   if (TEMPORARY_STATUSES.has(status) || status >= 500) return { state: 'unavailable' };
-  // An error that names the task with a code is the task's own failure (an account problem is the seller's to fix).
+  // A failed task is an error that names it with `status: "error"` and a code (Runware's documented failure). Anything
+  // else, a rate limit or an account problem among them, says nothing final about the job, so it stays open.
   const errors = runwareErrors(body);
-  const failure = errors.find(entry => entry.taskUUID === taskUUID && typeof entry.code === 'string' && entry.code.trim() !== '' && !ACCOUNT_ERROR_CODES.has(entry.code));
+  const failure = errors.find(entry => entry.taskUUID === taskUUID && entry.status === 'error' && typeof entry.code === 'string'
+    && entry.code.trim() !== '' && !ACCOUNT_ERROR_CODES.has(entry.code) && !RETRYABLE_ERROR_CODES.has(entry.code));
   if (failure) {
     const reason = /not.?found/i.test(failure.code as string) ? 'Runware no longer has this job' : runwareErrorReason(failure) ?? 'Runware reports the job failed';
     return { state: 'failed', reason };

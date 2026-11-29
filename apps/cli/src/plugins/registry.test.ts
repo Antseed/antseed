@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { TRUSTED_PLUGINS, TRUSTED_PROVIDER_PLUGINS, TRUSTED_ROUTER_PLUGINS, TRUSTED_VERIFIER_PLUGINS, requiredUnitBillingProtocol, resolvePluginPackage } from './registry.js'
+import { TRUSTED_PLUGINS, TRUSTED_PROVIDER_PLUGINS, TRUSTED_ROUTER_PLUGINS, TRUSTED_VERIFIER_PLUGINS, requiredUnitBillingProtocol, resolvePluginPackage, servesKnownModelsOnly } from './registry.js'
 
 test('trusted plugin registry keeps typed lists and verifier invariants', () => {
   assert.deepEqual(TRUSTED_PLUGINS, [
@@ -29,6 +29,9 @@ test('requiredUnitBillingProtocol names the pricing a unit-priced provider needs
   assert.equal(requiredUnitBillingProtocol('@antseed/provider-runware-video'), 'fal-video')
   assert.equal(requiredUnitBillingProtocol('fal-image'), 'openai-images')
   assert.equal(requiredUnitBillingProtocol('openai'), undefined)
+  assert.equal(servesKnownModelsOnly('runware-video'), true)
+  assert.equal(servesKnownModelsOnly('@antseed/provider-runware-video'), true)
+  assert.equal(servesKnownModelsOnly('fal-video'), false)
   assert.equal(requiredUnitBillingProtocol('@someone/other-plugin'), undefined)
 })
 

@@ -45,9 +45,15 @@ describe('classifyRunwarePoll', () => {
     expect(classifyRunwarePoll(200, entry('mystery'), TASK)).toEqual({ state: 'unavailable' });
   });
 
+  it('keeps a job open on a task error that is not Runware\'s documented failure, a rate limit among them', () => {
+    expect(classifyRunwarePoll(200, { data: [], errors: [{ code: 'tooManyRequests', message: 'Slow down.', taskUUID: TASK }] }, TASK)).toEqual({ state: 'unavailable' });
+    expect(classifyRunwarePoll(200, { data: [], errors: [{ code: 'tooManyRequests', status: 'error', taskUUID: TASK }] }, TASK)).toEqual({ state: 'unavailable' });
+    expect(classifyRunwarePoll(400, { errors: [{ code: 'somethingNew', message: 'Unclear.', taskUUID: TASK }] }, TASK)).toEqual({ state: 'unavailable' });
+  });
+
   it('ends a job only on an error that names it with a code', () => {
-    expect(classifyRunwarePoll(400, { errors: [{ code: 'taskNotFound', taskUUID: TASK }] }, TASK)).toEqual({ state: 'failed', reason: 'Runware no longer has this job' });
-    expect(classifyRunwarePoll(200, { data: [], errors: [{ code: 'timeoutProvider', message: 'The provider timed out.', taskUUID: TASK }] }, TASK))
+    expect(classifyRunwarePoll(400, { errors: [{ code: 'taskNotFound', status: 'error', taskUUID: TASK }] }, TASK)).toEqual({ state: 'failed', reason: 'Runware no longer has this job' });
+    expect(classifyRunwarePoll(200, { data: [], errors: [{ code: 'timeoutProvider', status: 'error', message: 'The provider timed out.', taskUUID: TASK }] }, TASK))
       .toEqual({ state: 'failed', reason: 'The provider timed out.' });
     for (const code of ['', '   ', undefined, 42]) {
       expect(classifyRunwarePoll(200, { data: [], errors: [{ code, taskUUID: TASK }] }, TASK)).toEqual({ state: 'unavailable' });

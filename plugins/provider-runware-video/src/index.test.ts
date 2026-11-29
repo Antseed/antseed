@@ -207,6 +207,12 @@ describe('runwareRequestProblem', () => {
     expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: [{ frontal_image_url: 'https://a/f.png', reference_image_urls: ['https://a/r.png'] }] })).toBeNull();
   });
 
+  it('refuses a task or draft that is not its plain type, which would fall back to the default unseen', () => {
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, task: ['editing'] })).toBe('task must be reference, auto, editing or extension');
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, resolution: '480p', draft: 'true' })).toBe('draft must be true or false');
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, resolution: '480p', draft: false })).toBeNull();
+  });
+
   it('refuses an aspect ratio that is empty or not text, which would leave the task without a size', () => {
     for (const aspect_ratio of ['', ' ', 7, ['16:9']]) {
       expect(runwareRequestProblem(SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '720p', aspect_ratio })).toContain('aspect_ratio must be one of auto');
@@ -662,7 +668,7 @@ describe('retrieve', () => {
 
   it('ends a job Runware no longer knows as FAILED, so its payment channel is released', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: TASK }] }, 400)));
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: TASK }] }, 400)));
     const response = await stream(provider());
     expect(response.statusCode).toBe(200);
     expect(parse(response.body)).toEqual({ status: 'FAILED', error: 'Runware no longer has this job' });
@@ -758,7 +764,7 @@ describe('retrieve', () => {
       // The first poll finds the video; a later one, from another client, gets Runware's "not found".
       return (polls += 1) === 1
         ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] })
-        : runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: TASK }] }, 400);
+        : runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: TASK }] }, 400);
     }));
     const p = provider();
     let started = false;
@@ -772,7 +778,7 @@ describe('retrieve', () => {
   it('remembers a job it reported failed across a restart, in the seller\'s data directory', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
-    const fetchMock = vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: TASK }] }, 400));
+    const fetchMock = vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: TASK }] }, 400));
     vi.stubGlobal('fetch', fetchMock);
     expect(parse((await stream(provider({ ANTSEED_DATA_DIR: dataDir }), retrieve())).body)).toMatchObject({ status: 'FAILED' });
     // A new seller process reads the record and never asks Runware about the job again.
@@ -787,7 +793,7 @@ describe('retrieve', () => {
     const OTHER = '1c9e0d4f-7b63-4d2a-8e66-3a1d7c2b8b21';
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
       const [task] = JSON.parse(init!.body as string);
-      return runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: task.taskUUID }] }, 400);
+      return runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: task.taskUUID }] }, 400);
     }));
     const retrieveTask = (taskUUID: string) => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(taskUUID, Date.now(), SERVICE) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
     // Two providers, each failing its own job, each saving the file after the other loaded it.
@@ -809,7 +815,7 @@ describe('retrieve', () => {
     const dir = mkdtempSync(join(tmpdir(), 'runware-video-'));
     const notADir = join(dir, 'file');
     writeFileSync(notADir, '');
-    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: TASK }] }, 400)));
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: TASK }] }, 400)));
     const response = await stream(provider({ ANTSEED_DATA_DIR: notADir }), retrieve());
     expect(response.statusCode).toBe(502);
     expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
@@ -820,7 +826,7 @@ describe('retrieve', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.stubEnv('ANTSEED_CONTENT_FREE_LOGS', '1');
     const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
-    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'contentModerated', message: 'The prompt "a secret plan" was refused', taskUUID: TASK }] }, 400)));
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'contentModerated', status: 'error', message: 'The prompt "a secret plan" was refused', taskUUID: TASK }] }, 400)));
     // The buyer still gets Runware's reason; the record on disk does not.
     expect(parse((await stream(provider({ ANTSEED_DATA_DIR: dataDir }), retrieve())).body)).toEqual({ status: 'FAILED', error: 'The prompt "a secret plan" was refused' });
     const saved = readFileSync(join(dataDir, 'runware-video-failed-jobs.json'), 'utf8');
@@ -865,13 +871,38 @@ describe('retrieve', () => {
     rmSync(dataDir, { recursive: true, force: true });
   });
 
+  it('delivers a job whose poll first met a task-scoped rate limit, which never ends it', async () => {
+    let polls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url !== `${RUNWARE_DEFAULT_BASE_URL}/v1`) return new Response(Buffer.from('mp4'), { status: 200, headers: { 'content-type': 'video/mp4' } });
+      return (polls += 1) === 1
+        ? runware({ data: [], errors: [{ code: 'tooManyRequests', message: 'Slow down.', taskUUID: TASK }] })
+        : runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] });
+    }));
+    const p = provider();
+    expect((await stream(p, retrieve())).statusCode).toBe(502);
+    expect((await stream(p, retrieve())).statusCode).toBe(200);
+  });
+
+  it('removes failed jobs past their deadline from the saved file when it starts', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    const OLD = '1c9e0d4f-7b63-4d2a-8e66-3a1d7c2b8b21';
+    writeFileSync(join(dataDir, 'runware-video-failed-jobs.json'), JSON.stringify({
+      [TASK]: { acceptedAt: Date.now(), reason: 'recent' },
+      [OLD]: { acceptedAt: Date.now() - JOB_DEADLINE_MS - 1, reason: 'expired' },
+    }));
+    provider({ ANTSEED_DATA_DIR: dataDir });
+    expect(Object.keys(JSON.parse(readFileSync(join(dataDir, 'runware-video-failed-jobs.json'), 'utf8')))).toEqual([TASK]);
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
   it('never delivers a job it reported failed, even when Runware later finds it', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     let polls = 0;
     const fetchMock = vi.fn(async (url: string) => {
       if (url !== `${RUNWARE_DEFAULT_BASE_URL}/v1`) return new Response(Buffer.from('mp4'), { status: 200, headers: { 'content-type': 'video/mp4' } });
       return (polls += 1) === 1
-        ? runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: TASK }] }, 400)
+        ? runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: TASK }] }, 400)
         : runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] });
     });
     vi.stubGlobal('fetch', fetchMock);

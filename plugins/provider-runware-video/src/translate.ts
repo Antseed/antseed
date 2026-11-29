@@ -282,7 +282,9 @@ function seedanceProblem(
   if (model.seedance25 && present(input.seed) && !(Number.isInteger(input.seed) && (input.seed as number) >= 0 && (input.seed as number) <= MAX_SEED)) {
     return `seed must be a whole number from 0 to ${MAX_SEED}`;
   }
-  if (!TASKS.has(taskOf(input))) return 'task must be reference, auto, editing or extension';
+  // A malformed value would fall back to the default (a reference generation, no draft) instead of what was asked.
+  if (!TASKS.has(taskOf(input)) || (present(input.task) && typeof input.task !== 'string')) return 'task must be reference, auto, editing or extension';
+  if (present(input.draft) && typeof input.draft !== 'boolean') return 'draft must be true or false';
   if (input.draft === true) {
     if (!model.seedance25) return 'draft is not supported by this service';
     if (resolution !== '480p') return 'draft renders at 480p: set resolution to 480p';

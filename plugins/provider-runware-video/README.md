@@ -24,11 +24,13 @@ Each service must map to one of these Runware models, or the seller refuses to s
 
 | Runware model (AIR) | Resolutions | Aspect ratios |
 | --- | --- | --- |
-| `bytedance:seedance@2.5` | 480p, 720p, 1080p, 4k | auto, 16:9, 4:3, 1:1, 3:4, 9:16, 21:9 (auto only with a start image) |
+| `bytedance:seedance@2.5` | 480p, 720p, 1080p, 4k | auto, 16:9, 4:3, 1:1, 3:4, 9:16, 21:9 (with a start image: auto or none) |
 | `bytedance:seedance@2.0` | 480p, 720p, 1080p, 4k | auto, 16:9, 4:3, 1:1, 3:4, 9:16, 21:9 |
 | `bytedance:seedance@2.0-fast` | 480p, 720p | auto, 16:9, 4:3, 1:1, 3:4, 9:16, 21:9 |
-| `klingai:kling-video@3-standard` | 720p | auto, 16:9, 1:1, 9:16 (auto only with a start image) |
-| `klingai:kling-video@3-pro` | 1080p | auto, 16:9, 1:1, 9:16 (auto only with a start image) |
+| `klingai:kling-video@3-standard` | 720p | auto, 16:9, 1:1, 9:16 (with a start image: auto or none) |
+| `klingai:kling-video@3-pro` | 1080p | auto, 16:9, 1:1, 9:16 (with a start image: auto or none) |
+
+Without a start image, `auto` and no ratio both make 16:9, unless the service is priced by aspect ratio, which then needs one named.
 
 Each seller health sweep reads the account balance with Runware's free `accountManagement` task. A create refused for lack of credit is answered `402 upstream_out_of_credit`.
 

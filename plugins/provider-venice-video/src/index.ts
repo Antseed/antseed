@@ -361,7 +361,7 @@ const plugin: AntseedProviderPlugin = {
     if (config['ANTSEED_SERVICE_ALIAS_MAP_JSON']) throw new Error('Venice video services must use Venice model names');
 
     const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
-    const serviceUnitBillingModels = parseRequiredUnitPricing(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'], services, PROTOCOL);
+    const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
     const maxConcurrency = parseMaxConcurrency(config);
     const maxDownloads = parseMaxVideoDownloads(config);
     const minBalanceUsd = parseMinBalanceUsd(config, 'VENICE_VIDEO_MIN_BALANCE_USD');

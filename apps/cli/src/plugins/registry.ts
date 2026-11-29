@@ -9,6 +9,11 @@ export interface TrustedPlugin {
   version?: string
   /** A provider that refuses to start unless every service has unit pricing for this protocol. */
   unitBillingProtocol?: ServiceApiProtocol
+  /**
+   * A provider that serves only the upstream models it knows and refuses to start on another: its models are added in
+   * the config file, each mapped to one of them, never from the seller dashboard.
+   */
+  knownModelsOnly?: true
 }
 
 export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
@@ -16,7 +21,7 @@ export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
   { name: 'fal-video', type: 'provider', description: 'fal.ai video models (queue API)', package: '@antseed/provider-fal-video', unitBillingProtocol: 'fal-video' },
   { name: 'fal-image', type: 'provider', description: 'fal.ai image models (OpenAI Images API)', package: '@antseed/provider-fal-image', unitBillingProtocol: 'openai-images' },
   { name: 'alibaba-video', type: 'provider', description: 'Alibaba Cloud Model Studio video models (Wan, HappyHorse)', package: '@antseed/provider-alibaba-video', unitBillingProtocol: 'fal-video' },
-  { name: 'runware-video', type: 'provider', description: 'Runware video models (Seedance, Kling)', package: '@antseed/provider-runware-video', unitBillingProtocol: 'fal-video' },
+  { name: 'runware-video', type: 'provider', description: 'Runware video models (Seedance, Kling)', package: '@antseed/provider-runware-video', unitBillingProtocol: 'fal-video', knownModelsOnly: true },
   {
     name: 'anthropic',
     type: 'provider',
@@ -100,7 +105,16 @@ export const TRUSTED_PLUGINS: TrustedPlugin[] = [
 
 /** The protocol a trusted provider's services must be unit-priced for, named by alias or npm package. */
 export function requiredUnitBillingProtocol(nameOrPackage: string): ServiceApiProtocol | undefined {
-  return TRUSTED_PLUGINS.find((plugin) => plugin.name === nameOrPackage || plugin.package === nameOrPackage)?.unitBillingProtocol
+  return trustedPlugin(nameOrPackage)?.unitBillingProtocol
+}
+
+/** Whether a plugin serves only the upstream models it knows (see `TrustedPlugin.knownModelsOnly`). */
+export function servesKnownModelsOnly(nameOrPackage: string): boolean {
+  return trustedPlugin(nameOrPackage)?.knownModelsOnly === true
+}
+
+function trustedPlugin(nameOrPackage: string): TrustedPlugin | undefined {
+  return TRUSTED_PLUGINS.find((plugin) => plugin.name === nameOrPackage || plugin.package === nameOrPackage)
 }
 
 export function resolvePluginPackage(nameOrPackage: string): string {

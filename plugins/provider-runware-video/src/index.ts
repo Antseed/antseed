@@ -100,6 +100,10 @@ function isSecureEndpoint(baseUrl: string): boolean {
   return protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
 }
 
+/** The options a create must name when its service prices by them: left out, the plugin or Runware picks them. */
+const PRICED_OPTIONS = ['resolution', 'aspect_ratio', 'audio'] as const;
+type PricedOption = typeof PRICED_OPTIONS[number];
+
 const plugin: AntseedProviderPlugin = {
   name: 'runware-video',
   displayName: 'Runware Video',
@@ -134,7 +138,19 @@ const plugin: AntseedProviderPlugin = {
       if (!model) throw new Error(`Unsupported Runware model for ${service}: ${air} (supported: ${Object.keys(RUNWARE_VIDEO_MODELS).join(', ')})`);
       upstreamOf.set(service, { air, model });
     }
-    const serviceUnitBillingModels = parseRequiredUnitPricing(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'], services, PROTOCOL);
+    const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
+    /**
+     * Each service's pricing as the create checks read it, fixed for the provider's life: its components with a free
+     * reference-video price left out (Runware always bills a reference video's seconds, so a free price would leave them
+     * unpaid), and the options it prices by.
+     */
+    const pricingOf = new Map(services.map(service => {
+      const components = serviceUnitBillingModels[service]?.[PROTOCOL]?.components ?? [];
+      return [service, {
+        paidReference: components.filter(component => component.match?.reference_video !== 'true' || component.priceUsd > 0),
+        pricedBy: new Set(PRICED_OPTIONS.filter(key => components.some(component => component.match?.[key] !== undefined))),
+      }];
+    }));
     const maxConcurrency = parseMaxConcurrency(config);
     const minBalanceUsd = parseMinBalanceUsd(config, 'RUNWARE_VIDEO_MIN_BALANCE_USD');
     const dataDir = config['ANTSEED_DATA_DIR']?.trim() || undefined;
@@ -193,14 +209,12 @@ const plugin: AntseedProviderPlugin = {
      * and extensions on the input's seconds too, so they need a `reference_video: "true"` price.
      */
     const createProblem = (request: SerializedHttpRequest, service: string, model: RunwareVideoModel, body: Record<string, unknown>): ProviderRequestRefusal | null => {
-      const components = serviceUnitBillingModels?.[service]?.[PROTOCOL]?.components;
-      // Runware always bills a reference video's seconds, so a free reference price would leave them unpaid.
-      const paidReference = components?.filter(component => component.match?.reference_video !== 'true' || component.priceUsd > 0);
-      const unpriced = referenceVideoPriceProblem(request, service, paidReference, undefined, body);
+      const pricing = pricingOf.get(service);
+      const unpriced = referenceVideoPriceProblem(request, service, pricing?.paidReference, undefined, body);
       if (unpriced) return { statusCode: 400, code: 'unsupported_video_input', message: unpriced };
       // Billing prices what a create names, so an option the price depends on must be named: left out, the plugin or
       // Runware picks it (the model's resolution, a 16:9 size, Kling's sound), and that choice would match no price.
-      const pricedBy = (key: 'resolution' | 'aspect_ratio' | 'audio') => components?.some(component => component.match?.[key] !== undefined) ?? false;
+      const pricedBy = (key: PricedOption) => pricing?.pricedBy.has(key) ?? false;
       if (typeof body.resolution !== 'string' && pricedBy('resolution')) {
         return { statusCode: 422, code: 'invalid_video_request', message: 'resolution is required: this service is priced by resolution' };
       }
@@ -319,8 +333,11 @@ const plugin: AntseedProviderPlugin = {
     const loadEnded = (): EndedJobs | null => {
       if (!dataDir) return new Map();
       try {
-        const jobs = endedJobsOf(readJsonRecordStrict(dataDir, ENDED_JOBS_FILE));
+        const stored = readJsonRecordStrict(dataDir, ENDED_JOBS_FILE);
+        const jobs = endedJobsOf(stored);
         unreadableWarned = false;
+        // Records past their deadline are no use: removed now, not only at the next failure's write.
+        if (Object.keys(stored).length > jobs.size) saveEndedJobs(dataDir, jobs);
         return jobs;
       } catch (err) {
         if (!unreadableWarned) console.warn(`[runware-video] Could not read ${ENDED_JOBS_FILE}; jobs before their deadline are not polled until it can be read: ${err instanceof Error ? err.message : String(err)}`);

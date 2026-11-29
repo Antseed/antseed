@@ -259,13 +259,13 @@ describe('parseFallbackUpstreamsJson', () => {
 });
 
 describe('parseRequiredUnitPricing', () => {
-  const priced = JSON.stringify({ a: { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.1 }] } } });
+  const priced = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ a: { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.1 }] } } }) };
   it('returns the pricing when every service has a model for the protocol', () => {
     expect(Object.keys(parseRequiredUnitPricing(priced, ['a'], 'fal-video'))).toEqual(['a']);
   });
   it('names the first service without one', () => {
     expect(() => parseRequiredUnitPricing(priced, ['a', 'b'], 'fal-video')).toThrow('Missing fal-video unit pricing for b');
     expect(() => parseRequiredUnitPricing(priced, ['a'], 'venice-video')).toThrow('Missing venice-video unit pricing for a');
-    expect(() => parseRequiredUnitPricing(undefined, ['a'], 'fal-video')).toThrow('Missing fal-video unit pricing for a');
+    expect(() => parseRequiredUnitPricing({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: undefined }, ['a'], 'fal-video')).toThrow('Missing fal-video unit pricing for a');
   });
 });

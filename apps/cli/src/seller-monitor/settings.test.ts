@@ -250,7 +250,14 @@ test('the dashboard in the seller\'s own process checks prices its environment s
   } } })
   const sellerEnv = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ seedance: { 'fal-video': perSecond } }) }
   assert.throws(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }, null, sellerEnv), /runware\/kling needs unit pricing/)
-  assert.throws(() => applySellerSettingsPatch(raw(), { addServices: [{ provider: 'runware', service: 'wan', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }] }, null, sellerEnv), /runware\/wan needs unit pricing/)
+  // Runware serves only the models it knows, so none is added from here.
+  assert.throws(() => applySellerSettingsPatch(raw(), { addServices: [{ provider: 'runware', service: 'wan', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }] }, null, sellerEnv), /runware bills per image or video; add its models in the config file/)
+  const fal = () => ({ seller: { providers: {
+    fal: { plugin: 'fal-video', services: { wan: {} } },
+    openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+  } } })
+  const falEnv = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ wan: { 'fal-video': perSecond } }) }
+  assert.throws(() => applySellerSettingsPatch(fal(), { addServices: [{ provider: 'fal', service: 'kling', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }] }, null, falEnv), /fal\/kling needs unit pricing/)
   const pricedEnv = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ seedance: { 'fal-video': perSecond }, kling: { 'fal-video': perSecond } }) }
   assert.doesNotThrow(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }, null, pricedEnv))
 })

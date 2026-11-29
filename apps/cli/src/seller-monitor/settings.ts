@@ -8,6 +8,7 @@ import { configFromObject, resolveConfigPath } from '../config/loader.js'
 import { isPricedSellerService } from '../config/effective.js'
 import type { AntseedConfig, SellerFreeTierCLIConfig, TokenPricingUsdPerMillion } from '../config/types.js'
 import { cachedPriceProblem, configUnitPricingProblems, problemsAdded, sellerUnitPricingProblems } from '../config/validation.js'
+import { servesKnownModelsOnly } from '../plugins/registry.js'
 import type { SellerProviderConfig } from '../config/types.js'
 import { ConsoleError } from '../console-error.js'
 import type { FreeTierProgramView, SellerUnitComponent, SellerAlertSettings, SellerAlertsPatch, SellerFreeTierProgramSettings, SellerSettings, SellerSettingsPatch } from '../gateway/console-api/types.js'
@@ -253,12 +254,14 @@ function child(parent: JsonObject, key: string): JsonObject {
 }
 
 /**
- * Whether a provider's models carry unit prices in the config. Those replace the seller environment's map at start, so a
- * model added here without them would be unpriced: the dashboard adds none to such a provider, and its Add model form
- * leaves it out. A provider priced only in the seller's environment takes added models, priced there.
+ * Whether the dashboard adds no model to a provider, and its Add model form leaves it out: one whose models carry unit
+ * prices in the config (those replace the seller environment's map at start, so an added model would be unpriced), or
+ * whose plugin serves only the upstream models it knows (an added alias would stop the seller at start). A provider
+ * priced only in the seller's environment otherwise takes added models, priced there.
  */
-export function unitBilledProvider(entry: { services?: Record<string, { unitBillingModels?: unknown }> }): boolean {
-  return Object.values(entry.services ?? {}).some((service) => service.unitBillingModels !== undefined)
+export function unitBilledProvider(entry: { plugin?: unknown; services?: Record<string, { unitBillingModels?: unknown }> }): boolean {
+  return (typeof entry.plugin === 'string' && servesKnownModelsOnly(entry.plugin.trim()))
+    || Object.values(entry.services ?? {}).some((service) => service.unitBillingModels !== undefined)
 }
 
 /** The providers the seller starts: those `startedProviders` names that the config has, or all of them when it names none. */
@@ -471,7 +474,7 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
       const services = (provider.services ??= {})
       if (Object.hasOwn(services, id)) bad(`addServices: ${id} is already offered under ${String(item.provider)}`)
       const plugin = (provider as { plugin?: unknown }).plugin
-      if (unitBilledProvider({ services })) bad(`addServices: ${String(item.provider)} bills per image or video; add its models in the config file, with their capabilities and unit prices`)
+      if (unitBilledProvider({ plugin, services })) bad(`addServices: ${String(item.provider)} bills per image or video; add its models in the config file, with their capabilities and unit prices`)
       if (singleServicePlugin(plugin)) bad(`addServices: ${String(item.provider)} is a routing provider that offers exactly one service`)
       const added: JsonObject = {}
       if (item.upstreamModel !== undefined && item.upstreamModel !== null && item.upstreamModel !== '') {
