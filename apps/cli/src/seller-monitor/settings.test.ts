@@ -320,10 +320,15 @@ test('the dashboard neither adds nor turns on a model without the unit pricing i
   assert.equal(noSeller.seller, undefined)
 })
 
-test('a provider whose plugin needs unit pricing counts as unit-billed before its first model, so Add model leaves it out', () => {
-  assert.equal(unitBilledProvider({ plugin: 'runware-video', services: {} }), true)
-  assert.equal(unitBilledProvider({ plugin: 'openai', services: { chat: {} } }), false)
-  assert.equal(unitBilledProvider({ plugin: 'my-plugin', services: { image: { unitBillingModels: {} } } }), true)
+test('a provider priced only in the seller\'s environment takes added models; one with unit prices in the config does not', () => {
+  assert.equal(unitBilledProvider({ services: { image: { unitBillingModels: {} } } }), true)
+  assert.equal(unitBilledProvider({ services: { chat: {} } }), false)
+  // A fal seller pricing its models in ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON adds one from the dashboard, priced there.
+  const raw = { seller: { providers: {
+    fal: { plugin: 'fal-video', services: { wan: {} } },
+    openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+  } } }
+  assert.deepEqual(applySellerSettingsPatch(raw, { addServices: [{ provider: 'fal', service: 'kling', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }] }), ['services'])
 })
 
 test('the dashboard leaves a price only the seller\'s environment would supply for the seller to check', () => {

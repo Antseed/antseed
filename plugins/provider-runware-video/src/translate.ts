@@ -182,7 +182,7 @@ function resolutionOf(input: Record<string, unknown>, model: RunwareVideoModel):
 }
 
 /** The requested aspect ratio, or undefined for none or fal's `auto` (Runware's default size). */
-function aspectRatioOf(input: Record<string, unknown>): string | undefined {
+export function aspectRatioOf(input: Record<string, unknown>): string | undefined {
   return typeof input.aspect_ratio === 'string' && input.aspect_ratio !== 'auto' ? input.aspect_ratio : undefined;
 }
 
@@ -198,7 +198,8 @@ function sizeOf(model: RunwareVideoModel, resolution: string, aspectRatio: strin
   return sizes && Object.hasOwn(sizes, ratio) ? sizes[ratio] : undefined;
 }
 
-function audioOf(input: Record<string, unknown>): boolean | undefined {
+/** The create's audio choice, from the first of `generate_audio` and `audio` that is set, as billing reads it. */
+export function audioOf(input: Record<string, unknown>): boolean | undefined {
   const audio = input.generate_audio ?? input.audio;
   return typeof audio === 'boolean' ? audio : undefined;
 }

@@ -34,14 +34,14 @@ async function configTarget(path: string): Promise<string> {
  * payments page) by a lock file next to the config, and a symlinked config
  * is written through to its target.
  */
-export async function patchConfigFile(configPath: string, mutate: (config: JsonObject) => void, options: { backup?: boolean } = {}): Promise<void> {
+export async function patchConfigFile<T = void>(configPath: string, mutate: (config: JsonObject) => T, options: { backup?: boolean } = {}): Promise<T> {
   const target = await configTarget(resolveConfigPath(configPath))
   // The lock file lives next to the config, so a new config directory is made first.
   await mkdir(dirname(target), { recursive: true })
-  await withFileLock(target, () => patchConfigTarget(target, mutate, options.backup === true))
+  return withFileLock(target, () => patchConfigTarget(target, mutate, options.backup === true))
 }
 
-async function patchConfigTarget(path: string, mutate: (config: JsonObject) => void, backup: boolean): Promise<void> {
+async function patchConfigTarget<T>(path: string, mutate: (config: JsonObject) => T, backup: boolean): Promise<T> {
   let raw: string | null = null
   try {
     raw = await readFile(path, 'utf8')
@@ -61,12 +61,13 @@ async function patchConfigTarget(path: string, mutate: (config: JsonObject) => v
     }
     config = parsed as JsonObject
   }
-  mutate(config)
+  const result = mutate(config)
   const mode = raw === null ? 0o600 : (await stat(path)).mode & 0o777
   // The backup is the exact file this edit replaces, written only once the edit is accepted.
   // Both are replaced through a fresh file, so each always gets the config's current mode.
   if (backup && raw !== null) await replaceFile(`${path}.bak`, raw, mode)
   await replaceFile(path, `${JSON.stringify(config, null, 2)}\n`, mode)
+  return result
 }
 
 async function replaceFile(path: string, contents: string, mode: number): Promise<void> {
@@ -120,19 +121,18 @@ export async function configWritable(configPath: string): Promise<{ writable: bo
 export async function patchValidatedConfig<T = void>(configPath: string, mutate: (raw: JsonObject) => T): Promise<T> {
   const access = await configWritable(configPath)
   if (!access.writable) throw new ConsoleError(409, 'config_read_only', access.reason!)
-  let result!: T
-  await patchConfigFile(configPath, (raw) => {
+  return patchConfigFile(configPath, (raw) => {
     try {
       configFromObject(structuredClone(raw))
     } catch (error) {
       throw new ConsoleError(409, 'config_invalid', `The config file is not valid (${(error as Error).message}); fix it before changing settings here`)
     }
-    result = mutate(raw)
+    const result = mutate(raw)
     try {
       configFromObject(structuredClone(raw))
     } catch (error) {
       throw new ConsoleError(400, 'invalid_request', (error as Error).message.replace(/^Invalid config:\s*(- )?/i, '').replace(/\n- /g, '; '))
     }
+    return result
   }, { backup: true })
-  return result
 }

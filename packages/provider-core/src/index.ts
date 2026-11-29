@@ -11,7 +11,6 @@ export {
   parseNonNegativeNumber,
   parseServiceCapabilitiesJson,
   parseServiceUnitBillingModelsJson,
-  DEFAULT_MAX_CONCURRENCY,
   MAX_CONCURRENCY_CONFIG_FIELD,
   parseMaxConcurrency,
   parseMinBalanceUsd,
@@ -31,8 +30,9 @@ export {
   type StripRelayRequestHeadersOptions,
 } from './http-headers.js';
 export { DEFAULT_MAX_VIDEO_DOWNLOADS, MAX_VIDEO_DOWNLOADS_CONFIG_FIELD, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, createVideoResponseStreamer, fetchVideoFile, parseMaxVideoDownloads, readVideoJson, retrieveVideo, streamVideoResponse, VideoFile, videoDownloadSignal, videoDownloadError, videoJsonResponse, videoSubmitTimeoutMs } from './video-download.js';
-export { firstVideoField, videoFrames, videoProviderBaseUrl, videoProviderServices, videoUrlList } from './video-request.js';
+export { videoFrames, videoProviderBaseUrl, videoProviderServices, videoUrlList } from './video-request.js';
 export { FAL_PLATFORM_URL, FAL_SCHEMA_URL, falEndpointInput, falErrorReason, falUpstreamAccountStatus, isFalEndpointId, readFalAccount, readFalModelStatuses, type FalAccount, type FalEndpointInput, type FalSchemaProperty } from './fal.js';
 export { openAiError } from './openai-error.js';
 export { readBounded } from './bounded-read.js';
+export { readJsonFile, writeJsonFileAtomic } from './json-file.js';
 export { ANTHROPIC_DEFAULT_VERSION, anthropicMessagesRelay, anthropicRejectedSamplingFields } from './anthropic-messages.js';

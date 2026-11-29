@@ -23,6 +23,8 @@ import {
 } from '@antseed/provider-core';
 
 export const FAL_IMAGE_DEFAULT_BASE_URL = 'https://fal.run';
+/** Kept for importers of this package: the bounded body reader now lives in provider-core. */
+export { readBounded };
 
 const PROTOCOL = 'openai-images';
 const GENERATIONS_PATH = '/v1/images/generations';

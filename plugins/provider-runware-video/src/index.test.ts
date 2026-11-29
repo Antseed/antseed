@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -507,12 +507,23 @@ describe('create', () => {
     expect(createSubmitTimeoutMs(1_000)).toBe(61_000);
   });
 
-  it('passes a rate limit on with its retry hint, so the buyer backs off', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ errors: [{ code: 'tooManyRequests' }] }), { status: 429, headers: { 'retry-after': '7' } })));
-    const response = await provider().handleRequest(create());
-    expect(response.statusCode).toBe(429);
-    expect(response.headers['retry-after']).toBe('7');
-    expect(parse(response.body).error.code).toBe('upstream_rate_limited');
+  it('passes a rate limit on with its retry hint as soon as it arrives, so the buyer backs off', async () => {
+    const broken = () => new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('connection reset')); } });
+    for (const body of [JSON.stringify({ errors: [{ code: 'tooManyRequests' }] }), broken()]) {
+      const fetchMock = vi.fn(async () => new Response(body, { status: 429, headers: { 'retry-after': '7' } }));
+      vi.stubGlobal('fetch', fetchMock);
+      const response = await provider().handleRequest(create());
+      expect(response.statusCode).toBe(429);
+      expect(response.headers['retry-after']).toBe('7');
+      expect(parse(response.body).error.code).toBe('upstream_rate_limited');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('sends the seller key only over https, or plain http to this machine', () => {
+    expect(() => provider({ RUNWARE_VIDEO_BASE_URL: 'http://runware.example' })).toThrow(/must use https/);
+    expect(() => provider({ RUNWARE_VIDEO_BASE_URL: 'http://localhost:8080' })).not.toThrow();
+    expect(() => provider({ RUNWARE_VIDEO_BASE_URL: 'https://runware.example' })).not.toThrow();
   });
 
   it.each([
@@ -761,6 +772,41 @@ describe('retrieve', () => {
     expect(parse((await stream(provider({ ANTSEED_DATA_DIR: dataDir }), retrieve())).body)).toEqual({ status: 'FAILED', error: 'Runware no longer has this job' });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('keeps the failed jobs of every Runware provider that shares the data directory', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    const OTHER = '1c9e0d4f-7b63-4d2a-8e66-3a1d7c2b8b21';
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const [task] = JSON.parse(init!.body as string);
+      return runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: task.taskUUID }] }, 400);
+    }));
+    const retrieveTask = (taskUUID: string) => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(taskUUID, Date.now()) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
+    // Two providers, each failing its own job, each saving the file after the other loaded it.
+    const first = provider({ ANTSEED_DATA_DIR: dataDir });
+    const second = provider({ ANTSEED_DATA_DIR: dataDir });
+    await stream(first, retrieveTask(TASK));
+    await stream(second, retrieveTask(OTHER));
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const restarted = provider({ ANTSEED_DATA_DIR: dataDir });
+    for (const taskUUID of [TASK, OTHER]) expect(parse((await stream(restarted, retrieveTask(taskUUID))).body)).toMatchObject({ status: 'FAILED' });
+    expect(fetchMock).not.toHaveBeenCalled();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('leaves a job open, not failed, when it can\'t save the failure', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // A file where the data directory should be: nothing can be saved in it.
+    const dir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    const notADir = join(dir, 'file');
+    writeFileSync(notADir, '');
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: TASK }] }, 400)));
+    const response = await stream(provider({ ANTSEED_DATA_DIR: notADir }), retrieve());
+    expect(response.statusCode).toBe(502);
+    expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
+    rmSync(dir, { recursive: true, force: true });
   });
 
   it('never delivers a job it reported failed, even when Runware later finds it', async () => {

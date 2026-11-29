@@ -585,11 +585,6 @@ async function setRoleScopedValue(
   }
 }
 
-/**
- * Sets one key in the raw file, after checking the edit against the effective
- * config: the loader swaps a malformed value (`maxConcurrentBuyers typo`) for
- * its default, so validating only the loaded file would let it through.
- */
 /** Saves one validated config value (only this key changes in the file) and reports it, with any warnings about it. */
 async function saveConfigValue(configPath: string, key: string, value: string): Promise<void> {
   const warnings = await patchValidatedConfig(configPath, (raw) => setValidatedConfigValue(raw, key, value));
@@ -597,7 +592,12 @@ async function saveConfigValue(configPath: string, key: string, value: string): 
   for (const warning of warnings) console.warn(chalk.yellow(warning));
 }
 
-/** Sets a config value after validating the edit; returns warnings about it (see `assertNoNewSellerPriceProblems`). */
+/**
+ * Sets one key in the raw file, after checking the edit against the effective
+ * config: the loader swaps a malformed value (`maxConcurrentBuyers typo`) for
+ * its default, so validating only the loaded file would let it through.
+ * Returns warnings about the edit (see `assertNoNewSellerPriceProblems`).
+ */
 export function setValidatedConfigValue(raw: Record<string, unknown>, key: string, value: string): string[] {
   const effective = configFromObject(structuredClone(raw)) as unknown as Record<string, unknown>;
   // Resolve once against the effective config so the file gets the same path.

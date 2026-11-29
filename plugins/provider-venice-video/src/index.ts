@@ -1,5 +1,3 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, ServiceHealthStatus, UpstreamAccountStatus, VideoInputKind, VideoOptions } from '@antseed/node';
 import { isContentFreeLogging, validateServiceCapabilityFields } from '@antseed/node';
 import { nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem, requestService, videoSourceLengthProblem } from '@antseed/api-adapter';
@@ -18,7 +16,9 @@ import {
   videoDownloadError,
   videoJsonResponse,
   fetchVideoFile,
+  readJsonFile,
   videoProviderServices,
+  writeJsonFileAtomic,
 } from '@antseed/provider-core';
 
 export const VENICE_DEFAULT_BASE_URL = 'https://api.venice.ai';
@@ -45,16 +45,13 @@ type DownloadUrls = Map<string, { url: string; expiresAt: number }>;
 function loadDownloadUrls(dataDir: string | undefined): DownloadUrls {
   const urls: DownloadUrls = new Map();
   if (!dataDir) return urls;
-  try {
-    const stored = JSON.parse(readFileSync(join(dataDir, DOWNLOAD_URLS_FILE), 'utf8')) as Record<string, { url?: unknown; expiresAt?: unknown }>;
-    const now = Date.now();
-    for (const [queueId, entry] of Object.entries(stored)) {
-      if (typeof entry?.url === 'string' && typeof entry.expiresAt === 'number' && entry.expiresAt > now) {
-        urls.set(queueId, { url: entry.url, expiresAt: entry.expiresAt });
-      }
+  // No saved URLs yet, or an unreadable file: start empty.
+  const stored = readJsonFile(dataDir, DOWNLOAD_URLS_FILE);
+  const now = Date.now();
+  for (const [queueId, entry] of Object.entries(stored && typeof stored === 'object' ? stored as Record<string, { url?: unknown; expiresAt?: unknown }> : {})) {
+    if (typeof entry?.url === 'string' && typeof entry.expiresAt === 'number' && entry.expiresAt > now) {
+      urls.set(queueId, { url: entry.url, expiresAt: entry.expiresAt });
     }
-  } catch {
-    // No saved URLs yet, or an unreadable file: start empty.
   }
   return urls;
 }
@@ -62,10 +59,7 @@ function loadDownloadUrls(dataDir: string | undefined): DownloadUrls {
 function saveDownloadUrls(dataDir: string | undefined, urls: DownloadUrls): void {
   if (!dataDir) return;
   try {
-    mkdirSync(dataDir, { recursive: true });
-    const file = join(dataDir, DOWNLOAD_URLS_FILE);
-    writeFileSync(`${file}.tmp`, JSON.stringify(Object.fromEntries(urls)), { mode: 0o600 });
-    renameSync(`${file}.tmp`, file);
+    writeJsonFileAtomic(dataDir, DOWNLOAD_URLS_FILE, Object.fromEntries(urls));
   } catch (err) {
     console.warn(`[venice-video] Could not save download URLs: ${err instanceof Error ? err.message : String(err)}`);
   }

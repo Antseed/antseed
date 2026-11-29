@@ -93,7 +93,19 @@ export function configUnitPricingProblems(providers: Record<string, SellerProvid
 }
 
 export function sellerUnitPricingProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null = process.env): string[] {
-  return unpricedServices(providers, env).map(({ provider, service, protocol }) => `${provider}/${service} needs unit pricing for the ${protocol} protocol, or the seller refuses to start`);
+  return unpricedServices(providers, env ? environmentUnitPricing(env) : null)
+    .map(({ provider, service, protocol }) => `${provider}/${service} needs unit pricing for the ${protocol} protocol, or the seller refuses to start`);
+}
+
+type UnitPricingMap = Record<string, Record<string, unknown>>;
+
+/** `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` from `env`, read as the plugin reads it (a map it would refuse prices nothing). */
+function environmentUnitPricing(env: NodeJS.ProcessEnv): UnitPricingMap {
+  try {
+    return parseServiceUnitBillingModelsJson(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']) ?? {};
+  } catch {
+    return {};
+  }
 }
 
 interface UnpricedService {
@@ -102,12 +114,12 @@ interface UnpricedService {
   protocol: string;
 }
 
-function unpricedServices(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null): UnpricedService[] {
+function unpricedServices(providers: Record<string, SellerProviderConfig>, envPricing: UnitPricingMap | null): UnpricedService[] {
   const unpriced: UnpricedService[] = [];
   for (const [provider, providerCfg] of Object.entries(providers)) {
     const protocol = requiredUnitBillingProtocol(providerCfg.plugin?.trim() ?? '');
     if (!protocol) continue;
-    const pricing = startingUnitPricing(providerCfg, env);
+    const pricing = startingUnitPricing(providerCfg, envPricing);
     if (!pricing) continue;
     for (const [service, serviceCfg] of Object.entries(providerCfg.services ?? {})) {
       // The seller drops a disabled service before start, so turning one on is what adds the problem.
@@ -128,21 +140,16 @@ export function inlineUnitPricing(services: Record<string, SellerServiceConfig> 
 }
 
 /**
- * The unit pricing a provider's plugin starts with: its services' own pricing when any has some, which replaces
- * `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` from the environment, and otherwise that map, read as the plugin reads it
- * (one it would refuse prices nothing). Undefined when the pricing would come from an environment that can't be read.
+ * The unit pricing a provider's plugin starts with: its services' own pricing when any has some, which replaces the
+ * environment's map, and otherwise that map. Undefined when the pricing would come from an environment that can't be
+ * read (`envPricing` null).
  */
-function startingUnitPricing(providerCfg: SellerProviderConfig, env: NodeJS.ProcessEnv | null): Record<string, Record<string, unknown>> | undefined {
+function startingUnitPricing(providerCfg: SellerProviderConfig, envPricing: UnitPricingMap | null): UnitPricingMap | undefined {
   // `seller start` drops disabled services before it builds this map.
   const enabled = Object.fromEntries(Object.entries(providerCfg.services ?? {}).filter(([, service]) => service.enabled !== false));
   const inline = inlineUnitPricing(enabled);
   if (Object.keys(inline).length > 0) return inline;
-  if (!env) return undefined;
-  try {
-    return parseServiceUnitBillingModelsJson(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']) ?? {};
-  } catch {
-    return {};
-  }
+  return envPricing ?? undefined;
 }
 
 /**
@@ -174,8 +181,9 @@ export function assertNoNewSellerPriceProblems(before: Record<string, SellerProv
   ];
   if (lines.length > 0) throw new Error(lines.join('\n'));
   const key = ({ provider, service }: UnpricedService) => `${provider}/${service}`;
-  const already = new Set(unpricedServices(before, process.env).map(key));
-  return unpricedServices(after, process.env)
+  const envPricing = environmentUnitPricing(process.env);
+  const already = new Set(unpricedServices(before, envPricing).map(key));
+  return unpricedServices(after, envPricing)
     .filter((entry) => !already.has(key(entry)))
     .map((entry) => `${key(entry)} has no ${entry.protocol} unit pricing in the config; the seller starts only if its environment's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it`);
 }
