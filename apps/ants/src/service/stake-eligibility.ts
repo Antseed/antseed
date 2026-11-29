@@ -24,6 +24,8 @@ function requiredAddress(value: unknown, field: string): string {
 /** Ownership and registration change rarely; a transaction from this dashboard clears the cache. */
 const ELIGIBILITY_TTL_MS = 10 * 60_000;
 const memoKey = (agentId: number) => `stake-eligibility:${agentId}`;
+/** `ownerOf` and `getAgentId` are single storage reads, so one aggregate covers every pool on the network. */
+const ELIGIBILITY_CHUNK = 500;
 
 export async function stakeEligibility(ctx: AntsContext, agentIds: number[]): Promise<Map<number, StakeEligibility>> {
   const result = new Map<number, StakeEligibility>();
@@ -51,7 +53,7 @@ async function readEligibility(ctx: AntsContext, ids: number[]): Promise<Map<num
   const source = requiredAddress(pointers[1]?.[0], 'staking source');
   const owners = await multicallRead(pools.provider, ids.map(agentId => ({
     target: identity, iface: ABI, method: 'ownerOf', args: [agentId],
-  })), { blockTag });
+  })), { blockTag, chunkSize: ELIGIBILITY_CHUNK });
   const byAgent = new Map(ids.map((agentId, index) => {
     const value = owners[index]?.[0];
     const owner = value == null || value === ZeroAddress ? null : requiredAddress(value, `owner of agent ${agentId}`);
@@ -60,7 +62,7 @@ async function readEligibility(ctx: AntsContext, ids: number[]): Promise<Map<num
   const uniqueOwners = [...new Set([...byAgent.values()].filter((owner): owner is string => owner !== null))];
   const registrations = await multicallRead(pools.provider, uniqueOwners.map(owner => ({
     target: source, iface: ABI, method: 'getAgentId', args: [owner],
-  })), { blockTag });
+  })), { blockTag, chunkSize: ELIGIBILITY_CHUNK });
   const registered = new Map(uniqueOwners.map((owner, index) => {
     const agentId = registrations[index]?.[0];
     if (typeof agentId !== 'bigint') {

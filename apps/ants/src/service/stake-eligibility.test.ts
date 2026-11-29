@@ -45,7 +45,9 @@ describe('contract-aligned staking eligibility', () => {
   it('uses the actual pool pointers and pins every read to the same block', async () => {
     await stakeEligibility(ctx, [59096]);
     const calls = vi.mocked(multicallRead).mock.calls;
-    expect(calls.map(call => call[2])).toEqual([{ blockTag: 123 }, { blockTag: 123 }, { blockTag: 123 }]);
+    expect(calls.map(call => call[2]?.blockTag)).toEqual([123, 123, 123]);
+    // Owner and registration lookups cover every pool in one aggregate each.
+    expect(calls.slice(1).map(call => call[2]?.chunkSize)).toEqual([500, 500]);
     expect(calls[1]![1][0]!.target).toBe(identity);
     expect(calls[2]![1][0]!.target).toBe(source);
     expect(calls[2]![1][0]!.args).toEqual([owner]);
