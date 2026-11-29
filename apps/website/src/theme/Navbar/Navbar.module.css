@@ -71,3 +71,14 @@
 @container (max-width: 297.9px) {
   .frame.home .bar .nav { --nav-action-gap: 2px; }
 }
+/* a browser without container queries goes by the window's width. The @supports sits inside the @media: the build lifts an @media out of one */
+@media (max-width: 389px) {
+  @supports not (container-type: inline-size) {
+    .frame.page.searchRow .nav { padding-inline: 16px; }
+  }
+}
+@media (max-width: 359px) {
+  @supports not (container-type: inline-size) {
+    .frame .nav { --nav-action-gap: 2px; }
+  }
+}

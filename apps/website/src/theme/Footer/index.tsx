@@ -1,7 +1,7 @@
 import type {JSX} from 'react';
 import Meadow from '@site/src/parts/Meadow/Meadow';
 import FooterNav from './FooterNav';
-import SocialLinks from './SocialLinks';
+import SocialLinks from '@site/src/parts/SocialLinks';
 import ThemeChoice from './ThemeChoice';
 import styles from './Footer.module.css';
 
