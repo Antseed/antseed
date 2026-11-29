@@ -1,10 +1,11 @@
 /* The Runware models this plugin serves and the translation of a buyer's fal-style create into a Runware
    `videoInference` task. Pure: no network, no state. */
-import { REFERENCE_VIDEO_FIELDS as REFERENCE_VIDEO_FIELDS_BY_PROTOCOL, VIDEO_SOURCE_FIELDS, videoDurationSeconds, videoSourceLengthProblem } from '@antseed/api-adapter';
-import { firstVideoField as firstString } from '@antseed/provider-core';
+import type { ServiceApiProtocol } from '@antseed/node';
+import { REFERENCE_VIDEO_FIELDS as REFERENCE_VIDEO_FIELDS_BY_PROTOCOL, VIDEO_SOURCE_FIELDS, videoDurationSeconds } from '@antseed/api-adapter';
+import { firstVideoField as firstString, videoUrlList } from '@antseed/provider-core';
 
 /** The buyer-facing protocol: Antseed's queue paths and fal's request fields. */
-export const PROTOCOL = 'fal-video';
+export const PROTOCOL: ServiceApiProtocol = 'fal-video';
 
 /** A create's `duration` in whole seconds, or undefined when it is missing or not a positive whole number. */
 function durationSeconds(value: unknown): number | undefined {
@@ -22,7 +23,7 @@ export interface RunwareVideoModel {
   defaultResolution: string;
   /** Whether a size can go beside frame images (Seedance 2.0). Otherwise the video keeps the image's ratio. */
   sizeWithFrames?: boolean;
-  /** Seedance 2.5 only: draft previews, `seed`, and editing or extending a source video. */
+  /** Seedance 2.5 only: draft previews, `seed`, and extending a source video. */
   seedance25?: boolean;
   /** Seedance: the most reference images, videos and audio Runware takes in one create. */
   maxReferences?: { images: number; videos: number; audios: number };
@@ -111,7 +112,7 @@ const KLING_ONLY_INPUTS = ['elements', 'multi_prompt', 'shot_type'];
 const FIRST_FRAME_FIELDS = ['start_image_url', 'image_url'];
 const LAST_FRAME_FIELDS = ['end_image_url'];
 const DEFAULT_ASPECT_RATIO = '16:9';
-const TASKS = new Set(['reference', 'auto', 'editing', 'extension']);
+const TASKS = new Set(['reference', 'auto', 'extension']);
 const KLING_MAX_ELEMENTS_WITH_FRAME = 3;
 const KLING_MAX_SHOTS = 6;
 
@@ -119,12 +120,15 @@ function present(value: unknown): boolean {
   return value !== undefined && value !== null;
 }
 
+/** The URLs of the first of `fields` that holds a list. */
 function stringList(input: Record<string, unknown>, fields: readonly string[]): string[] {
-  for (const field of fields) {
-    const value = input[field];
-    if (Array.isArray(value)) return value.filter((url): url is string => typeof url === 'string' && url.length > 0);
-  }
-  return [];
+  const field = fields.find(name => Array.isArray(input[name]));
+  return field ? videoUrlList(input[field]) : [];
+}
+
+/** Whether a media input is inline. Runware takes videos and audio only by URL or by a stored UUID, and this seller stores no buyer media upstream. */
+function isInline(value: unknown): boolean {
+  return typeof value === 'string' && value.startsWith('data:');
 }
 
 /** The requested resolution as spelled (billing prices that spelling), or the model's default. */
@@ -158,10 +162,9 @@ function taskOf(input: Record<string, unknown>): string {
   return typeof input.task === 'string' ? input.task : 'reference';
 }
 
-/** A source to edit or extend: fal's reference-to-video sends it as the one entry of `video_urls`. */
-function sourceVideoTask(input: Record<string, unknown>): 'edit' | 'extend' | undefined {
-  const task = taskOf(input);
-  return task === 'editing' ? 'edit' : task === 'extension' ? 'extend' : undefined;
+/** A source to extend: fal's reference-to-video sends it as the one entry of `video_urls`. */
+function extendsSource(input: Record<string, unknown>): boolean {
+  return taskOf(input) === 'extension';
 }
 
 /** One frame is the first, two are the first and the last. */
@@ -192,6 +195,7 @@ function klingElementProblem(elements: KlingElement[], hasFrame: boolean): strin
     const hasVideo = typeof element.video_url === 'string' && element.video_url.length > 0;
     const hasImage = typeof element.frontal_image_url === 'string' && element.frontal_image_url.length > 0;
     if (hasVideo === hasImage) return 'each element needs either frontal_image_url or video_url';
+    if (isInline(element.video_url)) return 'send an element video as a public https URL: inline videos are not taken';
     if (hasVideo) videos += 1;
   }
   return videos > 1 ? 'only one element can have a video' : null;
@@ -213,30 +217,28 @@ function klingShotProblem(input: Record<string, unknown>, duration: number): str
 }
 
 function seedanceProblem(model: RunwareVideoModel, input: Record<string, unknown>, resolution: string, aspectRatio: string | undefined, hasFrame: boolean): string | null {
-  // Seedance 2.5 keeps a start image's own ratio; Runware takes no size beside it.
-  if (hasFrame && aspectRatio && !model.sizeWithFrames) return 'aspect_ratio must be auto with a start image: the video keeps the image\'s ratio';
+  if (taskOf(input) === 'editing') return 'task editing is not supported by this service';
   const references = { images: stringList(input, REFERENCE_IMAGE_FIELDS), videos: stringList(input, REFERENCE_VIDEO_FIELDS), audios: stringList(input, REFERENCE_AUDIO_FIELDS) };
   if (hasFrame && references.images.length + references.videos.length + references.audios.length > 0) {
     return 'a start or end image cannot be combined with reference images, videos or audio';
   }
-  // Checked before payment and before any upload: each inline video or audio becomes an upstream upload.
+  if ([...references.videos, ...references.audios].some(isInline)) {
+    return 'send reference videos and audio as public https URLs: inline videos and audio are not taken';
+  }
   const max = model.maxReferences;
   if (max && references.images.length > max.images) return `at most ${max.images} reference images are supported`;
   if (max && references.videos.length > max.videos) return `at most ${max.videos} reference videos are supported`;
   if (max && references.audios.length > max.audios) return `at most ${max.audios} reference audio files are supported`;
-  if (!TASKS.has(taskOf(input))) return 'task must be reference, auto, editing or extension';
+  if (!TASKS.has(taskOf(input))) return 'task must be reference, auto or extension';
   if (input.draft === true) {
     if (!model.seedance25) return 'draft is not supported by this service';
     if (resolution !== '480p') return 'draft renders at 480p: set resolution to 480p';
   }
-  const sourceTask = sourceVideoTask(input);
-  if (!sourceTask) return null;
-  if (!model.seedance25) return `task ${taskOf(input)} is not supported by this service`;
-  if (references.videos.length !== 1) return `task ${taskOf(input)} takes exactly one video in video_urls`;
-  if (input.draft === true) return 'draft cannot be combined with editing or extension';
-  if (aspectRatio) return 'aspect_ratio must be auto when editing or extending: the video keeps the source\'s ratio';
-  // An edit is as long as its source, and the buyer pays for `duration`: it must be that length.
-  return sourceTask === 'edit' ? videoSourceLengthProblem(references.videos[0], input.duration) : null;
+  if (!extendsSource(input)) return null;
+  if (!model.seedance25) return 'task extension is not supported by this service';
+  if (references.videos.length !== 1) return 'task extension takes exactly one video in video_urls';
+  if (input.draft === true) return 'draft cannot be combined with extension';
+  return aspectRatio ? 'aspect_ratio must be auto when extending: the video keeps the source\'s ratio' : null;
 }
 
 /** Why a create can't be priced or served, or null. Run before any payment. */
@@ -261,7 +263,9 @@ export function runwareRequestProblem(model: RunwareVideoModel, input: Record<st
   const hasFrame = Boolean(firstString(input, FIRST_FRAME_FIELDS));
   if (firstString(input, LAST_FRAME_FIELDS) && !hasFrame) return 'end_image_url needs a start image (start_image_url or image_url)';
   const aspectRatio = aspectRatioOf(input);
-  if (aspectRatio && !Object.hasOwn(sizes, aspectRatio) && (!hasFrame || model.sizeWithFrames)) {
+  // Without a size beside a start image, the video keeps the image's ratio, so a requested ratio (which billing prices) would not hold.
+  if (hasFrame && aspectRatio && !model.sizeWithFrames) return 'aspect_ratio must be auto with a start image: the video keeps the image\'s ratio';
+  if (aspectRatio && !Object.hasOwn(sizes, aspectRatio)) {
     return `aspect_ratio must be one of auto, ${Object.keys(sizes).join(', ')} at ${resolution}`;
   }
   if (model.family === 'seedance') return seedanceProblem(model, input, resolution, aspectRatio, hasFrame);
@@ -269,25 +273,15 @@ export function runwareRequestProblem(model: RunwareVideoModel, input: Record<st
     ?? (present(input.shot_type) && !['customize', 'intelligent'].includes(String(input.shot_type)) ? 'shot_type must be customize or intelligent' : null);
 }
 
-/** Inline (data URI) videos and audio in a create, which Runware takes only after an upload. */
-export function inlineMedia(model: RunwareVideoModel, input: Record<string, unknown>): string[] {
-  const media = model.family === 'kling'
-    ? klingElements(input).map(element => element.video_url)
-    : [...stringList(input, REFERENCE_VIDEO_FIELDS), ...stringList(input, REFERENCE_AUDIO_FIELDS)];
-  return [...new Set(media.filter((value): value is string => typeof value === 'string' && value.startsWith('data:')))];
-}
-
-type MediaRef = (value: string) => string;
-
 /** Kling's part of a task: sizes, elements, shots and sound under `providerSettings.klingai`. */
-function klingTask(model: RunwareVideoModel, input: Record<string, unknown>, media: MediaRef): Record<string, unknown> {
+function klingTask(model: RunwareVideoModel, input: Record<string, unknown>): Record<string, unknown> {
   const frameImages = frameImagesOf(input);
   // Runware refuses a size beside a frame image; the video then keeps the image's ratio.
   const size = frameImages.length === 0 ? sizeOf(model, resolutionOf(input, model), aspectRatioOf(input)) : undefined;
   const elements = klingElements(input).map((element, index) => {
     const id = `element_${index + 1}`;
-    if (typeof element.video_url === 'string' && element.video_url) return { id, description: `Element ${index + 1}`, videos: [media(element.video_url)] };
-    const images = Array.isArray(element.reference_image_urls) ? element.reference_image_urls.filter((url): url is string => typeof url === 'string' && url.length > 0) : [];
+    if (typeof element.video_url === 'string' && element.video_url) return { id, description: `Element ${index + 1}`, videos: [element.video_url] };
+    const images = videoUrlList(element.reference_image_urls);
     return { id, description: `Element ${index + 1}`, frontalImage: element.frontal_image_url, ...(images.length > 0 ? { images } : {}) };
   });
   const shots = Array.isArray(input.multi_prompt)
@@ -314,35 +308,34 @@ function klingTask(model: RunwareVideoModel, input: Record<string, unknown>, med
   };
 }
 
-/** Seedance's part of a task: a size or `resolution`, references, a source to edit or extend, and `settings`. */
-function seedanceTask(model: RunwareVideoModel, input: Record<string, unknown>, media: MediaRef): Record<string, unknown> {
+/** Seedance's part of a task: a size or `resolution`, references, a source to extend, and `settings`. */
+function seedanceTask(model: RunwareVideoModel, input: Record<string, unknown>): Record<string, unknown> {
   const frameImages = frameImagesOf(input);
   const resolution = resolutionOf(input, model);
   const aspectRatio = aspectRatioOf(input);
-  const sourceTask = sourceVideoTask(input);
+  const extension = extendsSource(input);
   const audio = audioOf(input);
   // Without a frame image some models (Seedance 2.0) need a size. With one, only Seedance 2.0 takes a size,
   // and only for a requested ratio; otherwise the video keeps the image's ratio and Seedance takes `resolution`.
-  // An edited or extended video keeps its source's ratio, and Runware takes no size beside a source.
-  const size = !sourceTask && (frameImages.length === 0 || (model.sizeWithFrames && aspectRatio)) ? sizeOf(model, resolution, aspectRatio) : undefined;
-  const videos = stringList(input, REFERENCE_VIDEO_FIELDS).map(media);
-  const audios = stringList(input, REFERENCE_AUDIO_FIELDS).map(media);
+  // An extended video keeps its source's ratio, and Runware takes no size beside a source.
+  const size = !extension && (frameImages.length === 0 || (model.sizeWithFrames && aspectRatio)) ? sizeOf(model, resolution, aspectRatio) : undefined;
+  const videos = stringList(input, REFERENCE_VIDEO_FIELDS);
+  const audios = stringList(input, REFERENCE_AUDIO_FIELDS);
   const references = stringList(input, REFERENCE_IMAGE_FIELDS);
   const inputs = {
     ...(frameImages.length > 0 ? { frameImages } : {}),
     ...(references.length > 0 ? { referenceImages: references } : {}),
-    ...(sourceTask ? { video: videos[0] } : videos.length > 0 ? { referenceVideos: videos } : {}),
+    ...(extension ? { video: videos[0] } : videos.length > 0 ? { referenceVideos: videos } : {}),
     ...(audios.length > 0 ? { referenceAudios: audios } : {}),
   };
   const settings = {
     ...(audio !== undefined ? { audio } : {}),
     ...(input.draft === true ? { draft: true } : {}),
-    ...(sourceTask ? { operation: sourceTask } : {}),
+    ...(extension ? { operation: 'extend' } : {}),
   };
   return {
     ...(typeof input.prompt === 'string' && input.prompt ? { positivePrompt: input.prompt } : {}),
-    // An edit follows its source's length, which Runware takes only as `auto`; the buyer's `duration` was checked against it.
-    duration: sourceTask === 'edit' ? 'auto' : durationSeconds(input.duration),
+    duration: durationSeconds(input.duration),
     ...(size ? { width: size[0], height: size[1] } : { resolution }),
     ...(model.seedance25 && typeof input.seed === 'number' ? { seed: input.seed } : {}),
     ...(Object.keys(inputs).length > 0 ? { inputs } : {}),
@@ -350,19 +343,8 @@ function seedanceTask(model: RunwareVideoModel, input: Record<string, unknown>, 
   };
 }
 
-/**
- * Runware's `videoInference` task for an Antseed create. Call only after
- * `runwareRequestProblem` returned null. `uploaded` maps each inline video or
- * audio to the UUID Runware stored it under.
- */
-export function runwareTask(
-  air: string,
-  model: RunwareVideoModel,
-  input: Record<string, unknown>,
-  taskUUID: string,
-  uploaded: ReadonlyMap<string, string> = new Map(),
-): Record<string, unknown> {
-  const media: MediaRef = value => uploaded.get(value) ?? value;
+/** Runware's `videoInference` task for an Antseed create. Call only after `runwareRequestProblem` returned null. */
+export function runwareTask(air: string, model: RunwareVideoModel, input: Record<string, unknown>, taskUUID: string): Record<string, unknown> {
   return {
     taskType: 'videoInference',
     taskUUID,
@@ -370,6 +352,6 @@ export function runwareTask(
     deliveryMethod: 'async',
     includeCost: true,
     ...(String(input.bitrate_mode) === 'high' ? { outputQuality: 99 } : {}),
-    ...(model.family === 'kling' ? klingTask(model, input, media) : seedanceTask(model, input, media)),
+    ...(model.family === 'kling' ? klingTask(model, input) : seedanceTask(model, input)),
   };
 }

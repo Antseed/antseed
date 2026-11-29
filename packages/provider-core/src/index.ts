@@ -26,7 +26,7 @@ export {
   type StripRelayRequestHeadersOptions,
 } from './http-headers.js';
 export { DEFAULT_MAX_VIDEO_DOWNLOADS, MAX_VIDEO_DOWNLOADS_CONFIG_FIELD, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, createVideoResponseStreamer, parseMaxVideoDownloads, readVideoJson, retrieveVideo, streamVideoResponse, VideoFile, videoDownloadSignal, videoDownloadError, videoJsonResponse, videoSubmitTimeoutMs } from './video-download.js';
-export { firstVideoField } from './video-request.js';
+export { firstVideoField, videoProviderBaseUrl, videoProviderServices, videoUrlList } from './video-request.js';
 export { ConcurrencyLimiter } from './concurrency.js';
 export { FAL_PLATFORM_URL, FAL_SCHEMA_URL, falEndpointInput, falErrorReason, falUpstreamAccountStatus, isFalEndpointId, readFalAccount, readFalModelStatuses, type FalAccount, type FalEndpointInput, type FalSchemaProperty } from './fal.js';
 export { openAiError } from './openai-error.js';

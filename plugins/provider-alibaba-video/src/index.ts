@@ -1,8 +1,7 @@
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, UpstreamAccountStatus } from '@antseed/node';
-import { MAX_SERVICE_NAME_LENGTH, isContentFreeLogging } from '@antseed/node';
+import { isContentFreeLogging } from '@antseed/node';
 import { nativeVideoRoute, parseJsonObject, requestService, videoDurationSeconds } from '@antseed/api-adapter';
 import {
-  parseCsv,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
   parseServiceUnitBillingModelsJson,
@@ -16,6 +15,9 @@ import {
   videoDownloadError as error,
   videoJsonResponse as json,
   videoSubmitTimeoutMs,
+  videoProviderBaseUrl,
+  videoProviderServices,
+  videoUrlList,
 } from '@antseed/provider-core';
 
 /** Model Studio's Singapore endpoint. API keys belong to one region. */
@@ -57,9 +59,7 @@ export function alibabaRequestProblem(input: Record<string, unknown>): string | 
 export function alibabaTaskBody(model: string, input: Record<string, unknown>): Record<string, unknown> {
   const firstFrame = firstVideoField(input, ['start_image_url', 'image_url']);
   const lastFrame = firstVideoField(input, ['end_image_url']);
-  const references = Array.isArray(input.reference_image_urls)
-    ? input.reference_image_urls.filter((url): url is string => typeof url === 'string' && url.length > 0)
-    : [];
+  const references = videoUrlList(input.reference_image_urls);
   const media = [
     ...(firstFrame ? [{ type: 'first_frame', url: firstFrame }] : []),
     ...(lastFrame ? [{ type: 'last_frame', url: lastFrame }] : []),
@@ -111,16 +111,9 @@ const plugin: AntseedProviderPlugin = {
   createProvider(config): Provider {
     const apiKey = config['ALIBABA_VIDEO_API_KEY']?.trim();
     if (!apiKey) throw new Error('ALIBABA_VIDEO_API_KEY is required');
-    const baseUrl = (config['ALIBABA_VIDEO_BASE_URL']?.trim() || ALIBABA_DEFAULT_BASE_URL).replace(/\/+$/, '');
-    const url = new URL(baseUrl);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-      throw new Error('ALIBABA_VIDEO_BASE_URL must be an HTTP(S) URL without credentials, query, or fragment');
-    }
+    const baseUrl = videoProviderBaseUrl(config['ALIBABA_VIDEO_BASE_URL'], ALIBABA_DEFAULT_BASE_URL, 'ALIBABA_VIDEO_BASE_URL');
 
-    const services = parseCsv(config['ANTSEED_ALLOWED_SERVICES']);
-    if (services.length === 0) throw new Error('ANTSEED_ALLOWED_SERVICES is required');
-    const tooLong = services.find(service => service.length > MAX_SERVICE_NAME_LENGTH);
-    if (tooLong) throw new Error(`Service ID is longer than ${MAX_SERVICE_NAME_LENGTH} characters: ${tooLong}`);
+    const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     const serviceUnitBillingModels = parseServiceUnitBillingModelsJson(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']);
     const missingPricing = services.find(service => !serviceUnitBillingModels?.[service]?.[PROTOCOL]);

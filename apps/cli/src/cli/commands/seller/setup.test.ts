@@ -88,4 +88,7 @@ test('setupUnitBillingAnswer requires the pricing a unit-priced plugin needs to 
   assert.deepEqual(Object.keys(setupUnitBillingAnswer('runware-video', falVideo).models ?? {}), ['fal-video']);
   assert.deepEqual(setupUnitBillingAnswer('openai', ''), {});
   assert.match(setupUnitBillingAnswer('fal-image', '').problem ?? '', /openai-images/);
+  // The npm package name, as typed for a custom package, needs the same pricing as the alias.
+  assert.match(setupUnitBillingAnswer('@antseed/provider-runware-video', '').problem ?? '', /fal-video/);
+  assert.deepEqual(Object.keys(setupUnitBillingAnswer('@antseed/provider-runware-video', falVideo).models ?? {}), ['fal-video']);
 });

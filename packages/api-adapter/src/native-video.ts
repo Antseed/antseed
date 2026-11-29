@@ -294,5 +294,7 @@ export function audioSourceLengthProblem(audioUrl: unknown, duration: unknown): 
 function sourceLengthProblem(seconds: number | null, duration: unknown, notMeasurable: string): string | null {
   if (seconds === null) return notMeasurable;
   const expected = Math.max(seconds, 1);
-  return videoDurationSeconds(duration) === expected ? null : `duration must be the source length in whole seconds, rounded down: ${expected}`;
+  // Looser than billing on purpose: these published helpers have always taken a decimal-form string such as "5.0".
+  const declared = typeof duration === 'string' ? Number(duration.trim().replace(/s$/, '')) : duration;
+  return declared === expected ? null : `duration must be the source length in whole seconds, rounded down: ${expected}`;
 }

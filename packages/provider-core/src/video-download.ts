@@ -171,8 +171,8 @@ export class VideoFile {
 
 /**
  * A plugin's streaming retrieve: refuses a non-streaming download, runs `poll` under the download's
- * signal, and streams a returned {@link VideoFile} with `stream`. A failure before any byte is sent
- * becomes a 502 (504 when the download timed out); once bytes are streaming it is rethrown, so the buyer
+ * signal, and streams a returned {@link VideoFile} with `stream`. A failure before the response starts
+ * becomes a 502 (504 when the download timed out); once it has started it is rethrown, so the buyer
  * never takes a cut-off file for a whole one.
  */
 export async function retrieveVideo(
@@ -186,14 +186,21 @@ export async function retrieveVideo(
     return videoDownloadError(request, 400, 'unsupported_video_download', 'A streaming video download is required');
   }
   const download = videoDownloadSignal(callbacks.signal);
-  let streaming = false;
+  // A file can still fail before the response starts (a refused or broken upstream body), and that is still a clean error.
+  let started = false;
+  const tracked: ProviderStreamCallbacks = {
+    ...callbacks,
+    onResponseStart: (response) => {
+      started = true;
+      return callbacks.onResponseStart(response);
+    },
+  };
   try {
     const answer = await poll(download.signal);
     if (!(answer instanceof VideoFile)) return answer;
-    streaming = true;
-    return await stream(request, answer.response, callbacks, download);
+    return await stream(request, answer.response, tracked, download);
   } catch (cause) {
-    if (streaming) throw cause;
+    if (started) throw cause;
     return videoDownloadError(request, download.signal.aborted ? 504 : 502, 'video_download_failed', `Could not retrieve video from ${upstreamName}`);
   } finally {
     download.done();

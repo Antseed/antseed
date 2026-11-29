@@ -49,6 +49,14 @@ describe('retrieveVideo', () => {
     expect(JSON.parse(Buffer.from(failed.body).toString()).error.message).toBe('Could not retrieve video from Upstream');
   });
 
+  it('answers 502 when a file fails before the response starts, and rethrows once it has started', async () => {
+    const failsEarly = vi.fn(async () => { throw new Error('body errored'); });
+    const early = await retrieveVideo(retrieve, callbacks(), failsEarly, 'Upstream', async () => new VideoFile(new Response('mp4')));
+    expect(early.statusCode).toBe(502);
+    const failsLate = vi.fn(async (_req, _res, cb: { onResponseStart: (r: unknown) => void }) => { cb.onResponseStart({}); throw new Error('cut off'); });
+    await expect(retrieveVideo(retrieve, callbacks(), failsLate as never, 'Upstream', async () => new VideoFile(new Response('mp4')))).rejects.toThrow('cut off');
+  });
+
   it('streams a returned video file', async () => {
     const stream = vi.fn(async () => videoJsonResponse(retrieve, 200, { streamed: true }));
     const response = await retrieveVideo(retrieve, callbacks(), stream, 'Upstream', async () => new VideoFile(new Response('mp4')));

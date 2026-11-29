@@ -1,5 +1,5 @@
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, ServiceHealthStatus, UpstreamAccountStatus, VideoInputKind } from '@antseed/node';
-import { MAX_SERVICE_NAME_LENGTH, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, validateServiceCapabilityFields } from '@antseed/node';
+import { VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, validateServiceCapabilityFields } from '@antseed/node';
 import { audioSourceLengthProblem, nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem, requestService, videoSourceLengthProblem } from '@antseed/api-adapter';
 import {
   FAL_PLATFORM_URL,
@@ -8,7 +8,6 @@ import {
   falErrorReason,
   falUpstreamAccountStatus,
   isFalEndpointId,
-  parseCsv,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
   parseServiceUnitBillingModelsJson,
@@ -22,6 +21,8 @@ import {
   videoDownloadSignal,
   videoJsonResponse as json,
   videoSubmitTimeoutMs,
+  videoProviderBaseUrl,
+  videoProviderServices,
 } from '@antseed/provider-core';
 
 export const FAL_DEFAULT_BASE_URL = 'https://queue.fal.run';
@@ -323,16 +324,9 @@ const plugin: AntseedProviderPlugin = {
   createProvider(config): Provider {
     const apiKey = config['FAL_VIDEO_API_KEY']?.trim();
     if (!apiKey) throw new Error('FAL_VIDEO_API_KEY is required');
-    const baseUrl = (config['FAL_VIDEO_BASE_URL']?.trim() || FAL_DEFAULT_BASE_URL).replace(/\/+$/, '');
-    const url = new URL(baseUrl);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-      throw new Error('FAL_VIDEO_BASE_URL must be an HTTP(S) URL without credentials, query, or fragment');
-    }
+    const baseUrl = videoProviderBaseUrl(config['FAL_VIDEO_BASE_URL'], FAL_DEFAULT_BASE_URL, 'FAL_VIDEO_BASE_URL');
 
-    const services = parseCsv(config['ANTSEED_ALLOWED_SERVICES']);
-    if (services.length === 0) throw new Error('ANTSEED_ALLOWED_SERVICES is required');
-    const tooLong = services.find(service => service.length > MAX_SERVICE_NAME_LENGTH);
-    if (tooLong) throw new Error(`Service ID is longer than ${MAX_SERVICE_NAME_LENGTH} characters: ${tooLong}`);
+    const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
     // A service is the fal endpoint it names, unless the alias map sends it to another.
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     const endpointOf = (service: string) => aliases?.[service.toLowerCase()] ?? service;

@@ -8,7 +8,7 @@ import { getGlobalOptions } from '../types.js';
 import { loadConfig, saveConfig } from '../../../config/loader.js';
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js';
 import { assertValidConfig } from '../../../config/validation.js';
-import { TRUSTED_PLUGINS } from '../../../plugins/registry.js';
+import { TRUSTED_PLUGINS, resolvePluginPackage } from '../../../plugins/registry.js';
 import { installPlugin } from '../../../plugins/manager.js';
 import type { AntseedConfig, SellerProviderConfig, SellerServiceConfig } from '../../../config/types.js';
 import { isImageModelId } from '@antseed/provider-core';
@@ -56,14 +56,21 @@ export function setupCachedPriceProblem(cached: number, input: number): string |
     : null;
 }
 
-/** Plugins that refuse to start without unit pricing for every service, and the protocol that pricing must cover. */
-const UNIT_PRICED_PLUGINS: Readonly<Record<string, string>> = {
-  'fal-video': 'fal-video',
-  'alibaba-video': 'fal-video',
-  'runware-video': 'fal-video',
-  'venice-video': 'venice-video',
-  'fal-image': 'openai-images',
+type UnitBillingProtocol = keyof NonNullable<SellerServiceConfig['unitBillingModels']>;
+
+/** Plugin packages that refuse to start without unit pricing for every service, and the protocol that pricing must cover. */
+const UNIT_PRICED_PLUGINS: Readonly<Record<string, UnitBillingProtocol>> = {
+  '@antseed/provider-fal-video': 'fal-video',
+  '@antseed/provider-alibaba-video': 'fal-video',
+  '@antseed/provider-runware-video': 'fal-video',
+  '@antseed/provider-venice-video': 'venice-video',
+  '@antseed/provider-fal-image': 'openai-images',
 };
+
+/** The protocol a plugin's services must be unit-priced for, whether it is named by alias or npm package. */
+function requiredUnitBillingProtocol(pluginName: string): UnitBillingProtocol | undefined {
+  return UNIT_PRICED_PLUGINS[resolvePluginPackage(pluginName)];
+}
 
 /**
  * The unit pricing a service needs for its plugin, parsed from the wizard's answer, or why the answer can't be used.
@@ -73,7 +80,7 @@ export function setupUnitBillingAnswer(
   pluginName: string,
   answer: string,
 ): { models?: NonNullable<SellerServiceConfig['unitBillingModels']>; problem?: string } {
-  const protocol = UNIT_PRICED_PLUGINS[pluginName];
+  const protocol = requiredUnitBillingProtocol(pluginName);
   const text = answer.trim();
   if (!text) return protocol ? { problem: `${pluginName} needs unit pricing for the ${protocol} protocol` } : {};
   let models: NonNullable<SellerServiceConfig['unitBillingModels']>;
@@ -82,7 +89,7 @@ export function setupUnitBillingAnswer(
   } catch (err) {
     return { problem: (err as Error).message };
   }
-  if (protocol && !models[protocol as keyof typeof models]) return { problem: `${pluginName} needs unit pricing for the ${protocol} protocol` };
+  if (protocol && !models[protocol]) return { problem: `${pluginName} needs unit pricing for the ${protocol} protocol` };
   return { models };
 }
 
@@ -282,7 +289,7 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
           const categoriesStr = await rl.question('Categories (comma-separated, e.g., chat,coding): ');
           const serviceKind = isImageModelId(upstreamInput.trim() || serviceId) ? 'image' : 'text';
           const capabilities = await promptServiceCapabilities(rl, serviceKind);
-          const unitPriced = UNIT_PRICED_PLUGINS[pluginName];
+          const unitPriced = requiredUnitBillingProtocol(pluginName);
           let unitBillingModels: SellerServiceConfig['unitBillingModels'];
           for (;;) {
             const answer = setupUnitBillingAnswer(pluginName, await rl.question(unitPriced
