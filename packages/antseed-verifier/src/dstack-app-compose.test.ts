@@ -108,6 +108,13 @@ describe('checkAppCompose', () => {
     expect(env({ OPENAI_API_KEY: '${OPENAI_API_KEY:-default}' })).toMatchObject({ error: expect.stringMatching(/OPENAI_API_KEY is not allowed/) })
   })
 
+  it('accepts the encrypted fallback RPC list', () => {
+    const compose = withService((s) => {
+      s['environment'] = { ...s['environment'], ANTSEED_BASE_FALLBACK_RPC_URLS: '${ANTSEED_BASE_FALLBACK_RPC_URLS}' }
+    })
+    expect(checkCompose(compose)).not.toHaveProperty('error')
+  })
+
   it('rejects variables anywhere outside the environment, including the inline seller config', () => {
     const compose = withSellerConfigContent(referenceCompose(), JSON.stringify(sellerConfig(referenceCompose())).replace('https://upstream.example', '${UPSTREAM}'))
     expect(checkCompose(compose)).toMatchObject({ error: expect.stringMatching(/outside the environment/) })

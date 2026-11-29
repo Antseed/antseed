@@ -22,10 +22,10 @@ describe('compose.mjs', () => {
   before(() => { dir = mkdtempSync(join(tmpdir(), 'tee-compose-')) })
   after(() => rmSync(dir, { recursive: true, force: true }))
 
-  function compose(config) {
+  function compose(config, ...args) {
     const file = join(dir, 'config.json')
     writeFileSync(file, JSON.stringify(config))
-    return JSON.parse(execFileSync(process.execPath, [SCRIPT, '--image', IMAGE, '--peer', PEER, '--config', file], { stdio: ['ignore', 'pipe', 'ignore'] }).toString())
+    return JSON.parse(execFileSync(process.execPath, [SCRIPT, '--image', IMAGE, '--peer', PEER, '--config', file, ...args], { stdio: ['ignore', 'pipe', 'ignore'] }).toString())
   }
 
   it('names the inline config after its content and mounts it', () => {
@@ -41,5 +41,12 @@ describe('compose.mjs', () => {
     const b = compose(seller('B'))
     assert.notDeepEqual(a.services.seller, b.services.seller)
     assert.deepEqual(compose(seller('A')), a)
+  })
+
+  it('declares the fallback RPC list as a secret only when opted in', () => {
+    const config = seller('A')
+    assert.equal(compose(config).services.seller.environment.ANTSEED_BASE_FALLBACK_RPC_URLS, undefined)
+    const { environment } = compose(config, '--fallback-rpc-urls-secret').services.seller
+    assert.equal(environment.ANTSEED_BASE_FALLBACK_RPC_URLS, '${ANTSEED_BASE_FALLBACK_RPC_URLS}')
   })
 })

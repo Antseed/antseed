@@ -113,6 +113,13 @@ describe('checkConfidentialSpaceClaims', () => {
     expect(check(secrets({ OPENAI_BASE_URL: 'projects/1/secrets/o/versions/1' }))).toMatchObject({ error: expect.stringMatching(/OPENAI_BASE_URL is hidden/) })
     expect(check(secrets({ VENICE_API_KEY: 'https://elsewhere.example/key' }))).toMatchObject({ error: expect.stringMatching(/Secret Manager version/) })
   })
+
+  it('accepts the fallback RPC list from Secret Manager or an open override', () => {
+    expect(check(claims({}, {
+      [CS_SECRETS_ENV]: JSON.stringify({ secrets: { ANTSEED_BASE_FALLBACK_RPC_URLS: 'projects/1/secrets/fallback-rpcs/versions/1' } }),
+    }))).not.toHaveProperty('error')
+    expect(check(claims({}, { ANTSEED_BASE_FALLBACK_RPC_URLS: 'https://mainnet.base.org' }))).not.toHaveProperty('error')
+  })
 })
 
 describe('seller node on Confidential Space', () => {

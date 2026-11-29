@@ -16,6 +16,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
+- CLI and TEE seller verifier: sellers can keep dedicated Base RPC fallbacks in `ANTSEED_BASE_FALLBACK_RPC_URLS`, a comma-separated list of HTTP(S) endpoints tried ahead of config fallbacks. The TEE compose generator can declare the list as an encrypted variable with `--fallback-rpc-urls-secret`.
 - Gateway: `GET /v1/models/<id>` returns one model, with its providers and prices, like the buyer does. A key limited to certain models gets `404 model_not_found` for any other model.
 - Docs: buyer configuration explains how to run a long-lived buyer on Linux or in a container, with the glibc memory settings and how to keep plugin packages fixed.
 

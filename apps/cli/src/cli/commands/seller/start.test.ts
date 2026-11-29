@@ -31,6 +31,7 @@ import {
   announcedPricedServices,
   assertSellerPrerequisites,
   probeRpcUrls,
+  resolveBaseFallbackRpcUrls,
   resolveSellerPaymentsAfterRpcProbe,
   buildSellerRuntimeOverridesFromFlags,
   buildSellerPluginRuntimeEnv,
@@ -553,6 +554,28 @@ test('requireCryptoConfig applies ANTSEED_BASE_RPC_URL over config rpcUrl', () =
   });
 
   assert.equal(crypto.rpcUrl, 'https://env-rpc.example');
+});
+
+test('seller start prepends unique runtime RPC fallbacks', () => {
+  const primary = 'https://primary.example';
+  const shared = 'https://shared.example';
+  const configured = 'https://configured.example';
+  const secret = 'http://fallback.example/v2/example-key';
+  const chain = { rpcUrl: primary, fallbackRpcUrls: [shared, configured] };
+
+  const fallbacks = resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: ` ${secret}, ${shared}, ${secret}, , ${primary} `,
+  });
+
+  assert.deepEqual(fallbacks, [secret, shared, configured]);
+  assert.deepEqual(chain.fallbackRpcUrls, [shared, configured]);
+});
+
+test('seller start rejects invalid runtime RPC fallbacks without echoing them', () => {
+  const chain = { rpcUrl: 'https://primary.example' };
+  assert.throws(() => resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: 'invalid-example-key',
+  }), { message: 'ANTSEED_BASE_FALLBACK_RPC_URLS must be a valid http(s) URL' });
 });
 
 test('selectSellerProviderNames defaults to all configured providers', () => {

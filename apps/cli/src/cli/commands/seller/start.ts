@@ -39,6 +39,7 @@ import {
   ANTSEED_BASE_RPC_URL_ENV,
   createIdentityClient,
   createStakingClient,
+  normalizeHttpRpcUrl,
   requireCryptoConfig,
   resolveBaseRpcUrlOverride,
 } from '../../payment-utils.js'
@@ -129,6 +130,21 @@ export function isPublicRpcUrl(rpcUrl: string): boolean {
   } catch {
     return false
   }
+}
+
+export function resolveBaseFallbackRpcUrls(
+  chain: { rpcUrl: string; fallbackRpcUrls?: string[] },
+  env: NodeJS.ProcessEnv = process.env,
+): string[] | undefined {
+  const name = 'ANTSEED_BASE_FALLBACK_RPC_URLS'
+  const runtimeUrls = env[name]?.split(',')
+    .map((url) => normalizeHttpRpcUrl(url, name))
+    .filter((url) => url !== undefined)
+  if (!runtimeUrls?.length) return chain.fallbackRpcUrls
+
+  const urls = new Set([...runtimeUrls, ...(chain.fallbackRpcUrls ?? [])])
+  urls.delete(chain.rpcUrl)
+  return [...urls]
 }
 
 /**
@@ -728,6 +744,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           depositRelayAddress: config.payments.crypto?.depositRelayAddress,
           sellerPoolsAddress: config.payments.crypto?.sellerPoolsAddress,
         })
+        const fallbackRpcUrls = resolveBaseFallbackRpcUrls(cc)
         depositRelayAddress = cc.depositRelayAddress
         sellerPoolsAddress = cc.sellerPoolsAddress || undefined
         const defaultLockAmountUSDCBaseUnits = toUSDCBaseUnits(
@@ -737,7 +754,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         const cryptoConfig: NonNullable<PaymentConfig['crypto']> = {
           chainId: cc.chainId,
           rpcUrl: cc.rpcUrl,
-          ...(cc.fallbackRpcUrls ? { fallbackRpcUrls: cc.fallbackRpcUrls } : {}),
+          ...(fallbackRpcUrls ? { fallbackRpcUrls } : {}),
           depositsContractAddress: cc.depositsContractAddress,
           channelsContractAddress: cc.channelsContractAddress,
           ...(cc.freeUsageContractAddress ? { freeUsageContractAddress: cc.freeUsageContractAddress } : {}),
@@ -752,7 +769,13 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
 
       const settlementEnv = parseOptionalBoolEnv(process.env['ANTSEED_ENABLE_SETTLEMENT'])
       const cryptoRpcUrl = paymentConfig?.crypto?.rpcUrl
-      const rpcUrls = cryptoRpcUrl ? [cryptoRpcUrl, ...(paymentConfig?.crypto?.fallbackRpcUrls ?? [])] : []
+      const fallbackRpcUrls = paymentConfig?.crypto?.fallbackRpcUrls
+      const rpcUrls = cryptoRpcUrl ? [cryptoRpcUrl, ...(fallbackRpcUrls ?? [])] : []
+      // Give readiness and gas checks the same fallbacks as the payment node.
+      const crypto = config.payments.crypto
+      const paymentClientConfig = crypto && fallbackRpcUrls
+        ? { ...config, payments: { ...config.payments, crypto: { ...crypto, fallbackRpcUrls } } }
+        : config
       const pricedServiceIds = announcedPricedServices(effectiveSellerConfig, selectedProviderNames, providers)
       const rpcProbe = await resolveSellerPaymentsAfterRpcProbe({
         paymentsEnabled: settlementEnv ?? paymentConfig !== null,
@@ -777,7 +800,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       try {
         await assertSellerPrerequisites({
           dataDir: globalOpts.dataDir,
-          config,
+          config: paymentClientConfig,
           effectiveSeller: effectiveSellerConfig,
           providerNames: selectedProviderNames,
           paymentsEnabled,
@@ -1379,7 +1402,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         const gasWalletAddress = node.identity.wallet.address
         try {
           // Balance reads go through the process's shared provider (coalescing, back-off), tagged for the RPC counters.
-          const gasCrypto = requireCryptoConfig(config, { rpcUrl: baseRpcUrlOverride })
+          const gasCrypto = requireCryptoConfig(paymentClientConfig, { rpcUrl: baseRpcUrlOverride })
           const gasProvider = sharedChainProvider({ rpcUrl: gasCrypto.rpcUrl, evmChainId: gasCrypto.evmChainId, ...(gasCrypto.fallbackRpcUrls ? { fallbackRpcUrls: gasCrypto.fallbackRpcUrls } : {}) })
           // Auto-refuel: swap some of the wallet's USDC earnings for ETH before it runs dry (Base mainnet only).
           const usdcAddress = gasCrypto.usdcContractAddress
