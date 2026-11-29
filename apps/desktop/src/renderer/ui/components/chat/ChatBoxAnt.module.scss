@@ -1,10 +1,13 @@
+$ant-right: 30px;
+$ant-width: 91px;
+
 /* Peeks over the top right of the chat box. Every face shares one 400x480
    canvas, so swapping them never makes the ant jump. */
 .ant {
   position: absolute;
-  right: 30px;
+  right: $ant-right;
   bottom: calc(100% - 1px);
-  width: 91px;
+  width: $ant-width;
   height: 112px;
   overflow: hidden;
   pointer-events: none;
@@ -13,6 +16,21 @@
 
 .antHidden {
   opacity: 0;
+}
+
+/* A real step of the request, on one line to the ant's left while it thinks. */
+.phase {
+  position: absolute;
+  right: $ant-right + $ant-width + 8px;
+  bottom: calc(100% + 8px);
+  max-width: calc(100% - #{$ant-right + $ant-width + 24px});
+  overflow: hidden;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
 }
 
 .rise {

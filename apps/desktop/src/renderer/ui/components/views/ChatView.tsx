@@ -263,6 +263,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     chatStreamingMessage: state.chatStreamingMessage,
     chatThinkingPhase: state.chatThinkingPhase,
     chatThinkingStartedAt: state.chatThinkingStartedAt,
+    chatRepliesFinished: state.chatRepliesFinished,
     chatToolApprovalRequests: state.chatToolApprovalRequests,
     chatWorkspaceDefaultPath: state.chatWorkspaceDefaultPath,
     chatWorkspaceLocked: state.chatWorkspaceLocked,
@@ -1301,7 +1302,9 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                 privateMode={privateMode}
                 hidden={Boolean(activeToolApprovalRequest) || Boolean(attachmentWarning) || modelMenuOpen || sellerMenuOpen}
                 thinksUntilDone={embedded}
-                step={embedded ? snap.chatThinkingPhase : null}
+                // An image request's placeholder already says what it is doing.
+                phaseLabel={embedded && !imageRequestInProgress ? snap.chatThinkingPhase : null}
+                repliesFinished={snap.chatRepliesFinished}
               />
               <input
                 ref={fileInputRef}

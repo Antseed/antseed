@@ -167,6 +167,8 @@ export type RendererUiState = {
   chatThinkingPhase: string | null;
   /** When the open chat's request started (ms); the walking ant's timer counts from it. */
   chatThinkingStartedAt: number | null;
+  /** Counts requests in the open chat that finished with a reply (not stopped, not failed); Studio's box ant looks happy when it goes up. */
+  chatRepliesFinished: number;
 
   // --- First-run setup ---
   appSetupStatusKnown: boolean;
@@ -269,6 +271,7 @@ export function createInitialUiState(): RendererUiState {
     chatWaitingForStream: false,
     chatThinkingPhase: null,
     chatThinkingStartedAt: null,
+    chatRepliesFinished: 0,
 
     // First-run setup
     appSetupStatusKnown: false,

@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ChatBoxAnt } from './ChatBoxAnt';
+import { ChatBoxAnt, turnsHappy } from './ChatBoxAnt';
+import styles from './ChatBoxAnt.module.scss';
 
-/** The file name of the face on show, from the one image without the hidden class. */
+/** The file name of the one face on show. */
 function shownFace(markup: string): string | undefined {
-  const shown = [...markup.matchAll(/<img src="([^"]+)" alt="" class="([^"]+)"/g)]
-    .filter(([, , className]) => className.trim().split(/\s+/).length > 1);
+  const shown = (markup.match(/<img\b[^>]*>/g) ?? []).filter((tag) =>
+    tag.match(/\sclass="([^"]*)"/)?.[1].split(/\s+/).includes(styles.faceShown),
+  );
   assert.equal(shown.length, 1, 'exactly one face is shown');
-  return shown[0][1].split('/').pop()?.replace(/\.png.*$/, '');
+  const src = shown[0]?.match(/\ssrc="([^"]+)"/)?.[1];
+  return src?.split('/').pop()?.replace(/\.png.*$/, '');
 }
 
 const replying = { typing: false, sending: true, answering: true, error: null, privateMode: false };
@@ -30,14 +33,33 @@ test('in Studio the ant rests once the turn ends', () => {
   assert.equal(shownFace(markup), 'idle');
 });
 
-test('a real step of the request is announced while the ant thinks', () => {
-  const markup = renderToStaticMarkup(<ChatBoxAnt {...replying} thinksUntilDone step="Switching to Private" />);
+test('in the main chat the reply starting makes the ant happy, as before', () => {
+  assert.equal(turnsHappy({ answering: false, repliesFinished: 0 }, { answering: true, repliesFinished: 0 }, false), true);
+  assert.equal(turnsHappy({ answering: true, repliesFinished: 0 }, { answering: true, repliesFinished: 0 }, false), false);
+});
+
+test('in Studio the stream opening keeps the ant thinking, and only a finished reply makes it happy', () => {
+  assert.equal(turnsHappy({ answering: false, repliesFinished: 3 }, { answering: true, repliesFinished: 3 }, true), false);
+  // A stopped or failed request ends the stream without a finished reply.
+  assert.equal(turnsHappy({ answering: true, repliesFinished: 3 }, { answering: false, repliesFinished: 3 }, true), false);
+  assert.equal(turnsHappy({ answering: true, repliesFinished: 3 }, { answering: false, repliesFinished: 4 }, true), true);
+});
+
+test('a real step of the request shows beside the ant and is announced while it thinks', () => {
+  const markup = renderToStaticMarkup(<ChatBoxAnt {...replying} thinksUntilDone phaseLabel="Switching to Private" />);
+  assert.match(markup, new RegExp(`class="${styles.phase}" aria-hidden="true">Switching to Private\\.\\.\\.<`));
   assert.match(markup, /aria-live="polite">Switching to Private\.\.\.</);
 });
 
-test('a step is not announced once the ant has stopped thinking', () => {
+test('a step is neither shown nor announced once the ant has stopped thinking', () => {
   const markup = renderToStaticMarkup(
-    <ChatBoxAnt {...replying} sending={false} answering={false} thinksUntilDone step="Switching to Private" />,
+    <ChatBoxAnt {...replying} sending={false} answering={false} thinksUntilDone phaseLabel="Switching to Private" />,
   );
+  assert.doesNotMatch(markup, /Switching to Private/);
   assert.match(markup, /aria-live="polite"><\/span>/);
+});
+
+test('the step hides with the ant when something sits where it peeks', () => {
+  const markup = renderToStaticMarkup(<ChatBoxAnt {...replying} thinksUntilDone phaseLabel="Switching to Private" hidden />);
+  assert.match(markup, new RegExp(`class="${styles.phase} ${styles.antHidden}"`));
 });

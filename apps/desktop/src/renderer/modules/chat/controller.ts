@@ -2137,7 +2137,10 @@ export function initChatModule({
       streamCompletedAtByConversation.set(data.conversationId, Date.now());
 
       if (data.conversationId === uiState.chatActiveConversation) {
-        if (finalized) commitAssistantMessage(finalized);
+        if (finalized) {
+          commitAssistantMessage(finalized);
+          uiState.chatRepliesFinished += 1;
+        }
         setConversationStreamingMessage(data.conversationId, null);
         if (shouldClearSending) setConversationSending(data.conversationId, false);
         clearChatNotices();

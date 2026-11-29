@@ -35,11 +35,34 @@ const THINK_TO_ROUTE_MS = 1000;
 const HAPPY_MS = 2000;
 const OOPS_MS = 3700;
 
+/** What the ant watches to know when to look happy. */
+export type HappyWatch = { answering: boolean; repliesFinished: number };
+
+/**
+ * Whether the move from `prev` to `next` brings the happy face. In the main
+ * chat it is the reply starting. With `thinksUntilDone` the agent keeps
+ * working after that, so it is the request finishing with a reply instead.
+ */
+export function turnsHappy(prev: HappyWatch, next: HappyWatch, thinksUntilDone: boolean): boolean {
+  if (thinksUntilDone) return next.repliesFinished > prev.repliesFinished;
+  return next.answering && !prev.answering;
+}
+
 /**
  * The ant peeking over the chat box, reacting to what the chat is already
  * doing. Purely presentational: it reads state and never changes it.
  */
-export function ChatBoxAnt({ typing, sending, answering, error, privateMode, hidden = false, thinksUntilDone = false, step = null }: {
+export function ChatBoxAnt({
+  typing,
+  sending,
+  answering,
+  error,
+  privateMode,
+  hidden = false,
+  thinksUntilDone = false,
+  phaseLabel = null,
+  repliesFinished = 0,
+}: {
   typing: boolean;
   /** A request is in flight. */
   sending: boolean;
@@ -52,16 +75,19 @@ export function ChatBoxAnt({ typing, sending, answering, error, privateMode, hid
   /**
    * The ant is the only sign of work, as in Studio's project chat: the agent
    * keeps working after its reply starts (tools, more words), so the ant
-   * thinks until the request ends instead of resting once words arrive.
+   * thinks until the request ends and looks happy only when it finishes.
    */
   thinksUntilDone?: boolean;
-  /** A real step of the request (paying, switching mode), announced in place of "thinking" while the ant thinks. */
-  step?: string | null;
+  /** A real step of the request (paying, switching mode): shown beside the ant and announced while it thinks. */
+  phaseLabel?: string | null;
+  /** How many requests in the open chat have finished with a reply; it going up is what `thinksUntilDone` looks happy at. */
+  repliesFinished?: number;
 }) {
   const [routing, setRouting] = useState(false);
   const [happy, setHappy] = useState(false);
   const [oops, setOops] = useState(false);
-  const wasAnswering = useRef(false);
+  // Replies finished before the ant appeared are old news: only a new one makes it happy.
+  const watched = useRef<HappyWatch>({ answering: false, repliesFinished });
 
   const waiting = sending && !answering;
   useEffect(() => {
@@ -74,9 +100,10 @@ export function ChatBoxAnt({ typing, sending, answering, error, privateMode, hid
   }, [waiting]);
 
   useEffect(() => {
-    if (answering && !wasAnswering.current) setHappy(true);
-    wasAnswering.current = answering;
-  }, [answering]);
+    const next = { answering, repliesFinished };
+    if (turnsHappy(watched.current, next, thinksUntilDone)) setHappy(true);
+    watched.current = next;
+  }, [answering, repliesFinished, thinksUntilDone]);
 
   // Its own effect: a reply can end (or be stopped) before the timer does.
   useEffect(() => {
@@ -104,7 +131,7 @@ export function ChatBoxAnt({ typing, sending, answering, error, privateMode, hid
 
   const who = privateMode ? 'The Antseed ant, in sunglasses,' : 'The Antseed ant';
   const thinking = face === 'think' || face === 'route';
-  const spoken = thinking && step ? `${step}...` : SPOKEN[face] ?? '';
+  const phase = thinking && phaseLabel ? `${phaseLabel}...` : null;
 
   return (
     <>
@@ -122,7 +149,8 @@ export function ChatBoxAnt({ typing, sending, answering, error, privateMode, hid
           </div>
         </div>
       </div>
-      <span className={styles.spoken} aria-live="polite">{spoken}</span>
+      {phase ? <span className={`${styles.phase}${hidden ? ` ${styles.antHidden}` : ''}`} aria-hidden="true">{phase}</span> : null}
+      <span className={styles.spoken} aria-live="polite">{phase ?? SPOKEN[face] ?? ''}</span>
     </>
   );
 }

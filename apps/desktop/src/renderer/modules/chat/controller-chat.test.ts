@@ -416,6 +416,44 @@ describe('chat controller', () => {
     await waitFor(() => !uiState.chatSending);
   });
 
+  it('counts a reply that finishes in the open chat, and not one that is stopped', async () => {
+    const sendIds: Array<number | undefined> = [];
+    const answers: Array<(value: { ok: boolean }) => void> = [];
+    const { api, uiState, emit } = setup(undefined, {
+      chatAiSendStream: (_convId: string, _content: string, _modelId: string, _attachments: unknown, _mode: unknown, options?: { sendId?: number }) => {
+        sendIds.push(options?.sendId);
+        return new Promise<{ ok: boolean }>((resolve) => { answers.push(resolve); });
+      },
+      chatAiAbort: async () => undefined,
+    });
+    await api.refreshChatConversations();
+    await api.openConversation('conv-a');
+    expect(uiState.chatRepliesFinished).toBe(0);
+
+    api.sendMessage('first');
+    await waitFor(() => sendIds.length === 1);
+    emit('start', { conversationId: 'conv-a', turn: 0 });
+    emit('blockStart', { conversationId: 'conv-a', index: 0, blockType: 'text' });
+    emit('delta', { conversationId: 'conv-a', index: 0, blockType: 'text', text: 'Partial' });
+    // The stream opening is not a finished reply.
+    expect(uiState.chatRepliesFinished).toBe(0);
+    await api.abortChat();
+    emit('error', { conversationId: 'conv-a', error: 'Request aborted', stopReason: { kind: 'aborted', message: 'Request aborted' }, sendId: sendIds[0] });
+    answers[0]!({ ok: false });
+    await waitFor(() => !uiState.chatSending);
+    expect(uiState.chatRepliesFinished).toBe(0);
+
+    api.sendMessage('second');
+    await waitFor(() => sendIds.length === 2);
+    emit('start', { conversationId: 'conv-a', turn: 0 });
+    emit('blockStart', { conversationId: 'conv-a', index: 0, blockType: 'text' });
+    emit('delta', { conversationId: 'conv-a', index: 0, blockType: 'text', text: 'Answer' });
+    emit('done', { conversationId: 'conv-a', sendId: sendIds[1] });
+    answers[1]!({ ok: true });
+    await waitFor(() => !uiState.chatSending);
+    expect(uiState.chatRepliesFinished).toBe(1);
+  });
+
   it('a reply stopped mid-stream stays its own message when a follow-up starts before its abort arrives', async () => {
     const sendIds: Array<number | undefined> = [];
     const answers: Array<(value: { ok: boolean }) => void> = [];
