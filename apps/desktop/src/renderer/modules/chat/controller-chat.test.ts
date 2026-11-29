@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInitialUiState } from '../../core/state';
 import type { DesktopBridge } from '../../types/bridge';
+import type { ChatAiStreamDonePayload } from '../../../shared/chat-gateway-types.js';
 import { initChatModule } from './controller';
 
 type Handler = (data: never) => void;
@@ -65,6 +66,22 @@ function setup(conversations: Conv[] = [conv('conv-a', 'model-a'), conv('conv-b'
     emit('delta', { conversationId, index: 0, blockType, text });
   };
   return { api, uiState, sends, emit, emitReplyStart };
+}
+
+type Setup = ReturnType<typeof setup>;
+
+/** An earlier agent turn in conv-a: its words and a tool call, in the order given. */
+function emitToolTurn(emit: Setup['emit'], emitReplyStart: Setup['emitReplyStart'], { words, wordsAfterTool = false }: { words: string; wordsAfterTool?: boolean }) {
+  const tool = (index: number) => emit('blockStart', { conversationId: 'conv-a', index, blockType: 'tool_use', toolId: 'tool-1', toolName: 'bash' });
+  if (!wordsAfterTool) {
+    emitReplyStart('conv-a', words);
+    tool(1);
+    return;
+  }
+  emit('start', { conversationId: 'conv-a', turn: 0 });
+  tool(0);
+  emit('blockStart', { conversationId: 'conv-a', index: 1, blockType: 'text' });
+  emit('delta', { conversationId: 'conv-a', index: 1, blockType: 'text', text: words });
 }
 
 describe('chat controller', () => {
@@ -454,7 +471,13 @@ describe('chat controller', () => {
     expect(uiState.chatReplyCompletionVersion).toBe(1);
   });
 
-  type IncompleteReply = { kept: string; blockType?: 'text' | 'thinking'; unfinished?: 'cut_off' | 'length'; narration?: string };
+  type IncompleteReply = {
+    kept: string;
+    blockType?: 'text' | 'thinking';
+    unfinished?: ChatAiStreamDonePayload['unfinished'];
+    /** An earlier agent turn's words and its tool, in the order they streamed. */
+    earlierTurn?: { words: string; wordsAfterTool?: boolean };
+  };
   it.each<[string, IncompleteReply]>([
     // The stream ends before the reply does: done keeps the part that arrived, then an error says so.
     ['cut off by a dropped connection', { kept: 'Partial answer', unfinished: 'cut_off' }],
@@ -463,8 +486,10 @@ describe('chat controller', () => {
     // The model ran out of room while still reasoning: the stream ends without an answer.
     ['with only reasoning', { kept: 'Weighing the options', blockType: 'thinking' }],
     // Words, a tool, then a last turn with only reasoning: the words narrated the work.
-    ['whose words came before its last tool', { kept: 'Weighing the options', blockType: 'thinking', narration: 'I will run the tests.' }],
-  ])('keeps a reply %s, without counting it as a finished answer', async (_label, { kept, blockType = 'text', unfinished, narration }) => {
+    ['whose words came before an earlier turn\'s tool', { kept: 'Weighing the options', blockType: 'thinking', earlierTurn: { words: 'I will run the tests.' } }],
+    // The same with the words after the tool call, in the same earlier turn.
+    ['whose words came after an earlier turn\'s tool', { kept: 'Weighing the options', blockType: 'thinking', earlierTurn: { words: 'Running the tests now.', wordsAfterTool: true } }],
+  ])('keeps a reply %s, without counting it as a finished answer', async (_label, { kept, blockType = 'text', unfinished, earlierTurn }) => {
     const answer = deferred<{ ok: boolean }>();
     const chatAiSendStream = vi.fn<SendStream>(() => answer.promise);
     const { api, uiState, emit, emitReplyStart } = setup(undefined, { chatAiSendStream });
@@ -473,11 +498,8 @@ describe('chat controller', () => {
     api.sendMessage('hello');
     await waitFor(() => chatAiSendStream.mock.calls.length === 1);
     const sendId = chatAiSendStream.mock.calls[0]?.[5]?.sendId;
-    if (narration) {
-      emitReplyStart('conv-a', narration);
-      emit('blockStart', { conversationId: 'conv-a', index: 1, blockType: 'tool_use', toolId: 'tool-1', toolName: 'bash' });
-    }
-    emitReplyStart('conv-a', kept, blockType, narration ? 1 : 0);
+    if (earlierTurn) emitToolTurn(emit, emitReplyStart, earlierTurn);
+    emitReplyStart('conv-a', kept, blockType, earlierTurn ? 1 : 0);
     emit('done', { conversationId: 'conv-a', sendId, ...(unfinished ? { unfinished } : {}) });
     if (unfinished === 'cut_off') {
       emit('error', { conversationId: 'conv-a', error: 'The reply was cut off', stopReason: { kind: 'network_error', source: 'transport', retryable: true, message: 'The reply was cut off' }, sendId });
@@ -486,7 +508,7 @@ describe('chat controller', () => {
     await waitFor(() => !uiState.chatSending);
     const lastMessage = JSON.stringify(uiState.chatMessages[uiState.chatMessages.length - 1]);
     expect(lastMessage).toContain(kept);
-    if (narration) expect(lastMessage).toContain(narration);
+    if (earlierTurn) expect(lastMessage).toContain(earlierTurn.words);
     expect(uiState.chatReplyCompletionVersion).toBe(0);
   });
 
@@ -499,8 +521,7 @@ describe('chat controller', () => {
     api.sendMessage('hello');
     await waitFor(() => chatAiSendStream.mock.calls.length === 1);
     const sendId = chatAiSendStream.mock.calls[0]?.[5]?.sendId;
-    emitReplyStart('conv-a', 'I will run the tests.');
-    emit('blockStart', { conversationId: 'conv-a', index: 1, blockType: 'tool_use', toolId: 'tool-1', toolName: 'bash' });
+    emitToolTurn(emit, emitReplyStart, { words: 'Running the tests now.', wordsAfterTool: true });
     emitReplyStart('conv-a', 'All tests pass.', 'text', 1);
     emit('done', { conversationId: 'conv-a', sendId });
     answer.resolve({ ok: true });

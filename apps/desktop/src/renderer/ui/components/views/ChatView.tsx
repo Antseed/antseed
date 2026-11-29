@@ -23,12 +23,13 @@ import { useRetainedState } from '../../hooks/useRetainedState';
 import { ChatBubble } from '../chat/ChatBubble';
 import { isImageRequestPhase } from '../chat/chat-shared';
 import { hasSearchPhraseMatch, isToolResultOnlyMessage } from '../chat/chat-utils.js';
-import { SLOW_MESSAGE, WalkingAnt } from '../chat/WalkingAnt';
+import { WalkingAnt } from '../chat/WalkingAnt';
+import { formatThinkingStatus, useProviderSlow } from '../chat/thinking-status';
 import { ImageGenerationPlaceholder } from '../chat/ImageGenerationPlaceholder';
 import { ToolApprovalCard } from '../chat/ToolApprovalCard';
 import { FundingStatusNotice } from './FundingStatusNotice';
 import { useFundingStatus } from '../../hooks/useFundingStatus';
-import { ChatBoxAnt, useProviderSlow } from '../chat/ChatBoxAnt';
+import { ChatBoxAnt } from '../chat/ChatBoxAnt';
 import { ChatNote } from '../chat/ChatNote';
 import { ChatModelDropdown } from '../chat/ChatModelDropdown';
 import { ChatSellerPicker } from '../chat/ChatSellerPicker';
@@ -944,14 +945,21 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   const imageRequestInProgress = showThinkingIndicator && isImageRequestPhase(snap.chatThinkingPhase);
   const obscuredByComposer = Boolean(attachmentWarning) || modelMenuOpen || sellerMenuOpen;
   const boxAntHidden = Boolean(activeToolApprovalRequest) || obscuredByComposer;
-  // Studio's ant is its sign of work: while the draft's warning or a menu
-  // covers it, one line under the messages says so. An approval card already
-  // says what the agent waits on.
-  // Studio has no walking ant to say a provider is slow, so the box ant (or
-  // this line) says it. An image request's placeholder covers its own wait.
+  // Studio has no walking ant, so its box ant shows the request's status: a
+  // real step, or the slow-provider note. An image request's placeholder
+  // already says what it is doing.
   const providerSlow = useProviderSlow(embedded && !imageRequestInProgress ? snap.chatProviderWaitStartedAt : null);
-  const coveredWorkLine = embedded && showThinkingIndicator && obscuredByComposer && !activeToolApprovalRequest
-    ? providerSlow ? SLOW_MESSAGE : `${snap.chatThinkingPhase ?? 'Thinking'}...`
+  const studioPhase = embedded && !imageRequestInProgress ? snap.chatThinkingPhase : null;
+  const antStatus = formatThinkingStatus(providerSlow, studioPhase);
+  // The draft's attachments sit where that status shows beside the ant.
+  const antStatusCovered = attachedFiles.length > 0;
+  // While the draft's warning or a menu covers Studio's ant, one line under
+  // the messages says the work goes on; while attachments cover its status,
+  // the line carries the status. An approval card already says what the
+  // agent waits on.
+  const coveredWorkLine = !embedded || !showThinkingIndicator || activeToolApprovalRequest ? null
+    : obscuredByComposer ? formatThinkingStatus(providerSlow, studioPhase ?? 'Thinking')
+    : antStatusCovered ? antStatus
     : null;
   const chatComposerDisabled = noModelAvailable;
   const chatSendDisabled = chatComposerDisabled
@@ -1317,9 +1325,8 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                 privateMode={privateMode}
                 hidden={boxAntHidden}
                 thinksUntilDone={embedded}
-                // An image request's placeholder already says what it is doing.
-                phaseLabel={embedded && !imageRequestInProgress ? snap.chatThinkingPhase : null}
-                providerSlow={providerSlow}
+                thinkingStatus={antStatus}
+                statusCovered={antStatusCovered}
                 replyCompletionVersion={snap.chatReplyCompletionVersion}
               />
               <input

@@ -2,28 +2,31 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createInitialUiState } from '../../../core/state';
 import { getUiStateRef, initStore } from '../../../core/store';
-import { SLOW_AFTER_MS, SLOW_MESSAGE } from '../chat/WalkingAnt';
+import { SLOW_AFTER_MS, SLOW_MESSAGE } from '../chat/thinking-status';
 import walkingAntStyles from '../chat/WalkingAnt.module.scss';
 import { ChatView } from './ChatView';
 import chatViewStyles from './ChatView.module.scss';
 
 vi.mock('../../hooks/useActions', () => ({ useActions: () => ({}) }));
 
-// The draft's warning lives in the view's own state; a test sets it here.
-const draft = vi.hoisted(() => ({ attachmentWarning: null as string | null }));
+// The draft's warning and attachments live in the view's own state; a test sets them here.
+const draft = vi.hoisted(() => ({ attachmentWarning: null as string | null, attachedFiles: [] as unknown[] }));
 vi.mock('../../hooks/useRetainedState', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../hooks/useRetainedState')>();
   return {
     ...actual,
     useRetainedState: ((cache: object, key: never, clone?: never) => {
       const [value, setValue] = actual.useRetainedState(cache, key, clone);
-      return key === 'attachmentWarning' && draft.attachmentWarning ? [draft.attachmentWarning, setValue] : [value, setValue];
+      if (key === 'attachmentWarning' && draft.attachmentWarning) return [draft.attachmentWarning, setValue];
+      if (key === 'attachedFiles' && draft.attachedFiles.length > 0) return [draft.attachedFiles, setValue];
+      return [value, setValue];
     }) as typeof actual.useRetainedState,
   };
 });
 
 beforeEach(() => {
   draft.attachmentWarning = null;
+  draft.attachedFiles = [];
   const state = createInitialUiState();
   state.chatActiveConversation = 'conversation-1';
   state.chatSending = true;
@@ -63,6 +66,17 @@ it('says on the ant when the provider has sent nothing for a while, and in the l
   draft.attachmentWarning = 'This model cannot read images.';
   const covered = renderToStaticMarkup(<ChatView embedded />);
   expect(covered).toContain(`<p class="${chatViewStyles.chatCoveredWorkLine}" aria-hidden="true">${SLOW_MESSAGE}</p>`);
+});
+
+it('moves the status to that line while the draft\'s attachments sit where it shows', () => {
+  getUiStateRef().chatProviderWaitStartedAt = Date.now() - SLOW_AFTER_MS - 1_000;
+  draft.attachedFiles = [{ id: 'file-1', name: 'notes.txt', mimeType: 'text/plain', size: 12, base64: 'aGVsbG8=' }];
+  const markup = renderToStaticMarkup(<ChatView embedded />);
+  expect(markup).toContain(`<p class="${chatViewStyles.chatCoveredWorkLine}" aria-hidden="true">${SLOW_MESSAGE}</p>`);
+  // The ant itself still thinks above the box, with nothing to carry when there is no status.
+  expect(markup).toContain('aria-label="The Antseed ant is thinking"');
+  getUiStateRef().chatProviderWaitStartedAt = null;
+  expect(renderToStaticMarkup(<ChatView embedded />)).not.toContain(`class="${chatViewStyles.chatCoveredWorkLine}"`);
 });
 
 it('says nothing of a slow provider once output has arrived', () => {

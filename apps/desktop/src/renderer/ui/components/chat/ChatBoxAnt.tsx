@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import styles from './ChatBoxAnt.module.scss';
-import { SLOW_AFTER_MS, SLOW_MESSAGE } from './WalkingAnt';
 
 export type AntFace = 'idle' | 'listen' | 'think' | 'route' | 'happy' | 'oops';
 
@@ -77,26 +76,6 @@ export function pickFace({ oops, happy, sending, answering, routing, typing, thi
   return typing ? 'listen' : 'idle';
 }
 
-/** Whether a wait on the provider that began at `waitStartedAt` has lasted long enough to say so. */
-export function isProviderSlow(waitStartedAt: number | null, now: number): boolean {
-  return waitStartedAt !== null && now - waitStartedAt >= SLOW_AFTER_MS;
-}
-
-/**
- * True once the request has waited `SLOW_AFTER_MS` on its provider with no
- * output (`waitStartedAt`, null when it isn't waiting), as the walking ant's
- * note does. A new wait, like the next agent turn's, starts over.
- */
-export function useProviderSlow(waitStartedAt: number | null): boolean {
-  const [slowWait, setSlowWait] = useState(() => (isProviderSlow(waitStartedAt, Date.now()) ? waitStartedAt : null));
-  useEffect(() => {
-    if (waitStartedAt === null) return undefined;
-    const timer = window.setTimeout(() => setSlowWait(waitStartedAt), Math.max(0, waitStartedAt + SLOW_AFTER_MS - Date.now()));
-    return () => window.clearTimeout(timer);
-  }, [waitStartedAt]);
-  return waitStartedAt !== null && slowWait === waitStartedAt;
-}
-
 /**
  * The ant peeking over the chat box, reacting to what the chat is already
  * doing. Purely presentational: it reads state and never changes it.
@@ -109,8 +88,8 @@ export function ChatBoxAnt({
   privateMode,
   hidden = false,
   thinksUntilDone = false,
-  phaseLabel = null,
-  providerSlow = false,
+  thinkingStatus = null,
+  statusCovered = false,
   replyCompletionVersion = 0,
 }: {
   typing: boolean;
@@ -128,10 +107,14 @@ export function ChatBoxAnt({
    * thinks until the request ends and looks happy only when it finishes.
    */
   thinksUntilDone?: boolean;
-  /** A real step of the request (paying, switching mode): shown beside the ant and announced while it thinks. */
-  phaseLabel?: string | null;
-  /** The provider has sent nothing for a while (`useProviderSlow`): while the ant thinks, it says so in place of the step. */
-  providerSlow?: boolean;
+  /**
+   * The request's status (`formatThinkingStatus`): a real step (paying,
+   * switching mode) or the slow-provider note. Shown beside the ant and
+   * announced while it thinks.
+   */
+  thinkingStatus?: string | null;
+  /** Something sits where the status shows, like the draft's attachments: it is hidden but still announced. */
+  statusCovered?: boolean;
   /** Advances when a request in the open chat finishes with a reply; with `thinksUntilDone` the ant looks happy when it does. */
   replyCompletionVersion?: number;
 }) {
@@ -179,7 +162,7 @@ export function ChatBoxAnt({
 
   const who = privateMode ? 'The Antseed ant, in sunglasses,' : 'The Antseed ant';
   const thinking = face === 'think' || face === 'route';
-  const phase = !thinking ? null : providerSlow ? SLOW_MESSAGE : phaseLabel ? `${phaseLabel}...` : null;
+  const status = thinking ? thinkingStatus : null;
 
   return (
     <>
@@ -197,8 +180,8 @@ export function ChatBoxAnt({
           </div>
         </div>
       </div>
-      {phase ? <span className={`${styles.phase}${hidden ? ` ${styles.antHidden}` : ''}`} aria-hidden="true">{phase}</span> : null}
-      <span className={styles.spoken} aria-live="polite">{phase ?? SPOKEN[face] ?? ''}</span>
+      {status ? <span className={`${styles.phase}${hidden || statusCovered ? ` ${styles.antHidden}` : ''}`} aria-hidden="true">{status}</span> : null}
+      <span className={styles.spoken} aria-live="polite">{status ?? SPOKEN[face] ?? ''}</span>
     </>
   );
 }

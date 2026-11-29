@@ -357,22 +357,18 @@ export function toolMediaAttachmentBlock(block: ContentBlock): ContentBlock | nu
 }
 
 /**
- * Whether a finished reply shows the user an answer: words in its last turn,
- * or media it made in any turn. Words before the agent's last tool narrate the
- * work ("I'll check"), so they don't count, and neither do reasoning or the
- * agent's ordinary tool work (Studio's chat hides finished tools).
+ * Whether a finished reply shows the user an answer: words in its last agent
+ * turn, or media it made in any turn. Its first `earlierTextBlocks` text
+ * blocks came from earlier turns (the chat counts them as each turn starts):
+ * those words narrate the work ("I'll check"), so they don't count, and
+ * neither do reasoning or the agent's ordinary tool work (Studio's chat hides
+ * finished tools).
  */
-export function hasAnswerContent(message: ChatMessage): boolean {
+export function hasAnswerContent(message: ChatMessage, earlierTextBlocks = 0): boolean {
   if (typeof message.content === 'string') return message.content.trim().length > 0;
   if (!Array.isArray(message.content)) return false;
   const blocks = message.content as ContentBlock[];
-  let lastTool = -1;
-  blocks.forEach((block, index) => {
-    if (block.type === 'tool_use' || block.type === 'tool_result') lastTool = index;
-  });
-  return blocks.some((block, index) => {
-    if (block.type === 'text') return index > lastTool && Boolean(block.text?.trim());
-    if (block.type === 'image' || block.type === 'file' || block.type === 'video') return true;
-    return toolMediaAttachmentBlock(block) !== null;
-  });
+  const lastTurnWords = blocks.filter((block) => block.type === 'text').slice(earlierTextBlocks);
+  if (lastTurnWords.some((block) => Boolean(block.text?.trim()))) return true;
+  return blocks.some((block) => block.type === 'image' || block.type === 'file' || block.type === 'video' || toolMediaAttachmentBlock(block) !== null);
 }

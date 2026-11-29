@@ -184,9 +184,13 @@ export function initChatModule({
   const stoppedDrafts = new Set<number>();
   let firstModelShownRecorded = false;
   const sendingConversationIds = new Set<string>();
-  const streamStartedAtByConversation = new Map<string, number>();
-  /** While a request waits on its provider for output: since the send, or the agent turn's start. */
-  const providerWaitStartedAtByConversation = new Map<string, number>();
+  /**
+   * Each sending chat's current turn, from the send and then from each agent
+   * turn's start: when it started, since when it has waited on its provider
+   * for output (null once a block arrives), and how many text blocks earlier
+   * turns wrote (their words narrate the work, not the answer).
+   */
+  const turnsByConversation = new Map<string, { startedAt: number; providerWaitStartedAt: number | null; earlierTextBlocks: number }>();
   const streamCompletedAtByConversation = new Map<string, number>();
   const streamFailedAtByConversation = new Map<string, number>();
   const localConversationMessages = new Map<string, ChatMessage[]>();
@@ -634,8 +638,9 @@ export function initChatModule({
     uiState.chatSendingConversationIds = sendingConversationIds.size === 0 ? [] : Array.from(sendingConversationIds);
     uiState.chatSending = sending;
     uiState.chatSendingConversationId = conversationSending ? activeConvId : null;
-    uiState.chatThinkingStartedAt = conversationSending ? streamStartedAtByConversation.get(activeConvId!) ?? null : null;
-    uiState.chatProviderWaitStartedAt = conversationSending ? providerWaitStartedAtByConversation.get(activeConvId!) ?? null : null;
+    const turn = conversationSending ? turnsByConversation.get(activeConvId!) : undefined;
+    uiState.chatThinkingStartedAt = turn?.startedAt ?? null;
+    uiState.chatProviderWaitStartedAt = turn?.providerWaitStartedAt ?? null;
     uiState.chatInputDisabled = sending;
     uiState.chatSendDisabled = sending;
     uiState.chatAbortVisible = sending;
@@ -650,14 +655,13 @@ export function initChatModule({
   function setConversationSending(convId: string, sending: boolean): void {
     if (sending) {
       sendingConversationIds.add(convId);
-      if (!streamStartedAtByConversation.has(convId)) {
-        streamStartedAtByConversation.set(convId, Date.now());
-        providerWaitStartedAtByConversation.set(convId, Date.now());
+      if (!turnsByConversation.has(convId)) {
+        const startedAt = Date.now();
+        turnsByConversation.set(convId, { startedAt, providerWaitStartedAt: startedAt, earlierTextBlocks: 0 });
       }
     } else {
       sendingConversationIds.delete(convId);
-      streamStartedAtByConversation.delete(convId);
-      providerWaitStartedAtByConversation.delete(convId);
+      turnsByConversation.delete(convId);
     }
     syncActiveConversationSendingState();
     notifyUiStateChangedSync();
@@ -815,7 +819,8 @@ export function initChatModule({
     setConversationStreamingMessage(convId, null);
   }
 
-  function commitAssistantMessage(message: ChatMessage): void {
+  /** Adds a finished reply to the open chat, with inline reasoning moved out of its words, and returns it as added. */
+  function commitAssistantMessage(message: ChatMessage): ChatMessage {
     if (Array.isArray(message?.content)) extractInlineThinkBlocks(message.content as ContentBlock[]);
     const assistantMessage = { ...message, createdAt: message?.createdAt || Date.now() };
     uiState.chatMessages = [...uiState.chatMessages, assistantMessage];
@@ -826,6 +831,7 @@ export function initChatModule({
       activeConversation.messages = uiState.chatMessages as ChatMessage[];
       activeConversation.updatedAt = Number(assistantMessage.createdAt) || Date.now();
     }
+    return assistantMessage;
   }
 
   function appendAssistantMessageToConversation(convId: string, message: ChatMessage): void {
@@ -1157,8 +1163,7 @@ export function initChatModule({
     uiState.chatConversations = previousConversations.filter((conv) => conv.id !== convId);
     streamingMessagesByConversation.delete(convId);
     sendingConversationIds.delete(convId);
-    streamStartedAtByConversation.delete(convId);
-    providerWaitStartedAtByConversation.delete(convId);
+    turnsByConversation.delete(convId);
     syncActiveConversationSendingState();
     if (convId === uiState.chatActiveConversation) startNewChat();
     else notifyUiStateChanged();
@@ -1949,13 +1954,15 @@ export function initChatModule({
         notifyUiStateChanged();
       }
       if (isConversationSending(data.conversationId)) {
-        const turnStartedAt = Date.now();
-        streamStartedAtByConversation.set(data.conversationId, turnStartedAt);
-        // Each agent turn waits on the provider again until its first block.
-        providerWaitStartedAtByConversation.set(data.conversationId, turnStartedAt);
+        const startedAt = Date.now();
+        // Each agent turn waits on the provider again until its first block,
+        // and the words the reply already has came from earlier turns.
+        const earlier = getConversationStreamingMessage(data.conversationId)?.content;
+        const earlierTextBlocks = Array.isArray(earlier) ? (earlier as ContentBlock[]).filter((block) => block.type === 'text').length : 0;
+        turnsByConversation.set(data.conversationId, { startedAt, providerWaitStartedAt: startedAt, earlierTextBlocks });
         if (data.conversationId === uiState.chatActiveConversation) {
-          uiState.chatThinkingStartedAt = turnStartedAt;
-          uiState.chatProviderWaitStartedAt = turnStartedAt;
+          uiState.chatThinkingStartedAt = startedAt;
+          uiState.chatProviderWaitStartedAt = startedAt;
         }
         notifyUiStateChanged();
       }
@@ -1967,9 +1974,13 @@ export function initChatModule({
     bridge.onChatAiStreamBlockStart?.((data) => {
       if (isStaleReplyEvent(data)) return;
       if (!hasConversationStreamingMessage(data.conversationId)) return;
-      if (providerWaitStartedAtByConversation.delete(data.conversationId) && data.conversationId === uiState.chatActiveConversation) {
-        uiState.chatProviderWaitStartedAt = null;
-        notifyUiStateChanged();
+      const turn = turnsByConversation.get(data.conversationId);
+      if (turn && turn.providerWaitStartedAt !== null) {
+        turn.providerWaitStartedAt = null;
+        if (data.conversationId === uiState.chatActiveConversation) {
+          uiState.chatProviderWaitStartedAt = null;
+          notifyUiStateChanged();
+        }
       }
       if (data.conversationId === uiState.chatActiveConversation && uiState.chatWaitingForStream) {
         uiState.chatWaitingForStream = false;
@@ -2146,7 +2157,8 @@ export function initChatModule({
     bridge.onChatAiStreamDone?.((data) => {
       if (isStaleStreamEvent(data)) return;
       const shouldClearSending = isConversationSending(data.conversationId);
-      const startedAt = streamStartedAtByConversation.get(data.conversationId) ?? 0;
+      const turn = turnsByConversation.get(data.conversationId);
+      const startedAt = turn?.startedAt ?? 0;
       const elapsedMs = startedAt > 0 && shouldClearSending ? Date.now() - startedAt : 0;
       const finalized = materializeStreamingMessage(getConversationStreamingMessage(data.conversationId));
       const completionMeta = finalized ? normalizeAssistantMeta(finalized) : null;
@@ -2154,10 +2166,9 @@ export function initChatModule({
 
       if (data.conversationId === uiState.chatActiveConversation) {
         if (finalized) {
-          commitAssistantMessage(finalized);
-          // Checked after the commit, which splits inline reasoning out of text blocks in place.
+          const committed = commitAssistantMessage(finalized);
           // An unfinished reply, or one with no answer, is kept but does not count.
-          if (!data.unfinished && hasAnswerContent(finalized)) uiState.chatReplyCompletionVersion += 1;
+          if (!data.unfinished && hasAnswerContent(committed, turn?.earlierTextBlocks)) uiState.chatReplyCompletionVersion += 1;
         }
         setConversationStreamingMessage(data.conversationId, null);
         if (shouldClearSending) setConversationSending(data.conversationId, false);
