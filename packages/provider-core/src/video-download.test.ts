@@ -103,13 +103,17 @@ describe('fetchVideoFile', () => {
     vi.unstubAllGlobals();
   });
 
-  it('follows up to three https redirects for a provider whose links redirect', async () => {
+  it('follows https redirects for a provider whose links redirect, as many as fetch would', async () => {
     const fetchMock = vi.fn(async (url: string) => url === 'https://cdn.example/v.mp4' ? redirect('/files/v.mp4') : url === 'https://cdn.example/files/v.mp4' ? redirect('https://store.example/v.mp4') : new Response('mp4'));
     vi.stubGlobal('fetch', fetchMock);
     const response = await fetchVideoFile('https://cdn.example/v.mp4', signal(), { followHttpsRedirects: true });
     expect(await response.text()).toBe('mp4');
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['https://cdn.example/v.mp4', 'https://cdn.example/files/v.mp4', 'https://store.example/v.mp4']);
     expect(fetchMock.mock.calls.every(([, init]) => (init as RequestInit).redirect === 'manual')).toBe(true);
+    // A chain of 20, the most fetch follows, still ends at the video.
+    let hop = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => hop < 20 ? redirect(`https://cdn.example/${++hop}`) : new Response('mp4')));
+    expect(await (await fetchVideoFile('https://cdn.example/v.mp4', signal(), { followHttpsRedirects: true })).text()).toBe('mp4');
     vi.unstubAllGlobals();
   });
 
@@ -124,7 +128,7 @@ describe('fetchVideoFile', () => {
   it.each([
     ['plain http', ['http://cdn.example/v.mp4']],
     ['a URL with credentials', ['https://user:pw@cdn.example/v.mp4']],
-    ['a fourth hop', ['https://a.example/1', 'https://a.example/2', 'https://a.example/3', 'https://a.example/4']],
+    ['a 21st hop', Array.from({ length: 21 }, (_, i) => `https://a.example/${i + 1}`)],
   ])('refuses a redirect to %s', async (_name, hops) => {
     let hop = 0;
     vi.stubGlobal('fetch', vi.fn(async () => hop < hops.length ? redirect(hops[hop++]!) : new Response('mp4')));

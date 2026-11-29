@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolvePluginPackage } from '../../../plugins/registry.js';
-import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupBaseUrlProblem, setupProviderModelWarnings, setupServiceIdProblem, setupUnitBillingAnswer, setupUpstreamModelProblem } from './setup.js';
+import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupBaseUrlProblem, setupProviderModelWarnings, setupServiceIdProblem, setupServiceKind, setupSharedVideoWarning, setupUnitBillingAnswer, setupUpstreamModelProblem } from './setup.js';
 
 test('resolvePluginPackage resolves trusted plugin aliases', () => {
   assert.equal(resolvePluginPackage('openai'), '@antseed/provider-openai');
@@ -104,17 +104,28 @@ test('setupServiceIdProblem refuses a case-only twin only for a plugin that read
   assert.equal(setupServiceIdProblem('@someone/custom-plugin', 'Demo', ['demo']), null);
 });
 
-test('setupServiceIdProblem refuses a video service another provider of the same plugin offers', () => {
+test('the wizard warns, without refusing, about a video service another provider of the same plugin offers', async () => {
+  const { videoOfferedBy } = await import('../../../config/validation.js');
   const others = {
     runware: { plugin: '@antseed/provider-runware-video', services: { seedance: {}, old: { enabled: false } } },
     fal: { plugin: 'fal-video', services: { kling: {} } },
     openai: { plugin: 'openai', services: { chat: {} } },
   };
-  assert.match(setupServiceIdProblem('runware-video', 'seedance', [], others) ?? '', /Provider runware offers the video service seedance already/);
-  // Another plugin's offer, a turned-off one, or a service that isn't video don't stop the seller.
-  assert.equal(setupServiceIdProblem('runware-video', 'kling', [], others), null);
-  assert.equal(setupServiceIdProblem('runware-video', 'old', [], others), null);
-  assert.equal(setupServiceIdProblem('openai', 'chat', [], others), null);
+  // Either may be started alone with --provider, so the ID is taken.
+  assert.equal(setupServiceIdProblem('runware-video', 'seedance', []), null);
+  assert.equal(videoOfferedBy(others, 'runware-video', 'seedance'), 'runware');
+  assert.match(setupSharedVideoWarning('runware', 'runware-b', 'seedance'), /Provider runware offers the video service seedance too, and the seller won't start runware and runware-b together[^]*--provider/);
+  // Another plugin's offer, a turned-off one, or a service that isn't video are no concern.
+  assert.equal(videoOfferedBy(others, 'runware-video', 'kling'), undefined);
+  assert.equal(videoOfferedBy(others, 'runware-video', 'old'), undefined);
+  assert.equal(videoOfferedBy(others, 'openai', 'chat'), undefined);
+});
+
+test('setupServiceKind asks a video plugin\'s services only what its plugin does not announce', () => {
+  assert.equal(setupServiceKind('runware-video', 'bytedance:seedance@2.5'), 'video');
+  assert.equal(setupServiceKind('@antseed/provider-fal-video', 'fal-ai/kling-video'), 'video');
+  assert.equal(setupServiceKind('openai', 'gpt-image-1'), 'image');
+  assert.equal(setupServiceKind('openai', 'gpt-4o'), 'text');
 });
 
 test('setupBaseUrlProblem refuses a base URL a plugin that sends its key there would not start on', () => {

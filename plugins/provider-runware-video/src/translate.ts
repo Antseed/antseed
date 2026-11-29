@@ -339,12 +339,6 @@ export function checkRunwareCreate(model: RunwareVideoModel, input: Record<strin
   return problem ? { problem } : { create };
 }
 
-/** Why a create can't be priced or served, or null. Run before any payment. */
-export function runwareRequestProblem(model: RunwareVideoModel, input: Record<string, unknown>): string | null {
-  const checked = checkRunwareCreate(model, input);
-  return 'problem' in checked ? checked.problem : null;
-}
-
 function createProblem(model: RunwareVideoModel, input: Record<string, unknown>, create: RunwareCreate): string | null {
   // A bare source video or audio would be billed by Runware on top of the output without a price; sources go in `video_urls`.
   const notTaken = [...VIDEO_SOURCE_FIELDS, ...(model.family === 'kling' ? SEEDANCE_ONLY_INPUTS : KLING_ONLY_INPUTS)]

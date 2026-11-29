@@ -42,12 +42,13 @@ export function videoJsonResponse(request: SerializedHttpRequest, statusCode: nu
   };
 }
 
-const MAX_VIDEO_REDIRECTS = 3;
+/** As many redirects as fetch itself follows, which the providers that follow them relied on before. */
+const MAX_VIDEO_REDIRECTS = 20;
 /** The statuses fetch follows as redirects. */
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export interface VideoFileOptions {
-  /** The provider's result links may redirect: up to three are followed, each only to an https URL without credentials. */
+  /** The provider's result links may redirect: up to 20 are followed, as fetch does, each only to an https URL without credentials. */
   followHttpsRedirects?: boolean;
   /**
    * The hosts the provider's results come from, checked before each connection (to the link and every redirect), so an

@@ -72,14 +72,15 @@ function parseSupportedParameters(raw: string): { value: string[] } | { error: s
 }
 
 /** Which question set the guided flow asks; derived from the service's protocol. */
-export type ServiceKind = 'text' | 'image';
+export type ServiceKind = 'text' | 'image' | 'video';
 
 /**
  * Guided per-field capability prompts for the seller setup wizard: asks one
  * question per capability, skips anything left empty (absent means unknown),
  * and assembles the validated `capabilities` object. The question set depends
  * on the service kind — image services skip the token-limit and text-feature
- * questions and get image-parameter hints instead. Answering the opening
+ * questions and get image-parameter hints instead, and video services are asked
+ * only for their inputs, since their plugin announces the rest. Answering the opening
  * question with a pasted JSON object (starting with `{`) keeps the previous
  * paste-the-JSON path working.
  */
@@ -94,7 +95,16 @@ export async function promptServiceCapabilities(rl: Prompt, kind: ServiceKind = 
 
   console.log(chalk.gray('  Press enter to skip any field — omitted fields announce as "unknown".'));
   const caps: ServiceCapabilities = {};
-  if (kind === 'image') {
+  if (kind === 'video') {
+    // What the plugin announces (outputs, the request parameters its models take) would be replaced by an answer here.
+    console.log(chalk.gray('  Video service: its plugin announces the video output and each model\'s request parameters; paste JSON to replace them.'));
+    const inputs = await askUntilValid(
+      rl,
+      '  Input modalities (comma-separated; "text" for text to video, "text,image" with frames or reference images, add "video" or "audio" for references): ',
+      parseModalities('inputs'),
+    );
+    if (inputs !== undefined) caps.inputs = inputs;
+  } else if (kind === 'image') {
     console.log(chalk.gray('  Image service: outputs ["image"] is announced automatically.'));
     const inputs = await askUntilValid(
       rl,

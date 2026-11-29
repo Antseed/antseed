@@ -566,6 +566,8 @@ test('selectSellerProviderNames defaults to all configured providers', () => {
 
   assert.deepEqual(selection.selected, ['anthropic', 'together']);
   assert.deepEqual(selection.unknown, []);
+  assert.equal(selection.chosen, false);
+  assert.equal(selectSellerProviderNames(config.seller, '  ').chosen, false);
 });
 
 test('selectSellerProviderNames parses comma-separated provider filters and reports unknown names', () => {
@@ -579,6 +581,7 @@ test('selectSellerProviderNames parses comma-separated provider filters and repo
 
   assert.deepEqual(selection.selected, ['together', 'missing']);
   assert.deepEqual(selection.unknown, ['missing']);
+  assert.equal(selection.chosen, true);
 });
 
 test('buildSellerPluginRuntimeEnv resolves fallback upstream keys and model names', () => {

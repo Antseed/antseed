@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { checkRunwareCreate, RUNWARE_VIDEO_MODELS, runwareRequestProblem, runwareTask, type RunwareVideoModel } from './translate.js';
+import { checkRunwareCreate, RUNWARE_VIDEO_MODELS, runwareTask, type RunwareVideoModel } from './translate.js';
+
+/** Why `checkRunwareCreate` refuses a create, or null when it takes it. */
+function runwareRequestProblem(model: RunwareVideoModel, input: Record<string, unknown>): string | null {
+  const checked = checkRunwareCreate(model, input);
+  return 'problem' in checked ? checked.problem : null;
+}
 
 // The request checks and the task built from a create, apart from the provider's network, timers and saved state.
 const SEEDANCE = RUNWARE_VIDEO_MODELS['bytedance:seedance@2.5']!;

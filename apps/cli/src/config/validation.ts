@@ -187,38 +187,45 @@ function startingAliasMap(enabled: Record<string, SellerServiceConfig>, env: Nod
 
 /**
  * Something `seller start` would refuse in a config. `unserved-model`: a service mapped to a model its plugin doesn't
- * serve, which the seller's own alias map may decide; `other`: anything else.
+ * serve, which the seller's own alias map may decide; `shared-video`: a video service two providers of one plugin offer,
+ * refused only when both start (`--provider` may start one); `other`: anything else.
  */
 export interface SellerStartProblem {
-  kind: 'unserved-model' | 'other';
+  kind: 'unserved-model' | 'shared-video' | 'other';
   text: string;
 }
 
 /**
  * What the seller would refuse at start, beyond pricing, in the providers' enabled services (`seller start` drops a
  * disabled one, so turning it on is what adds the problem):
- * - a service ID longer than a seller announces, or with a comma, which splits it in the list its plugin gets;
+ * - a service ID longer than a seller announces, blank, with leading or trailing spaces (the plugin trims them, and then
+ *   finds no price or alias under the ID) or with a comma (it splits the ID in two in the list the plugin gets);
  * - for a plugin that serves only the models it knows (`knownModels` in the registry): a service mapped, through the
  *   alias map it starts with, to another model; two services whose IDs differ only by case, which share one alias entry;
  *   an environment alias map the plugin can't read;
  * - for a plugin that sends its key to its base URL (`httpsOnly`): a base URL it can't start on or send its key to;
- * - one video service offered by two providers of one video plugin: a video job stays with the upstream that took it.
+ * - one video service offered by two of `providers` with one video plugin: a video job stays with the upstream that took it.
  * With `env` null only what the config itself decides counts: a service mapped by the environment's alias map is left out.
  */
 export function sellerStartProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null = null): SellerStartProblem[] {
   const problems: SellerStartProblem[] = [];
   const other = (text: string) => problems.push({ kind: 'other', text });
-  const checked: Record<string, SellerProviderConfig> = {};
+  /** The first provider offering each video service, by the plugin name the seller keys video offers by. */
+  const videoOffers = new Map<string, string>();
   for (const [provider, providerCfg] of Object.entries(providers)) {
     const plugin = providerCfg.plugin?.trim() ?? '';
+    const videoName = videoProviderName(plugin);
     const enabled = enabledServices(providerCfg);
     for (const service of Object.keys(enabled)) {
       if (service.length > MAX_SERVICE_NAME_LENGTH) other(`${provider}/${service} is longer than ${MAX_SERVICE_NAME_LENGTH} characters, the most a seller announces`);
+      if (service.trim() !== service || service === '') other(`${provider}/"${service}" is blank or has leading or trailing spaces, which its plugin drops, so it finds no price or upstream model under the ID; rename it`);
       if (service.includes(',')) other(`${provider}/${service} contains a comma, so its plugin would get it as two services (seller start passes them as a comma-separated list); rename it`);
-      const offeredBy = videoOfferedBy(checked, plugin, service);
-      if (offeredBy) other(`${offeredBy}/${service} and ${provider}/${service} both offer the video service ${service} through ${videoProviderName(plugin)}, so the seller refuses to start: a video job stays with the upstream that took it; offer it from one of them`);
+      if (!videoName) continue;
+      const key = `${videoName}\u0000${service}`;
+      const first = videoOffers.get(key);
+      if (first === undefined) videoOffers.set(key, provider);
+      else problems.push({ kind: 'shared-video', text: sharedVideoOfferText(first, provider, service, videoName) });
     }
-    checked[provider] = providerCfg;
     const baseUrl = providerCfg.baseUrl?.trim();
     if (requiresHttpsBaseUrl(plugin) && baseUrl && !isSecureVideoBaseUrl(baseUrl)) {
       other(`${provider}'s base URL must be https (plain http only to this machine), without credentials, query or fragment, since its key and buyer media go there; the seller refuses to start otherwise`);
@@ -229,9 +236,14 @@ export function sellerStartProblems(providers: Record<string, SellerProviderConf
   return problems;
 }
 
+/** Why two providers offering one video service can't start together. */
+export function sharedVideoOfferText(first: string, second: string, service: string, videoName: string): string {
+  return `${first}/${service} and ${second}/${service} both offer the video service ${service} through ${videoName}, and the seller refuses to start them together, since a video job stays with the upstream that took it; start one of them (--provider) or offer it from one`;
+}
+
 /**
  * The provider among `providers` that offers `service` (enabled) as a video service of the same plugin as `plugin`, if
- * any: the seller keys a video offer by its plugin's name, so it would refuse to start on a second one.
+ * any: the seller keys a video offer by its plugin's name, so it refuses to start that provider beside a second one.
  */
 export function videoOfferedBy(providers: Record<string, SellerProviderConfig>, plugin: string, service: string): string | undefined {
   const name = videoProviderName(plugin);
@@ -297,11 +309,13 @@ function addedEntries<T>(before: readonly T[], after: readonly T[], key: (entry:
  * (its other services' prices replace the environment's), or anything else the seller would refuse to start on
  * (`sellerStartProblems`).
  * A service priced by neither the config nor this shell's environment may still be priced in the seller's own
- * environment, so it is only a warning; the returned lines are those warnings.
+ * environment, and two providers sharing a video service may each be started alone (`--provider`), so those are only
+ * warnings; the returned lines are the warnings.
  */
 export function assertNoNewSellerServiceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): string[] {
   const unpriced = problemsAdded(configUnitPricingProblems, before, after);
-  const unserved = startProblemsAdded(before, after, null).map((problem) => problem.text);
+  const fromConfig = startProblemsAdded(before, after, null);
+  const unserved = fromConfig.filter((problem) => problem.kind !== 'shared-video').map((problem) => problem.text);
   const lines = [
     ...unserved,
     ...problemsAdded(sellerCachedPriceProblems, before, after),
@@ -313,10 +327,12 @@ export function assertNoNewSellerServiceProblems(before: Record<string, SellerPr
   const key = ({ provider, service, protocol }: UnpricedService) => `${provider}/${service}/${protocol}`;
   const envPricing = environmentUnitPricing(process.env);
   // A model this shell's alias map leaves unserved may still be mapped by the seller's own environment.
+  const seen = new Set(fromConfig.map((problem) => problem.text));
   const unservedHere = startProblemsAdded(before, after, process.env)
-    .filter((problem) => !unserved.includes(problem.text))
+    .filter((problem) => !seen.has(problem.text))
     .map(({ kind, text }) => kind === 'unserved-model' ? `${text}, unless the seller's own ${ALIAS_MAP_KEY} maps it to one` : `${text}, if the seller's own environment matches this shell's`);
   return [
+    ...fromConfig.filter((problem) => problem.kind === 'shared-video').map((problem) => problem.text),
     ...unservedHere,
     ...addedEntries(unpricedServices(before, envPricing), unpricedServices(after, envPricing), key)
       .map((entry) => `${entry.provider}/${entry.service} has no ${entry.protocol} unit pricing in the config; the seller starts only if its environment's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it`),

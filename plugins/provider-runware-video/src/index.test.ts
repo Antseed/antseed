@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider, ProviderStreamCallbacks, SerializedHttpRequest } from '@antseed/node';
 import { CREATE_BUDGET_MS, createSubmitTimeoutMs, JOB_DEADLINE_MS, jobRequestId } from './api.js';
+import { FAILED_JOB_RETENTION_MS } from './failed-jobs.js';
 import plugin, { KNOWN_UPSTREAM_MODELS, RUNWARE_DEFAULT_BASE_URL } from './index.js';
 import { RUNWARE_VIDEO_MODELS, supportedParameters } from './translate.js';
 
@@ -46,6 +47,8 @@ const stream = (p: Provider, req = retrieve(), callbacks: Partial<ProviderStream
   p.handleRequestStream!(req, { signal: new AbortController().signal, onResponseStart() {}, onResponseChunk() {}, ...callbacks });
 const parse = (body: Uint8Array) => JSON.parse(Buffer.from(body).toString());
 const runware = (body: object, status = 200) => new Response(JSON.stringify(body), { status });
+/** A response body that breaks off before any of it arrives. */
+const brokenBody = () => new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('connection reset')); } });
 const tasksOf = (call: unknown[]) => JSON.parse((call as [string, RequestInit])[1].body as string);
 const sentTasks = (fetchMock: ReturnType<typeof vi.fn>, call = 0) => tasksOf(fetchMock.mock.calls[call]!);
 /** Runware acknowledges an async create by echoing its task UUID. */
@@ -164,9 +167,21 @@ describe('create', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('answers a bare HTTP 401 as the seller\'s refused key too', async () => {
+  it('answers a bare HTTP 401 as the seller\'s refused key too, as soon as it arrives', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('unauthorized', { status: 401 })));
     expect((await provider().handleRequest(create())).statusCode).toBe(401);
+    // A body that breaks off after the 401 changes nothing, and nothing is looked up.
+    const fetchMock = vi.fn(async () => new Response(brokenBody(), { status: 401 }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect((await provider().handleRequest(create())).statusCode).toBe(401);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('finds a refused key or an empty account in any error entry, not only the first', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidDuration', message: 'Invalid value for duration.' }, { code: 'invalidApiKey' }] }, 400)));
+    expect((await provider().handleRequest(create())).statusCode).toBe(401);
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidDuration' }, { code: 'insufficientCredits' }] }, 400)));
+    expect((await provider().handleRequest(create())).statusCode).toBe(402);
   });
 
   it('answers 502 on a server error, a missing acknowledgment or a network failure', async () => {
@@ -218,6 +233,7 @@ describe('create', () => {
 
   it.each([
     ['a 401', () => new Response('unauthorized', { status: 401 })],
+    ['a 401 whose body breaks off', () => new Response(brokenBody(), { status: 401 })],
     ['its invalidApiKey code', () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 403)],
   ])('stops looking a task up once Runware refuses the key with %s', async (_name, lookupAnswer) => {
     vi.useFakeTimers();
@@ -675,6 +691,24 @@ describe('retrieve', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('saves a deadline failure, so a seller clock set back afterwards can\'t reopen the job', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    const fetchMock = vi.fn(async () => runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const late = retrieve(JOB_DEADLINE_MS + 1);
+    const p = provider({ ANTSEED_DATA_DIR: dataDir });
+    expect(parse((await stream(p, late)).body)).toMatchObject({ status: 'FAILED', error: expect.stringContaining('deadline') });
+    // The clock set back ten minutes puts the job before its deadline again; it stays failed, also after a restart.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() - 10 * 60_000);
+    for (const again of [p, provider({ ANTSEED_DATA_DIR: dataDir })]) {
+      expect(parse((await stream(again, late)).body)).toMatchObject({ status: 'FAILED', error: expect.stringContaining('deadline') });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
   it('serves a job only under the service that accepted it', async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
@@ -713,12 +747,12 @@ describe('retrieve', () => {
     expect((await stream(p, retrieve())).statusCode).toBe(200);
   });
 
-  it('removes failed jobs past their deadline from the saved file when it starts', () => {
+  it('removes failed jobs a day past their deadline from the saved file when it starts', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
     const OLD = '1c9e0d4f-7b63-4d2a-8e66-3a1d7c2b8b21';
     writeFileSync(join(dataDir, 'runware-video-failed-jobs.json'), JSON.stringify({
-      [TASK]: { acceptedAt: Date.now(), reason: 'recent' },
-      [OLD]: { acceptedAt: Date.now() - JOB_DEADLINE_MS - 1, reason: 'expired' },
+      [TASK]: { acceptedAt: Date.now() - JOB_DEADLINE_MS - 1, reason: 'past its deadline' },
+      [OLD]: { acceptedAt: Date.now() - FAILED_JOB_RETENTION_MS - 1, reason: 'expired' },
     }));
     provider({ ANTSEED_DATA_DIR: dataDir });
     expect(Object.keys(JSON.parse(readFileSync(join(dataDir, 'runware-video-failed-jobs.json'), 'utf8')))).toEqual([TASK]);
@@ -818,6 +852,9 @@ describe('checkUpstreamAccount', () => {
     vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 403)));
     expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unavailable' });
     vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 401 })));
+    expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unavailable' });
+    // Read by its status alone: a body that breaks off after the 401 leaves the check no less clear.
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(brokenBody(), { status: 401 })));
     expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unavailable' });
   });
 

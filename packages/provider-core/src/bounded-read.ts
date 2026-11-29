@@ -4,7 +4,9 @@
  * body that fails to arrive throws.
  */
 export async function readBounded(response: Response, maxBytes: number): Promise<Buffer | null> {
-  const length = Number(response.headers.get('content-length'));
+  // Content-Length counts the bytes as sent: only an unencoded body is read as long as it says.
+  const encoding = response.headers.get('content-encoding')?.trim().toLowerCase();
+  const length = !encoding || encoding === 'identity' ? Number(response.headers.get('content-length')) : NaN;
   if (!response.body || (Number.isFinite(length) && length > maxBytes)) {
     await response.body?.cancel();
     return response.body ? null : Buffer.alloc(0);

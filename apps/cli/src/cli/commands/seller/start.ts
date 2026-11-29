@@ -94,13 +94,15 @@ export function gasHealthState(
 export function selectSellerProviderNames(
   sellerConfig: SellerCLIConfig,
   rawNames?: string,
-): { selected: string[]; unknown: string[] } {
+): { selected: string[]; unknown: string[]; chosen: boolean } {
   const configured = Object.keys(sellerConfig.providers)
-  const selected = typeof rawNames === 'string' && rawNames.trim().length > 0
+  // Chosen with --provider; otherwise every configured provider, those added later included.
+  const chosen = typeof rawNames === 'string' && rawNames.trim().length > 0
+  const selected = chosen
     ? rawNames.split(',').map((name) => name.trim()).filter((name) => name.length > 0)
     : configured
   const unknown = selected.filter((name) => !sellerConfig.providers[name])
-  return { selected, unknown }
+  return { selected, unknown, chosen }
 }
 
 function parseOptionalBoolEnv(value: string | undefined): boolean | null {
@@ -1273,7 +1275,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           // The providers this seller starts with (`--provider`, or all configured), models turned off or not.
           selectedProviders: providerSelection.selected,
           // Without --provider, the next start takes every configured provider, those added since included.
-          providersChosen: typeof options.provider === 'string' && options.provider.trim().length > 0,
+          providersChosen: providerSelection.chosen,
           providerPricing: Object.fromEntries(registeredProviders.map((provider, index) => {
             const providerName = selectedProviderNames[index]!
             return [providerName, {

@@ -8,12 +8,12 @@ import { getGlobalOptions } from '../types.js';
 import { loadConfig, saveConfig } from '../../../config/loader.js';
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js';
 import { assertValidConfig, inlineServiceAliases, sellerStartProblems, videoOfferedBy } from '../../../config/validation.js';
-import { TRUSTED_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl } from '../../../plugins/registry.js';
+import { TRUSTED_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, videoProviderName } from '../../../plugins/registry.js';
 import { installPlugin } from '../../../plugins/manager.js';
 import type { AntseedConfig, SellerProviderConfig, SellerServiceConfig } from '../../../config/types.js';
 import { isImageModelId, isSecureVideoBaseUrl } from '@antseed/provider-core';
 import { parseServiceUnitBillingModelsInput } from '../../../config/service-metadata.js';
-import { promptServiceCapabilities } from './capability-prompts.js';
+import { promptServiceCapabilities, type Prompt, type ServiceKind } from './capability-prompts.js';
 import { createIdentityClient, createStakingClient, normalizeHttpRpcUrl } from '../../payment-utils.js';
 
 export function buildSellerSetupProviderEntry(input: {
@@ -59,21 +59,27 @@ export function setupCachedPriceProblem(cached: number, input: number): string |
 /**
  * Why the wizard can't take a service ID, or null: longer than a seller announces; with a comma, which splits it in the
  * list its plugin gets; for a plugin that serves only the models it knows, differing from one added earlier only by case
- * (it reads aliases case-blind, so the two would share one model); for a video plugin, offered already by another of
- * `otherProviders` with the same plugin (a video job stays with the upstream that took it).
+ * (it reads aliases case-blind, so the two would share one model).
  */
-export function setupServiceIdProblem(
-  pluginName: string,
-  serviceId: string,
-  earlier: readonly string[],
-  otherProviders: Record<string, SellerProviderConfig> = {},
-): string | null {
+export function setupServiceIdProblem(pluginName: string, serviceId: string, earlier: readonly string[]): string | null {
   if (serviceId.length > MAX_SERVICE_NAME_LENGTH) return `A service ID is at most ${MAX_SERVICE_NAME_LENGTH} characters, the most a seller announces.`;
   if (serviceId.includes(',')) return 'A service ID can\'t contain a comma: the seller passes its plugin the service IDs as a comma-separated list.';
   const twin = knownUpstreamModels(pluginName) && earlier.find((id) => id !== serviceId && id.toLowerCase() === serviceId.toLowerCase());
-  if (twin) return `${serviceId} differs from ${twin}, added already, only by case; the two would share one model alias.`;
-  const offeredBy = videoOfferedBy(otherProviders, pluginName, serviceId);
-  return offeredBy ? `Provider ${offeredBy} offers the video service ${serviceId} already, and the seller won't start on two: a video job stays with the upstream that took it.` : null;
+  return twin ? `${serviceId} differs from ${twin}, added already, only by case; the two would share one model alias.` : null;
+}
+
+/**
+ * The capability questions a service gets: a video plugin announces its own outputs and request parameters, so its
+ * services get only the questions that don't replace them.
+ */
+export function setupServiceKind(pluginName: string, upstreamModel: string): ServiceKind {
+  if (videoProviderName(pluginName)) return 'video';
+  return isImageModelId(upstreamModel) ? 'image' : 'text';
+}
+
+/** The wizard's warning for a video service another provider of the same plugin offers already. */
+export function setupSharedVideoWarning(otherProvider: string, providerName: string, serviceId: string): string {
+  return `Provider ${otherProvider} offers the video service ${serviceId} too, and the seller won't start ${otherProvider} and ${providerName} together (a video job stays with the upstream that took it): start one of them with --provider, or offer it from one.`;
 }
 
 /** Why the wizard can't take a base URL, or null: a plugin that sends its key there starts only on a secure one. */
@@ -149,6 +155,20 @@ const SETUP_PRICING_NOTE = [
   'Leave it blank to bill cached input at the input price. When other sellers of a model set a cached-input',
   'price, buyers count offers of that model without one at half their trust score.',
 ];
+
+/** Asks `query` until `read` takes the trimmed answer (a blank one included), saying each time why it didn't. */
+async function askUntil<T>(rl: Prompt, query: string, read: (answer: string) => { value: T } | { problem: string }): Promise<T> {
+  for (;;) {
+    const result = read((await rl.question(query)).trim());
+    if ('value' in result) return result.value;
+    console.log(chalk.yellow(`  ${result.problem}`));
+  }
+}
+
+/** `value` for `askUntil`, unless there is a `problem`. */
+function checked<T>(problem: string | null, value: T): { value: T } | { problem: string } {
+  return problem ? { problem } : { value };
+}
 
 async function askPrice(
   rl: { question(query: string): Promise<string> },
@@ -293,13 +313,8 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
           console.log(chalk.yellow(`\nProvider "${providerName}" already exists. Updating it.`));
         }
 
-        let baseUrl: string | undefined;
-        for (;;) {
-          baseUrl = (await rl.question('Base URL (leave empty for default): ')).trim() || undefined;
-          const problem = baseUrl ? setupBaseUrlProblem(pluginName, baseUrl) : null;
-          if (!problem) break;
-          console.log(chalk.yellow(`  ${problem}`));
-        }
+        const baseUrl = await askUntil(rl, 'Base URL (leave empty for default): ', (answer) =>
+          checked(answer ? setupBaseUrlProblem(pluginName, answer) : null, answer || undefined));
 
         console.log('');
         for (const line of SETUP_PRICING_NOTE) console.log(chalk.dim(line));
@@ -330,21 +345,18 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
           const serviceIdInput = await rl.question('Service ID (e.g., claude-sonnet-4-6, gpt-4o): ');
           const serviceId = serviceIdInput.trim();
           if (!serviceId) break;
-          const idProblem = setupServiceIdProblem(pluginName, serviceId, Object.keys(services), otherProviders);
+          const idProblem = setupServiceIdProblem(pluginName, serviceId, Object.keys(services));
           if (idProblem) {
             console.log(chalk.yellow(`  ${idProblem}`));
             continue;
           }
+          const sharedWith = videoOfferedBy(otherProviders, pluginName, serviceId);
+          if (sharedWith) console.log(chalk.yellow(`  ${setupSharedVideoWarning(sharedWith, providerName, serviceId)}`));
 
           const knownModels = knownUpstreamModels(pluginName);
           if (knownModels) console.log(chalk.dim(`  ${pluginName} serves: ${knownModels.join(', ')}`));
-          let upstreamInput: string;
-          for (;;) {
-            upstreamInput = await rl.question(`Upstream model [${serviceId}]: `);
-            const problem = setupUpstreamModelProblem(pluginName, serviceId, upstreamInput);
-            if (!problem) break;
-            console.log(chalk.yellow(`  ${problem}`));
-          }
+          const upstreamInput = await askUntil(rl, `Upstream model [${serviceId}]: `, (answer) =>
+            checked(setupUpstreamModelProblem(pluginName, serviceId, answer), answer));
           const svcInput = await askPrice(rl, 'Input price (USD/1M, or enter for provider default): ');
           const svcOutput = await askPrice(rl, 'Output price (USD/1M, or enter for provider default): ');
           // A model with its own prices doesn't take the provider's cached-input price, so ask for its own.
@@ -357,23 +369,17 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
               )
             : undefined;
           const categoriesStr = await rl.question('Categories (comma-separated, e.g., chat,coding): ');
-          const serviceKind = isImageModelId(upstreamInput.trim() || serviceId) ? 'image' : 'text';
-          const capabilities = await promptServiceCapabilities(rl, serviceKind);
+          const capabilities = await promptServiceCapabilities(rl, setupServiceKind(pluginName, upstreamInput || serviceId));
           const unitPriced = requiredUnitBillingProtocol(pluginName);
-          let unitBillingModels: SellerServiceConfig['unitBillingModels'];
-          for (;;) {
-            const answer = setupUnitBillingAnswer(pluginName, await rl.question(unitPriced
-              ? `Unit billing models JSON by protocol (required, with a ${unitPriced} model, or env to use the seller's environment): `
-              : 'Unit billing models JSON by protocol (optional): '), pricingSource);
-            if (answer.problem) {
-              console.log(chalk.yellow(`  ${answer.problem}`));
-              continue;
-            }
-            unitBillingModels = answer.models;
-            if (answer.fromEnv) pricingSource = 'env';
-            else if (answer.models) pricingSource = 'inline';
-            break;
-          }
+          const billing = await askUntil(rl, unitPriced
+            ? `Unit billing models JSON by protocol (required, with a ${unitPriced} model, or env to use the seller's environment): `
+            : 'Unit billing models JSON by protocol (optional): ', (answer) => {
+            const parsed = setupUnitBillingAnswer(pluginName, answer, pricingSource);
+            return checked(parsed.problem ?? null, parsed);
+          });
+          const unitBillingModels = billing.models;
+          if (billing.fromEnv) pricingSource = 'env';
+          else if (billing.models) pricingSource = 'inline';
 
           const service: SellerServiceConfig = {};
           const upstreamModel = upstreamInput.trim();

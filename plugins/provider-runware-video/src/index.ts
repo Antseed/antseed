@@ -42,7 +42,7 @@ import {
   TASK_LOOKUP_TIMEOUT_MS,
 } from './api.js';
 import { failedJobStore } from './failed-jobs.js';
-import { createPriceProblem, createPricing } from './pricing.js';
+import { createPriceProblem, createPricing, type CreatePricing } from './pricing.js';
 import { checkRunwareCreate, PROTOCOL, RUNWARE_VIDEO_MODELS, runwareTask, supportedParameters, type RunwareCreate, type RunwareVideoModel } from './translate.js';
 
 export const RUNWARE_DEFAULT_BASE_URL = 'https://api.runware.ai';
@@ -61,6 +61,14 @@ const LARGE_CREATE_BYTES = 1024 * 1024;
  * sent, so a retry past the deadline can't close the payment channel while that charge runs.
  */
 const DELIVERY_SETTLE_MS = 60_000;
+
+/** A service this provider serves: its Runware model (AIR), how to talk to it, and its pricing as the create checks read it. */
+interface ServiceTarget {
+  service: string;
+  air: string;
+  model: RunwareVideoModel;
+  pricing: CreatePricing;
+}
 
 function neverReachedRunware(cause: unknown): boolean {
   const code = (cause as { cause?: { code?: unknown } } | undefined)?.cause?.code;
@@ -93,8 +101,6 @@ const plugin: AntseedProviderPlugin = {
     const apiUrl = `${baseUrl}${API_PATH}`;
     const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
-    /** Each service's Runware model (AIR) and how to talk to it, checked once here. */
-    const upstreamOf = new Map<string, { air: string; model: RunwareVideoModel }>();
     // The alias map is keyed case-blind, so two services that differ only by case would share one model and lose the other.
     const byKey = new Map<string, string>();
     for (const service of services) {
@@ -102,15 +108,18 @@ const plugin: AntseedProviderPlugin = {
       if (other !== undefined) throw new Error(`Services ${other} and ${service} differ only by case: their Runware models would come from one alias entry`);
       byKey.set(service.toLowerCase(), service);
     }
-    for (const service of services) {
+    const upstreams = services.map(service => {
       const air = aliases?.[service.toLowerCase()] ?? service;
       const model = Object.hasOwn(RUNWARE_VIDEO_MODELS, air) ? RUNWARE_VIDEO_MODELS[air] : undefined;
       if (!model) throw new Error(`Unsupported Runware model for ${service}: ${air} (supported: ${Object.keys(RUNWARE_VIDEO_MODELS).join(', ')})`);
-      upstreamOf.set(service, { air, model });
-    }
+      return { service, air, model };
+    });
     const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
-    /** Each service's pricing as the create checks read it, fixed for the provider's life. */
-    const pricingOf = new Map(services.map(service => [service, createPricing(serviceUnitBillingModels[service]?.[PROTOCOL]?.components ?? [])]));
+    /** Each service's Runware model (AIR), how to talk to it, and its pricing as the create checks read it, fixed for the provider's life. */
+    const targets = new Map<string, ServiceTarget>(upstreams.map(upstream => [upstream.service, {
+      ...upstream,
+      pricing: createPricing(serviceUnitBillingModels[upstream.service]?.[PROTOCOL]?.components ?? []),
+    }]));
     const maxConcurrency = parseMaxConcurrency(config);
     const minBalanceUsd = parseMinBalanceUsd(config, 'RUNWARE_VIDEO_MIN_BALANCE_USD');
     const dataDir = config['ANTSEED_DATA_DIR']?.trim() || undefined;
@@ -119,14 +128,11 @@ const plugin: AntseedProviderPlugin = {
     const authorization = `Bearer ${apiKey}`;
 
     const serviceCapabilities: Record<string, ServiceCapabilities> = Object.fromEntries(
-      [...upstreamOf].map(([service, { model }]) => [service, { supportedParameters: supportedParameters(model), ...configuredCapabilities?.[service], outputs: ['video'] }]),
+      [...targets].map(([service, { model }]) => [service, { supportedParameters: supportedParameters(model), ...configuredCapabilities?.[service], outputs: ['video'] }]),
     );
 
-    /** A service this seller serves, with its Runware model. */
-    const targetOf = (service: string | undefined) => {
-      const upstream = service ? upstreamOf.get(service) : undefined;
-      return service && upstream ? { service, ...upstream } : undefined;
-    };
+    /** A service this seller serves, with its Runware model and pricing. */
+    const targetOf = (service: string | undefined) => service ? targets.get(service) : undefined;
     /** A create names its service as `model` in the body the caller already parsed. */
     const createTargetOf = (body: Record<string, unknown>) => targetOf(typeof body.model === 'string' && body.model ? body.model : undefined);
 
@@ -153,9 +159,13 @@ const plugin: AntseedProviderPlugin = {
         if (left <= 0) return false;
         try {
           const response = await call([{ taskType: 'getResponse', taskUUID }], AbortSignal.timeout(Math.min(TASK_LOOKUP_TIMEOUT_MS, left)));
-          const answer = await readJson(response);
           // A key Runware refuses answers the same every time; a rate limit, a server error or an edge's 403 may not.
-          if (response.status === 401 || runwareErrors(answer).some(entry => entry.code === 'invalidApiKey')) return false;
+          if (response.status === 401) {
+            await response.body?.cancel().catch(() => {});
+            return false;
+          }
+          const answer = await readJson(response);
+          if (runwareErrors(answer).some(entry => entry.code === 'invalidApiKey')) return false;
           if (runwareData(answer).some(entry => entry.taskUUID === taskUUID && entry.taskType === 'videoInference')) return true;
         } catch {
           // Looked up again after the delay.
@@ -165,11 +175,10 @@ const plugin: AntseedProviderPlugin = {
     };
 
     /** A create's checked fields for its task, or why it can't go upstream at the service's price or be sent as asked. */
-    const checkCreate = (request: SerializedHttpRequest, service: string, model: RunwareVideoModel, body: Record<string, unknown>): { create: RunwareCreate } | { refusal: ProviderRequestRefusal } => {
-      const pricing = pricingOf.get(service);
-      const unpriced = pricing && createPriceProblem(pricing, request, service, body);
+    const checkCreate = (request: SerializedHttpRequest, target: ServiceTarget, body: Record<string, unknown>): { create: RunwareCreate } | { refusal: ProviderRequestRefusal } => {
+      const unpriced = createPriceProblem(target.pricing, request, target.service, body);
       if (unpriced) return { refusal: unpriced };
-      const checked = checkRunwareCreate(model, body);
+      const checked = checkRunwareCreate(target.model, body);
       return 'problem' in checked ? { refusal: { statusCode: 422, code: 'invalid_video_request', message: checked.problem } } : checked;
     };
 
@@ -180,7 +189,7 @@ const plugin: AntseedProviderPlugin = {
       const body = parseJsonObject(request.body);
       const target = body ? createTargetOf(body) : undefined;
       if (!body || !target) return null;
-      const checked = checkCreate(request, target.service, target.model, body);
+      const checked = checkCreate(request, target, body);
       return 'refusal' in checked ? checked.refusal : null;
     };
 
@@ -195,7 +204,7 @@ const plugin: AntseedProviderPlugin = {
       if (!create) return error(request, 400, 'unsupported_video_request', 'Unsupported video endpoint or service');
       const { service, air, model } = create;
       // The seller checks this before payment too (checkRequest).
-      const checked = checkCreate(request, service, model, body);
+      const checked = checkCreate(request, create, body);
       if ('refusal' in checked) return error(request, checked.refusal.statusCode, checked.refusal.code, checked.refusal.message);
       if (active >= maxConcurrency) return error(request, 429, 'max_concurrency', 'Max concurrency reached');
       active += 1;
@@ -209,28 +218,29 @@ const plugin: AntseedProviderPlugin = {
           const retryAfter = upstream.headers.get('retry-after');
           return error(request, 429, 'upstream_rate_limited', 'Runware is limiting this seller\'s requests; try again later', retryAfter ? { 'retry-after': retryAfter } : {});
         };
-        if (upstream.status === 429) {
-          // As soon as it arrives: a body that never comes changes nothing.
+        // A refused key is the seller's problem, not the buyer's request: a bare 401, which the seller shows the buyer as its
+        // upstream being unavailable.
+        const keyRefused = () => error(request, 401, 'upstream_auth_failed', 'Runware rejected the seller\'s API key');
+        // A rate limit or a refused key by status, as soon as it arrives: a body that never comes changes nothing.
+        if (upstream.status === 429 || upstream.status === 401) {
           await upstream.body?.cancel().catch(() => {});
-          return rateLimited();
+          return upstream.status === 429 ? rateLimited() : keyRefused();
         }
         const answer = await readJson(upstream);
-        const rejection = runwareErrors(answer)[0];
-        if (rejection?.code === 'insufficientCredits') {
+        const errors = runwareErrors(answer);
+        const rejection = errors[0];
+        // The account's codes, at any status (Runware may answer a refused key 400 or even 200) and in any entry.
+        if (errors.some(entry => entry.code === 'invalidApiKey')) return keyRefused();
+        if (errors.some(entry => entry.code === 'insufficientCredits')) {
           return error(request, 402, 'upstream_out_of_credit', 'The seller\'s upstream account is out of credit');
         }
-        // A refused key, in any status (Runware may answer it 400 or even 200), is the seller's problem, not the buyer's
-        // request: a bare 401 the seller shows the buyer as its upstream being unavailable.
-        if (upstream.status === 401 || rejection?.code === 'invalidApiKey') {
-          return error(request, 401, 'upstream_auth_failed', 'Runware rejected the seller\'s API key');
-        }
         // A rate limit in the answer's body, whatever its status, is passed on as one too.
-        const kind = runwareErrorKind(rejection?.code);
-        if (kind === 'rate_limited') return rateLimited();
+        const kinds = errors.map(entry => runwareErrorKind(entry.code));
+        if (kinds.includes('rate_limited')) return rateLimited();
         // A refusal of the request (a 4xx other than the seller's own key), also one Runware answers 2xx, passes on with its
         // reason. A timeout (HTTP 408, which a proxy between may answer after passing the create on, or a temporary code
         // such as Runware unavailable) is no refusal: Runware may have taken the job.
-        const timedOut = upstream.status === 408 || kind === 'temporary';
+        const timedOut = upstream.status === 408 || kinds.includes('temporary');
         const refused = !timedOut && upstream.status >= 400 && upstream.status < 500 && upstream.status !== 401 && upstream.status !== 403;
         if (refused || (upstream.ok && rejection && !timedOut)) {
           return json(request, refused ? upstream.status : 400, { error: { code: 'runware_request_rejected', message: runwareErrorReason(rejection) ?? `Runware answered HTTP ${upstream.status}` } });
@@ -320,12 +330,16 @@ const plugin: AntseedProviderPlugin = {
             [{ taskType: 'accountManagement', taskUUID: randomUUID(), operation: 'getDetails' }],
             AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS),
           );
+          const keyRefused: UpstreamAccountStatus = { status: 'unavailable', reason: `Runware rejected the API key (HTTP ${response.status})` };
+          // As soon as it arrives: a body that never comes changes nothing.
+          if (response.status === 401) {
+            await response.body?.cancel().catch(() => {});
+            return keyRefused;
+          }
           const body = await readJson(response);
           const codes = new Set(runwareErrors(body).map(entry => entry.code));
           // A 403 alone may come from an edge in front of Runware, not from Runware refusing the key.
-          if (response.status === 401 || codes.has('invalidApiKey')) {
-            return { status: 'unavailable', reason: `Runware rejected the API key (HTTP ${response.status})` };
-          }
+          if (codes.has('invalidApiKey')) return keyRefused;
           if (codes.has('insufficientCredits')) return { status: 'unavailable', reason: 'Runware reports the account is out of credit', outOfCredit: true };
           const balance = runwareData(body)[0]?.balance;
           if (!response.ok || typeof balance !== 'number' || !Number.isFinite(balance)) {
@@ -362,10 +376,13 @@ const plugin: AntseedProviderPlugin = {
             // after which a delivery could not be paid for. A retrieve admitted before the deadline may still be delivering
             // the video, and its charge needs the channel, so the job stays open until that retrieve is done.
             if (Date.now() - acceptedAt > JOB_DEADLINE_MS) {
-              // The deadline follows from the request ID itself, so it needs no saved record and ends the job even when
-              // nothing can be saved; only a delivery still in flight holds it open.
+              // Only a delivery still in flight holds the job open.
               if (hold.othersDelivering(taskUUID)) return json(request, 200, { status: 'IN_PROGRESS' });
               const reason = `The job is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`;
+              // Saved where it can be, so a seller clock set back afterwards can't put the job before its deadline again
+              // once FAILED closed its channel. The deadline follows from the request ID itself, so it ends the job even
+              // when nothing can be saved: a broken data directory must not hold every channel open.
+              failedJobs.record(taskUUID, { acceptedAt, reason });
               console.warn(`[runware-video] ${service} job ${taskUUID}: ${reason}`);
               return json(request, 200, { status: 'FAILED', error: reason });
             }

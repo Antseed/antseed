@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const sync = vi.hoisted(() => ({ fail: false, calls: 0, paths: new Map<number, string>(), synced: [] as string[] }));
+const sync = vi.hoisted(() => ({ fail: false, failOnce: null as string | null, calls: 0, paths: new Map<number, string>(), synced: [] as string[] }));
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof import('node:fs')>();
   return {
@@ -15,8 +15,12 @@ vi.mock('node:fs', async (original) => {
     },
     fsyncSync: (fd: number) => {
       sync.calls += 1;
-      sync.synced.push(sync.paths.get(fd) ?? '');
-      if (sync.fail) throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' });
+      const path = sync.paths.get(fd) ?? '';
+      sync.synced.push(path);
+      if (sync.fail || sync.failOnce === path) {
+        sync.failOnce = null;
+        throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' });
+      }
       fs.fsyncSync(fd);
     },
   };
@@ -27,6 +31,7 @@ const { readJsonRecordStrict, writeJsonFileAtomic } = await import('./json-file.
 let dir: string;
 afterEach(() => {
   sync.fail = false;
+  sync.failOnce = null;
   sync.calls = 0;
   sync.paths.clear();
   sync.synced = [];
@@ -54,6 +59,23 @@ describe('writeJsonFileAtomic', () => {
     // A directory that exists already needs only the rename synced.
     sync.synced = [];
     writeJsonFileAtomic(nested, 'record.json', { a: 2 });
+    expect(sync.synced.filter((path) => !path.endsWith('.tmp'))).toEqual([nested]);
+  });
+
+  it('syncs a new directory whose sync failed on the next write, before that write reports success', () => {
+    dir = mkdtempSync(join(tmpdir(), 'json-file-'));
+    const nested = join(dir, 'a', 'b');
+    if (process.platform === 'win32') return;
+    // Putting a's entry in its parent fails: the write throws, though both directories now exist.
+    sync.failOnce = dir;
+    expect(() => writeJsonFileAtomic(nested, 'record.json', { a: 1 })).toThrow('EIO');
+    sync.synced = [];
+    writeJsonFileAtomic(nested, 'record.json', { a: 2 });
+    expect(sync.synced.filter((path) => !path.endsWith('.tmp'))).toEqual([dir, nested]);
+    expect(readJsonRecordStrict(nested, 'record.json')).toEqual({ a: 2 });
+    // Once on disk, it is not synced again.
+    sync.synced = [];
+    writeJsonFileAtomic(nested, 'record.json', { a: 3 });
     expect(sync.synced.filter((path) => !path.endsWith('.tmp'))).toEqual([nested]);
   });
 

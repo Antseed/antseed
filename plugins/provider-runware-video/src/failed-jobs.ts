@@ -2,6 +2,11 @@ import { readJsonRecordStrict, writeJsonFileAtomic } from '@antseed/provider-cor
 import { JOB_DEADLINE_MS } from './api.js';
 
 export const FAILED_JOBS_FILE = 'runware-video-failed-jobs.json';
+/**
+ * How long after its job was accepted a record is kept: a day past the deadline. FAILED closed the job's channel, so a
+ * seller clock set back after it, which would put the job before its deadline again, must still find the record.
+ */
+export const FAILED_JOB_RETENTION_MS = JOB_DEADLINE_MS + 24 * 60 * 60_000;
 
 export interface FailedJob {
   acceptedAt: number;
@@ -9,10 +14,10 @@ export interface FailedJob {
 }
 
 /**
- * The jobs Runware reported failed. FAILED closes a job's payment channel, so a later retrieve answers the same and never
- * delivers a video that could no longer be paid for. Kept in the seller's data directory, which every Runware provider of
- * the seller shares, so a restart keeps them; without one, in memory only. A record is no use past the job's deadline,
- * after which every retrieve fails anyway: it is removed when the file is next read or written.
+ * The jobs reported failed, by Runware or at their deadline. FAILED closes a job's payment channel, so a later retrieve
+ * answers the same and never delivers a video that could no longer be paid for. Kept in the seller's data directory,
+ * which every Runware provider of the seller shares, so a restart keeps them; without one, in memory only. A record past
+ * `FAILED_JOB_RETENTION_MS` is removed when the file is next read or written.
  */
 export interface FailedJobStore {
   /** A job's failure, if it has one; `unreadable` while the saved file can't be read, when no job may be polled. */
@@ -71,7 +76,7 @@ export function failedJobStore(dataDir: string | undefined): FailedJobStore {
   };
 }
 
-/** The failures in `stored` (a saved file's contents) still before their deadline. */
+/** The failures in `stored` (a saved file's contents) still kept. */
 function current(stored: Record<string, unknown>): Map<string, FailedJob> {
   const jobs = new Map<string, FailedJob>();
   for (const [taskUUID, job] of Object.entries(stored as Record<string, { acceptedAt?: unknown; reason?: unknown }>)) {
@@ -83,7 +88,7 @@ function current(stored: Record<string, unknown>): Map<string, FailedJob> {
 }
 
 function expired(job: Pick<FailedJob, 'acceptedAt'>): boolean {
-  return Date.now() - job.acceptedAt > JOB_DEADLINE_MS;
+  return Date.now() - job.acceptedAt > FAILED_JOB_RETENTION_MS;
 }
 
 function message(err: unknown): string {

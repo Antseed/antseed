@@ -30,6 +30,9 @@ export function readJsonRecordStrict(dir: string, name: string): Record<string, 
   return parsed as Record<string, unknown>;
 }
 
+/** Directories `writeJsonFileAtomic` created whose entry in their parent is not yet known to be on disk. */
+const unsyncedDirectories = new Set<string>();
+
 /**
  * Writes `data` as `name` in `dir`, readable by the owner only, through a temporary file so a crash never leaves half of
  * it, and on disk before it returns, so a record a caller acts on survives a power loss (also the directories it had to
@@ -38,12 +41,17 @@ export function readJsonRecordStrict(dir: string, name: string): Record<string, 
 export function writeJsonFileAtomic(dir: string, name: string, data: unknown): void {
   const created = mkdirSync(dir, { recursive: true });
   if (created !== undefined) {
-    // Each new directory's entry goes on disk in its parent, or a power loss could take the path, and the record, with it.
     const first = resolve(created);
     for (let entry = resolve(dir); ; entry = dirname(entry)) {
-      syncDirectory(dirname(entry));
+      unsyncedDirectories.add(entry);
       if (entry === first || dirname(entry) === entry) break;
     }
+  }
+  // Each new directory's entry goes on disk in its parent, or a power loss could take the path, and the record, with it.
+  // One whose sync failed stays pending, so a later write syncs it before it reports success.
+  for (const entry of [...unsyncedDirectories].sort((a, b) => b.length - a.length)) {
+    syncDirectory(dirname(entry));
+    unsyncedDirectories.delete(entry);
   }
   const file = join(dir, name);
   // This write's own temporary file, created new: another writer of the same record can't truncate or reuse it.

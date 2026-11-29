@@ -1582,7 +1582,7 @@ test('an edit is refused when it adds what the seller would refuse at start beyo
   assert.throws(() => assertNoNewSellerServiceProblems(openai, { openai: { plugin: 'openai', services: { chat: {}, 'a,b': {} } } }), /openai\/a,b contains a comma/);
 });
 
-test('an edit is refused when two providers of one video plugin would offer the same video service', async () => {
+test('an edit that gives two providers of one video plugin the same video service is a warning, since --provider may start one', async () => {
   const { assertNoNewSellerServiceProblems } = await import('./validation.js');
   const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
   const pricing = { unitBillingModels: { 'fal-video': perSecond } };
@@ -1595,16 +1595,33 @@ test('an edit is refused when two providers of one video plugin would offer the 
   assert.deepEqual(assertNoNewSellerServiceProblems(providers, structuredClone(providers)), []);
   const enabled = structuredClone(providers);
   delete enabled['runware-b']!.services.seedance!.enabled;
-  assert.throws(() => assertNoNewSellerServiceProblems(providers, enabled), /runware\/seedance and runware-b\/seedance both offer the video service seedance through runware-video/);
+  assert.deepEqual(assertNoNewSellerServiceProblems(providers, enabled).filter((line) => line.includes('both offer')), [
+    'runware/seedance and runware-b/seedance both offer the video service seedance through runware-video, and the seller refuses to start them together, since a video job stays with the upstream that took it; start one of them (--provider) or offer it from one',
+  ]);
   const added = structuredClone(providers);
   added.runware!.services.kling = { ...pricing, upstreamModel: 'klingai:kling-video@3-pro' };
-  assert.throws(() => assertNoNewSellerServiceProblems(providers, added), /runware\/kling and runware-b\/kling both offer the video service kling/);
+  assert.match(assertNoNewSellerServiceProblems(providers, added).join('\n'), /runware\/kling and runware-b\/kling both offer the video service kling/);
   // Another plugin's providers have another name; a text service may be shared on the same terms.
   const otherPlugin = structuredClone(providers);
   otherPlugin.fal!.services.kling = pricing;
-  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, otherPlugin));
+  assert.deepEqual(assertNoNewSellerServiceProblems(providers, otherPlugin), []);
   const text: Record<string, SellerProviderConfig> = { a: { plugin: 'openai', services: { chat: {} } } };
-  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(text, { ...text, b: { plugin: 'openai', services: { chat: {} } } }));
+  assert.deepEqual(assertNoNewSellerServiceProblems(text, { ...text, b: { plugin: 'openai', services: { chat: {} } } }), []);
+});
+
+test('an edit is refused when it adds a service ID the plugin would trim to another', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const pricing = { unitBillingModels: { 'fal-video': perSecond } };
+  const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: { demo: { ...pricing, upstreamModel: 'bytedance:seedance@2.5' } } } };
+  // Priced and mapped under the padded ID, which the plugin, reading the trimmed one, would not find.
+  for (const id of ['scene ', ' scene', '\tscene', ' ']) {
+    const padded = structuredClone(providers);
+    padded.runware!.services[id] = { ...pricing, upstreamModel: 'bytedance:seedance@2.0' };
+    assert.throws(() => assertNoNewSellerServiceProblems(providers, padded), /is blank or has leading or trailing spaces/, JSON.stringify(id));
+  }
+  const openai: Record<string, SellerProviderConfig> = { openai: { plugin: 'openai', services: { chat: {} } } };
+  assert.throws(() => assertNoNewSellerServiceProblems(openai, { openai: { plugin: 'openai', services: { chat: {}, '': {} } } }), /is blank/);
 });
 
 test('an edit is refused when it leaves a service of a unit-priced plugin without pricing for its protocol', async () => {
