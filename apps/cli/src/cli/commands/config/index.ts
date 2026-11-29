@@ -167,10 +167,14 @@ export function registerConfigCommand(program: Command): void {
           console.log(chalk.yellow(`No service ${providerName}/${serviceId} found`));
           return;
         }
+        const before = structuredClone(config.seller.providers);
         delete providerCfg.services[serviceId];
         assertValidConfig(config);
+        // The services left may lose the model alias or the unit prices the removed one supplied for their provider.
+        const warnings = assertNoNewSellerServiceProblems(before, config.seller.providers);
         await saveConfig(globalOpts.config, config);
         console.log(chalk.green(`Removed service ${providerName}/${serviceId}`));
+        for (const warning of warnings) console.warn(chalk.yellow(warning));
       } catch (err) {
         console.error(chalk.red(`Error: ${(err as Error).message}`));
         process.exitCode = 1;

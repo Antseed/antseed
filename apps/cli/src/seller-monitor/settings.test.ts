@@ -3,7 +3,15 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileS
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { applySellerSettingsPatch, readSellerAlertSettings, unitBilledProvider, readSellerSettings, resetSellerConfigOverrides, resolveSellerConfigPath, updateSellerAlerts, updateSellerSettings } from './settings.js'
+import { readSellerAlertSettings, sellerSettingsEdit, unitBilledProvider, readSellerSettings, resetSellerConfigOverrides, resolveSellerConfigPath, updateSellerAlerts, updateSellerSettings } from './settings.js'
+import { validatedEdit } from '../config/patch.js'
+
+/** A dashboard settings edit on a raw config in memory, through the same edit and checks a save runs. Returns the changed fields. */
+function applySellerSettingsPatch(raw: Record<string, unknown>, body: unknown, startedProviders: readonly string[] | null = null, sellerEnv: NodeJS.ProcessEnv | null = null): string[] {
+  const edit = sellerSettingsEdit(body, startedProviders, sellerEnv)
+  validatedEdit(edit.mutate, edit.check)(raw as Parameters<typeof edit.mutate>[0])
+  return edit.fields()
+}
 import { loadSellerConfig } from '../config/overrides.js'
 
 test('a read-only config (a ConfigMap mount) saves settings as overrides in the data dir, and reset drops them', async (t) => {

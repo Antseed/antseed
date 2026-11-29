@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /* Small JSON files plugins keep in the seller's data directory (`ANTSEED_DATA_DIR`). */
@@ -29,10 +29,33 @@ export function readJsonRecordStrict(dir: string, name: string): Record<string, 
   return parsed as Record<string, unknown>;
 }
 
-/** Writes `data` as `name` in `dir`, readable by the owner only, through a temporary file so a crash never leaves half of it. Throws on failure. */
+/**
+ * Writes `data` as `name` in `dir`, readable by the owner only, through a temporary file so a crash never leaves half of
+ * it, and on disk before it returns, so a record a caller acts on survives a power loss. Throws on failure.
+ */
 export function writeJsonFileAtomic(dir: string, name: string, data: unknown): void {
   mkdirSync(dir, { recursive: true });
   const file = join(dir, name);
-  writeFileSync(`${file}.tmp`, JSON.stringify(data), { mode: 0o600 });
-  renameSync(`${file}.tmp`, file);
+  const temp = `${file}.tmp`;
+  const fd = openSync(temp, 'w', 0o600);
+  try {
+    writeFileSync(fd, JSON.stringify(data));
+    // The contents first, so the rename never puts an empty or partial file in its place.
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(temp, file);
+  syncDirectory(dir);
+}
+
+/** Puts a rename in `dir` on disk. Windows can't open a directory to sync it, and its file system journals the rename. */
+function syncDirectory(dir: string): void {
+  if (process.platform === 'win32') return;
+  const fd = openSync(dir, 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
 }

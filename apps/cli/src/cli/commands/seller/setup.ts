@@ -7,7 +7,7 @@ import { checkSellerReadiness } from '@antseed/node/payments';
 import { getGlobalOptions } from '../types.js';
 import { loadConfig, saveConfig } from '../../../config/loader.js';
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js';
-import { assertValidConfig } from '../../../config/validation.js';
+import { assertValidConfig, inlineServiceAliases, unknownUpstreamModelProblems } from '../../../config/validation.js';
 import { TRUSTED_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol } from '../../../plugins/registry.js';
 import { installPlugin } from '../../../plugins/manager.js';
 import type { AntseedConfig, SellerProviderConfig, SellerServiceConfig } from '../../../config/types.js';
@@ -66,6 +66,20 @@ export function setupUpstreamModelProblem(pluginName: string, serviceId: string,
   return known && !known.includes(upstream)
     ? `${pluginName} serves only ${known.join(', ')}; ${upstream} would stop the seller at start. Enter one of them.`
     : null;
+}
+
+/**
+ * Warnings for a provider the wizard is about to save whose plugin serves only the models it knows. When no service names
+ * another upstream model, the plugin starts with the seller's own `ANTSEED_SERVICE_ALIAS_MAP_JSON`, which may map the
+ * services elsewhere: this shell's map is checked, and the dependence is named.
+ */
+export function setupProviderModelWarnings(providerName: string, entry: SellerProviderConfig, env: NodeJS.ProcessEnv): string[] {
+  if (!knownUpstreamModels(entry.plugin?.trim() ?? '')) return [];
+  const warnings = unknownUpstreamModelProblems({ [providerName]: entry }, env);
+  if (Object.keys(entry.services ?? {}).length > 0 && Object.keys(inlineServiceAliases(entry.services)).length === 0) {
+    warnings.push(`${providerName}'s services are named by their own model IDs, so the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON, if set, maps them instead; keep it free of them`);
+  }
+  return warnings;
 }
 
 /** A provider's inline unit pricing replaces the environment's whole map at start, so its models can't mix the two. */
@@ -364,6 +378,7 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
         });
 
         config.seller.providers[providerName] = providerEntry;
+        for (const warning of setupProviderModelWarnings(providerName, providerEntry, process.env)) console.log(chalk.yellow(`  ${warning}`));
 
         // Optional verifier SDK — advertised in metadata so buyers can attest this node.
         const verifiers = TRUSTED_PLUGINS.filter((plugin) => plugin.type === 'verifier');

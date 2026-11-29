@@ -785,6 +785,15 @@ describe('checkUpstreamAccount', () => {
   it('reports a rejected key as unavailable', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidApiKey' }] }, 401)));
     expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unavailable' });
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 403)));
+    expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unavailable' });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 401 })));
+    expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unavailable' });
+  });
+
+  it('counts a bare 403, which an edge in front of Runware may answer, as unclear', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<html>forbidden</html>', { status: 403 })));
+    expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unknown' });
   });
 
   it('never counts an unclear answer against the seller', async () => {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolvePluginPackage } from '../../../plugins/registry.js';
-import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupUnitBillingAnswer, setupUpstreamModelProblem } from './setup.js';
+import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupProviderModelWarnings, setupUnitBillingAnswer, setupUpstreamModelProblem } from './setup.js';
 
 test('resolvePluginPackage resolves trusted plugin aliases', () => {
   assert.equal(resolvePluginPackage('openai'), '@antseed/provider-openai');
@@ -86,6 +86,20 @@ test('setupUpstreamModelProblem keeps a Runware service off a model the plugin w
   assert.equal(setupUpstreamModelProblem('runware-video', 'klingai:kling-video@3-pro', ''), null);
   // Other plugins take any upstream model.
   assert.equal(setupUpstreamModelProblem('fal-video', 'bytedance/seedance-2.5/text-to-video', ''), null);
+});
+
+test('setupProviderModelWarnings names a provider whose Runware models the seller\'s alias map would decide', () => {
+  const byId = { plugin: 'runware-video', services: { 'bytedance:seedance@2.5': {} } };
+  // Named by its own model ID, the service starts with whatever the seller's environment maps it to.
+  assert.deepEqual(setupProviderModelWarnings('runware', byId, {}), [
+    "runware's services are named by their own model IDs, so the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON, if set, maps them instead; keep it free of them",
+  ]);
+  const remapped = setupProviderModelWarnings('runware', byId, { ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ 'bytedance:seedance@2.5': 'old-model' }) });
+  assert.match(remapped[0] ?? '', /runware\/bytedance:seedance@2\.5 maps to old-model, which its plugin does not serve/);
+  // One service naming another model puts the provider's map in the config, so the environment's no longer applies.
+  const aliased = { plugin: 'runware-video', services: { seedance: { upstreamModel: 'bytedance:seedance@2.5' }, 'klingai:kling-video@3-pro': {} } };
+  assert.deepEqual(setupProviderModelWarnings('runware', aliased, { ANTSEED_SERVICE_ALIAS_MAP_JSON: '{not json' }), []);
+  assert.deepEqual(setupProviderModelWarnings('fal', { plugin: 'fal-video', services: { wan: {} } }, {}), []);
 });
 
 test('setupUnitBillingAnswer requires the pricing a unit-priced plugin needs to start, and keeps it optional for others', () => {

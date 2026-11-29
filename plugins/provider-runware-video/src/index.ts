@@ -41,7 +41,7 @@ import {
 } from './api.js';
 import { failedJobStore } from './failed-jobs.js';
 import { createPriceProblem, createPricing } from './pricing.js';
-import { PROTOCOL, RUNWARE_VIDEO_MODELS, runwareRequestProblem, runwareTask, supportedParameters, type RunwareVideoModel } from './translate.js';
+import { checkRunwareCreate, PROTOCOL, RUNWARE_VIDEO_MODELS, runwareTask, supportedParameters, type RunwareCreate, type RunwareVideoModel } from './translate.js';
 
 export const RUNWARE_DEFAULT_BASE_URL = 'https://api.runware.ai';
 /** The Runware models (AIRs) a service may map to; the CLI's registry lists the same ones (`knownModels`). */
@@ -161,13 +161,13 @@ const plugin: AntseedProviderPlugin = {
       return false;
     };
 
-    /** Why a create can't go upstream at the service's price or be sent as asked, or null. */
-    const createProblem = (request: SerializedHttpRequest, service: string, model: RunwareVideoModel, body: Record<string, unknown>): ProviderRequestRefusal | null => {
+    /** A create's checked fields for its task, or why it can't go upstream at the service's price or be sent as asked. */
+    const checkCreate = (request: SerializedHttpRequest, service: string, model: RunwareVideoModel, body: Record<string, unknown>): { create: RunwareCreate } | { refusal: ProviderRequestRefusal } => {
       const pricing = pricingOf.get(service);
       const unpriced = pricing && createPriceProblem(pricing, request, service, body);
-      if (unpriced) return unpriced;
-      const refused = runwareRequestProblem(model, body);
-      return refused ? { statusCode: 422, code: 'invalid_video_request', message: refused } : null;
+      if (unpriced) return { refusal: unpriced };
+      const checked = checkRunwareCreate(model, body);
+      return 'problem' in checked ? { refusal: { statusCode: 422, code: 'invalid_video_request', message: checked.problem } } : checked;
     };
 
     // Run before any payment, so a refused create costs the buyer nothing.
@@ -175,8 +175,10 @@ const plugin: AntseedProviderPlugin = {
       const videoRoute = nativeVideoRoute(request);
       if (videoRoute?.action !== 'create') return null;
       const body = parseJsonObject(request.body);
-      const create = body ? createTargetOf(body) : undefined;
-      return body && create ? createProblem(request, create.service, create.model, body) : null;
+      const target = body ? createTargetOf(body) : undefined;
+      if (!body || !target) return null;
+      const checked = checkCreate(request, target.service, target.model, body);
+      return 'refusal' in checked ? checked.refusal : null;
     };
 
     let active = 0;
@@ -190,15 +192,15 @@ const plugin: AntseedProviderPlugin = {
       if (!create) return error(request, 400, 'unsupported_video_request', 'Unsupported video endpoint or service');
       const { service, air, model } = create;
       // The seller checks this before payment too (checkRequest).
-      const refused = createProblem(request, service, model, body);
-      if (refused) return error(request, refused.statusCode, refused.code, refused.message);
+      const checked = checkCreate(request, service, model, body);
+      if ('refusal' in checked) return error(request, checked.refusal.statusCode, checked.refusal.code, checked.refusal.message);
       if (active >= maxConcurrency) return error(request, 429, 'max_concurrency', 'Max concurrency reached');
       active += 1;
       const taskUUID = randomUUID();
       const until = Date.now() + CREATE_BUDGET_MS;
       const accepted = () => json(request, 200, { model: service, request_id: jobRequestId(taskUUID, Date.now(), service), status: 'IN_QUEUE' });
       try {
-        const upstream = await call([runwareTask(air, model, body, taskUUID)], AbortSignal.timeout(createSubmitTimeoutMs(request.body.length)));
+        const upstream = await call([runwareTask(air, model, body, taskUUID, checked.create)], AbortSignal.timeout(createSubmitTimeoutMs(request.body.length)));
         // A rate limit is passed on with its hint, so the buyer backs off; Runware took nothing, so nothing is looked up.
         const rateLimited = () => {
           const retryAfter = upstream.headers.get('retry-after');
@@ -309,7 +311,8 @@ const plugin: AntseedProviderPlugin = {
           );
           const body = await readJson(response);
           const codes = new Set(runwareErrors(body).map(entry => entry.code));
-          if (response.status === 401 || response.status === 403 || codes.has('invalidApiKey')) {
+          // A 403 alone may come from an edge in front of Runware, not from Runware refusing the key.
+          if (response.status === 401 || codes.has('invalidApiKey')) {
             return { status: 'unavailable', reason: `Runware rejected the API key (HTTP ${response.status})` };
           }
           if (codes.has('insufficientCredits')) return { status: 'unavailable', reason: 'Runware reports the account is out of credit', outOfCredit: true };

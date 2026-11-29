@@ -2,7 +2,7 @@
    `videoInference` task. Pure: no network, no state. */
 import type { ServiceApiProtocol } from '@antseed/node';
 import { falVideoAudio, REFERENCE_VIDEO_FIELDS as REFERENCE_VIDEO_FIELDS_BY_PROTOCOL, VIDEO_SOURCE_FIELDS, videoDurationSeconds, videoSourceLengthProblem } from '@antseed/api-adapter';
-import { videoFrames, videoUrlList } from '@antseed/provider-core';
+import { VIDEO_FRAME_FIELDS, videoFrames, videoUrlList } from '@antseed/provider-core';
 
 /** The buyer-facing protocol: Antseed's queue paths and fal's request fields. */
 export const PROTOCOL: ServiceApiProtocol = 'fal-video';
@@ -223,7 +223,7 @@ interface KlingShot { prompt?: unknown; duration?: unknown }
  * A create's fields as both the checks and the task read them, read once, so the two never differ on a duration, a frame
  * or which reference alias counts.
  */
-interface RunwareCreate {
+export interface RunwareCreate {
   duration: number | undefined;
   resolution: string;
   /** Unset for `auto` or none: the video keeps the frame's or source's ratio, or gets 16:9. */
@@ -322,15 +322,29 @@ function seedanceProblem(model: RunwareVideoModel, input: Record<string, unknown
   return sourceTask === 'edit' ? videoSourceLengthProblem(references.videos[0], input.duration) : null;
 }
 
+/**
+ * A create's fields for its task once they pass every check, or why it can't be served: the task is then built from what
+ * was checked. Run before any payment.
+ */
+export function checkRunwareCreate(model: RunwareVideoModel, input: Record<string, unknown>): { create: RunwareCreate } | { problem: string } {
+  const create = readCreate(model, input);
+  const problem = createProblem(model, input, create);
+  return problem ? { problem } : { create };
+}
+
 /** Why a create can't be priced or served, or null. Run before any payment. */
 export function runwareRequestProblem(model: RunwareVideoModel, input: Record<string, unknown>): string | null {
+  const checked = checkRunwareCreate(model, input);
+  return 'problem' in checked ? checked.problem : null;
+}
+
+function createProblem(model: RunwareVideoModel, input: Record<string, unknown>, create: RunwareCreate): string | null {
   // A bare source video or audio would be billed by Runware on top of the output without a price; sources go in `video_urls`.
   const notTaken = [...VIDEO_SOURCE_FIELDS, ...(model.family === 'kling' ? SEEDANCE_ONLY_INPUTS : KLING_ONLY_INPUTS)]
     .find(field => present(input[field]));
   if (notTaken) return `${notTaken} is not supported by this service`;
   // The buyer pays for `duration`, and Runware picks its own length without one.
   if (!present(input.duration)) return 'duration is required: this service is paid by the second';
-  const create = readCreate(model, input);
   const { duration, resolution, aspectRatio, frames, references, elements } = create;
   if (duration === undefined) return 'duration must be a whole number of seconds';
   const sizes = sizesAt(model, resolution);
@@ -343,6 +357,9 @@ export function runwareRequestProblem(model: RunwareVideoModel, input: Record<st
 
   const malformed = SEEDANCE_REFERENCE_NAMES.find(field => present(input[field]) && !isUrlList(input[field]));
   if (malformed) return `${malformed} must be a list of URLs`;
+  // A frame is read only from a non-empty string, so another value would be left out of a video the buyer pays for.
+  const malformedFrame = VIDEO_FRAME_FIELDS.find(field => present(input[field]) && !(typeof input[field] === 'string' && input[field] !== ''));
+  if (malformedFrame) return `${malformedFrame} must be a URL`;
   // fal names each kind of reference two ways; only one list of a kind is sent, so a second would be dropped unseen.
   const listed = (name: string) => Array.isArray(input[name]) && (input[name] as unknown[]).length > 0;
   const doubled = Object.values(SEEDANCE_REFERENCE_FIELDS).find(names => names.filter(listed).length > 1);
@@ -432,9 +449,11 @@ function seedanceTask(model: RunwareVideoModel, input: Record<string, unknown>, 
   };
 }
 
-/** Runware's `videoInference` task for an Antseed create. Call only after `runwareRequestProblem` returned null. */
-export function runwareTask(air: string, model: RunwareVideoModel, input: Record<string, unknown>, taskUUID: string): Record<string, unknown> {
-  const create = readCreate(model, input);
+/**
+ * Runware's `videoInference` task for an Antseed create, from the fields `checkRunwareCreate` checked. Call only on a
+ * create that passed it.
+ */
+export function runwareTask(air: string, model: RunwareVideoModel, input: Record<string, unknown>, taskUUID: string, create: RunwareCreate = readCreate(model, input)): Record<string, unknown> {
   return {
     taskType: 'videoInference',
     taskUUID,

@@ -11,7 +11,7 @@ import { cachedPriceProblem, configUnitPricingProblems, problemsAdded, sellerUni
 import type { SellerProviderConfig } from '../config/types.js'
 import { ConsoleError } from '../console-error.js'
 import type { FreeTierProgramView, SellerUnitComponent, SellerAlertSettings, SellerAlertsPatch, SellerFreeTierProgramSettings, SellerSettings, SellerSettingsPatch } from '../gateway/console-api/types.js'
-import { configWritable, patchValidatedConfig, type ConfigEditCheck } from '../config/patch.js'
+import { configWritable, patchValidatedConfig, validatedEdit, type ConfigEditCheck } from '../config/patch.js'
 import { applyMergePatch, configOverridesPath, overriddenSettings, patchConfigOverrides, readConfigOverridesSync, removeConfigOverrides } from '../config/overrides.js'
 import { readDaemonState, readSellerStatus } from './reader.js'
 import { serviceKind, unitPriceOf } from './unit-price.js'
@@ -88,17 +88,7 @@ export async function patchSellerConfig(configPath: string, dataDir: string, mut
   if (!access.writable) throw new ConsoleError(409, 'config_read_only', access.reason!)
   if (access.savesTo === 'config') return patchValidatedConfig(configPath, mutate, check)
   const base = await readBaseRaw(configPath)
-  await patchConfigOverrides(dataDir, base, (raw) => {
-    const before = loadMerged(raw)
-    mutate(raw)
-    let after: AntseedConfig
-    try {
-      after = configFromObject(structuredClone(raw))
-    } catch (error) {
-      throw new ConsoleError(400, 'invalid_request', (error as Error).message.replace(/^Invalid config:\s*(- )?/i, '').replace(/\n- /g, '; '))
-    }
-    check?.(before, after)
-  })
+  await patchConfigOverrides(dataDir, base, validatedEdit(mutate, check))
 }
 
 /** Drops every setting saved from the dashboard: the config file alone applies again (at the next restart). */
@@ -273,22 +263,17 @@ function startedProvidersOf<T>(providers: Record<string, T>, startedProviders: r
 }
 
 /**
- * Applies the patch to the raw config in place and checks the whole edit (`checkSellerSettingsEdit`); only the fields it
- * names change. Returns the changed field names. A config the loader can't read is left to the callers' own refusal.
+ * A dashboard settings edit as it is saved: `mutate` applies the patch to the raw config in place (only the fields it
+ * names change), and `check` checks the whole edit (`checkSellerSettingsEdit`) on the configs read before and after.
+ * `fields()` names the changed fields once `mutate` ran.
  */
-export function applySellerSettingsPatch(raw: JsonObject, body: unknown, startedProviders: readonly string[] | null = null, sellerEnv: NodeJS.ProcessEnv | null = null): string[] {
-  const load = () => {
-    try {
-      return configFromObject(structuredClone(raw))
-    } catch {
-      return undefined
-    }
+export function sellerSettingsEdit(body: unknown, startedProviders: readonly string[] | null, sellerEnv: NodeJS.ProcessEnv | null): { mutate: (raw: JsonObject) => void; check: ConfigEditCheck; fields: () => string[] } {
+  let fields: string[] = []
+  return {
+    mutate: (raw) => { fields = applySellerSettingsChanges(raw, body) },
+    check: (before, after) => checkSellerSettingsEdit(before, after, fields, startedProviders, sellerEnv),
+    fields: () => fields,
   }
-  const before = load()
-  const fields = applySellerSettingsChanges(raw, body)
-  const after = load()
-  if (before && after) checkSellerSettingsEdit(before, after, fields, startedProviders, sellerEnv)
-  return fields
 }
 
 /** Applies the patch to the raw config in place, without the checks on the whole edit. Returns the changed field names. */
@@ -560,7 +545,6 @@ function applyFreeTierPatch(out: JsonObject, input: JsonObject, field: string): 
 
 /** Saves a settings patch (see `patchSellerConfig`); applies when the seller restarts. */
 export async function updateSellerSettings(configPath: string, dataDir: string, body: unknown, sellerEnv: NodeJS.ProcessEnv | null = null): Promise<{ settings: SellerSettings; fields: string[] }> {
-  let fields: string[] = []
   // The providers the seller starts with (its selection, from its state file), so a model stays on among them.
   const state = await readDaemonState(dataDir)
   const selected = state?.['selectedProviders']
@@ -569,9 +553,9 @@ export async function updateSellerSettings(configPath: string, dataDir: string, 
   const started = state?.['providersChosen'] === false ? null
     : Array.isArray(selected) ? selected.filter((name): name is string => typeof name === 'string')
     : pricing && typeof pricing === 'object' ? Object.keys(pricing) : null
-  await patchSellerConfig(configPath, dataDir, (raw) => { fields = applySellerSettingsChanges(raw, body) },
-    (before, after) => checkSellerSettingsEdit(before, after, fields, started, sellerEnv))
-  return { settings: await readSellerSettings(configPath, dataDir), fields }
+  const edit = sellerSettingsEdit(body, started, sellerEnv)
+  await patchSellerConfig(configPath, dataDir, edit.mutate, edit.check)
+  return { settings: await readSellerSettings(configPath, dataDir), fields: edit.fields() }
 }
 
 // ── Alerts ───────────────────────────────────────────────────────────────

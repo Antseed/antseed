@@ -1,5 +1,5 @@
 import type { ProviderRequestRefusal, SerializedHttpRequest } from '@antseed/node';
-import { nativeVideoAttributes, nativeVideoFacts, referenceVideoPriceProblem } from '@antseed/api-adapter';
+import { nativeVideoAttributes, nativeVideoFacts } from '@antseed/api-adapter';
 import { aspectRatioOf, audioOf } from './translate.js';
 
 /** A unit price as the create checks read it: what it costs and the options it applies to. */
@@ -21,15 +21,15 @@ const PRICED_OPTIONS = [
 
 /** A service's pricing as the create checks read it, worked out once from its components. */
 export interface CreatePricing {
-  /** The components but a free reference-video price: Runware always bills a reference video's seconds. */
-  paidReference: readonly PriceComponent[];
+  /** The matches of the reference-video prices above zero: Runware always bills a reference video's seconds. */
+  paidReference: readonly Partial<Record<string, string>>[];
   /** The matches of the components that price by one of the options a create must name. */
   optionMatches: readonly Partial<Record<string, string>>[];
 }
 
 export function createPricing(components: readonly PriceComponent[]): CreatePricing {
   return {
-    paidReference: components.filter(component => component.match?.reference_video !== 'true' || component.priceUsd > 0),
+    paidReference: components.filter(component => component.match?.reference_video === 'true' && component.priceUsd > 0).map(component => component.match ?? {}),
     optionMatches: components.map(component => component.match ?? {}).filter(match => PRICED_OPTIONS.some(option => match[option.key] !== undefined)),
   };
 }
@@ -42,8 +42,7 @@ export function createPricing(components: readonly PriceComponent[]): CreatePric
  * where such a component prices `auto` itself.
  */
 export function createPriceProblem(pricing: CreatePricing, request: SerializedHttpRequest, service: string, body: Record<string, unknown>): ProviderRequestRefusal | null {
-  const unpriced = referenceVideoPriceProblem(request, service, pricing.paidReference, undefined, body);
-  if (unpriced) return { statusCode: 400, code: 'unsupported_video_input', message: unpriced };
+  // What billing reads from the create, worked out once for both checks.
   let billed: Partial<Record<string, string>>;
   try {
     const facts = nativeVideoFacts(request, body);
@@ -52,6 +51,10 @@ export function createPriceProblem(pricing: CreatePricing, request: SerializedHt
   } catch (err) {
     // A field billing can't read (an audio choice that isn't true or false, say) would be refused at payment anyway.
     return { statusCode: 422, code: 'invalid_video_request', message: err instanceof Error ? err.message : String(err) };
+  }
+  // As billing matches a price: every option it names applies to the create (a surcharge for 720p doesn't cover 480p).
+  if (billed.reference_video === 'true' && !pricing.paidReference.some(match => Object.entries(match).every(([key, value]) => billed[key] === value))) {
+    return { statusCode: 400, code: 'unsupported_video_input', message: 'This service does not take reference videos at these options' };
   }
   for (const option of PRICED_OPTIONS) {
     if (option.named(body) !== undefined) continue;

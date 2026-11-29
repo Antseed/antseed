@@ -122,7 +122,16 @@ export async function configWritable(configPath: string): Promise<{ writable: bo
 export async function patchValidatedConfig<T = void>(configPath: string, mutate: (raw: JsonObject) => T, check?: ConfigEditCheck): Promise<T> {
   const access = await configWritable(configPath)
   if (!access.writable) throw new ConsoleError(409, 'config_read_only', access.reason!)
-  return patchConfigFile(configPath, (raw) => {
+  return patchConfigFile(configPath, validatedEdit(mutate, check), { backup: true })
+}
+
+/**
+ * An edit of a raw config, as both the config file and the dashboard's overrides save one: refused (409
+ * `config_invalid`) on a config the loader can't read, applied, then validated exactly as the node loads it (400 with
+ * the reason) and by `check` on the configs read before and after.
+ */
+export function validatedEdit<T>(mutate: (raw: JsonObject) => T, check?: ConfigEditCheck): (raw: JsonObject) => T {
+  return (raw) => {
     let before: AntseedConfig
     try {
       before = configFromObject(structuredClone(raw))
@@ -138,7 +147,7 @@ export async function patchValidatedConfig<T = void>(configPath: string, mutate:
     }
     check?.(before, after)
     return result
-  }, { backup: true })
+  }
 }
 
 /** A check on a whole config edit, given the config as the loader reads it before and after; it refuses by throwing. */

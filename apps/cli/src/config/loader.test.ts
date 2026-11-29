@@ -1510,6 +1510,44 @@ test('the model check reads the alias map the seller starts with: the config\'s 
   }
 });
 
+test('an edit that makes a provider read a malformed environment alias map is a problem, named without the value', async () => {
+  const { unknownUpstreamModelProblems, problemsAdded } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  // The inline alias masks the environment's map; turning its service off exposes it.
+  const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: {
+    seedance: { upstreamModel: 'bytedance:seedance@2.5', unitBillingModels: { 'fal-video': perSecond } },
+    'klingai:kling-video@3-pro': { unitBillingModels: { 'fal-video': perSecond } },
+  } } };
+  const env = { ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"secret-looking": ' };
+  const disabled = structuredClone(providers);
+  disabled.runware!.services.seedance!.enabled = false;
+  const added = problemsAdded((p) => unknownUpstreamModelProblems(p, env), providers, disabled);
+  assert.deepEqual(added, ["runware would read ANTSEED_SERVICE_ALIAS_MAP_JSON from the seller's environment, which is not a valid alias map, so the seller refuses to start; fix that variable or set each service's upstream model"]);
+  // Where the environment can't be read, nothing is claimed.
+  assert.deepEqual(problemsAdded((p) => unknownUpstreamModelProblems(p, null), providers, disabled), []);
+});
+
+test('removing the only service with an alias is checked like any other edit', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: {
+    seedance: { upstreamModel: 'bytedance:seedance@2.5', unitBillingModels: { 'fal-video': perSecond } },
+    'klingai:kling-video@3-pro': { unitBillingModels: { 'fal-video': perSecond } },
+  } } };
+  // With seedance's alias gone, the provider reads the environment's map, which here maps Kling to a stale model: a
+  // warning, since the seller's own environment may differ from this shell's.
+  const previous = process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'];
+  process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'] = JSON.stringify({ 'klingai:kling-video@3-pro': 'old-model' });
+  try {
+    const removed = structuredClone(providers);
+    delete removed.runware!.services.seedance;
+    assert.match(assertNoNewSellerServiceProblems(providers, removed).join('\n'), /runware\/klingai:kling-video@3-pro maps to old-model[^]*unless the seller's own ANTSEED_SERVICE_ALIAS_MAP_JSON maps it/);
+  } finally {
+    if (previous !== undefined) process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'] = previous;
+    else delete process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'];
+  }
+});
+
 test('an edit is refused when it leaves a service of a unit-priced plugin without pricing for its protocol', async () => {
   const { assertNoNewSellerServiceProblems, sellerUnitPricingProblems } = await import('./validation.js');
   const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };

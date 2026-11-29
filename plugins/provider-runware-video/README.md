@@ -30,9 +30,9 @@ Each service must map to one of these Runware models, or the seller refuses to s
 | `klingai:kling-video@3-standard` | 720p | auto, 16:9, 1:1, 9:16 (with a start image: auto or none) |
 | `klingai:kling-video@3-pro` | 1080p | auto, 16:9, 1:1, 9:16 (with a start image: auto or none) |
 
-Without a start image, `auto` and no ratio both make 16:9, unless the price depends on the aspect ratio at the create's other options, which then needs one named.
+With neither a start image nor a source video to edit or extend, `auto` and no ratio both make 16:9, unless the price depends on the aspect ratio at the create's other options, which then needs one named. A start image or a source video keeps its own ratio.
 
-Each seller health sweep reads the account balance with Runware's free `accountManagement` task. A create refused for lack of credit is answered `402 upstream_out_of_credit`.
+Each seller health sweep reads the account balance with Runware's free `accountManagement` task. A refused key (HTTP 401, or Runware's `invalidApiKey` code) marks the services unavailable; a bare 403, which an edge in front of Runware may answer, counts as an unclear check. A create refused for lack of credit is answered `402 upstream_out_of_credit`.
 
 ## Requests
 

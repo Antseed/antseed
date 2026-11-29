@@ -120,6 +120,13 @@ describe('runwareRequestProblem', () => {
     expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: [{ frontal_image_url: 'https://a/f.png', reference_image_urls: ['https://a/r.png'] }] })).toBeNull();
   });
 
+  it('refuses a frame field that is not a URL, which would be left out of a paid video', () => {
+    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, start_image_url: 'https://example.com/a.png', end_image_url: ['https://example.com/b.png'] })).toBe('end_image_url must be a URL');
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, image_url: '' })).toBe('image_url must be a URL');
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, start_image_url: { url: 'https://example.com/a.png' } })).toBe('start_image_url must be a URL');
+    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, start_image_url: 'https://example.com/a.png', end_image_url: null })).toBeNull();
+  });
+
   it('refuses a task or draft that is not its plain type, which would fall back to the default unseen', () => {
     expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, task: ['editing'] })).toBe('task must be reference, auto, editing or extension');
     expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, resolution: '480p', draft: 'true' })).toBe('draft must be true or false');

@@ -15,7 +15,7 @@ import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
 import { knownUpstreamModels, requiredUnitBillingProtocol } from '../plugins/registry.js';
-import { parseServiceAliasMap, parseServiceUnitBillingModelsJson, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
+import { normalizeServiceModelMap, parseServiceAliasMap, parseServiceUnitBillingModelsJson, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
 
 const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
@@ -154,30 +154,37 @@ function startingUnitPricing(providerCfg: SellerProviderConfig, envPricing: Unit
 
 const ALIAS_MAP_KEY = 'ANTSEED_SERVICE_ALIAS_MAP_JSON';
 
+/** The services' own `upstreamModel`s that differ from their id, by service id, as `seller start` passes them to the plugin. */
+export function inlineServiceAliases(services: Record<string, SellerServiceConfig> | undefined): Record<string, string> {
+  const aliases: Record<string, string> = {};
+  for (const [serviceId, service] of Object.entries(services ?? {})) {
+    if (service.upstreamModel && service.upstreamModel !== serviceId) aliases[serviceId] = service.upstreamModel;
+  }
+  return aliases;
+}
+
 /**
- * The alias map a provider's plugin starts with, as `seller start` builds it from its enabled services: their
- * `upstreamModel`s that differ from their id, which replace the environment's whole `ANTSEED_SERVICE_ALIAS_MAP_JSON`, and
- * otherwise that map. Null when it would come from an environment that can't be read (`env` null), or one the plugin
- * would refuse to read.
+ * The alias map a provider's plugin starts with, read as the plugin reads it (keys trimmed and lowercased): its enabled
+ * services' own aliases, which replace the environment's whole `ANTSEED_SERVICE_ALIAS_MAP_JSON`, and otherwise that map.
+ * `unknown` when it would come from an environment that can't be read (`env` null); `invalid` when from one whose map
+ * the plugin refuses, so it would not start.
  */
-function startingAliasMap(enabled: Record<string, SellerServiceConfig>, env: NodeJS.ProcessEnv | null): Record<string, string> | null {
-  const inline = Object.fromEntries(Object.entries(enabled)
-    .filter(([service, serviceCfg]) => serviceCfg.upstreamModel && serviceCfg.upstreamModel !== service)
-    .map(([service, serviceCfg]) => [service, serviceCfg.upstreamModel!]));
+function startingAliasMap(enabled: Record<string, SellerServiceConfig>, env: NodeJS.ProcessEnv | null): Record<string, string> | 'unknown' | 'invalid' {
+  const inline = inlineServiceAliases(enabled);
+  if (Object.keys(inline).length > 0) return normalizeServiceModelMap(inline, ALIAS_MAP_KEY) ?? {};
+  if (!env) return 'unknown';
   try {
-    // Read as the plugin reads it: keys trimmed and lowercased.
-    if (Object.keys(inline).length > 0) return parseServiceAliasMap(JSON.stringify(inline)) ?? {};
-    return env ? parseServiceAliasMap(env[ALIAS_MAP_KEY]) ?? {} : null;
+    return parseServiceAliasMap(env[ALIAS_MAP_KEY]) ?? {};
   } catch {
-    return null;
+    return 'invalid';
   }
 }
 
 /**
  * The enabled services a provider's plugin would refuse at start: mapped, through the alias map it starts with, to an
- * upstream model outside the only ones it serves (`knownModels` in the registry). A disabled service is dropped before
- * start, so it counts only once turned on. With `env` null only what the config itself decides counts: a service mapped
- * by the environment's alias map is left out.
+ * upstream model outside the only ones it serves (`knownModels` in the registry), or a provider that would read an
+ * environment alias map its plugin refuses. A disabled service is dropped before start, so it counts only once turned on.
+ * With `env` null only what the config itself decides counts: a service mapped by the environment's alias map is left out.
  */
 export function unknownUpstreamModelProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null = null): string[] {
   const problems: string[] = [];
@@ -186,7 +193,12 @@ export function unknownUpstreamModelProblems(providers: Record<string, SellerPro
     if (!known) continue;
     const enabled = Object.fromEntries(Object.entries(providerCfg.services ?? {}).filter(([, service]) => service.enabled !== false));
     const aliases = startingAliasMap(enabled, env);
-    if (!aliases) continue;
+    if (aliases === 'unknown') continue;
+    if (aliases === 'invalid') {
+      // The value itself is left out: it is the seller's environment.
+      if (Object.keys(enabled).length > 0) problems.push(`${provider} would read ${ALIAS_MAP_KEY} from the seller's environment, which is not a valid alias map, so the seller refuses to start; fix that variable or set each service's upstream model`);
+      continue;
+    }
     for (const service of Object.keys(enabled)) {
       const upstream = aliases[service.trim().toLowerCase()] ?? service;
       if (known.includes(upstream)) continue;

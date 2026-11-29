@@ -42,6 +42,8 @@ export function videoUrlList(value: unknown): string[] {
 /** fal's names for a create's first frame, in order of precedence, and its last frame. */
 const FIRST_FRAME_FIELDS = ['start_image_url', 'image_url'] as const;
 const LAST_FRAME_FIELDS = ['end_image_url'] as const;
+/** Every field `videoFrames` reads a frame from. */
+export const VIDEO_FRAME_FIELDS: readonly string[] = [...FIRST_FRAME_FIELDS, ...LAST_FRAME_FIELDS];
 
 /** A create's first and last frame images, by fal's names. */
 export function videoFrames(input: Record<string, unknown>): { first?: string; last?: string } {

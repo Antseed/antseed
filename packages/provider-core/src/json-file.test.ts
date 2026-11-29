@@ -1,0 +1,44 @@
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const sync = vi.hoisted(() => ({ fail: false, calls: 0 }));
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>();
+  return {
+    ...fs,
+    fsyncSync: (fd: number) => {
+      sync.calls += 1;
+      if (sync.fail) throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' });
+      fs.fsyncSync(fd);
+    },
+  };
+});
+
+const { readJsonRecordStrict, writeJsonFileAtomic } = await import('./json-file.js');
+
+let dir: string;
+afterEach(() => {
+  sync.fail = false;
+  sync.calls = 0;
+  if (dir) rmSync(dir, { recursive: true, force: true });
+});
+
+describe('writeJsonFileAtomic', () => {
+  it('writes the file for its owner only and syncs it and its directory before returning', () => {
+    dir = mkdtempSync(join(tmpdir(), 'json-file-'));
+    writeJsonFileAtomic(dir, 'record.json', { a: 1 });
+    expect(readJsonRecordStrict(dir, 'record.json')).toEqual({ a: 1 });
+    if (process.platform !== 'win32') expect(statSync(join(dir, 'record.json')).mode & 0o777).toBe(0o600);
+    expect(sync.calls).toBe(process.platform === 'win32' ? 1 : 2);
+  });
+
+  it('throws, and leaves the previous file in place, when the contents cannot be put on disk', () => {
+    dir = mkdtempSync(join(tmpdir(), 'json-file-'));
+    writeJsonFileAtomic(dir, 'record.json', { a: 1 });
+    sync.fail = true;
+    expect(() => writeJsonFileAtomic(dir, 'record.json', { a: 2 })).toThrow('EIO');
+    expect(JSON.parse(readFileSync(join(dir, 'record.json'), 'utf8'))).toEqual({ a: 1 });
+  });
+});

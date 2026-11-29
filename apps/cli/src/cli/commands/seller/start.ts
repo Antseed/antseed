@@ -50,7 +50,7 @@ import { loadProviderPlugin, loadProverPlugin, buildPluginConfig, getPackageVers
 import { ensurePluginsUpToDate } from '../../../plugins/drift.js'
 import { dropDisabledServices, pricedSellerServices, resolveEffectiveSellerConfig, resolveSellerFreeTier, type SellerRuntimeOverrides } from '../../../config/effective.js'
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js'
-import { inlineUnitPricing, sellerCachedPriceProblems } from '../../../config/validation.js'
+import { inlineServiceAliases, inlineUnitPricing, sellerCachedPriceProblems } from '../../../config/validation.js'
 import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antseed/ant-agent'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
@@ -416,7 +416,7 @@ export function buildSellerPluginRuntimeEnv(
   // `provider.serviceCategories` in seed.ts below. Keeping categories out of
   // the plugin env avoids dead noise in process.env.
   const servicePricing: Record<string, unknown> = {}
-  const serviceAliasMap: Record<string, string> = {}
+  const serviceAliasMap = inlineServiceAliases(providerCfg.services)
   const serviceImageEditModelMap: Record<string, string> = {}
   const serviceCapabilities: Record<string, unknown> = {}
   const serviceUnitBillingModels = inlineUnitPricing(providerCfg.services)
@@ -424,9 +424,6 @@ export function buildSellerPluginRuntimeEnv(
   for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services)) {
     if (serviceCfg.pricing) {
       servicePricing[serviceId] = serviceCfg.pricing
-    }
-    if (serviceCfg.upstreamModel && serviceCfg.upstreamModel !== serviceId) {
-      serviceAliasMap[serviceId] = serviceCfg.upstreamModel
     }
     if (serviceCfg.imageEditModel) {
       serviceImageEditModelMap[serviceId] = serviceCfg.imageEditModel
