@@ -5,8 +5,8 @@ import { isContentFreeLogging, validateServiceCapabilityFields } from '@antseed/
 import { nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem, requestService, videoSourceLengthProblem } from '@antseed/api-adapter';
 import {
   BaseProvider,
-  parseCsv,
   parseServiceCapabilitiesJson,
+  parseMaxConcurrency,
   parseRequiredUnitPricing,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
@@ -15,6 +15,7 @@ import {
   retrieveVideo,
   videoDownloadError,
   fetchVideoFile,
+  videoProviderServices,
 } from '@antseed/provider-core';
 
 export const VENICE_DEFAULT_BASE_URL = 'https://api.venice.ai';
@@ -361,11 +362,9 @@ const plugin: AntseedProviderPlugin = {
     }
     if (config['ANTSEED_SERVICE_ALIAS_MAP_JSON']) throw new Error('Venice video services must use Venice model names');
 
-    const services = parseCsv(config['ANTSEED_ALLOWED_SERVICES']);
-    if (services.length === 0) throw new Error('ANTSEED_ALLOWED_SERVICES is required');
+    const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
     const serviceUnitBillingModels = parseRequiredUnitPricing(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'], services, PROTOCOL);
-    const maxConcurrency = Number(config['ANTSEED_MAX_CONCURRENCY'] ?? 10);
-    if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('ANTSEED_MAX_CONCURRENCY must be a positive integer');
+    const maxConcurrency = parseMaxConcurrency(config);
     const maxDownloads = parseMaxVideoDownloads(config);
     const minBalanceUsd = Number(config['VENICE_VIDEO_MIN_BALANCE_USD'] ?? 0);
     if (!Number.isFinite(minBalanceUsd) || minBalanceUsd < 0) throw new Error('VENICE_VIDEO_MIN_BALANCE_USD must be a non-negative number');

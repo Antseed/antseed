@@ -43,6 +43,14 @@ const HEALTH_CHECK_TIMEOUT_MS = 15_000;
 /** Connection errors from before a request reached Runware: such a create cannot have made a task. */
 const NOT_CONNECTED_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
 
+/** A create this large spends most of its time uploading. */
+const LARGE_CREATE_BYTES = 1024 * 1024;
+/**
+ * The seller charges a delivered video after its retrieve returns. A job stays open this long after its video was
+ * sent, so a retry past the deadline can't close the payment channel while that charge runs.
+ */
+const DELIVERY_SETTLE_MS = 60_000;
+
 function neverReachedRunware(cause: unknown): boolean {
   const code = (cause as { cause?: { code?: unknown } } | undefined)?.cause?.code;
   return typeof code === 'string' && NOT_CONNECTED_CODES.has(code);
@@ -187,6 +195,10 @@ const plugin: AntseedProviderPlugin = {
         if (upstream.status >= 400 && upstream.status < 500 && upstream.status !== 401 && upstream.status !== 403 && upstream.status !== 429) {
           return json(request, upstream.status, { error: { code: 'runware_request_rejected', message: runwareErrorReason(rejection) ?? `Runware answered HTTP ${upstream.status}` } });
         }
+        // A refusal Runware answers 2xx is still a refusal, with its reason.
+        if (upstream.ok && rejection) {
+          return json(request, 400, { error: { code: 'runware_request_rejected', message: runwareErrorReason(rejection) ?? 'Runware refused the request' } });
+        }
         if (upstream.ok && !rejection && runwareData(answer).some(entry => entry.taskUUID === taskUUID)) return accepted();
         // A job Runware runs is billed to the seller, so one it may have taken without saying so is looked up and still
         // handed to the buyer. A 4xx (a refusal, a refused key, a rate limit) is a clear no.
@@ -197,7 +209,10 @@ const plugin: AntseedProviderPlugin = {
         // A timeout can't tell whether Runware got the request, so it is looked up; a connection that never opened is not.
         if (!neverReachedRunware(cause) && await runwareHasTask(taskUUID, until)) return accepted();
         if (cause instanceof Error && cause.name === 'TimeoutError') {
-          return error(request, 504, 'upstream_upload_timeout', `Sending the request to Runware timed out (${(request.body.length / 1_000_000).toFixed(1)} MB). Send media as public https URLs or smaller files`);
+          // Only a large create is slowed by its upload; a small one timed out waiting for Runware's answer.
+          return request.body.length > LARGE_CREATE_BYTES
+            ? error(request, 504, 'upstream_upload_timeout', `Sending the request to Runware timed out (${(request.body.length / 1_000_000).toFixed(1)} MB). Send media as public https URLs or smaller files`)
+            : error(request, 504, 'upstream_timeout', 'Runware did not answer the request in time');
         }
         return error(request, 502, 'runware_request_failed', 'Could not submit the request to Runware');
       } finally {
@@ -251,6 +266,7 @@ const plugin: AntseedProviderPlugin = {
         const { service } = retrieve;
         const job = parseJobRequestId(videoRoute.resourceId);
         let claimed: string | undefined;
+        let sent = false;
         try {
           return await retrieveVideo(request, callbacks, streamUpstream, 'Runware', async (signal) => {
             if (!job) return error(request, 404, 'resource_not_found', 'Video job not found');
@@ -284,13 +300,19 @@ const plugin: AntseedProviderPlugin = {
               await file.body?.cancel();
               return error(request, 502, 'video_download_unavailable', 'Runware result is not available; try again');
             }
+            sent = true;
             return new VideoFile(file);
           });
         } finally {
           if (claimed) {
-            const left = (delivering.get(claimed) ?? 1) - 1;
-            if (left > 0) delivering.set(claimed, left);
-            else delivering.delete(claimed);
+            const job = claimed;
+            const release = () => {
+              const left = (delivering.get(job) ?? 1) - 1;
+              if (left > 0) delivering.set(job, left);
+              else delivering.delete(job);
+            };
+            if (sent) setTimeout(release, DELIVERY_SETTLE_MS).unref?.();
+            else release();
           }
         }
       },

@@ -97,7 +97,7 @@ A reference video, edit or extension (anything in `video_urls` or `reference_vid
 
 ### Pricing
 
-Seedance bills by pixels per second, so a ratio larger than 16:9 at the same resolution (4:3, 21:9) costs a little more: price each resolution at its largest size. Reference audio, Kling elements (an element's video included), multi-prompt and shot type add nothing. Reference videos, edits and extensions are billed on the input video's seconds as well as the output's, at about half Runware's video-to-video rate per second each; Runware caps the input at 30 seconds (15.2 on Seedance 2.0), so add a flat `video_generations` component matched on `reference_video: "true"` for that cap, on top of the per-second price.
+Seedance bills by pixels per second, so a ratio larger than 16:9 at the same resolution (4:3, 21:9) costs a little more: price each resolution at its largest size. Reference audio, Kling elements (an element's video included), multi-prompt and shot type add nothing. Reference videos, edits and extensions are billed on the input video's seconds as well as the output's, at about half Runware's video-to-video rate per second each; Runware caps the reference videos at 30 seconds in total (15.2 on Seedance 2.0), however many there are, so add a flat `video_generations` component matched on `reference_video: "true"` for that cap, on top of the per-second price.
 
 Kling bills 1.5 times with sound. Sound is on unless the create turns it off, and a create that leaves `generate_audio` out has no `audio` billing attribute, so price Kling at the with-sound rate.
 

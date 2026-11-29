@@ -188,6 +188,15 @@ describe('runwareRequestProblem', () => {
     expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, seed: 7 }, 'u')).not.toHaveProperty('seed');
   });
 
+  it('refuses both names of one kind of reference, and malformed Kling elements, rather than drop what it would not send', () => {
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, reference_image_urls: ['https://a/1.png'], image_urls: ['https://a/2.png'] }))
+      .toBe('send reference_image_urls or image_urls, not both');
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, reference_image_urls: [], image_urls: ['https://a/2.png'] })).toBeNull();
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, reference_video_urls: ['https://a/1.mp4'], video_urls: ['https://a/2.mp4'] })).toContain('not both');
+    expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: { frontal_image_url: 'https://a/f.png' } })).toBe('elements must be a list of objects');
+    expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: ['https://a/f.png'] })).toBe('elements must be a list of objects');
+  });
+
   it('refuses option fields that are not text, rather than read an array or object as its text', () => {
     expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, shot_type: ['intelligent'] })).toBe('shot_type must be customize or intelligent');
     expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, output_format: ['mp4'] })).toBe('output_format must be mp4');
@@ -380,11 +389,13 @@ describe('create', () => {
     expect(Buffer.from(response.body).toString()).not.toContain('runware.ai');
   });
 
-  it('passes a refusal on with its reason', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'invalidDuration', message: 'Invalid value for duration.' }] }, 400)));
+  it.each([400, 200])('passes a refusal answered %i on with its reason', async (status) => {
+    const fetchMock = vi.fn(async () => runware({ data: [], errors: [{ code: 'invalidDuration', message: 'Invalid value for duration.' }] }, status));
+    vi.stubGlobal('fetch', fetchMock);
     const response = await provider().handleRequest(create());
     expect(response.statusCode).toBe(400);
     expect(parse(response.body).error).toEqual({ code: 'runware_request_rejected', message: 'Invalid value for duration.' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it('answers 502 on a rejected key, a server error, a missing acknowledgment or a network failure', async () => {
@@ -425,8 +436,11 @@ describe('create', () => {
     const answers = (createAnswer: () => Response) => vi.fn(async (_url: string, init?: RequestInit) => JSON.parse(init!.body as string)[0].taskType === 'videoInference' ? createAnswer() : knowsTask(false)(init));
     let fetchMock = answers(timedOut);
     vi.stubGlobal('fetch', fetchMock);
-    expect(parse((await withoutWaiting(provider().handleRequest(create()))).body).error.code).toBe('upstream_upload_timeout');
+    expect(parse((await withoutWaiting(provider().handleRequest(create()))).body).error.code).toBe('upstream_timeout');
     expect(fetchMock).toHaveBeenCalledTimes(4);
+    // Only a large create is told its upload was too slow.
+    const large = create({ model: SERVICE, prompt: 'x'.repeat(1_200_000), duration: 5, resolution: '720p' });
+    expect(parse((await withoutWaiting(provider().handleRequest(large))).body).error).toMatchObject({ code: 'upstream_upload_timeout', message: expect.stringContaining('1.2 MB') });
     fetchMock = answers(() => runware({ data: [] }));
     vi.stubGlobal('fetch', fetchMock);
     expect(parse((await withoutWaiting(provider().handleRequest(create()))).body).error.code).toBe('runware_request_failed');
@@ -645,7 +659,8 @@ describe('retrieve', () => {
     expect(fetchMock.mock.calls[1]![1]?.redirect).toBe('error');
   });
 
-  it('keeps a job open past its deadline while a retrieve admitted before it is still delivering the video', async () => {
+  it('keeps a job open past its deadline while a retrieve admitted before it is still delivering the video, and while its charge settles', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const acceptedAt = Date.now() - JOB_DEADLINE_MS + 60_000;
     const retrieveJob = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(TASK, acceptedAt) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
@@ -663,6 +678,9 @@ describe('retrieve', () => {
     expect(parse((await stream(p, retrieveJob())).body)).toEqual({ status: 'IN_PROGRESS' });
     finish();
     await first;
+    // The seller charges the video after the retrieve returns, so the channel stays open a while longer.
+    expect(parse((await stream(p, retrieveJob())).body)).toEqual({ status: 'IN_PROGRESS' });
+    vi.advanceTimersByTime(60_000);
     expect(parse((await stream(p, retrieveJob())).body)).toMatchObject({ status: 'FAILED' });
   });
 
