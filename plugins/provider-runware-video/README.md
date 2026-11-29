@@ -41,7 +41,11 @@ The plugin serves the `fal-video` protocol, Antseed's queue paths for video, so 
 | `POST /fal/v1/video/queue` | a `videoInference` task with `deliveryMethod: async`; returns `{model, request_id, status}`, where `request_id` is the task UUID |
 | `POST /fal/v1/video/retrieve` with `{model, request_id}` | a `getResponse` task, then the result's `videoURL` |
 
-Inline (`data:`) videos and audio are stored in the seller's Runware account first (`mediaStorage`), because Runware takes those only as a URL or a stored UUID, and deleted once the job is delivered or fails. Images can be public URLs or inline `data:image/...;base64` URLs.
+Inline (`data:`) videos and audio are stored in the seller's Runware account first (`mediaStorage`, at most three at a time across all creates), because Runware takes those only as a URL or a stored UUID. They are deleted once the job is delivered or fails, once a job is abandoned past its deadline, or right away when the create is refused. Images can be public URLs or inline `data:image/...;base64` URLs.
+
+Accepted jobs and the inputs each one stored are saved in the seller's data directory (`runware-video-jobs.json`, set through `ANTSEED_DATA_DIR`, which `antseed seller start` passes automatically), so deletes survive a restart. An input stays listed until Runware confirms it deleted (or no longer knows it), and failed deletes are retried every 10 minutes. A finished job is remembered for 24 hours.
+
+Runware answers `processing` for a task it does not know, so the plugin polls only jobs it accepted (any other `request_id` gets `404 resource_not_found`), and a job still queued or processing 60 minutes after it was accepted is reported `FAILED`, which releases its payment channel.
 
 ### Seedance fields
 
@@ -84,6 +88,7 @@ A reference video, edit or extension (anything in `video_urls` or `reference_vid
 - a Seedance 2.5 start image with an `aspect_ratio` other than `auto` (the video keeps the image's ratio), and an aspect ratio with editing or extension
 - `task: editing` with a source that is not an inline MP4 whose length in whole seconds, rounded down, is `duration`: the edit is as long as its source
 - frame images together with reference images, videos or audio, and an end image without a start image
+- more references than the model takes: Seedance 2.5 up to 30 images, 10 videos and 10 audio files; Seedance 2.0 and 2.0 Fast up to 9, 3 and 3
 
 ### Pricing
 

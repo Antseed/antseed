@@ -1,6 +1,9 @@
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider, ProviderStreamCallbacks, SerializedHttpRequest } from '@antseed/node';
-import plugin, { RUNWARE_DEFAULT_BASE_URL, RUNWARE_VIDEO_MODELS, inlineMedia, supportedParameters, runwareErrorReason, runwareRequestProblem, runwareTask } from './index.js';
+import plugin, { JOB_DEADLINE_MS, JOBS_FILE, RUNWARE_DEFAULT_BASE_URL, RUNWARE_VIDEO_MODELS, inlineMedia, supportedParameters, runwareErrorReason, runwareRequestProblem, runwareTask } from './index.js';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -21,12 +24,22 @@ const config = {
   ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [SERVICE]: pricing, [KLING]: pricing }),
 };
 const provider = (overrides: Record<string, string> = {}) => plugin.createProvider({ ...config, ...overrides }) as Provider;
+/** A data directory whose saved jobs are `jobs`, as a seller left them before a restart. */
+const dataDirWith = (jobs: Record<string, { acceptedAt: number; media: string[]; ended: boolean }> = {}) => {
+  const dir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+  writeFileSync(join(dir, JOBS_FILE), JSON.stringify(jobs));
+  return dir;
+};
+const savedJobs = (dir: string) => JSON.parse(readFileSync(join(dir, JOBS_FILE), 'utf8'));
 const json = (body: object) => Buffer.from(JSON.stringify(body));
 const request = (path: string, body: object, headers: Record<string, string> = {}): SerializedHttpRequest => ({
   requestId: 'r', method: 'POST', path, headers: { 'content-type': 'application/json', ...headers }, body: json(body),
 });
 const create = (body: object = { model: SERVICE, prompt: 'an ant', duration: 5, resolution: '720p' }) => request('/fal/v1/video/queue', body);
 const TASK = '0b8f9c3e-6a52-4c1f-9d55-2f0f6c1b7a10';
+/** A provider that accepted TASK `ageMs` ago. */
+const accepted = (ageMs = 0, overrides: Record<string, string> = {}) =>
+  provider({ ANTSEED_DATA_DIR: dataDirWith({ [TASK]: { acceptedAt: Date.now() - ageMs, media: [], ended: false } }), ...overrides });
 const retrieve = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: TASK }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
 const stream = (p: Provider, req = retrieve(), callbacks: Partial<ProviderStreamCallbacks> = {}) =>
   p.handleRequestStream!(req, { signal: new AbortController().signal, onResponseStart() {}, onResponseChunk() {}, ...callbacks });
@@ -121,6 +134,21 @@ describe('runwareRequestProblem', () => {
     expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, aspect_ratio: '4:3' })).toContain('aspect_ratio must be one of auto, 16:9, 1:1, 9:16');
     expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, aspect_ratio: 'auto' })).toBeNull();
     expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, resolution: '4K', aspect_ratio: '21:9' })).toBeNull();
+  });
+
+  it('reads sizes only from the model\'s own table, never an inherited property', () => {
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, aspect_ratio: 'constructor' })).toContain('aspect_ratio must be one of');
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, resolution: 'toString' })).toContain('resolution must be one of');
+    expect(runwareRequestProblem(SEEDANCE_2_0, { image_url: 'https://a/1.png', duration: 5, aspect_ratio: 'hasOwnProperty' })).toContain('aspect_ratio must be one of');
+    expect(() => plugin.createProvider({ ...config, ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ [SERVICE]: 'constructor' }) })).toThrow('Unsupported Runware model');
+  });
+
+  it('caps references at what each model takes, before any upload', () => {
+    const many = (n: number) => Array.from({ length: n }, (_, i) => `https://a/${i}.mp4`);
+    expect(runwareRequestProblem(SEEDANCE_2_0, { prompt: 'x', duration: 5, video_urls: many(4) })).toContain('at most 3 reference videos');
+    expect(runwareRequestProblem(SEEDANCE_2_0, { prompt: 'x', duration: 5, video_urls: many(3) })).toBeNull();
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, audio_urls: many(11) })).toContain('at most 10 reference audio');
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, image_urls: many(31) })).toContain('at most 30 reference images');
   });
 
   it('takes a ratio beside a start image only where Runware can size it', () => {
@@ -408,20 +436,20 @@ describe('retrieve', () => {
   it('polls the task by its UUID and reports it in progress', async () => {
     const fetchMock = vi.fn(async () => runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'processing', progress: 40 }] }));
     vi.stubGlobal('fetch', fetchMock);
-    const response = await stream(provider());
+    const response = await stream(accepted());
     expect(sentTasks(fetchMock)).toEqual([{ taskType: 'getResponse', taskUUID: TASK }]);
     expect(parse(response.body)).toEqual({ status: 'IN_PROGRESS' });
   });
 
   it('reports a task with no result yet as queued', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [] })));
-    expect(parse((await stream(provider())).body)).toEqual({ status: 'IN_QUEUE' });
+    expect(parse((await stream(accepted())).body)).toEqual({ status: 'IN_QUEUE' });
   });
 
   it('reports a failed task as FAILED with the reason', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'timeoutProvider', status: 'error', message: 'The external provider did not respond.', taskUUID: TASK }] })));
-    const response = await stream(provider());
+    const response = await stream(accepted());
     expect(response.statusCode).toBe(200);
     expect(parse(response.body)).toEqual({ status: 'FAILED', error: 'The external provider did not respond.' });
   });
@@ -432,14 +460,14 @@ describe('retrieve', () => {
     ['a server error', () => new Response('busy', { status: 503 })],
   ])('keeps the job open on %s', async (_name, answer) => {
     vi.stubGlobal('fetch', vi.fn(async () => answer()));
-    const response = await stream(provider());
+    const response = await stream(accepted());
     expect(response.statusCode).toBe(502);
     expect(parse(response.body).status).not.toBe('FAILED');
   });
 
   it('answers 404 for a task Runware does not know', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: TASK }] }, 400)));
-    expect((await stream(provider())).statusCode).toBe(404);
+    expect((await stream(accepted())).statusCode).toBe(404);
   });
 
   it('streams the finished video without sending the seller key to the result URL', async () => {
@@ -448,7 +476,7 @@ describe('retrieve', () => {
       : new Response(Buffer.from('mp4-bytes'), { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': '9' } }));
     vi.stubGlobal('fetch', fetchMock);
     const chunks: Uint8Array[] = [];
-    const response = await stream(provider(), retrieve(), { onResponseChunk(chunk) { if (chunk.data.length > 0) chunks.push(chunk.data); } });
+    const response = await stream(accepted(), retrieve(), { onResponseChunk(chunk) { if (chunk.data.length > 0) chunks.push(chunk.data); } });
     expect(response.statusCode).toBe(200);
     expect(Buffer.concat(chunks).toString()).toBe('mp4-bytes');
     expect(fetchMock.mock.calls[0]![1]?.headers).toMatchObject({ authorization: 'Bearer seller-secret' });
@@ -458,12 +486,98 @@ describe('retrieve', () => {
 
   it('refuses a result that is not https', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [{ taskUUID: TASK, status: 'success', videoURL: 'http://vm.example/video.mp4' }] })));
-    expect((await stream(provider())).statusCode).toBe(502);
+    expect((await stream(accepted())).statusCode).toBe(502);
   });
 
   it('requires a streaming download', async () => {
     const req = request('/fal/v1/video/retrieve', { model: SERVICE, request_id: TASK }, { 'x-antseed-service': SERVICE });
     expect((await stream(provider(), req)).statusCode).toBe(400);
+  });
+});
+
+describe('jobs across restarts and deadlines', () => {
+  it('answers 404 for a job this seller never accepted, without asking Runware', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    expect((await stream(provider())).statusCode).toBe(404);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['still processing', { data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'processing' }] }],
+    ['never queued', { data: [] }],
+  ])('ends a job %s past the deadline as FAILED', async (_name, answer) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async () => runware(answer)));
+    expect(parse((await stream(accepted(JOB_DEADLINE_MS - 60_000))).body).status).not.toBe('FAILED');
+    const late = await stream(accepted(JOB_DEADLINE_MS + 1));
+    expect(late.statusCode).toBe(200);
+    expect(parse(late.body)).toMatchObject({ status: 'FAILED', error: expect.stringContaining('60 minutes') });
+  });
+
+  it('deletes a job\'s uploaded inputs after a seller restart, once the buyer fetches the video', async () => {
+    const dir = dataDirWith();
+    let deleteTasks: { taskUUID: string; media: string }[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url !== `${RUNWARE_DEFAULT_BASE_URL}/v1`) return new Response(Buffer.from('mp4'), { status: 200, headers: { 'content-type': 'video/mp4' } });
+      const tasks = JSON.parse(init!.body as string);
+      const [task] = tasks;
+      if (task.operation === 'upload') return runware({ data: [{ operation: 'upload', mediaUUID: 'audio-uuid' }] });
+      if (task.operation === 'delete') {
+        deleteTasks = tasks;
+        return runware({ data: [{ taskType: 'mediaStorage', taskUUID: task.taskUUID, operation: 'delete', mediaUUID: task.media, status: 'deleted' }] });
+      }
+      if (task.taskType === 'getResponse') return runware({ data: [{ taskUUID: task.taskUUID, status: 'success', videoURL: 'https://vm.example/v.mp4' }] });
+      return runware({ data: [{ taskUUID: task.taskUUID }] });
+    }));
+    const created = await provider({ ANTSEED_DATA_DIR: dir }).handleRequest(create({ model: SERVICE, prompt: 'x', audio_urls: ['data:audio/mpeg;base64,AAAA'], duration: 5, resolution: '720p' }));
+    const requestId = parse(created.body).request_id;
+    expect(savedJobs(dir)[requestId]).toMatchObject({ media: ['audio-uuid'], ended: false });
+
+    const restarted = provider({ ANTSEED_DATA_DIR: dir });
+    const req = request('/fal/v1/video/retrieve', { model: SERVICE, request_id: requestId }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
+    expect((await stream(restarted, req)).statusCode).toBe(200);
+    await vi.waitFor(() => expect(savedJobs(dir)[requestId]).toMatchObject({ media: [], ended: true }));
+    expect(deleteTasks).toEqual([expect.objectContaining({ taskType: 'mediaStorage', operation: 'delete', media: 'audio-uuid' })]);
+  });
+
+  it('keeps inputs Runware did not confirm deleted, and counts unknown media as gone', async () => {
+    const dir = dataDirWith({ [TASK]: { acceptedAt: Date.now(), media: ['kept-uuid', 'gone-uuid', 'unknown-uuid'], ended: false } });
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url !== `${RUNWARE_DEFAULT_BASE_URL}/v1`) return new Response(Buffer.from('mp4'), { status: 200, headers: { 'content-type': 'video/mp4' } });
+      const tasks = JSON.parse(init!.body as string) as { taskType: string; taskUUID: string; media?: string }[];
+      if (tasks[0]!.taskType === 'getResponse') return runware({ data: [{ taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/v.mp4' }] });
+      const byMedia = Object.fromEntries(tasks.map(task => [task.media, task.taskUUID]));
+      return runware({
+        data: [{ taskType: 'mediaStorage', taskUUID: byMedia['gone-uuid'], operation: 'delete', mediaUUID: 'gone-uuid', status: 'deleted' }],
+        errors: [
+          { code: 'mediaNotFound', message: 'No media found', taskUUID: byMedia['unknown-uuid'] },
+          { code: 'serverError', message: 'Try again', taskUUID: byMedia['kept-uuid'] },
+        ],
+      }, 207);
+    }));
+    const req = request('/fal/v1/video/retrieve', { model: SERVICE, request_id: TASK }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
+    expect((await stream(provider({ ANTSEED_DATA_DIR: dir }), req)).statusCode).toBe(200);
+    await vi.waitFor(() => expect(savedJobs(dir)[TASK]).toMatchObject({ media: ['kept-uuid'], ended: true }));
+  });
+
+  it('stores at most three inputs at once', async () => {
+    let storing = 0;
+    let most = 0;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const [task] = JSON.parse(init!.body as string);
+      if (task.operation === 'upload') {
+        storing += 1; most = Math.max(most, storing);
+        await new Promise(resolve => setTimeout(resolve, 5));
+        storing -= 1;
+        return runware({ data: [{ operation: 'upload', mediaUUID: `stored-${task.media.slice(-4)}` }] });
+      }
+      return runware({ data: [{ taskUUID: task.taskUUID }] });
+    }));
+    const audio = ['AAAA', 'BBBB', 'CCCC', 'DDDD', 'EEEE', 'FFFF'].map(b64 => `data:audio/mpeg;base64,${b64}`);
+    const response = await provider().handleRequest(create({ model: SERVICE, prompt: 'x', audio_urls: audio, duration: 5, resolution: '720p' }));
+    expect(response.statusCode).toBe(200);
+    expect(most).toBe(3);
   });
 });
 

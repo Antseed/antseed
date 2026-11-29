@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- New provider plugin `runware-video` (`@antseed/provider-runware-video`): sells Runware's Seedance 2.0, Seedance 2.0 Fast, Seedance 2.5 and Kling 3.0 video models over the `fal-video` protocol with fal's request fields: resolutions up to 4K, aspect ratios, frames, reference images, videos and audio, video editing and extension, draft previews, Kling elements and multi-shot prompts, and audio. Inline videos and audio are stored for the job and deleted after it, and a free balance check stops advertising when the Runware account runs low.
+- New provider plugin `runware-video` (`@antseed/provider-runware-video`): sells Runware's Seedance 2.0, Seedance 2.0 Fast, Seedance 2.5 and Kling 3.0 video models over the `fal-video` protocol with fal's request fields: resolutions up to 4K, aspect ratios, frames, reference images, videos and audio, video editing and extension, draft previews, Kling elements and multi-shot prompts, and audio. Inline videos and audio are stored for the job and deleted after it (retried across restarts), a job Runware has not finished after 60 minutes is reported failed, and a free balance check stops advertising when the Runware account runs low.
 - Gateway: `GET /v1/models/<id>` returns one model, with its providers and prices, like the buyer does. A key limited to certain models gets `404 model_not_found` for any other model.
 
 ## 2026-11-28 — CLI 0.1.267, Node 0.2.196, Desktop 0.2.101
