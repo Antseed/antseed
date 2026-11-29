@@ -102,6 +102,26 @@ export function pluginInstallArgs(packageSpec: string, hostSpecs: readonly strin
   return ['install', '--ignore-scripts', packageSpec, ...hostSpecs]
 }
 
+/**
+ * Installs one package spec into the plugins dir with `hostSpecs` alongside.
+ * If that fails, it retries once without them: the CLI's own node version may
+ * be missing from the registry (an unpublished dev build), and a plugin
+ * installed with npm's own peer resolution beats no plugin at all.
+ */
+export async function installPluginSpec(
+  packageSpec: string,
+  hostSpecs: readonly string[],
+  timeout: number = INSTALL_TIMEOUT_MS,
+): Promise<void> {
+  const options = { cwd: getPluginsDir(), timeout }
+  try {
+    await runNpm(pluginInstallArgs(packageSpec, hostSpecs), options)
+  } catch (error) {
+    if (hostSpecs.length === 0) throw error
+    await runNpm(pluginInstallArgs(packageSpec), options)
+  }
+}
+
 export async function installPlugin(
   packageName: string,
   hostSpecs: readonly string[] = hostPeerInstallSpecs(),
@@ -110,19 +130,10 @@ export async function installPlugin(
   if (existing) return existing
   const run = (async () => {
     await ensurePluginsDir()
-    const options = { cwd: getPluginsDir(), timeout: INSTALL_TIMEOUT_MS }
     try {
-      await runNpm(pluginInstallArgs(packageName, hostSpecs), options)
+      await installPluginSpec(packageName, hostSpecs)
     } catch (error) {
-      if (hostSpecs.length === 0) throw normalizePluginInstallError(packageName, error)
-      // The CLI's own node version may be missing from the registry (an
-      // unpublished dev build); a plugin install with npm's own peer
-      // resolution beats no plugin at all.
-      try {
-        await runNpm(pluginInstallArgs(packageName), options)
-      } catch (retryError) {
-        throw normalizePluginInstallError(packageName, retryError)
-      }
+      throw normalizePluginInstallError(packageName, error)
     }
   })()
   inflightInstalls.set(packageName, run)

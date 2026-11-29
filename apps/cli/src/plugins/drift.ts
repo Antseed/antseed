@@ -40,16 +40,12 @@
  * health.
  */
 
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
 import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import chalk from 'chalk'
 import { getCliBundledVersion, HOST_PEER_PACKAGE, hostPeerInstallSpecs } from './bundled-versions.js'
-import { getPluginsDir, pluginInstallArgs } from './manager.js'
+import { getPluginsDir, installPluginSpec } from './manager.js'
 import { TRUSTED_PLUGINS } from './registry.js'
-
-const execFileAsync = promisify(execFile)
 
 /** Core packages whose drift between CLI-bundled and plugin-pinned versions matters. */
 const TRACKED_CORE_PACKAGES = [
@@ -109,25 +105,8 @@ export function getPluginPinnedCoreVersion(
   corePackage: string,
   pluginsDir: string = getPluginsDir(),
 ): string | null {
-  const pluginPkgJsonPath = resolve(
-    join(pluginsDir, 'node_modules', ...pluginPackage.split('/'), 'package.json'),
-  )
-  if (!existsSync(pluginPkgJsonPath)) return null
-
-  // Defense in depth: refuse to read outside the plugins dir even if a
-  // mischievous plugin name contains `..`. This mirrors the same check
-  // loader.ts performs before importing plugin code.
-  if (!pluginPkgJsonPath.startsWith(resolve(pluginsDir))) return null
-
-  try {
-    const raw = readFileSync(pluginPkgJsonPath, 'utf-8')
-    const parsed = JSON.parse(raw) as { dependencies?: Record<string, string> }
-    const dep = parsed.dependencies?.[corePackage]
-    if (typeof dep !== 'string' || dep.length === 0) return null
-    return dep
-  } catch {
-    return null
-  }
+  const dep = readPluginManifest(pluginPackage, pluginsDir)?.dependencies?.[corePackage]
+  return typeof dep === 'string' && dep.length > 0 ? dep : null
 }
 
 /**
@@ -160,16 +139,15 @@ export function detectPluginDrift(
   const driftedPlugins: PluginDrift[] = []
   const missingPlugins: string[] = []
 
+  const hostVersion = bundledVersions[HOST_PEER_PACKAGE]
+  let installedHost: string | null | undefined
+
   for (const plugin of pluginPackages) {
-    const pluginPkgJsonPath = resolve(
-      join(pluginsDir, 'node_modules', ...plugin.split('/'), 'package.json'),
-    )
-    if (!existsSync(pluginPkgJsonPath)) {
+    const manifest = readPluginManifest(plugin, pluginsDir)
+    if (manifest === undefined) {
       missingPlugins.push(plugin)
       continue
     }
-    // Same plugins-dir guard as getPluginPinnedCoreVersion and the loader.
-    const manifest = pluginPkgJsonPath.startsWith(resolve(pluginsDir)) ? readManifest(pluginPkgJsonPath) : null
 
     const stale: PluginDrift['staleCorePackages'] = []
     for (const corePkg of TRACKED_CORE_PACKAGES) {
@@ -181,12 +159,12 @@ export function detectPluginDrift(
         stale.push({ pkg: corePkg, pluginPinnedVersion: pluginPin, cliBundledVersion: cliVersion })
       }
     }
-    const hostVersion = bundledVersions[HOST_PEER_PACKAGE]
     const declaresHostPeer = typeof manifest?.peerDependencies?.[HOST_PEER_PACKAGE] === 'string'
     if (hostVersion && declaresHostPeer && !stale.some((entry) => entry.pkg === HOST_PEER_PACKAGE)) {
-      const installed = installedHostPeerVersion(pluginsDir)
-      if (installed !== hostVersion) {
-        stale.push({ pkg: HOST_PEER_PACKAGE, pluginPinnedVersion: installed ?? 'none', cliBundledVersion: hostVersion })
+      // The same top-level copy serves every plugin: read it once.
+      if (installedHost === undefined) installedHost = installedHostPeerVersion(pluginsDir)
+      if (installedHost !== hostVersion) {
+        stale.push({ pkg: HOST_PEER_PACKAGE, pluginPinnedVersion: installedHost ?? 'none', cliBundledVersion: hostVersion })
       }
     }
     if (stale.length > 0) {
@@ -209,6 +187,20 @@ function readManifest(pkgJsonPath: string): PluginManifest | null {
   } catch {
     return null
   }
+}
+
+/**
+ * A plugin's own `package.json` in the plugins dir: undefined when it is not
+ * installed, null when it can't be read or the name points outside the dir.
+ */
+function readPluginManifest(pluginPackage: string, pluginsDir: string): PluginManifest | null | undefined {
+  const pkgJsonPath = resolve(join(pluginsDir, 'node_modules', ...pluginPackage.split('/'), 'package.json'))
+  if (!existsSync(pkgJsonPath)) return undefined
+  // Defense in depth: refuse to read outside the plugins dir even if a
+  // mischievous plugin name contains `..`. This mirrors the same check
+  // loader.ts performs before importing plugin code.
+  if (!pkgJsonPath.startsWith(resolve(pluginsDir))) return null
+  return readManifest(pkgJsonPath)
 }
 
 /** The `@antseed/node` at the top of the plugins dir: the copy a plugin's peer import resolves to. */
@@ -247,19 +239,10 @@ export async function refreshPlugins(
   const refreshed: string[] = []
   const failed: Array<{ plugin: string; reason: string }> = []
   const hostSpecs = hostPeerInstallSpecs(hostVersion)
-  const npmInstall = (args: string[]) => execFileAsync('npm', args, { cwd: getPluginsDir(), timeout: NPM_INSTALL_TIMEOUT_MS })
 
   for (const plugin of plugins) {
-    const spec = `${plugin}@latest`
     try {
-      try {
-        await npmInstall(pluginInstallArgs(spec, hostSpecs))
-      } catch (err) {
-        if (hostSpecs.length === 0) throw err
-        // Like installPlugin: the CLI's node version may not be on npm (an
-        // unpublished dev build), so fall back to npm's own peer resolution.
-        await npmInstall(pluginInstallArgs(spec))
-      }
+      await installPluginSpec(`${plugin}@latest`, hostSpecs, NPM_INSTALL_TIMEOUT_MS)
       refreshed.push(plugin)
     } catch (err) {
       const reason = err instanceof Error
@@ -329,7 +312,7 @@ export async function ensurePluginsUpToDate(
 
   const bundledVersions = opts.bundledVersions ?? computeBundledVersions()
   const report = detectPluginDrift(eligible, opts.pluginsDir ?? getPluginsDir(), bundledVersions)
-  const hostVersion = bundledVersions[HOST_PEER_PACKAGE] ?? null
+  const hostVersion = bundledVersions[HOST_PEER_PACKAGE]
 
   if (report.driftedPlugins.length === 0) {
     // Quiet on the happy path — the existing "Package versions:" log line
