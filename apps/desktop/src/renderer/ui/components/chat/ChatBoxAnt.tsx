@@ -52,42 +52,28 @@ export function happyChange(prev: HappyWatch, next: HappyWatch, thinksUntilDone:
 }
 
 /**
- * The face for what the chat is doing. With `thinksUntilDone` a request in
- * flight comes before the last reply's happy face, so the next turn shows
- * its thinking at once. The main chat's order is unchanged.
+ * The face for what the chat is doing. With `thinksUntilDone` the ant is the
+ * only sign of work, so a request in flight comes first: before the last
+ * reply's happy face (the next turn shows its thinking at once) and before a
+ * warning that doesn't stop it. A request that fails ends, so its worried face
+ * still shows. The main chat's order is unchanged.
  */
-export function pickFace({ oops, happy, sending, waiting, routing, typing, thinksUntilDone }: {
+export function pickFace({ oops, happy, sending, answering, routing, typing, thinksUntilDone }: {
   oops: boolean;
   happy: boolean;
   sending: boolean;
-  /** Sending, before the reply starts. */
-  waiting: boolean;
+  answering: boolean;
   routing: boolean;
   typing: boolean;
   thinksUntilDone: boolean;
 }): AntFace {
-  if (oops) return 'oops';
+  const waiting = sending && !answering;
   const workComesFirst = thinksUntilDone && sending;
+  if (oops && !workComesFirst) return 'oops';
   if (happy && !workComesFirst) return 'happy';
   if (waiting || workComesFirst) return waiting && routing ? 'route' : 'think';
   if (typing) return 'listen';
   return 'idle';
-}
-
-/**
- * The one quiet line Studio's chat shows under its messages while the
- * request runs and something (a warning, an open menu) covers the ant at
- * work, or null when it isn't needed. An approval card already says what
- * the agent waits on, so it needs no line.
- */
-export function coveredAntLine({ working, antHidden, awaitingApproval, phaseLabel }: {
-  working: boolean;
-  antHidden: boolean;
-  awaitingApproval: boolean;
-  phaseLabel: string | null;
-}): string | null {
-  if (!working || !antHidden || awaitingApproval) return null;
-  return `${phaseLabel ?? 'Thinking'}...`;
 }
 
 /**
@@ -165,7 +151,7 @@ export function ChatBoxAnt({
     return () => window.clearTimeout(timer);
   }, [error]);
 
-  const face = pickFace({ oops, happy, sending, waiting, routing, typing, thinksUntilDone });
+  const face = pickFace({ oops, happy, sending, answering, routing, typing, thinksUntilDone });
 
   const who = privateMode ? 'The Antseed ant, in sunglasses,' : 'The Antseed ant';
   const thinking = face === 'think' || face === 'route';

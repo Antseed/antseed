@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createInitialUiState } from '../../../core/state';
-import { initStore } from '../../../core/store';
+import { getUiStateRef, initStore } from '../../../core/store';
 import walkingAntStyles from '../chat/WalkingAnt.module.scss';
 import { ChatView } from './ChatView';
 import chatViewStyles from './ChatView.module.scss';
@@ -44,6 +44,43 @@ it('says the Studio agent is still at work in one quiet line when a warning cove
   const markup = renderToStaticMarkup(<ChatView embedded />);
   expect(markup).toContain(`<p class="${chatViewStyles.chatCoveredWorkLine}" aria-hidden="true">Thinking...</p>`);
   expect(markup).not.toContain(`class="${walkingAntStyles.container}"`);
+});
+
+it('names the real step in that line', () => {
+  draft.attachmentWarning = 'This model cannot read images.';
+  getUiStateRef().chatThinkingPhase = 'Co-signing request cost';
+  const markup = renderToStaticMarkup(<ChatView embedded />);
+  expect(markup).toContain(`<p class="${chatViewStyles.chatCoveredWorkLine}" aria-hidden="true">Co-signing request cost...</p>`);
+});
+
+it('adds no line while an approval card says what the agent waits on', () => {
+  draft.attachmentWarning = 'This model cannot read images.';
+  getUiStateRef().chatToolApprovalRequests = [{
+    id: 'approval-1',
+    conversationId: 'conversation-1',
+    toolCallId: 'tool-1',
+    toolName: 'bash',
+    permissionKey: 'bash',
+    permissionLabel: 'Run commands',
+    input: { command: 'ls' },
+    workspacePath: '/workspace',
+    modelId: null,
+    modelName: null,
+    title: 'Run a command?',
+    description: 'The agent wants to list the files.',
+    subject: 'ls',
+    alwaysAllowLabel: 'Always allow',
+    canAlwaysAllow: false,
+  }];
+  const markup = renderToStaticMarkup(<ChatView embedded />);
+  expect(markup).not.toContain(`class="${chatViewStyles.chatCoveredWorkLine}"`);
+});
+
+it('adds no line in the main chat, which keeps its walking ant', () => {
+  draft.attachmentWarning = 'This model cannot read images.';
+  const markup = renderToStaticMarkup(<ChatView />);
+  expect(markup).not.toContain(`class="${chatViewStyles.chatCoveredWorkLine}"`);
+  expect(markup).toContain(`class="${walkingAntStyles.container}"`);
 });
 
 it('keeps the walking ant in the main chat', () => {

@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInitialUiState } from '../../core/state';
+import type { DesktopBridge } from '../../types/bridge';
 import { initChatModule } from './controller';
 
 type Handler = (data: never) => void;
+type SendStream = NonNullable<DesktopBridge['chatAiSendStream']>;
 type Conv = { id: string; title: string; service: string; messages: unknown[]; createdAt: number; updatedAt: number; usage: { inputTokens: number; outputTokens: number }; workspacePath?: string };
 
 const tick = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -425,9 +427,7 @@ describe('chat controller', () => {
   it('counts a reply that finishes in the open chat, and not one that is stopped', async () => {
     const first = deferred<{ ok: boolean }>();
     const second = deferred<{ ok: boolean }>();
-    const chatAiSendStream = vi.fn(
-      (_convId: string, _content: string, _modelId: string, _attachments: unknown, _mode: unknown, _options?: { sendId?: number }) => second.promise,
-    ).mockImplementationOnce(() => first.promise);
+    const chatAiSendStream = vi.fn<SendStream>(() => second.promise).mockImplementationOnce(() => first.promise);
     const sendId = (index: number) => chatAiSendStream.mock.calls[index]?.[5]?.sendId;
     const { api, uiState, emit, emitTextReply } = setup(undefined, { chatAiSendStream, chatAiAbort: async () => undefined });
     await api.refreshChatConversations();
@@ -456,9 +456,7 @@ describe('chat controller', () => {
 
   it('keeps a reply cut off by a dropped connection, without counting it as finished', async () => {
     const answer = deferred<{ ok: boolean }>();
-    const chatAiSendStream = vi.fn(
-      (_convId: string, _content: string, _modelId: string, _attachments: unknown, _mode: unknown, _options?: { sendId?: number }) => answer.promise,
-    );
+    const chatAiSendStream = vi.fn<SendStream>(() => answer.promise);
     const { api, uiState, emit, emitTextReply } = setup(undefined, { chatAiSendStream });
     await api.refreshChatConversations();
     await api.openConversation('conv-a');
@@ -472,6 +470,26 @@ describe('chat controller', () => {
     answer.resolve({ ok: true });
     await waitFor(() => !uiState.chatSending);
     expect(JSON.stringify(uiState.chatMessages[uiState.chatMessages.length - 1])).toContain('Partial answer');
+    expect(uiState.chatReplyCompletionVersion).toBe(0);
+  });
+
+  it('keeps a reply with only reasoning, without counting it as a finished answer', async () => {
+    const answer = deferred<{ ok: boolean }>();
+    const chatAiSendStream = vi.fn<SendStream>(() => answer.promise);
+    const { api, uiState, emit } = setup(undefined, { chatAiSendStream });
+    await api.refreshChatConversations();
+    await api.openConversation('conv-a');
+    api.sendMessage('hello');
+    await waitFor(() => chatAiSendStream.mock.calls.length === 1);
+    const sendId = chatAiSendStream.mock.calls[0]?.[5]?.sendId;
+    // The model ran out of room while still reasoning: the stream ends without an answer.
+    emit('start', { conversationId: 'conv-a', turn: 0 });
+    emit('blockStart', { conversationId: 'conv-a', index: 0, blockType: 'thinking' });
+    emit('delta', { conversationId: 'conv-a', index: 0, blockType: 'thinking', text: 'Weighing the options' });
+    emit('done', { conversationId: 'conv-a', sendId });
+    answer.resolve({ ok: true });
+    await waitFor(() => !uiState.chatSending);
+    expect(JSON.stringify(uiState.chatMessages[uiState.chatMessages.length - 1])).toContain('Weighing the options');
     expect(uiState.chatReplyCompletionVersion).toBe(0);
   });
 

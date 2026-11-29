@@ -28,7 +28,7 @@ import { ImageGenerationPlaceholder } from '../chat/ImageGenerationPlaceholder';
 import { ToolApprovalCard } from '../chat/ToolApprovalCard';
 import { FundingStatusNotice } from './FundingStatusNotice';
 import { useFundingStatus } from '../../hooks/useFundingStatus';
-import { ChatBoxAnt, coveredAntLine } from '../chat/ChatBoxAnt';
+import { ChatBoxAnt } from '../chat/ChatBoxAnt';
 import { ChatNote } from '../chat/ChatNote';
 import { ChatModelDropdown } from '../chat/ChatModelDropdown';
 import { ChatSellerPicker } from '../chat/ChatSellerPicker';
@@ -941,15 +941,13 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     activeConversationIsSending
   );
   const imageRequestInProgress = showThinkingIndicator && isImageRequestPhase(snap.chatThinkingPhase);
-  const boxAntHidden = Boolean(activeToolApprovalRequest) || Boolean(attachmentWarning) || modelMenuOpen || sellerMenuOpen;
-  // Studio's ant is its sign of work: while something covers it, one line under the messages says so.
-  const coveredWorkLine = embedded
-    ? coveredAntLine({
-      working: showThinkingIndicator,
-      antHidden: boxAntHidden,
-      awaitingApproval: Boolean(activeToolApprovalRequest),
-      phaseLabel: snap.chatThinkingPhase,
-    })
+  const obscuredByComposer = Boolean(attachmentWarning) || modelMenuOpen || sellerMenuOpen;
+  const boxAntHidden = Boolean(activeToolApprovalRequest) || obscuredByComposer;
+  // Studio's ant is its sign of work: while the draft's warning or a menu
+  // covers it, one line under the messages says so. An approval card already
+  // says what the agent waits on.
+  const coveredWorkLine = embedded && showThinkingIndicator && obscuredByComposer && !activeToolApprovalRequest
+    ? `${snap.chatThinkingPhase ?? 'Thinking'}...`
     : null;
   const chatComposerDisabled = noModelAvailable;
   const chatSendDisabled = chatComposerDisabled

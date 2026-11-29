@@ -771,6 +771,15 @@ export function initChatModule({
     scheduleStreamingMessageFlush(convId);
   }
 
+  /** Whether a reply holds something for the user beyond the model's reasoning. */
+  function hasAnswerContent(message: ChatMessage): boolean {
+    if (typeof message.content === 'string') return message.content.trim().length > 0;
+    if (!Array.isArray(message.content)) return false;
+    return (message.content as ContentBlock[]).some((block) => (
+      block.type === 'text' ? Boolean(block.text?.trim()) : block.type !== 'thinking'
+    ));
+  }
+
   function materializeStreamingMessage(message: ChatMessage | null): ChatMessage | null {
     if (!message) return null;
     const cloned = cloneChatMessage(message);
@@ -2140,8 +2149,8 @@ export function initChatModule({
       if (data.conversationId === uiState.chatActiveConversation) {
         if (finalized) {
           commitAssistantMessage(finalized);
-          // A cut-off reply is kept, but it is not a finished one.
-          if (!data.cutOff) uiState.chatReplyCompletionVersion += 1;
+          // A cut-off reply, or one with only reasoning, is kept but is not a finished answer.
+          if (!data.cutOff && hasAnswerContent(finalized)) uiState.chatReplyCompletionVersion += 1;
         }
         setConversationStreamingMessage(data.conversationId, null);
         if (shouldClearSending) setConversationSending(data.conversationId, false);
