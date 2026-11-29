@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider, ProviderStreamCallbacks, SerializedHttpRequest } from '@antseed/node';
-import plugin, { JOB_DEADLINE_MS, JOBS_FILE, RUNWARE_DEFAULT_BASE_URL, RUNWARE_VIDEO_MODELS, inlineMedia, supportedParameters, runwareErrorReason, runwareRequestProblem, runwareTask } from './index.js';
+import { jobsFileName, runwareAccountId } from './jobs.js';
+import plugin, { JOB_DEADLINE_MS, RUNWARE_DEFAULT_BASE_URL, RUNWARE_VIDEO_MODELS, inlineMedia, supportedParameters, runwareErrorReason, runwareRequestProblem, runwareTask } from './index.js';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -24,6 +25,8 @@ const config = {
   ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [SERVICE]: pricing, [KLING]: pricing }),
 };
 const provider = (overrides: Record<string, string> = {}) => plugin.createProvider({ ...config, ...overrides }) as Provider;
+/** The ledger file of the test key's Runware account. */
+const JOBS_FILE = jobsFileName(runwareAccountId(RUNWARE_DEFAULT_BASE_URL, 'seller-secret'));
 /** A data directory whose saved jobs are `jobs`, as a seller left them before a restart. */
 const dataDirWith = (jobs: Record<string, { acceptedAt: number; media: string[]; ended: boolean }> = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'runware-video-'));
@@ -133,7 +136,9 @@ describe('runwareRequestProblem', () => {
     expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, resolution: '1080p' })).toContain('resolution must be one of 720p');
     expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, aspect_ratio: '4:3' })).toContain('aspect_ratio must be one of auto, 16:9, 1:1, 9:16');
     expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, aspect_ratio: 'auto' })).toBeNull();
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, resolution: '4K', aspect_ratio: '21:9' })).toBeNull();
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, resolution: '4k', aspect_ratio: '21:9' })).toBeNull();
+    // Billing prices the resolution as spelled, so only the model's own spelling is taken.
+    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, resolution: '4K' })).toContain('resolution must be one of 480p, 720p, 1080p, 4k');
   });
 
   it('reads sizes only from the model\'s own table, never an inherited property', () => {
@@ -415,6 +420,15 @@ describe('create', () => {
     expect((await provider().handleRequest(create())).statusCode).toBe(502);
   });
 
+  it('needs a resolution, spelled as priced, when the service is priced by resolution', () => {
+    const p = provider();
+    expect(p.checkRequest?.(create({ model: SERVICE, prompt: 'x', duration: 5 }))).toMatchObject({ statusCode: 422, message: expect.stringContaining('resolution is required') });
+    expect(p.checkRequest?.(create({ model: SERVICE, prompt: 'x', duration: 5, resolution: '720P' }))).toMatchObject({ statusCode: 422, message: expect.stringContaining('resolution must be one of') });
+    // A flat price needs none: the model renders its default resolution.
+    const flat = provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [SERVICE]: pricing, [KLING]: { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.15 }] } } }) });
+    expect(flat.checkRequest?.(create({ model: KLING, prompt: 'x', duration: 5 }))).toBeNull();
+  });
+
   it('refuses before payment and without calling upstream', async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
@@ -465,9 +479,24 @@ describe('retrieve', () => {
     expect(parse(response.body).status).not.toBe('FAILED');
   });
 
-  it('answers 404 for a task Runware does not know', async () => {
+  it('ends an accepted job Runware no longer knows as FAILED, so its payment channel is released', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: TASK }] }, 400)));
-    expect((await stream(accepted())).statusCode).toBe(404);
+    const response = await stream(accepted());
+    expect(response.statusCode).toBe(200);
+    expect(parse(response.body)).toEqual({ status: 'FAILED', error: 'Runware no longer has this job' });
+  });
+
+  it('keeps an expired job open on an unreadable answer, and delivers it on the next good one', async () => {
+    const p = accepted(JOB_DEADLINE_MS + 1);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<html>busy</html>', { status: 200 })));
+    const unreadable = await stream(p);
+    expect(unreadable.statusCode).toBe(502);
+    expect(parse(unreadable.body).status).not.toBe('FAILED');
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/v.mp4' }] })
+      : new Response(Buffer.from('mp4'), { status: 200, headers: { 'content-type': 'video/mp4' } })));
+    expect((await stream(p)).statusCode).toBe(200);
   });
 
   it('streams the finished video without sending the seller key to the result URL', async () => {

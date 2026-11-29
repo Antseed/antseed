@@ -1,6 +1,6 @@
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, UpstreamAccountStatus } from '@antseed/node';
-import { MAX_SERVICE_NAME_LENGTH, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, isContentFreeLogging } from '@antseed/node';
-import { nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter';
+import { MAX_SERVICE_NAME_LENGTH, isContentFreeLogging } from '@antseed/node';
+import { nativeVideoRoute, parseJsonObject, requestService, videoDurationSeconds } from '@antseed/api-adapter';
 import {
   parseCsv,
   parseServiceAliasMap,
@@ -10,10 +10,10 @@ import {
   createVideoResponseStreamer,
   firstVideoField,
   parseMaxVideoDownloads,
-  videoDurationSeconds,
   readVideoJson as readJson,
+  retrieveVideo,
+  VideoFile,
   videoDownloadError as error,
-  videoDownloadSignal,
   videoJsonResponse as json,
   videoSubmitTimeoutMs,
 } from '@antseed/provider-core';
@@ -65,7 +65,7 @@ export function alibabaTaskBody(model: string, input: Record<string, unknown>): 
     ...(lastFrame ? [{ type: 'last_frame', url: lastFrame }] : []),
     ...references.map(url => ({ type: 'reference_image', url })),
   ];
-  const duration = videoDurationSeconds(input.duration);
+  const duration = videoDurationSeconds(input.duration) ?? undefined;
   return {
     model,
     input: {
@@ -221,14 +221,9 @@ const plugin: AntseedProviderPlugin = {
         const { videoRoute, service } = route(request);
         if (videoRoute?.action !== 'retrieve') return handleRequest(request);
         if (!service || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or request_id');
-        if (request.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || !callbacks.signal) {
-          return error(request, 400, 'unsupported_video_download', 'A streaming video download is required');
-        }
-
-        const download = videoDownloadSignal(callbacks.signal);
-        let streaming = false;
-        try {
-          const response = await fetch(`${baseUrl}${TASKS_PATH}/${videoRoute.resourceId}`, { headers: { authorization }, redirect: 'error', signal: download.signal });
+        const taskId = videoRoute.resourceId;
+        return retrieveVideo(request, callbacks, streamUpstream, 'Model Studio', async (signal) => {
+          const response = await fetch(`${baseUrl}${TASKS_PATH}/${taskId}`, { headers: { authorization }, redirect: 'error', signal });
           const task = await readJson(response);
           // A temporary error must not end the job: FAILED releases its payment channel.
           if (!response.ok) {
@@ -249,7 +244,7 @@ const plugin: AntseedProviderPlugin = {
               // FAILED lets the seller release the job's one-off payment channel at once.
               const reason = alibabaErrorReason(output as Record<string, unknown>) ?? `Model Studio reports the job ${output.task_status}`;
               // A moderation reason can describe the buyer's prompt or media.
-              console.warn(`[alibaba-video] ${service} job ${videoRoute.resourceId} failed${isContentFreeLogging() ? '' : `: ${reason}`}`);
+              console.warn(`[alibaba-video] ${service} job ${taskId} failed${isContentFreeLogging() ? '' : `: ${reason}`}`);
               return json(request, 200, { status: 'FAILED', error: reason });
             }
             case 'SUCCEEDED':
@@ -261,15 +256,8 @@ const plugin: AntseedProviderPlugin = {
             return error(request, 502, 'video_download_unavailable', 'Model Studio result has no video');
           }
           // Result URLs are signed; never send the seller key to them.
-          const file = await fetch(output.video_url, { headers: { 'accept-encoding': 'identity' }, signal: download.signal });
-          streaming = true;
-          return await streamUpstream(request, file, callbacks, download);
-        } catch (cause) {
-          if (streaming) throw cause;
-          return error(request, download.signal.aborted ? 504 : 502, 'video_download_failed', 'Could not retrieve video from Model Studio');
-        } finally {
-          download.done();
-        }
+          return new VideoFile(await fetch(output.video_url, { headers: { 'accept-encoding': 'identity' }, signal }));
+        });
       },
     };
   },

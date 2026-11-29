@@ -56,6 +56,36 @@ export function setupCachedPriceProblem(cached: number, input: number): string |
     : null;
 }
 
+/** Plugins that refuse to start without unit pricing for every service, and the protocol that pricing must cover. */
+const UNIT_PRICED_PLUGINS: Readonly<Record<string, string>> = {
+  'fal-video': 'fal-video',
+  'alibaba-video': 'fal-video',
+  'runware-video': 'fal-video',
+  'venice-video': 'venice-video',
+  'fal-image': 'openai-images',
+};
+
+/**
+ * The unit pricing a service needs for its plugin, parsed from the wizard's answer, or why the answer can't be used.
+ * A plugin that refuses to start without pricing gets no blank answer; others may leave it out.
+ */
+export function setupUnitBillingAnswer(
+  pluginName: string,
+  answer: string,
+): { models?: NonNullable<SellerServiceConfig['unitBillingModels']>; problem?: string } {
+  const protocol = UNIT_PRICED_PLUGINS[pluginName];
+  const text = answer.trim();
+  if (!text) return protocol ? { problem: `${pluginName} needs unit pricing for the ${protocol} protocol` } : {};
+  let models: NonNullable<SellerServiceConfig['unitBillingModels']>;
+  try {
+    models = parseServiceUnitBillingModelsInput(text);
+  } catch (err) {
+    return { problem: (err as Error).message };
+  }
+  if (protocol && !models[protocol as keyof typeof models]) return { problem: `${pluginName} needs unit pricing for the ${protocol} protocol` };
+  return { models };
+}
+
 const SETUP_PRICING_NOTE = [
   'Prices are in USD per 1M tokens.',
   'Cached input is the price of prompt tokens your upstream serves from its cache. Set it when your upstream',
@@ -252,7 +282,19 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
           const categoriesStr = await rl.question('Categories (comma-separated, e.g., chat,coding): ');
           const serviceKind = isImageModelId(upstreamInput.trim() || serviceId) ? 'image' : 'text';
           const capabilities = await promptServiceCapabilities(rl, serviceKind);
-          const unitBillingModelsStr = await rl.question('Unit billing models JSON by protocol (optional): ');
+          const unitPriced = UNIT_PRICED_PLUGINS[pluginName];
+          let unitBillingModels: SellerServiceConfig['unitBillingModels'];
+          for (;;) {
+            const answer = setupUnitBillingAnswer(pluginName, await rl.question(unitPriced
+              ? `Unit billing models JSON by protocol (required, with a ${unitPriced} model): `
+              : 'Unit billing models JSON by protocol (optional): '));
+            if (answer.problem) {
+              console.log(chalk.yellow(`  ${answer.problem}`));
+              continue;
+            }
+            unitBillingModels = answer.models;
+            break;
+          }
 
           const service: SellerServiceConfig = {};
           const upstreamModel = upstreamInput.trim();
@@ -275,8 +317,8 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
           if (capabilities) {
             service.capabilities = capabilities;
           }
-          if (unitBillingModelsStr.trim()) {
-            service.unitBillingModels = parseServiceUnitBillingModelsInput(unitBillingModelsStr.trim());
+          if (unitBillingModels) {
+            service.unitBillingModels = unitBillingModels;
           }
 
           services[serviceId] = service;

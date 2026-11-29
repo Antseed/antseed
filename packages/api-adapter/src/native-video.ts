@@ -204,7 +204,7 @@ export function nativeVideoFacts(request: SerializedHttpRequest, parsedBody?: Re
   if (route.action === 'retrieve') return { protocol: route.protocol, action: route.action };
   const body = parsedBody === undefined ? parseJsonObject(request.body) : parsedBody;
   if (!body) throw new Error('Video submission requires a JSON object');
-  const duration = route.protocol === 'fal-video' ? falDuration(body.duration) : veniceDuration(body.duration);
+  const duration = route.protocol === 'fal-video' ? videoDurationSeconds(body.duration) : veniceDuration(body.duration);
   if (duration === null) throw new Error('Video duration must be a positive integer');
   // Billing reads only these plain types and prices any other value as absent, which a looser upstream might not.
   for (const name of ['audio', 'generate_audio']) {
@@ -246,8 +246,11 @@ function veniceDuration(value: unknown): number | undefined | null {
   return positiveInteger(typeof value === 'string' ? value.replace(/s$/, '') : value);
 }
 
-/** fal models take seconds as a number, `"5"` or `"5s"`. */
-function falDuration(value: unknown): number | undefined | null {
+/**
+ * A fal-style create's `duration` in whole seconds: fal models take a number, `"5"` or `"5s"`.
+ * Undefined when absent, null when it is not a positive whole number. Billing prices this value.
+ */
+export function videoDurationSeconds(value: unknown): number | undefined | null {
   return positiveInteger(typeof value === 'string' ? value.trim().replace(/s$/, '') : value);
 }
 
@@ -291,6 +294,5 @@ export function audioSourceLengthProblem(audioUrl: unknown, duration: unknown): 
 function sourceLengthProblem(seconds: number | null, duration: unknown, notMeasurable: string): string | null {
   if (seconds === null) return notMeasurable;
   const expected = Math.max(seconds, 1);
-  const declared = typeof duration === 'string' ? Number(duration.trim().replace(/s$/, '')) : duration;
-  return declared === expected ? null : `duration must be the source length in whole seconds, rounded down: ${expected}`;
+  return videoDurationSeconds(duration) === expected ? null : `duration must be the source length in whole seconds, rounded down: ${expected}`;
 }

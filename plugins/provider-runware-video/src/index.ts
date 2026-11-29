@@ -1,15 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, UpstreamAccountStatus } from '@antseed/node';
-import { MAX_SERVICE_NAME_LENGTH, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, isContentFreeLogging } from '@antseed/node';
-import {
-  REFERENCE_VIDEO_FIELDS as REFERENCE_VIDEO_FIELDS_BY_PROTOCOL,
-  VIDEO_SOURCE_FIELDS,
-  nativeVideoRoute,
-  parseJsonObject,
-  referenceVideoPriceProblem,
-  requestService,
-  videoSourceLengthProblem,
-} from '@antseed/api-adapter';
+import { MAX_SERVICE_NAME_LENGTH, isContentFreeLogging } from '@antseed/node';
+import { nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem, requestService } from '@antseed/api-adapter';
 import {
   buildServiceApiProtocols,
   parseCsv,
@@ -17,391 +9,30 @@ import {
   parseServiceCapabilitiesJson,
   parseServiceUnitBillingModelsJson,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
+  ConcurrencyLimiter,
   createVideoResponseStreamer,
-  firstVideoField as firstString,
   parseMaxVideoDownloads,
-  videoDurationSeconds as durationSeconds,
   readVideoJson as readJson,
+  retrieveVideo,
+  VideoFile,
   videoDownloadError as error,
-  videoDownloadSignal,
   videoJsonResponse as json,
   videoSubmitTimeoutMs,
 } from '@antseed/provider-core';
-import { JOB_DEADLINE_MS, RunwareJobs } from './jobs.js';
+import { JOB_DEADLINE_MS, RunwareJobs, runwareAccountId } from './jobs.js';
+import { PROTOCOL, RUNWARE_VIDEO_MODELS, inlineMedia, runwareRequestProblem, runwareTask, supportedParameters, type RunwareVideoModel } from './translate.js';
 
-export { JOB_DEADLINE_MS, JOBS_FILE } from './jobs.js';
+export { JOB_DEADLINE_MS, jobsFileName } from './jobs.js';
+export { RUNWARE_VIDEO_MODELS, inlineMedia, runwareRequestProblem, runwareTask, supportedParameters } from './translate.js';
 
 export const RUNWARE_DEFAULT_BASE_URL = 'https://api.runware.ai';
 
-/**
- * Antseed's queue paths and request shape for video, which buyers already speak.
- * The seller translates them to Runware's task API.
- */
-const PROTOCOL = 'fal-video';
 const API_PATH = '/v1';
 const HEALTH_CHECK_TIMEOUT_MS = 15_000;
 /** Inline inputs stored in Runware at once, across all creates. */
 const MAX_PARALLEL_UPLOADS = 3;
 /** How often stored inputs of ended or abandoned jobs are deleted again after a failed delete. */
 const SWEEP_INTERVAL_MS = 10 * 60_000;
-
-/** Width and height by resolution, then aspect ratio, as each model's schema lists them. */
-type Dimensions = Readonly<Record<string, Readonly<Record<string, readonly [number, number]>>>>;
-
-interface RunwareVideoModel {
-  /** Request shape: Seedance takes `resolution` and `settings`; Kling takes only sizes and `providerSettings.klingai`. */
-  family: 'seedance' | 'kling';
-  dimensions: Dimensions;
-  /** Resolution Runware renders when a create names none. */
-  defaultResolution: string;
-  /** Whether a size can go beside frame images (Seedance 2.0). Otherwise the video keeps the image's ratio. */
-  sizeWithFrames?: boolean;
-  /** Seedance 2.5 only: draft previews, `seed`, and editing or extending a source video. */
-  seedance25?: boolean;
-  /** Seedance: the most reference images, videos and audio Runware takes in one create. */
-  maxReferences?: { images: number; videos: number; audios: number };
-}
-
-const SEEDANCE_720P = { '16:9': [1280, 720], '4:3': [1112, 834], '1:1': [960, 960], '3:4': [834, 1112], '9:16': [720, 1280], '21:9': [1470, 630] } as const;
-const SEEDANCE_1080P = { '16:9': [1920, 1080], '4:3': [1664, 1248], '1:1': [1440, 1440], '3:4': [1248, 1664], '9:16': [1080, 1920], '21:9': [2206, 946] } as const;
-const SEEDANCE_2_0_480P = { '16:9': [864, 496], '4:3': [752, 560], '1:1': [640, 640], '3:4': [560, 752], '9:16': [496, 864], '21:9': [992, 432] } as const;
-
-/**
- * The Runware models this plugin can price and translate, by AIR. A model's
- * request shape and sizes differ by family, so an unlisted model is refused
- * at start instead of being sent a shape it may misread.
- */
-export const RUNWARE_VIDEO_MODELS: Readonly<Record<string, RunwareVideoModel>> = {
-  'bytedance:seedance@2.5': {
-    family: 'seedance',
-    defaultResolution: '720p',
-    seedance25: true,
-    maxReferences: { images: 30, videos: 10, audios: 10 },
-    dimensions: {
-      '480p': { '16:9': [854, 480], '4:3': [752, 560], '1:1': [640, 640], '3:4': [560, 752], '9:16': [480, 854], '21:9': [992, 432] },
-      '720p': SEEDANCE_720P,
-      '1080p': SEEDANCE_1080P,
-      '4k': { '16:9': [3840, 2160], '4:3': [3326, 2494], '1:1': [2880, 2880], '3:4': [2494, 3326], '9:16': [2160, 3840], '21:9': [4398, 1886] },
-    },
-  },
-  'bytedance:seedance@2.0': {
-    family: 'seedance',
-    defaultResolution: '720p',
-    sizeWithFrames: true,
-    maxReferences: { images: 9, videos: 3, audios: 3 },
-    dimensions: {
-      '480p': SEEDANCE_2_0_480P,
-      '720p': SEEDANCE_720P,
-      '1080p': SEEDANCE_1080P,
-      '4k': { '16:9': [3840, 2160], '4:3': [3326, 2494], '1:1': [2880, 2880], '3:4': [2496, 3328], '9:16': [2160, 3840], '21:9': [4398, 1886] },
-    },
-  },
-  'bytedance:seedance@2.0-fast': {
-    family: 'seedance',
-    defaultResolution: '720p',
-    sizeWithFrames: true,
-    maxReferences: { images: 9, videos: 3, audios: 3 },
-    dimensions: { '480p': SEEDANCE_2_0_480P, '720p': SEEDANCE_720P },
-  },
-  'klingai:kling-video@3-standard': {
-    family: 'kling',
-    defaultResolution: '720p',
-    dimensions: { '720p': { '16:9': [1280, 720], '1:1': [960, 960], '9:16': [720, 1280] } },
-  },
-  'klingai:kling-video@3-pro': {
-    family: 'kling',
-    defaultResolution: '1080p',
-    dimensions: { '1080p': { '16:9': [1920, 1080], '1:1': [1440, 1440], '9:16': [1080, 1920] } },
-  },
-};
-
-const COMMON_PARAMETERS = ['aspect_ratio', 'audio', 'duration', 'end_image_url', 'generate_audio', 'image_url', 'prompt', 'start_image_url'];
-const SEEDANCE_PARAMETERS = [
-  ...COMMON_PARAMETERS, 'audio_urls', 'bitrate_mode', 'codec', 'image_urls', 'output_format', 'reference_audio_urls',
-  'reference_image_urls', 'reference_video_urls', 'resolution', 'video_urls',
-];
-
-/** Request fields the seller translates for a model, announced to buyers unless the seller configured its own list. */
-export function supportedParameters(model: RunwareVideoModel): string[] {
-  const fields = model.family === 'kling'
-    ? [...COMMON_PARAMETERS, 'elements', 'multi_prompt', 'negative_prompt', 'shot_type']
-    : [...SEEDANCE_PARAMETERS, ...(model.seedance25 ? ['draft', 'seed', 'task'] : [])];
-  return fields.sort();
-}
-
-/** Fields that carry reference videos, as billing reads them: a create with one is priced with `reference_video: "true"`. */
-const REFERENCE_VIDEO_FIELDS = REFERENCE_VIDEO_FIELDS_BY_PROTOCOL[PROTOCOL];
-/** Seedance-only inputs, refused by Kling services. */
-const SEEDANCE_ONLY_INPUTS = ['reference_image_urls', 'image_urls', ...REFERENCE_VIDEO_FIELDS, 'reference_audio_urls', 'audio_urls', 'draft', 'task', 'seed'];
-/** Kling-only inputs, refused by Seedance services. */
-const KLING_ONLY_INPUTS = ['elements', 'multi_prompt', 'shot_type'];
-
-const FIRST_FRAME_FIELDS = ['start_image_url', 'image_url'];
-const LAST_FRAME_FIELDS = ['end_image_url'];
-const REFERENCE_IMAGE_FIELDS = ['reference_image_urls', 'image_urls'];
-const REFERENCE_AUDIO_FIELDS = ['reference_audio_urls', 'audio_urls'];
-const DEFAULT_ASPECT_RATIO = '16:9';
-const TASKS = new Set(['reference', 'auto', 'editing', 'extension']);
-const KLING_MAX_ELEMENTS_WITH_FRAME = 3;
-const KLING_MAX_SHOTS = 6;
-
-function present(value: unknown): boolean {
-  return value !== undefined && value !== null;
-}
-
-function stringList(input: Record<string, unknown>, fields: readonly string[]): string[] {
-  for (const field of fields) {
-    const value = input[field];
-    if (Array.isArray(value)) return value.filter((url): url is string => typeof url === 'string' && url.length > 0);
-  }
-  return [];
-}
-
-function resolutionOf(input: Record<string, unknown>, model: RunwareVideoModel): string {
-  return typeof input.resolution === 'string' ? input.resolution.toLowerCase() : model.defaultResolution;
-}
-
-/** The requested aspect ratio, or undefined for none or fal's `auto` (Runware's default size). */
-function aspectRatioOf(input: Record<string, unknown>): string | undefined {
-  return typeof input.aspect_ratio === 'string' && input.aspect_ratio !== 'auto' ? input.aspect_ratio : undefined;
-}
-
-/** The sizes a model lists at a resolution, from its own table only: a name like `constructor` is no resolution. */
-function sizesAt(model: RunwareVideoModel, resolution: string): Readonly<Record<string, readonly [number, number]>> | undefined {
-  return Object.hasOwn(model.dimensions, resolution) ? model.dimensions[resolution] : undefined;
-}
-
-/** The width and height for a resolution and ratio (16:9 when none), from the model's own table only. */
-function sizeOf(model: RunwareVideoModel, resolution: string, aspectRatio: string | undefined): readonly [number, number] | undefined {
-  const sizes = sizesAt(model, resolution);
-  const ratio = aspectRatio ?? DEFAULT_ASPECT_RATIO;
-  return sizes && Object.hasOwn(sizes, ratio) ? sizes[ratio] : undefined;
-}
-
-function audioOf(input: Record<string, unknown>): boolean | undefined {
-  const audio = input.generate_audio ?? input.audio;
-  return typeof audio === 'boolean' ? audio : undefined;
-}
-
-function taskOf(input: Record<string, unknown>): string {
-  return typeof input.task === 'string' ? input.task : 'reference';
-}
-
-/** A source to edit or extend: fal's reference-to-video sends it as the one entry of `video_urls`. */
-function sourceVideoTask(input: Record<string, unknown>): 'edit' | 'extend' | undefined {
-  const task = taskOf(input);
-  return task === 'editing' ? 'edit' : task === 'extension' ? 'extend' : undefined;
-}
-
-/** One frame is the first, two are the first and the last. */
-function frameImagesOf(input: Record<string, unknown>): string[] {
-  const firstFrame = firstString(input, FIRST_FRAME_FIELDS);
-  const lastFrame = firstString(input, LAST_FRAME_FIELDS);
-  return firstFrame ? [firstFrame, ...(lastFrame ? [lastFrame] : [])] : [];
-}
-
-interface KlingElement { frontal_image_url?: unknown; reference_image_urls?: unknown; video_url?: unknown }
-interface KlingShot { prompt?: unknown; duration?: unknown }
-
-function klingElements(input: Record<string, unknown>): KlingElement[] {
-  return Array.isArray(input.elements) ? input.elements.filter((e): e is KlingElement => typeof e === 'object' && e !== null) : [];
-}
-
-/** fal names an element `@Element1` in a prompt; Runware `<<<element_1>>>`. */
-function klingPrompt(prompt: string): string {
-  return prompt.replace(/@Element(\d+)/g, '<<<element_$1>>>');
-}
-
-function klingElementProblem(elements: KlingElement[], hasFrame: boolean): string | null {
-  if (elements.length === 0) return null;
-  if (!hasFrame) return 'elements need a start image (start_image_url or image_url)';
-  if (elements.length > KLING_MAX_ELEMENTS_WITH_FRAME) return `at most ${KLING_MAX_ELEMENTS_WITH_FRAME} elements are supported`;
-  let videos = 0;
-  for (const element of elements) {
-    const hasVideo = typeof element.video_url === 'string' && element.video_url.length > 0;
-    const hasImage = typeof element.frontal_image_url === 'string' && element.frontal_image_url.length > 0;
-    if (hasVideo === hasImage) return 'each element needs either frontal_image_url or video_url';
-    if (hasVideo) videos += 1;
-  }
-  return videos > 1 ? 'only one element can have a video' : null;
-}
-
-function klingShotProblem(input: Record<string, unknown>, duration: number): string | null {
-  if (!present(input.multi_prompt)) return null;
-  const shots = input.multi_prompt;
-  if (!Array.isArray(shots) || shots.length === 0 || shots.length > KLING_MAX_SHOTS) return `multi_prompt must list 1 to ${KLING_MAX_SHOTS} shots`;
-  if (typeof input.prompt === 'string' && input.prompt.length > 0) return 'send either prompt or multi_prompt, not both';
-  if (input.shot_type === 'intelligent') return 'shot_type intelligent cannot be combined with multi_prompt';
-  let total = 0;
-  for (const shot of shots as KlingShot[]) {
-    const seconds = durationSeconds(shot?.duration);
-    if (typeof shot?.prompt !== 'string' || !shot.prompt || seconds === undefined) return 'each multi_prompt shot needs a prompt and a whole-second duration';
-    total += seconds;
-  }
-  return total === duration ? null : `multi_prompt durations must add up to duration (${duration})`;
-}
-
-function seedanceProblem(model: RunwareVideoModel, input: Record<string, unknown>, resolution: string, aspectRatio: string | undefined, hasFrame: boolean): string | null {
-  // Seedance 2.5 keeps a start image's own ratio; Runware takes no size beside it.
-  if (hasFrame && aspectRatio && !model.sizeWithFrames) return 'aspect_ratio must be auto with a start image: the video keeps the image\'s ratio';
-  const references = { images: stringList(input, REFERENCE_IMAGE_FIELDS), videos: stringList(input, REFERENCE_VIDEO_FIELDS), audios: stringList(input, REFERENCE_AUDIO_FIELDS) };
-  if (hasFrame && references.images.length + references.videos.length + references.audios.length > 0) {
-    return 'a start or end image cannot be combined with reference images, videos or audio';
-  }
-  // Checked before payment and before any upload: each inline video or audio becomes an upstream upload.
-  const max = model.maxReferences;
-  if (max && references.images.length > max.images) return `at most ${max.images} reference images are supported`;
-  if (max && references.videos.length > max.videos) return `at most ${max.videos} reference videos are supported`;
-  if (max && references.audios.length > max.audios) return `at most ${max.audios} reference audio files are supported`;
-  if (!TASKS.has(taskOf(input))) return 'task must be reference, auto, editing or extension';
-  if (input.draft === true) {
-    if (!model.seedance25) return 'draft is not supported by this service';
-    if (resolution !== '480p') return 'draft renders at 480p: set resolution to 480p';
-  }
-  const sourceTask = sourceVideoTask(input);
-  if (!sourceTask) return null;
-  if (!model.seedance25) return `task ${taskOf(input)} is not supported by this service`;
-  if (references.videos.length !== 1) return `task ${taskOf(input)} takes exactly one video in video_urls`;
-  if (input.draft === true) return 'draft cannot be combined with editing or extension';
-  if (aspectRatio) return 'aspect_ratio must be auto when editing or extending: the video keeps the source\'s ratio';
-  // An edit is as long as its source, and the buyer pays for `duration`: it must be that length.
-  return sourceTask === 'edit' ? videoSourceLengthProblem(references.videos[0], input.duration) : null;
-}
-
-/** Why a create can't be priced or served, or null. Run before any payment. */
-export function runwareRequestProblem(model: RunwareVideoModel, input: Record<string, unknown>): string | null {
-  // A bare source video or audio would be billed by Runware on top of the output without a price; sources go in `video_urls`.
-  const notTaken = [...VIDEO_SOURCE_FIELDS, ...(model.family === 'kling' ? SEEDANCE_ONLY_INPUTS : KLING_ONLY_INPUTS)]
-    .find(field => present(input[field]));
-  if (notTaken) return `${notTaken} is not supported by this service`;
-  // The buyer pays for `duration`, and Runware picks its own length without one.
-  if (!present(input.duration)) return 'duration is required: this service is paid by the second';
-  const duration = durationSeconds(input.duration);
-  if (duration === undefined) return 'duration must be a whole number of seconds';
-  const resolution = resolutionOf(input, model);
-  const sizes = sizesAt(model, resolution);
-  if (!sizes) return `resolution must be one of ${Object.keys(model.dimensions).join(', ')}`;
-
-  // Only MP4 counts as a delivered video, so another container would never be paid for.
-  if (present(input.output_format) && String(input.output_format).toLowerCase() !== 'mp4') return 'output_format must be mp4';
-  if (present(input.codec) && !['auto', 'H264', 'h264'].includes(String(input.codec))) return 'codec must be auto or H264';
-  if (present(input.bitrate_mode) && !['standard', 'high'].includes(String(input.bitrate_mode))) return 'bitrate_mode must be standard or high';
-
-  const hasFrame = Boolean(firstString(input, FIRST_FRAME_FIELDS));
-  if (firstString(input, LAST_FRAME_FIELDS) && !hasFrame) return 'end_image_url needs a start image (start_image_url or image_url)';
-  const aspectRatio = aspectRatioOf(input);
-  if (aspectRatio && !Object.hasOwn(sizes, aspectRatio) && (!hasFrame || model.sizeWithFrames)) {
-    return `aspect_ratio must be one of auto, ${Object.keys(sizes).join(', ')} at ${resolution}`;
-  }
-  if (model.family === 'seedance') return seedanceProblem(model, input, resolution, aspectRatio, hasFrame);
-  return klingElementProblem(klingElements(input), hasFrame) ?? klingShotProblem(input, duration)
-    ?? (present(input.shot_type) && !['customize', 'intelligent'].includes(String(input.shot_type)) ? 'shot_type must be customize or intelligent' : null);
-}
-
-/** Inline (data URI) videos and audio in a create, which Runware takes only after an upload. */
-export function inlineMedia(model: RunwareVideoModel, input: Record<string, unknown>): string[] {
-  const media = model.family === 'kling'
-    ? klingElements(input).map(element => element.video_url)
-    : [...stringList(input, REFERENCE_VIDEO_FIELDS), ...stringList(input, REFERENCE_AUDIO_FIELDS)];
-  return [...new Set(media.filter((value): value is string => typeof value === 'string' && value.startsWith('data:')))];
-}
-
-type MediaRef = (value: string) => string;
-
-/** Kling's part of a task: sizes, elements, shots and sound under `providerSettings.klingai`. */
-function klingTask(model: RunwareVideoModel, input: Record<string, unknown>, media: MediaRef): Record<string, unknown> {
-  const frameImages = frameImagesOf(input);
-  // Runware refuses a size beside a frame image; the video then keeps the image's ratio.
-  const size = frameImages.length === 0 ? sizeOf(model, resolutionOf(input, model), aspectRatioOf(input)) : undefined;
-  const elements = klingElements(input).map((element, index) => {
-    const id = `element_${index + 1}`;
-    if (typeof element.video_url === 'string' && element.video_url) return { id, description: `Element ${index + 1}`, videos: [media(element.video_url)] };
-    const images = Array.isArray(element.reference_image_urls) ? element.reference_image_urls.filter((url): url is string => typeof url === 'string' && url.length > 0) : [];
-    return { id, description: `Element ${index + 1}`, frontalImage: element.frontal_image_url, ...(images.length > 0 ? { images } : {}) };
-  });
-  const shots = Array.isArray(input.multi_prompt)
-    ? (input.multi_prompt as KlingShot[]).map(shot => ({ prompt: klingPrompt(String(shot.prompt)), duration: durationSeconds(shot.duration) }))
-    : [];
-  const inputs = {
-    ...(frameImages.length > 0 ? { frameImages } : {}),
-    ...(elements.length > 0 ? { elements } : {}),
-  };
-  return {
-    ...(typeof input.prompt === 'string' && input.prompt ? { positivePrompt: klingPrompt(input.prompt) } : {}),
-    ...(typeof input.negative_prompt === 'string' ? { negativePrompt: input.negative_prompt } : {}),
-    duration: durationSeconds(input.duration),
-    ...(size ? { width: size[0], height: size[1] } : {}),
-    ...(Object.keys(inputs).length > 0 ? { inputs } : {}),
-    providerSettings: {
-      klingai: {
-        // Sound is on unless the create turns it off, as on fal; the price of a create that leaves it out must include it.
-        sound: audioOf(input) !== false,
-        ...(shots.length > 0 ? { multiPrompt: shots } : {}),
-        ...(input.shot_type === 'intelligent' ? { shotType: 'intelligence' } : {}),
-      },
-    },
-  };
-}
-
-/** Seedance's part of a task: a size or `resolution`, references, a source to edit or extend, and `settings`. */
-function seedanceTask(model: RunwareVideoModel, input: Record<string, unknown>, media: MediaRef): Record<string, unknown> {
-  const frameImages = frameImagesOf(input);
-  const resolution = resolutionOf(input, model);
-  const aspectRatio = aspectRatioOf(input);
-  const sourceTask = sourceVideoTask(input);
-  const audio = audioOf(input);
-  // Without a frame image some models (Seedance 2.0) need a size. With one, only Seedance 2.0 takes a size,
-  // and only for a requested ratio; otherwise the video keeps the image's ratio and Seedance takes `resolution`.
-  // An edited or extended video keeps its source's ratio, and Runware takes no size beside a source.
-  const size = !sourceTask && (frameImages.length === 0 || (model.sizeWithFrames && aspectRatio)) ? sizeOf(model, resolution, aspectRatio) : undefined;
-  const videos = stringList(input, REFERENCE_VIDEO_FIELDS).map(media);
-  const audios = stringList(input, REFERENCE_AUDIO_FIELDS).map(media);
-  const references = stringList(input, REFERENCE_IMAGE_FIELDS);
-  const inputs = {
-    ...(frameImages.length > 0 ? { frameImages } : {}),
-    ...(references.length > 0 ? { referenceImages: references } : {}),
-    ...(sourceTask ? { video: videos[0] } : videos.length > 0 ? { referenceVideos: videos } : {}),
-    ...(audios.length > 0 ? { referenceAudios: audios } : {}),
-  };
-  const settings = {
-    ...(audio !== undefined ? { audio } : {}),
-    ...(input.draft === true ? { draft: true } : {}),
-    ...(sourceTask ? { operation: sourceTask } : {}),
-  };
-  return {
-    ...(typeof input.prompt === 'string' && input.prompt ? { positivePrompt: input.prompt } : {}),
-    // An edit follows its source's length, which Runware takes only as `auto`; the buyer's `duration` was checked against it.
-    duration: sourceTask === 'edit' ? 'auto' : durationSeconds(input.duration),
-    ...(size ? { width: size[0], height: size[1] } : { resolution }),
-    ...(model.seedance25 && typeof input.seed === 'number' ? { seed: input.seed } : {}),
-    ...(Object.keys(inputs).length > 0 ? { inputs } : {}),
-    ...(Object.keys(settings).length > 0 ? { settings } : {}),
-  };
-}
-
-/**
- * Runware's `videoInference` task for an Antseed create. Call only after
- * `runwareRequestProblem` returned null. `uploaded` maps each inline video or
- * audio to the UUID Runware stored it under.
- */
-export function runwareTask(
-  air: string,
-  model: RunwareVideoModel,
-  input: Record<string, unknown>,
-  taskUUID: string,
-  uploaded: ReadonlyMap<string, string> = new Map(),
-): Record<string, unknown> {
-  const media: MediaRef = value => uploaded.get(value) ?? value;
-  return {
-    taskType: 'videoInference',
-    taskUUID,
-    model: air,
-    deliveryMethod: 'async',
-    includeCost: true,
-    ...(String(input.bitrate_mode) === 'high' ? { outputQuality: 99 } : {}),
-    ...(model.family === 'kling' ? klingTask(model, input, media) : seedanceTask(model, input, media)),
-  };
-}
 
 interface RunwareError {
   code?: unknown;
@@ -432,23 +63,6 @@ class UploadError extends Error {
   constructor(readonly outOfCredit: boolean, readonly reason?: string) {
     super('Runware did not store an input');
   }
-}
-
-/** Runs at most `max` tasks at once; a finished task hands its slot straight to the next waiting one. */
-function limiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
-  let running = 0;
-  const waiting: Array<() => void> = [];
-  return async (task) => {
-    if (running < max) running += 1;
-    else await new Promise<void>(resolve => waiting.push(resolve));
-    try {
-      return await task();
-    } finally {
-      const next = waiting.shift();
-      if (next) next();
-      else running -= 1;
-    }
-  };
 }
 
 const plugin: AntseedProviderPlugin = {
@@ -506,9 +120,12 @@ const plugin: AntseedProviderPlugin = {
       [...upstreamOf].map(([service, { model }]) => [service, { supportedParameters: supportedParameters(model), ...configuredCapabilities?.[service], outputs: ['video'] }]),
     );
 
-    const route = (request: SerializedHttpRequest) => {
+    /** The route and service of a request. A create names its service in the body the caller already parsed. */
+    const route = (request: SerializedHttpRequest, body?: Record<string, unknown> | null) => {
       const videoRoute = nativeVideoRoute(request);
-      const requested = requestService(request);
+      const requested = videoRoute?.action === 'create'
+        ? (typeof body?.model === 'string' && body.model ? body.model : undefined)
+        : requestService(request);
       const upstream = requested ? upstreamOf.get(requested) : undefined;
       return { videoRoute, service: upstream ? requested : undefined, upstream };
     };
@@ -535,16 +152,16 @@ const plugin: AntseedProviderPlugin = {
       }
       return gone;
     };
-    const jobs = new RunwareJobs(config['ANTSEED_DATA_DIR']?.trim() || undefined, deleteMedia);
+    const jobs = new RunwareJobs(config['ANTSEED_DATA_DIR']?.trim() || undefined, runwareAccountId(baseUrl, apiKey), deleteMedia);
     const sweep = () => { jobs.sweep().catch(() => {}); };
     setTimeout(sweep, 0).unref();
     setInterval(sweep, SWEEP_INTERVAL_MS).unref();
 
-    const uploadSlot = limiter(MAX_PARALLEL_UPLOADS);
+    const uploadSlots = new ConcurrencyLimiter(MAX_PARALLEL_UPLOADS);
     /** Stores each inline input in the seller's Runware account and returns its UUID by data URI. */
     const upload = async (inputs: string[], signal: AbortSignal): Promise<Map<string, string>> => {
       const stored = new Map<string, string>();
-      const results = await Promise.allSettled(inputs.map(media => uploadSlot(async () => {
+      const results = await Promise.allSettled(inputs.map(media => uploadSlots.run(async () => {
         signal.throwIfAborted();
         const response = await call([{ taskType: 'mediaStorage', taskUUID: randomUUID(), operation: 'upload', media }], signal);
         const body = await readJson(response);
@@ -568,27 +185,35 @@ const plugin: AntseedProviderPlugin = {
      * edits and extensions on the input's seconds too, so they need a `reference_video: "true"` price.
      */
     const createProblem = (request: SerializedHttpRequest, service: string, model: RunwareVideoModel, body: Record<string, unknown>): ProviderRequestRefusal | null => {
-      const unpriced = referenceVideoPriceProblem(request, service, serviceUnitBillingModels?.[service]?.[PROTOCOL]?.components, undefined, body);
+      const components = serviceUnitBillingModels?.[service]?.[PROTOCOL]?.components;
+      const unpriced = referenceVideoPriceProblem(request, service, components, undefined, body);
       if (unpriced) return { statusCode: 400, code: 'unsupported_video_input', message: unpriced };
+      // Billing prices the resolution a create names, so a service priced by resolution needs one; the model's default has no price.
+      if (typeof body.resolution !== 'string' && components?.some(component => component.match?.resolution !== undefined)) {
+        return { statusCode: 422, code: 'invalid_video_request', message: 'resolution is required: this service is priced by resolution' };
+      }
       const refused = runwareRequestProblem(model, body);
-      return refused ? { statusCode: 422, code: 'invalid_video_request', message: refused } : null;
+      if (refused) return { statusCode: 422, code: 'invalid_video_request', message: refused };
+      // Refused before any upload, so jobs already accepted keep their place in the ledger.
+      return jobs.full() ? { statusCode: 429, code: 'too_many_video_jobs', message: 'This seller has too many video jobs in progress; try again later' } : null;
     };
 
     // Run before any payment, so a refused create costs the buyer nothing.
     const checkRequest = (request: SerializedHttpRequest): ProviderRequestRefusal | null => {
-      const { videoRoute, service, upstream } = route(request);
-      if (videoRoute?.action !== 'create' || !service || !upstream) return null;
+      if (nativeVideoRoute(request)?.action !== 'create') return null;
       const body = parseJsonObject(request.body);
-      return body ? createProblem(request, service, upstream.model, body) : null;
+      const { service, upstream } = route(request, body);
+      return body && service && upstream ? createProblem(request, service, upstream.model, body) : null;
     };
 
     let active = 0;
 
     const handleRequest: Provider['handleRequest'] = async (request) => {
-      const { videoRoute, service, upstream } = route(request);
-      if (videoRoute?.action !== 'create' || !service || !upstream) return error(request, 400, 'unsupported_video_request', 'Unsupported video endpoint or service');
-      const body = parseJsonObject(request.body);
+      const body = nativeVideoRoute(request)?.action === 'create' ? parseJsonObject(request.body) : null;
+      const { videoRoute, service, upstream } = route(request, body);
+      if (videoRoute?.action !== 'create') return error(request, 400, 'unsupported_video_request', 'Unsupported video endpoint or service');
       if (!body) return error(request, 400, 'invalid_video_request', 'Video request must be a JSON object');
+      if (!service || !upstream) return error(request, 400, 'unsupported_video_request', 'Unsupported video endpoint or service');
       const { air, model } = upstream;
       // The seller checks this before payment too (checkRequest).
       const refused = createProblem(request, service, model, body);
@@ -672,35 +297,30 @@ const plugin: AntseedProviderPlugin = {
         const { videoRoute, service } = route(request);
         if (videoRoute?.action !== 'retrieve') return handleRequest(request);
         if (!service || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or request_id');
-        if (request.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || !callbacks.signal) {
-          return error(request, 400, 'unsupported_video_download', 'A streaming video download is required');
-        }
-
         const taskUUID = videoRoute.resourceId;
-        // Runware answers `processing` for any task it doesn't know, so only jobs this seller accepted are polled.
-        const job = jobs.get(taskUUID);
-        if (!job) return error(request, 404, 'resource_not_found', 'Video job not found');
-        const download = videoDownloadSignal(callbacks.signal);
-        let streaming = false;
-        try {
-          const response = await call([{ taskType: 'getResponse', taskUUID }], download.signal);
+        return retrieveVideo(request, callbacks, streamUpstream, 'Runware', async (signal) => {
+          // Runware answers `processing` for any task it doesn't know, so only jobs this seller accepted are polled.
+          const job = jobs.get(taskUUID);
+          if (!job) return error(request, 404, 'resource_not_found', 'Video job not found');
+          const response = await call([{ taskType: 'getResponse', taskUUID }], signal);
           const body = await readJson(response);
           const failure = runwareErrors(body).find(entry => entry.taskUUID === undefined || entry.taskUUID === taskUUID);
-          // A temporary or account error must not end the job: FAILED releases its payment channel.
+          // A temporary, account or unreadable answer must not end the job: FAILED releases its payment channel.
           if (response.status === 401 || response.status === 403 || response.status === 429 || response.status >= 500
             || (failure && ACCOUNT_ERROR_CODES.has(String(failure.code)))) {
             return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
           }
           if (failure) {
             void jobs.end(taskUUID);
-            if (typeof failure.code === 'string' && /not.?found/i.test(failure.code)) return error(request, 404, 'resource_not_found', 'Video job not found');
-            // FAILED lets the seller release the job's one-off payment channel at once.
-            const reason = runwareErrorReason(failure) ?? 'Runware reports the job failed';
+            // FAILED lets the seller release the job's one-off payment channel at once, also for a job Runware no longer knows.
+            const reason = typeof failure.code === 'string' && /not.?found/i.test(failure.code)
+              ? 'Runware no longer has this job'
+              : runwareErrorReason(failure) ?? 'Runware reports the job failed';
             // A moderation reason can describe the buyer's prompt or media.
             console.warn(`[runware-video] ${service} job ${taskUUID} failed${isContentFreeLogging() ? '' : `: ${reason}`}`);
             return json(request, 200, { status: 'FAILED', error: reason });
           }
-          if (!response.ok) return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
+          if (!response.ok || !Array.isArray(body?.data)) return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
           const result = runwareData(body).find(entry => entry.taskUUID === taskUUID);
           if (!result || result.status === 'processing') {
             if (jobs.expired(job)) {
@@ -717,15 +337,8 @@ const plugin: AntseedProviderPlugin = {
             return error(request, 502, 'video_download_unavailable', 'Runware result has no video');
           }
           // Never send the seller key to the result URL.
-          const file = await fetch(result.videoURL, { headers: { 'accept-encoding': 'identity' }, signal: download.signal });
-          streaming = true;
-          return await streamUpstream(request, file, callbacks, download);
-        } catch (cause) {
-          if (streaming) throw cause;
-          return error(request, download.signal.aborted ? 504 : 502, 'video_download_failed', 'Could not retrieve video from Runware');
-        } finally {
-          download.done();
-        }
+          return new VideoFile(await fetch(result.videoURL, { headers: { 'accept-encoding': 'identity' }, signal }));
+        });
       },
     };
   },

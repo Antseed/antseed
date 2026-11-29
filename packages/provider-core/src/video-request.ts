@@ -8,9 +8,3 @@ export function firstVideoField(input: Record<string, unknown>, fields: readonly
   }
   return undefined;
 }
-
-/** A create's `duration` in whole seconds: fal models take a number, `"5"` or `"5s"`. Undefined when it is missing or not a positive whole number. */
-export function videoDurationSeconds(value: unknown): number | undefined {
-  const parsed = typeof value === 'string' ? Number(value.trim().replace(/s$/, '')) : value;
-  return typeof parsed === 'number' && Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
-}

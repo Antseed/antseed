@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolvePluginPackage } from '../../../plugins/registry.js';
-import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem } from './setup.js';
+import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupUnitBillingAnswer } from './setup.js';
 
 test('resolvePluginPackage resolves trusted plugin aliases', () => {
   assert.equal(resolvePluginPackage('openai'), '@antseed/provider-openai');
@@ -77,4 +77,15 @@ test('seller setup asks again for a price that is not a number, or a cached-inpu
   assert.match(setupCachedPriceProblem(50000, 0.0001) ?? '', /At most the input price \(\$0\.0001\): buyers skip/);
   assert.equal(setupCachedPriceProblem(0.0001, 0.0001), null);
   assert.equal(setupCachedPriceProblem(0.05, 0.5), null);
+});
+
+test('setupUnitBillingAnswer requires the pricing a unit-priced plugin needs to start, and keeps it optional for others', () => {
+  const falVideo = JSON.stringify({ 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.27, match: { resolution: '720p' } }] } });
+  assert.match(setupUnitBillingAnswer('runware-video', '').problem ?? '', /runware-video needs unit pricing for the fal-video protocol/);
+  assert.match(setupUnitBillingAnswer('runware-video', '   ').problem ?? '', /fal-video/);
+  assert.match(setupUnitBillingAnswer('runware-video', JSON.stringify({ 'venice-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.1 }] } })).problem ?? '', /fal-video/);
+  assert.ok(setupUnitBillingAnswer('runware-video', '{not json').problem);
+  assert.deepEqual(Object.keys(setupUnitBillingAnswer('runware-video', falVideo).models ?? {}), ['fal-video']);
+  assert.deepEqual(setupUnitBillingAnswer('openai', ''), {});
+  assert.match(setupUnitBillingAnswer('fal-image', '').problem ?? '', /openai-images/);
 });

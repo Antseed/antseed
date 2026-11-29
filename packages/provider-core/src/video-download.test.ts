@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { VIDEO_DOWNLOAD_BUSY_CODE as NODE_BUSY_CODE } from '@antseed/node';
 import type { SerializedHttpRequest } from '@antseed/node';
-import { DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, createVideoResponseStreamer, parseMaxVideoDownloads, videoDownloadSignal } from './video-download.js';
+import { DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, VideoFile, createVideoResponseStreamer, parseMaxVideoDownloads, retrieveVideo, videoDownloadSignal, videoJsonResponse } from './video-download.js';
 
 const request: SerializedHttpRequest = { requestId: 'r', method: 'POST', path: '/fal/v1/video/retrieve', headers: {}, body: new Uint8Array(0) };
 
@@ -28,5 +28,31 @@ describe('parseMaxVideoDownloads', () => {
 
   it.each(['0', '-1', '1.5', 'many'])('rejects %s', (value) => {
     expect(() => parseMaxVideoDownloads({ ANTSEED_MAX_VIDEO_DOWNLOADS: value })).toThrow('ANTSEED_MAX_VIDEO_DOWNLOADS');
+  });
+});
+
+describe('retrieveVideo', () => {
+  const retrieve: SerializedHttpRequest = { ...request, headers: { 'x-antseed-video-download': 'video-stream-v1' } };
+  const callbacks = () => ({ signal: new AbortController().signal, onResponseStart: () => {}, onResponseChunk: async () => {} });
+
+  it('refuses a download that is not streamed, without polling', async () => {
+    let polled = false;
+    const response = await retrieveVideo(request, callbacks(), createVideoResponseStreamer(1), 'Upstream', async () => { polled = true; return videoJsonResponse(request, 200, {}); });
+    expect(response.statusCode).toBe(400);
+    expect(polled).toBe(false);
+  });
+
+  it('passes a status answer through and turns a failure before streaming into a 502', async () => {
+    expect((await retrieveVideo(retrieve, callbacks(), createVideoResponseStreamer(1), 'Upstream', async () => videoJsonResponse(retrieve, 200, { status: 'IN_QUEUE' }))).statusCode).toBe(200);
+    const failed = await retrieveVideo(retrieve, callbacks(), createVideoResponseStreamer(1), 'Upstream', async () => { throw new Error('down'); });
+    expect(failed.statusCode).toBe(502);
+    expect(JSON.parse(Buffer.from(failed.body).toString()).error.message).toBe('Could not retrieve video from Upstream');
+  });
+
+  it('streams a returned video file', async () => {
+    const stream = vi.fn(async () => videoJsonResponse(retrieve, 200, { streamed: true }));
+    const response = await retrieveVideo(retrieve, callbacks(), stream, 'Upstream', async () => new VideoFile(new Response('mp4')));
+    expect(stream).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(Buffer.from(response.body).toString())).toEqual({ streamed: true });
   });
 });

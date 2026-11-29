@@ -160,3 +160,42 @@ export function createVideoResponseStreamer(maxDownloads: number): typeof stream
     }
   };
 }
+
+/**
+ * A finished video to stream to the buyer: the result file's upstream response. Return it from a
+ * {@link retrieveVideo} poll; any other answer (a status, an error) is sent as is.
+ */
+export class VideoFile {
+  constructor(readonly response: Response) {}
+}
+
+/**
+ * A plugin's streaming retrieve: refuses a non-streaming download, runs `poll` under the download's
+ * signal, and streams a returned {@link VideoFile} with `stream`. A failure before any byte is sent
+ * becomes a 502 (504 when the download timed out); once bytes are streaming it is rethrown, so the buyer
+ * never takes a cut-off file for a whole one.
+ */
+export async function retrieveVideo(
+  request: SerializedHttpRequest,
+  callbacks: ProviderStreamCallbacks,
+  stream: typeof streamVideoResponse,
+  upstreamName: string,
+  poll: (signal: AbortSignal) => Promise<SerializedHttpResponse | VideoFile>,
+): Promise<SerializedHttpResponse> {
+  if (request.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || !callbacks.signal) {
+    return videoDownloadError(request, 400, 'unsupported_video_download', 'A streaming video download is required');
+  }
+  const download = videoDownloadSignal(callbacks.signal);
+  let streaming = false;
+  try {
+    const answer = await poll(download.signal);
+    if (!(answer instanceof VideoFile)) return answer;
+    streaming = true;
+    return await stream(request, answer.response, callbacks, download);
+  } catch (cause) {
+    if (streaming) throw cause;
+    return videoDownloadError(request, download.signal.aborted ? 504 : 502, 'video_download_failed', `Could not retrieve video from ${upstreamName}`);
+  } finally {
+    download.done();
+  }
+}
