@@ -180,12 +180,13 @@ export function assertNoNewSellerPriceProblems(before: Record<string, SellerProv
     ...(unpriced.length > 0 ? ['Set it with `antseed config seller add-service --unit-billing-models`, or as `unitBillingModels` on the service.'] : []),
   ];
   if (lines.length > 0) throw new Error(lines.join('\n'));
-  const key = ({ provider, service }: UnpricedService) => `${provider}/${service}`;
+  // By protocol too: a service whose plugin now needs another protocol's pricing is a new gap.
+  const key = ({ provider, service, protocol }: UnpricedService) => `${provider}/${service}/${protocol}`;
   const envPricing = environmentUnitPricing(process.env);
   const already = new Set(unpricedServices(before, envPricing).map(key));
   return unpricedServices(after, envPricing)
     .filter((entry) => !already.has(key(entry)))
-    .map((entry) => `${key(entry)} has no ${entry.protocol} unit pricing in the config; the seller starts only if its environment's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it`);
+    .map((entry) => `${entry.provider}/${entry.service} has no ${entry.protocol} unit pricing in the config; the seller starts only if its environment's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it`);
 }
 
 function validateHierarchicalPricing(

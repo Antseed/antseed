@@ -1498,6 +1498,13 @@ test('an edit is refused when it leaves a service of a unit-priced plugin withou
     assert.deepEqual(assertNoNewSellerPriceProblems(edited, enabled), [
       "alibaba/happyhorse has no fal-video unit pricing in the config; the seller starts only if its environment's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it",
     ]);
+    // A plugin that needs another protocol's pricing is a new gap for every service; a respelled plugin is not.
+    const switched = structuredClone(edited);
+    switched.alibaba!.plugin = 'venice-video';
+    assert.deepEqual(assertNoNewSellerPriceProblems(edited, switched).map((line) => line.split(' has ')[0]), ['alibaba/wan']);
+    const alias = structuredClone(edited);
+    alias.alibaba!.plugin = 'alibaba-video';
+    assert.deepEqual(assertNoNewSellerPriceProblems(edited, alias), []);
   } finally {
     if (previous !== undefined) process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = previous;
   }

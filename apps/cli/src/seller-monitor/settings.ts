@@ -495,19 +495,18 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
     }
     fields.push('services')
   }
-  if (fields.includes('services')) {
-    // The seller does not start without a model to offer, and with it goes this dashboard: one stays on. Counted as the
-    // loader reads the config, which drops a provider it can't start (one without a plugin).
-    const loaded = loadedProviders()
-    if (loaded) {
-      const counted = startedProvidersOf(loaded, startedProviders)
-      const offered = Object.values(counted).some((provider) => Object.values(provider.services ?? {}).some((service) => service.enabled !== false))
-      const named = counted === loaded ? '' : ` by the providers this seller starts (${Object.keys(counted).join(', ')})`
-      if (!offered) bad(`At least one model must stay offered${named}: the seller does not start without one (and this dashboard with it)`)
-    }
+  // The edited providers as the loader reads them (it drops one it can't start, such as one without a plugin), and the
+  // ones the seller starts among them; read once for both checks below.
+  const loaded = fields.includes('services') || providersBefore ? loadedProviders() : undefined
+  const started = loaded && startedProvidersOf(loaded, startedProviders)
+  if (fields.includes('services') && loaded && started) {
+    // The seller does not start without a model to offer, and with it goes this dashboard: one stays on.
+    const offered = Object.values(started).some((provider) => Object.values(provider.services ?? {}).some((service) => service.enabled !== false))
+    const named = started === loaded ? '' : ` by the providers this seller starts (${Object.keys(started).join(', ')})`
+    if (!offered) bad(`At least one model must stay offered${named}: the seller does not start without one (and this dashboard with it)`)
   }
   // Checked once on the whole edit, as the CLI's config commands do: a model turned on without the unit pricing its plugin needs.
-  const providersAfter = providersBefore && effectiveProviders()
+  const providersAfter = started
   if (providersBefore && providersAfter) {
     // A dashboard in the seller's own process checks prices its environment supplies too; one beside a seller started
     // elsewhere can't read that environment, so such prices are left to the seller to check at start.

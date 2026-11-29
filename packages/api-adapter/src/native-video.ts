@@ -213,7 +213,7 @@ export function nativeVideoFacts(request: SerializedHttpRequest, parsedBody?: Re
   for (const name of ['resolution', 'aspect_ratio']) {
     if (body[name] !== undefined && body[name] !== null && typeof body[name] !== 'string') throw new Error(`Video "${name}" must be text`);
   }
-  const audio = route.protocol === 'fal-video' ? body.generate_audio ?? body.audio : body.audio;
+  const audio = route.protocol === 'fal-video' ? falVideoAudio(body) : body.audio;
   return {
     protocol: route.protocol, action: route.action,
     ...(duration === undefined ? {} : { duration }),
@@ -244,6 +244,12 @@ function veniceQueueId(body: JsonObject | null): string | null {
 function veniceDuration(value: unknown): number | undefined | null {
   if (typeof value === 'string' && VENICE_AUTO_DURATIONS.has(value)) return undefined;
   return positiveInteger(typeof value === 'string' ? value.replace(/s$/, '') : value);
+}
+
+/** A fal-video create's audio choice as billing reads it: the first of `generate_audio` and `audio` that is set, when a boolean. */
+export function falVideoAudio(body: Record<string, unknown>): boolean | undefined {
+  const audio = body.generate_audio ?? body.audio;
+  return typeof audio === 'boolean' ? audio : undefined;
 }
 
 /**

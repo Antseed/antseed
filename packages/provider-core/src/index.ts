@@ -15,6 +15,7 @@ export {
   parseMaxConcurrency,
   parseMinBalanceUsd,
   parseRequiredUnitPricing,
+  UNIT_BILLING_MODELS_CONFIG_FIELD,
   parseServicePricingJson,
   parseFallbackUpstreamsJson,
   type FallbackUpstreamConfig,
@@ -34,5 +35,5 @@ export { videoFrames, videoProviderBaseUrl, videoProviderServices, videoUrlList 
 export { FAL_PLATFORM_URL, FAL_SCHEMA_URL, falEndpointInput, falErrorReason, falUpstreamAccountStatus, isFalEndpointId, readFalAccount, readFalModelStatuses, type FalAccount, type FalEndpointInput, type FalSchemaProperty } from './fal.js';
 export { openAiError } from './openai-error.js';
 export { readBounded } from './bounded-read.js';
-export { readJsonRecord, writeJsonFileAtomic } from './json-file.js';
+export { readJsonRecord, readJsonRecordStrict, writeJsonFileAtomic } from './json-file.js';
 export { ANTHROPIC_DEFAULT_VERSION, anthropicMessagesRelay, anthropicRejectedSamplingFields } from './anthropic-messages.js';

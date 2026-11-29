@@ -1,7 +1,7 @@
 /* The Runware models this plugin serves and the translation of a buyer's fal-style create into a Runware
    `videoInference` task. Pure: no network, no state. */
 import type { ServiceApiProtocol } from '@antseed/node';
-import { REFERENCE_VIDEO_FIELDS as REFERENCE_VIDEO_FIELDS_BY_PROTOCOL, VIDEO_SOURCE_FIELDS, videoDurationSeconds, videoSourceLengthProblem } from '@antseed/api-adapter';
+import { falVideoAudio, REFERENCE_VIDEO_FIELDS as REFERENCE_VIDEO_FIELDS_BY_PROTOCOL, VIDEO_SOURCE_FIELDS, videoDurationSeconds, videoSourceLengthProblem } from '@antseed/api-adapter';
 import { videoFrames, videoUrlList } from '@antseed/provider-core';
 
 /** The buyer-facing protocol: Antseed's queue paths and fal's request fields. */
@@ -198,11 +198,8 @@ function sizeOf(model: RunwareVideoModel, resolution: string, aspectRatio: strin
   return sizes && Object.hasOwn(sizes, ratio) ? sizes[ratio] : undefined;
 }
 
-/** The create's audio choice, from the first of `generate_audio` and `audio` that is set, as billing reads it. */
-export function audioOf(input: Record<string, unknown>): boolean | undefined {
-  const audio = input.generate_audio ?? input.audio;
-  return typeof audio === 'boolean' ? audio : undefined;
-}
+/** The create's audio choice, read as billing reads it. */
+export const audioOf = falVideoAudio;
 
 function taskOf(input: Record<string, unknown>): string {
   return typeof input.task === 'string' ? input.task : 'reference';
@@ -215,9 +212,12 @@ function sourceVideoTask(input: Record<string, unknown>): 'edit' | 'extend' | un
 }
 
 /** One frame is the first, two are the first and the last (a last frame alone is refused before this). */
-function frameImagesOf(input: Record<string, unknown>): string[] {
-  const { first, last } = videoFrames(input);
+function frameList({ first, last }: { first?: string; last?: string }): string[] {
   return first ? [first, ...(last ? [last] : [])] : [];
+}
+
+function frameImagesOf(input: Record<string, unknown>): string[] {
+  return frameList(videoFrames(input));
 }
 
 interface KlingElement { frontal_image_url?: unknown; reference_image_urls?: unknown; video_url?: unknown }
@@ -242,6 +242,8 @@ function klingElementProblem(elements: KlingElement[], hasFrame: boolean): strin
     const hasImage = typeof element.frontal_image_url === 'string' && element.frontal_image_url.length > 0;
     if (hasVideo === hasImage) return 'each element needs either frontal_image_url or video_url';
     if (present(element.reference_image_urls) && !isUrlList(element.reference_image_urls)) return 'an element\'s reference_image_urls must be a list of URLs';
+    // A video element sends only its video, so reference images beside it would be left out unseen.
+    if (hasVideo && videoUrlList(element.reference_image_urls).length > 0) return 'an element with video_url takes no reference_image_urls';
     if (hasVideo) videos += 1;
   }
   return videos > 1 ? 'only one element can have a video' : null;
@@ -328,7 +330,7 @@ export function runwareRequestProblem(model: RunwareVideoModel, input: Record<st
   const frames = videoFrames(input);
   const hasFrame = Boolean(frames.first);
   if (frames.last && !hasFrame) return 'end_image_url needs a start image (start_image_url or image_url)';
-  if (!mediaInputs(frameImagesOf(input), references, elements).every(forwardableMedia)) return 'send media as public https URLs or inline data: URLs';
+  if (!mediaInputs(frameList(frames), references, elements).every(forwardableMedia)) return 'send media as public https URLs or inline data: URLs';
   const aspectRatio = aspectRatioOf(input);
   // Any ratio sent but `auto` must be one the model sizes, an empty one included: an unknown ratio would leave the task without a size.
   if (present(input.aspect_ratio) && input.aspect_ratio !== 'auto' && (aspectRatio === undefined || !Object.hasOwn(sizes, aspectRatio))) {

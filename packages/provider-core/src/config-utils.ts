@@ -142,6 +142,14 @@ export function parseMaxConcurrency(config: Record<string, string | undefined>):
   return parsePositiveIntegerSetting(config, MAX_CONCURRENCY_CONFIG_FIELD.key, DEFAULT_MAX_CONCURRENCY);
 }
 
+/** The media plugins' required `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` setting, read by `parseRequiredUnitPricing`. */
+export const UNIT_BILLING_MODELS_CONFIG_FIELD: ConfigField = {
+  key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON',
+  label: 'Unit Pricing',
+  type: 'string',
+  required: true,
+};
+
 /**
  * Unit pricing for services that cannot be served without it (the media plugins): parsed like
  * {@link parseServiceUnitBillingModelsJson}, and every service must have a model for `protocol`.

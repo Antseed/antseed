@@ -1,16 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { classifyRunwarePoll, jobRequestId, parseJobRequestId, runwareErrorReason } from './api.js';
+import { classifyRunwarePoll, jobRequestId, parseJobRequestId, runwareErrorReason, serviceTag } from './api.js';
 
 const TASK = '0b8f9c3e-6a52-4c1f-9d55-2f0f6c1b7a10';
 
 describe('job request IDs', () => {
   it('carry the task UUID and the time the job was accepted', () => {
-    const id = jobRequestId(TASK, 1_795_000_000_000);
+    const id = jobRequestId(TASK, 1_795_000_000_000, 'bytedance/seedance-2.5/text-to-video');
     expect(id).toMatch(/^[A-Za-z0-9-]{1,128}$/);
-    expect(parseJobRequestId(id)).toEqual({ taskUUID: TASK, acceptedAt: 1_795_000_000_000 });
+    expect(parseJobRequestId(id)).toEqual({ taskUUID: TASK, acceptedAt: 1_795_000_000_000, serviceTag: serviceTag('bytedance/seedance-2.5/text-to-video') });
+    expect(serviceTag('a')).not.toBe(serviceTag('b'));
   });
 
-  it.each([TASK, `${TASK}-`, `${TASK}-ZZ`, `${TASK}-!`, 'x'.repeat(40), `not-a-uuid-at-all-0000000000000000000-abc`])('refuse %s', (id) => {
+  it.each([TASK, `${TASK}-`, `${TASK}-ZZ`, `${TASK}-!`, `${TASK}-abc`, `${TASK}-abc-xyz12345`, 'x'.repeat(40), `not-a-uuid-at-all-0000000000000000000-abc`])('refuse %s', (id) => {
     expect(parseJobRequestId(id)).toBeNull();
   });
 });

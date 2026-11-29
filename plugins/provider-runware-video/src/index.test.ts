@@ -42,7 +42,7 @@ const request = (path: string, body: object, headers: Record<string, string> = {
 const create = (body: object = { model: SERVICE, prompt: 'an ant', duration: 5, resolution: '720p' }) => request('/fal/v1/video/queue', body);
 const TASK = '0b8f9c3e-6a52-4c1f-9d55-2f0f6c1b7a10';
 /** The request_id of TASK accepted `ageMs` ago. */
-const jobId = (ageMs = 0) => jobRequestId(TASK, Date.now() - ageMs);
+const jobId = (ageMs = 0) => jobRequestId(TASK, Date.now() - ageMs, SERVICE);
 const retrieve = (ageMs = 0) => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobId(ageMs) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
 const stream = (p: Provider, req = retrieve(), callbacks: Partial<ProviderStreamCallbacks> = {}) =>
   p.handleRequestStream!(req, { signal: new AbortController().signal, onResponseStart() {}, onResponseChunk() {}, ...callbacks });
@@ -198,6 +198,13 @@ describe('runwareRequestProblem', () => {
     expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, reference_video_urls: ['https://a/1.mp4'], video_urls: ['https://a/2.mp4'] })).toContain('not both');
     expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: { frontal_image_url: 'https://a/f.png' } })).toBe('elements must be a list of objects');
     expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: ['https://a/f.png'] })).toBe('elements must be a list of objects');
+  });
+
+  it('refuses a Kling video element that also lists reference images, which would be left out', () => {
+    expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: [{ video_url: 'https://a/v.mp4', reference_image_urls: ['https://a/r.png'] }] }))
+      .toBe('an element with video_url takes no reference_image_urls');
+    expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: [{ video_url: 'https://a/v.mp4', reference_image_urls: [] }] })).toBeNull();
+    expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: [{ frontal_image_url: 'https://a/f.png', reference_image_urls: ['https://a/r.png'] }] })).toBeNull();
   });
 
   it('refuses an aspect ratio that is empty or not text, which would leave the task without a size', () => {
@@ -436,7 +443,7 @@ describe('create', () => {
     vi.stubGlobal('fetch', fetchMock);
     const response = await provider().handleRequest(create());
     expect(response.statusCode).toBe(200);
-    expect(parse(response.body).request_id).toMatch(new RegExp(`^${sentTasks(fetchMock)[0].taskUUID}-[0-9a-z]+$`));
+    expect(parse(response.body).request_id).toMatch(new RegExp(`^${sentTasks(fetchMock)[0].taskUUID}-[0-9a-z]+-[0-9a-f]{8}$`));
     expect(sentTasks(fetchMock, 1)).toEqual([{ taskType: 'getResponse', taskUUID: sentTasks(fetchMock)[0].taskUUID }]);
   });
 
@@ -720,7 +727,7 @@ describe('retrieve', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const acceptedAt = Date.now() - JOB_DEADLINE_MS + 60_000;
-    const retrieveJob = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(TASK, acceptedAt) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
+    const retrieveJob = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(TASK, acceptedAt, SERVICE) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
     let finish!: () => void;
     const video = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array(4)); finish = () => controller.close(); } });
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
@@ -782,7 +789,7 @@ describe('retrieve', () => {
       const [task] = JSON.parse(init!.body as string);
       return runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: task.taskUUID }] }, 400);
     }));
-    const retrieveTask = (taskUUID: string) => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(taskUUID, Date.now()) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
+    const retrieveTask = (taskUUID: string) => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(taskUUID, Date.now(), SERVICE) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
     // Two providers, each failing its own job, each saving the file after the other loaded it.
     const first = provider({ ANTSEED_DATA_DIR: dataDir });
     const second = provider({ ANTSEED_DATA_DIR: dataDir });
@@ -833,6 +840,31 @@ describe('retrieve', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('serves a job only under the service that accepted it', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    // A job of the Seedance service, fetched under the Kling one.
+    const crossed = request('/fal/v1/video/retrieve', { model: KLING, request_id: jobId() }, { 'x-antseed-service': KLING, 'x-antseed-video-download': 'video-stream-v1' });
+    const response = await stream(provider(), crossed);
+    expect(response.statusCode).toBe(404);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('polls nothing it might have failed while the saved record can\'t be read, and never overwrites it', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    writeFileSync(join(dataDir, 'runware-video-failed-jobs.json'), '{ broken');
+    const fetchMock = vi.fn(async () => runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/v.mp4' }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const p = provider({ ANTSEED_DATA_DIR: dataDir });
+    expect((await stream(p, retrieve())).statusCode).toBe(502);
+    expect(fetchMock).not.toHaveBeenCalled();
+    // Its deadline still ends the job, and the unreadable file stays as it was.
+    expect(parse((await stream(p, retrieve(JOB_DEADLINE_MS + 1))).body)).toMatchObject({ status: 'FAILED' });
+    expect(readFileSync(join(dataDir, 'runware-video-failed-jobs.json'), 'utf8')).toBe('{ broken');
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
   it('never delivers a job it reported failed, even when Runware later finds it', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     let polls = 0;
@@ -853,7 +885,7 @@ describe('retrieve', () => {
   it('releases a job at the deadline when the video it fetched was never sent', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const acceptedAt = Date.now() - JOB_DEADLINE_MS + 60_000;
-    const retrieveJob = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(TASK, acceptedAt) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
+    const retrieveJob = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(TASK, acceptedAt, SERVICE) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
     // The result link answers with something other than a video, so the streamer refuses it before sending anything.
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
       ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] })

@@ -9,8 +9,9 @@ import {
   MAX_CONCURRENCY_CONFIG_FIELD,
   parseMaxConcurrency,
   parseMinBalanceUsd,
-  readJsonRecord,
+  readJsonRecordStrict,
   parseRequiredUnitPricing,
+  UNIT_BILLING_MODELS_CONFIG_FIELD,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
   fetchVideoFile,
@@ -26,6 +27,7 @@ import {
 } from '@antseed/provider-core';
 import {
   CREATE_BUDGET_MS,
+  serviceTag,
   classifyRunwarePoll,
   createSubmitTimeoutMs,
   JOB_DEADLINE_MS,
@@ -82,7 +84,8 @@ function endedJobsOf(stored: Record<string, unknown>): EndedJobs {
 function saveEndedJobs(dataDir: string | undefined, jobs: EndedJobs): boolean {
   if (!dataDir) return true;
   try {
-    const merged = new Map([...endedJobsOf(readJsonRecord(dataDir, ENDED_JOBS_FILE)), ...jobs]);
+    // An unreadable file is not overwritten: its records would be lost.
+    const merged = new Map([...endedJobsOf(readJsonRecordStrict(dataDir, ENDED_JOBS_FILE)), ...jobs]);
     writeJsonFileAtomic(dataDir, ENDED_JOBS_FILE, Object.fromEntries(merged));
     return true;
   } catch (err) {
@@ -109,7 +112,7 @@ const plugin: AntseedProviderPlugin = {
     { key: 'RUNWARE_VIDEO_MIN_BALANCE_USD', label: 'Minimum Balance (USD)', type: 'number', default: 0 },
     { key: 'ANTSEED_ALLOWED_SERVICES', label: 'Services', type: 'string[]', required: true },
     { key: 'ANTSEED_SERVICE_ALIAS_MAP_JSON', label: 'Service Aliases', type: 'string' },
-    { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Unit Pricing', type: 'string', required: true },
+    UNIT_BILLING_MODELS_CONFIG_FIELD,
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
     MAX_CONCURRENCY_CONFIG_FIELD,
     MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
@@ -238,7 +241,7 @@ const plugin: AntseedProviderPlugin = {
       active += 1;
       const taskUUID = randomUUID();
       const until = Date.now() + CREATE_BUDGET_MS;
-      const accepted = () => json(request, 200, { model: service, request_id: jobRequestId(taskUUID, Date.now()), status: 'IN_QUEUE' });
+      const accepted = () => json(request, 200, { model: service, request_id: jobRequestId(taskUUID, Date.now(), service), status: 'IN_QUEUE' });
       try {
         const upstream = await call([runwareTask(air, model, body, taskUUID)], AbortSignal.timeout(createSubmitTimeoutMs(request.body.length)));
         if (upstream.status === 429) {
@@ -281,26 +284,64 @@ const plugin: AntseedProviderPlugin = {
 
     const streamUpstream = createVideoResponseStreamer(maxDownloads);
     /** Task UUID → retrieves of it past the deadline check and not yet done: polling, or streaming its video. */
-    const delivering = new Map<string, number>();
+    const deliveries = new Map<string, number>();
+    /** One retrieve's hold on its job: whether other retrieves are delivering it, and the release once this one is done. */
+    const deliveryHold = () => {
+      let claimed: string | undefined;
+      return {
+        othersDelivering: (taskUUID: string) => (deliveries.get(taskUUID) ?? 0) > (claimed === taskUUID ? 1 : 0),
+        claim: (taskUUID: string) => {
+          claimed = taskUUID;
+          deliveries.set(taskUUID, (deliveries.get(taskUUID) ?? 0) + 1);
+        },
+        // Only a video sent in full is charged, after its retrieve returns, so its job stays held while that charge settles;
+        // a busy, refused or cut-off download lets go at once.
+        release: (delivered: boolean) => {
+          const taskUUID = claimed;
+          if (!taskUUID) return;
+          const drop = () => {
+            const left = (deliveries.get(taskUUID) ?? 1) - 1;
+            if (left > 0) deliveries.set(taskUUID, left);
+            else deliveries.delete(taskUUID);
+          };
+          if (delivered) setTimeout(drop, DELIVERY_SETTLE_MS).unref?.();
+          else drop();
+        },
+      };
+    };
     /**
-     * Task UUID → a job reported FAILED, its acceptance time and reason. FAILED closes its payment channel, so a later
-     * retrieve answers the same and never delivers a video that could no longer be paid for. Saved in the seller's data
-     * directory so a restart keeps them, and dropped past the deadline, after which every retrieve fails anyway.
+     * The jobs Runware reported failed, with their acceptance time and reason, or null while the saved file can't be read.
+     * FAILED closes a job's payment channel, so a later retrieve answers the same and never delivers a video that could no
+     * longer be paid for. Saved in the seller's data directory so a restart keeps them, and dropped past the deadline,
+     * after which every retrieve fails anyway.
      */
-    const ended = dataDir ? endedJobsOf(readJsonRecord(dataDir, ENDED_JOBS_FILE)) : new Map() as EndedJobs;
+    let unreadableWarned = false;
+    const loadEnded = (): EndedJobs | null => {
+      if (!dataDir) return new Map();
+      try {
+        const jobs = endedJobsOf(readJsonRecordStrict(dataDir, ENDED_JOBS_FILE));
+        unreadableWarned = false;
+        return jobs;
+      } catch (err) {
+        if (!unreadableWarned) console.warn(`[runware-video] Could not read ${ENDED_JOBS_FILE}; jobs before their deadline are not polled until it can be read: ${err instanceof Error ? err.message : String(err)}`);
+        unreadableWarned = true;
+        return null;
+      }
+    };
+    let ended = loadEnded();
     /**
      * Ends a job Runware reports failed: FAILED, unless another retrieve is still delivering its video, whose charge needs
      * the payment channel that FAILED would close; then the job stays IN_PROGRESS until that retrieve is done. The buyer
      * gets `reason`; the saved record keeps `savedReason`.
      */
-    const endJob = (request: SerializedHttpRequest, job: { taskUUID: string; acceptedAt: number; reason: string; savedReason: string; log: string; othersDelivering: boolean }) => {
+    const endJob = (request: SerializedHttpRequest, jobs: EndedJobs, job: { taskUUID: string; acceptedAt: number; reason: string; savedReason: string; log: string; othersDelivering: boolean }) => {
       if (job.othersDelivering) return json(request, 200, { status: 'IN_PROGRESS' });
-      for (const [id, saved] of ended) if (Date.now() - saved.acceptedAt > JOB_DEADLINE_MS) ended.delete(id);
-      ended.set(job.taskUUID, { acceptedAt: job.acceptedAt, reason: job.savedReason });
+      for (const [id, saved] of jobs) if (Date.now() - saved.acceptedAt > JOB_DEADLINE_MS) jobs.delete(id);
+      jobs.set(job.taskUUID, { acceptedAt: job.acceptedAt, reason: job.savedReason });
       // A failure only counts once it is saved: forgotten after a restart, it would let a later retrieve deliver the video
       // after FAILED closed its channel. Unsaved, the job stays open and ends at its deadline, which needs no record.
-      if (!saveEndedJobs(dataDir, ended)) {
-        ended.delete(job.taskUUID);
+      if (!saveEndedJobs(dataDir, jobs)) {
+        jobs.delete(job.taskUUID);
         return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
       }
       console.warn(job.log);
@@ -351,15 +392,16 @@ const plugin: AntseedProviderPlugin = {
         if (!retrieve || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or request_id');
         const { service } = retrieve;
         const job = parseJobRequestId(videoRoute.resourceId);
-        let claimed: string | undefined;
+        const hold = deliveryHold();
         let delivered = false;
-        /** Whether another retrieve of the job is delivering its video, whose charge needs the payment channel. */
-        const othersDelivering = (taskUUID: string) => (delivering.get(taskUUID) ?? 0) > (claimed === taskUUID ? 1 : 0);
         try {
           const response = await retrieveVideo(request, callbacks, streamUpstream, 'Runware', async (signal) => {
-            if (!job) return error(request, 404, 'resource_not_found', 'Video job not found');
+            // A job is served only under the service that accepted it: under another, a provider could ask another Runware
+            // account, or end a job its own provider is still delivering.
+            if (!job || job.serviceTag !== serviceTag(service)) return error(request, 404, 'resource_not_found', 'Video job not found');
             const { taskUUID, acceptedAt } = job;
-            const over = ended.get(taskUUID);
+            ended ??= loadEnded();
+            const over = ended?.get(taskUUID);
             if (over) return json(request, 200, { status: 'FAILED', error: over.reason });
             // A lost task would report `processing` forever, and an upstream that keeps failing would answer nothing. From the
             // deadline on, the job ends whatever Runware would say, success included: FAILED releases its payment channel,
@@ -368,13 +410,16 @@ const plugin: AntseedProviderPlugin = {
             if (Date.now() - acceptedAt > JOB_DEADLINE_MS) {
               // The deadline follows from the request ID itself, so it needs no saved record and ends the job even when
               // nothing can be saved; only a delivery still in flight holds it open.
-              if (othersDelivering(taskUUID)) return json(request, 200, { status: 'IN_PROGRESS' });
+              if (hold.othersDelivering(taskUUID)) return json(request, 200, { status: 'IN_PROGRESS' });
               const reason = `The job is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`;
               console.warn(`[runware-video] ${service} job ${taskUUID}: ${reason}`);
               return json(request, 200, { status: 'FAILED', error: reason });
             }
-            claimed = taskUUID;
-            delivering.set(taskUUID, (delivering.get(taskUUID) ?? 0) + 1);
+            // Without the record of failed jobs, this one might be a job already failed, whose channel is closed: it is not
+            // polled until the record can be read again (its deadline still ends it).
+            if (!ended) return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
+            const jobs = ended;
+            hold.claim(taskUUID);
             const response = await call([{ taskType: 'getResponse', taskUUID }], signal);
             const poll = classifyRunwarePoll(response.status, await readJson(response), taskUUID);
             if (poll.state === 'unavailable') return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
@@ -384,7 +429,7 @@ const plugin: AntseedProviderPlugin = {
               // Content-free sellers keep no request content, so neither the log nor the saved record holds the reason.
               const contentFree = isContentFreeLogging();
               const log = `[runware-video] ${service} job ${taskUUID} failed${contentFree ? '' : `: ${poll.reason}`}`;
-              return endJob(request, { taskUUID, acceptedAt, reason: poll.reason, savedReason: contentFree ? 'Runware reports the job failed' : poll.reason, log, othersDelivering: othersDelivering(taskUUID) });
+              return endJob(request, jobs, { taskUUID, acceptedAt, reason: poll.reason, savedReason: contentFree ? 'Runware reports the job failed' : poll.reason, log, othersDelivering: hold.othersDelivering(taskUUID) });
             }
             if (poll.state === 'queued') return json(request, 200, { status: 'IN_QUEUE' });
             if (poll.state === 'processing') return json(request, 200, { status: 'IN_PROGRESS' });
@@ -401,17 +446,7 @@ const plugin: AntseedProviderPlugin = {
           delivered = response.headers[ANTSEED_STREAMING_RESPONSE_HEADER] === '1';
           return response;
         } finally {
-          if (claimed) {
-            const job = claimed;
-            const release = () => {
-              const left = (delivering.get(job) ?? 1) - 1;
-              if (left > 0) delivering.set(job, left);
-              else delivering.delete(job);
-            };
-            // Only a video sent in full is charged; a busy, refused or cut-off download releases the job at once.
-            if (delivered) setTimeout(release, DELIVERY_SETTLE_MS).unref?.();
-            else release();
-          }
+          hold.release(delivered);
         }
       },
     };

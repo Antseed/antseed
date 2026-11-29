@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { videoSubmitTimeoutMs } from '@antseed/provider-core';
 
 /* Reading Runware's task API answers, the job IDs this plugin hands buyers, and how long a create may take. */
@@ -33,21 +34,26 @@ export const JOB_DEADLINE_MS = 60 * 60_000;
 const TASK_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * The `request_id` a buyer gets for an accepted job: the Runware task UUID and, after a dash, when it was
- * accepted (milliseconds, base 36). The time travels with the job, so a lost task can be ended without the
+ * The `request_id` a buyer gets for an accepted job: the Runware task UUID, when it was accepted (milliseconds,
+ * base 36) and the tag of the service it was accepted under, each after a dash. The time travels with the job, so a lost task can be ended without the
  * seller keeping any state; the seller only lets a buyer fetch the jobs it accepted for that buyer.
  */
-export function jobRequestId(taskUUID: string, acceptedAt: number): string {
-  return `${taskUUID}-${acceptedAt.toString(36)}`;
+export function jobRequestId(taskUUID: string, acceptedAt: number, service: string): string {
+  return `${taskUUID}-${acceptedAt.toString(36)}-${serviceTag(service)}`;
 }
 
-/** The task UUID and acceptance time of a `request_id`, or null when it is not one this plugin made. */
-export function parseJobRequestId(requestId: string): { taskUUID: string; acceptedAt: number } | null {
+/** A short tag of the service a job was accepted under: a retrieve is served only under that service. */
+export function serviceTag(service: string): string {
+  return createHash('sha256').update(service).digest('hex').slice(0, 8);
+}
+
+/** The task UUID, acceptance time and service tag of a `request_id`, or null when it is not one this plugin made. */
+export function parseJobRequestId(requestId: string): { taskUUID: string; acceptedAt: number; serviceTag: string } | null {
   const taskUUID = requestId.slice(0, 36);
-  const stamp = requestId.slice(36);
-  if (!TASK_UUID.test(taskUUID) || !/^-[0-9a-z]{1,11}$/.test(stamp)) return null;
-  const acceptedAt = parseInt(stamp.slice(1), 36);
-  return Number.isSafeInteger(acceptedAt) ? { taskUUID, acceptedAt } : null;
+  const rest = /^-([0-9a-z]{1,11})-([0-9a-f]{8})$/.exec(requestId.slice(36));
+  if (!TASK_UUID.test(taskUUID) || !rest) return null;
+  const acceptedAt = parseInt(rest[1]!, 36);
+  return Number.isSafeInteger(acceptedAt) ? { taskUUID, acceptedAt, serviceTag: rest[2]! } : null;
 }
 
 /** Codes that describe the seller's account, not the job: the job may still finish once the seller fixes them. */
