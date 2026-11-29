@@ -1,9 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider, ProviderStreamCallbacks, SerializedHttpRequest } from '@antseed/node';
-import { CREATE_BUDGET_MS, createSubmitTimeoutMs, JOB_DEADLINE_MS, jobRequestId } from './api.js';
+import { accountTag, CREATE_BUDGET_MS, createSubmitTimeoutMs, JOB_DEADLINE_MS, jobRequestId } from './api.js';
 import { FAILED_JOB_RETENTION_MS } from './failed-jobs.js';
 import plugin, { KNOWN_UPSTREAM_MODELS, RUNWARE_DEFAULT_BASE_URL } from './index.js';
 import { RUNWARE_VIDEO_MODELS, supportedParameters } from './translate.js';
@@ -41,7 +41,8 @@ const request = (path: string, body: object, headers: Record<string, string> = {
 const create = (body: object = { model: SERVICE, prompt: 'an ant', duration: 5, resolution: '720p' }) => request('/fal/v1/video/queue', body);
 const TASK = '0b8f9c3e-6a52-4c1f-9d55-2f0f6c1b7a10';
 /** The request_id of TASK accepted `ageMs` ago. */
-const jobId = (ageMs = 0) => jobRequestId(TASK, Date.now() - ageMs, SERVICE);
+const ACCOUNT = accountTag('seller-secret');
+const jobId = (ageMs = 0) => jobRequestId(TASK, Date.now() - ageMs, SERVICE, ACCOUNT);
 const retrieve = (ageMs = 0) => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobId(ageMs) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
 const stream = (p: Provider, req = retrieve(), callbacks: Partial<ProviderStreamCallbacks> = {}) =>
   p.handleRequestStream!(req, { signal: new AbortController().signal, onResponseStart() {}, onResponseChunk() {}, ...callbacks });
@@ -211,7 +212,7 @@ describe('create', () => {
     vi.stubGlobal('fetch', fetchMock);
     const response = await provider().handleRequest(create());
     expect(response.statusCode).toBe(200);
-    expect(parse(response.body).request_id).toMatch(new RegExp(`^${sentTasks(fetchMock)[0].taskUUID}-[0-9a-z]+-[0-9a-f]{8}$`));
+    expect(parse(response.body).request_id).toMatch(new RegExp(`^${sentTasks(fetchMock)[0].taskUUID}-[0-9a-z]+-[0-9a-f]{8}-${ACCOUNT}$`));
     expect(sentTasks(fetchMock, 1)).toEqual([{ taskType: 'getResponse', taskUUID: sentTasks(fetchMock)[0].taskUUID }]);
   });
 
@@ -519,6 +520,32 @@ describe('retrieve', () => {
     expect(parse(response.body)).toEqual({ status: 'FAILED', error: 'Runware no longer has this job' });
   });
 
+  it('leaves a job open when an account other than the one that took it reports it lost, and delivers it if that account has it', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    // The seller switched to another key (or provider) while the job was out: that account may not know the task.
+    const other = provider({ RUNWARE_VIDEO_API_KEY: 'other-key', ANTSEED_DATA_DIR: dataDir });
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: TASK }] }, 400)));
+    const lost = await stream(other);
+    expect(lost.statusCode).toBe(502);
+    expect(Buffer.from(lost.body).toString()).not.toContain('FAILED');
+    expect(existsSync(join(dataDir, 'runware-video-failed-jobs.json'))).toBe(false);
+    // The same account under a new key still has it: delivered.
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] })
+      : new Response(Buffer.from('mp4-bytes'), { status: 200, headers: { 'content-type': 'video/mp4' } })));
+    expect((await stream(other)).headers['content-type']).not.toBe('application/json');
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it.each([401, 429, 503])('answers a poll Runware answers %i without waiting for its body, which may never come', async (status) => {
+    const stalled = new ReadableStream<Uint8Array>({ start() {} });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stalled, { status })));
+    const response = await stream(provider());
+    expect(response.statusCode).toBe(502);
+    expect(parse(response.body).error.code).toBe('video_status_unavailable');
+  });
+
   it.each([
     ['an out-of-credit account', () => runware({ data: [], errors: [{ code: 'insufficientCredits', message: 'Insufficient credits', taskUUID: TASK }] }, 400)],
     ['a rejected key', () => runware({ errors: [{ code: 'invalidApiKey', taskUUID: 'N/A' }] }, 401)],
@@ -578,7 +605,7 @@ describe('retrieve', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const acceptedAt = Date.now() - JOB_DEADLINE_MS + 60_000;
-    const retrieveJob = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(TASK, acceptedAt, SERVICE) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
+    const retrieveJob = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(TASK, acceptedAt, SERVICE, ACCOUNT) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
     let finish!: () => void;
     const video = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array(4)); finish = () => controller.close(); } });
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
@@ -640,7 +667,7 @@ describe('retrieve', () => {
       const [task] = JSON.parse(init!.body as string);
       return runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: task.taskUUID }] }, 400);
     }));
-    const retrieveTask = (taskUUID: string) => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(taskUUID, Date.now(), SERVICE) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
+    const retrieveTask = (taskUUID: string) => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(taskUUID, Date.now(), SERVICE, ACCOUNT) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
     // Two providers, each failing its own job, each saving the file after the other loaded it.
     const first = provider({ ANTSEED_DATA_DIR: dataDir });
     const second = provider({ ANTSEED_DATA_DIR: dataDir });
@@ -779,7 +806,7 @@ describe('retrieve', () => {
   it('releases a job at the deadline when the video it fetched was never sent', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const acceptedAt = Date.now() - JOB_DEADLINE_MS + 60_000;
-    const retrieveJob = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(TASK, acceptedAt, SERVICE) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
+    const retrieveJob = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(TASK, acceptedAt, SERVICE, ACCOUNT) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
     // The result link answers with something other than a video, so the streamer refuses it before sending anything.
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
       ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4' }] })

@@ -263,6 +263,18 @@ it('keeps a job open when a result too large to read has a status that says noth
   }
 });
 
+it.each([
+  ['a refused key', () => Response.json({ detail: 'Invalid key' }, { status: 401 })],
+  ['an edge\'s 403', () => new Response('<html>forbidden</html>', { status: 403 })],
+])('keeps a completed job open when its result answers %s, which is about the fetch, not the job', async (_name, answer) => {
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))
+    .mockResolvedValueOnce(answer()));
+  const response = await stream(plugin.createProvider(config) as Provider);
+  expect(response.statusCode).toBe(502);
+  expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
+});
+
 it('reports a job as FAILED without a reason when fal gives none', async () => {
   vi.stubGlobal('fetch', vi.fn()
     .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))

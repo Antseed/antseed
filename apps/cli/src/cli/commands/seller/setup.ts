@@ -13,7 +13,7 @@ import { installPlugin } from '../../../plugins/manager.js';
 import type { AntseedConfig, SellerProviderConfig, SellerServiceConfig } from '../../../config/types.js';
 import { isImageModelId, isSecureVideoBaseUrl } from '@antseed/provider-core';
 import { parseServiceUnitBillingModelsInput } from '../../../config/service-metadata.js';
-import { promptServiceCapabilities, type Prompt, type ServiceKind } from './capability-prompts.js';
+import { askUntil, promptServiceCapabilities, type ServiceKind } from './capability-prompts.js';
 import { createIdentityClient, createStakingClient, normalizeHttpRpcUrl } from '../../payment-utils.js';
 
 export function buildSellerSetupProviderEntry(input: {
@@ -89,17 +89,37 @@ export function setupBaseUrlProblem(pluginName: string, baseUrl: string): string
     : null;
 }
 
+/** The answer that leaves a service's model to the seller's `ANTSEED_SERVICE_ALIAS_MAP_JSON`. */
+const ENVIRONMENT_ALIAS_ANSWER = 'env';
+
 /**
- * Why the wizard's upstream model answer can't be used, or null. A blank answer maps the service to its own id; a plugin
- * that serves only the models it knows refuses to start on another, so the answer (or that id) must be one of them.
+ * The wizard's upstream model answer: the model to save (none when it is the service id), `fromEnv` when the seller's
+ * environment alias map is to map the service, or why the answer can't be used. A blank answer maps the service to its own
+ * id. A plugin that serves only the models it knows refuses to start on another, so the answer (or that id) must be one
+ * of them, or `env`. `earlier` is where the provider's earlier services took their models from: one saved here replaces
+ * the environment's whole map at start, so a provider's services can't mix the two.
  */
-export function setupUpstreamModelProblem(pluginName: string, serviceId: string, answer: string): string | null {
+export function setupUpstreamModelAnswer(
+  pluginName: string,
+  serviceId: string,
+  answer: string,
+  earlier?: 'env' | 'inline',
+): { upstreamModel?: string; fromEnv?: true } | { problem: string } {
   const known = knownUpstreamModels(pluginName);
-  const upstream = answer.trim() || serviceId;
-  return known && !known.includes(upstream)
-    ? `${pluginName} serves only ${known.join(', ')}; ${upstream} would stop the seller at start. Enter one of them.`
-    : null;
+  const text = answer.trim();
+  if (known && text.toLowerCase() === ENVIRONMENT_ALIAS_ANSWER) {
+    return earlier === 'inline' ? { problem: MIXED_ALIASES } : { fromEnv: true };
+  }
+  const upstream = text || serviceId;
+  if (known && !known.includes(upstream)) {
+    return { problem: `${pluginName} serves only ${known.join(', ')}; ${upstream} would stop the seller at start. Enter one of them, or ${ENVIRONMENT_ALIAS_ANSWER} if the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON maps ${serviceId} to one.` };
+  }
+  if (upstream === serviceId) return {};
+  return earlier === 'env' ? { problem: MIXED_ALIASES } : { upstreamModel: upstream };
 }
+
+/** A provider's services take their models from the config or from the seller's environment, not both. */
+const MIXED_ALIASES = 'A provider\'s models are mapped all here or all in the seller\'s environment: one model named here replaces the environment\'s whole ANTSEED_SERVICE_ALIAS_MAP_JSON, leaving the others unmapped';
 
 /**
  * Warnings for a provider the wizard is about to save whose plugin serves only the models it knows. When no service names
@@ -155,15 +175,6 @@ const SETUP_PRICING_NOTE = [
   'Leave it blank to bill cached input at the input price. When other sellers of a model set a cached-input',
   'price, buyers count offers of that model without one at half their trust score.',
 ];
-
-/** Asks `query` until `read` takes the trimmed answer (a blank one included), saying each time why it didn't. */
-async function askUntil<T>(rl: Prompt, query: string, read: (answer: string) => { value: T } | { problem: string }): Promise<T> {
-  for (;;) {
-    const result = read((await rl.question(query)).trim());
-    if ('value' in result) return result.value;
-    console.log(chalk.yellow(`  ${result.problem}`));
-  }
-}
 
 /** `value` for `askUntil`, unless there is a `problem`. */
 function checked<T>(problem: string | null, value: T): { value: T } | { problem: string } {
@@ -340,6 +351,7 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
         // This provider's entry is replaced as a whole; the others stay.
         const otherProviders = Object.fromEntries(Object.entries(config.seller.providers).filter(([name]) => name !== providerName));
         let pricingSource: 'env' | 'inline' | undefined;
+        let aliasSource: 'env' | 'inline' | undefined;
         let addMore = true;
         while (addMore) {
           const serviceIdInput = await rl.question('Service ID (e.g., claude-sonnet-4-6, gpt-4o): ');
@@ -355,8 +367,14 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
 
           const knownModels = knownUpstreamModels(pluginName);
           if (knownModels) console.log(chalk.dim(`  ${pluginName} serves: ${knownModels.join(', ')}`));
-          const upstreamInput = await askUntil(rl, `Upstream model [${serviceId}]: `, (answer) =>
-            checked(setupUpstreamModelProblem(pluginName, serviceId, answer), answer));
+          const upstream = await askUntil(rl, knownModels
+            ? `Upstream model [${serviceId}], or ${ENVIRONMENT_ALIAS_ANSWER} if the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON maps it: `
+            : `Upstream model [${serviceId}]: `, (answer) => {
+            const parsed = setupUpstreamModelAnswer(pluginName, serviceId, answer, aliasSource);
+            return 'problem' in parsed ? parsed : { value: parsed };
+          });
+          if (upstream.fromEnv) aliasSource = 'env';
+          else if (upstream.upstreamModel) aliasSource = 'inline';
           const svcInput = await askPrice(rl, 'Input price (USD/1M, or enter for provider default): ');
           const svcOutput = await askPrice(rl, 'Output price (USD/1M, or enter for provider default): ');
           // A model with its own prices doesn't take the provider's cached-input price, so ask for its own.
@@ -369,7 +387,7 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
               )
             : undefined;
           const categoriesStr = await rl.question('Categories (comma-separated, e.g., chat,coding): ');
-          const capabilities = await promptServiceCapabilities(rl, setupServiceKind(pluginName, upstreamInput || serviceId));
+          const capabilities = await promptServiceCapabilities(rl, setupServiceKind(pluginName, upstream.upstreamModel ?? serviceId));
           const unitPriced = requiredUnitBillingProtocol(pluginName);
           const billing = await askUntil(rl, unitPriced
             ? `Unit billing models JSON by protocol (required, with a ${unitPriced} model, or env to use the seller's environment): `
@@ -382,10 +400,7 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
           else if (billing.models) pricingSource = 'inline';
 
           const service: SellerServiceConfig = {};
-          const upstreamModel = upstreamInput.trim();
-          if (upstreamModel && upstreamModel !== serviceId) {
-            service.upstreamModel = upstreamModel;
-          }
+          if (upstream.upstreamModel) service.upstreamModel = upstream.upstreamModel;
 
           if (ownPrices) {
             // A price left blank is the provider default, as the prompt says.

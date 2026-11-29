@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 
 /* Small JSON files plugins keep in the seller's data directory (`ANTSEED_DATA_DIR`). */
 
@@ -48,8 +48,11 @@ export function writeJsonFileAtomic(dir: string, name: string, data: unknown): v
     }
   }
   // Each new directory's entry goes on disk in its parent, or a power loss could take the path, and the record, with it.
-  // One whose sync failed stays pending, so a later write syncs it before it reports success.
-  for (const entry of [...unsyncedDirectories].sort((a, b) => b.length - a.length)) {
+  // One whose sync failed stays pending, so a later write into it syncs it before reporting success; a write elsewhere
+  // doesn't depend on it.
+  const target = resolve(dir);
+  const pending = [...unsyncedDirectories].filter(entry => entry === target || target.startsWith(entry.endsWith(sep) ? entry : `${entry}${sep}`));
+  for (const entry of pending.sort((a, b) => b.length - a.length)) {
     syncDirectory(dirname(entry));
     unsyncedDirectories.delete(entry);
   }

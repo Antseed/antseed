@@ -11,21 +11,26 @@ export type Prompt = { question(query: string): Promise<string> };
 
 const MODALITY_HINT = SERVICE_CAPABILITY_MODALITIES.join(', ');
 
-async function askUntilValid<T>(
+/** Asks `query` until `read` takes the trimmed answer (a blank one included), saying each time why it didn't. */
+export async function askUntil<T>(rl: Prompt, query: string, read: (answer: string) => { value: T } | { problem: string }): Promise<T> {
+  for (;;) {
+    const result = read((await rl.question(query)).trim());
+    if ('value' in result) return result.value;
+    console.log(chalk.yellow(`  ${result.problem}`));
+  }
+}
+
+/** `askUntil` for an optional field: a blank answer skips it. */
+function askUntilValid<T>(
   rl: Prompt,
   query: string,
   parse: (raw: string) => { value: T } | { error: string },
 ): Promise<T | undefined> {
-  for (;;) {
-    const raw = (await rl.question(query)).trim();
-    if (!raw) return undefined;
+  return askUntil<T | undefined>(rl, query, (raw) => {
+    if (!raw) return { value: undefined };
     const parsed = parse(raw);
-    if ('error' in parsed) {
-      console.log(chalk.red(`  ${parsed.error}`));
-      continue;
-    }
-    return parsed.value;
-  }
+    return 'error' in parsed ? { problem: parsed.error } : parsed;
+  });
 }
 
 function parseTokenCount(field: 'contextWindow' | 'maxOutputTokens'): (raw: string) => { value: number } | { error: string } {

@@ -43,11 +43,20 @@ const TASK_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 /**
  * The `request_id` a buyer gets for an accepted job: the Runware task UUID, when it was accepted (milliseconds,
- * base 36) and the tag of the service it was accepted under, each after a dash. The time travels with the job, so a lost task can be ended without the
- * seller keeping any state; the seller only lets a buyer fetch the jobs it accepted for that buyer.
+ * base 36), the tag of the service it was accepted under and the tag of the Runware account that took it, each after a
+ * dash. The time travels with the job, so a lost task can be ended without the seller keeping any state; the seller only
+ * lets a buyer fetch the jobs it accepted for that buyer.
  */
-export function jobRequestId(taskUUID: string, acceptedAt: number, service: string): string {
-  return `${taskUUID}-${acceptedAt.toString(36)}-${serviceTag(service)}`;
+export function jobRequestId(taskUUID: string, acceptedAt: number, service: string, account: string): string {
+  return `${taskUUID}-${acceptedAt.toString(36)}-${serviceTag(service)}-${account}`;
+}
+
+/**
+ * A short tag of the Runware account a provider's key belongs to, which names neither: only that account can say a job
+ * it took failed, since another (after the seller switched providers or keys) may just not know the task.
+ */
+export function accountTag(apiKey: string): string {
+  return createHash('sha256').update(`runware-account\u0000${apiKey}`).digest('hex').slice(0, 8);
 }
 
 /** A short tag of the service a job was accepted under: a retrieve is served only under that service. */
@@ -55,13 +64,13 @@ export function serviceTag(service: string): string {
   return createHash('sha256').update(service).digest('hex').slice(0, 8);
 }
 
-/** The task UUID, acceptance time and service tag of a `request_id`, or null when it is not one this plugin made. */
-export function parseJobRequestId(requestId: string): { taskUUID: string; acceptedAt: number; serviceTag: string } | null {
+/** The task UUID, acceptance time, service tag and account tag of a `request_id`, or null when this plugin didn't make it. */
+export function parseJobRequestId(requestId: string): { taskUUID: string; acceptedAt: number; serviceTag: string; accountTag: string } | null {
   const taskUUID = requestId.slice(0, 36);
-  const rest = /^-([0-9a-z]{1,11})-([0-9a-f]{8})$/.exec(requestId.slice(36));
+  const rest = /^-([0-9a-z]{1,11})-([0-9a-f]{8})-([0-9a-f]{8})$/.exec(requestId.slice(36));
   if (!TASK_UUID.test(taskUUID) || !rest) return null;
   const acceptedAt = parseInt(rest[1]!, 36);
-  return Number.isSafeInteger(acceptedAt) ? { taskUUID, acceptedAt, serviceTag: rest[2]! } : null;
+  return Number.isSafeInteger(acceptedAt) ? { taskUUID, acceptedAt, serviceTag: rest[2]!, accountTag: rest[3]! } : null;
 }
 
 /** Codes that describe the seller's account, not the job: the job may still finish once the seller fixes them. */
@@ -79,6 +88,11 @@ export function runwareErrorKind(code: unknown): 'rate_limited' | 'temporary' | 
 /** Statuses of a status request that failed on its own: a timeout, a refused key, a rate limit. */
 const TEMPORARY_STATUSES = new Set([401, 403, 408, 429]);
 
+/** Whether a `getResponse` status alone says nothing about the job (see `classifyRunwarePoll`), so its body needn't be read. */
+export function isUnavailablePollStatus(status: number): boolean {
+  return TEMPORARY_STATUSES.has(status) || status >= 500;
+}
+
 /** Where a job stands by one `getResponse` answer. `unavailable` (temporary, account or unreadable) leaves it open. */
 export type RunwarePoll =
   | { state: 'unavailable' }
@@ -93,7 +107,7 @@ export type RunwarePoll =
  */
 export function classifyRunwarePoll(status: number, body: Record<string, unknown> | null, taskUUID: string): RunwarePoll {
   // A timed-out, refused, rate-limited or failing status request says nothing about the job.
-  if (TEMPORARY_STATUSES.has(status) || status >= 500) return { state: 'unavailable' };
+  if (isUnavailablePollStatus(status)) return { state: 'unavailable' };
   // A temporary or account error anywhere in the answer says nothing final about the job, even beside a task's error.
   const errors = runwareErrors(body);
   if (errors.some(entry => (typeof entry.code === 'string' && ACCOUNT_ERROR_CODES.has(entry.code)) || runwareErrorKind(entry.code) !== undefined)) {
@@ -116,6 +130,44 @@ export function classifyRunwarePoll(status: number, body: Record<string, unknown
   if (result.status === 'processing') return { state: 'processing' };
   if (result.status !== 'success') return { state: 'unavailable' };
   return { state: 'succeeded', ...(typeof result.videoURL === 'string' && result.videoURL.startsWith('https://') ? { videoURL: result.videoURL } : {}) };
+}
+
+/** What a create's answer says. `unclear`: Runware may have taken the task without saying so, so it is looked up. */
+export type RunwareCreateAnswer =
+  | { outcome: 'accepted' | 'key_refused' | 'out_of_credit' | 'rate_limited' | 'unclear' | 'not_taken' }
+  | { outcome: 'refused'; status: number; reason: string };
+
+/** What a create's HTTP status alone says, before its body is read: a rate limit, or the seller's key refused. */
+export function runwareCreateStatus(status: number): 'rate_limited' | 'key_refused' | undefined {
+  if (status === 429) return 'rate_limited';
+  return status === 401 ? 'key_refused' : undefined;
+}
+
+/** What a create's answer says about its task (`taskUUID`). */
+export function classifyRunwareCreate(status: number, body: Record<string, unknown> | null, taskUUID: string): RunwareCreateAnswer {
+  const byStatus = runwareCreateStatus(status);
+  if (byStatus) return { outcome: byStatus };
+  const errors = runwareErrors(body);
+  // The account's codes, at any status (Runware may answer a refused key 400 or even 200) and in any entry.
+  if (errors.some(entry => entry.code === 'invalidApiKey')) return { outcome: 'key_refused' };
+  if (errors.some(entry => entry.code === 'insufficientCredits')) return { outcome: 'out_of_credit' };
+  // A rate limit in the answer's body, whatever its status, is one too.
+  const kinds = errors.map(entry => runwareErrorKind(entry.code));
+  if (kinds.includes('rate_limited')) return { outcome: 'rate_limited' };
+  // A refusal of the request (a 4xx other than the seller's own key), also one Runware answers 2xx, passes on with its
+  // reason. A timeout (HTTP 408, which a proxy between may answer after passing the create on, or a temporary code such
+  // as Runware unavailable) is no refusal: Runware may have taken the job.
+  const rejection = errors[0];
+  const timedOut = status === 408 || kinds.includes('temporary');
+  const ok = status >= 200 && status < 300;
+  const refused = !timedOut && status >= 400 && status < 500 && status !== 403;
+  if (refused || (ok && rejection && !timedOut)) {
+    return { outcome: 'refused', status: refused ? status : 400, reason: runwareErrorReason(rejection) ?? `Runware answered HTTP ${status}` };
+  }
+  if (ok && !rejection && runwareData(body).some(entry => entry.taskUUID === taskUUID)) return { outcome: 'accepted' };
+  // A job Runware runs is billed to the seller, so one it may have taken without saying so is looked up. An edge's bare
+  // 403 or any other answer is a clear no.
+  return status >= 500 || timedOut || (ok && !rejection) ? { outcome: 'unclear' } : { outcome: 'not_taken' };
 }
 
 /** How often, how far apart and how long a create with a lost answer is looked up: Runware may still be registering the task. */

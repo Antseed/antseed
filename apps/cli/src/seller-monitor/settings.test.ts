@@ -323,6 +323,20 @@ test('the dashboard refuses to turn on a video service another started provider 
   assert.deepEqual(applySellerSettingsPatch(raw(), turnOn, ['backup'], sellerEnv), ['services', 'pricing'])
 })
 
+test('the dashboard lets an edit take a provider out of a video service several already share', () => {
+  const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
+  // Saved through the CLI, which only warns: three providers already offer seedance.
+  const raw = () => ({ seller: { providers: Object.fromEntries(['a', 'b', 'c'].map((name) => [name, {
+    plugin: 'runware-video', services: { seedance: { upstreamModel: 'bytedance:seedance@2.5' }, [`kling-${name}`]: { upstreamModel: 'klingai:kling-video@3-pro' } },
+  }])) } })
+  const sellerEnv = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify(Object.fromEntries(['seedance', 'kling-a', 'kling-b', 'kling-c'].map((id) => [id, { 'fal-video': perSecond }]))) }
+  assert.deepEqual(applySellerSettingsPatch(raw(), { pricing: [{ provider: 'a', service: 'seedance', enabled: false }] }, null, sellerEnv), ['services', 'pricing'])
+  // Adding one to it is still refused.
+  const two = raw()
+  ;(two.seller.providers as Record<string, { services: Record<string, { enabled?: boolean }> }>).c!.services.seedance!.enabled = false
+  assert.throws(() => applySellerSettingsPatch(two, { pricing: [{ provider: 'c', service: 'seedance', enabled: true }] }, null, sellerEnv), /a\/seedance, b\/seedance and c\/seedance all offer the video service seedance/)
+})
+
 test('the dashboard neither adds nor turns on a Runware model the plugin would refuse at start', () => {
   const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
   const raw = () => ({ seller: { providers: {

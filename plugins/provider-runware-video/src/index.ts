@@ -6,6 +6,8 @@ import {
   buildServiceApiProtocols,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
+  serviceAliasCollisions,
+  serviceAliasKey,
   MAX_CONCURRENCY_CONFIG_FIELD,
   isSecureUpstreamUrl,
   parseMaxConcurrency,
@@ -25,17 +27,19 @@ import {
   videoProviderServices,
 } from '@antseed/provider-core';
 import {
+  accountTag,
   CREATE_BUDGET_MS,
   serviceTag,
+  classifyRunwareCreate,
   classifyRunwarePoll,
   createSubmitTimeoutMs,
   isRunwareMediaHost,
+  isUnavailablePollStatus,
   JOB_DEADLINE_MS,
   jobRequestId,
   parseJobRequestId,
+  runwareCreateStatus,
   runwareData,
-  runwareErrorReason,
-  runwareErrorKind,
   runwareErrors,
   TASK_LOOKUP_ATTEMPTS,
   TASK_LOOKUP_DELAY_MS,
@@ -102,14 +106,10 @@ const plugin: AntseedProviderPlugin = {
     const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     // The alias map is keyed case-blind, so two services that differ only by case would share one model and lose the other.
-    const byKey = new Map<string, string>();
-    for (const service of services) {
-      const other = byKey.get(service.toLowerCase());
-      if (other !== undefined) throw new Error(`Services ${other} and ${service} differ only by case: their Runware models would come from one alias entry`);
-      byKey.set(service.toLowerCase(), service);
-    }
+    const [collision] = serviceAliasCollisions(services);
+    if (collision) throw new Error(`Services ${collision[0]} and ${collision[1]} differ only by case: their Runware models would come from one alias entry`);
     const upstreams = services.map(service => {
-      const air = aliases?.[service.toLowerCase()] ?? service;
+      const air = aliases?.[serviceAliasKey(service)] ?? service;
       const model = Object.hasOwn(RUNWARE_VIDEO_MODELS, air) ? RUNWARE_VIDEO_MODELS[air] : undefined;
       if (!model) throw new Error(`Unsupported Runware model for ${service}: ${air} (supported: ${Object.keys(RUNWARE_VIDEO_MODELS).join(', ')})`);
       return { service, air, model };
@@ -126,6 +126,8 @@ const plugin: AntseedProviderPlugin = {
     const maxDownloads = parseMaxVideoDownloads(config);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Bearer ${apiKey}`;
+    /** The tag of this provider's Runware account, in each job's request ID. */
+    const account = accountTag(apiKey);
 
     const serviceCapabilities: Record<string, ServiceCapabilities> = Object.fromEntries(
       [...targets].map(([service, { model }]) => [service, { supportedParameters: supportedParameters(model), ...configuredCapabilities?.[service], outputs: ['video'] }]),
@@ -210,7 +212,7 @@ const plugin: AntseedProviderPlugin = {
       active += 1;
       const taskUUID = randomUUID();
       const until = Date.now() + CREATE_BUDGET_MS;
-      const accepted = () => json(request, 200, { model: service, request_id: jobRequestId(taskUUID, Date.now(), service), status: 'IN_QUEUE' });
+      const accepted = () => json(request, 200, { model: service, request_id: jobRequestId(taskUUID, Date.now(), service, account), status: 'IN_QUEUE' });
       try {
         const upstream = await call([runwareTask(air, model, checked.create, taskUUID)], AbortSignal.timeout(createSubmitTimeoutMs(request.body.length)));
         // A rate limit is passed on with its hint, so the buyer backs off; Runware took nothing, so nothing is looked up.
@@ -222,34 +224,22 @@ const plugin: AntseedProviderPlugin = {
         // upstream being unavailable.
         const keyRefused = () => error(request, 401, 'upstream_auth_failed', 'Runware rejected the seller\'s API key');
         // A rate limit or a refused key by status, as soon as it arrives: a body that never comes changes nothing.
-        if (upstream.status === 429 || upstream.status === 401) {
+        const byStatus = runwareCreateStatus(upstream.status);
+        if (byStatus) {
           await upstream.body?.cancel().catch(() => {});
-          return upstream.status === 429 ? rateLimited() : keyRefused();
+          return byStatus === 'rate_limited' ? rateLimited() : keyRefused();
         }
-        const answer = await readJson(upstream);
-        const errors = runwareErrors(answer);
-        const rejection = errors[0];
-        // The account's codes, at any status (Runware may answer a refused key 400 or even 200) and in any entry.
-        if (errors.some(entry => entry.code === 'invalidApiKey')) return keyRefused();
-        if (errors.some(entry => entry.code === 'insufficientCredits')) {
-          return error(request, 402, 'upstream_out_of_credit', 'The seller\'s upstream account is out of credit');
+        const answer = classifyRunwareCreate(upstream.status, await readJson(upstream), taskUUID);
+        switch (answer.outcome) {
+          case 'accepted': return accepted();
+          case 'key_refused': return keyRefused();
+          case 'out_of_credit': return error(request, 402, 'upstream_out_of_credit', 'The seller\'s upstream account is out of credit');
+          case 'rate_limited': return rateLimited();
+          case 'refused': return json(request, answer.status, { error: { code: 'runware_request_rejected', message: answer.reason } });
+          // A job Runware runs is billed to the seller, so one it may have taken is looked up and still handed to the buyer.
+          case 'unclear': if (await runwareHasTask(taskUUID, until)) return accepted(); break;
+          case 'not_taken': break;
         }
-        // A rate limit in the answer's body, whatever its status, is passed on as one too.
-        const kinds = errors.map(entry => runwareErrorKind(entry.code));
-        if (kinds.includes('rate_limited')) return rateLimited();
-        // A refusal of the request (a 4xx other than the seller's own key), also one Runware answers 2xx, passes on with its
-        // reason. A timeout (HTTP 408, which a proxy between may answer after passing the create on, or a temporary code
-        // such as Runware unavailable) is no refusal: Runware may have taken the job.
-        const timedOut = upstream.status === 408 || kinds.includes('temporary');
-        const refused = !timedOut && upstream.status >= 400 && upstream.status < 500 && upstream.status !== 401 && upstream.status !== 403;
-        if (refused || (upstream.ok && rejection && !timedOut)) {
-          return json(request, refused ? upstream.status : 400, { error: { code: 'runware_request_rejected', message: runwareErrorReason(rejection) ?? `Runware answered HTTP ${upstream.status}` } });
-        }
-        if (upstream.ok && !rejection && runwareData(answer).some(entry => entry.taskUUID === taskUUID)) return accepted();
-        // A job Runware runs is billed to the seller, so one it may have taken without saying so is looked up and still
-        // handed to the buyer. Another 4xx (a refusal, a refused key, a rate limit) is a clear no.
-        const unclear = upstream.status >= 500 || timedOut || (upstream.ok && !rejection);
-        if (unclear && await runwareHasTask(taskUUID, until)) return accepted();
         return error(request, 502, 'runware_request_failed', 'Runware did not accept the request');
       } catch (cause) {
         // A timeout can't tell whether Runware got the request, so it is looked up; a connection that never opened is not.
@@ -390,10 +380,19 @@ const plugin: AntseedProviderPlugin = {
             // polled until the record can be read again (its deadline still ends it).
             if (failed === 'unreadable') return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
             hold.claim(taskUUID);
+            const unavailable = () => error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
             const response = await call([{ taskType: 'getResponse', taskUUID }], signal);
+            // As soon as it arrives: a status that says nothing about the job needs no body, which may never come.
+            if (isUnavailablePollStatus(response.status)) {
+              await response.body?.cancel().catch(() => {});
+              return unavailable();
+            }
             const poll = classifyRunwarePoll(response.status, await readJson(response), taskUUID);
-            if (poll.state === 'unavailable') return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
+            if (poll.state === 'unavailable') return unavailable();
             if (poll.state === 'failed') {
+              // Only the account that took the job can say it failed: another, after the seller switched providers or keys,
+              // may just not know the task, which stays open (its deadline still ends it).
+              if (job.accountTag !== account) return unavailable();
               return endJob(request, { service, taskUUID, acceptedAt, reason: poll.reason, othersDelivering: hold.othersDelivering(taskUUID) });
             }
             if (poll.state === 'queued') return json(request, 200, { status: 'IN_QUEUE' });

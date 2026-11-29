@@ -79,6 +79,19 @@ describe('writeJsonFileAtomic', () => {
     expect(sync.synced.filter((path) => !path.endsWith('.tmp'))).toEqual([nested]);
   });
 
+  it('leaves a write elsewhere independent of a directory whose sync failed and which is gone', () => {
+    dir = mkdtempSync(join(tmpdir(), 'json-file-'));
+    if (process.platform === 'win32') return;
+    const broken = join(dir, 'broken', 'state');
+    // Putting state's entry in broken fails, then broken is removed: syncing it again could only fail.
+    sync.failOnce = join(dir, 'broken');
+    expect(() => writeJsonFileAtomic(broken, 'record.json', { a: 1 })).toThrow('EIO');
+    rmSync(join(dir, 'broken'), { recursive: true, force: true });
+    const healthy = join(dir, 'healthy');
+    writeJsonFileAtomic(healthy, 'record.json', { a: 2 });
+    expect(readJsonRecordStrict(healthy, 'record.json')).toEqual({ a: 2 });
+  });
+
   it('throws, and leaves the previous file in place, when the contents cannot be put on disk', () => {
     dir = mkdtempSync(join(tmpdir(), 'json-file-'));
     writeJsonFileAtomic(dir, 'record.json', { a: 1 });

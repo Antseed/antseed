@@ -1596,7 +1596,7 @@ test('an edit that gives two providers of one video plugin the same video servic
   const enabled = structuredClone(providers);
   delete enabled['runware-b']!.services.seedance!.enabled;
   assert.deepEqual(assertNoNewSellerServiceProblems(providers, enabled).filter((line) => line.includes('both offer')), [
-    'runware/seedance and runware-b/seedance both offer the video service seedance through runware-video, and the seller refuses to start them together, since a video job stays with the upstream that took it; start one of them (--provider) or offer it from one',
+    'runware/seedance and runware-b/seedance both offer the video service seedance through runware-video, and the seller refuses to start more than one of them, since a video job stays with the upstream that took it; start one of them (--provider) or offer it from one',
   ]);
   const added = structuredClone(providers);
   added.runware!.services.kling = { ...pricing, upstreamModel: 'klingai:kling-video@3-pro' };
@@ -1607,6 +1607,31 @@ test('an edit that gives two providers of one video plugin the same video servic
   assert.deepEqual(assertNoNewSellerServiceProblems(providers, otherPlugin), []);
   const text: Record<string, SellerProviderConfig> = { a: { plugin: 'openai', services: { chat: {} } } };
   assert.deepEqual(assertNoNewSellerServiceProblems(text, { ...text, b: { plugin: 'openai', services: { chat: {} } } }), []);
+});
+
+test('a padded upstream model that names the service itself is no alias, as the loader trims it', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const pricing = { unitBillingModels: { 'fal-video': perSecond } };
+  // Seedance's model comes from the seller's environment, which an alias in the config would replace.
+  const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: {
+    seedance: { ...pricing },
+    'klingai:kling-video@3-pro': { ...pricing },
+  } } };
+  const previous = process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'];
+  process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'] = JSON.stringify({ seedance: 'bytedance:seedance@2.5' });
+  try {
+    const padded = structuredClone(providers);
+    padded.runware!.services['klingai:kling-video@3-pro']!.upstreamModel = ' klingai:kling-video@3-pro ';
+    assert.deepEqual(assertNoNewSellerServiceProblems(providers, padded), []);
+    // A real alias still replaces the environment's map.
+    const aliased = structuredClone(providers);
+    aliased.runware!.services['klingai:kling-video@3-pro']!.upstreamModel = 'klingai:kling-video@3-standard';
+    assert.throws(() => assertNoNewSellerServiceProblems(providers, aliased), /runware\/seedance maps to seedance/);
+  } finally {
+    if (previous !== undefined) process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'] = previous;
+    else delete process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'];
+  }
 });
 
 test('an edit is refused when it adds a service ID the plugin would trim to another', async () => {

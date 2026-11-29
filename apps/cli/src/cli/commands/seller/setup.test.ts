@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolvePluginPackage } from '../../../plugins/registry.js';
-import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupBaseUrlProblem, setupProviderModelWarnings, setupServiceIdProblem, setupServiceKind, setupSharedVideoWarning, setupUnitBillingAnswer, setupUpstreamModelProblem } from './setup.js';
+import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupBaseUrlProblem, setupProviderModelWarnings, setupServiceIdProblem, setupServiceKind, setupSharedVideoWarning, setupUnitBillingAnswer, setupUpstreamModelAnswer } from './setup.js';
 
 test('resolvePluginPackage resolves trusted plugin aliases', () => {
   assert.equal(resolvePluginPackage('openai'), '@antseed/provider-openai');
@@ -79,13 +79,27 @@ test('seller setup asks again for a price that is not a number, or a cached-inpu
   assert.equal(setupCachedPriceProblem(0.05, 0.5), null);
 });
 
-test('setupUpstreamModelProblem keeps a Runware service off a model the plugin would refuse at start', () => {
+test('setupUpstreamModelAnswer keeps a Runware service off a model the plugin would refuse at start', () => {
+  const problem = (answer: { problem?: string } | object) => ('problem' in answer ? answer.problem : '') ?? '';
   // The service id buyers know, with the upstream answer left blank, is not a Runware model.
-  assert.match(setupUpstreamModelProblem('runware-video', 'bytedance/seedance-2.5/text-to-video', '') ?? '', /runware-video serves only bytedance:seedance@2\.5[^]*bytedance\/seedance-2\.5\/text-to-video would stop the seller/);
-  assert.equal(setupUpstreamModelProblem('runware-video', 'bytedance/seedance-2.5/text-to-video', ' bytedance:seedance@2.5 '), null);
-  assert.equal(setupUpstreamModelProblem('runware-video', 'klingai:kling-video@3-pro', ''), null);
+  assert.match(problem(setupUpstreamModelAnswer('runware-video', 'bytedance/seedance-2.5/text-to-video', '')), /runware-video serves only bytedance:seedance@2\.5[^]*bytedance\/seedance-2\.5\/text-to-video would stop the seller[^]*or env if the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON maps/);
+  assert.deepEqual(setupUpstreamModelAnswer('runware-video', 'bytedance/seedance-2.5/text-to-video', ' bytedance:seedance@2.5 '), { upstreamModel: 'bytedance:seedance@2.5' });
+  // A service named by its own model saves none.
+  assert.deepEqual(setupUpstreamModelAnswer('runware-video', 'klingai:kling-video@3-pro', ''), {});
   // Other plugins take any upstream model.
-  assert.equal(setupUpstreamModelProblem('fal-video', 'bytedance/seedance-2.5/text-to-video', ''), null);
+  assert.deepEqual(setupUpstreamModelAnswer('fal-video', 'bytedance/seedance-2.5/text-to-video', ''), {});
+  assert.deepEqual(setupUpstreamModelAnswer('fal-video', 'seedance', 'env'), { upstreamModel: 'env' });
+});
+
+test('setupUpstreamModelAnswer leaves a custom Runware service to the seller\'s environment alias map, never mixed with config aliases', () => {
+  assert.deepEqual(setupUpstreamModelAnswer('runware-video', 'scene', 'env'), { fromEnv: true });
+  assert.deepEqual(setupUpstreamModelAnswer('runware-video', 'scene', ' ENV ', 'env'), { fromEnv: true });
+  // A model named here replaces the environment's whole map at start, so the two can't mix in one provider.
+  const mixed = /mapped all here or all in the seller's environment/;
+  assert.match((setupUpstreamModelAnswer('runware-video', 'scene', 'env', 'inline') as { problem: string }).problem, mixed);
+  assert.match((setupUpstreamModelAnswer('runware-video', 'fast', 'bytedance:seedance@2.0-fast', 'env') as { problem: string }).problem, mixed);
+  // A service named by its own model saves no alias, so it goes beside environment-mapped ones.
+  assert.deepEqual(setupUpstreamModelAnswer('runware-video', 'klingai:kling-video@3-pro', '', 'env'), {});
 });
 
 test('setupServiceIdProblem refuses an ID a seller can\'t announce or its plugin would get split', () => {

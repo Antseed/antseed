@@ -15,7 +15,7 @@ import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
 import { knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, videoProviderName } from '../plugins/registry.js';
-import { isSecureVideoBaseUrl, normalizeServiceModelMap, parseServiceAliasMap, parseServiceUnitBillingModelsJson, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
+import { isSecureVideoBaseUrl, normalizeServiceModelMap, parseServiceAliasMap, serviceAliasCollisions, serviceAliasKey, parseServiceUnitBillingModelsJson, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
 
 const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
@@ -159,11 +159,15 @@ function startingUnitPricing(enabled: Record<string, SellerServiceConfig>, envPr
 
 const ALIAS_MAP_KEY = 'ANTSEED_SERVICE_ALIAS_MAP_JSON';
 
-/** The services' own `upstreamModel`s that differ from their id, by service id, as `seller start` passes them to the plugin. */
+/**
+ * The services' own `upstreamModel`s that differ from their id, by service id, as `seller start` passes them to the
+ * plugin: trimmed first, as the config loader trims them, so a padded identity mapping is none.
+ */
 export function inlineServiceAliases(services: Record<string, SellerServiceConfig> | undefined): Record<string, string> {
   const aliases: Record<string, string> = {};
   for (const [serviceId, service] of Object.entries(services ?? {})) {
-    if (service.upstreamModel && service.upstreamModel !== serviceId) aliases[serviceId] = service.upstreamModel;
+    const model = service.upstreamModel?.trim();
+    if (model && model !== serviceId) aliases[serviceId] = model;
   }
   return aliases;
 }
@@ -187,12 +191,14 @@ function startingAliasMap(enabled: Record<string, SellerServiceConfig>, env: Nod
 
 /**
  * Something `seller start` would refuse in a config. `unserved-model`: a service mapped to a model its plugin doesn't
- * serve, which the seller's own alias map may decide; `shared-video`: a video service two providers of one plugin offer,
- * refused only when both start (`--provider` may start one); `other`: anything else.
+ * serve, which the seller's own alias map may decide; `shared-video`: a video service several providers of one plugin
+ * offer (`offer` names it and them), refused only when more than one starts (`--provider` may start one); `other`:
+ * anything else.
  */
 export interface SellerStartProblem {
   kind: 'unserved-model' | 'shared-video' | 'other';
   text: string;
+  offer?: { key: string; providers: readonly string[] };
 }
 
 /**
@@ -210,8 +216,8 @@ export interface SellerStartProblem {
 export function sellerStartProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null = null): SellerStartProblem[] {
   const problems: SellerStartProblem[] = [];
   const other = (text: string) => problems.push({ kind: 'other', text });
-  /** The first provider offering each video service, by the plugin name the seller keys video offers by. */
-  const videoOffers = new Map<string, string>();
+  /** The providers offering each video service, by the plugin name the seller keys video offers by. */
+  const videoOffers = new Map<string, { service: string; videoName: string; providers: string[] }>();
   for (const [provider, providerCfg] of Object.entries(providers)) {
     const plugin = providerCfg.plugin?.trim() ?? '';
     const videoName = videoProviderName(plugin);
@@ -222,9 +228,9 @@ export function sellerStartProblems(providers: Record<string, SellerProviderConf
       if (service.includes(',')) other(`${provider}/${service} contains a comma, so its plugin would get it as two services (seller start passes them as a comma-separated list); rename it`);
       if (!videoName) continue;
       const key = `${videoName}\u0000${service}`;
-      const first = videoOffers.get(key);
-      if (first === undefined) videoOffers.set(key, provider);
-      else problems.push({ kind: 'shared-video', text: sharedVideoOfferText(first, provider, service, videoName) });
+      const offer = videoOffers.get(key) ?? { service, videoName, providers: [] };
+      offer.providers.push(provider);
+      videoOffers.set(key, offer);
     }
     const baseUrl = providerCfg.baseUrl?.trim();
     if (requiresHttpsBaseUrl(plugin) && baseUrl && !isSecureVideoBaseUrl(baseUrl)) {
@@ -233,12 +239,17 @@ export function sellerStartProblems(providers: Record<string, SellerProviderConf
     const known = knownUpstreamModels(plugin);
     if (known) problems.push(...upstreamModelProblems(provider, enabled, known, env));
   }
+  for (const [key, { service, videoName, providers: offering }] of videoOffers) {
+    if (offering.length < 2) continue;
+    const named = offering.map((provider) => `${provider}/${service}`);
+    const list = named.length === 2 ? named.join(' and ') : `${named.slice(0, -1).join(', ')} and ${named.at(-1)}`;
+    problems.push({
+      kind: 'shared-video',
+      offer: { key, providers: offering },
+      text: `${list} ${named.length === 2 ? 'both' : 'all'} offer the video service ${service} through ${videoName}, and the seller refuses to start more than one of them, since a video job stays with the upstream that took it; start one of them (--provider) or offer it from one`,
+    });
+  }
   return problems;
-}
-
-/** Why two providers offering one video service can't start together. */
-export function sharedVideoOfferText(first: string, second: string, service: string, videoName: string): string {
-  return `${first}/${service} and ${second}/${service} both offer the video service ${service} through ${videoName}, and the seller refuses to start them together, since a video job stays with the upstream that took it; start one of them (--provider) or offer it from one`;
 }
 
 /**
@@ -254,11 +265,8 @@ export function videoOfferedBy(providers: Record<string, SellerProviderConfig>, 
 function upstreamModelProblems(provider: string, enabled: Record<string, SellerServiceConfig>, known: readonly string[], env: NodeJS.ProcessEnv | null): SellerStartProblem[] {
   const problems: SellerStartProblem[] = [];
   // The alias map is keyed case-blind: two such services would share one model, and the plugin refuses them.
-  const byKey = new Map<string, string>();
-  for (const service of Object.keys(enabled)) {
-    const twin = byKey.get(service.trim().toLowerCase());
-    if (twin !== undefined) problems.push({ kind: 'other', text: `${provider}/${twin} and ${provider}/${service} differ only by case, so they would share one model alias and the seller refuses to start; rename one` });
-    byKey.set(service.trim().toLowerCase(), service);
+  for (const [twin, service] of serviceAliasCollisions(Object.keys(enabled))) {
+    problems.push({ kind: 'other', text: `${provider}/${twin} and ${provider}/${service} differ only by case, so they would share one model alias and the seller refuses to start; rename one` });
   }
   const aliases = startingAliasMap(enabled, env);
   if (aliases === 'unknown') return problems;
@@ -268,7 +276,7 @@ function upstreamModelProblems(provider: string, enabled: Record<string, SellerS
     return problems;
   }
   for (const service of Object.keys(enabled)) {
-    const upstream = aliases[service.trim().toLowerCase()] ?? service;
+    const upstream = aliases[serviceAliasKey(service)] ?? service;
     if (known.includes(upstream)) continue;
     // The plugin is left out of the text: respelling it (alias or package) is not a new problem.
     problems.push({ kind: 'unserved-model', text: `${provider}/${service} maps to ${upstream}, which its plugin does not serve, so the seller refuses to start; set its upstream model to one of ${known.join(', ')}` });
@@ -276,13 +284,21 @@ function upstreamModelProblems(provider: string, enabled: Record<string, SellerS
   return problems;
 }
 
-/** The problems `sellerStartProblems` finds after a seller config edit that it did not find before. */
+/**
+ * The problems `sellerStartProblems` finds after a seller config edit that it did not find before. A shared video offer
+ * counts only when the edit adds a provider to it: one that only takes providers out of it adds nothing.
+ */
 export function startProblemsAdded(
   before: Record<string, SellerProviderConfig>,
   after: Record<string, SellerProviderConfig>,
   env: NodeJS.ProcessEnv | null,
 ): SellerStartProblem[] {
-  return addedEntries(sellerStartProblems(before, env), sellerStartProblems(after, env), (problem) => problem.text);
+  const earlier = sellerStartProblems(before, env);
+  const offeredBefore = new Map(earlier.flatMap((problem) => problem.offer ? [[problem.offer.key, problem.offer.providers] as const] : []));
+  const texts = new Set(earlier.map((problem) => problem.text));
+  return sellerStartProblems(after, env).filter((problem) => problem.offer
+    ? problem.offer.providers.some((provider) => !offeredBefore.get(problem.offer!.key)?.includes(provider))
+    : !texts.has(problem.text));
 }
 
 /**

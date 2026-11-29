@@ -561,7 +561,9 @@ const plugin: AntseedProviderPlugin = {
           const resultResponse = await get(requestUrl);
           // A temporary fal error must not end the job: FAILED releases its
           // payment channel, and the next retrieve may still deliver the video.
-          const temporary = resultResponse.status === 408 || resultResponse.status === 429 || resultResponse.status >= 500;
+          // A 401 or 403 is about this fetch (the key, or an edge in front of
+          // fal), not the job, which fal just reported complete.
+          const temporary = [401, 403, 408, 429].includes(resultResponse.status) || resultResponse.status >= 500;
           let result: Record<string, unknown> | null;
           try {
             result = await readCompleteVideoJson(resultResponse);
