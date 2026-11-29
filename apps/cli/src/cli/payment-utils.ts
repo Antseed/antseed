@@ -46,6 +46,8 @@ export interface RpcUrlOverrideInput {
 export interface CryptoConfigOverrides {
   /** Runtime-only RPC URL override. Wins over environment variables and config.json. */
   rpcUrl?: string;
+  /** Runtime-only fallback list. An empty list disables configured and built-in fallbacks. */
+  fallbackRpcUrls?: string[];
   /** Environment to read ANTSEED_BASE_RPC_URL from. Defaults to process.env. */
   env?: NodeJS.ProcessEnv;
 }
@@ -197,11 +199,12 @@ export function requireCryptoConfig(
   const resolved = resolveChainConfig({
     ...crypto,
     ...(rpcUrlOverride ? { rpcUrl: rpcUrlOverride } : {}),
+    fallbackRpcUrls: overrides.fallbackRpcUrls ?? crypto.fallbackRpcUrls,
   });
   return {
     ...crypto,
     rpcUrl: rpcUrlOverride || crypto.rpcUrl || resolved.rpcUrl,
-    ...(resolved.fallbackRpcUrls && resolved.fallbackRpcUrls.length > 0
+    ...(overrides.fallbackRpcUrls !== undefined || resolved.fallbackRpcUrls?.length
       ? { fallbackRpcUrls: resolved.fallbackRpcUrls }
       : {}),
     usdcContractAddress: crypto.usdcContractAddress || resolved.usdcContractAddress,

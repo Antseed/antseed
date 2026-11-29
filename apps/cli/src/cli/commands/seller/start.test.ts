@@ -888,7 +888,7 @@ test('the on-chain readiness failure never prints the secret parts of the RPC UR
     paymentsEnabled: true,
     runtimePricingOverride: false,
     skipChainChecks: false,
-    baseRpcUrlOverride: `${origin}/v2/primary-secret-key?apikey=query-secret-key`,
+    rpcOverrides: { rpcUrl: `${origin}/v2/primary-secret-key?apikey=query-secret-key` },
   });
   assert.match(output, /On-chain readiness check failed[\s\S]*401 Unauthorized/);
   for (const secret of ['primary-secret-key', 'apikey', 'query-secret-key']) {

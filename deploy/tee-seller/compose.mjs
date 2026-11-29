@@ -49,7 +49,12 @@ for (const name of secrets) environment[name] = `\${${name}}`
 environment.ANTSEED_VERIFIER_SIGNING_KEY = '${ANTSEED_IDENTITY_HEX}'
 for (const pair of values.env ?? []) {
   const at = pair.indexOf('=')
-  environment[pair.slice(0, at)] = pair.slice(at + 1)
+  const name = pair.slice(0, at)
+  if (secrets.has(name)) {
+    console.error(`--env cannot override encrypted variable ${name}`)
+    process.exit(1)
+  }
+  environment[name] = pair.slice(at + 1)
 }
 
 // The config is named after its full content hash, which buyers require: docker compose recreates

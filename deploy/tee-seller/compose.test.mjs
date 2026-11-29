@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -22,10 +22,16 @@ describe('compose.mjs', () => {
   before(() => { dir = mkdtempSync(join(tmpdir(), 'tee-compose-')) })
   after(() => rmSync(dir, { recursive: true, force: true }))
 
-  function compose(config, ...args) {
+  function runCompose(config, ...args) {
     const file = join(dir, 'config.json')
     writeFileSync(file, JSON.stringify(config))
-    return JSON.parse(execFileSync(process.execPath, [SCRIPT, '--image', IMAGE, '--peer', PEER, '--config', file, ...args], { stdio: ['ignore', 'pipe', 'ignore'] }).toString())
+    return spawnSync(process.execPath, [SCRIPT, '--image', IMAGE, '--peer', PEER, '--config', file, ...args], { encoding: 'utf8' })
+  }
+
+  function compose(config, ...args) {
+    const { status, stdout, stderr } = runCompose(config, ...args)
+    assert.equal(status, 0, stderr)
+    return JSON.parse(stdout)
   }
 
   it('names the inline config after its content and mounts it', () => {
@@ -48,5 +54,14 @@ describe('compose.mjs', () => {
     assert.equal(compose(config).services.seller.environment.ANTSEED_BASE_FALLBACK_RPC_URLS, undefined)
     const { environment } = compose(config, '--fallback-rpc-urls-secret').services.seller
     assert.equal(environment.ANTSEED_BASE_FALLBACK_RPC_URLS, '${ANTSEED_BASE_FALLBACK_RPC_URLS}')
+  })
+
+  it('rejects literal overrides of declared secrets before writing compose JSON', () => {
+    for (const name of ['ANTSEED_BASE_RPC_URL', 'ANTSEED_BASE_FALLBACK_RPC_URLS', 'OPENAI_API_KEY']) {
+      const { status, stdout, stderr } = runCompose(seller('A'), '--rpc-url-secret', '--fallback-rpc-urls-secret', '--env', `${name}=example-value`)
+      assert.equal(status, 1)
+      assert.equal(stdout, '')
+      assert.equal(stderr.trim(), `--env cannot override encrypted variable ${name}`)
+    }
   })
 })

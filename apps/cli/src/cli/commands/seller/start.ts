@@ -42,6 +42,7 @@ import {
   normalizeHttpRpcUrl,
   requireCryptoConfig,
   resolveBaseRpcUrlOverride,
+  type CryptoConfigOverrides,
 } from '../../payment-utils.js'
 import type { AntseedConfig, SellerCLIConfig, SellerProviderConfig } from '../../../config/types.js'
 import { ANTSEED_VERIFIER_SDKS_ENV, buildVerifierCapabilities, normalizeVerifierIds } from '../../../plugins/verifier.js'
@@ -177,7 +178,7 @@ export async function assertSellerPrerequisites(input: {
   paymentsEnabled: boolean
   runtimePricingOverride: boolean
   skipChainChecks: boolean
-  baseRpcUrlOverride?: string
+  rpcOverrides?: CryptoConfigOverrides
   /** Set when the startup probe got no answer from any RPC: the chain checks fail without querying. */
   unreachableRpc?: { urls: string[]; pricedServiceIds: string[] }
 }): Promise<void> {
@@ -189,7 +190,7 @@ export async function assertSellerPrerequisites(input: {
     paymentsEnabled,
     runtimePricingOverride,
     skipChainChecks,
-    baseRpcUrlOverride,
+    rpcOverrides,
     unreachableRpc,
   } = input
 
@@ -230,8 +231,8 @@ export async function assertSellerPrerequisites(input: {
   } else if (paymentsEnabled && config.payments.crypto && !skipChainChecks) {
     try {
       const identity = await loadOrCreateIdentity(dataDir)
-      const identityClient = createIdentityClient(config, { rpcUrl: baseRpcUrlOverride })
-      const stakingClient = createStakingClient(config, { rpcUrl: baseRpcUrlOverride })
+      const identityClient = createIdentityClient(config, rpcOverrides)
+      const stakingClient = createStakingClient(config, rpcOverrides)
       const sellerContract = config.payments.sellerContract?.address
       const checks = await checkSellerReadiness(identity, identityClient, stakingClient, sellerContract)
       for (const check of checks) {
@@ -771,11 +772,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       const cryptoRpcUrl = paymentConfig?.crypto?.rpcUrl
       const fallbackRpcUrls = paymentConfig?.crypto?.fallbackRpcUrls
       const rpcUrls = cryptoRpcUrl ? [cryptoRpcUrl, ...(fallbackRpcUrls ?? [])] : []
-      // Give readiness and gas checks the same fallbacks as the payment node.
-      const crypto = config.payments.crypto
-      const paymentClientConfig = crypto && fallbackRpcUrls
-        ? { ...config, payments: { ...config.payments, crypto: { ...crypto, fallbackRpcUrls } } }
-        : config
+      const rpcOverrides = { rpcUrl: baseRpcUrlOverride, fallbackRpcUrls }
       const pricedServiceIds = announcedPricedServices(effectiveSellerConfig, selectedProviderNames, providers)
       const rpcProbe = await resolveSellerPaymentsAfterRpcProbe({
         paymentsEnabled: settlementEnv ?? paymentConfig !== null,
@@ -800,13 +797,13 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       try {
         await assertSellerPrerequisites({
           dataDir: globalOpts.dataDir,
-          config: paymentClientConfig,
+          config,
           effectiveSeller: effectiveSellerConfig,
           providerNames: selectedProviderNames,
           paymentsEnabled,
           runtimePricingOverride: forcePricingOverride,
           skipChainChecks: Boolean(options.skipPrereqCheck),
-          baseRpcUrlOverride,
+          rpcOverrides,
           ...(rpcProbe.rpcReachable === false ? { unreachableRpc: { urls: rpcUrls, pricedServiceIds } } : {}),
         })
       } catch {
@@ -1402,7 +1399,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         const gasWalletAddress = node.identity.wallet.address
         try {
           // Balance reads go through the process's shared provider (coalescing, back-off), tagged for the RPC counters.
-          const gasCrypto = requireCryptoConfig(paymentClientConfig, { rpcUrl: baseRpcUrlOverride })
+          const gasCrypto = requireCryptoConfig(config, rpcOverrides)
           const gasProvider = sharedChainProvider({ rpcUrl: gasCrypto.rpcUrl, evmChainId: gasCrypto.evmChainId, ...(gasCrypto.fallbackRpcUrls ? { fallbackRpcUrls: gasCrypto.fallbackRpcUrls } : {}) })
           // Auto-refuel: swap some of the wallet's USDC earnings for ETH before it runs dry (Base mainnet only).
           const usdcAddress = gasCrypto.usdcContractAddress

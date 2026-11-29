@@ -30,23 +30,25 @@ export interface SellerUpstream {
  */
 const PLUGINS: Readonly<Record<string, { defaultUrl: string; baseUrl: boolean; fallbacks?: boolean }>> = teeProviderPlugins
 
+const RPC_ENVS = ['ANTSEED_BASE_RPC_URL', 'ANTSEED_BASE_FALLBACK_RPC_URLS']
+
 /**
  * Settings an operator may set in the open (the buyer reads them): the peer id, provider
  * attestation settings, the request-body fields the openai plugin adds (OPENAI_BODY_INJECT_JSON,
  * which cannot change where a request goes) and the Base RPC URLs (they never see a request;
  * URLs holding API keys belong in secrets, since buyers read open settings).
  */
-export const LITERAL_ENV = /^(?:ANTSEED_TEE_PEER_ID|ANTSEED_BASE_RPC_URL|ANTSEED_BASE_FALLBACK_RPC_URLS|OPENAI_BODY_INJECT_JSON|ANTSEED_VERIFIER_PROVIDER_[A-Z0-9_]+)$/
+export const LITERAL_ENV = new RegExp(`^(?:ANTSEED_TEE_PEER_ID|${RPC_ENVS.join('|')}|OPENAI_BODY_INJECT_JSON|ANTSEED_VERIFIER_PROVIDER_[A-Z0-9_]+)$`)
 /**
  * The only variable a TEE seller's alerts may read their Telegram bot token from: the CLI's
  * default (DEFAULT_TELEGRAM_TOKEN_ENV in apps/cli/src/seller-alerts/settings.ts). The alerts send
  * the token to Telegram, so letting the config name another variable could send an API key there.
  */
 export const ALERTS_TOKEN_ENV = 'ANTSEED_ALERTS_TELEGRAM_TOKEN'
-/** Names a hidden secret may have (checkHiddenSecrets narrows API keys to the ones the config names). */
-export const SECRET_ENV = /^(?:ANTSEED_IDENTITY_HEX|ANTSEED_BASE_RPC_URL|ANTSEED_BASE_FALLBACK_RPC_URLS|ANTSEED_ALERTS_TELEGRAM_TOKEN|[A-Z][A-Z0-9_]*_API_KEY)$/
 /** Secrets the CLI reads itself; any other hidden variable must be a provider API key the config names. */
-const NODE_SECRETS = new Set(['ANTSEED_IDENTITY_HEX', 'ANTSEED_BASE_RPC_URL', 'ANTSEED_BASE_FALLBACK_RPC_URLS', ALERTS_TOKEN_ENV])
+const NODE_SECRETS = new Set(['ANTSEED_IDENTITY_HEX', ...RPC_ENVS, ALERTS_TOKEN_ENV])
+/** Names a hidden secret may have (checkHiddenSecrets narrows API keys to the ones the config names). */
+export const SECRET_ENV = new RegExp(`^(?:${[...NODE_SECRETS].join('|')}|[A-Z][A-Z0-9_]*_API_KEY)$`)
 /** Prefixes of variables the CLI reads for its own settings (telemetry, payments, tunnels), never API keys. */
 const RESERVED_ENV = /^(?:ANTSEED_|POSTHOG_|CDP_)/
 
