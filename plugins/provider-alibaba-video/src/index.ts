@@ -8,7 +8,9 @@ import {
   parseServiceUnitBillingModelsJson,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
+  firstVideoField,
   parseMaxVideoDownloads,
+  videoDurationSeconds,
   readVideoJson as readJson,
   videoDownloadError as error,
   videoDownloadSignal,
@@ -51,18 +53,10 @@ export function alibabaRequestProblem(input: Record<string, unknown>): string | 
   return null;
 }
 
-function firstString(input: Record<string, unknown>, fields: readonly string[]): string | undefined {
-  for (const field of fields) {
-    const value = input[field];
-    if (typeof value === 'string' && value.length > 0) return value;
-  }
-  return undefined;
-}
-
 /** Model Studio's task body for an Antseed create. */
 export function alibabaTaskBody(model: string, input: Record<string, unknown>): Record<string, unknown> {
-  const firstFrame = firstString(input, ['start_image_url', 'image_url']);
-  const lastFrame = firstString(input, ['end_image_url']);
+  const firstFrame = firstVideoField(input, ['start_image_url', 'image_url']);
+  const lastFrame = firstVideoField(input, ['end_image_url']);
   const references = Array.isArray(input.reference_image_urls)
     ? input.reference_image_urls.filter((url): url is string => typeof url === 'string' && url.length > 0)
     : [];
@@ -71,7 +65,7 @@ export function alibabaTaskBody(model: string, input: Record<string, unknown>): 
     ...(lastFrame ? [{ type: 'last_frame', url: lastFrame }] : []),
     ...references.map(url => ({ type: 'reference_image', url })),
   ];
-  const duration = typeof input.duration === 'string' ? Number(input.duration.trim().replace(/s$/, '')) : input.duration;
+  const duration = videoDurationSeconds(input.duration);
   return {
     model,
     input: {

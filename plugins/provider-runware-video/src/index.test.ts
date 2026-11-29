@@ -314,17 +314,49 @@ describe('create', () => {
     await vi.waitFor(() => expect(apiTasks().find(task => task.operation === 'delete')).toMatchObject({ taskType: 'mediaStorage', media: 'audio-uuid' }));
   });
 
-  it('deletes what it uploaded when the create is refused', async () => {
+  it('deletes what it uploaded, in one request, when the create is refused', async () => {
+    let stored = 0;
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
       const [task] = JSON.parse(init!.body as string);
-      if (task.taskType === 'mediaStorage') return runware({ data: [{ operation: task.operation, mediaUUID: 'clip-uuid' }] });
-      return runware({ data: [], errors: [{ code: 'invalidFps', message: 'The video FPS must be in [23.8, 60] range.' }] }, 400);
+      if (task.taskType === 'mediaStorage') return runware({ data: [{ operation: task.operation, mediaUUID: `audio-${++stored}` }] });
+      return runware({ data: [], errors: [{ code: 'invalidDuration', message: 'Reference audio must be 2 to 30 seconds.' }] }, 400);
     });
     vi.stubGlobal('fetch', fetchMock);
-    const response = await provider().handleRequest(create({ model: SERVICE, prompt: 'x', video_urls: ['data:video/mp4;base64,AAAA'], duration: 5, resolution: '720p' }));
+    const response = await provider().handleRequest(create({ model: SERVICE, prompt: 'x', audio_urls: ['data:audio/mpeg;base64,AAAA', 'data:audio/mpeg;base64,BBBB'], duration: 5, resolution: '720p' }));
     expect(response.statusCode).toBe(400);
-    expect(parse(response.body).error.message).toContain('FPS');
-    await vi.waitFor(() => expect(fetchMock.mock.calls.map(call => tasksOf(call)[0]).some(task => task.operation === 'delete' && task.media === 'clip-uuid')).toBe(true));
+    expect(parse(response.body).error.message).toContain('Reference audio');
+    await vi.waitFor(() => expect(fetchMock.mock.calls.map(call => tasksOf(call)).find(tasks => tasks[0].operation === 'delete')).toEqual([
+      expect.objectContaining({ taskType: 'mediaStorage', operation: 'delete', media: expect.stringMatching(/^audio-/) }),
+      expect.objectContaining({ taskType: 'mediaStorage', operation: 'delete', media: expect.stringMatching(/^audio-/) }),
+    ]));
+  });
+
+  it('refuses reference videos, edits and extensions the price does not cover, before payment', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const p = provider();
+    for (const body of [
+      { video_urls: ['https://a/v.mp4'] },
+      { reference_video_urls: ['https://a/v.mp4'] },
+      { task: 'extension', video_urls: ['https://a/v.mp4'] },
+    ]) {
+      const req = create({ model: SERVICE, prompt: 'x', duration: 5, resolution: '720p', ...body });
+      expect(p.checkRequest?.(req)).toMatchObject({ statusCode: 400, code: 'unsupported_video_input' });
+      expect((await p.handleRequest(req)).statusCode).toBe(400);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('takes reference videos only where a reference_video price applies to the create', () => {
+    const referencePricing = { 'fal-video': { version: 1, components: [
+      { unit: 'video_seconds', priceUsd: 0.27, match: { resolution: '720p' } },
+      { unit: 'video_seconds', priceUsd: 0.13, match: { resolution: '480p' } },
+      { unit: 'video_generations', priceUsd: 5.13, match: { resolution: '720p', reference_video: 'true' } },
+    ] } };
+    const p = provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [SERVICE]: referencePricing, [KLING]: pricing }) });
+    expect(p.checkRequest?.(create({ model: SERVICE, prompt: 'x', video_urls: ['https://a/v.mp4'], duration: 5, resolution: '720p' }))).toBeNull();
+    expect(p.checkRequest?.(create({ model: SERVICE, prompt: 'x', video_urls: ['https://a/v.mp4'], duration: 5, resolution: '480p' })))
+      .toMatchObject({ statusCode: 400, code: 'unsupported_video_input' });
   });
 
   it('answers 402 when the Runware account is out of credit', async () => {

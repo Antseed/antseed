@@ -76,7 +76,7 @@ Fields Runware has no equivalent for are not sent: `cfg_scale`, `enable_safety_c
 
 ### Refused before payment
 
-Each is answered `422 invalid_video_request` without calling Runware:
+A reference video, edit or extension (anything in `video_urls` or `reference_video_urls`) is answered `400 unsupported_video_input` when the service's pricing has no `reference_video: "true"` component whose every match applies to the create, because Runware bills the input video's seconds on top of the output. The others are answered `422 invalid_video_request`, all without calling Runware:
 
 - a create without `duration`, which the buyer pays for
 - `video_url` and `audio_url`: a bare source would be billed on top of the output without a price; Seedance sources go in `video_urls`

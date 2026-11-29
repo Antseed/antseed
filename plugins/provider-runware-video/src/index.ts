@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, UpstreamAccountStatus } from '@antseed/node';
 import { MAX_SERVICE_NAME_LENGTH, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, isContentFreeLogging } from '@antseed/node';
-import { nativeVideoRoute, parseJsonObject, requestService, videoSourceLengthProblem } from '@antseed/api-adapter';
+import { nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem, requestService, videoSourceLengthProblem } from '@antseed/api-adapter';
 import {
   parseCsv,
   parseServiceAliasMap,
@@ -9,7 +9,9 @@ import {
   parseServiceUnitBillingModelsJson,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
+  firstVideoField as firstString,
   parseMaxVideoDownloads,
+  videoDurationSeconds as durationSeconds,
   readVideoJson as readJson,
   videoDownloadError as error,
   videoDownloadSignal,
@@ -132,26 +134,12 @@ function present(value: unknown): boolean {
   return value !== undefined && value !== null;
 }
 
-function firstString(input: Record<string, unknown>, fields: readonly string[]): string | undefined {
-  for (const field of fields) {
-    const value = input[field];
-    if (typeof value === 'string' && value.length > 0) return value;
-  }
-  return undefined;
-}
-
 function stringList(input: Record<string, unknown>, fields: readonly string[]): string[] {
   for (const field of fields) {
     const value = input[field];
     if (Array.isArray(value)) return value.filter((url): url is string => typeof url === 'string' && url.length > 0);
   }
   return [];
-}
-
-/** fal models take seconds as a number, `"5"` or `"5s"`. */
-function durationSeconds(value: unknown): number | undefined {
-  const parsed = typeof value === 'string' ? Number(value.trim().replace(/s$/, '')) : value;
-  return typeof parsed === 'number' && Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 function resolutionOf(input: Record<string, unknown>, model: RunwareVideoModel): string {
@@ -311,16 +299,13 @@ export function runwareTask(
     const [width, height] = model.dimensions[resolution]![aspectRatio ?? DEFAULT_ASPECT_RATIO]!;
     size = { width, height };
   }
-  const output = {
-    ...(String(input.bitrate_mode) === 'high' ? { outputQuality: 99 } : {}),
-  };
   const common = {
     taskType: 'videoInference',
     taskUUID,
     model: air,
     deliveryMethod: 'async',
     includeCost: true,
-    ...output,
+    ...(String(input.bitrate_mode) === 'high' ? { outputQuality: 99 } : {}),
   };
 
   if (model.family === 'kling') {
@@ -445,10 +430,13 @@ const plugin: AntseedProviderPlugin = {
     const tooLong = services.find(service => service.length > MAX_SERVICE_NAME_LENGTH);
     if (tooLong) throw new Error(`Service ID is longer than ${MAX_SERVICE_NAME_LENGTH} characters: ${tooLong}`);
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
-    const airOf = (service: string) => aliases?.[service.toLowerCase()] ?? service;
-    const unknownModel = services.find(service => !RUNWARE_VIDEO_MODELS[airOf(service)]);
-    if (unknownModel) {
-      throw new Error(`Unsupported Runware model for ${unknownModel}: ${airOf(unknownModel)} (supported: ${Object.keys(RUNWARE_VIDEO_MODELS).join(', ')})`);
+    /** Each service's Runware model (AIR) and how to talk to it, checked once here. */
+    const upstreamOf = new Map<string, { air: string; model: RunwareVideoModel }>();
+    for (const service of services) {
+      const air = aliases?.[service.toLowerCase()] ?? service;
+      const model = RUNWARE_VIDEO_MODELS[air];
+      if (!model) throw new Error(`Unsupported Runware model for ${service}: ${air} (supported: ${Object.keys(RUNWARE_VIDEO_MODELS).join(', ')})`);
+      upstreamOf.set(service, { air, model });
     }
     const serviceUnitBillingModels = parseServiceUnitBillingModelsJson(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']);
     const missingPricing = services.find(service => !serviceUnitBillingModels?.[service]?.[PROTOCOL]);
@@ -462,13 +450,14 @@ const plugin: AntseedProviderPlugin = {
     const authorization = `Bearer ${apiKey}`;
 
     const serviceCapabilities: Record<string, ServiceCapabilities> = Object.fromEntries(
-      services.map(service => [service, { supportedParameters: supportedParameters(RUNWARE_VIDEO_MODELS[airOf(service)]!), ...configuredCapabilities?.[service], outputs: ['video'] }]),
+      services.map(service => [service, { supportedParameters: supportedParameters(upstreamOf.get(service)!.model), ...configuredCapabilities?.[service], outputs: ['video'] }]),
     );
 
     const route = (request: SerializedHttpRequest) => {
       const videoRoute = nativeVideoRoute(request);
-      const service = requestService(request);
-      return { videoRoute, service: service && services.includes(service) ? service : undefined };
+      const requested = requestService(request);
+      const upstream = requested ? upstreamOf.get(requested) : undefined;
+      return { videoRoute, service: upstream ? requested : undefined, upstream };
     };
 
     const call = (tasks: Record<string, unknown>[], signal: AbortSignal) => fetch(apiUrl, {
@@ -500,13 +489,13 @@ const plugin: AntseedProviderPlugin = {
       return stored;
     };
 
-    /** Deletes stored inputs, best effort: a job's inputs are not needed once it ends. */
+    /** Deletes stored inputs in one request, best effort: a job's inputs are not needed once it ends. */
     const forget = (mediaUUIDs: string[]) => {
-      for (const media of mediaUUIDs) {
-        call([{ taskType: 'mediaStorage', taskUUID: randomUUID(), operation: 'delete', media }], AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS))
-          .then(response => response.body?.cancel())
-          .catch(() => {});
-      }
+      if (mediaUUIDs.length === 0) return;
+      const deletes = mediaUUIDs.map(media => ({ taskType: 'mediaStorage', taskUUID: randomUUID(), operation: 'delete', media }));
+      call(deletes, AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS))
+        .then(response => response.body?.cancel())
+        .catch(() => {});
     };
     const uploadsByJob = new Map<string, string[]>();
     const finishJob = (taskUUID: string) => {
@@ -516,27 +505,36 @@ const plugin: AntseedProviderPlugin = {
       forget(stored);
     };
 
+    /**
+     * Why a create can't go upstream at the service's price, or null. Runware bills reference videos,
+     * edits and extensions on the input's seconds too, so they need a `reference_video: "true"` price.
+     */
+    const createProblem = (request: SerializedHttpRequest, service: string, model: RunwareVideoModel, body: Record<string, unknown>): ProviderRequestRefusal | null => {
+      const unpriced = referenceVideoPriceProblem(request, service, serviceUnitBillingModels?.[service]?.[PROTOCOL]?.components, undefined, body);
+      if (unpriced) return { statusCode: 400, code: 'unsupported_video_input', message: unpriced };
+      const refused = runwareRequestProblem(model, body);
+      return refused ? { statusCode: 422, code: 'invalid_video_request', message: refused } : null;
+    };
+
     // Run before any payment, so a refused create costs the buyer nothing.
     const checkRequest = (request: SerializedHttpRequest): ProviderRequestRefusal | null => {
-      const { videoRoute, service } = route(request);
-      if (videoRoute?.action !== 'create' || !service) return null;
+      const { videoRoute, service, upstream } = route(request);
+      if (videoRoute?.action !== 'create' || !service || !upstream) return null;
       const body = parseJsonObject(request.body);
-      const refused = body && runwareRequestProblem(RUNWARE_VIDEO_MODELS[airOf(service)]!, body);
-      return refused ? { statusCode: 422, code: 'invalid_video_request', message: refused } : null;
+      return body ? createProblem(request, service, upstream.model, body) : null;
     };
 
     let active = 0;
 
     const handleRequest: Provider['handleRequest'] = async (request) => {
-      const { videoRoute, service } = route(request);
-      if (videoRoute?.action !== 'create' || !service) return error(request, 400, 'unsupported_video_request', 'Unsupported video endpoint or service');
+      const { videoRoute, service, upstream } = route(request);
+      if (videoRoute?.action !== 'create' || !service || !upstream) return error(request, 400, 'unsupported_video_request', 'Unsupported video endpoint or service');
       const body = parseJsonObject(request.body);
       if (!body) return error(request, 400, 'invalid_video_request', 'Video request must be a JSON object');
-      const air = airOf(service);
-      const model = RUNWARE_VIDEO_MODELS[air]!;
+      const { air, model } = upstream;
       // The seller checks this before payment too (checkRequest).
-      const refused = runwareRequestProblem(model, body);
-      if (refused) return error(request, 422, 'invalid_video_request', refused);
+      const refused = createProblem(request, service, model, body);
+      if (refused) return error(request, refused.statusCode, refused.code, refused.message);
       if (active >= maxConcurrency) return error(request, 429, 'max_concurrency', 'Max concurrency reached');
       active += 1;
       let stored = new Map<string, string>();
