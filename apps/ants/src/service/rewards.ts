@@ -150,7 +150,7 @@ export async function rewards(ctx: AntsContext): Promise<RewardsView> {
           return 0n;
         }
         const result = await legacy.pendingEmissions(ctx.address, batch);
-        buyer += ctx.buyerAddress.toLowerCase() === ctx.address.toLowerCase() ? result.buyer : (await legacy.pendingEmissions(ctx.buyerAddress, batch)).buyer;
+        buyer += sameAddress(ctx.buyerAddress, ctx.address) ? result.buyer : (await legacy.pendingEmissions(ctx.buyerAddress, batch)).buyer;
         return result.seller;
       });
     }
