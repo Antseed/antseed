@@ -1466,7 +1466,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         }
         // A restart keeps the link (and the sessions signed with it), so an open dashboard reconnects.
         const previousToken = previousDashboardToken(globalOpts.dataDir)
-        const dashboardOptions = { dataDir: globalOpts.dataDir, configPath: resolveConfigPath(globalOpts.config), version: pkg.version, host: '127.0.0.1', restart, ...(previousToken ? { token: previousToken } : {}), log: (line: string) => console.log(chalk.dim(line)) }
+        const dashboardOptions = { dataDir: globalOpts.dataDir, configPath: resolveConfigPath(globalOpts.config), version: pkg.version, host: '127.0.0.1', restart, sellerEnv: process.env, ...(previousToken ? { token: previousToken } : {}), log: (line: string) => console.log(chalk.dim(line)) }
         // The flag's port; else the one the last run served on (an open page reconnects there after a restart),
         // then the default, then any free one.
         const previousPort = previousDashboardPort(globalOpts.dataDir)

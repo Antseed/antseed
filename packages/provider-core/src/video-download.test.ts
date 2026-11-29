@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { VIDEO_DOWNLOAD_BUSY_CODE as NODE_BUSY_CODE } from '@antseed/node';
 import type { SerializedHttpRequest } from '@antseed/node';
-import { DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, VideoFile, createVideoResponseStreamer, fetchVideoFile, readVideoJson, parseMaxVideoDownloads, retrieveVideo, type streamVideoResponse, videoDownloadSignal, videoJsonResponse } from './video-download.js';
+import { DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, VideoFile, createVideoResponseStreamer, fetchVideoFile, readVideoJson, parseMaxVideoDownloads, retrieveVideo, streamVideoResponse, videoDownloadSignal, videoJsonResponse } from './video-download.js';
 
 const request: SerializedHttpRequest = { requestId: 'r', method: 'POST', path: '/fal/v1/video/retrieve', headers: {}, body: new Uint8Array(0) };
 
@@ -65,6 +65,29 @@ describe('retrieveVideo', () => {
     const response = await retrieveVideo(retrieve, callbacks(), stream, 'Upstream', async () => new VideoFile(new Response('mp4')));
     expect(stream).toHaveBeenCalledTimes(1);
     expect(JSON.parse(Buffer.from(response.body).toString())).toEqual({ streamed: true });
+  });
+});
+
+describe('streamVideoResponse on an abort', () => {
+  it('never reports a video without Content-Length complete when the download is cancelled during a read', async () => {
+    let pull!: () => void;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array(8)); },
+      pull() { return new Promise<void>(resolve => { pull = resolve; }); },
+    });
+    const controller = new AbortController();
+    const download = videoDownloadSignal(controller.signal);
+    const chunks: Array<{ done: boolean }> = [];
+    const streamed = streamVideoResponse(request, new Response(body, { headers: { 'content-type': 'video/mp4' } }), {
+      signal: controller.signal,
+      onResponseStart() {},
+      onResponseChunk(chunk) { chunks.push({ done: chunk.done }); },
+    }, download);
+    await vi.waitFor(() => expect(pull).toBeDefined());
+    controller.abort();
+    await expect(streamed).rejects.toThrow();
+    expect(chunks.some(chunk => chunk.done)).toBe(false);
+    download.done();
   });
 });
 

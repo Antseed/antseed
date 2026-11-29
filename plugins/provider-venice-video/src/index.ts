@@ -16,7 +16,7 @@ import {
   videoDownloadError,
   videoJsonResponse,
   fetchVideoFile,
-  readJsonFile,
+  readJsonRecord,
   videoProviderServices,
   writeJsonFileAtomic,
 } from '@antseed/provider-core';
@@ -46,9 +46,9 @@ function loadDownloadUrls(dataDir: string | undefined): DownloadUrls {
   const urls: DownloadUrls = new Map();
   if (!dataDir) return urls;
   // No saved URLs yet, or an unreadable file: start empty.
-  const stored = readJsonFile(dataDir, DOWNLOAD_URLS_FILE);
+  const stored = readJsonRecord(dataDir, DOWNLOAD_URLS_FILE) as Record<string, { url?: unknown; expiresAt?: unknown }>;
   const now = Date.now();
-  for (const [queueId, entry] of Object.entries(stored && typeof stored === 'object' ? stored as Record<string, { url?: unknown; expiresAt?: unknown }> : {})) {
+  for (const [queueId, entry] of Object.entries(stored)) {
     if (typeof entry?.url === 'string' && typeof entry.expiresAt === 'number' && entry.expiresAt > now) {
       urls.set(queueId, { url: entry.url, expiresAt: entry.expiresAt });
     }

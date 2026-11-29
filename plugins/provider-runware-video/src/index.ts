@@ -9,7 +9,7 @@ import {
   MAX_CONCURRENCY_CONFIG_FIELD,
   parseMaxConcurrency,
   parseMinBalanceUsd,
-  readJsonFile,
+  readJsonRecord,
   parseRequiredUnitPricing,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
@@ -64,9 +64,9 @@ type EndedJobs = Map<string, { acceptedAt: number; reason: string }>;
 const ENDED_JOBS_FILE = 'runware-video-failed-jobs.json';
 
 /** The jobs reported FAILED in `stored` (a saved file's contents) that are not yet past their deadline. */
-function endedJobsOf(stored: unknown): EndedJobs {
+function endedJobsOf(stored: Record<string, unknown>): EndedJobs {
   const jobs: EndedJobs = new Map();
-  for (const [taskUUID, job] of Object.entries(stored && typeof stored === 'object' ? stored as Record<string, { acceptedAt?: unknown; reason?: unknown }> : {})) {
+  for (const [taskUUID, job] of Object.entries(stored as Record<string, { acceptedAt?: unknown; reason?: unknown }>)) {
     if (typeof job?.acceptedAt === 'number' && typeof job.reason === 'string' && Date.now() - job.acceptedAt <= JOB_DEADLINE_MS) {
       jobs.set(taskUUID, { acceptedAt: job.acceptedAt, reason: job.reason });
     }
@@ -82,7 +82,7 @@ function endedJobsOf(stored: unknown): EndedJobs {
 function saveEndedJobs(dataDir: string | undefined, jobs: EndedJobs): boolean {
   if (!dataDir) return true;
   try {
-    const merged = new Map([...endedJobsOf(readJsonFile(dataDir, ENDED_JOBS_FILE)), ...jobs]);
+    const merged = new Map([...endedJobsOf(readJsonRecord(dataDir, ENDED_JOBS_FILE)), ...jobs]);
     writeJsonFileAtomic(dataDir, ENDED_JOBS_FILE, Object.fromEntries(merged));
     return true;
   } catch (err) {
@@ -253,12 +253,10 @@ const plugin: AntseedProviderPlugin = {
         if (rejection?.code === 'insufficientCredits') {
           return error(request, 402, 'upstream_out_of_credit', 'The seller\'s upstream account is out of credit');
         }
-        if (upstream.status >= 400 && upstream.status < 500 && upstream.status !== 401 && upstream.status !== 403) {
-          return json(request, upstream.status, { error: { code: 'runware_request_rejected', message: runwareErrorReason(rejection) ?? `Runware answered HTTP ${upstream.status}` } });
-        }
-        // A refusal Runware answers 2xx is still a refusal, with its reason.
-        if (upstream.ok && rejection) {
-          return json(request, 400, { error: { code: 'runware_request_rejected', message: runwareErrorReason(rejection) ?? 'Runware refused the request' } });
+        // A refusal of the request (a 4xx other than the seller's own key), also one Runware answers 2xx, passes on with its reason.
+        const refused = upstream.status >= 400 && upstream.status < 500 && upstream.status !== 401 && upstream.status !== 403;
+        if (refused || (upstream.ok && rejection)) {
+          return json(request, refused ? upstream.status : 400, { error: { code: 'runware_request_rejected', message: runwareErrorReason(rejection) ?? `Runware answered HTTP ${upstream.status}` } });
         }
         if (upstream.ok && !rejection && runwareData(answer).some(entry => entry.taskUUID === taskUUID)) return accepted();
         // A job Runware runs is billed to the seller, so one it may have taken without saying so is looked up and still
@@ -289,15 +287,16 @@ const plugin: AntseedProviderPlugin = {
      * retrieve answers the same and never delivers a video that could no longer be paid for. Saved in the seller's data
      * directory so a restart keeps them, and dropped past the deadline, after which every retrieve fails anyway.
      */
-    const ended = dataDir ? endedJobsOf(readJsonFile(dataDir, ENDED_JOBS_FILE)) : new Map() as EndedJobs;
+    const ended = dataDir ? endedJobsOf(readJsonRecord(dataDir, ENDED_JOBS_FILE)) : new Map() as EndedJobs;
     /**
-     * Ends a job: FAILED, unless another retrieve is still delivering its video, whose charge needs the payment channel
-     * that FAILED would close; then the job stays IN_PROGRESS until that retrieve is done.
+     * Ends a job Runware reports failed: FAILED, unless another retrieve is still delivering its video, whose charge needs
+     * the payment channel that FAILED would close; then the job stays IN_PROGRESS until that retrieve is done. The buyer
+     * gets `reason`; the saved record keeps `savedReason`.
      */
-    const endJob = (request: SerializedHttpRequest, job: { taskUUID: string; acceptedAt: number; reason: string; log: string; othersDelivering: boolean }) => {
+    const endJob = (request: SerializedHttpRequest, job: { taskUUID: string; acceptedAt: number; reason: string; savedReason: string; log: string; othersDelivering: boolean }) => {
       if (job.othersDelivering) return json(request, 200, { status: 'IN_PROGRESS' });
       for (const [id, saved] of ended) if (Date.now() - saved.acceptedAt > JOB_DEADLINE_MS) ended.delete(id);
-      ended.set(job.taskUUID, { acceptedAt: job.acceptedAt, reason: job.reason });
+      ended.set(job.taskUUID, { acceptedAt: job.acceptedAt, reason: job.savedReason });
       // A failure only counts once it is saved: forgotten after a restart, it would let a later retrieve deliver the video
       // after FAILED closed its channel. Unsaved, the job stays open and ends at its deadline, which needs no record.
       if (!saveEndedJobs(dataDir, ended)) {
@@ -327,9 +326,11 @@ const plugin: AntseedProviderPlugin = {
             AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS),
           );
           const body = await readJson(response);
-          if (response.status === 401 || response.status === 403) {
+          const codes = new Set(runwareErrors(body).map(entry => entry.code));
+          if (response.status === 401 || response.status === 403 || codes.has('invalidApiKey')) {
             return { status: 'unavailable', reason: `Runware rejected the API key (HTTP ${response.status})` };
           }
+          if (codes.has('insufficientCredits')) return { status: 'unavailable', reason: 'Runware reports the account is out of credit', outOfCredit: true };
           const balance = runwareData(body)[0]?.balance;
           if (!response.ok || typeof balance !== 'number' || !Number.isFinite(balance)) {
             return { status: 'unknown', reason: `Runware account check returned HTTP ${response.status}` };
@@ -365,8 +366,12 @@ const plugin: AntseedProviderPlugin = {
             // after which a delivery could not be paid for. A retrieve admitted before the deadline may still be delivering
             // the video, and its charge needs the channel, so the job stays open until that retrieve is done.
             if (Date.now() - acceptedAt > JOB_DEADLINE_MS) {
+              // The deadline follows from the request ID itself, so it needs no saved record and ends the job even when
+              // nothing can be saved; only a delivery still in flight holds it open.
+              if (othersDelivering(taskUUID)) return json(request, 200, { status: 'IN_PROGRESS' });
               const reason = `The job is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`;
-              return endJob(request, { taskUUID, acceptedAt, reason, log: `[runware-video] ${service} job ${taskUUID}: ${reason}`, othersDelivering: othersDelivering(taskUUID) });
+              console.warn(`[runware-video] ${service} job ${taskUUID}: ${reason}`);
+              return json(request, 200, { status: 'FAILED', error: reason });
             }
             claimed = taskUUID;
             delivering.set(taskUUID, (delivering.get(taskUUID) ?? 0) + 1);
@@ -376,8 +381,10 @@ const plugin: AntseedProviderPlugin = {
             if (poll.state === 'failed') {
               // FAILED lets the seller release the job's one-off payment channel at once, also for a job Runware no longer knows.
               // A moderation reason can describe the buyer's prompt or media, so it is logged only when content may be.
-              const log = `[runware-video] ${service} job ${taskUUID} failed${isContentFreeLogging() ? '' : `: ${poll.reason}`}`;
-              return endJob(request, { taskUUID, acceptedAt, reason: poll.reason, log, othersDelivering: othersDelivering(taskUUID) });
+              // Content-free sellers keep no request content, so neither the log nor the saved record holds the reason.
+              const contentFree = isContentFreeLogging();
+              const log = `[runware-video] ${service} job ${taskUUID} failed${contentFree ? '' : `: ${poll.reason}`}`;
+              return endJob(request, { taskUUID, acceptedAt, reason: poll.reason, savedReason: contentFree ? 'Runware reports the job failed' : poll.reason, log, othersDelivering: othersDelivering(taskUUID) });
             }
             if (poll.state === 'queued') return json(request, 200, { status: 'IN_QUEUE' });
             if (poll.state === 'processing') return json(request, 200, { status: 'IN_PROGRESS' });

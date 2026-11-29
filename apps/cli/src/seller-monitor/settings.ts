@@ -7,7 +7,8 @@ import { resolveGasRefuelConfig } from '../config/gas-refuel.js'
 import { configFromObject, resolveConfigPath } from '../config/loader.js'
 import { isPricedSellerService } from '../config/effective.js'
 import type { AntseedConfig, SellerFreeTierCLIConfig, TokenPricingUsdPerMillion } from '../config/types.js'
-import { cachedPriceProblem, configUnitPricingProblems, problemsAdded } from '../config/validation.js'
+import { cachedPriceProblem, configUnitPricingProblems, problemsAdded, sellerUnitPricingProblems } from '../config/validation.js'
+import type { SellerProviderConfig } from '../config/types.js'
 import { ConsoleError } from '../console-error.js'
 import type { FreeTierProgramView, SellerUnitComponent, SellerAlertSettings, SellerAlertsPatch, SellerFreeTierProgramSettings, SellerSettings, SellerSettingsPatch } from '../gateway/console-api/types.js'
 import { configWritable, patchValidatedConfig } from '../config/patch.js'
@@ -270,7 +271,7 @@ function startedProvidersOf<T>(providers: Record<string, T>, startedProviders: r
  * Applies the patch to the raw config in place; only the fields it names change. Returns the changed field names.
  * `startedProviders`: the providers the seller runs with (`--provider`), when known; a model must stay on among them.
  */
-export function applySellerSettingsPatch(raw: JsonObject, body: unknown, startedProviders: readonly string[] | null = null): string[] {
+export function applySellerSettingsPatch(raw: JsonObject, body: unknown, startedProviders: readonly string[] | null = null, sellerEnv: NodeJS.ProcessEnv | null = null): string[] {
   const patch = obj(body ?? {}, 'The request body') as SellerSettingsPatch & JsonObject
   const known = new Set(['displayName', 'maxConcurrentBuyers', 'healthCheck', 'gasCheck', 'gasRefuel', 'freeTier', 'restrictedCountries', 'pricing', 'addServices', 'removeServices'])
   for (const key of Object.keys(patch)) if (!known.has(key)) bad(`Unknown setting: ${key}`)
@@ -279,14 +280,18 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
   // The providers the seller starts, as the loader reads them. Only a pricing edit can turn on a model without the unit
   // pricing its plugin needs (adds under such a plugin are refused below). Both callers refuse a config that doesn't
   // parse, before the edit (409) and after it (400), so undefined here only defers to that refusal.
-  const effectiveProviders = () => {
+  const loadedProviders = () => {
     try {
-      return startedProvidersOf(configFromObject(structuredClone(raw)).seller.providers, startedProviders)
+      return configFromObject(structuredClone(raw)).seller.providers
     } catch {
       return undefined
     }
   }
-  const providersBefore = patch.pricing !== undefined ? effectiveProviders() : undefined
+  const effectiveProviders = () => {
+    const loaded = loadedProviders()
+    return loaded && startedProvidersOf(loaded, startedProviders)
+  }
+  const providersBefore = patch.pricing !== undefined || patch.addServices !== undefined ? effectiveProviders() : undefined
 
   if (patch.displayName !== undefined) {
     if (typeof patch.displayName !== 'string' || patch.displayName.trim().length > 64) bad('displayName must be text of at most 64 characters')
@@ -491,19 +496,23 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
     fields.push('services')
   }
   if (fields.includes('services')) {
-    // The seller does not start without a model to offer, and with it goes this dashboard: one stays on.
-    const providers = (seller().providers ?? {}) as Record<string, { services?: Record<string, JsonObject> }>
-    const counted = startedProvidersOf(providers, startedProviders)
-    const offered = Object.values(counted).some((provider) => Object.values(provider.services ?? {}).some((service) => service.enabled !== false))
-    const named = counted === providers ? '' : ` by the providers this seller starts (${Object.keys(counted).join(', ')})`
-    if (!offered) bad(`At least one model must stay offered${named}: the seller does not start without one (and this dashboard with it)`)
+    // The seller does not start without a model to offer, and with it goes this dashboard: one stays on. Counted as the
+    // loader reads the config, which drops a provider it can't start (one without a plugin).
+    const loaded = loadedProviders()
+    if (loaded) {
+      const counted = startedProvidersOf(loaded, startedProviders)
+      const offered = Object.values(counted).some((provider) => Object.values(provider.services ?? {}).some((service) => service.enabled !== false))
+      const named = counted === loaded ? '' : ` by the providers this seller starts (${Object.keys(counted).join(', ')})`
+      if (!offered) bad(`At least one model must stay offered${named}: the seller does not start without one (and this dashboard with it)`)
+    }
   }
   // Checked once on the whole edit, as the CLI's config commands do: a model turned on without the unit pricing its plugin needs.
   const providersAfter = providersBefore && effectiveProviders()
   if (providersBefore && providersAfter) {
-    // The dashboard may run beside a seller started with another environment, so pricing only that environment would
-    // supply is left to the seller to check at start.
-    const unpriced = problemsAdded(configUnitPricingProblems, providersBefore, providersAfter)
+    // A dashboard in the seller's own process checks prices its environment supplies too; one beside a seller started
+    // elsewhere can't read that environment, so such prices are left to the seller to check at start.
+    const check = sellerEnv ? (providers: Record<string, SellerProviderConfig>) => sellerUnitPricingProblems(providers, sellerEnv) : configUnitPricingProblems
+    const unpriced = problemsAdded(check, providersBefore, providersAfter)
     if (unpriced.length > 0) bad(`${unpriced.join('; ')}. Unit prices for a model are set in the config file; set them there, then turn the model on.`)
   }
   return fields
@@ -539,7 +548,7 @@ function applyFreeTierPatch(out: JsonObject, input: JsonObject, field: string): 
 }
 
 /** Saves a settings patch (see `patchSellerConfig`); applies when the seller restarts. */
-export async function updateSellerSettings(configPath: string, dataDir: string, body: unknown): Promise<{ settings: SellerSettings; fields: string[] }> {
+export async function updateSellerSettings(configPath: string, dataDir: string, body: unknown, sellerEnv: NodeJS.ProcessEnv | null = null): Promise<{ settings: SellerSettings; fields: string[] }> {
   let fields: string[] = []
   // The providers the seller starts with (its selection, from its state file), so a model stays on among them.
   const state = await readDaemonState(dataDir)
@@ -549,7 +558,7 @@ export async function updateSellerSettings(configPath: string, dataDir: string, 
   const started = state?.['providersChosen'] === false ? null
     : Array.isArray(selected) ? selected.filter((name): name is string => typeof name === 'string')
     : pricing && typeof pricing === 'object' ? Object.keys(pricing) : null
-  await patchSellerConfig(configPath, dataDir, (raw) => { fields = applySellerSettingsPatch(raw, body, started) })
+  await patchSellerConfig(configPath, dataDir, (raw) => { fields = applySellerSettingsPatch(raw, body, started, sellerEnv) })
   return { settings: await readSellerSettings(configPath, dataDir), fields }
 }
 

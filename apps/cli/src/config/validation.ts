@@ -9,7 +9,7 @@ import type {
   SellerServiceConfig,
   TokenPricingUsdPerMillion,
 } from './types.js';
-import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers } from '@antseed/node';
+import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers, type ServiceUnitBillingModelsV1 } from '@antseed/node';
 import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
@@ -97,7 +97,7 @@ export function sellerUnitPricingProblems(providers: Record<string, SellerProvid
     .map(({ provider, service, protocol }) => `${provider}/${service} needs unit pricing for the ${protocol} protocol, or the seller refuses to start`);
 }
 
-type UnitPricingMap = Record<string, Record<string, unknown>>;
+type UnitPricingMap = ServiceUnitBillingModelsV1;
 
 /** `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` from `env`, read as the plugin reads it (a map it would refuse prices nothing). */
 function environmentUnitPricing(env: NodeJS.ProcessEnv): UnitPricingMap {

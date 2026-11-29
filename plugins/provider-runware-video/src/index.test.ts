@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -809,6 +809,30 @@ describe('retrieve', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('saves no upstream reason for a content-free seller, which keeps no request content', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubEnv('ANTSEED_CONTENT_FREE_LOGS', '1');
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'contentModerated', message: 'The prompt "a secret plan" was refused', taskUUID: TASK }] }, 400)));
+    // The buyer still gets Runware's reason; the record on disk does not.
+    expect(parse((await stream(provider({ ANTSEED_DATA_DIR: dataDir }), retrieve())).body)).toEqual({ status: 'FAILED', error: 'The prompt "a secret plan" was refused' });
+    const saved = readFileSync(join(dataDir, 'runware-video-failed-jobs.json'), 'utf8');
+    expect(saved).not.toContain('secret');
+    expect(JSON.parse(saved)[TASK].reason).toBe('Runware reports the job failed');
+    vi.unstubAllEnvs();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('ends a job at its deadline even when nothing can be saved, since the deadline follows from the request ID', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    const notADir = join(dir, 'file');
+    writeFileSync(notADir, '');
+    vi.stubGlobal('fetch', vi.fn());
+    expect(parse((await stream(provider({ ANTSEED_DATA_DIR: notADir }), retrieve(JOB_DEADLINE_MS + 1))).body)).toMatchObject({ status: 'FAILED' });
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it('never delivers a job it reported failed, even when Runware later finds it', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     let polls = 0;
@@ -861,6 +885,13 @@ describe('retrieve', () => {
 });
 
 describe('checkUpstreamAccount', () => {
+  it('reads Runware\'s account error codes whatever the status', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 400)));
+    expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unavailable' });
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'insufficientCredits', message: 'Top up.' }] }, 400)));
+    expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unavailable', outOfCredit: true });
+  });
+
   const account = (balance: unknown) => vi.fn(async () => runware({ data: [{ taskType: 'accountManagement', operation: 'getDetails', balance }] }));
 
   it('reads the balance with a free account call', async () => {

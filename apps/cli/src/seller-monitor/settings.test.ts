@@ -234,6 +234,27 @@ test('after a start without --provider, a provider added since is checked too, s
   await updateSellerSettings(configPath, dir, { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] })
 })
 
+test('a draft provider the seller would not load never counts as the model that stays on', () => {
+  const raw = { seller: { providers: {
+    a: { plugin: 'openai', services: { one: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+    draft: { services: { soon: {} } },
+  } } }
+  assert.throws(() => applySellerSettingsPatch(raw, { pricing: [{ provider: 'a', service: 'one', enabled: false }] }), /At least one model must stay offered/)
+})
+
+test('the dashboard in the seller\'s own process checks prices its environment supplies', () => {
+  const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
+  const raw = () => ({ seller: { providers: {
+    runware: { plugin: 'runware-video', services: { seedance: {}, kling: { enabled: false } } },
+    openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+  } } })
+  const sellerEnv = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ seedance: { 'fal-video': perSecond } }) }
+  assert.throws(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }, null, sellerEnv), /runware\/kling needs unit pricing/)
+  assert.throws(() => applySellerSettingsPatch(raw(), { addServices: [{ provider: 'runware', service: 'wan', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }] }, null, sellerEnv), /runware\/wan needs unit pricing/)
+  const pricedEnv = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ seedance: { 'fal-video': perSecond }, kling: { 'fal-video': perSecond } }) }
+  assert.doesNotThrow(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }, null, pricedEnv))
+})
+
 test('removing a model takes it out of the backup upstreams that list it', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'seller-settings-'))
   const configPath = join(dir, 'config.json')

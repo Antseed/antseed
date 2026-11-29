@@ -124,6 +124,8 @@ export async function streamVideoResponse(
     while (true) {
       download.signal.throwIfAborted();
       const { value, done } = await reader.read();
+      // Cancelling the reader on abort can end a pending read as if the file were done: a cut-off video is never complete.
+      download.signal.throwIfAborted();
       if (done) break;
       received += value.length;
       if (received > VIDEO_DOWNLOAD_MAX_BYTES || (length !== null && received > length)) throw new Error('Video exceeds download limit');

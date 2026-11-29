@@ -12,6 +12,12 @@ export function readJsonFile(dir: string, name: string): unknown {
   }
 }
 
+/** The top-level object of `name` in `dir`, or an empty one when it is missing, unreadable or not an object. */
+export function readJsonRecord(dir: string, name: string): Record<string, unknown> {
+  const stored = readJsonFile(dir, name);
+  return stored && typeof stored === 'object' && !Array.isArray(stored) ? stored as Record<string, unknown> : {};
+}
+
 /** Writes `data` as `name` in `dir`, readable by the owner only, through a temporary file so a crash never leaves half of it. Throws on failure. */
 export function writeJsonFileAtomic(dir: string, name: string, data: unknown): void {
   mkdirSync(dir, { recursive: true });
