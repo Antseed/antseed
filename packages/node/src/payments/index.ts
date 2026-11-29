@@ -156,7 +156,7 @@ export { PointsPolicyRegistryClient } from './evm/points-policy-registry-client.
 export type { PointsPolicyRegistryClientConfig } from './evm/points-policy-registry-client.js';
 export { SellerRewardsPoolClient } from './evm/seller-rewards-pool-client.js';
 export type { SellerRewardsPoolClientConfig } from './evm/seller-rewards-pool-client.js';
-export { multicallRead, MULTICALL3_ADDRESS } from './evm/multicall.js';
+export { multicallRead, MULTICALL3_ADDRESS, MULTICALL3_AGGREGATE3 } from './evm/multicall.js';
 export type { MulticallRequest } from './evm/multicall.js';
 export {
   ContractStackMismatchError,

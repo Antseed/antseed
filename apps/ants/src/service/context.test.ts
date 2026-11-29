@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AntsContext, type AntsChainConfig } from './context.js';
+import { MULTICALL3_ADDRESS } from '@antseed/node/payments';
+import { AntsContext, multicall3Address, type AntsChainConfig } from './context.js';
 import { epochInfo } from './overview.js';
 
 const chain: AntsChainConfig = {
@@ -164,5 +165,15 @@ describe('AntsContext.selectRpc', () => {
     const ctx = new AntsContext({ chain: { ...chain, fallbackRpcUrls: [] }, address: '0x0', probeRpc: async () => { probes += 1; return 0; } });
     await ctx.selectRpc();
     expect(probes).toBe(0);
+  });
+});
+
+describe('multicall3Address', () => {
+  const base = { chainId: 'base-mainnet', evmChainId: 8453 } as unknown as AntsChainConfig;
+  it('defaults to the built-in chain config and honours an explicit value or opt-out', () => {
+    expect(multicall3Address(base)).toBe(MULTICALL3_ADDRESS);
+    expect(multicall3Address({ ...base, multicall3Address: null })).toBeUndefined();
+    expect(multicall3Address({ ...base, multicall3Address: '0x00000000000000000000000000000000000000aa' })).toBe('0x00000000000000000000000000000000000000aa');
+    expect(multicall3Address({ chainId: 'base-local', evmChainId: 31337 } as unknown as AntsChainConfig)).toBeUndefined();
   });
 });
