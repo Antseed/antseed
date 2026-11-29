@@ -9,6 +9,7 @@ import {
   type SerializedHttpRequest,
   type SerializedHttpResponse,
 } from '@antseed/node';
+import { parsePositiveIntegerSetting } from './config-utils.js';
 
 export function videoDownloadError(request: SerializedHttpRequest, statusCode: number, code: string, message: string, headers: Record<string, string> = {}): SerializedHttpResponse {
   return {
@@ -63,12 +64,33 @@ export async function fetchVideoFile(url: string, signal: AbortSignal, options: 
   }
 }
 
-/** An upstream's JSON object answer, or null when it is too large, not JSON, or not an object. */
+/**
+ * An upstream's JSON object answer, or null when it is too large, not JSON, or not an object. The body is read in
+ * chunks and the read cancelled once it passes the limit, whatever Content-Length says.
+ */
 export async function readVideoJson(response: Response): Promise<Record<string, unknown> | null> {
-  const body = Buffer.from(await response.arrayBuffer());
-  if (body.length > MAX_VIDEO_JSON_BYTES) return null;
+  const reader = response.body?.getReader();
+  if (!reader) return null;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
   try {
-    const parsed = JSON.parse(body.toString('utf8')) as unknown;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_VIDEO_JSON_BYTES) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
+  try {
+    const parsed = JSON.parse(Buffer.concat(chunks, total).toString('utf8')) as unknown;
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
   } catch {
     return null;
@@ -161,9 +183,7 @@ export const MAX_VIDEO_DOWNLOADS_CONFIG_FIELD: ConfigField = {
 
 /** Reads and validates `ANTSEED_MAX_VIDEO_DOWNLOADS`. */
 export function parseMaxVideoDownloads(config: Record<string, string | undefined>): number {
-  const value = Number(config[MAX_VIDEO_DOWNLOADS_CONFIG_FIELD.key] ?? DEFAULT_MAX_VIDEO_DOWNLOADS);
-  if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${MAX_VIDEO_DOWNLOADS_CONFIG_FIELD.key} must be a positive integer`);
-  return value;
+  return parsePositiveIntegerSetting(config, MAX_VIDEO_DOWNLOADS_CONFIG_FIELD.key, DEFAULT_MAX_VIDEO_DOWNLOADS);
 }
 
 /** {@link streamVideoResponse} limited to `maxDownloads` at a time; call once per provider instance. */

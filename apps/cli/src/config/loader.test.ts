@@ -1483,11 +1483,22 @@ test('an edit is refused when it leaves a service of a unit-priced plugin withou
     'runware/kling needs unit pricing for the fal-video protocol, or the seller refuses to start',
   ]);
   assert.deepEqual(sellerUnitPricingProblems({ alibaba: edited.alibaba! }, { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: '{not json' }).length, 1);
+  // The environment's map is read as the plugin reads it: a model the plugin would refuse prices nothing.
+  assert.equal(sellerUnitPricingProblems({ alibaba: edited.alibaba! }, { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ wan: { 'fal-video': true } }) }).length, 1);
   // Where the seller's environment can't be read, only pricing the config itself decides is judged.
   assert.deepEqual(sellerUnitPricingProblems({ alibaba: edited.alibaba! }, null), []);
   assert.equal(sellerUnitPricingProblems({ runware: edited.runware! }, null).length, 1);
-  // A disabled service is dropped before start, so turning it on is the edit that adds the problem.
-  const enabled = structuredClone(edited);
-  delete enabled.alibaba!.services.happyhorse!.enabled;
-  assert.throws(() => assertNoNewSellerPriceProblems(edited, enabled), /alibaba\/happyhorse/);
+  // A disabled service is dropped before start, so turning it on is the edit that adds the problem. With no prices of
+  // its own the provider's pricing would come from the seller's environment, which this shell may not share: a warning.
+  const previous = process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'];
+  delete process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'];
+  try {
+    const enabled = structuredClone(edited);
+    delete enabled.alibaba!.services.happyhorse!.enabled;
+    assert.deepEqual(assertNoNewSellerPriceProblems(edited, enabled), [
+      "alibaba/happyhorse has no fal-video unit pricing in the config; the seller starts only if its environment's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it",
+    ]);
+  } finally {
+    if (previous !== undefined) process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = previous;
+  }
 });

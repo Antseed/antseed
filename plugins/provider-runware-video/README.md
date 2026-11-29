@@ -45,7 +45,7 @@ The plugin keeps no state. A `request_id` is the Runware task UUID followed by t
 
 Runware bills the seller for every job it runs, so a create whose answer is lost (a timeout, a server error, or no acknowledgement) is looked up with a free `getResponse`, up to three times two seconds apart: a task Runware took is handed to the buyer like any other. A 4xx answer and a connection that never opened are a clear no and are not looked up.
 
-Images, videos and audio can be public https URLs or inline `data:` URLs. Inline media goes inside the Runware task itself, so the plugin stores no buyer media in the seller's Runware account and has nothing to clean up. Any other value (plain http, a URL with credentials, a bare UUID) is refused: Runware would read a UUID as media stored in the seller's own account.
+Images, videos and audio can be public https URLs or inline `data:` URLs. Inline media goes inside the Runware task itself: the plugin uploads nothing separately (no media storage task) and keeps nothing to clean up. How long Runware keeps a task's inputs is up to Runware's own retention policy. Any other value (plain http, a URL with credentials, a bare UUID) is refused: Runware would read a UUID as media stored in the seller's own account.
 
 ### Seedance fields
 

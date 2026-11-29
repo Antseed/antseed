@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { VIDEO_DOWNLOAD_BUSY_CODE as NODE_BUSY_CODE } from '@antseed/node';
 import type { SerializedHttpRequest } from '@antseed/node';
-import { DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, VideoFile, createVideoResponseStreamer, fetchVideoFile, parseMaxVideoDownloads, retrieveVideo, type streamVideoResponse, videoDownloadSignal, videoJsonResponse } from './video-download.js';
+import { DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, VideoFile, createVideoResponseStreamer, fetchVideoFile, readVideoJson, parseMaxVideoDownloads, retrieveVideo, type streamVideoResponse, videoDownloadSignal, videoJsonResponse } from './video-download.js';
 
 const request: SerializedHttpRequest = { requestId: 'r', method: 'POST', path: '/fal/v1/video/retrieve', headers: {}, body: new Uint8Array(0) };
 
@@ -99,5 +99,28 @@ describe('fetchVideoFile', () => {
     vi.stubGlobal('fetch', vi.fn(async () => hop < hops.length ? redirect(hops[hop++]!) : new Response('mp4')));
     await expect(fetchVideoFile('https://cdn.example/v.mp4', signal(), { followHttpsRedirects: true })).rejects.toThrow(/Refused a video redirect/);
     vi.unstubAllGlobals();
+  });
+});
+
+describe('readVideoJson', () => {
+  it('reads a JSON object answer', async () => {
+    expect(await readVideoJson(new Response(JSON.stringify({ status: 'ok' })))).toEqual({ status: 'ok' });
+    expect(await readVideoJson(new Response('[1]'))).toBeNull();
+    expect(await readVideoJson(new Response('not json'))).toBeNull();
+  });
+
+  it('stops reading an answer without Content-Length once it passes 1 MiB', async () => {
+    let cancelled = false;
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        sent += 256 * 1024;
+        controller.enqueue(new Uint8Array(256 * 1024).fill(32));
+      },
+      cancel() { cancelled = true; },
+    });
+    expect(await readVideoJson(new Response(body))).toBeNull();
+    expect(cancelled).toBe(true);
+    expect(sent).toBeLessThanOrEqual(2 * 1024 * 1024);
   });
 });

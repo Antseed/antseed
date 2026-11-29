@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, ProviderStreamCallbacks, SerializedHttpRequest, ServiceCapabilities, UpstreamAccountStatus } from '@antseed/node';
-import { isContentFreeLogging } from '@antseed/node';
+import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, UpstreamAccountStatus } from '@antseed/node';
+import { ANTSEED_STREAMING_RESPONSE_HEADER, isContentFreeLogging } from '@antseed/node';
 import { nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem, requestService } from '@antseed/api-adapter';
 import {
   buildServiceApiProtocols,
@@ -100,12 +100,13 @@ const plugin: AntseedProviderPlugin = {
       [...upstreamOf].map(([service, { model }]) => [service, { supportedParameters: supportedParameters(model), ...configuredCapabilities?.[service], outputs: ['video'] }]),
     );
 
-    /** The service a request names (a create's `model`, a retrieve's `x-antseed-service`) and its Runware model, if served. */
-    const targetOf = (request: SerializedHttpRequest) => {
-      const service = requestService(request);
+    /** A service this seller serves, with its Runware model. */
+    const targetOf = (service: string | undefined) => {
       const upstream = service ? upstreamOf.get(service) : undefined;
       return service && upstream ? { service, ...upstream } : undefined;
     };
+    /** A create names its service as `model` in the body the caller already parsed. */
+    const createTargetOf = (body: Record<string, unknown>) => targetOf(typeof body.model === 'string' && body.model ? body.model : undefined);
 
     const call = (tasks: Record<string, unknown>[], signal: AbortSignal) => fetch(apiUrl, {
       method: 'POST',
@@ -147,7 +148,9 @@ const plugin: AntseedProviderPlugin = {
      */
     const createProblem = (request: SerializedHttpRequest, service: string, model: RunwareVideoModel, body: Record<string, unknown>): ProviderRequestRefusal | null => {
       const components = serviceUnitBillingModels?.[service]?.[PROTOCOL]?.components;
-      const unpriced = referenceVideoPriceProblem(request, service, components, undefined, body);
+      // Runware always bills a reference video's seconds, so a free reference price would leave them unpaid.
+      const paidReference = components?.filter(component => component.match?.reference_video !== 'true' || component.priceUsd > 0);
+      const unpriced = referenceVideoPriceProblem(request, service, paidReference, undefined, body);
       if (unpriced) return { statusCode: 400, code: 'unsupported_video_input', message: unpriced };
       // Billing prices the resolution a create names, so a service priced by resolution needs one; the model's default has no price.
       if (typeof body.resolution !== 'string' && components?.some(component => component.match?.resolution !== undefined)) {
@@ -162,7 +165,7 @@ const plugin: AntseedProviderPlugin = {
       const videoRoute = nativeVideoRoute(request);
       if (videoRoute?.action !== 'create') return null;
       const body = parseJsonObject(request.body);
-      const create = targetOf(request);
+      const create = body ? createTargetOf(body) : undefined;
       return body && create ? createProblem(request, create.service, create.model, body) : null;
     };
 
@@ -173,7 +176,7 @@ const plugin: AntseedProviderPlugin = {
       if (videoRoute?.action !== 'create') return error(request, 400, 'unsupported_video_request', 'Unsupported video endpoint or service');
       const body = parseJsonObject(request.body);
       if (!body) return error(request, 400, 'invalid_video_request', 'Video request must be a JSON object');
-      const create = targetOf(request);
+      const create = createTargetOf(body);
       if (!create) return error(request, 400, 'unsupported_video_request', 'Unsupported video endpoint or service');
       const { service, air, model } = create;
       // The seller checks this before payment too (checkRequest).
@@ -260,24 +263,17 @@ const plugin: AntseedProviderPlugin = {
       async handleRequestStream(request, callbacks) {
         const videoRoute = nativeVideoRoute(request);
         if (videoRoute?.action !== 'retrieve') return handleRequest(request);
-        const retrieve = targetOf(request);
+        // A retrieve names its service in the `x-antseed-service` header.
+        const retrieve = targetOf(requestService(request));
         if (!retrieve || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or request_id');
         const { service } = retrieve;
         const job = parseJobRequestId(videoRoute.resourceId);
         let claimed: string | undefined;
-        // Set once the video's response has started; the retrieve returning normally after that means it was all sent.
-        let streaming = false;
         let delivered = false;
-        const watched: ProviderStreamCallbacks = {
-          signal: callbacks.signal,
-          onResponseStart: (response) => {
-            streaming = true;
-            callbacks.onResponseStart(response);
-          },
-          onResponseChunk: (chunk) => callbacks.onResponseChunk(chunk),
-        };
+        /** Whether another retrieve of the job is delivering its video, whose charge needs the payment channel. */
+        const othersDelivering = (taskUUID: string) => (delivering.get(taskUUID) ?? 0) > (claimed === taskUUID ? 1 : 0);
         try {
-          const response = await retrieveVideo(request, watched, streamUpstream, 'Runware', async (signal) => {
+          const response = await retrieveVideo(request, callbacks, streamUpstream, 'Runware', async (signal) => {
             if (!job) return error(request, 404, 'resource_not_found', 'Video job not found');
             const { taskUUID, acceptedAt } = job;
             // A lost task would report `processing` forever, and an upstream that keeps failing would answer nothing. From the
@@ -285,7 +281,7 @@ const plugin: AntseedProviderPlugin = {
             // after which a delivery could not be paid for. A retrieve admitted before the deadline may still be delivering
             // the video, and its charge needs the channel, so the job stays open until that retrieve is done.
             if (Date.now() - acceptedAt > JOB_DEADLINE_MS) {
-              if ((delivering.get(taskUUID) ?? 0) > 0) return json(request, 200, { status: 'IN_PROGRESS' });
+              if (othersDelivering(taskUUID)) return json(request, 200, { status: 'IN_PROGRESS' });
               console.warn(`[runware-video] ${service} job ${taskUUID} is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`);
               return json(request, 200, { status: 'FAILED', error: `The job is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline` });
             }
@@ -295,6 +291,8 @@ const plugin: AntseedProviderPlugin = {
             const poll = classifyRunwarePoll(response.status, await readJson(response), taskUUID);
             if (poll.state === 'unavailable') return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
             if (poll.state === 'failed') {
+              // Like the deadline, a failure Runware reports (a lost task) must not close the channel under a delivery.
+              if (othersDelivering(taskUUID)) return json(request, 200, { status: 'IN_PROGRESS' });
               // A moderation reason can describe the buyer's prompt or media.
               console.warn(`[runware-video] ${service} job ${taskUUID} failed${isContentFreeLogging() ? '' : `: ${poll.reason}`}`);
               // FAILED lets the seller release the job's one-off payment channel at once, also for a job Runware no longer knows.
@@ -311,7 +309,8 @@ const plugin: AntseedProviderPlugin = {
             }
             return new VideoFile(file);
           });
-          delivered = streaming;
+          // The streamer marks a video it sent in full; any other answer delivered nothing.
+          delivered = response.headers[ANTSEED_STREAMING_RESPONSE_HEADER] === '1';
           return response;
         } finally {
           if (claimed) {

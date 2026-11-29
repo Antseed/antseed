@@ -123,11 +123,16 @@ export const MAX_CONCURRENCY_CONFIG_FIELD: ConfigField = {
   default: DEFAULT_MAX_CONCURRENCY,
 };
 
+/** A plugin setting that must be a positive integer, `fallback` unless set. */
+export function parsePositiveIntegerSetting(config: Record<string, string | undefined>, key: string, fallback: number): number {
+  const value = Number(config[key] ?? fallback);
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${key} must be a positive integer`);
+  return value;
+}
+
 /** A media plugin's `ANTSEED_MAX_CONCURRENCY`: how many requests it serves at once, 10 unless set. */
 export function parseMaxConcurrency(config: Record<string, string | undefined>): number {
-  const maxConcurrency = Number(config[MAX_CONCURRENCY_CONFIG_FIELD.key] ?? DEFAULT_MAX_CONCURRENCY);
-  if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('ANTSEED_MAX_CONCURRENCY must be a positive integer');
-  return maxConcurrency;
+  return parsePositiveIntegerSetting(config, MAX_CONCURRENCY_CONFIG_FIELD.key, DEFAULT_MAX_CONCURRENCY);
 }
 
 /**

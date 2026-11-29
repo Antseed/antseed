@@ -81,7 +81,9 @@ test('seller setup asks again for a price that is not a number, or a cached-inpu
 
 test('setupUnitBillingAnswer requires the pricing a unit-priced plugin needs to start, and keeps it optional for others', () => {
   const falVideo = JSON.stringify({ 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.27, match: { resolution: '720p' } }] } });
-  assert.match(setupUnitBillingAnswer('runware-video', '').problem ?? '', /runware-video needs unit pricing for the fal-video protocol/);
+  assert.match(setupUnitBillingAnswer('runware-video', '').problem ?? '', /runware-video needs unit pricing for the fal-video protocol[^]*type env/);
+  // The seller's environment may price it instead, as a service manager can set.
+  assert.deepEqual(setupUnitBillingAnswer('runware-video', ' ENV '), {});
   assert.match(setupUnitBillingAnswer('runware-video', '   ').problem ?? '', /fal-video/);
   assert.match(setupUnitBillingAnswer('runware-video', JSON.stringify({ 'venice-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.1 }] } })).problem ?? '', /fal-video/);
   assert.ok(setupUnitBillingAnswer('runware-video', '{not json').problem);

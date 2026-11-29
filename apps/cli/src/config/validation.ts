@@ -15,6 +15,7 @@ import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
 import { requiredUnitBillingProtocol } from '../plugins/registry.js';
+import { parseServiceUnitBillingModelsJson } from '@antseed/provider-core';
 
 const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
@@ -87,20 +88,29 @@ export function sellerCachedPriceProblems(providers: Record<string, SellerProvid
  * come only from that environment is not judged.
  */
 export function sellerUnitPricingProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null = process.env): string[] {
-  const problems: string[] = [];
-  for (const [providerName, providerCfg] of Object.entries(providers)) {
+  return unpricedServices(providers, env).map(({ provider, service, protocol }) => `${provider}/${service} needs unit pricing for the ${protocol} protocol, or the seller refuses to start`);
+}
+
+interface UnpricedService {
+  provider: string;
+  service: string;
+  protocol: string;
+}
+
+function unpricedServices(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null): UnpricedService[] {
+  const unpriced: UnpricedService[] = [];
+  for (const [provider, providerCfg] of Object.entries(providers)) {
     const protocol = requiredUnitBillingProtocol(providerCfg.plugin?.trim() ?? '');
     if (!protocol) continue;
     const pricing = startingUnitPricing(providerCfg, env);
     if (!pricing) continue;
-    for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services ?? {})) {
-      const servicePricing = pricing[serviceId];
+    for (const [service, serviceCfg] of Object.entries(providerCfg.services ?? {})) {
       // The seller drops a disabled service before start, so turning one on is what adds the problem.
-      if (serviceCfg.enabled === false || (isRecord(servicePricing) && servicePricing[protocol])) continue;
-      problems.push(`${providerName}/${serviceId} needs unit pricing for the ${protocol} protocol, or the seller refuses to start`);
+      if (serviceCfg.enabled === false || pricing[service]?.[protocol]) continue;
+      unpriced.push({ provider, service, protocol });
     }
   }
-  return problems;
+  return unpriced;
 }
 
 /** The services' own `unitBillingModels` by service id, as `seller start` passes them to the plugin. */
@@ -114,18 +124,17 @@ export function inlineUnitPricing(services: Record<string, SellerServiceConfig> 
 
 /**
  * The unit pricing a provider's plugin starts with: its services' own pricing when any has some, which replaces
- * `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` from the environment, and otherwise that map (an unreadable one prices
- * nothing). Undefined when the pricing would come from an environment that can't be read.
+ * `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` from the environment, and otherwise that map, read as the plugin reads it
+ * (one it would refuse prices nothing). Undefined when the pricing would come from an environment that can't be read.
  */
-function startingUnitPricing(providerCfg: SellerProviderConfig, env: NodeJS.ProcessEnv | null): Record<string, unknown> | undefined {
+function startingUnitPricing(providerCfg: SellerProviderConfig, env: NodeJS.ProcessEnv | null): Record<string, Record<string, unknown>> | undefined {
   // `seller start` drops disabled services before it builds this map.
   const enabled = Object.fromEntries(Object.entries(providerCfg.services ?? {}).filter(([, service]) => service.enabled !== false));
   const inline = inlineUnitPricing(enabled);
   if (Object.keys(inline).length > 0) return inline;
   if (!env) return undefined;
   try {
-    const fromEnv: unknown = JSON.parse(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] ?? '{}');
-    return isRecord(fromEnv) ? fromEnv : {};
+    return parseServiceUnitBillingModelsJson(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']) ?? {};
   } catch {
     return {};
   }
@@ -145,15 +154,25 @@ export function problemsAdded(
   return check(after).filter((problem) => !existing.has(problem));
 }
 
-/** Refuses a CLI seller config edit that adds a price buyers would skip or a service the seller can't start with. */
-export function assertNoNewSellerPriceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): void {
-  const unpriced = problemsAdded(sellerUnitPricingProblems, before, after);
+/**
+ * Refuses a CLI seller config edit that adds a price buyers would skip, or a service the config itself leaves
+ * unpriced (its other services' prices replace the environment's). A service priced by neither the config nor this
+ * shell's environment may still be priced in the seller's own environment, so it is only a warning; the returned
+ * lines are those warnings.
+ */
+export function assertNoNewSellerPriceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): string[] {
+  const unpriced = problemsAdded((providers) => sellerUnitPricingProblems(providers, null), before, after);
   const lines = [
     ...problemsAdded(sellerCachedPriceProblems, before, after),
     ...unpriced,
     ...(unpriced.length > 0 ? ['Set it with `antseed config seller add-service --unit-billing-models`, or as `unitBillingModels` on the service.'] : []),
   ];
   if (lines.length > 0) throw new Error(lines.join('\n'));
+  const key = ({ provider, service }: UnpricedService) => `${provider}/${service}`;
+  const already = new Set(unpricedServices(before, process.env).map(key));
+  return unpricedServices(after, process.env)
+    .filter((entry) => !already.has(key(entry)))
+    .map((entry) => `${key(entry)} has no ${entry.protocol} unit pricing in the config; the seller starts only if its environment's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it`);
 }
 
 function validateHierarchicalPricing(

@@ -66,7 +66,13 @@ export function setupUnitBillingAnswer(
 ): { models?: NonNullable<SellerServiceConfig['unitBillingModels']>; problem?: string } {
   const protocol = requiredUnitBillingProtocol(pluginName);
   const text = answer.trim();
-  if (!text) return protocol ? { problem: `${pluginName} needs unit pricing for the ${protocol} protocol` } : {};
+  // The seller's environment may price it instead (ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON), as a service manager can set.
+  if (protocol && text.toLowerCase() === 'env') return {};
+  if (!text) {
+    return protocol
+      ? { problem: `${pluginName} needs unit pricing for the ${protocol} protocol: enter it as JSON, or type env when the seller's environment sets ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` }
+      : {};
+  }
   let models: NonNullable<SellerServiceConfig['unitBillingModels']>;
   try {
     models = parseServiceUnitBillingModelsInput(text);
@@ -277,7 +283,7 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
           let unitBillingModels: SellerServiceConfig['unitBillingModels'];
           for (;;) {
             const answer = setupUnitBillingAnswer(pluginName, await rl.question(unitPriced
-              ? `Unit billing models JSON by protocol (required, with a ${unitPriced} model): `
+              ? `Unit billing models JSON by protocol (required, with a ${unitPriced} model, or env to use the seller's environment): `
               : 'Unit billing models JSON by protocol (optional): '));
             if (answer.problem) {
               console.log(chalk.yellow(`  ${answer.problem}`));

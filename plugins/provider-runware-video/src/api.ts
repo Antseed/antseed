@@ -81,7 +81,7 @@ export function classifyRunwarePoll(status: number, body: Record<string, unknown
   const rawData = body?.data;
   if (errors.length > 0 || !Array.isArray(rawData) || rawData.some(entry => typeof entry !== 'object' || entry === null)) return { state: 'unavailable' };
   // Only a well-formed answer says where the job is: no entries yet, or this task's entry with its status.
-  const entries = runwareData(body);
+  const entries = rawData as Record<string, unknown>[];
   const result = entries.find(entry => entry.taskUUID === taskUUID);
   if (status < 200 || status >= 300 || (entries.length > 0 && typeof result?.status !== 'string')) return { state: 'unavailable' };
   if (!result) return { state: 'queued' };

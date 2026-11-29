@@ -510,6 +510,21 @@ describe('create', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it('refuses reference videos whose matching price is free, since Runware bills their seconds', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const freeReference = { 'fal-video': { version: 1, components: [
+      { unit: 'video_seconds', priceUsd: 0.27, match: { resolution: '720p' } },
+      { unit: 'video_generations', priceUsd: 0 },
+      { unit: 'video_generations', priceUsd: 0, match: { reference_video: 'true' } },
+    ] } };
+    const p = provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [SERVICE]: freeReference, [KLING]: pricing }) });
+    const req = create({ model: SERVICE, prompt: 'x', duration: 5, resolution: '720p', video_urls: ['https://a/v.mp4'] });
+    expect(p.checkRequest?.(req)).toMatchObject({ statusCode: 400, code: 'unsupported_video_input' });
+    expect((await p.handleRequest(req)).statusCode).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('refuses reference videos and extensions the price does not cover, before payment', async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
@@ -682,6 +697,27 @@ describe('retrieve', () => {
     expect(parse((await stream(p, retrieveJob())).body)).toEqual({ status: 'IN_PROGRESS' });
     vi.advanceTimersByTime(60_000);
     expect(parse((await stream(p, retrieveJob())).body)).toMatchObject({ status: 'FAILED' });
+  });
+
+  it('keeps a job open when another poll reports it lost while a retrieve is still delivering the video', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let finish!: () => void;
+    const video = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array(4)); finish = () => controller.close(); } });
+    let polls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url !== `${RUNWARE_DEFAULT_BASE_URL}/v1`) return new Response(video, { status: 200, headers: { 'content-type': 'video/mp4' } });
+      // The first poll finds the video; a later one, from another client, gets Runware's "not found".
+      return (polls += 1) === 1
+        ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] })
+        : runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: TASK }] }, 400);
+    }));
+    const p = provider();
+    let started = false;
+    const first = stream(p, retrieve(), { onResponseStart() { started = true; } });
+    await vi.waitFor(() => expect(started).toBe(true));
+    expect(parse((await stream(p, retrieve())).body)).toEqual({ status: 'IN_PROGRESS' });
+    finish();
+    await first;
   });
 
   it('releases a job at the deadline when the video it fetched was never sent', async () => {

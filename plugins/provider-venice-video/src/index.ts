@@ -15,6 +15,7 @@ import {
   VideoFile,
   retrieveVideo,
   videoDownloadError,
+  videoJsonResponse,
   fetchVideoFile,
   videoProviderServices,
 } from '@antseed/provider-core';
@@ -579,7 +580,7 @@ const plugin: AntseedProviderPlugin = {
           if (failed) {
             // A refusal reason can describe the buyer's prompt or media.
             console.warn(`[venice-video] job ${queueId} failed${isContentFreeLogging() ? '' : `: ${failed}`}`);
-            return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }, body: Buffer.from(JSON.stringify({ status: 'FAILED', error: failed })) };
+            return videoJsonResponse(request, 200, { status: 'FAILED', error: failed });
           }
           return { requestId: request.requestId, statusCode: upstream.status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }, body };
         });

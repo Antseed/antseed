@@ -56,8 +56,10 @@ export function registerConfigCommand(program: Command): void {
           }
         }
         // Only this key changes in the file (validated, atomic, previous file kept as config.json.bak).
-        await patchValidatedConfig(globalOpts.config, (raw) => setValidatedConfigValue(raw, key, value));
+        let warnings: string[] = [];
+        await patchValidatedConfig(globalOpts.config, (raw) => { warnings = setValidatedConfigValue(raw, key, value); });
         console.log(chalk.green(`Set ${key} = ${value}`));
+        for (const warning of warnings) console.warn(chalk.yellow(warning));
       } catch (err) {
         console.error(chalk.red(`Error: ${(err as Error).message}`));
         process.exitCode = 1;
@@ -146,9 +148,10 @@ export function registerConfigCommand(program: Command): void {
         providerCfg.services[serviceId] = service;
         providers[providerName] = providerCfg;
         assertValidConfig(config);
-        assertNoNewSellerPriceProblems(before, providers);
+        const pricingWarnings = assertNoNewSellerPriceProblems(before, providers);
         await saveConfig(globalOpts.config, config);
         console.log(chalk.green(`Added service ${providerName}/${serviceId}`));
+        for (const warning of pricingWarnings) console.warn(chalk.yellow(warning));
       } catch (err) {
         console.error(chalk.red(`Error: ${(err as Error).message}`));
         process.exitCode = 1;
@@ -230,9 +233,10 @@ export function registerConfigCommand(program: Command): void {
         const before = structuredClone(config.seller.providers);
         config.seller.providers[name] = providerEntry;
         assertValidConfig(config);
-        assertNoNewSellerPriceProblems(before, config.seller.providers);
+        const pricingWarnings = assertNoNewSellerPriceProblems(before, config.seller.providers);
         await saveConfig(globalOpts.config, config);
         console.log(chalk.green(`Added provider "${name}" (plugin: ${pluginName})`));
+        for (const warning of pricingWarnings) console.warn(chalk.yellow(warning));
         const unitProtocol = requiredUnitBillingProtocol(pluginName);
         console.log(chalk.dim(unitProtocol
           ? `Next: antseed config seller add-service ${name} <serviceId> --unit-billing-models '<JSON with ${unitProtocol} pricing>'`
@@ -577,8 +581,10 @@ async function setRoleScopedValue(
         return;
       }
     }
-    await patchValidatedConfig(globalOpts.config, (raw) => setValidatedConfigValue(raw, fullKey, value));
+    let warnings: string[] = [];
+    await patchValidatedConfig(globalOpts.config, (raw) => { warnings = setValidatedConfigValue(raw, fullKey, value); });
     console.log(chalk.green(`Set ${fullKey} = ${value}`));
+    for (const warning of warnings) console.warn(chalk.yellow(warning));
   } catch (err) {
     console.error(chalk.red(`Error: ${(err as Error).message}`));
     process.exitCode = 1;
@@ -590,7 +596,8 @@ async function setRoleScopedValue(
  * config: the loader swaps a malformed value (`maxConcurrentBuyers typo`) for
  * its default, so validating only the loaded file would let it through.
  */
-export function setValidatedConfigValue(raw: Record<string, unknown>, key: string, value: string): void {
+/** Sets a config value after validating the edit; returns warnings about it (see `assertNoNewSellerPriceProblems`). */
+export function setValidatedConfigValue(raw: Record<string, unknown>, key: string, value: string): string[] {
   const effective = configFromObject(structuredClone(raw)) as unknown as Record<string, unknown>;
   // Resolve once against the effective config so the file gets the same path.
   const parts = resolveConfigKeyPath(effective, key);
@@ -598,6 +605,7 @@ export function setValidatedConfigValue(raw: Record<string, unknown>, key: strin
   const before = structuredClone((effective as unknown as AntseedConfig).seller.providers);
   setConfigPath(effective, parts, key, value);
   assertValidConfig(effective as unknown as AntseedConfig);
-  assertNoNewSellerPriceProblems(before, (effective as unknown as AntseedConfig).seller.providers);
+  const warnings = assertNoNewSellerPriceProblems(before, (effective as unknown as AntseedConfig).seller.providers);
   setConfigPath(raw, parts, key, value);
+  return warnings;
 }

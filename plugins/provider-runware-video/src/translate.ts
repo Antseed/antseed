@@ -319,7 +319,8 @@ export function runwareRequestProblem(model: RunwareVideoModel, input: Record<st
   const malformed = SEEDANCE_REFERENCE_NAMES.find(field => present(input[field]) && !isUrlList(input[field]));
   if (malformed) return `${malformed} must be a list of URLs`;
   // fal names each kind of reference two ways; only one list of a kind is sent, so a second would be dropped unseen.
-  const doubled = Object.values(SEEDANCE_REFERENCE_FIELDS).find(names => names.filter(name => videoUrlList(input[name]).length > 0).length > 1);
+  const listed = (name: string) => Array.isArray(input[name]) && (input[name] as unknown[]).length > 0;
+  const doubled = Object.values(SEEDANCE_REFERENCE_FIELDS).find(names => names.filter(listed).length > 1);
   if (doubled) return `send ${doubled.join(' or ')}, not both`;
   if (present(input.elements) && !(Array.isArray(input.elements) && input.elements.every(element => typeof element === 'object' && element !== null && !Array.isArray(element)))) {
     return 'elements must be a list of objects';
