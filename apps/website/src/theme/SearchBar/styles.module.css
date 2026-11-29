@@ -53,7 +53,7 @@
     justify-content: center;
   }
 
-  /* a 44px tap target around the 36px icon, inside the margin and gap beside it */
+  /* a 44px tall tap target around the 36px icon. Sideways it fills the margin beside it, which narrows with the nav's action gap */
   .trigger::after {
     content: '';
     position: absolute;

@@ -37,10 +37,7 @@
 @media (max-width: 1079px) {
   .links { display: none; }
   .search { margin-right: 0; }
-}
-
-/* a touch screen: the icons beside the burger get 44 tall touch areas, which meet in the gaps without overlapping */
-@media (max-width: 1079px) {
+  /* a touch screen: the icons beside the burger get 44 tall touch areas, which meet in the gaps without overlapping */
   .themeSwitch::after { content: ''; position: absolute; inset: -8px var(--nav-action-reach); }
   .social { position: relative; }
   .social::after { content: ''; position: absolute; inset: -4px var(--nav-action-reach); }
@@ -57,33 +54,36 @@
   .frame.page.searchRow .nav { padding-inline: 16px; }
 }
 /* a bar too narrow for its actions 8px apart keeps them 2px apart: under 347px with the docs search and the three icons. Under 311px
-   (a 320px window with a classic 17px scrollbar) they sit side by side: .bar makes that the stronger rule */
+   (a 320px window with a classic 17px scrollbar) they sit side by side, which fits down to a 298px bar: .bar makes that the stronger rule */
 @container (max-width: 346.9px) {
   .frame .nav { --nav-action-gap: 2px; }
 }
 @container (max-width: 310.9px) {
   .frame .bar .nav { --nav-action-gap: 0px; }
 }
-/* the homepage's row has no search: in its frame the actions stay 8px apart down to a 298px bar, and 2px under it */
+/* the homepage's row has no search: in its frame the actions stay 8px apart down to a 298px bar, 2px down to a 271px one, and side by side under it */
 @container (min-width: 298px) {
   .frame.home .bar .nav { --nav-action-gap: 8px; }
 }
-@container (max-width: 297.9px) {
+@container (min-width: 271px) and (max-width: 297.9px) {
   .frame.home .bar .nav { --nav-action-gap: 2px; }
 }
-/* a browser without container queries goes by the window's width, less the 17px a classic scrollbar may take of it. The @supports sits
-   inside the @media: the build lifts an @media out of one */
-@media (max-width: 400.9px) {
+@container (max-width: 270.9px) {
+  .frame.home .bar .nav { --nav-action-gap: 0px; }
+}
+/* a browser without container queries goes by the window's width, less the room a classic scrollbar may take of it, up to 28px.
+   The @supports sits inside the @media: the build lifts an @media out of one */
+@media (max-width: 411.9px) {
   @supports not (container-type: inline-size) {
     .frame.page.searchRow .nav { padding-inline: 16px; }
   }
 }
-@media (max-width: 363.9px) {
+@media (max-width: 374.9px) {
   @supports not (container-type: inline-size) {
     .frame .nav { --nav-action-gap: 2px; }
   }
 }
-@media (max-width: 327.9px) {
+@media (max-width: 338.9px) {
   @supports not (container-type: inline-size) {
     .frame .bar .nav { --nav-action-gap: 0px; }
   }
