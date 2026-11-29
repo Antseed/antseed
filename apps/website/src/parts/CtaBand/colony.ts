@@ -41,8 +41,8 @@ export type Ant = {i: number; j: number; pi: number; pj: number; t: number; dur:
   goal: [number, number] | null; until: number};
 type Ring = {i: number; j: number; start: number};
 
-const between = ([a, b]: readonly [number, number]) => a + Math.random() * (b - a);
-const rand = (n: number) => Math.floor(Math.random() * n);
+/** Uniform in [0, 1), like `Math.random`. */
+export type Random = () => number;
 
 export class Colony {
   ants: Ant[] = [];
@@ -63,7 +63,16 @@ export class Colony {
   private nextFile = 0;
   private last = 0;
   private lastInput = -Infinity;
-  
+  private readonly random: Random;
+
+  /** `random` drives every choice the ants make; tests pass a seeded one so a walk is the same on every run. */
+  constructor(random: Random = Math.random) {
+    this.random = random;
+  }
+
+  private between([a, b]: readonly [number, number]): number { return a + this.random() * (b - a); }
+  private rand(n: number): number { return Math.floor(this.random() * n); }
+
   /** A new grid starts the ants afresh; the same grid (a new glow or theme) keeps them walking. */
   reset(g: Grid, veil: Float32Array, on: Uint8Array): void {
     const same = g.cols === this.g.cols && g.rows === this.g.rows;
@@ -75,10 +84,10 @@ export class Colony {
     on.forEach((v, q) => { if (v) cells.push(q); });
     const n = cells.length ? Math.max(1, Math.round((g.cols * g.rows) / ANT_PER)) : 0;
     this.ants = Array.from({length: n}, () => {
-      const q = cells[rand(cells.length)];
+      const q = cells[this.rand(cells.length)];
       const i = q % g.cols;
       const j = Math.floor(q / g.cols);
-      return {i, j, pi: i, pj: j, t: 1, dur: 120, dir: rand(4), sense: 10 + Math.random() * 26, state: 'wander', goal: null, until: 0};
+      return {i, j, pi: i, pj: j, t: 1, dur: 120, dir: this.rand(4), sense: 10 + this.random() * 26, state: 'wander', goal: null, until: 0};
     });
   }
 
@@ -98,7 +107,7 @@ export class Colony {
     const goal = this.visibleNear(i, j);
     this.endFile(now);
     this.queue = [];
-    for (const a of this.ants) { a.state = 'called'; a.goal = goal; a.until = now + between(CALLED_TIME); }
+    for (const a of this.ants) { a.state = 'called'; a.goal = goal; a.until = now + this.between(CALLED_TIME); }
   }
 
   /** Steps the ants on; returns false when called sooner than the frame budget. */
@@ -212,12 +221,12 @@ export class Colony {
     if (this.leader || now < this.nextFile) return;
     const free = this.ants.filter((a) => a.state === 'wander' && this.clear(a.i, a.j) > 0.6);
     if (!free.length) { this.nextFile = now + 1000; return; }
-    const lead = free[rand(free.length)];
+    const lead = free[this.rand(free.length)];
     lead.state = 'lead';
     this.leader = lead;
     this.path = [[lead.i, lead.j]];
-    this.fileSize = FILE_MIN + rand(FILE_MAX - FILE_MIN + 1);
-    this.fileUntil = now + between(FILE_TIME);
+    this.fileSize = FILE_MIN + this.rand(FILE_MAX - FILE_MIN + 1);
+    this.fileUntil = now + this.between(FILE_TIME);
   }
 
   private endFile(now: number): void {
@@ -225,7 +234,7 @@ export class Colony {
     this.leader.state = 'wander';
     this.leader = null;
     this.release();
-    this.nextFile = now + between(FILE_PAUSE);
+    this.nextFile = now + this.between(FILE_PAUSE);
   }
 
   private toward(a: Ant, [gi, gj]: [number, number]): number {
@@ -247,14 +256,14 @@ export class Colony {
       a.dur = 55;
     } else if (a.state === 'lead') {
       // mostly straight on, turning away from the words and the edges
-      const ahead = Math.random() < 0.75 ? a.dir : (a.dir + (Math.random() < 0.5 ? 1 : 3)) % 4;
+      const ahead = this.random() < 0.75 ? a.dir : (a.dir + (this.random() < 0.5 ? 1 : 3)) % 4;
       d = [0, 1, 3, 2].map((turn) => (ahead + turn) % 4)
         .find((c) => this.open(a.i + DIRS[c][0], a.j + DIRS[c][1]) && this.clear(a.i + DIRS[c][0], a.j + DIRS[c][1]) > 0.5) ?? ahead;
-      a.dur = 170 + Math.random() * 60;
+      a.dur = 170 + this.random() * 60;
     } else if (a.state === 'called' && a.goal && now < a.until) {
       const far = Math.abs(a.goal[0] - a.i) + Math.abs(a.goal[1] - a.j) > 1;
-      d = far && Math.random() < 0.85 ? this.toward(a, a.goal) : rand(4);
-      a.dur = far ? 70 + Math.random() * 30 : 160 + Math.random() * 80;
+      d = far && this.random() < 0.85 ? this.toward(a, a.goal) : this.rand(4);
+      a.dur = far ? 70 + this.random() * 30 : 160 + this.random() * 80;
     } else {
       if (a.state === 'called') { a.state = 'wander'; a.goal = null; }
       // wander, or head for the end of the line when it is near
@@ -263,11 +272,11 @@ export class Colony {
       const dist = tail ? Math.abs(tail[0] - a.i) + Math.abs(tail[1] - a.j) : Infinity;
       if (tail && dist <= a.sense) {
         if (dist <= 1) { a.state = 'line'; this.queue.push(a); a.dur = 55; return; }
-        d = Math.random() < 0.8 ? this.toward(a, tail) : rand(4);
-        a.dur = 65 + Math.random() * 30;
+        d = this.random() < 0.8 ? this.toward(a, tail) : this.rand(4);
+        a.dur = 65 + this.random() * 30;
       } else {
-        d = Math.random() < 0.7 ? a.dir : (a.dir + (Math.random() < 0.5 ? 1 : 3)) % 4;
-        a.dur = 120 + Math.random() * 80;
+        d = this.random() < 0.7 ? a.dir : (a.dir + (this.random() < 0.5 ? 1 : 3)) % 4;
+        a.dur = 120 + this.random() * 80;
       }
     }
     if (d < 0) return;
