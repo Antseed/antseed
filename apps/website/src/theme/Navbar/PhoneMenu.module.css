@@ -1,7 +1,7 @@
 /* The burger replaces the bar's links under 1080px (the nav's own breakpoint): a line icon at the footer's stroke in a 44 box,
-   pulled out so its lines end as far from the edge as the logo starts. */
+   pulled out so its lines end as far from the edge as the logo starts, and in by half the actions' gap to meet the theme switch's touch area. */
 .button {
-  display: none; place-items: center; width: 44px; height: 44px; margin: 0 -14px 0 -4px; padding: 0; border: 0; border-radius: var(--site-radius-control);
+  display: none; place-items: center; width: 44px; height: 44px; margin: 0 -14px 0 var(--nav-action-reach, -4px); padding: 0; border: 0; border-radius: var(--site-radius-control);
   background: none; color: var(--site-ink); cursor: pointer; -webkit-tap-highlight-color: transparent;
 }
 .icon { display: block; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.25; stroke-linecap: round; }

@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ZeroAddress } from 'ethers';
 import { multicallRead } from '@antseed/node/payments';
 import type { AntsContext } from './context.js';
-import { stakeEligibility } from './stake-eligibility.js';
+import { displayStakeEligibility, stakeEligibility } from './stake-eligibility.js';
+import { AntscanIndexer } from './indexer.js';
 
 vi.mock('@antseed/node/payments', async original => ({ ...await original<object>(), multicallRead: vi.fn() }));
 
@@ -96,5 +97,50 @@ describe('contract-aligned staking eligibility', () => {
     expect(provider.getBlockNumber).not.toHaveBeenCalled();
     vi.mocked(multicallRead).mockRejectedValueOnce(new Error('RPC unavailable'));
     await expect(stakeEligibility(ctx, [59096])).rejects.toThrow('RPC unavailable');
+  });
+});
+
+describe('stake eligibility for display', () => {
+  const withIndexer = (read: () => Promise<unknown>) => ({ ...makeCtx(), indexer: () => ({ stakeEligibility: read }) }) as unknown as AntsContext;
+
+  it('takes Antscan agents as read and reads only the uncovered ones on chain', async () => {
+    const indexed = { readAt: Date.now(), agents: new Map([[7, { owner: '0xaa', stakeable: false }]]) };
+    const result = await displayStakeEligibility(withIndexer(async () => indexed), [7, 59096]);
+    expect(Object.fromEntries(result)).toEqual({ 7: { owner: '0xaa', stakeable: false }, 59096: { owner, stakeable: true } });
+    expect(vi.mocked(multicallRead).mock.calls.find(call => call[1][0]!.method === 'ownerOf')![1].map(request => request.args)).toEqual([[59096]]);
+  });
+
+  it('ignores an Antscan read whose refresh has stopped', async () => {
+    const indexed = { readAt: Date.now() - 16 * 60_000, agents: new Map([[59096, { owner: '0xaa', stakeable: false }]]) };
+    expect((await displayStakeEligibility(withIndexer(async () => indexed), [59096])).get(59096)).toEqual({ owner, stakeable: true });
+  });
+
+  it('reads every agent on chain when Antscan is unavailable', async () => {
+    const result = await displayStakeEligibility(withIndexer(async () => { throw new Error('down'); }), [59096]);
+    expect(result.get(59096)).toEqual({ owner, stakeable: true });
+  });
+
+  it('retries a failed Antscan read after a minute, not on every pools refresh', async () => {
+    vi.useFakeTimers();
+    try {
+      const request = vi.fn<typeof fetch>().mockImplementation(async () => new Response('', { status: 404 }));
+      const indexer = new AntscanIndexer('https://scan', request);
+      await expect(indexer.stakeEligibility()).rejects.toThrow();
+      await expect(indexer.stakeEligibility()).rejects.toThrow();
+      expect(request).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(60_000);
+      await expect(indexer.stakeEligibility()).rejects.toThrow();
+      expect(request).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('parses Antscan agents and skips malformed rows', async () => {
+    const body = { readAt: 42, agents: [{ agentId: '7', owner: '0xAA', stakeable: true }, { agentId: '0', stakeable: true }, { agentId: '8', owner: null }] };
+    const indexer = new AntscanIndexer('https://scan', async () => new Response(JSON.stringify(body)));
+    const read = await indexer.stakeEligibility();
+    expect(read.readAt).toBe(42);
+    expect(Object.fromEntries(read.agents)).toEqual({ 7: { owner: '0xaa', stakeable: true } });
   });
 });
