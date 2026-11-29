@@ -2,12 +2,12 @@ import type { Command } from 'commander';
 import chalk from 'chalk';
 import ora from 'ora';
 import { createInterface } from 'node:readline/promises';
-import { loadOrCreateIdentity } from '@antseed/node';
+import { loadOrCreateIdentity, MAX_SERVICE_NAME_LENGTH } from '@antseed/node';
 import { checkSellerReadiness } from '@antseed/node/payments';
 import { getGlobalOptions } from '../types.js';
 import { loadConfig, saveConfig } from '../../../config/loader.js';
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js';
-import { assertValidConfig, inlineServiceAliases, unknownUpstreamModelProblems } from '../../../config/validation.js';
+import { assertValidConfig, inlineServiceAliases, sellerStartProblems } from '../../../config/validation.js';
 import { TRUSTED_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol } from '../../../plugins/registry.js';
 import { installPlugin } from '../../../plugins/manager.js';
 import type { AntseedConfig, SellerProviderConfig, SellerServiceConfig } from '../../../config/types.js';
@@ -57,6 +57,16 @@ export function setupCachedPriceProblem(cached: number, input: number): string |
 }
 
 /**
+ * Why the wizard can't take a service ID, or null: longer than a seller announces, or differing from one added earlier
+ * only by case (a plugin reads aliases case-blind, so the two would share one model).
+ */
+export function setupServiceIdProblem(serviceId: string, earlier: readonly string[]): string | null {
+  if (serviceId.length > MAX_SERVICE_NAME_LENGTH) return `A service ID is at most ${MAX_SERVICE_NAME_LENGTH} characters, the most a seller announces.`;
+  const twin = earlier.find((id) => id !== serviceId && id.toLowerCase() === serviceId.toLowerCase());
+  return twin ? `${serviceId} differs from ${twin}, added already, only by case; the two would share one model alias.` : null;
+}
+
+/**
  * Why the wizard's upstream model answer can't be used, or null. A blank answer maps the service to its own id; a plugin
  * that serves only the models it knows refuses to start on another, so the answer (or that id) must be one of them.
  */
@@ -75,7 +85,7 @@ export function setupUpstreamModelProblem(pluginName: string, serviceId: string,
  */
 export function setupProviderModelWarnings(providerName: string, entry: SellerProviderConfig, env: NodeJS.ProcessEnv): string[] {
   if (!knownUpstreamModels(entry.plugin?.trim() ?? '')) return [];
-  const warnings = unknownUpstreamModelProblems({ [providerName]: entry }, env);
+  const warnings = sellerStartProblems({ [providerName]: entry }, env);
   if (Object.keys(entry.services ?? {}).length > 0 && Object.keys(inlineServiceAliases(entry.services)).length === 0) {
     warnings.push(`${providerName}'s services are named by their own model IDs, so the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON, if set, maps them instead; keep it free of them`);
   }
@@ -296,6 +306,11 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
           const serviceIdInput = await rl.question('Service ID (e.g., claude-sonnet-4-6, gpt-4o): ');
           const serviceId = serviceIdInput.trim();
           if (!serviceId) break;
+          const idProblem = setupServiceIdProblem(serviceId, Object.keys(services));
+          if (idProblem) {
+            console.log(chalk.yellow(`  ${idProblem}`));
+            continue;
+          }
 
           const knownModels = knownUpstreamModels(pluginName);
           if (knownModels) console.log(chalk.dim(`  ${pluginName} serves: ${knownModels.join(', ')}`));

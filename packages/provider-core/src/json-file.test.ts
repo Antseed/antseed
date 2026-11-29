@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -40,5 +40,18 @@ describe('writeJsonFileAtomic', () => {
     sync.fail = true;
     expect(() => writeJsonFileAtomic(dir, 'record.json', { a: 2 })).toThrow('EIO');
     expect(JSON.parse(readFileSync(join(dir, 'record.json'), 'utf8'))).toEqual({ a: 1 });
+    // Its own temporary file is cleaned up.
+    expect(readdirSync(dir)).toEqual(['record.json']);
+  });
+
+  it('writes through a temporary file of its own, so writers of one record never share one', () => {
+    dir = mkdtempSync(join(tmpdir(), 'json-file-'));
+    const seen = new Set<string>();
+    for (let i = 0; i < 5; i += 1) {
+      writeJsonFileAtomic(dir, 'record.json', { i });
+      for (const file of readdirSync(dir)) seen.add(file);
+    }
+    expect([...seen]).toEqual(['record.json']);
+    expect(readJsonRecordStrict(dir, 'record.json')).toEqual({ i: 4 });
   });
 });

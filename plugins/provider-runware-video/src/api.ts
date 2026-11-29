@@ -86,11 +86,13 @@ export type RunwarePoll =
 export function classifyRunwarePoll(status: number, body: Record<string, unknown> | null, taskUUID: string): RunwarePoll {
   // A timed-out, refused, rate-limited or failing status request says nothing about the job.
   if (TEMPORARY_STATUSES.has(status) || status >= 500) return { state: 'unavailable' };
-  // A failed task is an error that names it with `status: "error"` and a code (Runware's documented failure). Anything
-  // else, a rate limit or an account problem among them, says nothing final about the job, so it stays open.
+  // A temporary or account error anywhere in the answer says nothing final about the job, even beside a task's error.
   const errors = runwareErrors(body);
-  const failure = errors.find(entry => entry.taskUUID === taskUUID && entry.status === 'error' && typeof entry.code === 'string'
-    && entry.code.trim() !== '' && !ACCOUNT_ERROR_CODES.has(entry.code) && !RETRYABLE_ERROR_CODES.has(entry.code));
+  if (errors.some(entry => typeof entry.code === 'string' && (ACCOUNT_ERROR_CODES.has(entry.code) || RETRYABLE_ERROR_CODES.has(entry.code)))) {
+    return { state: 'unavailable' };
+  }
+  // A failed task is an error that names it with `status: "error"` and a code (Runware's documented failure).
+  const failure = errors.find(entry => entry.taskUUID === taskUUID && entry.status === 'error' && typeof entry.code === 'string' && entry.code.trim() !== '');
   if (failure) {
     const reason = /not.?found/i.test(failure.code as string) ? 'Runware no longer has this job' : runwareErrorReason(failure) ?? 'Runware reports the job failed';
     return { state: 'failed', reason };

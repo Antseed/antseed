@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolvePluginPackage } from '../../../plugins/registry.js';
-import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupProviderModelWarnings, setupUnitBillingAnswer, setupUpstreamModelProblem } from './setup.js';
+import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupProviderModelWarnings, setupServiceIdProblem, setupUnitBillingAnswer, setupUpstreamModelProblem } from './setup.js';
 
 test('resolvePluginPackage resolves trusted plugin aliases', () => {
   assert.equal(resolvePluginPackage('openai'), '@antseed/provider-openai');
@@ -86,6 +86,13 @@ test('setupUpstreamModelProblem keeps a Runware service off a model the plugin w
   assert.equal(setupUpstreamModelProblem('runware-video', 'klingai:kling-video@3-pro', ''), null);
   // Other plugins take any upstream model.
   assert.equal(setupUpstreamModelProblem('fal-video', 'bytedance/seedance-2.5/text-to-video', ''), null);
+});
+
+test('setupServiceIdProblem refuses an ID a seller can\'t announce or one that differs from an earlier one only by case', () => {
+  assert.match(setupServiceIdProblem('x'.repeat(65), []) ?? '', /at most 64 characters/);
+  assert.equal(setupServiceIdProblem('x'.repeat(64), []), null);
+  assert.match(setupServiceIdProblem('Demo', ['demo']) ?? '', /Demo differs from demo, added already, only by case/);
+  assert.equal(setupServiceIdProblem('demo-2', ['demo']), null);
 });
 
 test('setupProviderModelWarnings names a provider whose Runware models the seller\'s alias map would decide', () => {

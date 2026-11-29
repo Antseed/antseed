@@ -7,7 +7,7 @@ import { resolveGasRefuelConfig } from '../config/gas-refuel.js'
 import { configFromObject, resolveConfigPath } from '../config/loader.js'
 import { isPricedSellerService } from '../config/effective.js'
 import type { AntseedConfig, SellerFreeTierCLIConfig, TokenPricingUsdPerMillion } from '../config/types.js'
-import { cachedPriceProblem, configUnitPricingProblems, problemsAdded, sellerUnitPricingProblems, unknownUpstreamModelProblems } from '../config/validation.js'
+import { cachedPriceProblem, configUnitPricingProblems, problemsAdded, sellerUnitPricingProblems, sellerStartProblems } from '../config/validation.js'
 import type { SellerProviderConfig } from '../config/types.js'
 import { ConsoleError } from '../console-error.js'
 import type { FreeTierProgramView, SellerUnitComponent, SellerAlertSettings, SellerAlertsPatch, SellerFreeTierProgramSettings, SellerSettings, SellerSettingsPatch } from '../gateway/console-api/types.js'
@@ -80,15 +80,18 @@ export interface SellerConfigAccess {
 }
 
 /**
- * A validated seller config edit, saved where `sellerConfigAccess` says. `check` gets the config as the loader reads it
- * before and after the edit, and refuses the edit by throwing.
+ * A validated seller config edit, saved where `sellerConfigAccess` says; returns what `mutate` returned. `check` gets the
+ * config as the loader reads it before and after the edit, and `mutate`'s result, and refuses the edit by throwing.
  */
-export async function patchSellerConfig(configPath: string, dataDir: string, mutate: (raw: JsonObject) => void, check?: ConfigEditCheck): Promise<void> {
+export async function patchSellerConfig<T = void>(configPath: string, dataDir: string, mutate: (raw: JsonObject) => T, check?: ConfigEditCheck<T>): Promise<T> {
   const access = await sellerConfigAccess(configPath, dataDir)
   if (!access.writable) throw new ConsoleError(409, 'config_read_only', access.reason!)
   if (access.savesTo === 'config') return patchValidatedConfig(configPath, mutate, check)
   const base = await readBaseRaw(configPath)
-  await patchConfigOverrides(dataDir, base, validatedEdit(mutate, check))
+  const edit = validatedEdit(mutate, check)
+  let result!: T
+  await patchConfigOverrides(dataDir, base, (raw) => { result = edit(raw) })
+  return result
 }
 
 /** Drops every setting saved from the dashboard: the config file alone applies again (at the next restart). */
@@ -264,15 +267,13 @@ function startedProvidersOf<T>(providers: Record<string, T>, startedProviders: r
 
 /**
  * A dashboard settings edit as it is saved: `mutate` applies the patch to the raw config in place (only the fields it
- * names change), and `check` checks the whole edit (`checkSellerSettingsEdit`) on the configs read before and after.
- * `fields()` names the changed fields once `mutate` ran.
+ * names change) and returns the changed field names, and `check` checks the whole edit (`checkSellerSettingsEdit`) on
+ * the configs read before and after.
  */
-export function sellerSettingsEdit(body: unknown, startedProviders: readonly string[] | null, sellerEnv: NodeJS.ProcessEnv | null): { mutate: (raw: JsonObject) => void; check: ConfigEditCheck; fields: () => string[] } {
-  let fields: string[] = []
+export function sellerSettingsEdit(body: unknown, startedProviders: readonly string[] | null, sellerEnv: NodeJS.ProcessEnv | null): { mutate: (raw: JsonObject) => string[]; check: ConfigEditCheck<string[]> } {
   return {
-    mutate: (raw) => { fields = applySellerSettingsChanges(raw, body) },
-    check: (before, after) => checkSellerSettingsEdit(before, after, fields, startedProviders, sellerEnv),
-    fields: () => fields,
+    mutate: (raw) => applySellerSettingsChanges(raw, body),
+    check: (before, after, fields) => checkSellerSettingsEdit(before, after, fields, startedProviders, sellerEnv),
   }
 }
 
@@ -507,7 +508,8 @@ export function checkSellerSettingsEdit(before: AntseedConfig, after: AntseedCon
     if (!offered) bad(`At least one model must stay offered${named}: the seller does not start without one (and this dashboard with it)`)
   }
   const startedBefore = startedProvidersOf(before.seller.providers, startedProviders)
-  const unserved = problemsAdded((providers) => unknownUpstreamModelProblems(providers, sellerEnv), startedBefore, started)
+  // What the seller would refuse to start on: a model its plugin doesn't serve, an ID too long, an insecure base URL.
+  const unserved = problemsAdded((providers) => sellerStartProblems(providers, sellerEnv), startedBefore, started)
   if (unserved.length > 0) bad(unserved.join('; '))
   const pricingCheck = sellerEnv ? (providers: Record<string, SellerProviderConfig>) => sellerUnitPricingProblems(providers, sellerEnv) : configUnitPricingProblems
   const unpriced = problemsAdded(pricingCheck, startedBefore, started)
@@ -554,8 +556,8 @@ export async function updateSellerSettings(configPath: string, dataDir: string, 
     : Array.isArray(selected) ? selected.filter((name): name is string => typeof name === 'string')
     : pricing && typeof pricing === 'object' ? Object.keys(pricing) : null
   const edit = sellerSettingsEdit(body, started, sellerEnv)
-  await patchSellerConfig(configPath, dataDir, edit.mutate, edit.check)
-  return { settings: await readSellerSettings(configPath, dataDir), fields: edit.fields() }
+  const fields = await patchSellerConfig(configPath, dataDir, edit.mutate, edit.check)
+  return { settings: await readSellerSettings(configPath, dataDir), fields }
 }
 
 // ── Alerts ───────────────────────────────────────────────────────────────

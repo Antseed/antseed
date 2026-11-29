@@ -119,7 +119,7 @@ export async function configWritable(configPath: string): Promise<{ writable: bo
  * and the result validated exactly as the node loads it (400 with the reason), then by `check` when given.
  * A file that is already invalid is refused (409 `config_invalid`).
  */
-export async function patchValidatedConfig<T = void>(configPath: string, mutate: (raw: JsonObject) => T, check?: ConfigEditCheck): Promise<T> {
+export async function patchValidatedConfig<T = void>(configPath: string, mutate: (raw: JsonObject) => T, check?: ConfigEditCheck<T>): Promise<T> {
   const access = await configWritable(configPath)
   if (!access.writable) throw new ConsoleError(409, 'config_read_only', access.reason!)
   return patchConfigFile(configPath, validatedEdit(mutate, check), { backup: true })
@@ -130,7 +130,7 @@ export async function patchValidatedConfig<T = void>(configPath: string, mutate:
  * `config_invalid`) on a config the loader can't read, applied, then validated exactly as the node loads it (400 with
  * the reason) and by `check` on the configs read before and after.
  */
-export function validatedEdit<T>(mutate: (raw: JsonObject) => T, check?: ConfigEditCheck): (raw: JsonObject) => T {
+export function validatedEdit<T>(mutate: (raw: JsonObject) => T, check?: ConfigEditCheck<T>): (raw: JsonObject) => T {
   return (raw) => {
     let before: AntseedConfig
     try {
@@ -145,10 +145,13 @@ export function validatedEdit<T>(mutate: (raw: JsonObject) => T, check?: ConfigE
     } catch (error) {
       throw new ConsoleError(400, 'invalid_request', (error as Error).message.replace(/^Invalid config:\s*(- )?/i, '').replace(/\n- /g, '; '))
     }
-    check?.(before, after)
+    check?.(before, after, result)
     return result
   }
 }
 
-/** A check on a whole config edit, given the config as the loader reads it before and after; it refuses by throwing. */
-export type ConfigEditCheck = (before: AntseedConfig, after: AntseedConfig) => void
+/**
+ * A check on a whole config edit, given the config as the loader reads it before and after and what the edit returned;
+ * it refuses by throwing.
+ */
+export type ConfigEditCheck<T = void> = (before: AntseedConfig, after: AntseedConfig, result: T) => void

@@ -235,6 +235,10 @@ export interface RunwareCreate {
   elements: KlingElement[];
   sourceTask: 'edit' | 'extend' | undefined;
   audio: boolean | undefined;
+  /** Kling's shots, each with its prompt and whole seconds (unset when not a whole number). */
+  shots: { prompt: unknown; duration: number | undefined }[];
+  /** The create itself, for the fields sent as they are (prompts, seed, shot type). */
+  input: Record<string, unknown>;
 }
 
 function readCreate(model: RunwareVideoModel, input: Record<string, unknown>): RunwareCreate {
@@ -249,6 +253,10 @@ function readCreate(model: RunwareVideoModel, input: Record<string, unknown>): R
     elements: klingElements(input),
     sourceTask: sourceVideoTask(input),
     audio: audioOf(input),
+    shots: Array.isArray(input.multi_prompt)
+      ? (input.multi_prompt as KlingShot[]).map(shot => ({ prompt: shot?.prompt, duration: durationSeconds(shot?.duration) }))
+      : [],
+    input,
   };
 }
 
@@ -278,17 +286,16 @@ function klingElementProblem(elements: KlingElement[], hasFrame: boolean): strin
   return videos > 1 ? 'only one element can have a video' : null;
 }
 
-function klingShotProblem(input: Record<string, unknown>, duration: number): string | null {
+function klingShotProblem(input: Record<string, unknown>, create: RunwareCreate, duration: number): string | null {
   if (!present(input.multi_prompt)) return null;
-  const shots = input.multi_prompt;
-  if (!Array.isArray(shots) || shots.length === 0 || shots.length > KLING_MAX_SHOTS) return `multi_prompt must list 1 to ${KLING_MAX_SHOTS} shots`;
+  const { shots } = create;
+  if (!Array.isArray(input.multi_prompt) || shots.length === 0 || shots.length > KLING_MAX_SHOTS) return `multi_prompt must list 1 to ${KLING_MAX_SHOTS} shots`;
   if (typeof input.prompt === 'string' && input.prompt.length > 0) return 'send either prompt or multi_prompt, not both';
   if (input.shot_type === 'intelligent') return 'shot_type intelligent cannot be combined with multi_prompt';
   let total = 0;
-  for (const shot of shots as KlingShot[]) {
-    const seconds = durationSeconds(shot?.duration);
-    if (typeof shot?.prompt !== 'string' || !shot.prompt || seconds === undefined) return 'each multi_prompt shot needs a prompt and a whole-second duration';
-    total += seconds;
+  for (const shot of shots) {
+    if (typeof shot.prompt !== 'string' || !shot.prompt || shot.duration === undefined) return 'each multi_prompt shot needs a prompt and a whole-second duration';
+    total += shot.duration;
   }
   return total === duration ? null : `multi_prompt durations must add up to duration (${duration})`;
 }
@@ -360,6 +367,8 @@ function createProblem(model: RunwareVideoModel, input: Record<string, unknown>,
   // A frame is read only from a non-empty string, so another value would be left out of a video the buyer pays for.
   const malformedFrame = VIDEO_FRAME_FIELDS.find(field => present(input[field]) && !(typeof input[field] === 'string' && input[field] !== ''));
   if (malformedFrame) return `${malformedFrame} must be a URL`;
+  // Both names of the first frame: only one is sent, so a second, different image would be dropped unseen.
+  if (present(input.start_image_url) && present(input.image_url) && input.start_image_url !== input.image_url) return 'send start_image_url or image_url, not both';
   // fal names each kind of reference two ways; only one list of a kind is sent, so a second would be dropped unseen.
   const listed = (name: string) => Array.isArray(input[name]) && (input[name] as unknown[]).length > 0;
   const doubled = Object.values(SEEDANCE_REFERENCE_FIELDS).find(names => names.filter(listed).length > 1);
@@ -377,13 +386,13 @@ function createProblem(model: RunwareVideoModel, input: Record<string, unknown>,
   // Without a size beside a start image, the video keeps the image's ratio, so a requested ratio (which billing prices) would not hold.
   if (hasFrame && aspectRatio && !model.sizeWithFrames) return 'aspect_ratio must be auto with a start image: the video keeps the image\'s ratio';
   if (model.family === 'seedance') return seedanceProblem(model, input, create);
-  return klingElementProblem(elements, hasFrame) ?? klingShotProblem(input, duration)
+  return klingElementProblem(elements, hasFrame) ?? klingShotProblem(input, create, duration)
     ?? (isOption(input.shot_type, ['customize', 'intelligent']) ? null : 'shot_type must be customize or intelligent');
 }
 
 /** Kling's part of a task: sizes, elements, shots and sound under `providerSettings.klingai`. */
-function klingTask(model: RunwareVideoModel, input: Record<string, unknown>, create: RunwareCreate): Record<string, unknown> {
-  const { frameImages } = create;
+function klingTask(model: RunwareVideoModel, create: RunwareCreate): Record<string, unknown> {
+  const { frameImages, input } = create;
   // Runware refuses a size beside a frame image; the video then keeps the image's ratio.
   const size = frameImages.length === 0 ? sizeOf(model, create.resolution, create.aspectRatio) : undefined;
   const elements = create.elements.map((element, index) => {
@@ -393,9 +402,7 @@ function klingTask(model: RunwareVideoModel, input: Record<string, unknown>, cre
     const images = videoUrlList(element.reference_image_urls);
     return { id, description: `Element ${index + 1}`, frontalImage: element.frontal_image_url, ...(images.length > 0 ? { images } : {}) };
   });
-  const shots = Array.isArray(input.multi_prompt)
-    ? (input.multi_prompt as KlingShot[]).map(shot => ({ prompt: klingPrompt(shot.prompt as string), duration: durationSeconds(shot.duration) }))
-    : [];
+  const shots = create.shots.map(shot => ({ prompt: klingPrompt(shot.prompt as string), duration: shot.duration }));
   const inputs = {
     ...(frameImages.length > 0 ? { frameImages } : {}),
     ...(elements.length > 0 ? { elements } : {}),
@@ -418,8 +425,8 @@ function klingTask(model: RunwareVideoModel, input: Record<string, unknown>, cre
 }
 
 /** Seedance's part of a task: a size or `resolution`, references, a source to edit or extend, and `settings`. Inline media goes in as is. */
-function seedanceTask(model: RunwareVideoModel, input: Record<string, unknown>, create: RunwareCreate): Record<string, unknown> {
-  const { frameImages, resolution, aspectRatio, sourceTask, audio } = create;
+function seedanceTask(model: RunwareVideoModel, create: RunwareCreate): Record<string, unknown> {
+  const { frameImages, resolution, aspectRatio, sourceTask, audio, input } = create;
   // Without a frame image some models (Seedance 2.0) need a size. With one, only Seedance 2.0 takes a size,
   // and only for a requested ratio; otherwise the video keeps the image's ratio and Seedance takes `resolution`.
   // An edited or extended video keeps its source's ratio, and Runware takes no size beside a source.
@@ -449,11 +456,9 @@ function seedanceTask(model: RunwareVideoModel, input: Record<string, unknown>, 
   };
 }
 
-/**
- * Runware's `videoInference` task for an Antseed create, from the fields `checkRunwareCreate` checked. Call only on a
- * create that passed it.
- */
-export function runwareTask(air: string, model: RunwareVideoModel, input: Record<string, unknown>, taskUUID: string, create: RunwareCreate = readCreate(model, input)): Record<string, unknown> {
+/** Runware's `videoInference` task for an Antseed create, built from the fields `checkRunwareCreate` checked and passed. */
+export function runwareTask(air: string, model: RunwareVideoModel, create: RunwareCreate, taskUUID: string): Record<string, unknown> {
+  const { input } = create;
   return {
     taskType: 'videoInference',
     taskUUID,
@@ -461,6 +466,6 @@ export function runwareTask(air: string, model: RunwareVideoModel, input: Record
     deliveryMethod: 'async',
     includeCost: true,
     ...(input.bitrate_mode === 'high' ? { outputQuality: 99 } : {}),
-    ...(model.family === 'kling' ? klingTask(model, input, create) : seedanceTask(model, input, create)),
+    ...(model.family === 'kling' ? klingTask(model, create) : seedanceTask(model, create)),
   };
 }

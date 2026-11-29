@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { TRUSTED_PLUGINS, TRUSTED_PROVIDER_PLUGINS, TRUSTED_ROUTER_PLUGINS, TRUSTED_VERIFIER_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, resolvePluginPackage } from './registry.js'
+import { TRUSTED_PLUGINS, TRUSTED_PROVIDER_PLUGINS, TRUSTED_ROUTER_PLUGINS, TRUSTED_VERIFIER_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, resolvePluginPackage } from './registry.js'
 
 test('trusted plugin registry keeps typed lists and verifier invariants', () => {
   assert.deepEqual(TRUSTED_PLUGINS, [
@@ -32,6 +32,8 @@ test('requiredUnitBillingProtocol names the pricing a unit-priced provider needs
   assert.ok(knownUpstreamModels('runware-video')?.includes('bytedance:seedance@2.5'))
   assert.equal(knownUpstreamModels('@antseed/provider-runware-video'), knownUpstreamModels('runware-video'))
   assert.equal(knownUpstreamModels('fal-video'), undefined)
+  assert.equal(requiresHttpsBaseUrl('runware-video'), true)
+  assert.equal(requiresHttpsBaseUrl('fal-video'), false)
   assert.equal(requiredUnitBillingProtocol('@someone/other-plugin'), undefined)
 })
 

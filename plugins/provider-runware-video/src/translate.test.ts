@@ -1,11 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { RUNWARE_VIDEO_MODELS, runwareRequestProblem, runwareTask } from './translate.js';
+import { checkRunwareCreate, RUNWARE_VIDEO_MODELS, runwareRequestProblem, runwareTask, type RunwareVideoModel } from './translate.js';
 
 // The request checks and the task built from a create, apart from the provider's network, timers and saved state.
 const SEEDANCE = RUNWARE_VIDEO_MODELS['bytedance:seedance@2.5']!;
 const SEEDANCE_2_0 = RUNWARE_VIDEO_MODELS['bytedance:seedance@2.0']!;
 const SEEDANCE_FAST = RUNWARE_VIDEO_MODELS['bytedance:seedance@2.0-fast']!;
 const KLING_STANDARD = RUNWARE_VIDEO_MODELS['klingai:kling-video@3-standard']!;
+
+/** The task a create that passes the checks is sent as, built from what they checked. */
+const checkedTask = (air: string, model: RunwareVideoModel, input: Record<string, unknown>, taskUUID: string) => {
+  const checked = checkRunwareCreate(model, input);
+  if ('problem' in checked) throw new Error(checked.problem);
+  return runwareTask(air, model, checked.create, taskUUID);
+};
 
 /** A minimal MP4 of `ms` milliseconds, as an inline source. */
 const sourceMp4 = (ms: number) => {
@@ -99,9 +106,9 @@ describe('runwareRequestProblem', () => {
       expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, seed })).toBe('seed must be a whole number from 0 to 2147483647');
     }
     expect(runwareRequestProblem(SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '720p', seed: 7 })).toBeNull();
-    expect(runwareTask('bytedance:seedance@2.0', SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '720p', seed: 7 }, 'u')).not.toHaveProperty('seed');
+    expect(checkedTask('bytedance:seedance@2.0', SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '720p', seed: 7 }, 'u')).not.toHaveProperty('seed');
     expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, seed: 7 })).toBeNull();
-    expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, seed: 7 }, 'u')).not.toHaveProperty('seed');
+    expect(checkedTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, seed: 7 }, 'u')).not.toHaveProperty('seed');
   });
 
   it('refuses both names of one kind of reference, and malformed Kling elements, rather than drop what it would not send', () => {
@@ -125,6 +132,11 @@ describe('runwareRequestProblem', () => {
     expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, image_url: '' })).toBe('image_url must be a URL');
     expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, start_image_url: { url: 'https://example.com/a.png' } })).toBe('start_image_url must be a URL');
     expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, start_image_url: 'https://example.com/a.png', end_image_url: null })).toBeNull();
+  });
+
+  it('refuses two different first frames, since only one is sent', () => {
+    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, start_image_url: 'https://example.com/a.png', image_url: 'https://example.com/b.png' })).toBe('send start_image_url or image_url, not both');
+    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, start_image_url: 'https://example.com/a.png', image_url: 'https://example.com/a.png' })).toBeNull();
   });
 
   it('refuses a task or draft that is not its plain type, which would fall back to the default unseen', () => {
@@ -204,70 +216,70 @@ describe('runwareRequestProblem', () => {
 
 describe('runwareTask', () => {
   it('translates a Seedance text request with the size for its resolution, 16:9 by default', () => {
-    expect(runwareTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'an ant', duration: '5s', resolution: '720p', generate_audio: false, seed: 7 }, 'u')).toEqual({
+    expect(checkedTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'an ant', duration: '5s', resolution: '720p', generate_audio: false, seed: 7 }, 'u')).toEqual({
       taskType: 'videoInference', taskUUID: 'u', model: 'bytedance:seedance@2.5', deliveryMethod: 'async', includeCost: true,
       positivePrompt: 'an ant', duration: 5, width: 1280, height: 720, seed: 7, settings: { audio: false },
     });
   });
 
   it('sends the model\'s size for an aspect ratio, and the default size for auto', () => {
-    expect(runwareTask('bytedance:seedance@2.0', SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '480p', aspect_ratio: '9:16' }, 'u')).toMatchObject({ width: 496, height: 864 });
-    expect(runwareTask('bytedance:seedance@2.0', SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '1080p', aspect_ratio: 'auto' }, 'u')).toMatchObject({ width: 1920, height: 1080 });
+    expect(checkedTask('bytedance:seedance@2.0', SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '480p', aspect_ratio: '9:16' }, 'u')).toMatchObject({ width: 496, height: 864 });
+    expect(checkedTask('bytedance:seedance@2.0', SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '1080p', aspect_ratio: 'auto' }, 'u')).toMatchObject({ width: 1920, height: 1080 });
   });
 
   it('sends frames with the resolution, or with a size where the model takes one beside them', () => {
-    const task = runwareTask('bytedance:seedance@2.5', SEEDANCE, { start_image_url: 'https://a/1.png', end_image_url: 'https://a/2.png', duration: 5, resolution: '1080p' }, 'u');
+    const task = checkedTask('bytedance:seedance@2.5', SEEDANCE, { start_image_url: 'https://a/1.png', end_image_url: 'https://a/2.png', duration: 5, resolution: '1080p' }, 'u');
     expect(task).toMatchObject({ resolution: '1080p', inputs: { frameImages: ['https://a/1.png', 'https://a/2.png'] } });
     expect(task).not.toHaveProperty('width');
-    const sized = runwareTask('bytedance:seedance@2.0', SEEDANCE_2_0, { image_url: 'data:image/png;base64,AAAA', aspect_ratio: '1:1', duration: 5, resolution: '480p' }, 'u');
+    const sized = checkedTask('bytedance:seedance@2.0', SEEDANCE_2_0, { image_url: 'data:image/png;base64,AAAA', aspect_ratio: '1:1', duration: 5, resolution: '480p' }, 'u');
     expect(sized).toMatchObject({ width: 640, height: 640, inputs: { frameImages: ['data:image/png;base64,AAAA'] } });
     expect(sized).not.toHaveProperty('resolution');
   });
 
   it('sends the reference videos billing counts, from whichever of the two names lists any', () => {
-    expect(runwareTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'x', reference_video_urls: [], video_urls: ['https://a/v.mp4'], duration: 5, resolution: '480p' }, 'u').inputs)
+    expect(checkedTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'x', reference_video_urls: [], video_urls: ['https://a/v.mp4'], duration: 5, resolution: '480p' }, 'u').inputs)
       .toEqual({ referenceVideos: ['https://a/v.mp4'] });
   });
 
   it('sends reference images, videos and audio as given, inline or by URL', () => {
-    const task = runwareTask('bytedance:seedance@2.5', SEEDANCE, {
-      prompt: 'x', image_urls: ['https://a/1.png', 7], video_urls: ['https://a/v.mp4'], audio_urls: ['data:audio/mpeg;base64,AAAA'], duration: 5, resolution: '480p',
+    const task = checkedTask('bytedance:seedance@2.5', SEEDANCE, {
+      prompt: 'x', image_urls: ['https://a/1.png'], video_urls: ['https://a/v.mp4'], audio_urls: ['data:audio/mpeg;base64,AAAA'], duration: 5, resolution: '480p',
     }, 'u');
     expect(task.inputs).toEqual({ referenceImages: ['https://a/1.png'], referenceVideos: ['https://a/v.mp4'], referenceAudios: ['data:audio/mpeg;base64,AAAA'] });
   });
 
   it('edits a source at its own length and extends one by the paid duration', () => {
     const source = sourceMp4(6_100);
-    const edit = runwareTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'night', task: 'editing', video_urls: [source], duration: 6, resolution: '480p' }, 'u');
+    const edit = checkedTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'night', task: 'editing', video_urls: [source], duration: 6, resolution: '480p' }, 'u');
     expect(edit).toMatchObject({ duration: 'auto', resolution: '480p', inputs: { video: source }, settings: { operation: 'edit' } });
     expect(edit).not.toHaveProperty('width');
-    const extend = runwareTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'go on', task: 'extension', video_urls: ['https://a/v.mp4'], duration: 4, resolution: '480p' }, 'u');
+    const extend = checkedTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'go on', task: 'extension', video_urls: ['https://a/v.mp4'], duration: 4, resolution: '480p' }, 'u');
     expect(extend).toMatchObject({ duration: 4, resolution: '480p', inputs: { video: 'https://a/v.mp4' }, settings: { operation: 'extend' } });
     expect(extend).not.toHaveProperty('width');
   });
 
   it('sends a draft and the high bitrate', () => {
-    expect(runwareTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'x', duration: 5, resolution: '480p', draft: true, bitrate_mode: 'high' }, 'u'))
+    expect(checkedTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'x', duration: 5, resolution: '480p', draft: true, bitrate_mode: 'high' }, 'u'))
       .toMatchObject({ outputQuality: 99, settings: { draft: true } });
   });
 
   it('turns Kling sound on unless the create turns it off, as fal does', () => {
-    expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', negative_prompt: 'blur', duration: 5, cfg_scale: 0.7 }, 'u')).toEqual({
+    expect(checkedTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', negative_prompt: 'blur', duration: 5, cfg_scale: 0.7 }, 'u')).toEqual({
       taskType: 'videoInference', taskUUID: 'u', model: 'klingai:kling-video@3-standard', deliveryMethod: 'async', includeCost: true,
       positivePrompt: 'x', negativePrompt: 'blur', duration: 5, width: 1280, height: 720, providerSettings: { klingai: { sound: true } },
     });
-    expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, generate_audio: false, aspect_ratio: '9:16' }, 'u'))
+    expect(checkedTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, generate_audio: false, aspect_ratio: '9:16' }, 'u'))
       .toMatchObject({ width: 720, height: 1280, providerSettings: { klingai: { sound: false } } });
   });
 
   it('sends Kling the same output quality as Seedance (Runware prices it the same: measured at the plain per-second rate)', () => {
-    expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, bitrate_mode: 'high', output_format: 'mp4', codec: 'H264' }, 'u'))
+    expect(checkedTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, bitrate_mode: 'high', output_format: 'mp4', codec: 'H264' }, 'u'))
       .toMatchObject({ outputQuality: 99 });
     expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, output_format: 'webm' })).toContain('output_format must be mp4');
   });
 
   it('translates Kling elements, their prompt names, shots and the intelligent shot type', () => {
-    const task = runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, {
+    const task = checkedTask('klingai:kling-video@3-standard', KLING_STANDARD, {
       image_url: 'https://a/1.png', prompt: '@Element1 meets @Element2', duration: 5,
       elements: [{ frontal_image_url: 'https://a/f.png', reference_image_urls: ['https://a/r.png'] }, { video_url: 'https://a/clip.mp4' }],
     }, 'u');
@@ -282,14 +294,14 @@ describe('runwareTask', () => {
       },
     });
     expect(task).not.toHaveProperty('width');
-    expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { duration: 5, multi_prompt: [{ prompt: 'a @Element1', duration: '2' }, { prompt: 'b', duration: 3 }] }, 'u'))
+    expect(checkedTask('klingai:kling-video@3-standard', KLING_STANDARD, { duration: 5, multi_prompt: [{ prompt: 'a @Element1', duration: '2' }, { prompt: 'b', duration: 3 }] }, 'u'))
       .toMatchObject({ providerSettings: { klingai: { sound: true, multiPrompt: [{ prompt: 'a <<<element_1>>>', duration: 2 }, { prompt: 'b', duration: 3 }] } } });
-    expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, shot_type: 'intelligent' }, 'u'))
+    expect(checkedTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, shot_type: 'intelligent' }, 'u'))
       .toMatchObject({ providerSettings: { klingai: { shotType: 'intelligence' } } });
   });
 
   it('never forwards fields it does not translate', () => {
-    expect(runwareTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'x', duration: 5, num_videos: 4, webhook_url: 'https://a', return_last_frame: true }, 'u')).toEqual({
+    expect(checkedTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'x', duration: 5, num_videos: 4, webhook_url: 'https://a', return_last_frame: true }, 'u')).toEqual({
       taskType: 'videoInference', taskUUID: 'u', model: 'bytedance:seedance@2.5', deliveryMethod: 'async', includeCost: true,
       positivePrompt: 'x', duration: 5, width: 1280, height: 720,
     });

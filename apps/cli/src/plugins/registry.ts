@@ -14,6 +14,11 @@ export interface TrustedPlugin {
    * so the CLI and the seller dashboard refuse to save a service mapped to one.
    */
   knownModels?: readonly string[]
+  /**
+   * A provider that sends its key and buyer media to its base URL, so it starts only on https (plain http only to this
+   * machine): the CLI and the seller dashboard refuse to save another.
+   */
+  httpsOnly?: true
 }
 
 export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
@@ -21,7 +26,7 @@ export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
   { name: 'fal-video', type: 'provider', description: 'fal.ai video models (queue API)', package: '@antseed/provider-fal-video', unitBillingProtocol: 'fal-video' },
   { name: 'fal-image', type: 'provider', description: 'fal.ai image models (OpenAI Images API)', package: '@antseed/provider-fal-image', unitBillingProtocol: 'openai-images' },
   { name: 'alibaba-video', type: 'provider', description: 'Alibaba Cloud Model Studio video models (Wan, HappyHorse)', package: '@antseed/provider-alibaba-video', unitBillingProtocol: 'fal-video' },
-  { name: 'runware-video', type: 'provider', description: 'Runware video models (Seedance, Kling)', package: '@antseed/provider-runware-video', unitBillingProtocol: 'fal-video',
+  { name: 'runware-video', type: 'provider', description: 'Runware video models (Seedance, Kling)', package: '@antseed/provider-runware-video', unitBillingProtocol: 'fal-video', httpsOnly: true,
     knownModels: ['bytedance:seedance@2.5', 'bytedance:seedance@2.0', 'bytedance:seedance@2.0-fast', 'klingai:kling-video@3-standard', 'klingai:kling-video@3-pro'] },
   {
     name: 'anthropic',
@@ -112,6 +117,11 @@ export function requiredUnitBillingProtocol(nameOrPackage: string): ServiceApiPr
 /** The only upstream models a plugin serves, or undefined when it takes any (see `TrustedPlugin.knownModels`). */
 export function knownUpstreamModels(nameOrPackage: string): readonly string[] | undefined {
   return trustedPlugin(nameOrPackage)?.knownModels
+}
+
+/** Whether a plugin starts only on an https base URL (see `TrustedPlugin.httpsOnly`). */
+export function requiresHttpsBaseUrl(nameOrPackage: string): boolean {
+  return trustedPlugin(nameOrPackage)?.httpsOnly === true
 }
 
 function trustedPlugin(nameOrPackage: string): TrustedPlugin | undefined {

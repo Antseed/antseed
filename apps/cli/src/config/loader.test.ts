@@ -1455,14 +1455,14 @@ test('sellerCachedPriceProblems names each price buyers would skip, and an edit 
 });
 
 test('an edit is refused when it maps a service to an upstream model its plugin refuses at start', async () => {
-  const { assertNoNewSellerServiceProblems, unknownUpstreamModelProblems } = await import('./validation.js');
+  const { assertNoNewSellerServiceProblems, sellerStartProblems } = await import('./validation.js');
   const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
   const pricing = { unitBillingModels: { 'fal-video': perSecond } };
   const providers: Record<string, SellerProviderConfig> = {
     runware: { plugin: 'runware-video', services: { seedance: { ...pricing, upstreamModel: 'bytedance:seedance@2.5' }, old: { ...pricing, enabled: false } } },
     fal: { plugin: 'fal-video', services: { 'bytedance/seedance-2.5/text-to-video': pricing } },
   };
-  assert.deepEqual(unknownUpstreamModelProblems(providers), []);
+  assert.deepEqual(sellerStartProblems(providers), []);
   // The service id buyers know, with no upstream model, is not a Runware model.
   const added = structuredClone(providers);
   added.runware!.services['bytedance/seedance-2.5/text-to-video'] = pricing;
@@ -1483,15 +1483,15 @@ test('an edit is refused when it maps a service to an upstream model its plugin 
 });
 
 test('the model check reads the alias map the seller starts with: the config\'s replaces the environment\'s', async () => {
-  const { assertNoNewSellerServiceProblems, unknownUpstreamModelProblems } = await import('./validation.js');
+  const { assertNoNewSellerServiceProblems, sellerStartProblems } = await import('./validation.js');
   const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
   // Seedance's Runware model comes from the seller's environment alone.
   const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: { seedance: { unitBillingModels: { 'fal-video': perSecond } } } } };
   const env = { ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ Seedance: 'bytedance:seedance@2.5' }) };
-  assert.deepEqual(unknownUpstreamModelProblems(providers, env), []);
+  assert.deepEqual(sellerStartProblems(providers, env), []);
   // Only the environment decides it, so the config alone confirms nothing.
-  assert.deepEqual(unknownUpstreamModelProblems(providers), []);
-  assert.equal(unknownUpstreamModelProblems(providers, {}).length, 1);
+  assert.deepEqual(sellerStartProblems(providers), []);
+  assert.equal(sellerStartProblems(providers, {}).length, 1);
   // A first alias in the config replaces the environment's map at start, and seedance would map to itself.
   const edited = structuredClone(providers);
   edited.runware!.services.kling = { upstreamModel: 'klingai:kling-video@3-standard', unitBillingModels: { 'fal-video': perSecond } };
@@ -1511,7 +1511,7 @@ test('the model check reads the alias map the seller starts with: the config\'s 
 });
 
 test('an edit that makes a provider read a malformed environment alias map is a problem, named without the value', async () => {
-  const { unknownUpstreamModelProblems, problemsAdded } = await import('./validation.js');
+  const { sellerStartProblems, problemsAdded } = await import('./validation.js');
   const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
   // The inline alias masks the environment's map; turning its service off exposes it.
   const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: {
@@ -1521,10 +1521,10 @@ test('an edit that makes a provider read a malformed environment alias map is a 
   const env = { ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"secret-looking": ' };
   const disabled = structuredClone(providers);
   disabled.runware!.services.seedance!.enabled = false;
-  const added = problemsAdded((p) => unknownUpstreamModelProblems(p, env), providers, disabled);
+  const added = problemsAdded((p) => sellerStartProblems(p, env), providers, disabled);
   assert.deepEqual(added, ["runware would read ANTSEED_SERVICE_ALIAS_MAP_JSON from the seller's environment, which is not a valid alias map, so the seller refuses to start; fix that variable or set each service's upstream model"]);
   // Where the environment can't be read, nothing is claimed.
-  assert.deepEqual(problemsAdded((p) => unknownUpstreamModelProblems(p, null), providers, disabled), []);
+  assert.deepEqual(problemsAdded((p) => sellerStartProblems(p, null), providers, disabled), []);
 });
 
 test('removing the only service with an alias is checked like any other edit', async () => {
@@ -1545,6 +1545,31 @@ test('removing the only service with an alias is checked like any other edit', a
   } finally {
     if (previous !== undefined) process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'] = previous;
     else delete process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'];
+  }
+});
+
+test('an edit is refused when it adds what the seller would refuse at start beyond pricing', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const pricing = { unitBillingModels: { 'fal-video': perSecond } };
+  const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: { demo: { ...pricing, upstreamModel: 'bytedance:seedance@2.5' } } } };
+  // A service differing only by case would share the first one's alias entry, and so its model.
+  const twin = structuredClone(providers);
+  twin.runware!.services.Demo = { ...pricing, upstreamModel: 'klingai:kling-video@3-pro' };
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, twin), /runware\/demo and runware\/Demo differ only by case/);
+  // An ID longer than a seller announces.
+  const long = structuredClone(providers);
+  long.runware!.services['x'.repeat(65)] = { ...pricing, upstreamModel: 'bytedance:seedance@2.5' };
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, long), /is longer than 64 characters/);
+  const atLimit = structuredClone(providers);
+  atLimit.runware!.services['x'.repeat(64)] = { ...pricing, upstreamModel: 'bytedance:seedance@2.5' };
+  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, atLimit));
+  // A base URL the plugin won't send its key to; plain http only to this machine.
+  for (const [baseUrl, refused] of [['http://runware.example', true], ['https://runware.example', false], ['http://localhost:8080', false]] as const) {
+    const edited = structuredClone(providers);
+    edited.runware!.baseUrl = baseUrl;
+    if (refused) assert.throws(() => assertNoNewSellerServiceProblems(providers, edited), /base URL must use https/);
+    else assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, edited));
   }
 });
 

@@ -9,8 +9,7 @@ import { validatedEdit } from '../config/patch.js'
 /** A dashboard settings edit on a raw config in memory, through the same edit and checks a save runs. Returns the changed fields. */
 function applySellerSettingsPatch(raw: Record<string, unknown>, body: unknown, startedProviders: readonly string[] | null = null, sellerEnv: NodeJS.ProcessEnv | null = null): string[] {
   const edit = sellerSettingsEdit(body, startedProviders, sellerEnv)
-  validatedEdit(edit.mutate, edit.check)(raw as Parameters<typeof edit.mutate>[0])
-  return edit.fields()
+  return validatedEdit(edit.mutate, edit.check)(raw as Parameters<typeof edit.mutate>[0])
 }
 import { loadSellerConfig } from '../config/overrides.js'
 
@@ -294,6 +293,19 @@ test('the dashboard saves an edit through the checks on the config before and af
   } } }))
   await assert.rejects(updateSellerSettings(configPath, dir, { pricing: [{ provider: 'runware', service: 'old', enabled: true }] }), /runware\/old maps to old/)
   assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).seller.providers.runware.services.old.enabled, false)
+})
+
+test('the dashboard refuses a model that differs from another only by case, or whose ID is too long to announce', () => {
+  const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
+  const raw = () => ({ seller: { providers: {
+    runware: { plugin: 'runware-video', services: { demo: { upstreamModel: 'bytedance:seedance@2.5' } } },
+    openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+  } } })
+  const long = 'x'.repeat(65)
+  const sellerEnv = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ demo: { 'fal-video': perSecond }, Demo: { 'fal-video': perSecond }, [long]: { 'fal-video': perSecond } }) }
+  const add = (service: string) => ({ addServices: [{ provider: 'runware', service, upstreamModel: 'klingai:kling-video@3-pro', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }] })
+  assert.throws(() => applySellerSettingsPatch(raw(), add('Demo'), null, sellerEnv), /runware\/demo and runware\/Demo differ only by case/)
+  assert.throws(() => applySellerSettingsPatch(raw(), add(long), null, sellerEnv), /is longer than 64 characters/)
 })
 
 test('the dashboard neither adds nor turns on a Runware model the plugin would refuse at start', () => {

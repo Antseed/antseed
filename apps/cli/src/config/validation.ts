@@ -9,13 +9,13 @@ import type {
   SellerServiceConfig,
   TokenPricingUsdPerMillion,
 } from './types.js';
-import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers, type ServiceUnitBillingModelsV1 } from '@antseed/node';
+import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, MAX_SERVICE_NAME_LENGTH, SellerFreeTierLimiter, validateFreeTierStakeTiers, type ServiceUnitBillingModelsV1 } from '@antseed/node';
 import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
-import { knownUpstreamModels, requiredUnitBillingProtocol } from '../plugins/registry.js';
-import { normalizeServiceModelMap, parseServiceAliasMap, parseServiceUnitBillingModelsJson, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
+import { knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl } from '../plugins/registry.js';
+import { isSecureUpstreamUrl, normalizeServiceModelMap, parseServiceAliasMap, parseServiceUnitBillingModelsJson, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
 
 const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
@@ -114,17 +114,24 @@ interface UnpricedService {
   protocol: string;
 }
 
+/**
+ * A provider's services as `seller start` passes them to the plugin: it drops a disabled service before start, so
+ * turning one on is what adds a problem.
+ */
+function enabledServices(providerCfg: SellerProviderConfig): Record<string, SellerServiceConfig> {
+  return Object.fromEntries(Object.entries(providerCfg.services ?? {}).filter(([, service]) => service.enabled !== false));
+}
+
 function unpricedServices(providers: Record<string, SellerProviderConfig>, envPricing: UnitPricingMap | null): UnpricedService[] {
   const unpriced: UnpricedService[] = [];
   for (const [provider, providerCfg] of Object.entries(providers)) {
     const protocol = requiredUnitBillingProtocol(providerCfg.plugin?.trim() ?? '');
     if (!protocol) continue;
-    const pricing = startingUnitPricing(providerCfg, envPricing);
+    const enabled = enabledServices(providerCfg);
+    const pricing = startingUnitPricing(enabled, envPricing);
     if (!pricing) continue;
-    for (const [service, serviceCfg] of Object.entries(providerCfg.services ?? {})) {
-      // The seller drops a disabled service before start, so turning one on is what adds the problem.
-      if (serviceCfg.enabled === false || pricing[service]?.[protocol]) continue;
-      unpriced.push({ provider, service, protocol });
+    for (const service of Object.keys(enabled)) {
+      if (!pricing[service]?.[protocol]) unpriced.push({ provider, service, protocol });
     }
   }
   return unpriced;
@@ -144,9 +151,7 @@ export function inlineUnitPricing(services: Record<string, SellerServiceConfig> 
  * environment's map, and otherwise that map. Undefined when the pricing would come from an environment that can't be
  * read (`envPricing` null).
  */
-function startingUnitPricing(providerCfg: SellerProviderConfig, envPricing: UnitPricingMap | null): UnitPricingMap | undefined {
-  // `seller start` drops disabled services before it builds this map.
-  const enabled = Object.fromEntries(Object.entries(providerCfg.services ?? {}).filter(([, service]) => service.enabled !== false));
+function startingUnitPricing(enabled: Record<string, SellerServiceConfig>, envPricing: UnitPricingMap | null): UnitPricingMap | undefined {
   const inline = inlineUnitPricing(enabled);
   if (Object.keys(inline).length > 0) return inline;
   return envPricing ?? undefined;
@@ -181,30 +186,54 @@ function startingAliasMap(enabled: Record<string, SellerServiceConfig>, env: Nod
 }
 
 /**
- * The enabled services a provider's plugin would refuse at start: mapped, through the alias map it starts with, to an
- * upstream model outside the only ones it serves (`knownModels` in the registry), or a provider that would read an
- * environment alias map its plugin refuses. A disabled service is dropped before start, so it counts only once turned on.
+ * What a provider's plugin would refuse at start, beyond pricing, in its enabled services (`seller start` drops a disabled
+ * one, so turning it on is what adds the problem):
+ * - a service ID longer than a seller announces;
+ * - for a plugin that serves only the models it knows (`knownModels` in the registry): a service mapped, through the
+ *   alias map it starts with, to another model; two services whose IDs differ only by case, which share one alias entry;
+ *   an environment alias map the plugin can't read;
+ * - for a plugin that sends its key to its base URL (`httpsOnly`): a base URL other than https or plain http to this
+ *   machine.
  * With `env` null only what the config itself decides counts: a service mapped by the environment's alias map is left out.
  */
-export function unknownUpstreamModelProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null = null): string[] {
+export function sellerStartProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null = null): string[] {
   const problems: string[] = [];
   for (const [provider, providerCfg] of Object.entries(providers)) {
-    const known = knownUpstreamModels(providerCfg.plugin?.trim() ?? '');
-    if (!known) continue;
-    const enabled = Object.fromEntries(Object.entries(providerCfg.services ?? {}).filter(([, service]) => service.enabled !== false));
-    const aliases = startingAliasMap(enabled, env);
-    if (aliases === 'unknown') continue;
-    if (aliases === 'invalid') {
-      // The value itself is left out: it is the seller's environment.
-      if (Object.keys(enabled).length > 0) problems.push(`${provider} would read ${ALIAS_MAP_KEY} from the seller's environment, which is not a valid alias map, so the seller refuses to start; fix that variable or set each service's upstream model`);
-      continue;
-    }
+    const plugin = providerCfg.plugin?.trim() ?? '';
+    const enabled = enabledServices(providerCfg);
     for (const service of Object.keys(enabled)) {
-      const upstream = aliases[service.trim().toLowerCase()] ?? service;
-      if (known.includes(upstream)) continue;
-      // The plugin is left out of the text: respelling it (alias or package) is not a new problem.
-      problems.push(`${provider}/${service} maps to ${upstream}, which its plugin does not serve, so the seller refuses to start; set its upstream model to one of ${known.join(', ')}`);
+      if (service.length > MAX_SERVICE_NAME_LENGTH) problems.push(`${provider}/${service} is longer than ${MAX_SERVICE_NAME_LENGTH} characters, the most a seller announces`);
     }
+    if (requiresHttpsBaseUrl(plugin) && providerCfg.baseUrl && !isSecureUpstreamUrl(providerCfg.baseUrl)) {
+      problems.push(`${provider}'s base URL must use https (plain http only to this machine), since its key and buyer media go there; the seller refuses to start otherwise`);
+    }
+    const known = knownUpstreamModels(plugin);
+    if (known) problems.push(...upstreamModelProblems(provider, enabled, known, env));
+  }
+  return problems;
+}
+
+function upstreamModelProblems(provider: string, enabled: Record<string, SellerServiceConfig>, known: readonly string[], env: NodeJS.ProcessEnv | null): string[] {
+  const problems: string[] = [];
+  // The alias map is keyed case-blind: two such services would share one model, and the plugin refuses them.
+  const byKey = new Map<string, string>();
+  for (const service of Object.keys(enabled)) {
+    const twin = byKey.get(service.trim().toLowerCase());
+    if (twin !== undefined) problems.push(`${provider}/${twin} and ${provider}/${service} differ only by case, so they would share one model alias and the seller refuses to start; rename one`);
+    byKey.set(service.trim().toLowerCase(), service);
+  }
+  const aliases = startingAliasMap(enabled, env);
+  if (aliases === 'unknown') return problems;
+  if (aliases === 'invalid') {
+    // The value itself is left out: it is the seller's environment.
+    if (Object.keys(enabled).length > 0) problems.push(`${provider} would read ${ALIAS_MAP_KEY} from the seller's environment, which is not a valid alias map, so the seller refuses to start; fix that variable or set each service's upstream model`);
+    return problems;
+  }
+  for (const service of Object.keys(enabled)) {
+    const upstream = aliases[service.trim().toLowerCase()] ?? service;
+    if (known.includes(upstream)) continue;
+    // The plugin is left out of the text: respelling it (alias or package) is not a new problem.
+    problems.push(`${provider}/${service} maps to ${upstream}, which its plugin does not serve, so the seller refuses to start; set its upstream model to one of ${known.join(', ')}`);
   }
   return problems;
 }
@@ -230,13 +259,14 @@ function addedEntries<T>(before: readonly T[], after: readonly T[], key: (entry:
 
 /**
  * Refuses a CLI seller config edit that adds a price buyers would skip, a service the config itself leaves unpriced
- * (its other services' prices replace the environment's), or a service mapped to an upstream model its plugin refuses.
+ * (its other services' prices replace the environment's), or anything else the seller would refuse to start on
+ * (`sellerStartProblems`).
  * A service priced by neither the config nor this shell's environment may still be priced in the seller's own
  * environment, so it is only a warning; the returned lines are those warnings.
  */
 export function assertNoNewSellerServiceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): string[] {
   const unpriced = problemsAdded(configUnitPricingProblems, before, after);
-  const unserved = problemsAdded((providers) => unknownUpstreamModelProblems(providers), before, after);
+  const unserved = problemsAdded((providers) => sellerStartProblems(providers), before, after);
   const lines = [
     ...unserved,
     ...problemsAdded(sellerCachedPriceProblems, before, after),
@@ -248,9 +278,9 @@ export function assertNoNewSellerServiceProblems(before: Record<string, SellerPr
   const key = ({ provider, service, protocol }: UnpricedService) => `${provider}/${service}/${protocol}`;
   const envPricing = environmentUnitPricing(process.env);
   // A model this shell's alias map leaves unserved may still be mapped by the seller's own environment.
-  const unservedHere = problemsAdded((providers) => unknownUpstreamModelProblems(providers, process.env), before, after)
+  const unservedHere = problemsAdded((providers) => sellerStartProblems(providers, process.env), before, after)
     .filter((problem) => !unserved.includes(problem))
-    .map((problem) => `${problem}, unless the seller's own ${ALIAS_MAP_KEY} maps it to one`);
+    .map((problem) => problem.includes(' maps to ') ? `${problem}, unless the seller's own ${ALIAS_MAP_KEY} maps it to one` : `${problem}, if the seller's own environment matches this shell's`);
   return [
     ...unservedHere,
     ...addedEntries(unpricedServices(before, envPricing), unpricedServices(after, envPricing), key)

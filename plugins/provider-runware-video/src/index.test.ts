@@ -1,5 +1,4 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -56,10 +55,16 @@ const runwareApi = () => vi.fn(async (_url: string, init?: RequestInit) => {
 });
 
 describe('runware-video config', () => {
-  it('serves the models the CLI registry lists for it, so the CLI refuses the mappings this plugin would', () => {
-    const registry = readFileSync(fileURLToPath(new URL('../../../apps/cli/src/plugins/registry.ts', import.meta.url)), 'utf8');
-    const listed = /package: '@antseed\/provider-runware-video'[^}]*knownModels: \[([^\]]*)\]/.exec(registry)?.[1];
-    expect(listed?.match(/'[^']+'/g)?.map(model => model.slice(1, -1))).toEqual([...KNOWN_UPSTREAM_MODELS]);
+  it('refuses at start two services that differ only by case, which would share one alias entry', () => {
+    expect(() => plugin.createProvider({ ...config, ANTSEED_ALLOWED_SERVICES: `${SERVICE},${SERVICE.toUpperCase()}` })).toThrow('differ only by case');
+  });
+
+  it('serves the models the CLI registry lists for it, so the CLI refuses the mappings this plugin would', async () => {
+    // The registry's source module (it imports only types), so the lists are compared as values.
+    const { knownUpstreamModels, requiresHttpsBaseUrl } = await import('../../../apps/cli/src/plugins/registry.js');
+    expect(knownUpstreamModels('@antseed/provider-runware-video')).toEqual(KNOWN_UPSTREAM_MODELS);
+    // And that it starts only on https, as the plugin refuses otherwise.
+    expect(requiresHttpsBaseUrl('@antseed/provider-runware-video')).toBe(true);
   });
 
   it('requires a key, services, a known model and pricing', () => {

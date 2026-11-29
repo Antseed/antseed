@@ -16,6 +16,16 @@ export function videoProviderBaseUrl(value: string | undefined, fallback: string
   return baseUrl;
 }
 
+/** Whether an upstream URL is safe to send a seller key and buyer media to: https, or plain http only to this machine. */
+export function isSecureUpstreamUrl(url: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(url);
+    return protocol === 'https:' || (protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(hostname));
+  } catch {
+    return false;
+  }
+}
+
 /** A video provider's services (`ANTSEED_ALLOWED_SERVICES`): at least one, each at most `MAX_SERVICE_NAME_LENGTH` characters. */
 export function videoProviderServices(value: string | undefined): string[] {
   const services = parseCsv(value);

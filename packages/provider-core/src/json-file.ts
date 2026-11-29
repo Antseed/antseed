@@ -1,4 +1,5 @@
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /* Small JSON files plugins keep in the seller's data directory (`ANTSEED_DATA_DIR`). */
@@ -36,16 +37,22 @@ export function readJsonRecordStrict(dir: string, name: string): Record<string, 
 export function writeJsonFileAtomic(dir: string, name: string, data: unknown): void {
   mkdirSync(dir, { recursive: true });
   const file = join(dir, name);
-  const temp = `${file}.tmp`;
-  const fd = openSync(temp, 'w', 0o600);
+  // This write's own temporary file, created new: another writer of the same record can't truncate or reuse it.
+  const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
+  const fd = openSync(temp, 'wx', 0o600);
   try {
-    writeFileSync(fd, JSON.stringify(data));
-    // The contents first, so the rename never puts an empty or partial file in its place.
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+    try {
+      writeFileSync(fd, JSON.stringify(data));
+      // The contents first, so the rename never puts an empty or partial file in its place.
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, file);
+  } catch (err) {
+    rmSync(temp, { force: true });
+    throw err;
   }
-  renameSync(temp, file);
   syncDirectory(dir);
 }
 

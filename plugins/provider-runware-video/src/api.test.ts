@@ -51,6 +51,12 @@ describe('classifyRunwarePoll', () => {
     expect(classifyRunwarePoll(400, { errors: [{ code: 'somethingNew', message: 'Unclear.', taskUUID: TASK }] }, TASK)).toEqual({ state: 'unavailable' });
   });
 
+  it('keeps a job open when a temporary or account error comes beside a task\'s own failure', () => {
+    for (const code of ['serviceUnavailable', 'tooManyRequests', 'insufficientCredits']) {
+      expect(classifyRunwarePoll(200, { data: [], errors: [{ code }, { code: 'taskNotFound', status: 'error', taskUUID: TASK }] }, TASK)).toEqual({ state: 'unavailable' });
+    }
+  });
+
   it('ends a job only on an error that names it with a code', () => {
     expect(classifyRunwarePoll(400, { errors: [{ code: 'taskNotFound', status: 'error', taskUUID: TASK }] }, TASK)).toEqual({ state: 'failed', reason: 'Runware no longer has this job' });
     expect(classifyRunwarePoll(200, { data: [], errors: [{ code: 'timeoutProvider', status: 'error', message: 'The provider timed out.', taskUUID: TASK }] }, TASK))

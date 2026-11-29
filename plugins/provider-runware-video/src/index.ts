@@ -7,6 +7,7 @@ import {
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
   MAX_CONCURRENCY_CONFIG_FIELD,
+  isSecureUpstreamUrl,
   parseMaxConcurrency,
   parseMinBalanceUsd,
   parseRequiredUnitPricing,
@@ -65,12 +66,6 @@ function neverReachedRunware(cause: unknown): boolean {
   return typeof code === 'string' && NOT_CONNECTED_CODES.has(code);
 }
 
-/** Whether a Runware URL is safe to send the seller key to: https, or plain http only to this machine. */
-function isSecureEndpoint(baseUrl: string): boolean {
-  const { protocol, hostname } = new URL(baseUrl);
-  return protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
-}
-
 const plugin: AntseedProviderPlugin = {
   name: 'runware-video',
   displayName: 'Runware Video',
@@ -93,12 +88,19 @@ const plugin: AntseedProviderPlugin = {
     if (!apiKey) throw new Error('RUNWARE_VIDEO_API_KEY is required');
     const baseUrl = videoProviderBaseUrl(config['RUNWARE_VIDEO_BASE_URL'], RUNWARE_DEFAULT_BASE_URL, 'RUNWARE_VIDEO_BASE_URL');
     // The seller key and buyer media go to it.
-    if (!isSecureEndpoint(baseUrl)) throw new Error('RUNWARE_VIDEO_BASE_URL must use https (plain http only for localhost)');
+    if (!isSecureUpstreamUrl(baseUrl)) throw new Error('RUNWARE_VIDEO_BASE_URL must use https (plain http only for localhost)');
     const apiUrl = `${baseUrl}${API_PATH}`;
     const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     /** Each service's Runware model (AIR) and how to talk to it, checked once here. */
     const upstreamOf = new Map<string, { air: string; model: RunwareVideoModel }>();
+    // The alias map is keyed case-blind, so two services that differ only by case would share one model and lose the other.
+    const byKey = new Map<string, string>();
+    for (const service of services) {
+      const other = byKey.get(service.toLowerCase());
+      if (other !== undefined) throw new Error(`Services ${other} and ${service} differ only by case: their Runware models would come from one alias entry`);
+      byKey.set(service.toLowerCase(), service);
+    }
     for (const service of services) {
       const air = aliases?.[service.toLowerCase()] ?? service;
       const model = Object.hasOwn(RUNWARE_VIDEO_MODELS, air) ? RUNWARE_VIDEO_MODELS[air] : undefined;
@@ -200,7 +202,7 @@ const plugin: AntseedProviderPlugin = {
       const until = Date.now() + CREATE_BUDGET_MS;
       const accepted = () => json(request, 200, { model: service, request_id: jobRequestId(taskUUID, Date.now(), service), status: 'IN_QUEUE' });
       try {
-        const upstream = await call([runwareTask(air, model, body, taskUUID, checked.create)], AbortSignal.timeout(createSubmitTimeoutMs(request.body.length)));
+        const upstream = await call([runwareTask(air, model, checked.create, taskUUID)], AbortSignal.timeout(createSubmitTimeoutMs(request.body.length)));
         // A rate limit is passed on with its hint, so the buyer backs off; Runware took nothing, so nothing is looked up.
         const rateLimited = () => {
           const retryAfter = upstream.headers.get('retry-after');
