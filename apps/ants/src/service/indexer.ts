@@ -269,9 +269,13 @@ const toBuyerEpoch = (row: Record<string, unknown>): IndexedBuyerEpoch => ({
   requests: str(row['requests']),
 });
 
-/** Parse `/api/views/verifications`; providers without a valid agent id are skipped. */
+/**
+ * Parse `/api/verifications/verdicts` (`{ providers }`) or the full `/api/views/verifications`
+ * (`{ verifications: { providers } }`); providers without a valid agent id are skipped.
+ */
 export function parseVerifications(raw: unknown, baseUrl: string): IndexedVerifications {
-  const view = (raw as { verifications?: { providers?: unknown } } | null)?.verifications;
+  const body = raw as { providers?: unknown; verifications?: { providers?: unknown } } | null;
+  const view = body && Array.isArray(body.providers) ? body : body?.verifications;
   if (!view || !Array.isArray(view.providers)) throw new SyntaxError('Explorer verifications response has no providers.');
   const providers = new Map<number, IndexedVerificationProvider>();
   for (const row of view.providers as Array<Record<string, unknown>>) {
@@ -304,12 +308,22 @@ export class AntscanIndexer implements Indexer {
   verifications(): Promise<IndexedVerifications> {
     const hit = this.verificationsCache;
     if (hit && Date.now() - hit.at < VERIFICATIONS_TTL_MS) return hit.value;
-    const value = this.read<unknown>(`${this.baseUrl}/api/views/verifications`).then(raw => parseVerifications(raw, this.baseUrl));
+    const value = this.readVerdicts().then(raw => parseVerifications(raw, this.baseUrl));
     const entry = { at: Date.now(), value };
     this.verificationsCache = entry;
     // A failed read is retried after a minute, not on every pools refresh.
     value.catch(() => { if (this.verificationsCache === entry) entry.at = Date.now() - VERIFICATIONS_TTL_MS + VERIFICATIONS_RETRY_MS; });
     return value;
+  }
+
+  /** The compact verdicts (tens of KB); the full verification view (megabytes) only where Antscan predates them. */
+  private async readVerdicts(): Promise<unknown> {
+    try {
+      return await this.read<unknown>(`${this.baseUrl}/api/verifications/verdicts`);
+    } catch (error) {
+      if (!(error instanceof IndexerError) || error.status !== 404) throw error;
+      return this.read<unknown>(`${this.baseUrl}/api/views/verifications`);
+    }
   }
 
   displaySnapshot(epoch: number): Promise<DisplaySnapshot> {

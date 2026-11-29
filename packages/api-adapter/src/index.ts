@@ -6,6 +6,8 @@ export { detectNativeVideoProtocol, nativeVideoRoute, nativeVideoAcceptance, nat
 export {
   renderRequestBodyAsOpenAIChat,
   transformRequest,
+  withoutAdapterReasoningItems,
+  withoutAdapterThinkingBlocks,
   type ServiceApiRequestTransformOptions,
   type ServiceApiRequestTransformResult,
 } from './request-transform.js';
@@ -56,6 +58,7 @@ export {
   speechAudioDelivered,
   type SpeechRequestFacts,
   toNonNegativeInt,
+  isEncryptedReasoning,
   type StreamingResponseAdapter,
 } from './utils.js';
 
