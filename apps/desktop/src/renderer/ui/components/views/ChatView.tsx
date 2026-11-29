@@ -1143,7 +1143,8 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
             ) : null}
             {imageRequestInProgress ? (
               <ImageGenerationPlaceholder editing={snap.chatThinkingPhase === 'Editing image'} />
-            ) : showThinkingIndicator ? (
+            ) : showThinkingIndicator && !embedded ? (
+              // Studio's chat shows the work on the ant above the box instead (thinksUntilDone below).
               <WalkingAnt phaseLabel={snap.chatThinkingPhase} startedAt={snap.chatThinkingStartedAt} />
             ) : null}
             {snap.chatError && <ChatNote>{snap.chatError}</ChatNote>}
@@ -1299,6 +1300,8 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                 error={snap.chatError ?? snap.chatFundsNotice?.message ?? null}
                 privateMode={privateMode}
                 hidden={Boolean(activeToolApprovalRequest) || Boolean(attachmentWarning) || modelMenuOpen || sellerMenuOpen}
+                thinksUntilDone={embedded}
+                step={embedded ? snap.chatThinkingPhase : null}
               />
               <input
                 ref={fileInputRef}

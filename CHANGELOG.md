@@ -20,6 +20,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Desktop Studio: the project chat shows the agent at work on the ant above the message box, which keeps its thinking face until the reply ends, instead of a second, small walking ant under the messages. The main chat keeps its walking ant.
 - CLI: plugins install with the `@antseed/node` version the CLI ships with. Plugins declare it as an open peer dependency, so npm installed the newest release next to any CLI, and a restart in a container with an empty plugins folder could silently move a buyer onto a new node release. Startup also treats a plugins-folder node that differs from the CLI's as drift and reinstalls it.
 
 ## 2026-11-28 — CLI 0.1.267, Node 0.2.196, Desktop 0.2.101

@@ -39,7 +39,7 @@ const OOPS_MS = 3700;
  * The ant peeking over the chat box, reacting to what the chat is already
  * doing. Purely presentational: it reads state and never changes it.
  */
-export function ChatBoxAnt({ typing, sending, answering, error, privateMode, hidden = false }: {
+export function ChatBoxAnt({ typing, sending, answering, error, privateMode, hidden = false, thinksUntilDone = false, step = null }: {
   typing: boolean;
   /** A request is in flight. */
   sending: boolean;
@@ -49,6 +49,14 @@ export function ChatBoxAnt({ typing, sending, answering, error, privateMode, hid
   privateMode: boolean;
   /** Something sits where the ant peeks, like a tool approval's buttons, or a menu is open. */
   hidden?: boolean;
+  /**
+   * The ant is the only sign of work, as in Studio's project chat: the agent
+   * keeps working after its reply starts (tools, more words), so the ant
+   * thinks until the request ends instead of resting once words arrive.
+   */
+  thinksUntilDone?: boolean;
+  /** A real step of the request (paying, switching mode), announced in place of "thinking" while the ant thinks. */
+  step?: string | null;
 }) {
   const [routing, setRouting] = useState(false);
   const [happy, setHappy] = useState(false);
@@ -91,10 +99,12 @@ export function ChatBoxAnt({ typing, sending, answering, error, privateMode, hid
   if (oops) face = 'oops';
   else if (happy) face = 'happy';
   else if (waiting) face = routing ? 'route' : 'think';
+  else if (thinksUntilDone && sending) face = 'think';
   else if (typing) face = 'listen';
 
   const who = privateMode ? 'The Antseed ant, in sunglasses,' : 'The Antseed ant';
   const thinking = face === 'think' || face === 'route';
+  const spoken = thinking && step ? `${step}...` : SPOKEN[face] ?? '';
 
   return (
     <>
@@ -112,7 +122,7 @@ export function ChatBoxAnt({ typing, sending, answering, error, privateMode, hid
           </div>
         </div>
       </div>
-      <span className={styles.spoken} aria-live="polite">{SPOKEN[face] ?? ''}</span>
+      <span className={styles.spoken} aria-live="polite">{spoken}</span>
     </>
   );
 }
