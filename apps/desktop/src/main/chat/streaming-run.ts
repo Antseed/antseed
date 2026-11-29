@@ -868,7 +868,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       }
       if (!streamDone) {
         streamDone = true;
-        emitRunEvent('chat:ai-stream-done', { conversationId });
+        // A cut-off reply is kept, but it did not finish: the error below follows.
+        emitRunEvent('chat:ai-stream-done', { conversationId, ...(replyCutOff ? { cutOff: true } : {}) });
       }
       // After done, which clears notes.
       if (replyCutOff) {

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import styles from './ChatBoxAnt.module.scss';
 
-type AntFace = 'idle' | 'listen' | 'think' | 'route' | 'happy' | 'oops';
+export type AntFace = 'idle' | 'listen' | 'think' | 'route' | 'happy' | 'oops';
 
 const antUrl = (file: string) => new URL(`../../../assets/v4/ant/${file}.png`, import.meta.url).href;
 
@@ -36,16 +36,42 @@ const HAPPY_MS = 2000;
 const OOPS_MS = 3700;
 
 /** What the ant watches to know when to look happy. */
-export type HappyWatch = { answering: boolean; repliesFinished: number };
+export type HappyWatch = { answering: boolean; sending: boolean; repliesFinished: number };
 
 /**
- * Whether the move from `prev` to `next` brings the happy face. In the main
- * chat it is the reply starting. With `thinksUntilDone` the agent keeps
- * working after that, so it is the request finishing with a reply instead.
+ * How the move from `prev` to `next` changes the happy face: true brings it,
+ * false ends it, null leaves it. In the main chat the reply starting brings
+ * it. With `thinksUntilDone` the agent keeps working after that, so a reply
+ * finishing brings it, and a new request (a queued message sent as soon as
+ * the last one finished) ends it.
  */
-export function turnsHappy(prev: HappyWatch, next: HappyWatch, thinksUntilDone: boolean): boolean {
-  if (thinksUntilDone) return next.repliesFinished > prev.repliesFinished;
-  return next.answering && !prev.answering;
+export function happyChange(prev: HappyWatch, next: HappyWatch, thinksUntilDone: boolean): boolean | null {
+  if (!thinksUntilDone) return next.answering && !prev.answering ? true : null;
+  if (next.sending && !prev.sending) return false;
+  return next.repliesFinished > prev.repliesFinished ? true : null;
+}
+
+/**
+ * The face for what the chat is doing. With `thinksUntilDone` a request in
+ * flight comes before the last reply's happy face, so the next turn shows
+ * its thinking at once. The main chat's order is unchanged.
+ */
+export function pickFace({ oops, happy, sending, waiting, routing, typing, thinksUntilDone }: {
+  oops: boolean;
+  happy: boolean;
+  sending: boolean;
+  /** Sending, before the reply starts. */
+  waiting: boolean;
+  routing: boolean;
+  typing: boolean;
+  thinksUntilDone: boolean;
+}): AntFace {
+  if (oops) return 'oops';
+  if (thinksUntilDone && sending) return waiting && routing ? 'route' : 'think';
+  if (happy) return 'happy';
+  if (waiting) return routing ? 'route' : 'think';
+  if (typing) return 'listen';
+  return 'idle';
 }
 
 /**
@@ -87,7 +113,7 @@ export function ChatBoxAnt({
   const [happy, setHappy] = useState(false);
   const [oops, setOops] = useState(false);
   // Replies finished before the ant appeared are old news: only a new one makes it happy.
-  const watched = useRef<HappyWatch>({ answering: false, repliesFinished });
+  const watched = useRef<HappyWatch>({ answering: false, sending: false, repliesFinished });
 
   const waiting = sending && !answering;
   useEffect(() => {
@@ -100,10 +126,11 @@ export function ChatBoxAnt({
   }, [waiting]);
 
   useEffect(() => {
-    const next = { answering, repliesFinished };
-    if (turnsHappy(watched.current, next, thinksUntilDone)) setHappy(true);
+    const next = { answering, sending, repliesFinished };
+    const change = happyChange(watched.current, next, thinksUntilDone);
+    if (change !== null) setHappy(change);
     watched.current = next;
-  }, [answering, repliesFinished, thinksUntilDone]);
+  }, [answering, sending, repliesFinished, thinksUntilDone]);
 
   // Its own effect: a reply can end (or be stopped) before the timer does.
   useEffect(() => {
@@ -122,12 +149,7 @@ export function ChatBoxAnt({
     return () => window.clearTimeout(timer);
   }, [error]);
 
-  let face: AntFace = 'idle';
-  if (oops) face = 'oops';
-  else if (happy) face = 'happy';
-  else if (waiting) face = routing ? 'route' : 'think';
-  else if (thinksUntilDone && sending) face = 'think';
-  else if (typing) face = 'listen';
+  const face = pickFace({ oops, happy, sending, waiting, routing, typing, thinksUntilDone });
 
   const who = privateMode ? 'The Antseed ant, in sunglasses,' : 'The Antseed ant';
   const thinking = face === 'think' || face === 'route';

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ChatBoxAnt, turnsHappy } from './ChatBoxAnt';
+import { ChatBoxAnt, happyChange, pickFace } from './ChatBoxAnt';
 import styles from './ChatBoxAnt.module.scss';
 
 /** The file name of the one face on show. */
@@ -34,15 +34,35 @@ test('in Studio the ant rests once the turn ends', () => {
 });
 
 test('in the main chat the reply starting makes the ant happy, as before', () => {
-  assert.equal(turnsHappy({ answering: false, repliesFinished: 0 }, { answering: true, repliesFinished: 0 }, false), true);
-  assert.equal(turnsHappy({ answering: true, repliesFinished: 0 }, { answering: true, repliesFinished: 0 }, false), false);
+  assert.equal(happyChange({ answering: false, sending: true, repliesFinished: 0 }, { answering: true, sending: true, repliesFinished: 0 }, false), true);
+  assert.equal(happyChange({ answering: true, sending: true, repliesFinished: 0 }, { answering: true, sending: true, repliesFinished: 0 }, false), null);
 });
 
 test('in Studio the stream opening keeps the ant thinking, and only a finished reply makes it happy', () => {
-  assert.equal(turnsHappy({ answering: false, repliesFinished: 3 }, { answering: true, repliesFinished: 3 }, true), false);
-  // A stopped or failed request ends the stream without a finished reply.
-  assert.equal(turnsHappy({ answering: true, repliesFinished: 3 }, { answering: false, repliesFinished: 3 }, true), false);
-  assert.equal(turnsHappy({ answering: true, repliesFinished: 3 }, { answering: false, repliesFinished: 4 }, true), true);
+  assert.equal(happyChange({ answering: false, sending: true, repliesFinished: 3 }, { answering: true, sending: true, repliesFinished: 3 }, true), null);
+  // A stopped, failed or cut-off request ends without a finished reply.
+  assert.equal(happyChange({ answering: true, sending: true, repliesFinished: 3 }, { answering: false, sending: false, repliesFinished: 3 }, true), null);
+  assert.equal(happyChange({ answering: true, sending: true, repliesFinished: 3 }, { answering: false, sending: false, repliesFinished: 4 }, true), true);
+});
+
+test('in Studio a queued message sent as a reply finishes ends the happy face, and the ant thinks at once', () => {
+  // The reply finishes and the ant looks happy...
+  const finished = { answering: false, sending: false, repliesFinished: 4 };
+  assert.equal(happyChange({ answering: true, sending: true, repliesFinished: 3 }, finished, true), true);
+  // ...then the queued message goes out before the happy face is over.
+  assert.equal(happyChange(finished, { answering: false, sending: true, repliesFinished: 4 }, true), false);
+  const next = { oops: false, happy: true, sending: true, waiting: true, typing: false, thinksUntilDone: true };
+  assert.equal(pickFace({ ...next, routing: false }), 'think');
+  assert.equal(pickFace({ ...next, routing: true }), 'route');
+  // The step shows beside the ant from the start, since it is thinking.
+  const markup = renderToStaticMarkup(<ChatBoxAnt {...replying} answering={false} thinksUntilDone phaseLabel="Co-signing request cost" />);
+  assert.match(markup, /aria-live="polite">Co-signing request cost\.\.\.</);
+});
+
+test('in the main chat the happy face still comes before the rest, as before', () => {
+  assert.equal(pickFace({ oops: false, happy: true, sending: true, waiting: false, routing: false, typing: false, thinksUntilDone: false }), 'happy');
+  assert.equal(pickFace({ oops: false, happy: false, sending: true, waiting: false, routing: false, typing: false, thinksUntilDone: false }), 'idle');
+  assert.equal(pickFace({ oops: true, happy: true, sending: true, waiting: true, routing: false, typing: false, thinksUntilDone: true }), 'oops');
 });
 
 test('a real step of the request shows beside the ant and is announced while it thinks', () => {

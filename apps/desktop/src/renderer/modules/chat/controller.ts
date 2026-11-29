@@ -2139,7 +2139,8 @@ export function initChatModule({
       if (data.conversationId === uiState.chatActiveConversation) {
         if (finalized) {
           commitAssistantMessage(finalized);
-          uiState.chatRepliesFinished += 1;
+          // A cut-off reply is kept, but it is not a finished one.
+          if (!data.cutOff) uiState.chatRepliesFinished += 1;
         }
         setConversationStreamingMessage(data.conversationId, null);
         if (shouldClearSending) setConversationSending(data.conversationId, false);

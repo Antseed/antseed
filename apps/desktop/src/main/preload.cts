@@ -333,8 +333,8 @@ const api = {
     ipcRenderer.on('chat:ai-stream-block-stop', listener);
     return () => ipcRenderer.off('chat:ai-stream-block-stop', listener);
   },
-  onChatAiStreamDone(handler: (data: { conversationId: string; sendId?: number }) => void): () => void {
-    const listener = (_: unknown, data: { conversationId: string; sendId?: number }) => handler(data);
+  onChatAiStreamDone(handler: (data: { conversationId: string; sendId?: number; cutOff?: boolean }) => void): () => void {
+    const listener = (_: unknown, data: { conversationId: string; sendId?: number; cutOff?: boolean }) => handler(data);
     ipcRenderer.on('chat:ai-stream-done', listener);
     return () => ipcRenderer.off('chat:ai-stream-done', listener);
   },

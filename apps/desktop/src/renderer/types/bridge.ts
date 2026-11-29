@@ -305,7 +305,8 @@ export type DesktopBridge = {
   onChatAiStreamDelta?: (handler: (data: { conversationId: string; sendId?: number; index: number; blockType: string; text: string }) => void) => () => void;
   onChatAiStreamBlockStart?: (handler: (data: { conversationId: string; sendId?: number; index: number; blockType: string; toolId?: string; toolName?: string }) => void) => () => void;
   onChatAiStreamBlockStop?: (handler: (data: { conversationId: string; sendId?: number; index: number; blockType: string; toolId?: string; toolName?: string; input?: Record<string, unknown> }) => void) => () => void;
-  onChatAiStreamDone?: (handler: (data: { conversationId: string; sendId?: number }) => void) => () => void;
+  /** `cutOff`: the reply stopped before its end and is kept as it is; a network error follows. */
+  onChatAiStreamDone?: (handler: (data: { conversationId: string; sendId?: number; cutOff?: boolean }) => void) => () => void;
   onChatAiStreamError?: (handler: (data: { conversationId: string; error: string; stopReason?: ChatAiStreamStopReason; sendId?: number }) => void) => () => void;
   onChatAiToolExecuting?: (handler: (data: { conversationId: string; sendId?: number; toolUseId: string; name: string; input: Record<string, unknown> }) => void) => () => void;
   onChatAiToolUpdate?: (handler: (data: { conversationId: string; sendId?: number; toolUseId: string; name: string; input: Record<string, unknown>; output: string; details?: Record<string, unknown> }) => void) => () => void;
