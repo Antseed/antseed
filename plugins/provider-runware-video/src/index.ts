@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, UpstreamAccountStatus } from '@antseed/node';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, isContentFreeLogging } from '@antseed/node';
-import { nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem, requestService, sendsReferenceVideo } from '@antseed/api-adapter';
+import { nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter';
 import {
   buildServiceApiProtocols,
   parseServiceAliasMap,
@@ -40,7 +40,8 @@ import {
   TASK_LOOKUP_TIMEOUT_MS,
 } from './api.js';
 import { failedJobStore } from './failed-jobs.js';
-import { aspectRatioOf, audioOf, PROTOCOL, RUNWARE_VIDEO_MODELS, runwareRequestProblem, runwareTask, supportedParameters, type RunwareVideoModel } from './translate.js';
+import { createPriceProblem, createPricing } from './pricing.js';
+import { PROTOCOL, RUNWARE_VIDEO_MODELS, runwareRequestProblem, runwareTask, supportedParameters, type RunwareVideoModel } from './translate.js';
 
 export const RUNWARE_DEFAULT_BASE_URL = 'https://api.runware.ai';
 /** The Runware models (AIRs) a service may map to; the CLI's registry lists the same ones (`knownModels`). */
@@ -69,17 +70,6 @@ function isSecureEndpoint(baseUrl: string): boolean {
   const { protocol, hostname } = new URL(baseUrl);
   return protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
 }
-
-/**
- * The options a create must name where its price depends on them: left out, the plugin or Runware picks them (the model's
- * resolution, a 16:9 size, Kling's sound), and that choice would match no price. Each with its billing match key, the
- * create field that names it, and the value the create names, read as the task is built (`auto` names no ratio).
- */
-const PRICED_OPTIONS = [
-  { key: 'resolution', field: 'resolution', label: 'resolution', named: (body: Record<string, unknown>) => typeof body.resolution === 'string' ? body.resolution : undefined },
-  { key: 'aspect_ratio', field: 'aspect_ratio', label: 'aspect ratio', named: aspectRatioOf },
-  { key: 'audio', field: 'generate_audio', label: 'audio', named: (body: Record<string, unknown>) => { const audio = audioOf(body); return audio === undefined ? undefined : String(audio); } },
-] as const;
 
 const plugin: AntseedProviderPlugin = {
   name: 'runware-video',
@@ -116,18 +106,8 @@ const plugin: AntseedProviderPlugin = {
       upstreamOf.set(service, { air, model });
     }
     const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
-    /**
-     * Each service's pricing as the create checks read it, fixed for the provider's life: its components with a free
-     * reference-video price left out (Runware always bills a reference video's seconds, so a free price would leave them
-     * unpaid), and the matches of those that price by one of `PRICED_OPTIONS`.
-     */
-    const pricingOf = new Map(services.map(service => {
-      const components = serviceUnitBillingModels[service]?.[PROTOCOL]?.components ?? [];
-      return [service, {
-        paidReference: components.filter(component => component.match?.reference_video !== 'true' || component.priceUsd > 0),
-        optionMatches: components.map(component => component.match ?? {}).filter(match => PRICED_OPTIONS.some(option => match[option.key] !== undefined)),
-      }];
-    }));
+    /** Each service's pricing as the create checks read it, fixed for the provider's life. */
+    const pricingOf = new Map(services.map(service => [service, createPricing(serviceUnitBillingModels[service]?.[PROTOCOL]?.components ?? [])]));
     const maxConcurrency = parseMaxConcurrency(config);
     const minBalanceUsd = parseMinBalanceUsd(config, 'RUNWARE_VIDEO_MIN_BALANCE_USD');
     const dataDir = config['ANTSEED_DATA_DIR']?.trim() || undefined;
@@ -181,24 +161,11 @@ const plugin: AntseedProviderPlugin = {
       return false;
     };
 
-    /**
-     * Why a create can't go upstream at the service's price, or null. Runware bills reference videos, edits
-     * and extensions on the input's seconds too, so they need a `reference_video: "true"` price.
-     */
+    /** Why a create can't go upstream at the service's price or be sent as asked, or null. */
     const createProblem = (request: SerializedHttpRequest, service: string, model: RunwareVideoModel, body: Record<string, unknown>): ProviderRequestRefusal | null => {
       const pricing = pricingOf.get(service);
-      const unpriced = referenceVideoPriceProblem(request, service, pricing?.paidReference, undefined, body);
-      if (unpriced) return { statusCode: 400, code: 'unsupported_video_input', message: unpriced };
-      // Billing prices what a create names, so an option must be named where the price depends on it: where a component
-      // prices by it and fits everything else the create names (a ratio priced only at 4k is no concern at 720p).
-      const named: Partial<Record<string, string>> = { reference_video: String(sendsReferenceVideo('fal-video', body)) };
-      for (const option of PRICED_OPTIONS) named[option.key] = option.named(body);
-      for (const option of PRICED_OPTIONS) {
-        if (named[option.key] !== undefined) continue;
-        const decides = pricing?.optionMatches.some(match => match[option.key] !== undefined
-          && Object.entries(match).every(([key, value]) => key === option.key || named[key] === undefined || named[key] === value));
-        if (decides) return { statusCode: 422, code: 'invalid_video_request', message: `${option.field} is required: this service is priced by ${option.label}` };
-      }
+      const unpriced = pricing && createPriceProblem(pricing, request, service, body);
+      if (unpriced) return unpriced;
       const refused = runwareRequestProblem(model, body);
       return refused ? { statusCode: 422, code: 'invalid_video_request', message: refused } : null;
     };
@@ -232,12 +199,15 @@ const plugin: AntseedProviderPlugin = {
       const accepted = () => json(request, 200, { model: service, request_id: jobRequestId(taskUUID, Date.now(), service), status: 'IN_QUEUE' });
       try {
         const upstream = await call([runwareTask(air, model, body, taskUUID)], AbortSignal.timeout(createSubmitTimeoutMs(request.body.length)));
-        if (upstream.status === 429) {
-          // A rate limit is passed on with its hint as soon as it arrives, so the buyer backs off; Runware took nothing, so
-          // nothing is looked up, and a body that never comes changes neither.
+        // A rate limit is passed on with its hint, so the buyer backs off; Runware took nothing, so nothing is looked up.
+        const rateLimited = () => {
           const retryAfter = upstream.headers.get('retry-after');
-          await upstream.body?.cancel().catch(() => {});
           return error(request, 429, 'upstream_rate_limited', 'Runware is limiting this seller\'s requests; try again later', retryAfter ? { 'retry-after': retryAfter } : {});
+        };
+        if (upstream.status === 429) {
+          // As soon as it arrives: a body that never comes changes nothing.
+          await upstream.body?.cancel().catch(() => {});
+          return rateLimited();
         }
         const answer = await readJson(upstream);
         const rejection = runwareErrors(answer)[0];
@@ -246,20 +216,19 @@ const plugin: AntseedProviderPlugin = {
         }
         // A rate limit in the answer's body, whatever its status, is passed on as one too.
         const kind = runwareErrorKind(rejection?.code);
-        if (kind === 'rate_limited') {
-          const retryAfter = upstream.headers.get('retry-after');
-          return error(request, 429, 'upstream_rate_limited', 'Runware is limiting this seller\'s requests; try again later', retryAfter ? { 'retry-after': retryAfter } : {});
-        }
+        if (kind === 'rate_limited') return rateLimited();
         // A refusal of the request (a 4xx other than the seller's own key), also one Runware answers 2xx, passes on with its
-        // reason; a temporary error (a timeout, Runware unavailable) is no refusal, and Runware may have taken the job.
-        const refused = kind !== 'temporary' && upstream.status >= 400 && upstream.status < 500 && upstream.status !== 401 && upstream.status !== 403;
-        if (refused || (upstream.ok && rejection && kind !== 'temporary')) {
+        // reason. A timeout (HTTP 408, which a proxy between may answer after passing the create on, or a temporary code
+        // such as Runware unavailable) is no refusal: Runware may have taken the job.
+        const timedOut = upstream.status === 408 || kind === 'temporary';
+        const refused = !timedOut && upstream.status >= 400 && upstream.status < 500 && upstream.status !== 401 && upstream.status !== 403;
+        if (refused || (upstream.ok && rejection && !timedOut)) {
           return json(request, refused ? upstream.status : 400, { error: { code: 'runware_request_rejected', message: runwareErrorReason(rejection) ?? `Runware answered HTTP ${upstream.status}` } });
         }
         if (upstream.ok && !rejection && runwareData(answer).some(entry => entry.taskUUID === taskUUID)) return accepted();
         // A job Runware runs is billed to the seller, so one it may have taken without saying so is looked up and still
-        // handed to the buyer. A 4xx (a refusal, a refused key, a rate limit) is a clear no.
-        const unclear = upstream.status >= 500 || kind === 'temporary' || (upstream.ok && !rejection);
+        // handed to the buyer. Another 4xx (a refusal, a refused key, a rate limit) is a clear no.
+        const unclear = upstream.status >= 500 || timedOut || (upstream.ok && !rejection);
         if (unclear && await runwareHasTask(taskUUID, until)) return accepted();
         return error(request, 502, 'runware_request_failed', 'Runware did not accept the request');
       } catch (cause) {

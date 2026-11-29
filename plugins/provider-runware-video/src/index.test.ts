@@ -1,10 +1,11 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider, ProviderStreamCallbacks, SerializedHttpRequest } from '@antseed/node';
 import { CREATE_BUDGET_MS, createSubmitTimeoutMs, JOB_DEADLINE_MS, jobRequestId } from './api.js';
-import plugin, { RUNWARE_DEFAULT_BASE_URL } from './index.js';
+import plugin, { KNOWN_UPSTREAM_MODELS, RUNWARE_DEFAULT_BASE_URL } from './index.js';
 import { RUNWARE_VIDEO_MODELS, supportedParameters } from './translate.js';
 
 afterEach(() => {
@@ -55,6 +56,12 @@ const runwareApi = () => vi.fn(async (_url: string, init?: RequestInit) => {
 });
 
 describe('runware-video config', () => {
+  it('serves the models the CLI registry lists for it, so the CLI refuses the mappings this plugin would', () => {
+    const registry = readFileSync(fileURLToPath(new URL('../../../apps/cli/src/plugins/registry.ts', import.meta.url)), 'utf8');
+    const listed = /package: '@antseed\/provider-runware-video'[^}]*knownModels: \[([^\]]*)\]/.exec(registry)?.[1];
+    expect(listed?.match(/'[^']+'/g)?.map(model => model.slice(1, -1))).toEqual([...KNOWN_UPSTREAM_MODELS]);
+  });
+
   it('requires a key, services, a known model and pricing', () => {
     expect(() => plugin.createProvider({ ...config, RUNWARE_VIDEO_API_KEY: '' })).toThrow('RUNWARE_VIDEO_API_KEY');
     expect(() => plugin.createProvider({ ...config, ANTSEED_ALLOWED_SERVICES: '' })).toThrow('ANTSEED_ALLOWED_SERVICES');
@@ -265,6 +272,23 @@ describe('create', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it('looks up a create answered with a bare HTTP 408, which a proxy may send after passing the create on', async () => {
+    let created = '';
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const [task] = JSON.parse(init!.body as string);
+      if (task.taskType === 'videoInference') {
+        created = task.taskUUID;
+        return new Response('Request Timeout', { status: 408 });
+      }
+      return runware({ data: [{ taskType: 'videoInference', taskUUID: created }] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await provider().handleRequest(create());
+    expect(response.statusCode).toBe(200);
+    expect(parse(response.body).status).toBe('IN_QUEUE');
+    expect(sentTasks(fetchMock, 1)[0].taskType).toBe('getResponse');
+  });
+
   it('looks up a create Runware answered with a temporary error, which is no refusal', async () => {
     let created = '';
     const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
@@ -302,7 +326,7 @@ describe('create', () => {
 
   it.each([
     ['aspect_ratio', { unit: 'video_seconds', priceUsd: 0.05, match: { aspect_ratio: '16:9' } }, [{}, { aspect_ratio: 'auto' }], { aspect_ratio: '16:9' }],
-    ['generate_audio', { unit: 'video_seconds', priceUsd: 0.05, match: { audio: 'true' } }, [{}, { generate_audio: null }, { audio: 'yes' }], { generate_audio: null, audio: false }],
+    ['generate_audio', { unit: 'video_seconds', priceUsd: 0.05, match: { audio: 'true' } }, [{}, { generate_audio: null }], { generate_audio: null, audio: false }],
   ])('refuses a create that leaves out %s when the price depends on it, before payment', (field, surcharge, leftOut, named) => {
     const priced = { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.27, match: { resolution: '720p' } }, surcharge] } };
     const p = provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [SERVICE]: priced, [KLING]: priced }) });
@@ -311,6 +335,8 @@ describe('create', () => {
         expect(p.checkRequest?.(create({ model: service, prompt: 'x', duration: 5, resolution: '720p', ...body }))).toMatchObject({ statusCode: 422, message: expect.stringContaining(`${field} is required`) });
       }
       expect(p.checkRequest?.(create({ model: service, prompt: 'x', duration: 5, resolution: '720p', ...named }))).toBeNull();
+      // A value billing can't read is refused as such.
+      expect(p.checkRequest?.(create({ model: service, prompt: 'x', duration: 5, resolution: '720p', audio: 'yes' }))).toMatchObject({ statusCode: 422, message: 'Video "audio" must be true or false' });
     }
   });
 
@@ -328,6 +354,26 @@ describe('create', () => {
     expect(p.checkRequest?.(create({ model: SERVICE, prompt: 'x', duration: 5, resolution: '4k', aspect_ratio: '9:16' }))).toBeNull();
     // Left out, the resolution itself still decides the price.
     expect(p.checkRequest?.(create({ model: SERVICE, prompt: 'x', duration: 5 }))).toMatchObject({ statusCode: 422, message: 'resolution is required: this service is priced by resolution' });
+  });
+
+  it('asks for an option only where the requested model\'s own price depends on it', () => {
+    // One table for both services: the sound surcharge applies to Kling alone.
+    const shared = { 'fal-video': { version: 1, components: [
+      { unit: 'video_seconds', priceUsd: 0.27, match: { resolution: '720p' } },
+      { unit: 'video_seconds', priceUsd: 0.1, match: { model: KLING, audio: 'true' } },
+    ] } };
+    const p = provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [SERVICE]: shared, [KLING]: shared }) });
+    expect(p.checkRequest?.(create({ model: SERVICE, prompt: 'x', duration: 5, resolution: '720p' }))).toBeNull();
+    expect(p.checkRequest?.(create({ model: KLING, prompt: 'x', duration: 5, resolution: '720p' }))).toMatchObject({ statusCode: 422, message: 'generate_audio is required: this service is priced by audio' });
+  });
+
+  it('serves a create naming auto where a price for auto applies, as with a start image that keeps its own ratio', () => {
+    const priced = (ratios: string[]) => JSON.stringify({ [SERVICE]: pricing, [KLING]: { 'fal-video': { version: 1,
+      components: ratios.map(ratio => ({ unit: 'video_seconds', priceUsd: 0.3, match: { resolution: '720p', aspect_ratio: ratio } })) } } });
+    const startImage = { model: KLING, prompt: 'x', duration: 5, resolution: '720p', image_url: 'https://example.com/a.png', aspect_ratio: 'auto' };
+    expect(provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: priced(['16:9', 'auto']) }).checkRequest?.(create(startImage))).toBeNull();
+    expect(provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: priced(['16:9']) }).checkRequest?.(create(startImage)))
+      .toMatchObject({ statusCode: 422, message: 'aspect_ratio is required: this service is priced by aspect ratio' });
   });
 
   it('refuses reference videos whose matching price is free, since Runware bills their seconds', async () => {

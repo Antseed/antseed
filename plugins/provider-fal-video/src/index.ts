@@ -557,18 +557,21 @@ const plugin: AntseedProviderPlugin = {
           }
 
           const resultResponse = await get(requestUrl);
+          // A temporary fal error must not end the job: FAILED releases its
+          // payment channel, and the next retrieve may still deliver the video.
+          const temporary = resultResponse.status === 408 || resultResponse.status === 429 || resultResponse.status >= 500;
           let result: Record<string, unknown> | null;
           try {
             result = await readCompleteVideoJson(resultResponse);
           } catch (err) {
-            // A result too large to read is unread, not one without a reason: FAILED would release the job's channel.
-            if (err instanceof VideoJsonTooLargeError) return error(request, 502, 'video_result_unavailable', 'fal result is temporarily unavailable');
-            throw err;
+            if (!(err instanceof VideoJsonTooLargeError)) throw err;
+            // A result too large to read says only its status. A completed job's 4xx is final on its own (fal refused the
+            // job), so it ends without a reason; any other status is unread, and the buyer polls again.
+            if (resultResponse.ok || temporary) return error(request, 502, 'video_result_unavailable', 'fal result is temporarily unavailable');
+            result = null;
           }
           if (!resultResponse.ok) {
-            // A temporary fal error must not end the job: FAILED releases its
-            // payment channel, and the next retrieve may still deliver the video.
-            if ((resultResponse.status === 408 || resultResponse.status === 429 || resultResponse.status >= 500) && !isFalJobFailure(result)) {
+            if (temporary && !isFalJobFailure(result)) {
               return error(request, 502, 'video_result_unavailable', 'fal result is temporarily unavailable');
             }
             // fal reports a job it refused (bad input, content checks) as COMPLETED and answers its result with

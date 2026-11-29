@@ -5,6 +5,7 @@ import { dirname } from 'node:path'
 import { withFileLock } from '@antseed/node'
 import { ConsoleError } from '../console-error.js'
 import { configFromObject, resolveConfigPath } from './loader.js'
+import type { AntseedConfig } from './types.js'
 
 /**
  * The one way Antseed edits a config file in place: the gateway console's
@@ -115,24 +116,30 @@ export async function configWritable(configPath: string): Promise<{ writable: bo
 /**
  * `patchConfigFile` for edits a person makes: refused (409 `config_read_only`)
  * when the file cannot be written, the previous file kept as `config.json.bak`,
- * and the result validated exactly as the node loads it (400 with the reason).
+ * and the result validated exactly as the node loads it (400 with the reason), then by `check` when given.
  * A file that is already invalid is refused (409 `config_invalid`).
  */
-export async function patchValidatedConfig<T = void>(configPath: string, mutate: (raw: JsonObject) => T): Promise<T> {
+export async function patchValidatedConfig<T = void>(configPath: string, mutate: (raw: JsonObject) => T, check?: ConfigEditCheck): Promise<T> {
   const access = await configWritable(configPath)
   if (!access.writable) throw new ConsoleError(409, 'config_read_only', access.reason!)
   return patchConfigFile(configPath, (raw) => {
+    let before: AntseedConfig
     try {
-      configFromObject(structuredClone(raw))
+      before = configFromObject(structuredClone(raw))
     } catch (error) {
       throw new ConsoleError(409, 'config_invalid', `The config file is not valid (${(error as Error).message}); fix it before changing settings here`)
     }
     const result = mutate(raw)
+    let after: AntseedConfig
     try {
-      configFromObject(structuredClone(raw))
+      after = configFromObject(structuredClone(raw))
     } catch (error) {
       throw new ConsoleError(400, 'invalid_request', (error as Error).message.replace(/^Invalid config:\s*(- )?/i, '').replace(/\n- /g, '; '))
     }
+    check?.(before, after)
     return result
   }, { backup: true })
 }
+
+/** A check on a whole config edit, given the config as the loader reads it before and after; it refuses by throwing. */
+export type ConfigEditCheck = (before: AntseedConfig, after: AntseedConfig) => void

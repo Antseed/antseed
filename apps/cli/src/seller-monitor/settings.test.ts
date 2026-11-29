@@ -257,6 +257,37 @@ test('the dashboard in the seller\'s own process checks prices its environment s
   assert.deepEqual(applySellerSettingsPatch(raw(), { addServices: [fast] }, null, pricedEnv), ['services'])
 })
 
+test('the dashboard reads the alias map the seller starts with: a first alias in the config replaces the environment\'s', () => {
+  const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
+  const raw = () => ({ seller: { providers: {
+    runware: { plugin: 'runware-video', services: { seedance: {} } },
+    openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+  } } })
+  const sellerEnv = {
+    ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ seedance: 'bytedance:seedance@2.5' }),
+    ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ seedance: { 'fal-video': perSecond }, kling: { 'fal-video': perSecond }, fast: { 'fal-video': perSecond } }),
+  }
+  const kling = { provider: 'runware', service: 'kling', upstreamModel: 'klingai:kling-video@3-standard', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
+  for (const env of [sellerEnv, null]) {
+    assert.throws(() => applySellerSettingsPatch(raw(), { addServices: [kling] }, null, env), /runware\/seedance maps to seedance, which its plugin does not serve/)
+  }
+  // Named in the environment's own map, a model added without an alias keeps that map.
+  const environmentMapped = { ...sellerEnv, ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ seedance: 'bytedance:seedance@2.5', fast: 'bytedance:seedance@2.0-fast' }) }
+  assert.deepEqual(applySellerSettingsPatch(raw(), { addServices: [{ provider: 'runware', service: 'fast', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }] }, null, environmentMapped), ['services'])
+  assert.throws(() => applySellerSettingsPatch(raw(), { addServices: [{ provider: 'runware', service: 'fast', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }] }, null, sellerEnv), /runware\/fast maps to fast/)
+})
+
+test('the dashboard saves an edit through the checks on the config before and after it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'seller-settings-'))
+  const configPath = join(dir, 'config.json')
+  writeFileSync(configPath, JSON.stringify({ seller: { providers: {
+    runware: { plugin: 'runware-video', services: { seedance: { upstreamModel: 'bytedance:seedance@2.5' }, old: { enabled: false } } },
+    openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+  } } }))
+  await assert.rejects(updateSellerSettings(configPath, dir, { pricing: [{ provider: 'runware', service: 'old', enabled: true }] }), /runware\/old maps to old/)
+  assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).seller.providers.runware.services.old.enabled, false)
+})
+
 test('the dashboard neither adds nor turns on a Runware model the plugin would refuse at start', () => {
   const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
   const raw = () => ({ seller: { providers: {

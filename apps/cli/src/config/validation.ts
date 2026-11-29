@@ -15,7 +15,7 @@ import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
 import { knownUpstreamModels, requiredUnitBillingProtocol } from '../plugins/registry.js';
-import { parseServiceUnitBillingModelsJson, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
+import { parseServiceAliasMap, parseServiceUnitBillingModelsJson, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
 
 const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
@@ -152,19 +152,44 @@ function startingUnitPricing(providerCfg: SellerProviderConfig, envPricing: Unit
   return envPricing ?? undefined;
 }
 
+const ALIAS_MAP_KEY = 'ANTSEED_SERVICE_ALIAS_MAP_JSON';
+
 /**
- * The services a provider's plugin would refuse at start: mapped to an upstream model outside the only ones it serves
- * (`knownModels` in the registry). A disabled service is dropped before start, so it counts only once turned on.
+ * The alias map a provider's plugin starts with, as `seller start` builds it from its enabled services: their
+ * `upstreamModel`s that differ from their id, which replace the environment's whole `ANTSEED_SERVICE_ALIAS_MAP_JSON`, and
+ * otherwise that map. Null when it would come from an environment that can't be read (`env` null), or one the plugin
+ * would refuse to read.
  */
-export function unknownUpstreamModelProblems(providers: Record<string, SellerProviderConfig>): string[] {
+function startingAliasMap(enabled: Record<string, SellerServiceConfig>, env: NodeJS.ProcessEnv | null): Record<string, string> | null {
+  const inline = Object.fromEntries(Object.entries(enabled)
+    .filter(([service, serviceCfg]) => serviceCfg.upstreamModel && serviceCfg.upstreamModel !== service)
+    .map(([service, serviceCfg]) => [service, serviceCfg.upstreamModel!]));
+  try {
+    // Read as the plugin reads it: keys trimmed and lowercased.
+    if (Object.keys(inline).length > 0) return parseServiceAliasMap(JSON.stringify(inline)) ?? {};
+    return env ? parseServiceAliasMap(env[ALIAS_MAP_KEY]) ?? {} : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The enabled services a provider's plugin would refuse at start: mapped, through the alias map it starts with, to an
+ * upstream model outside the only ones it serves (`knownModels` in the registry). A disabled service is dropped before
+ * start, so it counts only once turned on. With `env` null only what the config itself decides counts: a service mapped
+ * by the environment's alias map is left out.
+ */
+export function unknownUpstreamModelProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null = null): string[] {
   const problems: string[] = [];
   for (const [provider, providerCfg] of Object.entries(providers)) {
     const known = knownUpstreamModels(providerCfg.plugin?.trim() ?? '');
     if (!known) continue;
-    for (const [service, serviceCfg] of Object.entries(providerCfg.services ?? {})) {
-      // As `seller start` maps it: the service's own id unless it names another upstream model.
-      const upstream = serviceCfg.upstreamModel || service;
-      if (serviceCfg.enabled === false || known.includes(upstream)) continue;
+    const enabled = Object.fromEntries(Object.entries(providerCfg.services ?? {}).filter(([, service]) => service.enabled !== false));
+    const aliases = startingAliasMap(enabled, env);
+    if (!aliases) continue;
+    for (const service of Object.keys(enabled)) {
+      const upstream = aliases[service.trim().toLowerCase()] ?? service;
+      if (known.includes(upstream)) continue;
       // The plugin is left out of the text: respelling it (alias or package) is not a new problem.
       problems.push(`${provider}/${service} maps to ${upstream}, which its plugin does not serve, so the seller refuses to start; set its upstream model to one of ${known.join(', ')}`);
     }
@@ -199,8 +224,9 @@ function addedEntries<T>(before: readonly T[], after: readonly T[], key: (entry:
  */
 export function assertNoNewSellerServiceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): string[] {
   const unpriced = problemsAdded(configUnitPricingProblems, before, after);
+  const unserved = problemsAdded((providers) => unknownUpstreamModelProblems(providers), before, after);
   const lines = [
-    ...problemsAdded(unknownUpstreamModelProblems, before, after),
+    ...unserved,
     ...problemsAdded(sellerCachedPriceProblems, before, after),
     ...unpriced,
     ...(unpriced.length > 0 ? ['Set it with `antseed config seller add-service --unit-billing-models`, or as `unitBillingModels` on the service.'] : []),
@@ -209,8 +235,15 @@ export function assertNoNewSellerServiceProblems(before: Record<string, SellerPr
   // By protocol too: a service whose plugin now needs another protocol's pricing is a new gap.
   const key = ({ provider, service, protocol }: UnpricedService) => `${provider}/${service}/${protocol}`;
   const envPricing = environmentUnitPricing(process.env);
-  return addedEntries(unpricedServices(before, envPricing), unpricedServices(after, envPricing), key)
-    .map((entry) => `${entry.provider}/${entry.service} has no ${entry.protocol} unit pricing in the config; the seller starts only if its environment's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it`);
+  // A model this shell's alias map leaves unserved may still be mapped by the seller's own environment.
+  const unservedHere = problemsAdded((providers) => unknownUpstreamModelProblems(providers, process.env), before, after)
+    .filter((problem) => !unserved.includes(problem))
+    .map((problem) => `${problem}, unless the seller's own ${ALIAS_MAP_KEY} maps it to one`);
+  return [
+    ...unservedHere,
+    ...addedEntries(unpricedServices(before, envPricing), unpricedServices(after, envPricing), key)
+      .map((entry) => `${entry.provider}/${entry.service} has no ${entry.protocol} unit pricing in the config; the seller starts only if its environment's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it`),
+  ];
 }
 
 function validateHierarchicalPricing(

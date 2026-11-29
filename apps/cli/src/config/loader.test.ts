@@ -1472,14 +1472,42 @@ test('an edit is refused when it maps a service to an upstream model its plugin 
   assert.deepEqual(assertNoNewSellerServiceProblems(providers, mapped), []);
   // Changing a model's upstream, or turning on a disabled one, is checked too; a respelled plugin is not a new problem.
   const changed = structuredClone(providers);
-  changed.runware!.services.seedance!.upstreamModel = 'seedance';
-  assert.throws(() => assertNoNewSellerServiceProblems(providers, changed), /runware\/seedance maps to seedance/);
+  changed.runware!.services.seedance!.upstreamModel = 'seedance-3';
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, changed), /runware\/seedance maps to seedance-3/);
   const enabled = structuredClone(providers);
   delete enabled.runware!.services.old!.enabled;
   assert.throws(() => assertNoNewSellerServiceProblems(providers, enabled), /runware\/old maps to old/);
   const respelled = structuredClone(enabled);
   respelled.runware!.plugin = '@antseed/provider-runware-video';
   assert.doesNotThrow(() => assertNoNewSellerServiceProblems(enabled, respelled));
+});
+
+test('the model check reads the alias map the seller starts with: the config\'s replaces the environment\'s', async () => {
+  const { assertNoNewSellerServiceProblems, unknownUpstreamModelProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  // Seedance's Runware model comes from the seller's environment alone.
+  const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: { seedance: { unitBillingModels: { 'fal-video': perSecond } } } } };
+  const env = { ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ Seedance: 'bytedance:seedance@2.5' }) };
+  assert.deepEqual(unknownUpstreamModelProblems(providers, env), []);
+  // Only the environment decides it, so the config alone confirms nothing.
+  assert.deepEqual(unknownUpstreamModelProblems(providers), []);
+  assert.equal(unknownUpstreamModelProblems(providers, {}).length, 1);
+  // A first alias in the config replaces the environment's map at start, and seedance would map to itself.
+  const edited = structuredClone(providers);
+  edited.runware!.services.kling = { upstreamModel: 'klingai:kling-video@3-standard', unitBillingModels: { 'fal-video': perSecond } };
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, edited), /runware\/seedance maps to seedance, which its plugin does not serve/);
+  // A model only the seller's environment maps is a warning from the CLI, whose shell may not share it.
+  const previous = process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'];
+  delete process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'];
+  try {
+    const added = structuredClone(providers);
+    added.runware!.services['seedance-fast'] = { unitBillingModels: { 'fal-video': perSecond } };
+    assert.deepEqual(assertNoNewSellerServiceProblems(providers, added).filter((line) => line.includes('maps to')), [
+      "runware/seedance-fast maps to seedance-fast, which its plugin does not serve, so the seller refuses to start; set its upstream model to one of bytedance:seedance@2.5, bytedance:seedance@2.0, bytedance:seedance@2.0-fast, klingai:kling-video@3-standard, klingai:kling-video@3-pro, unless the seller's own ANTSEED_SERVICE_ALIAS_MAP_JSON maps it to one",
+    ]);
+  } finally {
+    if (previous !== undefined) process.env['ANTSEED_SERVICE_ALIAS_MAP_JSON'] = previous;
+  }
 });
 
 test('an edit is refused when it leaves a service of a unit-priced plugin without pricing for its protocol', async () => {

@@ -103,20 +103,14 @@ test('the registry asks for the unit-pricing protocol each plugin requires, for 
   assert.deepEqual(registered, required)
 })
 
-test('the registry lists the upstream models each plugin that serves only known models exports', async () => {
-  // Read from the built plugin (CI builds the plugins before the CLI tests), so the two lists never drift apart.
-  const pluginsDir = new URL('../../../../plugins/', import.meta.url)
-  const listed = TRUSTED_PROVIDER_PLUGINS.filter((plugin) => plugin.knownModels)
-  assert.ok(listed.length >= 1)
-  for (const plugin of listed) {
-    const dir = plugin.package.replace('@antseed/', '')
-    const module = await import(new URL(`${dir}/dist/index.js`, pluginsDir).href) as { KNOWN_UPSTREAM_MODELS?: readonly string[] }
-    assert.deepEqual(plugin.knownModels, module.KNOWN_UPSTREAM_MODELS, plugin.name)
-  }
-  // And a plugin that exports such a list is marked in the registry.
-  const exporting = readdirSync(fileURLToPath(pluginsDir))
-    .filter((dir) => existsSync(join(fileURLToPath(pluginsDir), dir, 'src', 'index.ts')))
-    .filter((dir) => /export const KNOWN_UPSTREAM_MODELS\b/.test(readFileSync(join(fileURLToPath(pluginsDir), dir, 'src', 'index.ts'), 'utf8')))
+test('the registry lists the upstream models of every plugin that serves only known models', () => {
+  // The lists themselves are compared in each plugin's own tests (it can't be imported here: the plugins are not CLI
+  // dependencies); this checks that a plugin exporting one is marked here.
+  const pluginsDir = fileURLToPath(new URL('../../../../plugins/', import.meta.url))
+  const exporting = readdirSync(pluginsDir)
+    .filter((dir) => existsSync(join(pluginsDir, dir, 'src', 'index.ts')))
+    .filter((dir) => /export const KNOWN_UPSTREAM_MODELS\b/.test(readFileSync(join(pluginsDir, dir, 'src', 'index.ts'), 'utf8')))
     .map((dir) => `@antseed/${dir}`)
-  assert.deepEqual(exporting.sort(), listed.map((plugin) => plugin.package).sort())
+  assert.ok(exporting.length >= 1)
+  assert.deepEqual(exporting.sort(), TRUSTED_PROVIDER_PLUGINS.filter((plugin) => plugin.knownModels).map((plugin) => plugin.package).sort())
 })
