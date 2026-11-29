@@ -26,6 +26,7 @@ const ELIGIBILITY_TTL_MS = 10 * 60_000;
 const memoKey = (agentId: number) => `stake-eligibility:${agentId}`;
 /** `ownerOf` and `getAgentId` are single storage reads, so one aggregate covers every pool on the network. */
 const ELIGIBILITY_CHUNK = 500;
+const INDEXED_ELIGIBILITY_MAX_AGE_MS = 15 * 60_000;
 
 export async function stakeEligibility(ctx: AntsContext, agentIds: number[]): Promise<Map<number, StakeEligibility>> {
   const result = new Map<number, StakeEligibility>();
@@ -47,8 +48,10 @@ export async function stakeEligibility(ctx: AntsContext, agentIds: number[]): Pr
  * rest (or for all of them when Antscan is unavailable). Transactions keep `stakeEligibility`,
  * which always reads the chain.
  */
-export async function displayStakeEligibility(ctx: AntsContext, agentIds: number[]): Promise<Map<number, StakeEligibility>> {
-  const indexed = await ctx.indexer()?.stakeEligibility?.().catch(() => null);
+export async function displayStakeEligibility(ctx: AntsContext, agentIds: number[], now = Date.now()): Promise<Map<number, StakeEligibility>> {
+  const read = await ctx.indexer()?.stakeEligibility?.().catch(() => null);
+  // Antscan refreshes every 5 minutes; an older read means its refresh is failing, so trust the chain.
+  const indexed = read && now - read.readAt <= INDEXED_ELIGIBILITY_MAX_AGE_MS ? read : null;
   const result = new Map<number, StakeEligibility>();
   const missing: number[] = [];
   for (const agentId of new Set(agentIds)) {

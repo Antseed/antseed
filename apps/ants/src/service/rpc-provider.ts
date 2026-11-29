@@ -1,4 +1,5 @@
 import { FetchRequest, Interface, JsonRpcProvider, type JsonRpcPayload, type JsonRpcResult } from 'ethers';
+import { MULTICALL3_AGGREGATE3 } from '@antseed/node/payments';
 import { TokenBucket } from './rate-limit.js';
 
 export interface RpcTransportResponse {
@@ -19,9 +20,7 @@ const CODE_CACHE_MS = 10 * 60_000;
 /** Single reads issued within this window are sent as one Multicall3 `aggregate3`. */
 const BATCH_WINDOW_MS = 4;
 const MAX_BATCH_CALLS = 64;
-const MULTICALL3_IFACE = new Interface([
-  'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)',
-]);
+const MULTICALL3_IFACE = new Interface([MULTICALL3_AGGREGATE3]);
 
 interface QueuedCall {
   payload: JsonRpcPayload;
@@ -52,7 +51,7 @@ export class RotatingJsonRpcProvider extends JsonRpcProvider {
   private readonly inflightReads = new Map<string, Promise<JsonRpcResult[]>>();
   private readonly codeCache = new Map<string, { result: string; at: number }>();
   private readonly multicall: string | null;
-  private readonly batches = new Map<string, QueuedCall[]>();
+  private readonly batches = new Map<string, { blockTag: unknown; calls: QueuedCall[] }>();
 
   /**
    * `multicall`: a Multicall3 deployment. When set, plain `eth_call`s (no sender, value or
@@ -113,30 +112,31 @@ export class RotatingJsonRpcProvider extends JsonRpcProvider {
   }
 
   private enqueue(payload: JsonRpcPayload): Promise<JsonRpcResult[]> {
-    const params = payload.params as [{ to: string; data: string }, unknown?];
-    const blockTag = JSON.stringify(params[1] ?? 'latest');
+    const [call, blockTag = 'latest'] = payload.params as [{ to: string; data: string }, unknown?];
+    const key = JSON.stringify(blockTag);
     return new Promise((resolve, reject) => {
-      let batch = this.batches.get(blockTag);
+      let batch = this.batches.get(key);
       if (!batch) {
-        const created: QueuedCall[] = [];
+        const created = { blockTag, calls: [] as QueuedCall[] };
         batch = created;
-        this.batches.set(blockTag, created);
-        setTimeout(() => this.flush(blockTag, created), BATCH_WINDOW_MS);
+        this.batches.set(key, created);
+        setTimeout(() => this.flush(key, created), BATCH_WINDOW_MS);
       }
-      batch.push({ payload, call: params[0], resolve, reject });
-      if (batch.length >= MAX_BATCH_CALLS) this.flush(blockTag, batch);
+      batch.calls.push({ payload, call, resolve, reject });
+      if (batch.calls.length >= MAX_BATCH_CALLS) this.flush(key, batch);
     });
   }
 
-  private async flush(blockTag: string, batch: QueuedCall[]): Promise<void> {
-    if (this.batches.get(blockTag) !== batch) return;
-    this.batches.delete(blockTag);
+  private async flush(key: string, queued: { blockTag: unknown; calls: QueuedCall[] }): Promise<void> {
+    if (this.batches.get(key) !== queued) return;
+    this.batches.delete(key);
+    const batch = queued.calls;
     const single = (entry: QueuedCall) => this.sendPayload(entry.payload).then(entry.resolve, entry.reject);
     if (batch.length === 1) return single(batch[0]!);
     let results: Array<{ success: boolean; returnData: string }>;
     try {
       const data = MULTICALL3_IFACE.encodeFunctionData('aggregate3', [batch.map(entry => ({ target: entry.call.to, allowFailure: true, callData: entry.call.data }))]);
-      const [response] = await this.sendPayload({ jsonrpc: '2.0', id: batch[0]!.payload.id, method: 'eth_call', params: [{ to: this.multicall, data }, JSON.parse(blockTag)] });
+      const [response] = await this.sendPayload({ jsonrpc: '2.0', id: batch[0]!.payload.id, method: 'eth_call', params: [{ to: this.multicall, data }, queued.blockTag] });
       const encoded = (response as { result?: unknown } | undefined)?.result;
       if (typeof encoded !== 'string') throw new Error('Multicall3 aggregate failed');
       results = MULTICALL3_IFACE.decodeFunctionResult('aggregate3', encoded)[0];

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Interface } from 'ethers';
+import { MULTICALL3_ADDRESS, MULTICALL3_AGGREGATE3 } from '@antseed/node/payments';
 import { RotatingJsonRpcProvider, type RpcTransportResponse } from './rpc-provider.js';
 
 const ok = (id: unknown, result: string): RpcTransportResponse => ({ status: 200, body: { jsonrpc: '2.0', id, result } });
@@ -176,8 +177,8 @@ describe('RotatingJsonRpcProvider', () => {
 });
 
 describe('RotatingJsonRpcProvider Multicall3 batching', () => {
-  const MULTICALL = '0xcA11bde05977b3631167028862bE2a173976CA11';
-  const iface = new Interface(['function aggregate3((address target, bool allowFailure, bytes callData)[] calls) payable returns ((bool success, bytes returnData)[] returnData)']);
+  const MULTICALL = MULTICALL3_ADDRESS;
+  const iface = new Interface([MULTICALL3_AGGREGATE3]);
   const call = (id: number, to: string, data: string, blockTag: unknown = 'latest') => ({ jsonrpc: '2.0', id, method: 'eth_call', params: [{ to, data }, blockTag] });
 
   /** A transport that executes aggregates by answering each inner call from `answer`. */

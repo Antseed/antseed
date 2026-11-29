@@ -104,10 +104,15 @@ describe('stake eligibility for display', () => {
   const withIndexer = (read: () => Promise<unknown>) => ({ ...makeCtx(), indexer: () => ({ stakeEligibility: read }) }) as unknown as AntsContext;
 
   it('takes Antscan agents as read and reads only the uncovered ones on chain', async () => {
-    const indexed = { blockNumber: 9, agents: new Map([[7, { owner: '0xaa', stakeable: false }]]) };
+    const indexed = { readAt: Date.now(), agents: new Map([[7, { owner: '0xaa', stakeable: false }]]) };
     const result = await displayStakeEligibility(withIndexer(async () => indexed), [7, 59096]);
     expect(Object.fromEntries(result)).toEqual({ 7: { owner: '0xaa', stakeable: false }, 59096: { owner, stakeable: true } });
     expect(vi.mocked(multicallRead).mock.calls.find(call => call[1][0]!.method === 'ownerOf')![1].map(request => request.args)).toEqual([[59096]]);
+  });
+
+  it('ignores an Antscan read whose refresh has stopped', async () => {
+    const indexed = { readAt: Date.now() - 16 * 60_000, agents: new Map([[59096, { owner: '0xaa', stakeable: false }]]) };
+    expect((await displayStakeEligibility(withIndexer(async () => indexed), [59096])).get(59096)).toEqual({ owner, stakeable: true });
   });
 
   it('reads every agent on chain when Antscan is unavailable', async () => {
@@ -116,10 +121,10 @@ describe('stake eligibility for display', () => {
   });
 
   it('parses Antscan agents and skips malformed rows', async () => {
-    const body = { blockNumber: '42', agents: [{ agentId: '7', owner: '0xAA', stakeable: true }, { agentId: '0', stakeable: true }, { agentId: '8', owner: null }] };
+    const body = { readAt: 42, agents: [{ agentId: '7', owner: '0xAA', stakeable: true }, { agentId: '0', stakeable: true }, { agentId: '8', owner: null }] };
     const indexer = new AntscanIndexer('https://scan', async () => new Response(JSON.stringify(body)));
     const read = await indexer.stakeEligibility();
-    expect(read.blockNumber).toBe(42);
+    expect(read.readAt).toBe(42);
     expect(Object.fromEntries(read.agents)).toEqual({ 7: { owner: '0xaa', stakeable: true } });
   });
 });

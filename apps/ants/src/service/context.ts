@@ -1,4 +1,5 @@
 import { FetchRequest, JsonRpcProvider, ZeroAddress, type AbstractProvider, type AbstractSigner } from 'ethers';
+import { getChainConfig } from '@antseed/node';
 import { RotatingJsonRpcProvider } from './rpc-provider.js';
 import { createIndexer, type Indexer } from './indexer.js';
 import { invalidateNetwork } from './network.js';
@@ -53,6 +54,8 @@ export interface AntsChainConfig {
   pointsPolicyRegistryAddress?: string;
   /** AntseedVerificationPointsPolicy: scales points by the seller's model-verification verdicts. */
   verificationPointsPolicyAddress?: string;
+  /** Multicall3 for batching view calls; `null` turns batching off. Defaults to the built-in chain's. */
+  multicall3Address?: string | null;
   recognizedUsage?: { status: 'deployed' | 'active'; effectiveEpoch: number; deploymentBlock?: number };
   /** Explorer REST base (Antscan) for seller profiles; optional. */
   explorerApiUrl?: string;
@@ -212,7 +215,7 @@ export class AntsContext {
     if (this.injectedProvider) return this.injectedProvider;
     if (!this.sharedProvider) {
       this.sharedProvider = new RotatingJsonRpcProvider(this.rpcOrder ?? [this.chain.rpcUrl, ...(this.chain.fallbackRpcUrls ?? [])], this.chain.evmChainId,
-        { multicall: MULTICALL3_CHAINS.has(this.chain.evmChainId) ? MULTICALL3_ADDRESS : undefined });
+        { multicall: multicall3Address(this.chain) });
     }
     return this.sharedProvider;
   }
@@ -436,9 +439,16 @@ export class AntsContext {
   }
 }
 
-/** Canonical Multicall3, deployed at the same address on Base and Base Sepolia (local chains may lack it). */
-const MULTICALL3_ADDRESS = '0xcA11bde05977b3631167028862bE2a173976CA11';
-const MULTICALL3_CHAINS = new Set([8453, 84532]);
+/**
+ * The configured Multicall3, else the built-in chain config's when this config is for that chain
+ * (hosts that list contract fields one by one may not pass it through).
+ */
+export function multicall3Address(chain: AntsChainConfig): string | undefined {
+  if (chain.multicall3Address !== undefined) return chain.multicall3Address ?? undefined;
+  const builtIn = getChainConfig(chain.chainId);
+  return builtIn.chainId === chain.chainId && builtIn.evmChainId === chain.evmChainId ? builtIn.multicall3Address : undefined;
+}
+
 const RPC_PROBE_TIMEOUT_MS = 4_000;
 const RPC_PROBE_CALLS = 8;
 /** Multicall3 `getBlockNumber()`: a cheap `eth_call`, which is what gateways actually meter (Tenderly lets `eth_blockNumber` through and throttles `eth_call`). */
