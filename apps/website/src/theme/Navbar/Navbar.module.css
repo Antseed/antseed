@@ -51,7 +51,10 @@
 @media (max-width: 383px) {
   .frame.page.searchRow .nav { padding-inline: 16px; }
 }
-/* the smallest phones: the actions a little closer, so the burger still fits beside the docs search and the three icons at 320px */
+/* the smallest phones: the actions a little closer, so the burger still fits beside the docs search and the three icons at 320px;
+   their touch areas narrow to meet in the 2px gaps, and the burger (PhoneMenu.module.css) starts where the theme switch ends */
 @media (max-width: 359px) {
   .actions { gap: 2px; }
+  .social::after { inset: -4px -1px; }
+  .themeSwitch::after { inset: -8px 0 -8px -1px; }
 }

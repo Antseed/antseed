@@ -7,6 +7,8 @@
 .icon { display: block; width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.25; stroke-linecap: round; }
 .button:focus-visible { outline: 2px solid #789f00; outline-offset: -4px; }
 @media (max-width: 1079px) { .button { display: grid; } }
+/* the smallest phones: the nav's actions sit 2px apart there, so the box is pulled in no further than that gap */
+@media (max-width: 359px) { .button { margin-left: -2px; } }
 
 /* The sheet: from the nav's bottom edge to the screen's, on the page's colour; its rows on the logo's line (usePhoneMenu sets both). */
 .sheet {
