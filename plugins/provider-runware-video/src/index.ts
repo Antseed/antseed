@@ -93,6 +93,19 @@ const plugin: AntseedProviderPlugin = {
     });
 
     /**
+     * Whether Runware took a task whose create got no clear answer (a timeout, or no acknowledgement). It answers a
+     * task it knows as its own `videoInference`, and one it doesn't as a `getResponse` that is `processing`.
+     */
+    const runwareHasTask = async (taskUUID: string): Promise<boolean> => {
+      try {
+        const response = await call([{ taskType: 'getResponse', taskUUID }], AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS));
+        return runwareData(await readJson(response)).some(entry => entry.taskUUID === taskUUID && entry.taskType === 'videoInference');
+      } catch {
+        return false;
+      }
+    };
+
+    /**
      * Why a create can't go upstream at the service's price, or null. Runware bills reference videos, edits
      * and extensions on the input's seconds too, so they need a `reference_video: "true"` price.
      */
@@ -132,8 +145,9 @@ const plugin: AntseedProviderPlugin = {
       if (refused) return error(request, refused.statusCode, refused.code, refused.message);
       if (active >= maxConcurrency) return error(request, 429, 'max_concurrency', 'Max concurrency reached');
       active += 1;
+      const taskUUID = randomUUID();
+      const accepted = () => json(request, 200, { model: service, request_id: jobRequestId(taskUUID, Date.now()), status: 'IN_QUEUE' });
       try {
-        const taskUUID = randomUUID();
         const upstream = await call([runwareTask(air, model, body, taskUUID)], AbortSignal.timeout(videoSubmitTimeoutMs(request.body.length)));
         const answer = await readJson(upstream);
         const rejection = runwareErrors(answer)[0];
@@ -143,10 +157,12 @@ const plugin: AntseedProviderPlugin = {
         if (upstream.status >= 400 && upstream.status < 500 && upstream.status !== 401 && upstream.status !== 403 && upstream.status !== 429) {
           return json(request, upstream.status, { error: { code: 'runware_request_rejected', message: runwareErrorReason(rejection) ?? `Runware answered HTTP ${upstream.status}` } });
         }
-        const acknowledged = runwareData(answer).some(entry => entry.taskUUID === taskUUID);
-        if (!upstream.ok || rejection || !acknowledged) return error(request, 502, 'runware_request_failed', 'Runware did not accept the request');
-        return json(request, 200, { model: service, request_id: jobRequestId(taskUUID, Date.now()), status: 'IN_QUEUE' });
+        const acknowledged = upstream.ok && !rejection && runwareData(answer).some(entry => entry.taskUUID === taskUUID);
+        // A job Runware runs is billed to the seller, so one it took without saying so is still handed to the buyer.
+        if (acknowledged || await runwareHasTask(taskUUID)) return accepted();
+        return error(request, 502, 'runware_request_failed', 'Runware did not accept the request');
       } catch (cause) {
+        if (await runwareHasTask(taskUUID)) return accepted();
         if (cause instanceof Error && cause.name === 'TimeoutError') {
           return error(request, 504, 'upstream_upload_timeout', `Sending the request to Runware timed out (${(request.body.length / 1_000_000).toFixed(1)} MB). Send media as public https URLs or smaller files`);
         }
@@ -202,6 +218,13 @@ const plugin: AntseedProviderPlugin = {
         return retrieveVideo(request, callbacks, streamUpstream, 'Runware', async (signal) => {
           if (!job) return error(request, 404, 'resource_not_found', 'Video job not found');
           const { taskUUID, acceptedAt } = job;
+          // A lost task would report `processing` forever, and an upstream that keeps failing would answer nothing. From the
+          // deadline on, the job ends whatever Runware would say, success included: FAILED releases its payment channel,
+          // after which a delivery could not be paid for.
+          if (Date.now() - acceptedAt > JOB_DEADLINE_MS) {
+            console.warn(`[runware-video] ${service} job ${taskUUID} is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`);
+            return json(request, 200, { status: 'FAILED', error: `The job is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline` });
+          }
           const response = await call([{ taskType: 'getResponse', taskUUID }], signal);
           const body = await readJson(response);
           const errors = runwareErrors(body);
@@ -227,12 +250,6 @@ const plugin: AntseedProviderPlugin = {
           // Only a well-formed answer says where the job is: no entries yet, or this task's entry with its status.
           if (!response.ok || (entries.length > 0 && typeof result?.status !== 'string')) {
             return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
-          }
-          // A lost task would report `processing` forever. Past the deadline the job ends whatever Runware says, success
-          // included: once FAILED released its payment channel, a later delivery could not be paid for.
-          if (Date.now() - acceptedAt > JOB_DEADLINE_MS) {
-            console.warn(`[runware-video] ${service} job ${taskUUID} is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`);
-            return json(request, 200, { status: 'FAILED', error: `The job is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline` });
           }
           if (!result || result.status === 'processing') return json(request, 200, { status: result ? 'IN_PROGRESS' : 'IN_QUEUE' });
           if (result.status !== 'success') return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');

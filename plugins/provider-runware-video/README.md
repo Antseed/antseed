@@ -41,7 +41,9 @@ The plugin serves the `fal-video` protocol, Antseed's queue paths for video, so 
 | `POST /fal/v1/video/queue` | a `videoInference` task with `deliveryMethod: async`; returns `{model, request_id, status}` |
 | `POST /fal/v1/video/retrieve` with `{model, request_id}` | a `getResponse` task, then the result's `videoURL` |
 
-The plugin keeps no state. A `request_id` is the Runware task UUID followed by the time the job was accepted, and the seller lets a buyer fetch only the jobs it accepted for that buyer. Runware answers `processing` for a task it does not know, so from 60 minutes after acceptance a job is reported `FAILED` on its next readable poll, whatever Runware reports, success included: `FAILED` releases the job's payment channel, after which a delivery could not be paid for. A job Runware reports as not found is `FAILED` too. Only an error that names the task ends a job; a temporary error, an account error or an unreadable answer leaves it open, and so does a result link that answers 404 or 410: the buyer polls again for a fresh one.
+The plugin keeps no state. A `request_id` is the Runware task UUID followed by the time the job was accepted, and the seller lets a buyer fetch only the jobs it accepted for that buyer. Runware answers `processing` for a task it does not know, so from 60 minutes after acceptance a poll reports the job `FAILED` without asking Runware, whatever it would report, success included: `FAILED` releases the job's payment channel, after which a delivery could not be paid for. Before then, a job Runware reports as not found is `FAILED`, and so is one with an error that names the task; a temporary error, an account error or an unreadable answer leaves it open, and so does a result link that answers 404 or 410: the buyer polls again for a fresh one.
+
+Runware bills the seller for every job it runs, so a create whose answer is lost (a timeout, a server error, or no acknowledgement) is checked with one free `getResponse`: a task Runware took is handed to the buyer like any other.
 
 Images, videos and audio can be public https URLs or inline `data:` URLs. Inline media goes inside the Runware task itself, so the plugin stores no buyer media in the seller's Runware account and has nothing to clean up. Any other value (plain http, a URL with credentials, a bare UUID) is refused: Runware would read a UUID as media stored in the seller's own account.
 
@@ -73,8 +75,9 @@ Images, videos and audio can be public https URLs or inline `data:` URLs. Inline
 | `shot_type: intelligent` | `providerSettings.klingai.shotType: intelligence` |
 | `generate_audio`, `audio` | `providerSettings.klingai.sound`: on unless the create sets `false`, like fal |
 | `aspect_ratio`, `duration` | `width` and `height`, `duration` |
+| `bitrate_mode: high` | `outputQuality: 99` |
 
-Fields Runware has no equivalent for are not sent: `cfg_scale`, `enable_safety_checker`, `return_last_frame`, `end_user_id`, and `seed` on Seedance 2.0 and 2.0 Fast.
+Fields Runware has no equivalent for are not sent: `cfg_scale`, `enable_safety_checker`, `return_last_frame`, `end_user_id`.
 
 ### Refused before payment
 
@@ -83,7 +86,8 @@ A reference video, edit or extension (anything in `video_urls` or `reference_vid
 - a create without `duration`, which the buyer pays for
 - a create without `resolution` when the service is priced by resolution (billing prices the resolution a create names, so the model's default would match no price), and a resolution not spelled as the model lists it (`720p`, `4k`, never `720P`)
 - `video_url` and `audio_url`: a bare source would be billed on top of the output without a price; Seedance sources go in `video_urls`
-- media that is neither a public https URL nor an inline `data:` URL
+- media that is neither a public https URL nor an inline `data:` URL, and a media list (`video_urls`, `image_urls`, an element's `reference_image_urls`, ...) holding anything but non-empty strings: billing counts the list as given, so an entry left out would be paid for
+- `seed` on Seedance 2.0 and 2.0 Fast, which take none, and a seed that is not a non-negative whole number
 - `task: editing` with a source that is not an inline MP4 whose length in whole seconds, rounded down, is `duration`: the edit is as long as its source
 - an `output_format` other than `mp4`, or `codec: H265`: only an MP4 counts as delivered, so another container would never be paid for
 - an `aspect_ratio` other than `auto` beside a start image on Seedance 2.5 or Kling, or with an edit or extension: the video keeps the image's or the source's ratio, so the requested ratio, which billing prices, would not hold
@@ -92,7 +96,7 @@ A reference video, edit or extension (anything in `video_urls` or `reference_vid
 
 ### Pricing
 
-Seedance bills by pixels per second, so a ratio larger than 16:9 at the same resolution (4:3, 21:9) costs a little more: price each resolution at its largest size. Reference audio, Kling elements, multi-prompt and shot type add nothing. Reference videos, edits and extensions are billed on the input video's seconds as well as the output's, at about half Runware's video-to-video rate per second each; Runware caps the input at 30 seconds (15.2 on Seedance 2.0), so add a flat `video_generations` component matched on `reference_video: "true"` for that cap, on top of the per-second price.
+Seedance bills by pixels per second, so a ratio larger than 16:9 at the same resolution (4:3, 21:9) costs a little more: price each resolution at its largest size. Reference audio, Kling elements (an element's video included), multi-prompt and shot type add nothing. Reference videos, edits and extensions are billed on the input video's seconds as well as the output's, at about half Runware's video-to-video rate per second each; Runware caps the input at 30 seconds (15.2 on Seedance 2.0), so add a flat `video_generations` component matched on `reference_video: "true"` for that cap, on top of the per-second price.
 
 Kling bills 1.5 times with sound. Sound is on unless the create turns it off, and a create that leaves `generate_audio` out has no `audio` billing attribute, so price Kling at the with-sound rate.
 

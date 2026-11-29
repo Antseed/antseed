@@ -13,6 +13,7 @@ import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
+import { requiredUnitBillingProtocol } from '../plugins/registry.js';
 
 const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
@@ -78,14 +79,30 @@ export function sellerCachedPriceProblems(providers: Record<string, SellerProvid
   return problems;
 }
 
+/** Every service of a plugin that needs unit pricing without it for that plugin's protocol, one line each. The seller refuses to start with one. */
+export function sellerUnitPricingProblems(providers: Record<string, SellerProviderConfig>): string[] {
+  const problems: string[] = [];
+  for (const [providerName, providerCfg] of Object.entries(providers)) {
+    const plugin = providerCfg.plugin?.trim() ?? '';
+    const protocol = requiredUnitBillingProtocol(plugin);
+    if (!protocol) continue;
+    for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services ?? {})) {
+      if (serviceCfg.unitBillingModels?.[protocol]) continue;
+      problems.push(`${providerName}/${serviceId}: the ${plugin} plugin needs unit pricing for the ${protocol} protocol (--unit-billing-models), or the seller refuses to start`);
+    }
+  }
+  return problems;
+}
+
 /**
- * Refuses a seller config edit that leaves a price buyers would skip. Only
- * problems the edit adds count, so a bad price saved earlier never blocks
- * changing something else.
+ * Refuses a seller config edit that leaves a price buyers would skip or a
+ * service the seller can't start with. Only problems the edit adds count, so a
+ * bad price saved earlier never blocks changing something else.
  */
-export function assertNoNewCachedPriceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): void {
-  const existing = new Set(sellerCachedPriceProblems(before));
-  const added = sellerCachedPriceProblems(after).filter((problem) => !existing.has(problem));
+export function assertNoNewSellerPriceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): void {
+  const problems = (providers: Record<string, SellerProviderConfig>) => [...sellerCachedPriceProblems(providers), ...sellerUnitPricingProblems(providers)];
+  const existing = new Set(problems(before));
+  const added = problems(after).filter((problem) => !existing.has(problem));
   if (added.length > 0) throw new Error(added.join('\n'));
 }
 

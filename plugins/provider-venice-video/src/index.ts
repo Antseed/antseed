@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, ServiceHealthStatus, UpstreamAccountStatus, VideoInputKind, VideoOptions } from '@antseed/node';
-import { VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, isContentFreeLogging, validateServiceCapabilityFields } from '@antseed/node';
+import { isContentFreeLogging, validateServiceCapabilityFields } from '@antseed/node';
 import { nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem, requestService, videoSourceLengthProblem } from '@antseed/api-adapter';
 import {
   BaseProvider,
@@ -11,8 +11,9 @@ import {
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
   parseMaxVideoDownloads,
+  VideoFile,
+  retrieveVideo,
   videoDownloadError,
-  videoDownloadSignal,
 } from '@antseed/provider-core';
 
 export const VENICE_DEFAULT_BASE_URL = 'https://api.venice.ai';
@@ -554,50 +555,33 @@ const plugin: AntseedProviderPlugin = {
         const { videoRoute, service } = route(request);
         if (videoRoute?.action !== 'retrieve') return handleRequest(request);
         if (!service || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or queue_id');
-        if (request.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || !callbacks.signal) {
-          return error(request, 400, 'unsupported_video_download', 'A streaming video download is required');
-        }
-
-        const download = videoDownloadSignal(callbacks.signal);
-        let streaming = false;
-        try {
+        const queueId = videoRoute.resourceId;
+        return retrieveVideo(request, callbacks, streamUpstream, 'Venice', async (signal) => {
           const upstream = await fetch(`${baseUrl}/api/v1/video/retrieve`, {
             method: 'POST',
             headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', 'accept-encoding': 'identity' },
-            body: retrieveBody(service, videoRoute.resourceId, parseJsonObject(request.body)?.delete_media_on_completion),
+            body: retrieveBody(service, queueId, parseJsonObject(request.body)?.delete_media_on_completion),
             redirect: 'error',
-            signal: download.signal,
+            signal,
           });
           const contentType = upstream.headers.get('content-type')?.split(';')[0]?.trim();
-          if (upstream.status === 200 && contentType === 'video/mp4') {
-            streaming = true;
-            return await streamUpstream(request, upstream, callbacks, download);
-          }
+          if (upstream.status === 200 && contentType === 'video/mp4') return new VideoFile(upstream);
           const body = Buffer.from(await upstream.arrayBuffer());
           if (body.length > MAX_STATUS_BYTES || contentType !== 'application/json') {
             return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
           }
           const downloadUrl = upstream.status === 200 && parseJsonObject(body)?.status === 'COMPLETED'
-            ? takeDownloadUrl(videoRoute.resourceId)
+            ? takeDownloadUrl(queueId)
             : undefined;
-          if (downloadUrl) {
-            const file = await fetch(downloadUrl, { headers: { 'accept-encoding': 'identity' }, redirect: 'error', signal: download.signal });
-            streaming = true;
-            return await streamUpstream(request, file, callbacks, download);
-          }
+          if (downloadUrl) return new VideoFile(await fetch(downloadUrl, { headers: { 'accept-encoding': 'identity' }, redirect: 'error', signal }));
           const failed = terminalRetrieveFailure(upstream.status, body);
           if (failed) {
             // A refusal reason can describe the buyer's prompt or media.
-            console.warn(`[venice-video] job ${videoRoute.resourceId} failed${isContentFreeLogging() ? '' : `: ${failed}`}`);
+            console.warn(`[venice-video] job ${queueId} failed${isContentFreeLogging() ? '' : `: ${failed}`}`);
             return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }, body: Buffer.from(JSON.stringify({ status: 'FAILED', error: failed })) };
           }
           return { requestId: request.requestId, statusCode: upstream.status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' }, body };
-        } catch (cause) {
-          if (streaming) throw cause;
-          return error(request, download.signal.aborted ? 504 : 502, 'video_download_failed', 'Could not retrieve video from Venice');
-        } finally {
-          download.done();
-        }
+        });
       },
     };
   },

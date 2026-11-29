@@ -90,8 +90,10 @@ const SEEDANCE_REFERENCE_FIELDS = {
 } as const;
 const SEEDANCE_REFERENCE_NAMES = Object.values(SEEDANCE_REFERENCE_FIELDS).flat();
 
-const COMMON_PARAMETERS = ['aspect_ratio', 'audio', 'duration', 'end_image_url', 'generate_audio', 'image_url', 'prompt', 'resolution', 'start_image_url'];
-const SEEDANCE_PARAMETERS = [...COMMON_PARAMETERS, ...SEEDANCE_REFERENCE_NAMES, 'bitrate_mode', 'codec', 'output_format'];
+const COMMON_PARAMETERS = [
+  'aspect_ratio', 'audio', 'bitrate_mode', 'codec', 'duration', 'end_image_url', 'generate_audio', 'image_url', 'output_format', 'prompt', 'resolution', 'start_image_url',
+];
+const SEEDANCE_PARAMETERS = [...COMMON_PARAMETERS, ...SEEDANCE_REFERENCE_NAMES];
 
 /** Request fields the seller translates for a model, announced to buyers unless the seller configured its own list. */
 export function supportedParameters(model: RunwareVideoModel): string[] {
@@ -124,6 +126,14 @@ function stringList(input: Record<string, unknown>, fields: readonly string[]): 
     if (urls.length > 0) return urls;
   }
   return [];
+}
+
+/**
+ * Whether a list field holds only non-empty strings. Billing counts a reference video in any non-empty list, so an
+ * entry that would be dropped here instead of sent would charge for input the upstream never gets.
+ */
+function isUrlList(value: unknown): boolean {
+  return Array.isArray(value) && value.every(url => typeof url === 'string' && url.length > 0);
 }
 
 /** Seedance's reference images, videos and audio, read once for both the checks and the task. */
@@ -225,6 +235,7 @@ function klingElementProblem(elements: KlingElement[], hasFrame: boolean): strin
     const hasVideo = typeof element.video_url === 'string' && element.video_url.length > 0;
     const hasImage = typeof element.frontal_image_url === 'string' && element.frontal_image_url.length > 0;
     if (hasVideo === hasImage) return 'each element needs either frontal_image_url or video_url';
+    if (present(element.reference_image_urls) && !isUrlList(element.reference_image_urls)) return 'an element\'s reference_image_urls must be a list of URLs';
     if (hasVideo) videos += 1;
   }
   return videos > 1 ? 'only one element can have a video' : null;
@@ -254,6 +265,10 @@ function seedanceProblem(model: RunwareVideoModel, input: Record<string, unknown
   if (max && references.images.length > max.images) return `at most ${max.images} reference images are supported`;
   if (max && references.videos.length > max.videos) return `at most ${max.videos} reference videos are supported`;
   if (max && references.audios.length > max.audios) return `at most ${max.audios} reference audio files are supported`;
+  if (present(input.seed)) {
+    if (!model.seedance25) return 'seed is not supported by this service';
+    if (!Number.isSafeInteger(input.seed) || (input.seed as number) < 0) return 'seed must be a non-negative whole number';
+  }
   if (!TASKS.has(taskOf(input))) return 'task must be reference, auto, editing or extension';
   if (input.draft === true) {
     if (!model.seedance25) return 'draft is not supported by this service';
@@ -288,6 +303,8 @@ export function runwareRequestProblem(model: RunwareVideoModel, input: Record<st
   if (present(input.codec) && !['auto', 'H264', 'h264'].includes(String(input.codec))) return 'codec must be auto or H264';
   if (present(input.bitrate_mode) && !['standard', 'high'].includes(String(input.bitrate_mode))) return 'bitrate_mode must be standard or high';
 
+  const malformed = SEEDANCE_REFERENCE_NAMES.find(field => present(input[field]) && !isUrlList(input[field]));
+  if (malformed) return `${malformed} must be a list of URLs`;
   if (!mediaInputs(input).every(forwardableMedia)) return 'send media as public https URLs or inline data: URLs';
   const hasFrame = Boolean(firstString(input, FIRST_FRAME_FIELDS));
   if (firstString(input, LAST_FRAME_FIELDS) && !hasFrame) return 'end_image_url needs a start image (start_image_url or image_url)';
@@ -309,6 +326,7 @@ function klingTask(model: RunwareVideoModel, input: Record<string, unknown>): Re
   const size = frameImages.length === 0 ? sizeOf(model, resolutionOf(input, model), aspectRatioOf(input)) : undefined;
   const elements = klingElements(input).map((element, index) => {
     const id = `element_${index + 1}`;
+    // An element's video adds nothing to Runware's price (measured: a 3 s create with one cost the plain per-second rate).
     if (typeof element.video_url === 'string' && element.video_url) return { id, description: `Element ${index + 1}`, videos: [element.video_url] };
     const images = videoUrlList(element.reference_image_urls);
     return { id, description: `Element ${index + 1}`, frontalImage: element.frontal_image_url, ...(images.length > 0 ? { images } : {}) };
@@ -353,6 +371,7 @@ function seedanceTask(model: RunwareVideoModel, input: Record<string, unknown>):
     ...(frameImages.length > 0 ? { frameImages } : {}),
     ...(images.length > 0 ? { referenceImages: images } : {}),
     ...(sourceTask ? { video: videos[0] } : videos.length > 0 ? { referenceVideos: videos } : {}),
+    // Reference audio adds nothing to Runware's price (measured), unlike reference videos, which are billed on their seconds.
     ...(audios.length > 0 ? { referenceAudios: audios } : {}),
   };
   const settings = {
@@ -365,7 +384,7 @@ function seedanceTask(model: RunwareVideoModel, input: Record<string, unknown>):
     // An edit follows its source's length, which Runware takes only as `auto`; the buyer's `duration` was checked against it.
     duration: sourceTask === 'edit' ? 'auto' : durationSeconds(input.duration),
     ...(size ? { width: size[0], height: size[1] } : { resolution }),
-    ...(model.seedance25 && typeof input.seed === 'number' ? { seed: input.seed } : {}),
+    ...(typeof input.seed === 'number' ? { seed: input.seed } : {}),
     ...(Object.keys(inputs).length > 0 ? { inputs } : {}),
     ...(Object.keys(settings).length > 0 ? { settings } : {}),
   };

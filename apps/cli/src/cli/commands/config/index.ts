@@ -11,7 +11,7 @@ import type {
   SellerServiceConfig,
   TokenPricingUsdPerMillion,
 } from '../../../config/types.js';
-import { assertNoNewCachedPriceProblems, assertValidConfig } from '../../../config/validation.js';
+import { assertNoNewSellerPriceProblems, assertValidConfig } from '../../../config/validation.js';
 import {
   parseServiceCapabilitiesInput,
   parseServiceUnitBillingModelsInput,
@@ -146,7 +146,7 @@ export function registerConfigCommand(program: Command): void {
         providerCfg.services[serviceId] = service;
         providers[providerName] = providerCfg;
         assertValidConfig(config);
-        assertNoNewCachedPriceProblems(before, providers);
+        assertNoNewSellerPriceProblems(before, providers);
         await saveConfig(globalOpts.config, config);
         console.log(chalk.green(`Added service ${providerName}/${serviceId}`));
       } catch (err) {
@@ -230,7 +230,7 @@ export function registerConfigCommand(program: Command): void {
         const before = structuredClone(config.seller.providers);
         config.seller.providers[name] = providerEntry;
         assertValidConfig(config);
-        assertNoNewCachedPriceProblems(before, config.seller.providers);
+        assertNoNewSellerPriceProblems(before, config.seller.providers);
         await saveConfig(globalOpts.config, config);
         console.log(chalk.green(`Added provider "${name}" (plugin: ${pluginName})`));
         console.log(chalk.dim(`Next: antseed config seller add-service ${name} <serviceId> --input <usd> --output <usd>`));
@@ -595,6 +595,6 @@ export function setValidatedConfigValue(raw: Record<string, unknown>, key: strin
   const before = structuredClone((effective as unknown as AntseedConfig).seller.providers);
   setConfigPath(effective, parts, key, value);
   assertValidConfig(effective as unknown as AntseedConfig);
-  assertNoNewCachedPriceProblems(before, (effective as unknown as AntseedConfig).seller.providers);
+  assertNoNewSellerPriceProblems(before, (effective as unknown as AntseedConfig).seller.providers);
   setConfigPath(raw, parts, key, value);
 }

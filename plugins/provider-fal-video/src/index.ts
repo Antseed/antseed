@@ -1,5 +1,5 @@
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, ServiceHealthStatus, UpstreamAccountStatus, VideoInputKind } from '@antseed/node';
-import { VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, validateServiceCapabilityFields } from '@antseed/node';
+import { validateServiceCapabilityFields } from '@antseed/node';
 import { audioSourceLengthProblem, nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem, requestService, videoSourceLengthProblem } from '@antseed/api-adapter';
 import {
   FAL_PLATFORM_URL,
@@ -17,8 +17,9 @@ import {
   readFalAccount,
   readFalModelStatuses,
   readVideoJson as readJson,
+  VideoFile,
+  retrieveVideo,
   videoDownloadError as error,
-  videoDownloadSignal,
   videoJsonResponse as json,
   videoSubmitTimeoutMs,
   videoProviderBaseUrl,
@@ -536,15 +537,9 @@ const plugin: AntseedProviderPlugin = {
         const { videoRoute, service } = route(request);
         if (videoRoute?.action !== 'retrieve') return handleRequest(request);
         if (!service || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or request_id');
-        if (request.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || !callbacks.signal) {
-          return error(request, 400, 'unsupported_video_download', 'A streaming video download is required');
-        }
-
-        const download = videoDownloadSignal(callbacks.signal);
         const requestUrl = `${baseUrl}/${falAppId(endpointOf(service))}/requests/${videoRoute.resourceId}`;
-        const get = (target: string) => fetch(target, { headers: { authorization }, redirect: 'error', signal: download.signal });
-        let streaming = false;
-        try {
+        return retrieveVideo(request, callbacks, streamUpstream, 'fal', async (signal) => {
+          const get = (target: string) => fetch(target, { headers: { authorization }, redirect: 'error', signal });
           const statusResponse = await get(`${requestUrl}/status`);
           const status = await readJson(statusResponse);
           if (statusResponse.status === 404) return error(request, 404, 'resource_not_found', 'Video job not found');
@@ -578,15 +573,8 @@ const plugin: AntseedProviderPlugin = {
             return error(request, 502, 'video_download_unavailable', 'fal result has no video');
           }
           // fal media URLs are public; never send the seller key to them.
-          const file = await fetch(video.url, { headers: { 'accept-encoding': 'identity' }, signal: download.signal });
-          streaming = true;
-          return await streamUpstream(request, file, callbacks, download);
-        } catch (cause) {
-          if (streaming) throw cause;
-          return error(request, download.signal.aborted ? 504 : 502, 'video_download_failed', 'Could not retrieve video from fal');
-        } finally {
-          download.done();
-        }
+          return new VideoFile(await fetch(video.url, { headers: { 'accept-encoding': 'identity' }, signal }));
+        });
       },
     };
   },

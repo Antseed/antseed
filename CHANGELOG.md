@@ -17,7 +17,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- `antseed seller setup` asks again until each service of a plugin that needs unit pricing (`fal-video`, `fal-image`, `venice-video`, `alibaba-video`, `runware-video`) has pricing for that plugin's protocol, instead of saving a config the seller then refuses to start with.
+- `antseed seller setup` asks again until each service of a plugin that needs unit pricing (`fal-video`, `fal-image`, `venice-video`, `alibaba-video`, `runware-video`) has pricing for that plugin's protocol, and `antseed config seller add-service`, `add-provider` and `config set` refuse a change that leaves such a service without it, instead of saving a config the seller then refuses to start with.
 
 ## 2026-11-28 — CLI 0.1.267, Node 0.2.196, Desktop 0.2.101
 

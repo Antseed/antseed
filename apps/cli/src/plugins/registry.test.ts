@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { TRUSTED_PLUGINS, TRUSTED_PROVIDER_PLUGINS, TRUSTED_ROUTER_PLUGINS, TRUSTED_VERIFIER_PLUGINS, requiredUnitBillingProtocol, resolvePluginPackage } from './registry.js'
 
 test('trusted plugin registry keeps typed lists and verifier invariants', () => {
@@ -27,4 +30,25 @@ test('requiredUnitBillingProtocol names the pricing a unit-priced provider needs
   assert.equal(requiredUnitBillingProtocol('fal-image'), 'openai-images')
   assert.equal(requiredUnitBillingProtocol('openai'), undefined)
   assert.equal(requiredUnitBillingProtocol('@someone/other-plugin'), undefined)
+})
+
+test('the registry asks for the unit-pricing protocol each plugin requires, for every plugin that requires one', () => {
+  // The plugins are not CLI dependencies, so read what each passes to parseRequiredUnitPricing from its source.
+  const pluginsDir = fileURLToPath(new URL('../../../../plugins/', import.meta.url))
+  const required = new Map<string, string>()
+  for (const dir of readdirSync(pluginsDir)) {
+    const srcDir = join(pluginsDir, dir, 'src')
+    if (!existsSync(srcDir)) continue
+    const source = readdirSync(srcDir)
+      .filter((file) => file.endsWith('.ts') && !file.endsWith('.test.ts'))
+      .map((file) => readFileSync(join(srcDir, file), 'utf8'))
+      .join('\n')
+    if (!/parseRequiredUnitPricing\([^)]*,\s*PROTOCOL\)/.test(source)) continue
+    const protocol = /const PROTOCOL(?::\s*\w+)?\s*=\s*'([a-z0-9-]+)'/.exec(source)?.[1]
+    assert.ok(protocol, `${dir} names its PROTOCOL`)
+    required.set(`@antseed/${dir}`, protocol)
+  }
+  assert.ok(required.size >= 5)
+  const registered = new Map(TRUSTED_PROVIDER_PLUGINS.filter((plugin) => plugin.unitBillingProtocol).map((plugin) => [plugin.package, plugin.unitBillingProtocol]))
+  assert.deepEqual(registered, required)
 })

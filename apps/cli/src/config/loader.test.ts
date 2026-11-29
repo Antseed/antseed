@@ -10,6 +10,7 @@ import {
   DEFAULT_BUYER_REQUEST_TIMEOUT_MS,
 } from './defaults.js';
 import { configFromObject, loadConfig, saveConfig } from './loader.js';
+import type { SellerProviderConfig } from './types.js';
 import { createDefaultConfig } from './defaults.js';
 import { deriveDisplayNameFromPeerId, shouldDeriveDisplayName } from './identity-display-name.js';
 
@@ -1431,7 +1432,7 @@ test('loadConfig reads seller buyerLimits and rejects non-positive ones', async 
 });
 
 test('sellerCachedPriceProblems names each price buyers would skip, and an edit is refused only for one it adds', async () => {
-  const { assertNoNewCachedPriceProblems, sellerCachedPriceProblems } = await import('./validation.js');
+  const { assertNoNewSellerPriceProblems, sellerCachedPriceProblems } = await import('./validation.js');
   const providers = {
     openai: {
       plugin: 'openai',
@@ -1447,8 +1448,29 @@ test('sellerCachedPriceProblems names each price buyers would skip, and an edit 
   assert.equal(problems.length, 2);
   assert.match(problems[0]!, /^openai default prices: cached-input price \$3 per 1M tokens is above the input price \$1\. Buyers skip/);
   assert.match(problems[1]!, /^openai\/cheap: cached-input price \$50000/);
-  assert.doesNotThrow(() => assertNoNewCachedPriceProblems(providers, structuredClone(providers)));
+  assert.doesNotThrow(() => assertNoNewSellerPriceProblems(providers, structuredClone(providers)));
   const edited = structuredClone(providers);
   edited.openai.services.fine.pricing.inputUsdPerMillion = 0.5;
-  assert.throws(() => assertNoNewCachedPriceProblems(providers, edited), /openai\/fine: cached-input price \$1 per 1M tokens is above the input price \$0\.5/);
+  assert.throws(() => assertNoNewSellerPriceProblems(providers, edited), /openai\/fine: cached-input price \$1 per 1M tokens is above the input price \$0\.5/);
+});
+
+test('an edit is refused when it leaves a service of a unit-priced plugin without pricing for its protocol', async () => {
+  const { assertNoNewSellerPriceProblems, sellerUnitPricingProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const providers: Record<string, SellerProviderConfig> = {
+    runware: { plugin: 'runware-video', services: { seedance: { unitBillingModels: { 'fal-video': perSecond } } } },
+    alibaba: { plugin: '@antseed/provider-alibaba-video', services: {} },
+    openai: { plugin: 'openai', services: { chat: {} } },
+  };
+  assert.deepEqual(sellerUnitPricingProblems(providers), []);
+  const edited = structuredClone(providers);
+  edited.runware!.services.kling = { unitBillingModels: { 'venice-video': perSecond } };
+  edited.alibaba!.services.wan = {};
+  assert.deepEqual(sellerUnitPricingProblems(edited), [
+    'runware/kling: the runware-video plugin needs unit pricing for the fal-video protocol (--unit-billing-models), or the seller refuses to start',
+    'alibaba/wan: the @antseed/provider-alibaba-video plugin needs unit pricing for the fal-video protocol (--unit-billing-models), or the seller refuses to start',
+  ]);
+  assert.throws(() => assertNoNewSellerPriceProblems(providers, edited), /runware\/kling/);
+  // A problem saved earlier never blocks another edit.
+  assert.doesNotThrow(() => assertNoNewSellerPriceProblems(edited, structuredClone(edited)));
 });
