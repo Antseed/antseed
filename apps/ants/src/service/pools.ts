@@ -8,7 +8,7 @@ import { toJson } from './json.js';
 import { explorerSellers, type ExplorerSellers } from './explorer.js';
 import { mergePools, sortPools } from './pool-merge.js';
 import { IndexerError, type IndexedPoolEpoch, type IndexedPools, type IndexedVerifications } from './indexer.js';
-import { stakeEligibility } from './stake-eligibility.js';
+import { displayStakeEligibility } from './stake-eligibility.js';
 import { displayData, type DisplayData } from './display-snapshot.js';
 import { liveWalletPositions } from './indexed-wallet.js';
 import type { LivePositions } from './position-feed.js';
@@ -199,7 +199,7 @@ async function describePools(ctx: AntsContext, agents: Array<[number, string | n
   const firstReads = agents.map(([agentId]) => ({
     weight: first.add(poolsAddress, POOLS_IFACE, 'poolWeightAtEpoch', [agentId, epoch]),
   }));
-  const [eligibility] = await Promise.all([stakeEligibility(ctx, agents.map(([agentId]) => agentId)), first.run(ctx)]);
+  const [eligibility] = await Promise.all([displayStakeEligibility(ctx, agents.map(([agentId]) => agentId)), first.run(ctx)]);
   const resolved = agents.map(([agentId], index) => {
     const read = firstReads[index]!;
     const registration = eligibility.get(agentId)!;
@@ -430,7 +430,7 @@ function setVolumeStatus(view: PoolView, indexedEpoch: number, currentEpoch: num
 }
 
 async function verifyStakeability(ctx: AntsContext, views: PoolView[]): Promise<void> {
-  const eligibility = await stakeEligibility(ctx, views.map(view => view.agentId));
+  const eligibility = await displayStakeEligibility(ctx, views.map(view => view.agentId));
   for (const view of views) view.stakeable = eligibility.get(view.agentId)!.stakeable;
 }
 

@@ -211,7 +211,8 @@ export class AntsContext {
   provider(): AbstractProvider {
     if (this.injectedProvider) return this.injectedProvider;
     if (!this.sharedProvider) {
-      this.sharedProvider = new RotatingJsonRpcProvider(this.rpcOrder ?? [this.chain.rpcUrl, ...(this.chain.fallbackRpcUrls ?? [])], this.chain.evmChainId);
+      this.sharedProvider = new RotatingJsonRpcProvider(this.rpcOrder ?? [this.chain.rpcUrl, ...(this.chain.fallbackRpcUrls ?? [])], this.chain.evmChainId,
+        { multicall: MULTICALL3_CHAINS.has(this.chain.evmChainId) ? MULTICALL3_ADDRESS : undefined });
     }
     return this.sharedProvider;
   }
@@ -435,6 +436,9 @@ export class AntsContext {
   }
 }
 
+/** Canonical Multicall3, deployed at the same address on Base and Base Sepolia (local chains may lack it). */
+const MULTICALL3_ADDRESS = '0xcA11bde05977b3631167028862bE2a173976CA11';
+const MULTICALL3_CHAINS = new Set([8453, 84532]);
 const RPC_PROBE_TIMEOUT_MS = 4_000;
 const RPC_PROBE_CALLS = 8;
 /** Multicall3 `getBlockNumber()`: a cheap `eth_call`, which is what gateways actually meter (Tenderly lets `eth_blockNumber` through and throttles `eth_call`). */

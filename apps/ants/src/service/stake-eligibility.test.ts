@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ZeroAddress } from 'ethers';
 import { multicallRead } from '@antseed/node/payments';
 import type { AntsContext } from './context.js';
-import { stakeEligibility } from './stake-eligibility.js';
+import { displayStakeEligibility, stakeEligibility } from './stake-eligibility.js';
+import { AntscanIndexer } from './indexer.js';
 
 vi.mock('@antseed/node/payments', async original => ({ ...await original<object>(), multicallRead: vi.fn() }));
 
@@ -96,5 +97,29 @@ describe('contract-aligned staking eligibility', () => {
     expect(provider.getBlockNumber).not.toHaveBeenCalled();
     vi.mocked(multicallRead).mockRejectedValueOnce(new Error('RPC unavailable'));
     await expect(stakeEligibility(ctx, [59096])).rejects.toThrow('RPC unavailable');
+  });
+});
+
+describe('stake eligibility for display', () => {
+  const withIndexer = (read: () => Promise<unknown>) => ({ ...makeCtx(), indexer: () => ({ stakeEligibility: read }) }) as unknown as AntsContext;
+
+  it('takes Antscan agents as read and reads only the uncovered ones on chain', async () => {
+    const indexed = { blockNumber: 9, agents: new Map([[7, { owner: '0xaa', stakeable: false }]]) };
+    const result = await displayStakeEligibility(withIndexer(async () => indexed), [7, 59096]);
+    expect(Object.fromEntries(result)).toEqual({ 7: { owner: '0xaa', stakeable: false }, 59096: { owner, stakeable: true } });
+    expect(vi.mocked(multicallRead).mock.calls.find(call => call[1][0]!.method === 'ownerOf')![1].map(request => request.args)).toEqual([[59096]]);
+  });
+
+  it('reads every agent on chain when Antscan is unavailable', async () => {
+    const result = await displayStakeEligibility(withIndexer(async () => { throw new Error('down'); }), [59096]);
+    expect(result.get(59096)).toEqual({ owner, stakeable: true });
+  });
+
+  it('parses Antscan agents and skips malformed rows', async () => {
+    const body = { blockNumber: '42', agents: [{ agentId: '7', owner: '0xAA', stakeable: true }, { agentId: '0', stakeable: true }, { agentId: '8', owner: null }] };
+    const indexer = new AntscanIndexer('https://scan', async () => new Response(JSON.stringify(body)));
+    const read = await indexer.stakeEligibility();
+    expect(read.blockNumber).toBe(42);
+    expect(Object.fromEntries(read.agents)).toEqual({ 7: { owner: '0xaa', stakeable: true } });
   });
 });

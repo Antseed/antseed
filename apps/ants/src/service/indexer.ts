@@ -133,8 +133,12 @@ export interface IndexedVerificationProvider { agentId: number; sameCount: numbe
 /** Every provider's model-verification verdicts, keyed by agent id; `baseUrl` is the explorer they link to. */
 export interface IndexedVerifications { baseUrl: string; providers: Map<number, IndexedVerificationProvider>; }
 
+/** Whether the pools contract accepts stake for each agent, as Antscan last read it at `blockNumber`. */
+export interface IndexedStakeEligibility { blockNumber: number; agents: Map<number, { owner: string | null; stakeable: boolean }>; }
+
 export interface Indexer {
   verifications?(): Promise<IndexedVerifications>;
+  stakeEligibility?(): Promise<IndexedStakeEligibility>;
   rewardPositions?(owner: string, outstanding?: boolean): Promise<RewardPositions>;
   displaySnapshot?(epoch: number): Promise<DisplaySnapshot>;
   invalidate?(): void;
@@ -434,6 +438,18 @@ export class AntscanIndexer implements Indexer {
   async stakingEpochs(limit = 8): Promise<IndexedStakingEpoch[]> {
     const raw = await this.get<Record<string, unknown>[]>(`/api/staking/epochs?limit=${limit}`);
     return (raw ?? []).map((row) => toStakingEpoch(row)!);
+  }
+
+  async stakeEligibility(): Promise<IndexedStakeEligibility> {
+    const raw = await this.get<{ blockNumber?: unknown; agents?: unknown }>('/api/staking/eligibility');
+    if (!Array.isArray(raw.agents)) throw new SyntaxError('Explorer stake eligibility response has no agents.');
+    const agents = new Map<number, { owner: string | null; stakeable: boolean }>();
+    for (const row of raw.agents as Array<Record<string, unknown>>) {
+      const agentId = num(row['agentId']);
+      if (!Number.isSafeInteger(agentId) || agentId <= 0 || typeof row['stakeable'] !== 'boolean') continue;
+      agents.set(agentId, { owner: lower(row['owner']), stakeable: row['stakeable'] });
+    }
+    return { blockNumber: num(raw.blockNumber), agents };
   }
 
   async sellerEpochs(epochs = 3): Promise<Map<string, IndexedSellerEpoch[]>> {

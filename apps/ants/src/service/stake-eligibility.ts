@@ -42,6 +42,24 @@ export async function stakeEligibility(ctx: AntsContext, agentIds: number[]): Pr
   return result;
 }
 
+/**
+ * Eligibility for display: Antscan's network-wide read where it covers an agent, the chain for the
+ * rest (or for all of them when Antscan is unavailable). Transactions keep `stakeEligibility`,
+ * which always reads the chain.
+ */
+export async function displayStakeEligibility(ctx: AntsContext, agentIds: number[]): Promise<Map<number, StakeEligibility>> {
+  const indexed = await ctx.indexer()?.stakeEligibility?.().catch(() => null);
+  const result = new Map<number, StakeEligibility>();
+  const missing: number[] = [];
+  for (const agentId of new Set(agentIds)) {
+    const entry = indexed?.agents.get(agentId);
+    if (entry) result.set(agentId, entry);
+    else missing.push(agentId);
+  }
+  for (const [agentId, eligibility] of await stakeEligibility(ctx, missing)) result.set(agentId, eligibility);
+  return result;
+}
+
 async function readEligibility(ctx: AntsContext, ids: number[]): Promise<Map<number, StakeEligibility>> {
   if (ids.length === 0) return new Map();
   const pools = ctx.requirePools();
