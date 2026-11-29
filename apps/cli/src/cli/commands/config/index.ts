@@ -592,8 +592,7 @@ async function setRoleScopedValue(
  */
 /** Saves one validated config value (only this key changes in the file) and reports it, with any warnings about it. */
 async function saveConfigValue(configPath: string, key: string, value: string): Promise<void> {
-  let warnings: string[] = [];
-  await patchValidatedConfig(configPath, (raw) => { warnings = setValidatedConfigValue(raw, key, value); });
+  const warnings = await patchValidatedConfig(configPath, (raw) => setValidatedConfigValue(raw, key, value));
   console.log(chalk.green(`Set ${key} = ${value}`));
   for (const warning of warnings) console.warn(chalk.yellow(warning));
 }

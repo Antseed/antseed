@@ -1275,6 +1275,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           defaultOutputUsdPerMillion: primaryProvider.pricing.defaults.outputUsdPerMillion,
           // The providers this seller starts with (`--provider`, or all configured), models turned off or not.
           selectedProviders: providerSelection.selected,
+          // Without --provider, the next start takes every configured provider, those added since included.
+          providersChosen: typeof options.provider === 'string' && options.provider.trim().length > 0,
           providerPricing: Object.fromEntries(registeredProviders.map((provider, index) => {
             const providerName = selectedProviderNames[index]!
             return [providerName, {

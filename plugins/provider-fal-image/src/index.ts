@@ -15,7 +15,9 @@ import {
   parseServiceCapabilitiesJson,
   MAX_CONCURRENCY_CONFIG_FIELD,
   parseMaxConcurrency,
+  parseMinBalanceUsd,
   parseRequiredUnitPricing,
+  readBounded,
   readFalAccount,
   readFalModelStatuses,
 } from '@antseed/provider-core';
@@ -137,35 +139,6 @@ export function falImageInput(fields: Record<string, unknown>, schema: FalImageS
 function resultImages(result: Record<string, unknown> | null): Array<{ url: string; content_type?: string }> {
   const images = Array.isArray(result?.images) ? result.images : result?.image ? [result.image] : [];
   return images.filter((image): image is { url: string; content_type?: string } => typeof (image as { url?: unknown })?.url === 'string');
-}
-
-/**
- * A response's body, or null once it passes `maxBytes`: the body is read in
- * chunks and the read cancelled at the limit, whatever Content-Length says.
- */
-export async function readBounded(response: Response, maxBytes: number): Promise<Buffer | null> {
-  const length = Number(response.headers.get('content-length'));
-  if (!response.body || (Number.isFinite(length) && length > maxBytes)) {
-    await response.body?.cancel();
-    return response.body ? null : Buffer.alloc(0);
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) return Buffer.concat(chunks, total);
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        return null;
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
 }
 
 /**
@@ -304,8 +277,7 @@ const plugin: AntseedProviderPlugin = {
     }
 
     const maxConcurrency = parseMaxConcurrency(config);
-    const minBalanceUsd = Number(config['FAL_IMAGE_MIN_BALANCE_USD'] ?? 0);
-    if (!Number.isFinite(minBalanceUsd) || minBalanceUsd < 0) throw new Error('FAL_IMAGE_MIN_BALANCE_USD must be a non-negative number');
+    const minBalanceUsd = parseMinBalanceUsd(config, 'FAL_IMAGE_MIN_BALANCE_USD');
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Key ${apiKey}`;
 

@@ -90,6 +90,14 @@ describe('fetchVideoFile', () => {
     vi.unstubAllGlobals();
   });
 
+  it('follows only the statuses fetch treats as redirects', async () => {
+    const fetchMock = vi.fn(async () => new Response(null, { status: 300, headers: { location: 'https://cdn.example/other.mp4' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect((await fetchVideoFile('https://cdn.example/v.mp4', signal(), { followHttpsRedirects: true })).status).toBe(300);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
+  });
+
   it.each([
     ['plain http', ['http://cdn.example/v.mp4']],
     ['a URL with credentials', ['https://user:pw@cdn.example/v.mp4']],

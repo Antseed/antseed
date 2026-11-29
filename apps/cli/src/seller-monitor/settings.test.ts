@@ -218,6 +218,22 @@ test('a model stays on among the providers the seller starts, and models turned 
   await updateSellerSettings(configPath, dir, { pricing: [{ provider: 'b', service: 'two', enabled: true }, { provider: 'a', service: 'one', enabled: false }] })
 })
 
+test('after a start without --provider, a provider added since is checked too, since the next start takes it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'seller-settings-'))
+  const configPath = join(dir, 'config.json')
+  const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
+  writeFileSync(configPath, JSON.stringify({ seller: { providers: {
+    a: { plugin: 'openai', services: { one: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+    runware: { plugin: 'runware-video', services: { seedance: { unitBillingModels: { 'fal-video': perSecond } }, kling: { enabled: false } } },
+  } } }))
+  // The seller started every provider configured then (only a); runware was added while it ran.
+  writeFileSync(join(dir, 'daemon.state.json'), JSON.stringify({ updatedAt: Date.now(), selectedProviders: ['a'], providersChosen: false, providerPricing: { a: {} } }))
+  await assert.rejects(updateSellerSettings(configPath, dir, { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }), /runware\/kling needs unit pricing/)
+  // With --provider a, runware is not started, so it can't stop the seller.
+  writeFileSync(join(dir, 'daemon.state.json'), JSON.stringify({ updatedAt: Date.now(), selectedProviders: ['a'], providersChosen: true, providerPricing: { a: {} } }))
+  await updateSellerSettings(configPath, dir, { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] })
+})
+
 test('removing a model takes it out of the backup upstreams that list it', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'seller-settings-'))
   const configPath = join(dir, 'config.json')

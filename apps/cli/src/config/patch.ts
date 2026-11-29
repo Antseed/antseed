@@ -117,20 +117,22 @@ export async function configWritable(configPath: string): Promise<{ writable: bo
  * and the result validated exactly as the node loads it (400 with the reason).
  * A file that is already invalid is refused (409 `config_invalid`).
  */
-export async function patchValidatedConfig(configPath: string, mutate: (raw: JsonObject) => void): Promise<void> {
+export async function patchValidatedConfig<T = void>(configPath: string, mutate: (raw: JsonObject) => T): Promise<T> {
   const access = await configWritable(configPath)
   if (!access.writable) throw new ConsoleError(409, 'config_read_only', access.reason!)
+  let result!: T
   await patchConfigFile(configPath, (raw) => {
     try {
       configFromObject(structuredClone(raw))
     } catch (error) {
       throw new ConsoleError(409, 'config_invalid', `The config file is not valid (${(error as Error).message}); fix it before changing settings here`)
     }
-    mutate(raw)
+    result = mutate(raw)
     try {
       configFromObject(structuredClone(raw))
     } catch (error) {
       throw new ConsoleError(400, 'invalid_request', (error as Error).message.replace(/^Invalid config:\s*(- )?/i, '').replace(/\n- /g, '; '))
     }
   }, { backup: true })
+  return result
 }

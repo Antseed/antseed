@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider, ProviderStreamCallbacks, SerializedHttpRequest } from '@antseed/node';
 import { CREATE_BUDGET_MS, createSubmitTimeoutMs, JOB_DEADLINE_MS, jobRequestId } from './api.js';
@@ -504,10 +507,18 @@ describe('create', () => {
     expect(createSubmitTimeoutMs(1_000)).toBe(61_000);
   });
 
+  it('passes a rate limit on with its retry hint, so the buyer backs off', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ errors: [{ code: 'tooManyRequests' }] }), { status: 429, headers: { 'retry-after': '7' } })));
+    const response = await provider().handleRequest(create());
+    expect(response.statusCode).toBe(429);
+    expect(response.headers['retry-after']).toBe('7');
+    expect(parse(response.body).error.code).toBe('upstream_rate_limited');
+  });
+
   it.each([
     ['an explicit refusal', () => runware({ data: [], errors: [{ code: 'invalidDuration', message: 'Invalid value for duration.' }] }, 400)],
     ['a rejected key', () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 401)],
-    ['a rate limit', () => runware({ errors: [{ code: 'tooManyRequests', message: 'Slow down.' }] }, 429)],
+    ['a rate limit', () => new Response(JSON.stringify({ errors: [{ code: 'tooManyRequests', message: 'Slow down.' }] }), { status: 429, headers: { 'retry-after': '7' } })],
     ['a connection that never opened', () => { throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }) }); }],
   ])('looks nothing up after %s, a clear no', async (_name, answer) => {
     const fetchMock = vi.fn(async () => answer());
@@ -518,7 +529,7 @@ describe('create', () => {
 
   it.each([
     ['aspect_ratio', { unit: 'video_seconds', priceUsd: 0.05, match: { aspect_ratio: '16:9' } }, [{}, { aspect_ratio: 'auto' }], { aspect_ratio: '16:9' }],
-    ['generate_audio', { unit: 'video_seconds', priceUsd: 0.05, match: { audio: 'true' } }, [{}], { generate_audio: false }],
+    ['generate_audio', { unit: 'video_seconds', priceUsd: 0.05, match: { audio: 'true' } }, [{}, { generate_audio: null }, { audio: 'yes' }], { generate_audio: null, audio: false }],
   ])('refuses a create that leaves out %s when the price depends on it, before payment', (field, surcharge, leftOut, named) => {
     const priced = { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.27, match: { resolution: '720p' } }, surcharge] } };
     const p = provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [SERVICE]: priced, [KLING]: priced }) });
@@ -738,6 +749,18 @@ describe('retrieve', () => {
     expect(parse((await stream(p, retrieve())).body)).toEqual({ status: 'IN_PROGRESS' });
     finish();
     await first;
+  });
+
+  it('remembers a job it reported failed across a restart, in the seller\'s data directory', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    const fetchMock = vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: TASK }] }, 400));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(parse((await stream(provider({ ANTSEED_DATA_DIR: dataDir }), retrieve())).body)).toMatchObject({ status: 'FAILED' });
+    // A new seller process reads the record and never asks Runware about the job again.
+    expect(parse((await stream(provider({ ANTSEED_DATA_DIR: dataDir }), retrieve())).body)).toEqual({ status: 'FAILED', error: 'Runware no longer has this job' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    rmSync(dataDir, { recursive: true, force: true });
   });
 
   it('never delivers a job it reported failed, even when Runware later finds it', async () => {

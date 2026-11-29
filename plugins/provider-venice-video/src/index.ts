@@ -8,6 +8,7 @@ import {
   parseServiceCapabilitiesJson,
   MAX_CONCURRENCY_CONFIG_FIELD,
   parseMaxConcurrency,
+  parseMinBalanceUsd,
   parseRequiredUnitPricing,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
@@ -368,8 +369,7 @@ const plugin: AntseedProviderPlugin = {
     const serviceUnitBillingModels = parseRequiredUnitPricing(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'], services, PROTOCOL);
     const maxConcurrency = parseMaxConcurrency(config);
     const maxDownloads = parseMaxVideoDownloads(config);
-    const minBalanceUsd = Number(config['VENICE_VIDEO_MIN_BALANCE_USD'] ?? 0);
-    if (!Number.isFinite(minBalanceUsd) || minBalanceUsd < 0) throw new Error('VENICE_VIDEO_MIN_BALANCE_USD must be a non-negative number');
+    const minBalanceUsd = parseMinBalanceUsd(config, 'VENICE_VIDEO_MIN_BALANCE_USD');
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const serviceCapabilities: Record<string, ServiceCapabilities> = Object.fromEntries(
       services.map(service => [service, { ...configuredCapabilities?.[service], outputs: ['video'] }]),

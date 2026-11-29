@@ -130,6 +130,13 @@ export function parsePositiveIntegerSetting(config: Record<string, string | unde
   return value;
 }
 
+/** A media plugin's minimum upstream balance in USD under `key`: services stop being advertised at or below it, 0 unless set. */
+export function parseMinBalanceUsd(config: Record<string, string | undefined>, key: string): number {
+  const value = Number(config[key] ?? 0);
+  if (!Number.isFinite(value) || value < 0) throw new Error(`${key} must be a non-negative number`);
+  return value;
+}
+
 /** A media plugin's `ANTSEED_MAX_CONCURRENCY`: how many requests it serves at once, 10 unless set. */
 export function parseMaxConcurrency(config: Record<string, string | undefined>): number {
   return parsePositiveIntegerSetting(config, MAX_CONCURRENCY_CONFIG_FIELD.key, DEFAULT_MAX_CONCURRENCY);

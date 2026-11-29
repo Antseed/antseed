@@ -546,7 +546,9 @@ export async function updateSellerSettings(configPath: string, dataDir: string, 
   const state = await readDaemonState(dataDir)
   const selected = state?.['selectedProviders']
   const pricing = state?.['providerPricing']
-  const started = Array.isArray(selected) ? selected.filter((name): name is string => typeof name === 'string')
+  // A seller started without --provider starts every configured provider next time, so every one counts.
+  const started = state?.['providersChosen'] === false ? null
+    : Array.isArray(selected) ? selected.filter((name): name is string => typeof name === 'string')
     : pricing && typeof pricing === 'object' ? Object.keys(pricing) : null
   await patchSellerConfig(configPath, dataDir, (raw) => { fields = applySellerSettingsPatch(raw, body, started) })
   return { settings: await readSellerSettings(configPath, dataDir), fields }

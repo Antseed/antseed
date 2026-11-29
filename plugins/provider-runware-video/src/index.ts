@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, UpstreamAccountStatus } from '@antseed/node';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, isContentFreeLogging } from '@antseed/node';
 import { headerValue, nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem } from '@antseed/api-adapter';
@@ -8,6 +10,7 @@ import {
   parseServiceCapabilitiesJson,
   MAX_CONCURRENCY_CONFIG_FIELD,
   parseMaxConcurrency,
+  parseMinBalanceUsd,
   parseRequiredUnitPricing,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
@@ -57,6 +60,38 @@ function neverReachedRunware(cause: unknown): boolean {
   return typeof code === 'string' && NOT_CONNECTED_CODES.has(code);
 }
 
+type EndedJobs = Map<string, { acceptedAt: number; reason: string }>;
+const ENDED_JOBS_FILE = 'runware-video-failed-jobs.json';
+
+/** The jobs reported FAILED that are not yet past their deadline, from the seller's data directory. */
+function loadEndedJobs(dataDir: string | undefined): EndedJobs {
+  const jobs: EndedJobs = new Map();
+  if (!dataDir) return jobs;
+  try {
+    const stored = JSON.parse(readFileSync(join(dataDir, ENDED_JOBS_FILE), 'utf8')) as Record<string, { acceptedAt?: unknown; reason?: unknown }>;
+    for (const [taskUUID, job] of Object.entries(stored)) {
+      if (typeof job?.acceptedAt === 'number' && typeof job.reason === 'string' && Date.now() - job.acceptedAt <= JOB_DEADLINE_MS) {
+        jobs.set(taskUUID, { acceptedAt: job.acceptedAt, reason: job.reason });
+      }
+    }
+  } catch {
+    // None saved yet, or an unreadable file: start empty.
+  }
+  return jobs;
+}
+
+function saveEndedJobs(dataDir: string | undefined, jobs: EndedJobs): void {
+  if (!dataDir) return;
+  try {
+    mkdirSync(dataDir, { recursive: true });
+    const file = join(dataDir, ENDED_JOBS_FILE);
+    writeFileSync(`${file}.tmp`, JSON.stringify(Object.fromEntries(jobs)), { mode: 0o600 });
+    renameSync(`${file}.tmp`, file);
+  } catch (err) {
+    console.warn(`[runware-video] Could not save failed jobs: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 const plugin: AntseedProviderPlugin = {
   name: 'runware-video',
   displayName: 'Runware Video',
@@ -90,8 +125,8 @@ const plugin: AntseedProviderPlugin = {
     }
     const serviceUnitBillingModels = parseRequiredUnitPricing(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'], services, PROTOCOL);
     const maxConcurrency = parseMaxConcurrency(config);
-    const minBalanceUsd = Number(config['RUNWARE_VIDEO_MIN_BALANCE_USD'] ?? 0);
-    if (!Number.isFinite(minBalanceUsd) || minBalanceUsd < 0) throw new Error('RUNWARE_VIDEO_MIN_BALANCE_USD must be a non-negative number');
+    const minBalanceUsd = parseMinBalanceUsd(config, 'RUNWARE_VIDEO_MIN_BALANCE_USD');
+    const dataDir = config['ANTSEED_DATA_DIR']?.trim() || undefined;
     const maxDownloads = parseMaxVideoDownloads(config);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Bearer ${apiKey}`;
@@ -161,7 +196,8 @@ const plugin: AntseedProviderPlugin = {
       if (!(typeof body.aspect_ratio === 'string' && body.aspect_ratio !== 'auto') && pricedBy('aspect_ratio')) {
         return { statusCode: 422, code: 'invalid_video_request', message: 'aspect_ratio is required: this service is priced by aspect ratio' };
       }
-      if (body.generate_audio === undefined && body.audio === undefined && pricedBy('audio')) {
+      // Billing reads the first of the two that is set, and only a boolean prices sound on or off.
+      if (typeof (body.generate_audio ?? body.audio) !== 'boolean' && pricedBy('audio')) {
         return { statusCode: 422, code: 'invalid_video_request', message: 'generate_audio is required: this service is priced by audio' };
       }
       const refused = runwareRequestProblem(model, body);
@@ -202,7 +238,12 @@ const plugin: AntseedProviderPlugin = {
         if (rejection?.code === 'insufficientCredits') {
           return error(request, 402, 'upstream_out_of_credit', 'The seller\'s upstream account is out of credit');
         }
-        if (upstream.status >= 400 && upstream.status < 500 && upstream.status !== 401 && upstream.status !== 403 && upstream.status !== 429) {
+        if (upstream.status === 429) {
+          // A rate limit is passed on with its hint, so the buyer backs off; Runware took nothing, so nothing is looked up.
+          const retryAfter = upstream.headers.get('retry-after');
+          return error(request, 429, 'upstream_rate_limited', 'Runware is limiting this seller\'s requests; try again later', retryAfter ? { 'retry-after': retryAfter } : {});
+        }
+        if (upstream.status >= 400 && upstream.status < 500 && upstream.status !== 401 && upstream.status !== 403) {
           return json(request, upstream.status, { error: { code: 'runware_request_rejected', message: runwareErrorReason(rejection) ?? `Runware answered HTTP ${upstream.status}` } });
         }
         // A refusal Runware answers 2xx is still a refusal, with its reason.
@@ -235,13 +276,19 @@ const plugin: AntseedProviderPlugin = {
     const delivering = new Map<string, number>();
     /**
      * Task UUID → a job reported FAILED, its acceptance time and reason. FAILED closes its payment channel, so a later
-     * retrieve answers the same and never delivers a video that could no longer be paid for. Kept past the deadline,
-     * after which every retrieve fails anyway.
+     * retrieve answers the same and never delivers a video that could no longer be paid for. Saved in the seller's data
+     * directory so a restart keeps them, and dropped past the deadline, after which every retrieve fails anyway.
      */
-    const ended = new Map<string, { acceptedAt: number; reason: string }>();
-    const failJob = (request: SerializedHttpRequest, taskUUID: string, acceptedAt: number, reason: string) => {
+    const ended = loadEndedJobs(dataDir);
+    /**
+     * Ends a job: FAILED, unless another retrieve is still delivering its video, whose charge needs the payment channel
+     * that FAILED would close; then the job stays IN_PROGRESS until that retrieve is done.
+     */
+    const endJob = (request: SerializedHttpRequest, taskUUID: string, acceptedAt: number, reason: string, othersDelivering: boolean) => {
+      if (othersDelivering) return json(request, 200, { status: 'IN_PROGRESS' });
       for (const [id, job] of ended) if (Date.now() - job.acceptedAt > JOB_DEADLINE_MS) ended.delete(id);
       ended.set(taskUUID, { acceptedAt, reason });
+      saveEndedJobs(dataDir, ended);
       return json(request, 200, { status: 'FAILED', error: reason });
     };
 
@@ -302,9 +349,8 @@ const plugin: AntseedProviderPlugin = {
             // after which a delivery could not be paid for. A retrieve admitted before the deadline may still be delivering
             // the video, and its charge needs the channel, so the job stays open until that retrieve is done.
             if (Date.now() - acceptedAt > JOB_DEADLINE_MS) {
-              if (othersDelivering(taskUUID)) return json(request, 200, { status: 'IN_PROGRESS' });
-              console.warn(`[runware-video] ${service} job ${taskUUID} is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`);
-              return failJob(request, taskUUID, acceptedAt, `The job is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`);
+              if (!othersDelivering(taskUUID)) console.warn(`[runware-video] ${service} job ${taskUUID} is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`);
+              return endJob(request, taskUUID, acceptedAt, `The job is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`, othersDelivering(taskUUID));
             }
             claimed = taskUUID;
             delivering.set(taskUUID, (delivering.get(taskUUID) ?? 0) + 1);
@@ -312,12 +358,10 @@ const plugin: AntseedProviderPlugin = {
             const poll = classifyRunwarePoll(response.status, await readJson(response), taskUUID);
             if (poll.state === 'unavailable') return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
             if (poll.state === 'failed') {
-              // Like the deadline, a failure Runware reports (a lost task) must not close the channel under a delivery.
-              if (othersDelivering(taskUUID)) return json(request, 200, { status: 'IN_PROGRESS' });
               // A moderation reason can describe the buyer's prompt or media.
-              console.warn(`[runware-video] ${service} job ${taskUUID} failed${isContentFreeLogging() ? '' : `: ${poll.reason}`}`);
+              if (!othersDelivering(taskUUID)) console.warn(`[runware-video] ${service} job ${taskUUID} failed${isContentFreeLogging() ? '' : `: ${poll.reason}`}`);
               // FAILED lets the seller release the job's one-off payment channel at once, also for a job Runware no longer knows.
-              return failJob(request, taskUUID, acceptedAt, poll.reason);
+              return endJob(request, taskUUID, acceptedAt, poll.reason, othersDelivering(taskUUID));
             }
             if (poll.state === 'queued') return json(request, 200, { status: 'IN_QUEUE' });
             if (poll.state === 'processing') return json(request, 200, { status: 'IN_PROGRESS' });

@@ -9,6 +9,7 @@ import {
   type SerializedHttpRequest,
   type SerializedHttpResponse,
 } from '@antseed/node';
+import { readBounded } from './bounded-read.js';
 import { parsePositiveIntegerSetting } from './config-utils.js';
 
 export function videoDownloadError(request: SerializedHttpRequest, statusCode: number, code: string, message: string, headers: Record<string, string> = {}): SerializedHttpResponse {
@@ -42,6 +43,8 @@ export function videoJsonResponse(request: SerializedHttpRequest, statusCode: nu
 }
 
 const MAX_VIDEO_REDIRECTS = 3;
+/** The statuses fetch follows as redirects. */
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 /**
  * Fetches a finished video from the link an upstream returned: without the seller key, and unencoded so its bytes
@@ -54,7 +57,7 @@ export async function fetchVideoFile(url: string, signal: AbortSignal, options: 
   for (let redirects = 0; ; redirects += 1) {
     const response = await fetch(target, { headers: { 'accept-encoding': 'identity' }, redirect: follow ? 'manual' : 'error', signal });
     const location = response.headers.get('location');
-    if (!follow || response.status < 300 || response.status >= 400 || !location) return response;
+    if (!follow || !REDIRECT_STATUSES.has(response.status) || !location) return response;
     await response.body?.cancel();
     const next = new URL(location, target);
     if (redirects >= MAX_VIDEO_REDIRECTS || next.protocol !== 'https:' || next.username || next.password) {
@@ -70,26 +73,10 @@ export async function fetchVideoFile(url: string, signal: AbortSignal, options: 
  * throws, so the caller answers a retryable error rather than read it as a refusal.
  */
 export async function readVideoJson(response: Response): Promise<Record<string, unknown> | null> {
-  const reader = response.body?.getReader();
-  if (!reader) return null;
-  const chunks: Uint8Array[] = [];
-  let total = 0;
+  const body = await readBounded(response, MAX_VIDEO_JSON_BYTES);
+  if (!body) return null;
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > MAX_VIDEO_JSON_BYTES) {
-        await reader.cancel();
-        return null;
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  try {
-    const parsed = JSON.parse(Buffer.concat(chunks, total).toString('utf8')) as unknown;
+    const parsed = JSON.parse(body.toString('utf8')) as unknown;
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
   } catch {
     return null;

@@ -12,6 +12,7 @@ import {
   parseServiceCapabilitiesJson,
   MAX_CONCURRENCY_CONFIG_FIELD,
   parseMaxConcurrency,
+  parseMinBalanceUsd,
   parseRequiredUnitPricing,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
@@ -341,8 +342,7 @@ const plugin: AntseedProviderPlugin = {
     const maxDownloads = parseMaxVideoDownloads(config);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Key ${apiKey}`;
-    const minBalanceUsd = Number(config['FAL_VIDEO_MIN_BALANCE_USD'] ?? 0);
-    if (!Number.isFinite(minBalanceUsd) || minBalanceUsd < 0) throw new Error('FAL_VIDEO_MIN_BALANCE_USD must be a non-negative number');
+    const minBalanceUsd = parseMinBalanceUsd(config, 'FAL_VIDEO_MIN_BALANCE_USD');
     const warned = new Set<string>();
     const warnOnce = (message: string) => {
       if (warned.has(message)) return;
