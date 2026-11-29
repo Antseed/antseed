@@ -70,6 +70,7 @@ plugins/              Provider and router plugins
   provider-fal-video/       fal.ai video models provider
   provider-fal-image/       fal.ai image models provider (OpenAI Images API)
   provider-alibaba-video/   Alibaba Cloud Model Studio video provider (Wan, HappyHorse)
+  provider-runware-video/   Runware video provider (Seedance, Kling)
   provider-irp-router/      IRP routing provider (serves any Inference Routing Protocol router)
   provider-free-model-router/ IRP routing provider that ranks free models among a buyer's candidates
   router-local/             Local router (Claude Code, Aider, Continue.dev)
@@ -91,7 +92,7 @@ docs/protocol/        Protocol specification
   │     └── provider-anthropic, provider-claude-code, provider-claude-oauth,
   │         provider-openai, provider-openai-responses, provider-local-llm,
   │         provider-typesafe, provider-venice-video, provider-fal-video,
-  │         provider-fal-image, provider-alibaba-video,
+  │         provider-fal-image, provider-alibaba-video, provider-runware-video,
   │         provider-irp-router, provider-free-model-router
   ├── router-core
   │     └── router-local

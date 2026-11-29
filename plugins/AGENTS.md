@@ -14,6 +14,7 @@ Every plugin is a published npm package (`@antseed/<dir>`), Node only, ES module
 | `provider-fal-video` (`fal-video`) | `fal-video` | fal.ai video endpoints through fal's queue API |
 | `provider-venice-video` (`venice-video`) | `venice-video` | Venice's native video queue |
 | `provider-alibaba-video` (`alibaba-video`) | `fal-video` | Alibaba Model Studio video (Wan, HappyHorse) |
+| `provider-runware-video` (`runware-video`) | `fal-video` | Runware video (Seedance, Kling) |
 | `provider-irp-router` (`irp-router`) | `irp-suggest` | Any upstream IRP router, as one routing service |
 | `provider-free-model-router` (`free-model-router`) | `irp-suggest` | An in-process router that ranks free candidates |
 | `provider-claude-code` (`claude-code`) | `anthropic-messages` | Anthropic via the local Claude Code keychain login. Testing only |
@@ -27,7 +28,7 @@ Every plugin is a published npm package (`@antseed/<dir>`), Node only, ES module
 | A protocol id is one of `WELL_KNOWN_SERVICE_API_PROTOCOLS` (`packages/protocol/src/service-api.ts`). The list is append-only: billing metadata encodes a protocol by its position. | `packages/protocol/src/billing.test.ts` |
 | Upstreams sharing a provider name offer a shared service on the same terms. A native video service has one upstream per name. The seller refuses to start otherwise. | `packages/node/tests/seller-self-health-error.test.ts` (`assertSameNameUpstreamsAgree`) |
 | A media request that would cost the upstream more than its billed price is refused in `checkRequest`, before payment and without calling the upstream. | each video plugin's `index.test.ts` ("before payment") |
-| The seller key never goes to a result URL (fal media, Model Studio signed URLs, Venice download URLs). Only fal's media CDN is fetched for fal images. | `provider-fal-image`, `provider-fal-video`, `provider-alibaba-video` tests ("without the seller key") |
+| The seller key never goes to a result URL (fal media, Model Studio signed URLs, Venice download URLs). Only fal's media CDN is fetched for fal images. | `provider-fal-image`, `provider-fal-video`, `provider-alibaba-video`, `provider-runware-video` tests ("without the seller key") |
 | Image and video services are never probed with a paid request. Their health comes from free calls in `checkServiceHealth` and `checkUpstreamAccount`. | `provider-fal-video` and `provider-venice-video` tests (`checkServiceHealth and checkUpstreamAccount`) |
 
 ## Add a plugin end to end
@@ -67,6 +68,7 @@ Every plugin is a published npm package (`@antseed/<dir>`), Node only, ES module
 - `provider-venice-video`: a private model's video exists only behind the create's `download_url`, saved under `ANTSEED_DATA_DIR`. Losing that file loses the video.
 - `provider-venice-video`: refusal reasons can describe the buyer's prompt; log them only when `isContentFreeLogging()` is false.
 - `provider-alibaba-video`: it announces `fal-video`; don't add an Alibaba protocol id. Keys belong to one region, and an out-of-credit account shows only as a rejected create.
+- `provider-runware-video`: it announces `fal-video` with fal's field names and serves only the models in `RUNWARE_VIDEO_MODELS`, whose sizes and request shapes differ; the seller refuses to start on another. Inline videos and audio go through `mediaStorage` first (Runware takes them only as a URL or UUID) and are deleted when the job ends. Seedance bills by pixels and reference videos by input plus output seconds; only MP4 output counts as delivered. A `getResponse` for a task Runware doesn't know answers `processing` forever, so a lost job never ends on its own. Runware's balance lags a finished job by a minute or so.
 - `provider-irp-router`: the price comes from `IRP_ROUTER_PRICE_USD` (env only), not `unitBillingModels`. IRP paths name no service, so one instance offers exactly one.
 - `provider-free-model-router`: the score API is third-party; ranking must keep working when it is down. A `VARIANT_SUFFIX` change can merge distinct models.
 - `provider-claude-code`: reads no per-service pricing or alias map.

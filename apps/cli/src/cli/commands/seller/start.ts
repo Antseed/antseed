@@ -375,6 +375,7 @@ const PROVIDER_ENV_PREFIXES: Readonly<Record<string, string>> = {
   '@antseed/provider-fal-video': 'FAL_VIDEO',
   '@antseed/provider-fal-image': 'FAL_IMAGE',
   '@antseed/provider-alibaba-video': 'ALIBABA_VIDEO',
+  '@antseed/provider-runware-video': 'RUNWARE_VIDEO',
   '@antseed/provider-irp-router': 'IRP_ROUTER',
 }
 
