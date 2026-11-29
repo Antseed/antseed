@@ -50,7 +50,7 @@ import { loadProviderPlugin, loadProverPlugin, buildPluginConfig, getPackageVers
 import { ensurePluginsUpToDate } from '../../../plugins/drift.js'
 import { dropDisabledServices, pricedSellerServices, resolveEffectiveSellerConfig, resolveSellerFreeTier, type SellerRuntimeOverrides } from '../../../config/effective.js'
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js'
-import { sellerCachedPriceProblems } from '../../../config/validation.js'
+import { inlineUnitPricing, sellerCachedPriceProblems } from '../../../config/validation.js'
 import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antseed/ant-agent'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
@@ -419,7 +419,7 @@ export function buildSellerPluginRuntimeEnv(
   const serviceAliasMap: Record<string, string> = {}
   const serviceImageEditModelMap: Record<string, string> = {}
   const serviceCapabilities: Record<string, unknown> = {}
-  const serviceUnitBillingModels: Record<string, unknown> = {}
+  const serviceUnitBillingModels = inlineUnitPricing(providerCfg.services)
   const serviceExtraProtocols: Record<string, unknown> = {}
   for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services)) {
     if (serviceCfg.pricing) {
@@ -433,9 +433,6 @@ export function buildSellerPluginRuntimeEnv(
     }
     if (serviceCfg.capabilities) {
       serviceCapabilities[serviceId] = serviceCfg.capabilities
-    }
-    if (serviceCfg.unitBillingModels) {
-      serviceUnitBillingModels[serviceId] = serviceCfg.unitBillingModels
     }
     if (serviceCfg.extraProtocols !== undefined) {
       serviceExtraProtocols[serviceId] = serviceCfg.extraProtocols

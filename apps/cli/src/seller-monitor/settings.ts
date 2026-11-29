@@ -502,7 +502,9 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
   // Checked once on the whole edit, as the CLI's config commands do: a model turned on without the unit pricing its plugin needs.
   const providersAfter = providersBefore && effectiveProviders()
   if (providersBefore && providersAfter) {
-    const unpriced = problemsAdded(sellerUnitPricingProblems, providersBefore, providersAfter)
+    // The dashboard may run beside a seller started with another environment, so pricing only that environment would
+    // supply is left to the seller to check at start.
+    const unpriced = problemsAdded((providers) => sellerUnitPricingProblems(providers, null), providersBefore, providersAfter)
     if (unpriced.length > 0) bad(`${unpriced.join('; ')}. Unit prices for a model are set in the config file; set them there, then turn the model on.`)
   }
   return fields

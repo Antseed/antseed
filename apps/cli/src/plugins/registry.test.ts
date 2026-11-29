@@ -32,9 +32,49 @@ test('requiredUnitBillingProtocol names the pricing a unit-priced provider needs
   assert.equal(requiredUnitBillingProtocol('@someone/other-plugin'), undefined)
 })
 
+/**
+ * The last argument of each `callee(...)` call in `source`, read through nested brackets and string literals, with a
+ * trailing comma allowed.
+ */
+function lastCallArguments(source: string, callee: string): string[] {
+  const found: string[] = []
+  for (let start = source.indexOf(`${callee}(`); start !== -1; start = source.indexOf(`${callee}(`, start + 1)) {
+    const args: string[] = []
+    let current = ''
+    let depth = 0
+    let quote = ''
+    for (let i = start + callee.length; i < source.length; i += 1) {
+      const ch = source[i]!
+      if (quote) {
+        current += ch
+        if (ch === '\\') current += source[++i] ?? ''
+        else if (ch === quote) quote = ''
+        continue
+      }
+      if (ch === "'" || ch === '"' || ch === '`') quote = ch
+      if ('([{'.includes(ch) && ++depth === 1) continue
+      if (')]}'.includes(ch) && --depth === 0) break
+      if (ch === ',' && depth === 1) {
+        args.push(current.trim())
+        current = ''
+        continue
+      }
+      current += ch
+    }
+    if (current.trim()) args.push(current.trim())
+    found.push(args.at(-1) ?? '')
+  }
+  return found
+}
+
+test('lastCallArguments reads nested calls, strings and trailing commas', () => {
+  assert.deepEqual(lastCallArguments("f(a(1, 2), 'x,y', PROTOCOL,\n)", 'f'), ['PROTOCOL'])
+  assert.deepEqual(lastCallArguments("f(config['K'], list.map((s) => s.trim()), 'fal-video')", 'f'), ["'fal-video'"])
+})
+
 test('the registry asks for the unit-pricing protocol each plugin requires, for every plugin that requires one', () => {
   // The plugins are not CLI dependencies, so read what each passes to parseRequiredUnitPricing from its source.
-  // A call this can't read fails the test rather than being skipped.
+  // A call whose protocol this can't resolve fails the test rather than being skipped.
   const pluginsDir = fileURLToPath(new URL('../../../../plugins/', import.meta.url))
   const required = new Map<string, string>()
   for (const dir of readdirSync(pluginsDir)) {
@@ -46,16 +86,13 @@ test('the registry asks for the unit-pricing protocol each plugin requires, for 
       .join('\n')
       // Comments name the function too; `//` after a colon is part of a URL.
       .replace(/\/\*[\s\S]*?\*\/|(^|[^:])\/\/.*$/gm, '$1')
-    const calls = source.split('parseRequiredUnitPricing(').length - 1
-    if (calls === 0) continue
-    const protocols = [...source.matchAll(/parseRequiredUnitPricing\(([^()]*)\)/g)].map(([, args]) => {
-      const last = args!.split(',').at(-1)!.trim()
+    const protocols = lastCallArguments(source, 'parseRequiredUnitPricing').map((last) => {
       const literal = /^'([a-z0-9-]+)'$/.exec(last)?.[1]
       const constant = /^[A-Za-z_]\w*$/.test(last) ? new RegExp(`const ${last}\\s*(?::[^=]+)?=\\s*'([a-z0-9-]+)'`).exec(source)?.[1] : undefined
       return literal ?? constant
     })
-    assert.equal(protocols.length, calls, `${dir}: every parseRequiredUnitPricing call is readable`)
-    assert.ok(protocols.every((protocol) => protocol !== undefined && protocol === protocols[0]), `${dir}: one protocol, resolved from each call`)
+    if (protocols.length === 0) continue
+    assert.ok(protocols.every((protocol) => protocol !== undefined && protocol === protocols[0]), `${dir}: one protocol, resolved from each parseRequiredUnitPricing call`)
     required.set(`@antseed/${dir}`, protocols[0]!)
   }
   assert.ok(required.size >= 5)

@@ -1483,6 +1483,9 @@ test('an edit is refused when it leaves a service of a unit-priced plugin withou
     'runware/kling needs unit pricing for the fal-video protocol, or the seller refuses to start',
   ]);
   assert.deepEqual(sellerUnitPricingProblems({ alibaba: edited.alibaba! }, { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: '{not json' }).length, 1);
+  // Where the seller's environment can't be read, only pricing the config itself decides is judged.
+  assert.deepEqual(sellerUnitPricingProblems({ alibaba: edited.alibaba! }, null), []);
+  assert.equal(sellerUnitPricingProblems({ runware: edited.runware! }, null).length, 1);
   // A disabled service is dropped before start, so turning it on is the edit that adds the problem.
   const enabled = structuredClone(edited);
   delete enabled.alibaba!.services.happyhorse!.enabled;

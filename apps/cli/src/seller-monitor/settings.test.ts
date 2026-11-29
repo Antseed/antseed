@@ -283,11 +283,15 @@ test('an output-only price edit is kept beside a cached-input price saved above 
 })
 
 test('the dashboard neither adds nor turns on a model without the unit pricing its plugin needs', () => {
+  // The seedance model's own prices replace any from the seller's environment, so kling's missing price is certain.
   const raw = () => ({ seller: { providers: {
-    runware: { plugin: 'runware-video', services: { kling: { enabled: false } } },
+    runware: { plugin: 'runware-video', services: {
+      seedance: { unitBillingModels: { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] } } },
+      kling: { enabled: false },
+    } },
     openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
   } } })
-  assert.throws(() => applySellerSettingsPatch(raw(), { addServices: [{ provider: 'runware', service: 'seedance', inputUsdPerMillion: 1, outputUsdPerMillion: 1 }] }),
+  assert.throws(() => applySellerSettingsPatch(raw(), { addServices: [{ provider: 'runware', service: 'seedance-2', inputUsdPerMillion: 1, outputUsdPerMillion: 1 }] }),
     /runware bills per image or video; add its models in the config file/)
   assert.throws(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }),
     /runware\/kling needs unit pricing for the fal-video protocol[^]*config file/)
@@ -306,17 +310,11 @@ test('a provider whose plugin needs unit pricing counts as unit-billed before it
   assert.equal(unitBilledProvider({ plugin: 'my-plugin', services: { image: { unitBillingModels: {} } } }), true)
 })
 
-test('the dashboard turns on a model priced through the seller\'s environment', () => {
-  const previous = process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']
-  process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = JSON.stringify({ kling: { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] } } })
-  try {
-    const raw = { seller: { providers: {
-      runware: { plugin: 'runware-video', services: { kling: { enabled: false } } },
-      openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
-    } } }
-    assert.doesNotThrow(() => applySellerSettingsPatch(raw, { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }))
-  } finally {
-    if (previous === undefined) delete process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']
-    else process.env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = previous
-  }
+test('the dashboard leaves a price only the seller\'s environment would supply for the seller to check', () => {
+  // The dashboard may serve a seller started with another environment, so it can't tell such a price is missing.
+  const raw = { seller: { providers: {
+    runware: { plugin: 'runware-video', services: { kling: { enabled: false } } },
+    openai: { plugin: 'openai', services: { chat: { pricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } },
+  } } }
+  assert.doesNotThrow(() => applySellerSettingsPatch(raw, { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }))
 })

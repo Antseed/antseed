@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, UpstreamAccountStatus } from '@antseed/node';
+import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, ProviderStreamCallbacks, SerializedHttpRequest, ServiceCapabilities, UpstreamAccountStatus } from '@antseed/node';
 import { isContentFreeLogging } from '@antseed/node';
-import { headerValue, nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem } from '@antseed/api-adapter';
+import { nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem, requestService } from '@antseed/api-adapter';
 import {
   buildServiceApiProtocols,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
+  MAX_CONCURRENCY_CONFIG_FIELD,
   parseMaxConcurrency,
   parseRequiredUnitPricing,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
@@ -70,7 +71,7 @@ const plugin: AntseedProviderPlugin = {
     { key: 'ANTSEED_SERVICE_ALIAS_MAP_JSON', label: 'Service Aliases', type: 'string' },
     { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Unit Pricing', type: 'string', required: true },
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
-    { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Concurrency', type: 'number', default: 10 },
+    MAX_CONCURRENCY_CONFIG_FIELD,
     MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   ],
   createProvider(config): Provider {
@@ -99,14 +100,12 @@ const plugin: AntseedProviderPlugin = {
       [...upstreamOf].map(([service, { model }]) => [service, { supportedParameters: supportedParameters(model), ...configuredCapabilities?.[service], outputs: ['video'] }]),
     );
 
-    const target = (requested: string | undefined) => {
-      const upstream = requested ? upstreamOf.get(requested) : undefined;
-      return upstream && requested ? { service: requested, ...upstream } : undefined;
+    /** The service a request names (a create's `model`, a retrieve's `x-antseed-service`) and its Runware model, if served. */
+    const targetOf = (request: SerializedHttpRequest) => {
+      const service = requestService(request);
+      const upstream = service ? upstreamOf.get(service) : undefined;
+      return service && upstream ? { service, ...upstream } : undefined;
     };
-    /** A create names its service as `model` in the body the caller parsed. */
-    const createTarget = (body: Record<string, unknown> | null) => target(typeof body?.model === 'string' && body.model ? body.model : undefined);
-    /** A retrieve names its service in the `x-antseed-service` header. */
-    const retrieveTarget = (request: SerializedHttpRequest) => target(headerValue(request.headers, 'x-antseed-service').trim() || undefined);
 
     const call = (tasks: Record<string, unknown>[], signal: AbortSignal) => fetch(apiUrl, {
       method: 'POST',
@@ -163,7 +162,7 @@ const plugin: AntseedProviderPlugin = {
       const videoRoute = nativeVideoRoute(request);
       if (videoRoute?.action !== 'create') return null;
       const body = parseJsonObject(request.body);
-      const create = createTarget(body);
+      const create = targetOf(request);
       return body && create ? createProblem(request, create.service, create.model, body) : null;
     };
 
@@ -174,7 +173,7 @@ const plugin: AntseedProviderPlugin = {
       if (videoRoute?.action !== 'create') return error(request, 400, 'unsupported_video_request', 'Unsupported video endpoint or service');
       const body = parseJsonObject(request.body);
       if (!body) return error(request, 400, 'invalid_video_request', 'Video request must be a JSON object');
-      const create = createTarget(body);
+      const create = targetOf(request);
       if (!create) return error(request, 400, 'unsupported_video_request', 'Unsupported video endpoint or service');
       const { service, air, model } = create;
       // The seller checks this before payment too (checkRequest).
@@ -261,14 +260,24 @@ const plugin: AntseedProviderPlugin = {
       async handleRequestStream(request, callbacks) {
         const videoRoute = nativeVideoRoute(request);
         if (videoRoute?.action !== 'retrieve') return handleRequest(request);
-        const retrieve = retrieveTarget(request);
+        const retrieve = targetOf(request);
         if (!retrieve || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or request_id');
         const { service } = retrieve;
         const job = parseJobRequestId(videoRoute.resourceId);
         let claimed: string | undefined;
-        let sent = false;
+        // Set once the video's response has started; the retrieve returning normally after that means it was all sent.
+        let streaming = false;
+        let delivered = false;
+        const watched: ProviderStreamCallbacks = {
+          signal: callbacks.signal,
+          onResponseStart: (response) => {
+            streaming = true;
+            callbacks.onResponseStart(response);
+          },
+          onResponseChunk: (chunk) => callbacks.onResponseChunk(chunk),
+        };
         try {
-          return await retrieveVideo(request, callbacks, streamUpstream, 'Runware', async (signal) => {
+          const response = await retrieveVideo(request, watched, streamUpstream, 'Runware', async (signal) => {
             if (!job) return error(request, 404, 'resource_not_found', 'Video job not found');
             const { taskUUID, acceptedAt } = job;
             // A lost task would report `processing` forever, and an upstream that keeps failing would answer nothing. From the
@@ -300,9 +309,10 @@ const plugin: AntseedProviderPlugin = {
               await file.body?.cancel();
               return error(request, 502, 'video_download_unavailable', 'Runware result is not available; try again');
             }
-            sent = true;
             return new VideoFile(file);
           });
+          delivered = streaming;
+          return response;
         } finally {
           if (claimed) {
             const job = claimed;
@@ -311,7 +321,8 @@ const plugin: AntseedProviderPlugin = {
               if (left > 0) delivering.set(job, left);
               else delivering.delete(job);
             };
-            if (sent) setTimeout(release, DELIVERY_SETTLE_MS).unref?.();
+            // Only a video sent in full is charged; a busy, refused or cut-off download releases the job at once.
+            if (delivered) setTimeout(release, DELIVERY_SETTLE_MS).unref?.();
             else release();
           }
         }

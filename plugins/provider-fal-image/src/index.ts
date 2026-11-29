@@ -13,6 +13,7 @@ import {
   parseCsv,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
+  MAX_CONCURRENCY_CONFIG_FIELD,
   parseMaxConcurrency,
   parseRequiredUnitPricing,
   readFalAccount,
@@ -262,7 +263,7 @@ const plugin: AntseedProviderPlugin = {
     { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Unit Pricing', type: 'string', required: true },
     { key: 'ANTSEED_SERVICE_IMAGE_EDIT_MODEL_MAP_JSON', label: 'Edit Endpoints', type: 'string', description: 'JSON map of service → fal edit endpoint ID' },
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
-    { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Concurrency', type: 'number', default: 10 },
+    MAX_CONCURRENCY_CONFIG_FIELD,
     {
       key: 'FAL_IMAGE_MIN_BALANCE_USD',
       label: 'Minimum Balance (USD)',

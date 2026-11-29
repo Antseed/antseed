@@ -10,6 +10,7 @@ import {
   isFalEndpointId,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
+  MAX_CONCURRENCY_CONFIG_FIELD,
   parseMaxConcurrency,
   parseRequiredUnitPricing,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
@@ -314,7 +315,7 @@ const plugin: AntseedProviderPlugin = {
     { key: 'ANTSEED_SERVICE_ALIAS_MAP_JSON', label: 'Service Aliases', type: 'string', description: 'JSON map of announced service → fal endpoint ID' },
     { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Unit Pricing', type: 'string', required: true },
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
-    { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Concurrency', type: 'number', default: 10 },
+    MAX_CONCURRENCY_CONFIG_FIELD,
     MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
     {
       key: 'FAL_VIDEO_MIN_BALANCE_USD',
@@ -574,7 +575,8 @@ const plugin: AntseedProviderPlugin = {
             return error(request, 502, 'video_download_unavailable', 'fal result has no video');
           }
           // fal media URLs are public; never send the seller key to them.
-          return new VideoFile(await fetchVideoFile(video.url, signal));
+          // fal's result links have been fetched following redirects; only https ones are followed.
+          return new VideoFile(await fetchVideoFile(video.url, signal, { followHttpsRedirects: true }));
         });
       },
     };

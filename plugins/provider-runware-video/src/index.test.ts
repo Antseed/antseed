@@ -684,6 +684,20 @@ describe('retrieve', () => {
     expect(parse((await stream(p, retrieveJob())).body)).toMatchObject({ status: 'FAILED' });
   });
 
+  it('releases a job at the deadline when the video it fetched was never sent', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const acceptedAt = Date.now() - JOB_DEADLINE_MS + 60_000;
+    const retrieveJob = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(TASK, acceptedAt) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
+    // The result link answers with something other than a video, so the streamer refuses it before sending anything.
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] })
+      : new Response('<html>error</html>', { status: 200, headers: { 'content-type': 'text/html' } })));
+    const p = provider();
+    expect((await stream(p, retrieveJob())).statusCode).not.toBe(200);
+    vi.spyOn(Date, 'now').mockReturnValue(acceptedAt + JOB_DEADLINE_MS + 1);
+    expect(parse((await stream(p, retrieveJob())).body)).toMatchObject({ status: 'FAILED' });
+  });
+
   it.each([404, 410])('keeps the job open when the result link answers %i, so the buyer polls for a fresh one', async (status) => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
       ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] })

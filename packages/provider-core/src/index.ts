@@ -11,6 +11,8 @@ export {
   parseNonNegativeNumber,
   parseServiceCapabilitiesJson,
   parseServiceUnitBillingModelsJson,
+  DEFAULT_MAX_CONCURRENCY,
+  MAX_CONCURRENCY_CONFIG_FIELD,
   parseMaxConcurrency,
   parseRequiredUnitPricing,
   parseServicePricingJson,

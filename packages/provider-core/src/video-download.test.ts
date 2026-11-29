@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { VIDEO_DOWNLOAD_BUSY_CODE as NODE_BUSY_CODE } from '@antseed/node';
 import type { SerializedHttpRequest } from '@antseed/node';
-import { DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, VideoFile, createVideoResponseStreamer, parseMaxVideoDownloads, retrieveVideo, type streamVideoResponse, videoDownloadSignal, videoJsonResponse } from './video-download.js';
+import { DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, VideoFile, createVideoResponseStreamer, fetchVideoFile, parseMaxVideoDownloads, retrieveVideo, type streamVideoResponse, videoDownloadSignal, videoJsonResponse } from './video-download.js';
 
 const request: SerializedHttpRequest = { requestId: 'r', method: 'POST', path: '/fal/v1/video/retrieve', headers: {}, body: new Uint8Array(0) };
 
@@ -65,5 +65,39 @@ describe('retrieveVideo', () => {
     const response = await retrieveVideo(retrieve, callbacks(), stream, 'Upstream', async () => new VideoFile(new Response('mp4')));
     expect(stream).toHaveBeenCalledTimes(1);
     expect(JSON.parse(Buffer.from(response.body).toString())).toEqual({ streamed: true });
+  });
+});
+
+describe('fetchVideoFile', () => {
+  const redirect = (location: string) => new Response(null, { status: 302, headers: { location } });
+  const signal = () => new AbortController().signal;
+
+  it('refuses redirects unless the provider follows them, and never sends credentials or encodings', async () => {
+    const fetchMock = vi.fn(async () => new Response('mp4'));
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchVideoFile('https://cdn.example/v.mp4', signal());
+    expect(fetchMock).toHaveBeenCalledWith('https://cdn.example/v.mp4', { headers: { 'accept-encoding': 'identity' }, redirect: 'error', signal: expect.anything() });
+    vi.unstubAllGlobals();
+  });
+
+  it('follows up to three https redirects for a provider whose links redirect', async () => {
+    const fetchMock = vi.fn(async (url: string) => url === 'https://cdn.example/v.mp4' ? redirect('/files/v.mp4') : url === 'https://cdn.example/files/v.mp4' ? redirect('https://store.example/v.mp4') : new Response('mp4'));
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await fetchVideoFile('https://cdn.example/v.mp4', signal(), { followHttpsRedirects: true });
+    expect(await response.text()).toBe('mp4');
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['https://cdn.example/v.mp4', 'https://cdn.example/files/v.mp4', 'https://store.example/v.mp4']);
+    expect(fetchMock.mock.calls.every(([, init]) => (init as RequestInit).redirect === 'manual')).toBe(true);
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['plain http', ['http://cdn.example/v.mp4']],
+    ['a URL with credentials', ['https://user:pw@cdn.example/v.mp4']],
+    ['a fourth hop', ['https://a.example/1', 'https://a.example/2', 'https://a.example/3', 'https://a.example/4']],
+  ])('refuses a redirect to %s', async (_name, hops) => {
+    let hop = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => hop < hops.length ? redirect(hops[hop++]!) : new Response('mp4')));
+    await expect(fetchVideoFile('https://cdn.example/v.mp4', signal(), { followHttpsRedirects: true })).rejects.toThrow(/Refused a video redirect/);
+    vi.unstubAllGlobals();
   });
 });

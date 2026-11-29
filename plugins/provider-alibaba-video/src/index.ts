@@ -4,6 +4,7 @@ import { nativeVideoRoute, parseJsonObject, requestService, videoDurationSeconds
 import {
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
+  MAX_CONCURRENCY_CONFIG_FIELD,
   parseMaxConcurrency,
   parseRequiredUnitPricing,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
@@ -54,6 +55,8 @@ export function alibabaRequestProblem(input: Record<string, unknown>): string | 
   if (unsupported) return `${unsupported} is not supported by this seller`;
   // The buyer pays for `duration`, and Model Studio picks its own length without one.
   if (input.duration === undefined || input.duration === null) return 'duration is required: this service is paid by the second';
+  // A spelling billing can't read (such as "5.0") would be left out of the task, and Model Studio would pick its own length.
+  if (typeof videoDurationSeconds(input.duration) !== 'number') return 'duration must be a whole number of seconds';
   return null;
 }
 
@@ -107,7 +110,7 @@ const plugin: AntseedProviderPlugin = {
     { key: 'ANTSEED_SERVICE_ALIAS_MAP_JSON', label: 'Service Aliases', type: 'string' },
     { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Unit Pricing', type: 'string', required: true },
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
-    { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Concurrency', type: 'number', default: 10 },
+    MAX_CONCURRENCY_CONFIG_FIELD,
     MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   ],
   createProvider(config): Provider {
@@ -248,7 +251,8 @@ const plugin: AntseedProviderPlugin = {
             return error(request, 502, 'video_download_unavailable', 'Model Studio result has no video');
           }
           // Result URLs are signed; never send the seller key to them.
-          return new VideoFile(await fetchVideoFile(output.video_url, signal));
+          // Model Studio's result links have been fetched following redirects; only https ones are followed.
+          return new VideoFile(await fetchVideoFile(output.video_url, signal, { followHttpsRedirects: true }));
         });
       },
     };

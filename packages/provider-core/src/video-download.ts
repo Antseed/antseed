@@ -40,12 +40,27 @@ export function videoJsonResponse(request: SerializedHttpRequest, statusCode: nu
   };
 }
 
+const MAX_VIDEO_REDIRECTS = 3;
+
 /**
- * Fetches a finished video from the link an upstream returned: without the seller key, unencoded so its bytes can be
- * checked, and without following a redirect, which could point the seller anywhere.
+ * Fetches a finished video from the link an upstream returned: without the seller key, and unencoded so its bytes
+ * can be checked. A redirect is refused unless the provider's result links may redirect (`followHttpsRedirects`);
+ * then up to three are followed, each only to an https URL without credentials.
  */
-export function fetchVideoFile(url: string, signal: AbortSignal): Promise<Response> {
-  return fetch(url, { headers: { 'accept-encoding': 'identity' }, redirect: 'error', signal });
+export async function fetchVideoFile(url: string, signal: AbortSignal, options: { followHttpsRedirects?: boolean } = {}): Promise<Response> {
+  const follow = options.followHttpsRedirects === true;
+  let target = url;
+  for (let redirects = 0; ; redirects += 1) {
+    const response = await fetch(target, { headers: { 'accept-encoding': 'identity' }, redirect: follow ? 'manual' : 'error', signal });
+    const location = response.headers.get('location');
+    if (!follow || response.status < 300 || response.status >= 400 || !location) return response;
+    await response.body?.cancel();
+    const next = new URL(location, target);
+    if (redirects >= MAX_VIDEO_REDIRECTS || next.protocol !== 'https:' || next.username || next.password) {
+      throw new Error(`Refused a video redirect to ${next.protocol}//${next.host}`);
+    }
+    target = next.href;
+  }
 }
 
 /** An upstream's JSON object answer, or null when it is too large, not JSON, or not an object. */

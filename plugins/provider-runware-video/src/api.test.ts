@@ -24,6 +24,15 @@ describe('runwareErrorReason', () => {
   });
 });
 
+describe('runwareErrorReason on a long message', () => {
+  it('cleans and caps it quickly, link or not', () => {
+    const started = performance.now();
+    expect(runwareErrorReason({ code: 'x', message: 'a'.repeat(1_000_000) })).toHaveLength(500);
+    expect(runwareErrorReason({ code: 'x', message: `${'b '.repeat(400_000)}, see https://my.runware.ai/wallet` })).toHaveLength(500);
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+});
+
 describe('classifyRunwarePoll', () => {
   const entry = (status: string, extra: object = {}) => ({ data: [{ taskType: 'videoInference', taskUUID: TASK, status, ...extra }] });
 
@@ -43,7 +52,7 @@ describe('classifyRunwarePoll', () => {
       expect(classifyRunwarePoll(200, { data: [], errors: [{ code, taskUUID: TASK }] }, TASK)).toEqual({ state: 'unavailable' });
     }
     expect(classifyRunwarePoll(400, { errors: [{ code: 'insufficientCredits', taskUUID: TASK }] }, TASK)).toEqual({ state: 'unavailable' });
-    for (const status of [401, 403, 429, 503]) {
+    for (const status of [401, 403, 408, 429, 503]) {
       expect(classifyRunwarePoll(status, { errors: [{ code: 'timeoutProvider', taskUUID: TASK }] }, TASK)).toEqual({ state: 'unavailable' });
     }
   });

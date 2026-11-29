@@ -6,6 +6,7 @@ import type {
   AntseedConfig,
   SellerFreeTierCLIConfig,
   SellerProviderConfig,
+  SellerServiceConfig,
   TokenPricingUsdPerMillion,
 } from './types.js';
 import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers } from '@antseed/node';
@@ -79,13 +80,19 @@ export function sellerCachedPriceProblems(providers: Record<string, SellerProvid
   return problems;
 }
 
-/** Every service of a plugin that needs unit pricing without it for that plugin's protocol, one line each. The seller refuses to start with one. */
-export function sellerUnitPricingProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv = process.env): string[] {
+/**
+ * Every service of a plugin that needs unit pricing without it for that plugin's protocol, one line each: the seller
+ * refuses to start with one. Pricing comes as at start (see `startingUnitPricing`). `env` is the seller's environment;
+ * null when it can't be read (a dashboard beside a seller started elsewhere), and then a provider whose pricing would
+ * come only from that environment is not judged.
+ */
+export function sellerUnitPricingProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null = process.env): string[] {
   const problems: string[] = [];
   for (const [providerName, providerCfg] of Object.entries(providers)) {
     const protocol = requiredUnitBillingProtocol(providerCfg.plugin?.trim() ?? '');
     if (!protocol) continue;
     const pricing = startingUnitPricing(providerCfg, env);
+    if (!pricing) continue;
     for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services ?? {})) {
       const servicePricing = pricing[serviceId];
       // The seller drops a disabled service before start, so turning one on is what adds the problem.
@@ -96,14 +103,26 @@ export function sellerUnitPricingProblems(providers: Record<string, SellerProvid
   return problems;
 }
 
+/** The services' own `unitBillingModels` by service id, as `seller start` passes them to the plugin. */
+export function inlineUnitPricing(services: Record<string, SellerServiceConfig> | undefined): Record<string, NonNullable<SellerServiceConfig['unitBillingModels']>> {
+  const pricing: Record<string, NonNullable<SellerServiceConfig['unitBillingModels']>> = {};
+  for (const [serviceId, service] of Object.entries(services ?? {})) {
+    if (service.unitBillingModels) pricing[serviceId] = service.unitBillingModels;
+  }
+  return pricing;
+}
+
 /**
- * The unit pricing a provider's plugin starts with, as `seller start` passes it: its enabled services' own
- * `unitBillingModels` when any has some, which replace `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` from the
- * environment, and otherwise that map (an unreadable one prices nothing).
+ * The unit pricing a provider's plugin starts with: its services' own pricing when any has some, which replaces
+ * `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` from the environment, and otherwise that map (an unreadable one prices
+ * nothing). Undefined when the pricing would come from an environment that can't be read.
  */
-function startingUnitPricing(providerCfg: SellerProviderConfig, env: NodeJS.ProcessEnv): Record<string, unknown> {
-  const inline = Object.entries(providerCfg.services ?? {}).filter(([, service]) => service.enabled !== false && service.unitBillingModels);
-  if (inline.length > 0) return Object.fromEntries(inline.map(([serviceId, service]) => [serviceId, service.unitBillingModels]));
+function startingUnitPricing(providerCfg: SellerProviderConfig, env: NodeJS.ProcessEnv | null): Record<string, unknown> | undefined {
+  // `seller start` drops disabled services before it builds this map.
+  const enabled = Object.fromEntries(Object.entries(providerCfg.services ?? {}).filter(([, service]) => service.enabled !== false));
+  const inline = inlineUnitPricing(enabled);
+  if (Object.keys(inline).length > 0) return inline;
+  if (!env) return undefined;
   try {
     const fromEnv: unknown = JSON.parse(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] ?? '{}');
     return isRecord(fromEnv) ? fromEnv : {};
