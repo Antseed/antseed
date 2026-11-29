@@ -15,6 +15,7 @@ import { splitStudioMessage } from '../../../modules/studio/track-view';
 import {
   buildChatMetaParts,
   formatToolExecutionLabel,
+  toolMediaAttachmentBlock,
 } from './chat-shared';
 
 type ToolRenderItem = {
@@ -604,26 +605,6 @@ export function isRunningVideoGenerationTool(block: ContentBlock): boolean {
   if (block.type !== 'tool_use' || block.status !== 'running') return false;
   if (getToolKind(block.name) !== 'bash') return false;
   return VIDEO_GENERATION_COMMAND.test(getToolInputString(block.input, ['command', 'cmd']));
-}
-
-/** Converts a successful show_media tool result into an inline generated file block. */
-export function toolMediaAttachmentBlock(block: ContentBlock): ContentBlock | null {
-  if (block.type !== 'tool_use' || block.is_error || block.status === 'error') return null;
-  if (getToolKind(block.name) !== 'show_media') return null;
-  const media = block.details?.mediaAttachment;
-  if (!media || typeof media !== 'object') return null;
-  const { attachmentId, fileName, mimeType, size } = media as Record<string, unknown>;
-  if (typeof attachmentId !== 'string' || !attachmentId) return null;
-  if (typeof mimeType !== 'string' || !/^(video|image)\//.test(mimeType)) return null;
-  return {
-    type: 'file',
-    fileName: typeof fileName === 'string' && fileName ? fileName : 'media',
-    mimeType,
-    ...(typeof size === 'number' ? { size } : {}),
-    status: 'ready',
-    attachmentId,
-    generated: true,
-  };
 }
 
 type AssistantBlockOptions = {

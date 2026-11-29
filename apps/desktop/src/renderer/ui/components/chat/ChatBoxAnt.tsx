@@ -68,12 +68,12 @@ export function pickFace({ oops, happy, sending, answering, routing, typing, thi
   thinksUntilDone: boolean;
 }): AntFace {
   const waiting = sending && !answering;
-  const workComesFirst = thinksUntilDone && sending;
-  if (oops && !workComesFirst) return 'oops';
-  if (happy && !workComesFirst) return 'happy';
-  if (waiting || workComesFirst) return waiting && routing ? 'route' : 'think';
-  if (typing) return 'listen';
-  return 'idle';
+  const workingFace = waiting && routing ? 'route' : 'think';
+  if (thinksUntilDone && sending) return workingFace;
+  if (oops) return 'oops';
+  if (happy) return 'happy';
+  if (waiting) return workingFace;
+  return typing ? 'listen' : 'idle';
 }
 
 /**

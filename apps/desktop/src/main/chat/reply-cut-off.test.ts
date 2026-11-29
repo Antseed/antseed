@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { isReplyCutOff } from './stream-stop.js';
+import { isReplyCutOff, unfinishedReply } from './stream-stop.js';
 
 const message = (stopReason: 'stop' | 'length', output: number, text = 'partial answer') => ({
   stopReason,
@@ -16,4 +16,11 @@ test('a counted reply, or one with nothing shown, is not flagged', () => {
   assert.equal(isReplyCutOff(message('stop', 12)), false);
   assert.equal(isReplyCutOff(message('length', 0)), false);
   assert.equal(isReplyCutOff(message('stop', 0, '  ')), false);
+});
+
+test('a kept reply is unfinished when the connection dropped or the model reached its output limit', () => {
+  assert.equal(unfinishedReply(true, 'stop'), 'cut_off');
+  assert.equal(unfinishedReply(false, 'length'), 'length');
+  assert.equal(unfinishedReply(false, 'stop'), undefined);
+  assert.equal(unfinishedReply(false, null), undefined);
 });

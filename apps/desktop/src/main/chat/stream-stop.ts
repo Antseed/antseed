@@ -1,5 +1,6 @@
 import { ANTSEED_BUYER_FAULT_ERROR_CODE } from '@antseed/node/types';
 import { FREE_TIER_EXHAUSTED_ERROR_ID, readFreeTierLimit, type FreeTierLimit } from '@antseed/node';
+import type { ChatAiStreamDonePayload } from '../../shared/chat-gateway-types.js';
 
 // Note: `payment_required` is part of this union but is never produced by
 // `classifyChatStreamFailure`; `toGatewayStopReason` maps the gateway's 402s
@@ -538,6 +539,16 @@ export function toGatewayStopReason(reason: ChatStreamStopReason, rawMessage = '
     };
   }
   return reason;
+}
+
+/**
+ * Why a reply that is kept did not finish, or undefined when it did: the
+ * connection dropped (`cut_off`), or the model reached its output limit
+ * (`length`, from the last reply's stop reason).
+ */
+export function unfinishedReply(cutOff: boolean, stopReason: string | null): ChatAiStreamDonePayload['unfinished'] {
+  if (cutOff) return 'cut_off';
+  return stopReason === 'length' ? 'length' : undefined;
 }
 
 export const REPLY_CUT_OFF_MESSAGE = 'The connection dropped, so this reply may be incomplete. You can ask to continue.';

@@ -7,7 +7,7 @@
  * "Add funds" notice in the renderer). The context object below is the
  * complete set of engine state this run touches.
  */
-import { isReplyCutOff, REPLY_CUT_OFF_MESSAGE } from './stream-stop.js';
+import { isReplyCutOff, REPLY_CUT_OFF_MESSAGE, unfinishedReply } from './stream-stop.js';
 import { trackChatRun } from './served-peer.js';
 import { lastServingSeller } from './auto-seller.js';
 import { PendingRuns, registerActiveRun } from './pending-runs.js';
@@ -445,6 +445,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
 
     let finalAssistantCreatedAt: number | undefined;
     let replyCutOff = false;
+    // The last reply's stop reason: `length` means the model reached its output limit.
+    let replyStopReason: string | null = null;
     let servedPeer: { peerId: string; peerName?: string; servedModel?: string } | null = null;
     const sentUnder = protect ? 'private' : modeAtSend;
     const routeMeta = (): AiMessageMeta => ({ ...(servedPeer ?? {}), ...(sentUnder ? { privacy: sentUnder } : {}) });
@@ -739,6 +741,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
           const assistantMessage = message as AssistantMessage & { meta?: AiMessageMeta };
           finalAssistantCreatedAt = assistantMessage.timestamp;
           replyCutOff = isReplyCutOff(assistantMessage);
+          replyStopReason = assistantMessage.stopReason;
           assistantMessage.meta = { ...parseAssistantMetaFromSessionEvent(message, undefined), ...routeMeta() };
           pendingAssistantMessage = mergeAssistantMessagesForUi(
             pendingAssistantMessage,
@@ -868,10 +871,11 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       }
       if (!streamDone) {
         streamDone = true;
-        // A cut-off reply is kept, but it did not finish: the error below follows.
+        // A cut-off reply, or one that reached the output limit, is kept but did not finish.
+        const unfinished = unfinishedReply(replyCutOff, replyStopReason);
         emitRunEvent('chat:ai-stream-done', {
           conversationId,
-          ...(replyCutOff ? { cutOff: true } : {}),
+          ...(unfinished ? { unfinished } : {}),
         } satisfies ChatAiStreamDonePayload);
       }
       // After done, which clears notes.

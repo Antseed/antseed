@@ -131,6 +131,10 @@ export type ChatAiStreamDonePayload = {
   conversationId: string;
   /** The send it ends (see `OutgoingPrivacy.sendId`). */
   sendId?: number;
-  /** The reply stopped before its end and is kept as it is; a network error follows. */
-  cutOff?: boolean;
+  /**
+   * Set when the reply is kept but did not finish: `cut_off`, the connection
+   * dropped (a network error follows); `length`, the model reached its output
+   * limit.
+   */
+  unfinished?: 'cut_off' | 'length';
 };

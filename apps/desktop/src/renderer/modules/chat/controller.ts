@@ -22,6 +22,7 @@ import type { ChatMessage, ContentBlock } from '../../ui/components/chat/chat-sh
 import { extractInlineThinkBlocks, findOpenInlineThink, normalizeInlineThinkInMessages, syncInlineThink } from './inline-thinking';
 import {
   cloneChatMessage,
+  hasAnswerContent,
   isImageRequestPhase,
   normalizeAssistantMeta,
   paymentLogToThinkingPhase,
@@ -769,15 +770,6 @@ export function initChatModule({
     if (!current) return;
     mutator(current);
     scheduleStreamingMessageFlush(convId);
-  }
-
-  /** Whether a reply holds something for the user beyond the model's reasoning. */
-  function hasAnswerContent(message: ChatMessage): boolean {
-    if (typeof message.content === 'string') return message.content.trim().length > 0;
-    if (!Array.isArray(message.content)) return false;
-    return (message.content as ContentBlock[]).some((block) => (
-      block.type === 'text' ? Boolean(block.text?.trim()) : block.type !== 'thinking'
-    ));
   }
 
   function materializeStreamingMessage(message: ChatMessage | null): ChatMessage | null {
@@ -2149,8 +2141,9 @@ export function initChatModule({
       if (data.conversationId === uiState.chatActiveConversation) {
         if (finalized) {
           commitAssistantMessage(finalized);
-          // A cut-off reply, or one with only reasoning, is kept but is not a finished answer.
-          if (!data.cutOff && hasAnswerContent(finalized)) uiState.chatReplyCompletionVersion += 1;
+          // Checked after the commit, which splits inline reasoning out of text blocks in place.
+          // An unfinished reply, or one with no answer, is kept but does not count.
+          if (!data.unfinished && hasAnswerContent(finalized)) uiState.chatReplyCompletionVersion += 1;
         }
         setConversationStreamingMessage(data.conversationId, null);
         if (shouldClearSending) setConversationSending(data.conversationId, false);
