@@ -56,14 +56,18 @@
 @container (max-width: 383.9px) {
   .frame.page.searchRow .nav { padding-inline: 16px; }
 }
-/* a bar too narrow for its actions 8px apart keeps them 2px apart: under 347px with the docs search and the three icons, and under 298px
-   on the homepage, whose row has no search. Under 311px (a 320px window with a classic 17px scrollbar) they sit side by side */
+/* a bar too narrow for its actions 8px apart keeps them 2px apart: under 347px with the docs search and the three icons. Under 311px
+   (a 320px window with a classic 17px scrollbar) they sit side by side: .bar makes that the stronger rule */
 @container (max-width: 346.9px) {
-  .frame:not(.home) .nav { --nav-action-gap: 2px; }
+  .frame .nav { --nav-action-gap: 2px; }
 }
 @container (max-width: 310.9px) {
-  .frame:not(.home) .nav { --nav-action-gap: 0px; }
+  .frame .bar .nav { --nav-action-gap: 0px; }
+}
+/* the homepage's row has no search: in its frame the actions stay 8px apart down to a 298px bar, and 2px under it */
+@container (min-width: 298px) {
+  .frame.home .bar .nav { --nav-action-gap: 8px; }
 }
 @container (max-width: 297.9px) {
-  .frame.home .nav { --nav-action-gap: 2px; }
+  .frame.home .bar .nav { --nav-action-gap: 2px; }
 }

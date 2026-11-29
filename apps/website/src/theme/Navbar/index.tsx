@@ -10,7 +10,7 @@ import NavLink from './NavLink';
 import ProvidersMenu from './ProvidersMenu';
 import PhoneMenu, {MenuButton, PHONE_MENU_ID} from './PhoneMenu';
 import {GatewayCta} from './NavCta';
-import {SOCIAL_LINKS} from '../Footer/links';
+import SocialLinks from '../Footer/SocialLinks';
 import {DOCS, ECOSYSTEM, LIVE_PRICES, NETWORK, isDocsRoute} from './links';
 import {usePhoneMenu} from './usePhoneMenu';
 import styles from './Navbar.module.css';
@@ -58,11 +58,7 @@ export default function Navbar(): JSX.Element {
             <div className={clsx(styles.search, !docs && styles.searchHidden)}>
               <SearchBar />
             </div>
-            {SOCIAL_LINKS.map(({label, href, viewBox, path}) => (
-              <a key={href} href={href} aria-label={label} title={label} className={clsx(styles.link, styles.social)} target="_blank" rel="noopener noreferrer">
-                <svg width="18" height="18" viewBox={viewBox} fill="currentColor" aria-hidden="true"><path d={path} /></svg>
-              </a>
-            ))}
+            <SocialLinks className={clsx(styles.link, styles.social)} />
             <ThemeSwitch className={styles.themeSwitch} />
             <GatewayCta className={styles.barGateway} />
             <MenuButton

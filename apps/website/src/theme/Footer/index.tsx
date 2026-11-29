@@ -17,7 +17,9 @@ export default function Footer(): JSX.Element {
         <FooterNav />
         <div className={styles.bar}>
           <span className={styles.copyright}>© {YEAR} Antseed Foundation</span>
-          <SocialLinks />
+          <div className={styles.social}>
+            <SocialLinks className={styles.socialLink} />
+          </div>
           <ThemeChoice />
         </div>
       </div>
