@@ -6,10 +6,10 @@ import { join } from 'node:path'
 import {
   detectPluginDrift,
   ensurePluginsUpToDate,
-  getCliBundledVersion,
   getPluginPinnedCoreVersion,
   type RefreshResult,
 } from './drift.js'
+import { getCliBundledVersion } from './bundled-versions.js'
 
 /**
  * Build a fake plugins dir on disk, populated with the given plugins and

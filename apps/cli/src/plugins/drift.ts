@@ -49,8 +49,6 @@ import { getCliBundledVersion, HOST_PEER_PACKAGE, hostPeerInstallSpecs } from '.
 import { getPluginsDir, pluginInstallArgs } from './manager.js'
 import { TRUSTED_PLUGINS } from './registry.js'
 
-export { getCliBundledVersion }
-
 const execFileAsync = promisify(execFile)
 
 /** Core packages whose drift between CLI-bundled and plugin-pinned versions matters. */
@@ -170,20 +168,23 @@ export function detectPluginDrift(
       missingPlugins.push(plugin)
       continue
     }
+    // Same plugins-dir guard as getPluginPinnedCoreVersion and the loader.
+    const manifest = pluginPkgJsonPath.startsWith(resolve(pluginsDir)) ? readManifest(pluginPkgJsonPath) : null
 
     const stale: PluginDrift['staleCorePackages'] = []
     for (const corePkg of TRACKED_CORE_PACKAGES) {
       const cliVersion = bundledVersions[corePkg]
       if (!cliVersion) continue
-      const pluginPin = getPluginPinnedCoreVersion(plugin, corePkg, pluginsDir)
-      if (pluginPin == null) continue
+      const pluginPin = manifest?.dependencies?.[corePkg]
+      if (typeof pluginPin !== 'string' || pluginPin.length === 0) continue
       if (pluginPin !== cliVersion) {
         stale.push({ pkg: corePkg, pluginPinnedVersion: pluginPin, cliBundledVersion: cliVersion })
       }
     }
     const hostVersion = bundledVersions[HOST_PEER_PACKAGE]
-    if (hostVersion && !stale.some((entry) => entry.pkg === HOST_PEER_PACKAGE) && pluginDeclaresPeer(pluginPkgJsonPath, HOST_PEER_PACKAGE)) {
-      const installed = getInstalledPackageVersion(HOST_PEER_PACKAGE, pluginsDir)
+    const declaresHostPeer = typeof manifest?.peerDependencies?.[HOST_PEER_PACKAGE] === 'string'
+    if (hostVersion && declaresHostPeer && !stale.some((entry) => entry.pkg === HOST_PEER_PACKAGE)) {
+      const installed = installedHostPeerVersion(pluginsDir)
       if (installed !== hostVersion) {
         stale.push({ pkg: HOST_PEER_PACKAGE, pluginPinnedVersion: installed ?? 'none', cliBundledVersion: hostVersion })
       }
@@ -196,28 +197,26 @@ export function detectPluginDrift(
   return { driftedPlugins, missingPlugins }
 }
 
-function pluginDeclaresPeer(pluginPkgJsonPath: string, pkg: string): boolean {
-  try {
-    const parsed = JSON.parse(readFileSync(pluginPkgJsonPath, 'utf-8')) as { peerDependencies?: Record<string, string> }
-    return typeof parsed.peerDependencies?.[pkg] === 'string'
-  } catch {
-    return false
-  }
+interface PluginManifest {
+  version?: unknown
+  dependencies?: Record<string, string>
+  peerDependencies?: Record<string, string>
 }
 
-/**
- * The version of a package installed at the top of the plugins dir: the copy
- * a plugin's peer import resolves to. Null when it isn't installed.
- */
-export function getInstalledPackageVersion(pkg: string, pluginsDir: string = getPluginsDir()): string | null {
-  const pkgJsonPath = resolve(join(pluginsDir, 'node_modules', ...pkg.split('/'), 'package.json'))
-  if (!pkgJsonPath.startsWith(resolve(pluginsDir)) || !existsSync(pkgJsonPath)) return null
+function readManifest(pkgJsonPath: string): PluginManifest | null {
   try {
-    const parsed = JSON.parse(readFileSync(pkgJsonPath, 'utf-8')) as { version?: unknown }
-    return typeof parsed.version === 'string' ? parsed.version : null
+    return JSON.parse(readFileSync(pkgJsonPath, 'utf-8')) as PluginManifest
   } catch {
     return null
   }
+}
+
+/** The `@antseed/node` at the top of the plugins dir: the copy a plugin's peer import resolves to. */
+function installedHostPeerVersion(pluginsDir: string): string | null {
+  const pkgJsonPath = join(pluginsDir, 'node_modules', ...HOST_PEER_PACKAGE.split('/'), 'package.json')
+  if (!existsSync(pkgJsonPath)) return null
+  const version = readManifest(pkgJsonPath)?.version
+  return typeof version === 'string' ? version : null
 }
 
 function computeBundledVersions(): Record<string, string | null> {
@@ -241,18 +240,26 @@ function computeBundledVersions(): Record<string, string | null> {
  * caller is in a better position to enforce it; the typical caller is
  * `ensurePluginsUpToDate` below, which DOES enforce the trust list.
  */
-export async function refreshPlugins(plugins: string[]): Promise<RefreshResult> {
+export async function refreshPlugins(
+  plugins: string[],
+  hostVersion: string | null = getCliBundledVersion(HOST_PEER_PACKAGE),
+): Promise<RefreshResult> {
   const refreshed: string[] = []
   const failed: Array<{ plugin: string; reason: string }> = []
-  const hostSpecs = hostPeerInstallSpecs()
+  const hostSpecs = hostPeerInstallSpecs(hostVersion)
+  const npmInstall = (args: string[]) => execFileAsync('npm', args, { cwd: getPluginsDir(), timeout: NPM_INSTALL_TIMEOUT_MS })
 
   for (const plugin of plugins) {
+    const spec = `${plugin}@latest`
     try {
-      await execFileAsync(
-        'npm',
-        pluginInstallArgs(`${plugin}@latest`, hostSpecs),
-        { cwd: getPluginsDir(), timeout: NPM_INSTALL_TIMEOUT_MS },
-      )
+      try {
+        await npmInstall(pluginInstallArgs(spec, hostSpecs))
+      } catch (err) {
+        if (hostSpecs.length === 0) throw err
+        // Like installPlugin: the CLI's node version may not be on npm (an
+        // unpublished dev build), so fall back to npm's own peer resolution.
+        await npmInstall(pluginInstallArgs(spec))
+      }
       refreshed.push(plugin)
     } catch (err) {
       const reason = err instanceof Error
@@ -320,11 +327,9 @@ export async function ensurePluginsUpToDate(
   }
   if (eligible.length === 0) return
 
-  const report = detectPluginDrift(
-    eligible,
-    opts.pluginsDir ?? getPluginsDir(),
-    opts.bundledVersions ?? computeBundledVersions(),
-  )
+  const bundledVersions = opts.bundledVersions ?? computeBundledVersions()
+  const report = detectPluginDrift(eligible, opts.pluginsDir ?? getPluginsDir(), bundledVersions)
+  const hostVersion = bundledVersions[HOST_PEER_PACKAGE] ?? null
 
   if (report.driftedPlugins.length === 0) {
     // Quiet on the happy path — the existing "Package versions:" log line
@@ -343,7 +348,7 @@ export async function ensurePluginsUpToDate(
   }
   log(chalk.dim('   Refreshing affected plugin(s) from npm…'))
 
-  const refresh = opts.refresh ?? refreshPlugins
+  const refresh = opts.refresh ?? ((plugins: string[]) => refreshPlugins(plugins, hostVersion))
   const driftedPluginNames = report.driftedPlugins.map((d) => d.plugin)
   const result = await refresh(driftedPluginNames)
 
@@ -360,7 +365,7 @@ export async function ensurePluginsUpToDate(
       `   Continuing startup with the previously-installed plugin version(s).`,
     ))
     warn(chalk.dim(
-      `   To retry manually: cd ${getPluginsDir()} && npm install --ignore-scripts ${[...result.failed.map((f) => `${f.plugin}@latest`), ...hostPeerInstallSpecs(opts.bundledVersions?.[HOST_PEER_PACKAGE])].join(' ')}`,
+      `   To retry manually: cd ${getPluginsDir()} && npm install --ignore-scripts ${[...result.failed.map((f) => `${f.plugin}@latest`), ...hostPeerInstallSpecs(hostVersion)].join(' ')}`,
     ))
   }
 }
