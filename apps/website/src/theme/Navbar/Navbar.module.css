@@ -71,14 +71,20 @@
 @container (max-width: 297.9px) {
   .frame.home .bar .nav { --nav-action-gap: 2px; }
 }
-/* a browser without container queries goes by the window's width. The @supports sits inside the @media: the build lifts an @media out of one */
-@media (max-width: 389px) {
+/* a browser without container queries goes by the window's width, less the 17px a classic scrollbar may take of it. The @supports sits
+   inside the @media: the build lifts an @media out of one */
+@media (max-width: 400.9px) {
   @supports not (container-type: inline-size) {
     .frame.page.searchRow .nav { padding-inline: 16px; }
   }
 }
-@media (max-width: 359px) {
+@media (max-width: 363.9px) {
   @supports not (container-type: inline-size) {
     .frame .nav { --nav-action-gap: 2px; }
+  }
+}
+@media (max-width: 327.9px) {
+  @supports not (container-type: inline-size) {
+    .frame .bar .nav { --nav-action-gap: 0px; }
   }
 }

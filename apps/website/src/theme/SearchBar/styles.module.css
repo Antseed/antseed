@@ -6,7 +6,7 @@
   gap: 8px;
   height: 36px;
   padding: 0 6px 0 10px;
-  margin: 0 calc(var(--nav-action-gap, 8px) / 2);
+  margin: 0 calc(var(--nav-action-reach, -4px) * -1);
   border: 1px solid var(--site-hairline);
   border-radius: 999px;
   background: var(--site-tile);
