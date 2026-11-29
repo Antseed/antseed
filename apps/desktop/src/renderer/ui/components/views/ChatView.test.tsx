@@ -9,6 +9,12 @@ import chatViewStyles from './ChatView.module.scss';
 
 vi.mock('../../hooks/useActions', () => ({ useActions: () => ({}) }));
 
+// The funding note above the box; a test sets a blocker here.
+const funding = vi.hoisted(() => ({ tone: 'ok' as 'ok' | 'info' | 'warning' }));
+vi.mock('../../hooks/useFundingStatus', () => ({
+  useFundingStatus: () => ({ kind: 'ok', tone: funding.tone, title: 'Every session is reserved', body: '', sendMoreBaseUnits: null, actions: [], sessions: [] }),
+}));
+
 // The draft's warning and attachments live in the view's own state; a test sets them here.
 const draft = vi.hoisted(() => ({ attachmentWarning: null as string | null, attachedFiles: [] as unknown[] }));
 vi.mock('../../hooks/useRetainedState', async (importOriginal) => {
@@ -27,6 +33,7 @@ vi.mock('../../hooks/useRetainedState', async (importOriginal) => {
 beforeEach(() => {
   draft.attachmentWarning = null;
   draft.attachedFiles = [];
+  funding.tone = 'ok';
   const state = createInitialUiState();
   state.chatActiveConversation = 'conversation-1';
   state.chatSending = true;
@@ -76,6 +83,17 @@ it('moves the status to that line while the draft\'s attachments sit where it sh
   // The ant itself still thinks above the box, with nothing to carry when there is no status.
   expect(markup).toContain('aria-label="The Antseed ant is thinking"');
   getUiStateRef().chatProviderWaitStartedAt = null;
+  expect(renderToStaticMarkup(<ChatView embedded />)).not.toContain(`class="${chatViewStyles.chatCoveredWorkLine}"`);
+});
+
+it('moves the status to that line while the funding note sits where it shows', () => {
+  getUiStateRef().chatThinkingPhase = 'Switching to Private';
+  funding.tone = 'warning';
+  const markup = renderToStaticMarkup(<ChatView embedded />);
+  expect(markup).toContain('Every session is reserved');
+  expect(markup).toContain(`<p class="${chatViewStyles.chatCoveredWorkLine}" aria-hidden="true">Switching to Private...</p>`);
+  // In-flight info is not shown in the chat, so it covers nothing.
+  funding.tone = 'info';
   expect(renderToStaticMarkup(<ChatView embedded />)).not.toContain(`class="${chatViewStyles.chatCoveredWorkLine}"`);
 });
 

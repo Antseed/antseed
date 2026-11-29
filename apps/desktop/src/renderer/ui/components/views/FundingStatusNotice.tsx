@@ -11,6 +11,11 @@ import styles from './FundingStatusNotice.module.scss';
  * card  — a footer row inside the balance card: headline plus a short why.
  * strip — one muted line (chat), the why in the tooltip.
  */
+/** Whether the notice shows anything: never when funding is fine, and in-flight info only with `includeInfo`. */
+export function fundingNoticeShows(status: FundingStatus, includeInfo = true): boolean {
+  return status.tone !== 'ok' && (status.tone !== 'info' || includeInfo);
+}
+
 export function FundingStatusNotice({
   status,
   variant = 'card',
@@ -28,8 +33,7 @@ export function FundingStatusNotice({
   /** false: only surface blockers, not in-flight info. */
   includeInfo?: boolean;
 }): JSX.Element | null {
-  if (status.tone === 'ok') return null;
-  if (status.tone === 'info' && !includeInfo) return null;
+  if (!fundingNoticeShows(status, includeInfo)) return null;
 
   const showAddFunds = Boolean(onAddFunds) && status.actions.includes('add-funds');
   const showManage = Boolean(onManageSessions) && status.actions.includes('manage-sessions');

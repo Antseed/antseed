@@ -529,7 +529,7 @@ describe('chat controller', () => {
     expect(uiState.chatReplyCompletionVersion).toBe(1);
   });
 
-  it('tracks how long the open chat waits on its provider in each agent turn, until that turn shows output', async () => {
+  it('tracks how long the open chat waits on its provider in each agent turn, from its start until it shows output', async () => {
     const answer = deferred<{ ok: boolean }>();
     const chatAiSendStream = vi.fn<SendStream>(() => answer.promise);
     const { api, uiState, emit, emitReplyStart } = setup(undefined, { chatAiSendStream });
@@ -539,7 +539,11 @@ describe('chat controller', () => {
     api.sendMessage('hello');
     await waitFor(() => chatAiSendStream.mock.calls.length === 1);
     const sendId = chatAiSendStream.mock.calls[0]?.[5]?.sendId;
-    // From the send until the first turn's first block.
+    // The send's own steps (a privacy switch, paying) have not reached the provider, however long they take.
+    expect(uiState.chatSending).toBe(true);
+    expect(uiState.chatProviderWaitStartedAt).toBeNull();
+    // The first turn starts, then its first block arrives.
+    emit('start', { conversationId: 'conv-a', turn: 0 });
     expect(uiState.chatProviderWaitStartedAt).toEqual(expect.any(Number));
     emitReplyStart('conv-a', 'I will run the tests.');
     expect(uiState.chatProviderWaitStartedAt).toBeNull();

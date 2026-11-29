@@ -27,7 +27,7 @@ import { WalkingAnt } from '../chat/WalkingAnt';
 import { formatThinkingStatus, useProviderSlow } from '../chat/thinking-status';
 import { ImageGenerationPlaceholder } from '../chat/ImageGenerationPlaceholder';
 import { ToolApprovalCard } from '../chat/ToolApprovalCard';
-import { FundingStatusNotice } from './FundingStatusNotice';
+import { fundingNoticeShows, FundingStatusNotice } from './FundingStatusNotice';
 import { useFundingStatus } from '../../hooks/useFundingStatus';
 import { ChatBoxAnt } from '../chat/ChatBoxAnt';
 import { ChatNote } from '../chat/ChatNote';
@@ -951,15 +951,18 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   const providerSlow = useProviderSlow(embedded && !imageRequestInProgress ? snap.chatProviderWaitStartedAt : null);
   const studioPhase = embedded && !imageRequestInProgress ? snap.chatThinkingPhase : null;
   const antStatus = formatThinkingStatus(providerSlow, studioPhase);
-  // The draft's attachments sit where that status shows beside the ant.
-  const antStatusCovered = attachedFiles.length > 0;
+  // This device's wallet doesn't pay for a remote gateway.
+  const fundingStripShown = gatewayMode !== 'remote' && dismissedFundingKey !== fundingKey && fundingNoticeShows(funding, false);
+  // The draft's attachments, or the funding note, sit where that status shows beside the ant.
+  const antStatusCovered = attachedFiles.length > 0 || fundingStripShown;
   // While the draft's warning or a menu covers Studio's ant, one line under
-  // the messages says the work goes on; while attachments cover its status,
-  // the line carries the status. An approval card already says what the
-  // agent waits on.
-  const coveredWorkLine = !embedded || !showThinkingIndicator || activeToolApprovalRequest ? null
-    : obscuredByComposer ? formatThinkingStatus(providerSlow, studioPhase ?? 'Thinking')
-    : antStatusCovered ? antStatus
+  // the messages says the work goes on; while something covers only its
+  // status, the line carries the status. An approval card already says what
+  // the agent waits on.
+  const showCoveredWorkLine = embedded && showThinkingIndicator && !activeToolApprovalRequest
+    && (obscuredByComposer || antStatusCovered);
+  const coveredWorkLine = showCoveredWorkLine
+    ? antStatus ?? (obscuredByComposer ? formatThinkingStatus(false, 'Thinking') : null)
     : null;
   const chatComposerDisabled = noModelAvailable;
   const chatSendDisabled = chatComposerDisabled
@@ -1249,8 +1252,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
 
           <div className={styles.chatInputArea}>
             {attachmentWarning && <div className={styles.chatWarning}>{attachmentWarning}</div>}
-            {/* This device's wallet doesn't pay for a remote gateway. */}
-            {gatewayMode !== 'remote' && dismissedFundingKey !== fundingKey ? (
+            {fundingStripShown ? (
               <FundingStatusNotice
                 variant="strip"
                 status={funding}

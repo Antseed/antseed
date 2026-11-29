@@ -155,7 +155,7 @@ export function compactInlineText(value: unknown, maxLength = 72): string {
 
 export function extractPrimaryToolInput(name: unknown, input: unknown): string {
   if (!input || typeof input !== 'object') return '';
-  const rawName = String(name || '').trim().toLowerCase();
+  const rawName = getToolKind(name);
   const payload = input as Record<string, unknown>;
   const preferredKeys = rawName === 'bash' ? ['command', 'cmd', 'script', 'args']
     : rawName === 'read_file' ? ['path', 'filePath', 'file', 'target']

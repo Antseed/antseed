@@ -183,12 +183,12 @@ export function initChatModule({
   let draftSeq = 0;
   const stoppedDrafts = new Set<number>();
   let firstModelShownRecorded = false;
-  const sendingConversationIds = new Set<string>();
   /**
-   * Each sending chat's current turn, from the send and then from each agent
-   * turn's start: when it started, since when it has waited on its provider
-   * for output (null once a block arrives), and how many text blocks earlier
-   * turns wrote (their words narrate the work, not the answer).
+   * Each sending chat and its current turn, from the send and then from each
+   * agent turn's start: when it started, since when it has waited on its
+   * provider for output (from the turn's start, which comes after the send's
+   * own steps like a privacy switch, until its first block), and how many text
+   * blocks earlier turns wrote (their words narrate the work, not the answer).
    */
   const turnsByConversation = new Map<string, { startedAt: number; providerWaitStartedAt: number | null; earlierTextBlocks: number }>();
   const streamCompletedAtByConversation = new Map<string, number>();
@@ -625,7 +625,7 @@ export function initChatModule({
   // ---------------------------------------------------------------------------
 
   function isConversationSending(convId: string | null | undefined): boolean {
-    return Boolean(convId && sendingConversationIds.has(convId));
+    return Boolean(convId && turnsByConversation.has(convId));
   }
 
   function syncActiveConversationSendingState(): void {
@@ -635,7 +635,7 @@ export function initChatModule({
     // its chat, keeps its Sending and Stop while other chats finish.
     const draftSending = !activeConvId && shownDraft !== 0 && !stoppedDrafts.has(shownDraft);
     const sending = conversationSending || draftSending;
-    uiState.chatSendingConversationIds = sendingConversationIds.size === 0 ? [] : Array.from(sendingConversationIds);
+    uiState.chatSendingConversationIds = turnsByConversation.size === 0 ? [] : Array.from(turnsByConversation.keys());
     uiState.chatSending = sending;
     uiState.chatSendingConversationId = conversationSending ? activeConvId : null;
     const turn = conversationSending ? turnsByConversation.get(activeConvId!) : undefined;
@@ -654,13 +654,9 @@ export function initChatModule({
 
   function setConversationSending(convId: string, sending: boolean): void {
     if (sending) {
-      sendingConversationIds.add(convId);
-      if (!turnsByConversation.has(convId)) {
-        const startedAt = Date.now();
-        turnsByConversation.set(convId, { startedAt, providerWaitStartedAt: startedAt, earlierTextBlocks: 0 });
-      }
+      // Nothing has reached the provider yet: its wait starts with the first turn.
+      if (!turnsByConversation.has(convId)) turnsByConversation.set(convId, { startedAt: Date.now(), providerWaitStartedAt: null, earlierTextBlocks: 0 });
     } else {
-      sendingConversationIds.delete(convId);
       turnsByConversation.delete(convId);
     }
     syncActiveConversationSendingState();
@@ -1162,7 +1158,6 @@ export function initChatModule({
     const previousConversations = [...getConversationSummaries()];
     uiState.chatConversations = previousConversations.filter((conv) => conv.id !== convId);
     streamingMessagesByConversation.delete(convId);
-    sendingConversationIds.delete(convId);
     turnsByConversation.delete(convId);
     syncActiveConversationSendingState();
     if (convId === uiState.chatActiveConversation) startNewChat();
@@ -1957,8 +1952,8 @@ export function initChatModule({
         const startedAt = Date.now();
         // Each agent turn waits on the provider again until its first block,
         // and the words the reply already has came from earlier turns.
-        const earlier = getConversationStreamingMessage(data.conversationId)?.content;
-        const earlierTextBlocks = Array.isArray(earlier) ? (earlier as ContentBlock[]).filter((block) => block.type === 'text').length : 0;
+        const earlier = streamingMessagesByConversation.get(data.conversationId);
+        const earlierTextBlocks = earlier ? getStreamingBlocks(earlier).filter((block) => block.type === 'text').length : 0;
         turnsByConversation.set(data.conversationId, { startedAt, providerWaitStartedAt: startedAt, earlierTextBlocks });
         if (data.conversationId === uiState.chatActiveConversation) {
           uiState.chatThinkingStartedAt = startedAt;

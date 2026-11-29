@@ -169,8 +169,9 @@ export type RendererUiState = {
   chatThinkingStartedAt: number | null;
   /**
    * Since when the open chat's request has waited on its provider for output
-   * (ms): from the send, and again from each agent turn's start, until that
-   * turn's first block. Null once output arrives, or with no request.
+   * (ms): from each agent turn's start until that turn's first block. Null
+   * before the first turn (the send's own steps, like a privacy switch, are
+   * not the provider's), once output arrives, or with no request.
    */
   chatProviderWaitStartedAt: number | null;
   /**
