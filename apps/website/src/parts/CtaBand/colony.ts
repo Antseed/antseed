@@ -72,6 +72,8 @@ export class Colony {
 
   private between([a, b]: readonly [number, number]): number { return a + this.random() * (b - a); }
   private rand(n: number): number { return Math.floor(this.random() * n); }
+  /** Straight on with chance `keep`, otherwise a quarter turn either way. */
+  private straightOrTurn(dir: number, keep: number): number { return this.random() < keep ? dir : (dir + (this.random() < 0.5 ? 1 : 3)) % 4; }
 
   /** A new grid starts the ants afresh; the same grid (a new glow or theme) keeps them walking. */
   reset(g: Grid, veil: Float32Array, on: Uint8Array): void {
@@ -256,7 +258,7 @@ export class Colony {
       a.dur = 55;
     } else if (a.state === 'lead') {
       // mostly straight on, turning away from the words and the edges
-      const ahead = this.random() < 0.75 ? a.dir : (a.dir + (this.random() < 0.5 ? 1 : 3)) % 4;
+      const ahead = this.straightOrTurn(a.dir, 0.75);
       d = [0, 1, 3, 2].map((turn) => (ahead + turn) % 4)
         .find((c) => this.open(a.i + DIRS[c][0], a.j + DIRS[c][1]) && this.clear(a.i + DIRS[c][0], a.j + DIRS[c][1]) > 0.5) ?? ahead;
       a.dur = 170 + this.random() * 60;
@@ -275,7 +277,7 @@ export class Colony {
         d = this.random() < 0.8 ? this.toward(a, tail) : this.rand(4);
         a.dur = 65 + this.random() * 30;
       } else {
-        d = this.random() < 0.7 ? a.dir : (a.dir + (this.random() < 0.5 ? 1 : 3)) % 4;
+        d = this.straightOrTurn(a.dir, 0.7);
         a.dur = 120 + this.random() * 80;
       }
     }

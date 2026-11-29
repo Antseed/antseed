@@ -1,19 +1,8 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {Colony, type Random} from './colony.ts';
+import {seeded} from '../../lib/seeded.ts';
+import {Colony} from './colony.ts';
 import {centreX, centreY, fitGrid} from './meadow.ts';
-
-/** A seeded stand-in for Math.random (mulberry32), so each walk is the same on every run. */
-function seeded(seed: number): Random {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = s;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 /** A phone's card: the words' glow (veil 0) fills the middle, the dots show only in a frame two cells deep. */
 function phone(seed = 1) {
