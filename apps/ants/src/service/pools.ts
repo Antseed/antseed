@@ -7,7 +7,7 @@ import type { PoolsView, PoolView, PoolEpochPoint, EpochVolume, SellerProfile } 
 import { toJson } from './json.js';
 import { explorerSellers, type ExplorerSellers } from './explorer.js';
 import { mergePools, sortPools } from './pool-merge.js';
-import { IndexerError, type IndexedPoolEpoch, type IndexedPools, type IndexedVerifications } from './indexer.js';
+import { IndexerError, type Indexer, type IndexedPoolEpoch, type IndexedPools, type IndexedVerifications } from './indexer.js';
 import { displayStakeEligibility } from './stake-eligibility.js';
 import { displayData, type DisplayData } from './display-snapshot.js';
 import { liveWalletPositions } from './indexed-wallet.js';
@@ -121,6 +121,17 @@ function totalPending(own: Map<number, OwnPool>): bigint {
   return [...own.values()].reduce((sum, entry) => sum + entry.pending, 0n);
 }
 
+/** The wallet's live positions from Antscan; `walletSyncing` while Antscan has not caught up with its last transaction. */
+async function walletLivePositions(ctx: AntsContext, epoch: number): Promise<{ live?: LivePositions; walletSyncing: boolean }> {
+  if (ctx.address === ZeroAddress || !ctx.indexer()) return { walletSyncing: false };
+  try {
+    return { live: await liveWalletPositions(ctx, epoch), walletSyncing: false };
+  } catch (error) {
+    if (!(error instanceof IndexerSyncingError)) throw error;
+    return { walletSyncing: true };
+  }
+}
+
 async function poolContext(ctx: AntsContext, indexed?: IndexedPools): Promise<PoolContext> {
   const stack = await ctx.stack();
   const pools = ctx.requirePools();
@@ -130,15 +141,7 @@ async function poolContext(ctx: AntsContext, indexed?: IndexedPools): Promise<Po
   // Display inputs, the wallet's live positions and seller profiles come from separate Antscan reads.
   const [display, { live, walletSyncing }, explorer] = await Promise.all([
     displayData(ctx, stack),
-    (async (): Promise<{ live?: LivePositions; walletSyncing: boolean }> => {
-      if (ctx.address === ZeroAddress || !ctx.indexer()) return { walletSyncing: false };
-      try {
-        return { live: await liveWalletPositions(ctx, epoch), walletSyncing: false };
-      } catch (error) {
-        if (!(error instanceof IndexerSyncingError)) throw error;
-        return { walletSyncing: true };
-      }
-    })(),
+    walletLivePositions(ctx, epoch),
     explorerSellers(ctx.chain.explorerApiUrl),
   ]);
   const snapshotCurrent = display.snapshot?.epochs.find(row => row.epoch === epoch);
@@ -280,13 +283,22 @@ async function describePools(ctx: AntsContext, agents: Array<[number, string | n
  * (or while it is down) only the pools this wallet stakes in are listed,
  * described live, and `source` says so.
  */
+/**
+ * Start the Antscan reads the pools view needs later, so they run alongside `/api/staking/pools`;
+ * the later calls join these requests. Failures surface (or fall back) at those later calls.
+ */
+function warmPoolReads(indexer: Indexer): void {
+  const reads: Array<Promise<unknown> | undefined> = [indexer.stakeEligibility?.(), indexer.sellerEpochs(VOLUME_EPOCHS), indexer.epochMetrics()];
+  for (const read of reads) read?.catch(() => {});
+}
+
 export async function poolsView(ctx: AntsContext): Promise<PoolsView> {
   const indexer = ctx.indexer();
   let indexerError: string | null = null;
   // Start public data immediately; do not put it behind wallet/reward RPC work. The later reads
   // of these paths join the requests started here.
   const verifications = loadVerifications(ctx);
-  if (indexer) for (const read of [indexer.stakeEligibility?.(), indexer.sellerEpochs(VOLUME_EPOCHS), indexer.epochMetrics()]) read?.catch(() => {});
+  if (indexer) warmPoolReads(indexer);
   const indexed = indexer ? await indexer.pools().catch(error => {
     if (error instanceof IndexerError) { indexerError = error.message; return null; }
     throw error;

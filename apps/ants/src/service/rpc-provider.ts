@@ -104,11 +104,13 @@ export class RotatingJsonRpcProvider extends JsonRpcProvider {
     }
   }
 
+  /** Only a plain read can join an aggregate: `[call, blockTag?]` with a call of just `to` and `data`, not to Multicall3 itself. */
   private batchable(payload: JsonRpcPayload): boolean {
-    if (!this.multicall || payload.method !== 'eth_call' || !Array.isArray(payload.params) || payload.params.length > 2) return false;
-    const call = payload.params[0] as Record<string, unknown> | null;
-    if (!call || typeof call.to !== 'string' || typeof call.data !== 'string') return false;
-    return Object.keys(call).every(key => key === 'to' || key === 'data') && call.to.toLowerCase() !== this.multicall;
+    if (!this.multicall || payload.method !== 'eth_call' || !Array.isArray(payload.params)) return false;
+    const [call, , ...overrides] = payload.params as [Record<string, unknown> | null, unknown?, ...unknown[]];
+    if (overrides.length > 0 || !call || typeof call.to !== 'string' || typeof call.data !== 'string') return false;
+    const onlyTarget = Object.keys(call).every(key => key === 'to' || key === 'data');
+    return onlyTarget && call.to.toLowerCase() !== this.multicall;
   }
 
   private enqueue(payload: JsonRpcPayload): Promise<JsonRpcResult[]> {
@@ -131,12 +133,14 @@ export class RotatingJsonRpcProvider extends JsonRpcProvider {
     if (this.batches.get(key) !== queued) return;
     this.batches.delete(key);
     const batch = queued.calls;
+    const [first] = batch;
+    if (!first) return;
     const single = (entry: QueuedCall) => this.sendPayload(entry.payload).then(entry.resolve, entry.reject);
-    if (batch.length === 1) return single(batch[0]!);
+    if (batch.length === 1) return single(first);
     let results: Array<{ success: boolean; returnData: string }>;
     try {
       const data = MULTICALL3_IFACE.encodeFunctionData('aggregate3', [batch.map(entry => ({ target: entry.call.to, allowFailure: true, callData: entry.call.data }))]);
-      const [response] = await this.sendPayload({ jsonrpc: '2.0', id: batch[0]!.payload.id, method: 'eth_call', params: [{ to: this.multicall, data }, queued.blockTag] });
+      const [response] = await this.sendPayload({ jsonrpc: '2.0', id: first.payload.id, method: 'eth_call', params: [{ to: this.multicall, data }, queued.blockTag] });
       const encoded = (response as { result?: unknown } | undefined)?.result;
       if (typeof encoded !== 'string') throw new Error('Multicall3 aggregate failed');
       results = MULTICALL3_IFACE.decodeFunctionResult('aggregate3', encoded)[0];
@@ -146,8 +150,9 @@ export class RotatingJsonRpcProvider extends JsonRpcProvider {
       await Promise.all(batch.map(single));
       return;
     }
-    batch.forEach((entry, index) => {
-      const { success, returnData } = results[index]!;
+    results.forEach(({ success, returnData }, index) => {
+      const entry = batch[index];
+      if (!entry) return;
       const id = entry.payload.id;
       // A failed read answers like a node does for a reverted eth_call, so ethers decodes the revert itself.
       entry.resolve([success ? { id, result: returnData } : { id, error: { code: 3, message: 'execution reverted', data: returnData } } as unknown as JsonRpcResult]);

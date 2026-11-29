@@ -120,6 +120,22 @@ describe('stake eligibility for display', () => {
     expect(result.get(59096)).toEqual({ owner, stakeable: true });
   });
 
+  it('retries a failed Antscan read after a minute, not on every pools refresh', async () => {
+    vi.useFakeTimers();
+    try {
+      const request = vi.fn<typeof fetch>().mockImplementation(async () => new Response('', { status: 404 }));
+      const indexer = new AntscanIndexer('https://scan', request);
+      await expect(indexer.stakeEligibility()).rejects.toThrow();
+      await expect(indexer.stakeEligibility()).rejects.toThrow();
+      expect(request).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(60_000);
+      await expect(indexer.stakeEligibility()).rejects.toThrow();
+      expect(request).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('parses Antscan agents and skips malformed rows', async () => {
     const body = { readAt: 42, agents: [{ agentId: '7', owner: '0xAA', stakeable: true }, { agentId: '0', stakeable: true }, { agentId: '8', owner: null }] };
     const indexer = new AntscanIndexer('https://scan', async () => new Response(JSON.stringify(body)));

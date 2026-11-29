@@ -219,7 +219,7 @@ describe('RotatingJsonRpcProvider Multicall3 batching', () => {
     const { transport, bodies } = aggregating(() => ({ success: true, returnData: '0x01' }), true);
     const provider = new RotatingJsonRpcProvider(['https://a'], 8453, { transport, multicall: MULTICALL });
     await Promise.all([provider._send(call(1, '0x00000000000000000000000000000000000000a1', '0x11')), provider._send(call(2, '0x00000000000000000000000000000000000000b2', '0x22'))]);
-    expect(bodies.map(body => body.params[0]!.to.slice(-2))).toEqual(['ca', 'a1', 'b2'].map(suffix => suffix === 'ca' ? MULTICALL.toLowerCase().slice(-2) : suffix));
+    expect(bodies.map(body => body.params[0]!.to.toLowerCase())).toEqual([MULTICALL.toLowerCase(), '0x00000000000000000000000000000000000000a1', '0x00000000000000000000000000000000000000b2']);
 
     bodies.length = 0;
     await Promise.all([
