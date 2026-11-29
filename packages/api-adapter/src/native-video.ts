@@ -1,7 +1,4 @@
 import { componentMatchesAttributes, type UnitBillingComponentV1, type UnitBillingMatchKeyV1 } from '@antseed/protocol/billing';
-
-/** Whether a price component applies to a create's billing attributes, exactly as settlement matches it. */
-export { componentMatchesAttributes };
 import type { NativeVideoProtocol, SerializedHttpRequest, SerializedHttpResponse } from './types.js';
 import { extractRequestBodyFields, headerValue, parseJsonObject } from './utils.js';
 import { inlineVideoSeconds } from './mp4.js';
@@ -182,7 +179,17 @@ export function referenceVideoPriceProblem(
     return null;
   }
   if (!video?.referenceVideo) return null;
-  const attributes = nativeVideoAttributes(service, video, options);
+  return referenceVideoAttributesPriceProblem(nativeVideoAttributes(service, video, options), components);
+}
+
+/**
+ * `referenceVideoPriceProblem` for a create whose billed attributes (`nativeVideoAttributes`) the caller already has.
+ */
+export function referenceVideoAttributesPriceProblem(
+  attributes: Partial<Record<UnitBillingMatchKeyV1, string>>,
+  components: readonly Pick<UnitBillingComponentV1, 'match'>[] | undefined,
+): string | null {
+  if (attributes.reference_video !== 'true') return null;
   const priced = components?.some((component) => component.match?.reference_video === 'true'
     && componentMatchesAttributes(component, attributes));
   return priced ? null : 'This service does not take reference videos at these options';

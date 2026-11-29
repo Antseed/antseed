@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolvePluginPackage } from '../../../plugins/registry.js';
-import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupProviderModelWarnings, setupServiceIdProblem, setupUnitBillingAnswer, setupUpstreamModelProblem } from './setup.js';
+import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupBaseUrlProblem, setupProviderModelWarnings, setupServiceIdProblem, setupUnitBillingAnswer, setupUpstreamModelProblem } from './setup.js';
 
 test('resolvePluginPackage resolves trusted plugin aliases', () => {
   assert.equal(resolvePluginPackage('openai'), '@antseed/provider-openai');
@@ -88,11 +88,41 @@ test('setupUpstreamModelProblem keeps a Runware service off a model the plugin w
   assert.equal(setupUpstreamModelProblem('fal-video', 'bytedance/seedance-2.5/text-to-video', ''), null);
 });
 
-test('setupServiceIdProblem refuses an ID a seller can\'t announce or one that differs from an earlier one only by case', () => {
-  assert.match(setupServiceIdProblem('x'.repeat(65), []) ?? '', /at most 64 characters/);
-  assert.equal(setupServiceIdProblem('x'.repeat(64), []), null);
-  assert.match(setupServiceIdProblem('Demo', ['demo']) ?? '', /Demo differs from demo, added already, only by case/);
-  assert.equal(setupServiceIdProblem('demo-2', ['demo']), null);
+test('setupServiceIdProblem refuses an ID a seller can\'t announce or its plugin would get split', () => {
+  for (const plugin of ['runware-video', 'openai']) {
+    assert.match(setupServiceIdProblem(plugin, 'x'.repeat(65), []) ?? '', /at most 64 characters/);
+    assert.equal(setupServiceIdProblem(plugin, 'x'.repeat(64), []), null);
+    assert.match(setupServiceIdProblem(plugin, 'scene,fast', []) ?? '', /can't contain a comma/);
+  }
+});
+
+test('setupServiceIdProblem refuses a case-only twin only for a plugin that reads its aliases case-blind', () => {
+  assert.match(setupServiceIdProblem('runware-video', 'Demo', ['demo']) ?? '', /Demo differs from demo, added already, only by case/);
+  assert.equal(setupServiceIdProblem('runware-video', 'demo-2', ['demo']), null);
+  // fal-video serves each ID as its own endpoint, so case-distinct IDs are two services.
+  assert.equal(setupServiceIdProblem('fal-video', 'Demo', ['demo']), null);
+  assert.equal(setupServiceIdProblem('@someone/custom-plugin', 'Demo', ['demo']), null);
+});
+
+test('setupServiceIdProblem refuses a video service another provider of the same plugin offers', () => {
+  const others = {
+    runware: { plugin: '@antseed/provider-runware-video', services: { seedance: {}, old: { enabled: false } } },
+    fal: { plugin: 'fal-video', services: { kling: {} } },
+    openai: { plugin: 'openai', services: { chat: {} } },
+  };
+  assert.match(setupServiceIdProblem('runware-video', 'seedance', [], others) ?? '', /Provider runware offers the video service seedance already/);
+  // Another plugin's offer, a turned-off one, or a service that isn't video don't stop the seller.
+  assert.equal(setupServiceIdProblem('runware-video', 'kling', [], others), null);
+  assert.equal(setupServiceIdProblem('runware-video', 'old', [], others), null);
+  assert.equal(setupServiceIdProblem('openai', 'chat', [], others), null);
+});
+
+test('setupBaseUrlProblem refuses a base URL a plugin that sends its key there would not start on', () => {
+  for (const url of ['http://runware.example', 'https://runware.example?x=1', 'https://runware.example#a', 'https://user:pass@runware.example', 'not a url']) {
+    assert.match(setupBaseUrlProblem('runware-video', url) ?? '', /starts only on https/, url);
+  }
+  for (const url of ['https://runware.example', 'http://localhost:8080']) assert.equal(setupBaseUrlProblem('runware-video', url), null);
+  assert.equal(setupBaseUrlProblem('openai', 'http://upstream.example'), null);
 });
 
 test('setupProviderModelWarnings names a provider whose Runware models the seller\'s alias map would decide', () => {

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 /* Small JSON files plugins keep in the seller's data directory (`ANTSEED_DATA_DIR`). */
 
@@ -32,10 +32,19 @@ export function readJsonRecordStrict(dir: string, name: string): Record<string, 
 
 /**
  * Writes `data` as `name` in `dir`, readable by the owner only, through a temporary file so a crash never leaves half of
- * it, and on disk before it returns, so a record a caller acts on survives a power loss. Throws on failure.
+ * it, and on disk before it returns, so a record a caller acts on survives a power loss (also the directories it had to
+ * create for it). Throws on failure.
  */
 export function writeJsonFileAtomic(dir: string, name: string, data: unknown): void {
-  mkdirSync(dir, { recursive: true });
+  const created = mkdirSync(dir, { recursive: true });
+  if (created !== undefined) {
+    // Each new directory's entry goes on disk in its parent, or a power loss could take the path, and the record, with it.
+    const first = resolve(created);
+    for (let entry = resolve(dir); ; entry = dirname(entry)) {
+      syncDirectory(dirname(entry));
+      if (entry === first || dirname(entry) === entry) break;
+    }
+  }
   const file = join(dir, name);
   // This write's own temporary file, created new: another writer of the same record can't truncate or reuse it.
   const temp = `${file}.${randomBytes(6).toString('hex')}.tmp`;

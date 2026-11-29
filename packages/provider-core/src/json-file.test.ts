@@ -3,13 +3,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const sync = vi.hoisted(() => ({ fail: false, calls: 0 }));
+const sync = vi.hoisted(() => ({ fail: false, calls: 0, paths: new Map<number, string>(), synced: [] as string[] }));
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof import('node:fs')>();
   return {
     ...fs,
+    openSync: (...args: Parameters<typeof fs.openSync>) => {
+      const fd = fs.openSync(...args);
+      sync.paths.set(fd, String(args[0]));
+      return fd;
+    },
     fsyncSync: (fd: number) => {
       sync.calls += 1;
+      sync.synced.push(sync.paths.get(fd) ?? '');
       if (sync.fail) throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' });
       fs.fsyncSync(fd);
     },
@@ -22,6 +28,8 @@ let dir: string;
 afterEach(() => {
   sync.fail = false;
   sync.calls = 0;
+  sync.paths.clear();
+  sync.synced = [];
   if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -32,6 +40,21 @@ describe('writeJsonFileAtomic', () => {
     expect(readJsonRecordStrict(dir, 'record.json')).toEqual({ a: 1 });
     if (process.platform !== 'win32') expect(statSync(join(dir, 'record.json')).mode & 0o777).toBe(0o600);
     expect(sync.calls).toBe(process.platform === 'win32' ? 1 : 2);
+  });
+
+  it('puts each directory it creates on disk in its parent, so a power loss can\'t take the new path with the record', () => {
+    dir = mkdtempSync(join(tmpdir(), 'json-file-'));
+    const nested = join(dir, 'a', 'b');
+    writeJsonFileAtomic(nested, 'record.json', { a: 1 });
+    expect(readJsonRecordStrict(nested, 'record.json')).toEqual({ a: 1 });
+    if (process.platform === 'win32') return;
+    const synced = sync.synced.filter((path) => !path.endsWith('.tmp'));
+    // The parents of b and of a first, then b itself for the record's rename.
+    expect(synced).toEqual([join(dir, 'a'), dir, nested]);
+    // A directory that exists already needs only the rename synced.
+    sync.synced = [];
+    writeJsonFileAtomic(nested, 'record.json', { a: 2 });
+    expect(sync.synced.filter((path) => !path.endsWith('.tmp'))).toEqual([nested]);
   });
 
   it('throws, and leaves the previous file in place, when the contents cannot be put on disk', () => {

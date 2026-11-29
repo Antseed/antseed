@@ -7,11 +7,11 @@ import { checkSellerReadiness } from '@antseed/node/payments';
 import { getGlobalOptions } from '../types.js';
 import { loadConfig, saveConfig } from '../../../config/loader.js';
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js';
-import { assertValidConfig, inlineServiceAliases, sellerStartProblems } from '../../../config/validation.js';
-import { TRUSTED_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol } from '../../../plugins/registry.js';
+import { assertValidConfig, inlineServiceAliases, sellerStartProblems, videoOfferedBy } from '../../../config/validation.js';
+import { TRUSTED_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl } from '../../../plugins/registry.js';
 import { installPlugin } from '../../../plugins/manager.js';
 import type { AntseedConfig, SellerProviderConfig, SellerServiceConfig } from '../../../config/types.js';
-import { isImageModelId } from '@antseed/provider-core';
+import { isImageModelId, isSecureVideoBaseUrl } from '@antseed/provider-core';
 import { parseServiceUnitBillingModelsInput } from '../../../config/service-metadata.js';
 import { promptServiceCapabilities } from './capability-prompts.js';
 import { createIdentityClient, createStakingClient, normalizeHttpRpcUrl } from '../../payment-utils.js';
@@ -57,13 +57,30 @@ export function setupCachedPriceProblem(cached: number, input: number): string |
 }
 
 /**
- * Why the wizard can't take a service ID, or null: longer than a seller announces, or differing from one added earlier
- * only by case (a plugin reads aliases case-blind, so the two would share one model).
+ * Why the wizard can't take a service ID, or null: longer than a seller announces; with a comma, which splits it in the
+ * list its plugin gets; for a plugin that serves only the models it knows, differing from one added earlier only by case
+ * (it reads aliases case-blind, so the two would share one model); for a video plugin, offered already by another of
+ * `otherProviders` with the same plugin (a video job stays with the upstream that took it).
  */
-export function setupServiceIdProblem(serviceId: string, earlier: readonly string[]): string | null {
+export function setupServiceIdProblem(
+  pluginName: string,
+  serviceId: string,
+  earlier: readonly string[],
+  otherProviders: Record<string, SellerProviderConfig> = {},
+): string | null {
   if (serviceId.length > MAX_SERVICE_NAME_LENGTH) return `A service ID is at most ${MAX_SERVICE_NAME_LENGTH} characters, the most a seller announces.`;
-  const twin = earlier.find((id) => id !== serviceId && id.toLowerCase() === serviceId.toLowerCase());
-  return twin ? `${serviceId} differs from ${twin}, added already, only by case; the two would share one model alias.` : null;
+  if (serviceId.includes(',')) return 'A service ID can\'t contain a comma: the seller passes its plugin the service IDs as a comma-separated list.';
+  const twin = knownUpstreamModels(pluginName) && earlier.find((id) => id !== serviceId && id.toLowerCase() === serviceId.toLowerCase());
+  if (twin) return `${serviceId} differs from ${twin}, added already, only by case; the two would share one model alias.`;
+  const offeredBy = videoOfferedBy(otherProviders, pluginName, serviceId);
+  return offeredBy ? `Provider ${offeredBy} offers the video service ${serviceId} already, and the seller won't start on two: a video job stays with the upstream that took it.` : null;
+}
+
+/** Why the wizard can't take a base URL, or null: a plugin that sends its key there starts only on a secure one. */
+export function setupBaseUrlProblem(pluginName: string, baseUrl: string): string | null {
+  return requiresHttpsBaseUrl(pluginName) && !isSecureVideoBaseUrl(baseUrl)
+    ? `${pluginName} sends its key and buyer media to its base URL, so it starts only on https (plain http only to this machine), without credentials, query or fragment.`
+    : null;
 }
 
 /**
@@ -85,7 +102,7 @@ export function setupUpstreamModelProblem(pluginName: string, serviceId: string,
  */
 export function setupProviderModelWarnings(providerName: string, entry: SellerProviderConfig, env: NodeJS.ProcessEnv): string[] {
   if (!knownUpstreamModels(entry.plugin?.trim() ?? '')) return [];
-  const warnings = sellerStartProblems({ [providerName]: entry }, env);
+  const warnings = sellerStartProblems({ [providerName]: entry }, env).map((problem) => problem.text);
   if (Object.keys(entry.services ?? {}).length > 0 && Object.keys(inlineServiceAliases(entry.services)).length === 0) {
     warnings.push(`${providerName}'s services are named by their own model IDs, so the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON, if set, maps them instead; keep it free of them`);
   }
@@ -276,8 +293,13 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
           console.log(chalk.yellow(`\nProvider "${providerName}" already exists. Updating it.`));
         }
 
-        const baseUrlInput = await rl.question('Base URL (leave empty for default): ');
-        const baseUrl = baseUrlInput.trim() || undefined;
+        let baseUrl: string | undefined;
+        for (;;) {
+          baseUrl = (await rl.question('Base URL (leave empty for default): ')).trim() || undefined;
+          const problem = baseUrl ? setupBaseUrlProblem(pluginName, baseUrl) : null;
+          if (!problem) break;
+          console.log(chalk.yellow(`  ${problem}`));
+        }
 
         console.log('');
         for (const line of SETUP_PRICING_NOTE) console.log(chalk.dim(line));
@@ -300,13 +322,15 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
 
         console.log(chalk.bold('\nAdd your first service:\n'));
         const services: Record<string, SellerServiceConfig> = {};
+        // This provider's entry is replaced as a whole; the others stay.
+        const otherProviders = Object.fromEntries(Object.entries(config.seller.providers).filter(([name]) => name !== providerName));
         let pricingSource: 'env' | 'inline' | undefined;
         let addMore = true;
         while (addMore) {
           const serviceIdInput = await rl.question('Service ID (e.g., claude-sonnet-4-6, gpt-4o): ');
           const serviceId = serviceIdInput.trim();
           if (!serviceId) break;
-          const idProblem = setupServiceIdProblem(serviceId, Object.keys(services));
+          const idProblem = setupServiceIdProblem(pluginName, serviceId, Object.keys(services), otherProviders);
           if (idProblem) {
             console.log(chalk.yellow(`  ${idProblem}`));
             continue;

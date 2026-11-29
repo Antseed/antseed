@@ -29,6 +29,7 @@ import {
   serviceTag,
   classifyRunwarePoll,
   createSubmitTimeoutMs,
+  isRunwareMediaHost,
   JOB_DEADLINE_MS,
   jobRequestId,
   parseJobRequestId,
@@ -218,6 +219,11 @@ const plugin: AntseedProviderPlugin = {
         if (rejection?.code === 'insufficientCredits') {
           return error(request, 402, 'upstream_out_of_credit', 'The seller\'s upstream account is out of credit');
         }
+        // A refused key, in any status (Runware may answer it 400 or even 200), is the seller's problem, not the buyer's
+        // request: a bare 401 the seller shows the buyer as its upstream being unavailable.
+        if (upstream.status === 401 || rejection?.code === 'invalidApiKey') {
+          return error(request, 401, 'upstream_auth_failed', 'Runware rejected the seller\'s API key');
+        }
         // A rate limit in the answer's body, whatever its status, is passed on as one too.
         const kind = runwareErrorKind(rejection?.code);
         if (kind === 'rate_limited') return rateLimited();
@@ -279,17 +285,20 @@ const plugin: AntseedProviderPlugin = {
     };
     const failedJobs = failedJobStore(dataDir);
     /**
-     * Ends a job Runware reports failed: FAILED, unless another retrieve is still delivering its video, whose charge needs
-     * the payment channel that FAILED would close; then the job stays IN_PROGRESS until that retrieve is done. The buyer
-     * gets `reason`; the saved record keeps `savedReason`.
+     * Ends a job Runware reports failed, with Runware's `reason` for the buyer: FAILED, which lets the seller release the
+     * job's one-off payment channel at once, also for a job Runware no longer knows. Unless another retrieve is still
+     * delivering its video, whose charge needs that channel; then the job stays IN_PROGRESS until that retrieve is done.
      */
-    const endJob = (request: SerializedHttpRequest, job: { taskUUID: string; acceptedAt: number; reason: string; savedReason: string; log: string; othersDelivering: boolean }) => {
+    const endJob = (request: SerializedHttpRequest, job: { service: string; taskUUID: string; acceptedAt: number; reason: string; othersDelivering: boolean }) => {
       if (job.othersDelivering) return json(request, 200, { status: 'IN_PROGRESS' });
+      // A moderation reason can describe the buyer's prompt or media. A content-free seller keeps no request content, so
+      // neither its log nor its saved record holds the reason.
+      const contentFree = isContentFreeLogging();
       // Unsaved, the job stays open and ends at its deadline, which needs no record.
-      if (!failedJobs.record(job.taskUUID, { acceptedAt: job.acceptedAt, reason: job.savedReason })) {
+      if (!failedJobs.record(job.taskUUID, { acceptedAt: job.acceptedAt, reason: contentFree ? 'Runware reports the job failed' : job.reason })) {
         return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
       }
-      console.warn(job.log);
+      console.warn(`[runware-video] ${job.service} job ${job.taskUUID} failed${contentFree ? '' : `: ${job.reason}`}`);
       return json(request, 200, { status: 'FAILED', error: job.reason });
     };
 
@@ -368,17 +377,12 @@ const plugin: AntseedProviderPlugin = {
             const poll = classifyRunwarePoll(response.status, await readJson(response), taskUUID);
             if (poll.state === 'unavailable') return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
             if (poll.state === 'failed') {
-              // FAILED lets the seller release the job's one-off payment channel at once, also for a job Runware no longer knows.
-              // A moderation reason can describe the buyer's prompt or media, so it is logged only when content may be.
-              // Content-free sellers keep no request content, so neither the log nor the saved record holds the reason.
-              const contentFree = isContentFreeLogging();
-              const log = `[runware-video] ${service} job ${taskUUID} failed${contentFree ? '' : `: ${poll.reason}`}`;
-              return endJob(request, { taskUUID, acceptedAt, reason: poll.reason, savedReason: contentFree ? 'Runware reports the job failed' : poll.reason, log, othersDelivering: hold.othersDelivering(taskUUID) });
+              return endJob(request, { service, taskUUID, acceptedAt, reason: poll.reason, othersDelivering: hold.othersDelivering(taskUUID) });
             }
             if (poll.state === 'queued') return json(request, 200, { status: 'IN_QUEUE' });
             if (poll.state === 'processing') return json(request, 200, { status: 'IN_PROGRESS' });
             if (!poll.videoURL) return error(request, 502, 'video_download_unavailable', 'Runware result has no video');
-            const file = await fetchVideoFile(poll.videoURL, signal);
+            const file = await fetchVideoFile(poll.videoURL, signal, { allowedHost: isRunwareMediaHost });
             if (file.status === 404 || file.status === 410) {
               // A stale result link is not a gone job: the buyer polls again for a fresh one.
               await file.body?.cancel();

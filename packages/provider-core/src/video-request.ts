@@ -26,6 +26,18 @@ export function isSecureUpstreamUrl(url: string): boolean {
   }
 }
 
+/**
+ * Whether `value` is a base URL a video provider can start on (`videoProviderBaseUrl`) and safely send its key and buyer
+ * media to (`isSecureUpstreamUrl`).
+ */
+export function isSecureVideoBaseUrl(value: string): boolean {
+  try {
+    return isSecureUpstreamUrl(videoProviderBaseUrl(value, '', 'base URL'));
+  } catch {
+    return false;
+  }
+}
+
 /** A video provider's services (`ANTSEED_ALLOWED_SERVICES`): at least one, each at most `MAX_SERVICE_NAME_LENGTH` characters. */
 export function videoProviderServices(value: string | undefined): string[] {
   const services = parseCsv(value);

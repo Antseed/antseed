@@ -308,6 +308,21 @@ test('the dashboard refuses a model that differs from another only by case, or w
   assert.throws(() => applySellerSettingsPatch(raw(), add(long), null, sellerEnv), /is longer than 64 characters/)
 })
 
+test('the dashboard refuses to turn on a video service another started provider of the same plugin offers', () => {
+  const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
+  // The short and the package name of the plugin run under one name, which the seller keys video offers by.
+  const raw = () => ({ seller: { providers: {
+    runware: { plugin: 'runware-video', services: { seedance: { upstreamModel: 'bytedance:seedance@2.5' } } },
+    backup: { plugin: '@antseed/provider-runware-video', services: { kling: { upstreamModel: 'klingai:kling-video@3-pro' }, seedance: { upstreamModel: 'bytedance:seedance@2.5', enabled: false } } },
+  } } })
+  const sellerEnv = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ seedance: { 'fal-video': perSecond }, kling: { 'fal-video': perSecond } }) }
+  const turnOn = { pricing: [{ provider: 'backup', service: 'seedance', enabled: true }] }
+  assert.throws(() => applySellerSettingsPatch(raw(), turnOn, null, sellerEnv), /runware\/seedance and backup\/seedance both offer the video service seedance through runware-video/)
+  assert.throws(() => applySellerSettingsPatch(raw(), turnOn, ['runware', 'backup'], sellerEnv), /both offer the video service seedance/)
+  // A provider this seller doesn't start offers nothing beside it.
+  assert.deepEqual(applySellerSettingsPatch(raw(), turnOn, ['backup'], sellerEnv), ['services', 'pricing'])
+})
+
 test('the dashboard neither adds nor turns on a Runware model the plugin would refuse at start', () => {
   const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
   const raw = () => ({ seller: { providers: {

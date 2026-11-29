@@ -40,8 +40,8 @@ describe('classifyRunwarePoll', () => {
   it('reads where the job stands', () => {
     expect(classifyRunwarePoll(200, { data: [] }, TASK)).toEqual({ state: 'queued' });
     expect(classifyRunwarePoll(200, entry('processing'), TASK)).toEqual({ state: 'processing' });
-    expect(classifyRunwarePoll(200, entry('success', { videoURL: 'https://vm.example/v.mp4' }), TASK)).toEqual({ state: 'succeeded', videoURL: 'https://vm.example/v.mp4' });
-    expect(classifyRunwarePoll(200, entry('success', { videoURL: 'http://vm.example/v.mp4' }), TASK)).toEqual({ state: 'succeeded' });
+    expect(classifyRunwarePoll(200, entry('success', { videoURL: 'https://vm.runware.ai/v.mp4' }), TASK)).toEqual({ state: 'succeeded', videoURL: 'https://vm.runware.ai/v.mp4' });
+    expect(classifyRunwarePoll(200, entry('success', { videoURL: 'http://vm.runware.ai/v.mp4' }), TASK)).toEqual({ state: 'succeeded' });
     expect(classifyRunwarePoll(200, entry('mystery'), TASK)).toEqual({ state: 'unavailable' });
   });
 

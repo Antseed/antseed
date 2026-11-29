@@ -1,9 +1,6 @@
-import type { ProviderRequestRefusal, SerializedHttpRequest, ServiceUnitBillingModelsV1 } from '@antseed/node';
-import { componentMatchesAttributes, nativeVideoAttributes, nativeVideoFacts } from '@antseed/api-adapter';
+import type { ProviderRequestRefusal, SerializedHttpRequest, UnitBillingComponentV1 } from '@antseed/node';
+import { nativeVideoAttributes, nativeVideoFacts, referenceVideoAttributesPriceProblem } from '@antseed/api-adapter';
 import { aspectRatioOf, audioOf } from './translate.js';
-
-/** A unit price: what it costs and the options it applies to. */
-type PriceComponent = NonNullable<ServiceUnitBillingModelsV1[string]['fal-video']>['components'][number];
 
 /**
  * The options a create must name where its price depends on them: left out, the plugin or Runware picks them (the model's
@@ -19,12 +16,12 @@ const PRICED_OPTIONS = [
 /** A service's pricing as the create checks read it, worked out once from its components. */
 export interface CreatePricing {
   /** The reference-video prices above zero: Runware always bills a reference video's seconds. */
-  paidReference: readonly PriceComponent[];
+  paidReference: readonly UnitBillingComponentV1[];
   /** The matches of the components that price by one of the options a create must name. */
   optionMatches: readonly Partial<Record<string, string>>[];
 }
 
-export function createPricing(components: readonly PriceComponent[]): CreatePricing {
+export function createPricing(components: readonly UnitBillingComponentV1[]): CreatePricing {
   return {
     paidReference: components.filter(component => component.match?.reference_video === 'true' && component.priceUsd > 0),
     optionMatches: components.map(component => component.match ?? {}).filter(match => PRICED_OPTIONS.some(option => match[option.key] !== undefined)),
@@ -50,9 +47,8 @@ export function createPriceProblem(pricing: CreatePricing, request: SerializedHt
     return { statusCode: 422, code: 'invalid_video_request', message: err instanceof Error ? err.message : String(err) };
   }
   // As settlement matches a price: every option it names applies to the create (a surcharge for 720p doesn't cover 480p).
-  if (billed.reference_video === 'true' && !pricing.paidReference.some(component => componentMatchesAttributes(component, billed))) {
-    return { statusCode: 400, code: 'unsupported_video_input', message: 'This service does not take reference videos at these options' };
-  }
+  const unpricedReference = referenceVideoAttributesPriceProblem(billed, pricing.paidReference);
+  if (unpricedReference) return { statusCode: 400, code: 'unsupported_video_input', message: unpricedReference };
   for (const option of PRICED_OPTIONS) {
     if (option.named(body) !== undefined) continue;
     const deciding = pricing.optionMatches.filter(match => match[option.key] !== undefined

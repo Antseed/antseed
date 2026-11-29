@@ -1511,7 +1511,7 @@ test('the model check reads the alias map the seller starts with: the config\'s 
 });
 
 test('an edit that makes a provider read a malformed environment alias map is a problem, named without the value', async () => {
-  const { sellerStartProblems, problemsAdded } = await import('./validation.js');
+  const { startProblemsAdded } = await import('./validation.js');
   const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
   // The inline alias masks the environment's map; turning its service off exposes it.
   const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: {
@@ -1521,10 +1521,10 @@ test('an edit that makes a provider read a malformed environment alias map is a 
   const env = { ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"secret-looking": ' };
   const disabled = structuredClone(providers);
   disabled.runware!.services.seedance!.enabled = false;
-  const added = problemsAdded((p) => sellerStartProblems(p, env), providers, disabled);
+  const added = startProblemsAdded(providers, disabled, env).map((problem) => problem.text);
   assert.deepEqual(added, ["runware would read ANTSEED_SERVICE_ALIAS_MAP_JSON from the seller's environment, which is not a valid alias map, so the seller refuses to start; fix that variable or set each service's upstream model"]);
   // Where the environment can't be read, nothing is claimed.
-  assert.deepEqual(problemsAdded((p) => sellerStartProblems(p, null), providers, disabled), []);
+  assert.deepEqual(startProblemsAdded(providers, disabled, null), []);
 });
 
 test('removing the only service with an alias is checked like any other edit', async () => {
@@ -1564,13 +1564,47 @@ test('an edit is refused when it adds what the seller would refuse at start beyo
   const atLimit = structuredClone(providers);
   atLimit.runware!.services['x'.repeat(64)] = { ...pricing, upstreamModel: 'bytedance:seedance@2.5' };
   assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, atLimit));
-  // A base URL the plugin won't send its key to; plain http only to this machine.
-  for (const [baseUrl, refused] of [['http://runware.example', true], ['https://runware.example', false], ['http://localhost:8080', false]] as const) {
+  // A base URL the plugin won't start on or send its key to; plain http only to this machine.
+  for (const [baseUrl, refused] of [
+    ['http://runware.example', true], ['https://runware.example?x=1', true], ['https://runware.example#a', true], ['https://user:pass@runware.example', true],
+    ['https://runware.example', false], ['https://runware.example/', false], ['http://localhost:8080', false],
+  ] as const) {
     const edited = structuredClone(providers);
     edited.runware!.baseUrl = baseUrl;
-    if (refused) assert.throws(() => assertNoNewSellerServiceProblems(providers, edited), /base URL must use https/);
-    else assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, edited));
+    if (refused) assert.throws(() => assertNoNewSellerServiceProblems(providers, edited), /base URL must be https/, baseUrl);
+    else assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, edited), baseUrl);
   }
+  // An ID with a comma reaches the plugin as two services, whatever its alias and price.
+  const comma = structuredClone(providers);
+  comma.runware!.services['scene,fast'] = { ...pricing, upstreamModel: 'bytedance:seedance@2.0-fast' };
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, comma), /runware\/scene,fast contains a comma/);
+  const openai: Record<string, SellerProviderConfig> = { openai: { plugin: 'openai', services: { chat: {} } } };
+  assert.throws(() => assertNoNewSellerServiceProblems(openai, { openai: { plugin: 'openai', services: { chat: {}, 'a,b': {} } } }), /openai\/a,b contains a comma/);
+});
+
+test('an edit is refused when two providers of one video plugin would offer the same video service', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const pricing = { unitBillingModels: { 'fal-video': perSecond } };
+  // The plugin named by its short and its package name runs under one name, which the seller keys video offers by.
+  const providers: Record<string, SellerProviderConfig> = {
+    runware: { plugin: 'runware-video', services: { seedance: { ...pricing, upstreamModel: 'bytedance:seedance@2.5' } } },
+    'runware-b': { plugin: '@antseed/provider-runware-video', services: { kling: { ...pricing, upstreamModel: 'klingai:kling-video@3-pro' }, seedance: { ...pricing, upstreamModel: 'bytedance:seedance@2.5', enabled: false } } },
+    fal: { plugin: 'fal-video', services: { seedance: pricing } },
+  };
+  assert.deepEqual(assertNoNewSellerServiceProblems(providers, structuredClone(providers)), []);
+  const enabled = structuredClone(providers);
+  delete enabled['runware-b']!.services.seedance!.enabled;
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, enabled), /runware\/seedance and runware-b\/seedance both offer the video service seedance through runware-video/);
+  const added = structuredClone(providers);
+  added.runware!.services.kling = { ...pricing, upstreamModel: 'klingai:kling-video@3-pro' };
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, added), /runware\/kling and runware-b\/kling both offer the video service kling/);
+  // Another plugin's providers have another name; a text service may be shared on the same terms.
+  const otherPlugin = structuredClone(providers);
+  otherPlugin.fal!.services.kling = pricing;
+  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, otherPlugin));
+  const text: Record<string, SellerProviderConfig> = { a: { plugin: 'openai', services: { chat: {} } } };
+  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(text, { ...text, b: { plugin: 'openai', services: { chat: {} } } }));
 });
 
 test('an edit is refused when it leaves a service of a unit-priced plugin without pricing for its protocol', async () => {

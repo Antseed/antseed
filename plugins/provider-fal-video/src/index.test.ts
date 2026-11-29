@@ -241,18 +241,19 @@ it('keeps a job open when its result answer breaks off before its body arrives',
   expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
 });
 
-it('ends a completed job whose 4xx result is too large to read, since its status alone is final', async () => {
-  for (const headers of [{ 'content-length': String(2 * 1024 * 1024) }, {}]) {
+it('ends a completed job whose refusal is too large to read, since its status alone is final', async () => {
+  for (const [status, headers] of [[422, { 'content-length': String(2 * 1024 * 1024) }], [422, {}], [404, {}]] as const) {
     vi.stubGlobal('fetch', vi.fn()
       .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))
-      .mockResolvedValueOnce(new Response('x'.repeat(2 * 1024 * 1024), { status: 422, headers })));
+      .mockResolvedValueOnce(new Response('x'.repeat(2 * 1024 * 1024), { status, headers })));
     const response = await stream(plugin.createProvider(config) as Provider);
-    expect(parse(response.body)).toEqual({ status: 'FAILED', error: 'fal answered HTTP 422 with no reason' });
+    expect(parse(response.body)).toEqual({ status: 'FAILED', error: `fal answered HTTP ${status} with no reason` });
   }
 });
 
-it('keeps a job open when a temporary or successful result is too large to read, which says nothing final', async () => {
-  for (const status of [500, 503, 200]) {
+it('keeps a job open when a result too large to read has a status that says nothing final about the job', async () => {
+  // An edge's or a key's 401 or 403 is about this fetch, not the job; the next one may deliver the video.
+  for (const status of [401, 403, 409, 500, 503, 200]) {
     vi.stubGlobal('fetch', vi.fn()
       .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))
       .mockResolvedValueOnce(new Response('x'.repeat(2 * 1024 * 1024), { status })));

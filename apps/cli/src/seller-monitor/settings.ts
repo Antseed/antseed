@@ -7,7 +7,7 @@ import { resolveGasRefuelConfig } from '../config/gas-refuel.js'
 import { configFromObject, resolveConfigPath } from '../config/loader.js'
 import { isPricedSellerService } from '../config/effective.js'
 import type { AntseedConfig, SellerFreeTierCLIConfig, TokenPricingUsdPerMillion } from '../config/types.js'
-import { cachedPriceProblem, configUnitPricingProblems, problemsAdded, sellerUnitPricingProblems, sellerStartProblems } from '../config/validation.js'
+import { cachedPriceProblem, configUnitPricingProblems, problemsAdded, sellerUnitPricingProblems, startProblemsAdded } from '../config/validation.js'
 import type { SellerProviderConfig } from '../config/types.js'
 import { ConsoleError } from '../console-error.js'
 import type { FreeTierProgramView, SellerUnitComponent, SellerAlertSettings, SellerAlertsPatch, SellerFreeTierProgramSettings, SellerSettings, SellerSettingsPatch } from '../gateway/console-api/types.js'
@@ -87,11 +87,7 @@ export async function patchSellerConfig<T = void>(configPath: string, dataDir: s
   const access = await sellerConfigAccess(configPath, dataDir)
   if (!access.writable) throw new ConsoleError(409, 'config_read_only', access.reason!)
   if (access.savesTo === 'config') return patchValidatedConfig(configPath, mutate, check)
-  const base = await readBaseRaw(configPath)
-  const edit = validatedEdit(mutate, check)
-  let result!: T
-  await patchConfigOverrides(dataDir, base, (raw) => { result = edit(raw) })
-  return result
+  return patchConfigOverrides(dataDir, await readBaseRaw(configPath), validatedEdit(mutate, check))
 }
 
 /** Drops every setting saved from the dashboard: the config file alone applies again (at the next restart). */
@@ -508,9 +504,10 @@ export function checkSellerSettingsEdit(before: AntseedConfig, after: AntseedCon
     if (!offered) bad(`At least one model must stay offered${named}: the seller does not start without one (and this dashboard with it)`)
   }
   const startedBefore = startedProvidersOf(before.seller.providers, startedProviders)
-  // What the seller would refuse to start on: a model its plugin doesn't serve, an ID too long, an insecure base URL.
-  const unserved = problemsAdded((providers) => sellerStartProblems(providers, sellerEnv), startedBefore, started)
-  if (unserved.length > 0) bad(unserved.join('; '))
+  // What the seller would refuse to start on: a model its plugin doesn't serve, an ID it can't take, an insecure base URL,
+  // a video service two of its providers offer.
+  const unserved = startProblemsAdded(startedBefore, started, sellerEnv)
+  if (unserved.length > 0) bad(unserved.map((problem) => problem.text).join('; '))
   const pricingCheck = sellerEnv ? (providers: Record<string, SellerProviderConfig>) => sellerUnitPricingProblems(providers, sellerEnv) : configUnitPricingProblems
   const unpriced = problemsAdded(pricingCheck, startedBefore, started)
   if (unpriced.length > 0) bad(`${unpriced.join('; ')}. Unit prices for a model are set in the config file; set them there, then turn the model on.`)

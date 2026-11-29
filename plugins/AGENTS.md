@@ -28,7 +28,7 @@ Every plugin is a published npm package (`@antseed/<dir>`), Node only, ES module
 | A protocol id is one of `WELL_KNOWN_SERVICE_API_PROTOCOLS` (`packages/protocol/src/service-api.ts`). The list is append-only: billing metadata encodes a protocol by its position. | `packages/protocol/src/billing.test.ts` |
 | Upstreams sharing a provider name offer a shared service on the same terms. A native video service has one upstream per name. The seller refuses to start otherwise. | `packages/node/tests/seller-self-health-error.test.ts` (`assertSameNameUpstreamsAgree`) |
 | A media request that would cost the upstream more than its billed price is refused in `checkRequest`, before payment and without calling the upstream. | each video plugin's `index.test.ts` ("before payment") |
-| The seller key never goes to a result URL (fal media, Model Studio signed URLs, Venice download URLs). Only fal's media CDN is fetched for fal images. | `provider-fal-image`, `provider-fal-video`, `provider-alibaba-video`, `provider-runware-video` tests ("without the seller key") |
+| The seller key never goes to a result URL (fal media, Model Studio signed URLs, Venice download URLs). Only fal's media CDN is fetched for fal images, and only Runware's own hosts (`isRunwareMediaHost`, through `fetchVideoFile`'s `allowedHost`) for Runware videos. | `provider-fal-image`, `provider-fal-video`, `provider-alibaba-video`, `provider-runware-video` tests ("without the seller key") |
 | Image and video services are never probed with a paid request. Their health comes from free calls in `checkServiceHealth` and `checkUpstreamAccount`. | `provider-fal-video` and `provider-venice-video` tests (`checkServiceHealth and checkUpstreamAccount`) |
 
 ## Add a plugin end to end

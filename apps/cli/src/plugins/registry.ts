@@ -1,4 +1,4 @@
-import type { ServiceApiProtocol } from '@antseed/node'
+import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/node'
 
 export interface TrustedPlugin {
   name: string
@@ -15,8 +15,8 @@ export interface TrustedPlugin {
    */
   knownModels?: readonly string[]
   /**
-   * A provider that sends its key and buyer media to its base URL, so it starts only on https (plain http only to this
-   * machine): the CLI and the seller dashboard refuse to save another.
+   * A provider that sends its key and buyer media to its base URL, so it starts only on an https URL (plain http only to
+   * this machine) without credentials, query or fragment: the CLI and the seller dashboard refuse to save another.
    */
   httpsOnly?: true
 }
@@ -122,6 +122,15 @@ export function knownUpstreamModels(nameOrPackage: string): readonly string[] | 
 /** Whether a plugin starts only on an https base URL (see `TrustedPlugin.httpsOnly`). */
 export function requiresHttpsBaseUrl(nameOrPackage: string): boolean {
   return trustedPlugin(nameOrPackage)?.httpsOnly === true
+}
+
+/**
+ * The name a trusted native-video provider runs under, or undefined for any other plugin. The seller keys a video offer
+ * by it and refuses to start on two providers of one name offering the same video service.
+ */
+export function videoProviderName(nameOrPackage: string): string | undefined {
+  const plugin = trustedPlugin(nameOrPackage)
+  return plugin && isNativeVideoProtocol(plugin.unitBillingProtocol) ? plugin.name : undefined
 }
 
 function trustedPlugin(nameOrPackage: string): TrustedPlugin | undefined {

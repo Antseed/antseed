@@ -46,15 +46,27 @@ const MAX_VIDEO_REDIRECTS = 3;
 /** The statuses fetch follows as redirects. */
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
+export interface VideoFileOptions {
+  /** The provider's result links may redirect: up to three are followed, each only to an https URL without credentials. */
+  followHttpsRedirects?: boolean;
+  /**
+   * The hosts the provider's results come from, checked before each connection (to the link and every redirect), so an
+   * upstream's answer can't send the seller to another host, such as one inside its own network. Any host when left out.
+   */
+  allowedHost?: (hostname: string) => boolean;
+}
+
 /**
  * Fetches a finished video from the link an upstream returned: without the seller key, and unencoded so its bytes
- * can be checked. A redirect is refused unless the provider's result links may redirect (`followHttpsRedirects`);
- * then up to three are followed, each only to an https URL without credentials.
+ * can be checked. A redirect is refused unless the provider's result links may redirect (`followHttpsRedirects`), and a
+ * host the provider's results don't come from (`allowedHost`) is never contacted.
  */
-export async function fetchVideoFile(url: string, signal: AbortSignal, options: { followHttpsRedirects?: boolean } = {}): Promise<Response> {
+export async function fetchVideoFile(url: string, signal: AbortSignal, options: VideoFileOptions = {}): Promise<Response> {
   const follow = options.followHttpsRedirects === true;
   let target = url;
   for (let redirects = 0; ; redirects += 1) {
+    const { hostname } = new URL(target);
+    if (options.allowedHost && !options.allowedHost(hostname)) throw new Error(`Refused a video download from ${hostname}`);
     const response = await fetch(target, { headers: { 'accept-encoding': 'identity' }, redirect: follow ? 'manual' : 'error', signal });
     const location = response.headers.get('location');
     if (!follow || !REDIRECT_STATUSES.has(response.status) || !location) return response;

@@ -14,8 +14,8 @@ import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
-import { knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl } from '../plugins/registry.js';
-import { isSecureUpstreamUrl, normalizeServiceModelMap, parseServiceAliasMap, parseServiceUnitBillingModelsJson, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
+import { knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, videoProviderName } from '../plugins/registry.js';
+import { isSecureVideoBaseUrl, normalizeServiceModelMap, parseServiceAliasMap, parseServiceUnitBillingModelsJson, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
 
 const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
@@ -186,26 +186,42 @@ function startingAliasMap(enabled: Record<string, SellerServiceConfig>, env: Nod
 }
 
 /**
- * What a provider's plugin would refuse at start, beyond pricing, in its enabled services (`seller start` drops a disabled
- * one, so turning it on is what adds the problem):
- * - a service ID longer than a seller announces;
+ * Something `seller start` would refuse in a config. `unserved-model`: a service mapped to a model its plugin doesn't
+ * serve, which the seller's own alias map may decide; `other`: anything else.
+ */
+export interface SellerStartProblem {
+  kind: 'unserved-model' | 'other';
+  text: string;
+}
+
+/**
+ * What the seller would refuse at start, beyond pricing, in the providers' enabled services (`seller start` drops a
+ * disabled one, so turning it on is what adds the problem):
+ * - a service ID longer than a seller announces, or with a comma, which splits it in the list its plugin gets;
  * - for a plugin that serves only the models it knows (`knownModels` in the registry): a service mapped, through the
  *   alias map it starts with, to another model; two services whose IDs differ only by case, which share one alias entry;
  *   an environment alias map the plugin can't read;
- * - for a plugin that sends its key to its base URL (`httpsOnly`): a base URL other than https or plain http to this
- *   machine.
+ * - for a plugin that sends its key to its base URL (`httpsOnly`): a base URL it can't start on or send its key to;
+ * - one video service offered by two providers of one video plugin: a video job stays with the upstream that took it.
  * With `env` null only what the config itself decides counts: a service mapped by the environment's alias map is left out.
  */
-export function sellerStartProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null = null): string[] {
-  const problems: string[] = [];
+export function sellerStartProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null = null): SellerStartProblem[] {
+  const problems: SellerStartProblem[] = [];
+  const other = (text: string) => problems.push({ kind: 'other', text });
+  const checked: Record<string, SellerProviderConfig> = {};
   for (const [provider, providerCfg] of Object.entries(providers)) {
     const plugin = providerCfg.plugin?.trim() ?? '';
     const enabled = enabledServices(providerCfg);
     for (const service of Object.keys(enabled)) {
-      if (service.length > MAX_SERVICE_NAME_LENGTH) problems.push(`${provider}/${service} is longer than ${MAX_SERVICE_NAME_LENGTH} characters, the most a seller announces`);
+      if (service.length > MAX_SERVICE_NAME_LENGTH) other(`${provider}/${service} is longer than ${MAX_SERVICE_NAME_LENGTH} characters, the most a seller announces`);
+      if (service.includes(',')) other(`${provider}/${service} contains a comma, so its plugin would get it as two services (seller start passes them as a comma-separated list); rename it`);
+      const offeredBy = videoOfferedBy(checked, plugin, service);
+      if (offeredBy) other(`${offeredBy}/${service} and ${provider}/${service} both offer the video service ${service} through ${videoProviderName(plugin)}, so the seller refuses to start: a video job stays with the upstream that took it; offer it from one of them`);
     }
-    if (requiresHttpsBaseUrl(plugin) && providerCfg.baseUrl && !isSecureUpstreamUrl(providerCfg.baseUrl)) {
-      problems.push(`${provider}'s base URL must use https (plain http only to this machine), since its key and buyer media go there; the seller refuses to start otherwise`);
+    checked[provider] = providerCfg;
+    const baseUrl = providerCfg.baseUrl?.trim();
+    if (requiresHttpsBaseUrl(plugin) && baseUrl && !isSecureVideoBaseUrl(baseUrl)) {
+      other(`${provider}'s base URL must be https (plain http only to this machine), without credentials, query or fragment, since its key and buyer media go there; the seller refuses to start otherwise`);
     }
     const known = knownUpstreamModels(plugin);
     if (known) problems.push(...upstreamModelProblems(provider, enabled, known, env));
@@ -213,29 +229,48 @@ export function sellerStartProblems(providers: Record<string, SellerProviderConf
   return problems;
 }
 
-function upstreamModelProblems(provider: string, enabled: Record<string, SellerServiceConfig>, known: readonly string[], env: NodeJS.ProcessEnv | null): string[] {
-  const problems: string[] = [];
+/**
+ * The provider among `providers` that offers `service` (enabled) as a video service of the same plugin as `plugin`, if
+ * any: the seller keys a video offer by its plugin's name, so it would refuse to start on a second one.
+ */
+export function videoOfferedBy(providers: Record<string, SellerProviderConfig>, plugin: string, service: string): string | undefined {
+  const name = videoProviderName(plugin);
+  if (!name) return undefined;
+  return Object.entries(providers).find(([, providerCfg]) => videoProviderName(providerCfg.plugin?.trim() ?? '') === name && Object.hasOwn(enabledServices(providerCfg), service))?.[0];
+}
+
+function upstreamModelProblems(provider: string, enabled: Record<string, SellerServiceConfig>, known: readonly string[], env: NodeJS.ProcessEnv | null): SellerStartProblem[] {
+  const problems: SellerStartProblem[] = [];
   // The alias map is keyed case-blind: two such services would share one model, and the plugin refuses them.
   const byKey = new Map<string, string>();
   for (const service of Object.keys(enabled)) {
     const twin = byKey.get(service.trim().toLowerCase());
-    if (twin !== undefined) problems.push(`${provider}/${twin} and ${provider}/${service} differ only by case, so they would share one model alias and the seller refuses to start; rename one`);
+    if (twin !== undefined) problems.push({ kind: 'other', text: `${provider}/${twin} and ${provider}/${service} differ only by case, so they would share one model alias and the seller refuses to start; rename one` });
     byKey.set(service.trim().toLowerCase(), service);
   }
   const aliases = startingAliasMap(enabled, env);
   if (aliases === 'unknown') return problems;
   if (aliases === 'invalid') {
     // The value itself is left out: it is the seller's environment.
-    if (Object.keys(enabled).length > 0) problems.push(`${provider} would read ${ALIAS_MAP_KEY} from the seller's environment, which is not a valid alias map, so the seller refuses to start; fix that variable or set each service's upstream model`);
+    if (Object.keys(enabled).length > 0) problems.push({ kind: 'other', text: `${provider} would read ${ALIAS_MAP_KEY} from the seller's environment, which is not a valid alias map, so the seller refuses to start; fix that variable or set each service's upstream model` });
     return problems;
   }
   for (const service of Object.keys(enabled)) {
     const upstream = aliases[service.trim().toLowerCase()] ?? service;
     if (known.includes(upstream)) continue;
     // The plugin is left out of the text: respelling it (alias or package) is not a new problem.
-    problems.push(`${provider}/${service} maps to ${upstream}, which its plugin does not serve, so the seller refuses to start; set its upstream model to one of ${known.join(', ')}`);
+    problems.push({ kind: 'unserved-model', text: `${provider}/${service} maps to ${upstream}, which its plugin does not serve, so the seller refuses to start; set its upstream model to one of ${known.join(', ')}` });
   }
   return problems;
+}
+
+/** The problems `sellerStartProblems` finds after a seller config edit that it did not find before. */
+export function startProblemsAdded(
+  before: Record<string, SellerProviderConfig>,
+  after: Record<string, SellerProviderConfig>,
+  env: NodeJS.ProcessEnv | null,
+): SellerStartProblem[] {
+  return addedEntries(sellerStartProblems(before, env), sellerStartProblems(after, env), (problem) => problem.text);
 }
 
 /**
@@ -266,7 +301,7 @@ function addedEntries<T>(before: readonly T[], after: readonly T[], key: (entry:
  */
 export function assertNoNewSellerServiceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): string[] {
   const unpriced = problemsAdded(configUnitPricingProblems, before, after);
-  const unserved = problemsAdded((providers) => sellerStartProblems(providers), before, after);
+  const unserved = startProblemsAdded(before, after, null).map((problem) => problem.text);
   const lines = [
     ...unserved,
     ...problemsAdded(sellerCachedPriceProblems, before, after),
@@ -278,9 +313,9 @@ export function assertNoNewSellerServiceProblems(before: Record<string, SellerPr
   const key = ({ provider, service, protocol }: UnpricedService) => `${provider}/${service}/${protocol}`;
   const envPricing = environmentUnitPricing(process.env);
   // A model this shell's alias map leaves unserved may still be mapped by the seller's own environment.
-  const unservedHere = problemsAdded((providers) => sellerStartProblems(providers, process.env), before, after)
-    .filter((problem) => !unserved.includes(problem))
-    .map((problem) => problem.includes(' maps to ') ? `${problem}, unless the seller's own ${ALIAS_MAP_KEY} maps it to one` : `${problem}, if the seller's own environment matches this shell's`);
+  const unservedHere = startProblemsAdded(before, after, process.env)
+    .filter((problem) => !unserved.includes(problem.text))
+    .map(({ kind, text }) => kind === 'unserved-model' ? `${text}, unless the seller's own ${ALIAS_MAP_KEY} maps it to one` : `${text}, if the seller's own environment matches this shell's`);
   return [
     ...unservedHere,
     ...addedEntries(unpricedServices(before, envPricing), unpricedServices(after, envPricing), key)

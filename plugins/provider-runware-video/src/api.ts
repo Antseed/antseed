@@ -28,6 +28,14 @@ export function runwareErrorReason(entry: RunwareError | undefined): string | un
   return typeof entry?.code === 'string' && entry.code.trim() ? entry.code.slice(0, 500) : undefined;
 }
 
+/**
+ * Whether a result link is on Runware's own media hosts (`vm.runware.ai` for videos): the seller fetches nothing else a
+ * Runware answer names, so an answer can't send it to a host inside its own network.
+ */
+export function isRunwareMediaHost(hostname: string): boolean {
+  return hostname === 'runware.ai' || hostname.endsWith('.runware.ai');
+}
+
 /** From this long after a job was accepted, a poll reports it failed without asking Runware: Runware answers `processing` forever for a task it lost. */
 export const JOB_DEADLINE_MS = 60 * 60_000;
 
@@ -88,7 +96,7 @@ export function classifyRunwarePoll(status: number, body: Record<string, unknown
   if (TEMPORARY_STATUSES.has(status) || status >= 500) return { state: 'unavailable' };
   // A temporary or account error anywhere in the answer says nothing final about the job, even beside a task's error.
   const errors = runwareErrors(body);
-  if (errors.some(entry => typeof entry.code === 'string' && (ACCOUNT_ERROR_CODES.has(entry.code) || RETRYABLE_ERROR_CODES.has(entry.code)))) {
+  if (errors.some(entry => (typeof entry.code === 'string' && ACCOUNT_ERROR_CODES.has(entry.code)) || runwareErrorKind(entry.code) !== undefined)) {
     return { state: 'unavailable' };
   }
   // A failed task is an error that names it with `status: "error"` and a code (Runware's documented failure).

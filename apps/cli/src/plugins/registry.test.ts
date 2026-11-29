@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { TRUSTED_PLUGINS, TRUSTED_PROVIDER_PLUGINS, TRUSTED_ROUTER_PLUGINS, TRUSTED_VERIFIER_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, resolvePluginPackage } from './registry.js'
+import { TRUSTED_PLUGINS, TRUSTED_PROVIDER_PLUGINS, TRUSTED_ROUTER_PLUGINS, TRUSTED_VERIFIER_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, resolvePluginPackage, videoProviderName } from './registry.js'
 
 test('trusted plugin registry keeps typed lists and verifier invariants', () => {
   assert.deepEqual(TRUSTED_PLUGINS, [
@@ -115,4 +115,18 @@ test('the registry lists the upstream models of every plugin that serves only kn
     .map((dir) => `@antseed/${dir}`)
   assert.ok(exporting.length >= 1)
   assert.deepEqual(exporting.sort(), TRUSTED_PROVIDER_PLUGINS.filter((plugin) => plugin.knownModels).map((plugin) => plugin.package).sort())
+})
+
+test('a video plugin\'s providers run under its registry name, which the seller keys its video offers by', () => {
+  assert.equal(videoProviderName('@antseed/provider-runware-video'), 'runware-video')
+  assert.equal(videoProviderName('fal-image'), undefined)
+  assert.equal(videoProviderName('openai'), undefined)
+  const pluginsDir = fileURLToPath(new URL('../../../../plugins/', import.meta.url))
+  const video = TRUSTED_PROVIDER_PLUGINS.filter((plugin) => videoProviderName(plugin.name))
+  assert.ok(video.length >= 4)
+  for (const plugin of video) {
+    const source = readFileSync(join(pluginsDir, plugin.package.replace('@antseed/', ''), 'src', 'index.ts'), 'utf8')
+    const names = [...source.matchAll(/^\s+name: '([^']+)',$/gm)].map((match) => match[1])
+    assert.deepEqual(names, [plugin.name, plugin.name], `${plugin.package}: the plugin and its provider are named ${plugin.name}`)
+  }
 })

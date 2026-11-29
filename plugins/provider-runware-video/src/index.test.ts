@@ -154,10 +154,23 @@ describe('create', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('answers 502 on a rejected key, a server error, a missing acknowledgment or a network failure', async () => {
+  it.each([401, 400, 200])('answers a key Runware refuses with HTTP %i as a bare 401, which the seller masks as its upstream being unavailable', async (status) => {
+    const fetchMock = vi.fn(async () => runware({ data: [], errors: [{ code: 'invalidApiKey', message: 'Invalid API key: sk-seller-secret.' }] }, status));
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await provider().handleRequest(create());
+    expect(response.statusCode).toBe(401);
+    expect(parse(response.body).error.code).toBe('upstream_auth_failed');
+    expect(Buffer.from(response.body).toString()).not.toContain('sk-seller-secret');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers a bare HTTP 401 as the seller\'s refused key too', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('unauthorized', { status: 401 })));
+    expect((await provider().handleRequest(create())).statusCode).toBe(401);
+  });
+
+  it('answers 502 on a server error, a missing acknowledgment or a network failure', async () => {
     vi.useFakeTimers();
-    vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 401)));
-    expect((await provider().handleRequest(create())).statusCode).toBe(502);
     vi.stubGlobal('fetch', vi.fn(async () => new Response('oops', { status: 500 })));
     expect((await withoutWaiting(provider().handleRequest(create()))).statusCode).toBe(502);
     vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [] })));
@@ -518,7 +531,7 @@ describe('retrieve', () => {
   it.each([
     ['still processing', { data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'processing' }] }],
     ['never queued', { data: [] }],
-    ['finished only after the deadline', { data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/v.mp4' }] }],
+    ['finished only after the deadline', { data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] }],
   ])('ends a job %s past the deadline as FAILED', async (_name, answer) => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.stubGlobal('fetch', vi.fn(async () => runware(answer)));
@@ -531,7 +544,7 @@ describe('retrieve', () => {
 
   it('streams the finished video without sending the seller key to the result URL', async () => {
     const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
-      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4', cost: 1.15 }] })
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4', cost: 1.15 }] })
       : new Response(Buffer.from('mp4-bytes'), { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': '9' } }));
     vi.stubGlobal('fetch', fetchMock);
     const chunks: Uint8Array[] = [];
@@ -539,7 +552,7 @@ describe('retrieve', () => {
     expect(response.statusCode).toBe(200);
     expect(Buffer.concat(chunks).toString()).toBe('mp4-bytes');
     expect(fetchMock.mock.calls[0]![1]?.headers).toMatchObject({ authorization: 'Bearer seller-secret' });
-    expect(fetchMock.mock.calls[1]![0]).toBe('https://vm.example/video.mp4');
+    expect(fetchMock.mock.calls[1]![0]).toBe('https://vm.runware.ai/video.mp4');
     expect(JSON.stringify(fetchMock.mock.calls[1]![1]?.headers)).not.toContain('seller-secret');
     // A redirect could send the seller anywhere, plain HTTP included.
     expect(fetchMock.mock.calls[1]![1]?.redirect).toBe('error');
@@ -553,7 +566,7 @@ describe('retrieve', () => {
     let finish!: () => void;
     const video = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array(4)); finish = () => controller.close(); } });
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
-      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] })
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4' }] })
       : new Response(video, { status: 200, headers: { 'content-type': 'video/mp4' } })));
     const p = provider();
     let started = false;
@@ -579,7 +592,7 @@ describe('retrieve', () => {
       if (url !== `${RUNWARE_DEFAULT_BASE_URL}/v1`) return new Response(video, { status: 200, headers: { 'content-type': 'video/mp4' } });
       // The first poll finds the video; a later one, from another client, gets Runware's "not found".
       return (polls += 1) === 1
-        ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] })
+        ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4' }] })
         : runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: TASK }] }, 400);
     }));
     const p = provider();
@@ -676,7 +689,7 @@ describe('retrieve', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
     writeFileSync(join(dataDir, 'runware-video-failed-jobs.json'), '{ broken');
-    const fetchMock = vi.fn(async () => runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/v.mp4' }] }));
+    const fetchMock = vi.fn(async () => runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] }));
     vi.stubGlobal('fetch', fetchMock);
     const p = provider({ ANTSEED_DATA_DIR: dataDir });
     expect((await stream(p, retrieve())).statusCode).toBe(502);
@@ -693,7 +706,7 @@ describe('retrieve', () => {
       if (url !== `${RUNWARE_DEFAULT_BASE_URL}/v1`) return new Response(Buffer.from('mp4'), { status: 200, headers: { 'content-type': 'video/mp4' } });
       return (polls += 1) === 1
         ? runware({ data: [], errors: [{ code: 'tooManyRequests', message: 'Slow down.', taskUUID: TASK }] })
-        : runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] });
+        : runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4' }] });
     }));
     const p = provider();
     expect((await stream(p, retrieve())).statusCode).toBe(502);
@@ -719,7 +732,7 @@ describe('retrieve', () => {
       if (url !== `${RUNWARE_DEFAULT_BASE_URL}/v1`) return new Response(Buffer.from('mp4'), { status: 200, headers: { 'content-type': 'video/mp4' } });
       return (polls += 1) === 1
         ? runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: TASK }] }, 400)
-        : runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] });
+        : runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4' }] });
     });
     vi.stubGlobal('fetch', fetchMock);
     const p = provider();
@@ -735,7 +748,7 @@ describe('retrieve', () => {
     const retrieveJob = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(TASK, acceptedAt, SERVICE) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
     // The result link answers with something other than a video, so the streamer refuses it before sending anything.
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
-      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] })
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4' }] })
       : new Response('<html>error</html>', { status: 200, headers: { 'content-type': 'text/html' } })));
     const p = provider();
     expect((await stream(p, retrieveJob())).statusCode).not.toBe(200);
@@ -745,15 +758,27 @@ describe('retrieve', () => {
 
   it.each([404, 410])('keeps the job open when the result link answers %i, so the buyer polls for a fresh one', async (status) => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
-      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] })
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4' }] })
       : new Response('gone', { status })));
     const response = await stream(provider());
     expect(response.statusCode).toBe(502);
     expect(parse(response.body).error.code).toBe('video_download_unavailable');
   });
 
+  it.each(['https://169.254.169.254/latest/meta-data', 'https://files.internal.example/v.mp4', 'https://runware.ai.example/v.mp4'])('never contacts a result host other than Runware\'s own, such as %s', async (videoURL) => {
+    const fetchMock = vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL }] })
+      : new Response(Buffer.from('mp4-bytes'), { status: 200, headers: { 'content-type': 'video/mp4' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await stream(provider());
+    // A retryable error, not FAILED: the job's channel stays open, and its deadline still ends it.
+    expect(response.statusCode).toBe(502);
+    expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it('refuses a result that is not https', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [{ taskUUID: TASK, status: 'success', videoURL: 'http://vm.example/video.mp4' }] })));
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [{ taskUUID: TASK, status: 'success', videoURL: 'http://vm.runware.ai/video.mp4' }] })));
     expect((await stream(provider())).statusCode).toBe(502);
   });
 

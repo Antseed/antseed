@@ -131,6 +131,18 @@ describe('fetchVideoFile', () => {
     await expect(fetchVideoFile('https://cdn.example/v.mp4', signal(), { followHttpsRedirects: true })).rejects.toThrow(/Refused a video redirect/);
     vi.unstubAllGlobals();
   });
+
+  it('never contacts a host the provider\'s results don\'t come from, as the link or a redirect', async () => {
+    const allowedHost = (hostname: string) => hostname.endsWith('.cdn.example');
+    const fetchMock = vi.fn(async (url: string) => url === 'https://a.cdn.example/v.mp4' ? redirect('https://169.254.169.254/latest') : new Response('mp4'));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(fetchVideoFile('https://internal.example/v.mp4', signal(), { allowedHost })).rejects.toThrow('Refused a video download from internal.example');
+    expect(fetchMock).not.toHaveBeenCalled();
+    await expect(fetchVideoFile('https://a.cdn.example/v.mp4', signal(), { allowedHost, followHttpsRedirects: true })).rejects.toThrow('Refused a video download from 169.254.169.254');
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['https://a.cdn.example/v.mp4']);
+    expect(await (await fetchVideoFile('https://b.cdn.example/v.mp4', signal(), { allowedHost })).text()).toBe('mp4');
+    vi.unstubAllGlobals();
+  });
 });
 
 describe('readVideoJson', () => {

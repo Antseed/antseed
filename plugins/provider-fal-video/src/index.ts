@@ -34,6 +34,8 @@ import {
 } from '@antseed/provider-core';
 
 export const FAL_DEFAULT_BASE_URL = 'https://queue.fal.run';
+/** The statuses of a completed job's result that end it whatever their body: fal refused the job, or no longer has it. */
+const FAL_JOB_ENDED_STATUSES: ReadonlySet<number> = new Set([400, 404, 410, 422]);
 export { FAL_PLATFORM_URL, FAL_SCHEMA_URL, falErrorReason };
 
 /** fal error types that a COMPLETED job's result keeps answering: the job failed, so retrying never delivers it. */
@@ -565,9 +567,10 @@ const plugin: AntseedProviderPlugin = {
             result = await readCompleteVideoJson(resultResponse);
           } catch (err) {
             if (!(err instanceof VideoJsonTooLargeError)) throw err;
-            // A result too large to read says only its status. A completed job's 4xx is final on its own (fal refused the
-            // job), so it ends without a reason; any other status is unread, and the buyer polls again.
-            if (resultResponse.ok || temporary) return error(request, 502, 'video_result_unavailable', 'fal result is temporarily unavailable');
+            // A result too large to read says only its status. Only a status that means fal refused the job or no longer
+            // has it is final on its own, so the job ends without a reason; any other (an edge's or a key's 401 or 403
+            // among them) is unread, and the buyer polls again.
+            if (!FAL_JOB_ENDED_STATUSES.has(resultResponse.status)) return error(request, 502, 'video_result_unavailable', 'fal result is temporarily unavailable');
             result = null;
           }
           if (!resultResponse.ok) {
