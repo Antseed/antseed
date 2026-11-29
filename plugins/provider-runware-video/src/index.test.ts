@@ -425,14 +425,26 @@ describe('create', () => {
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
-  it('stops looking a task up once Runware refuses the key', async () => {
+  it.each([
+    ['a 401', () => new Response('unauthorized', { status: 401 })],
+    ['its invalidApiKey code', () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 403)],
+  ])('stops looking a task up once Runware refuses the key with %s', async (_name, lookupAnswer) => {
     vi.useFakeTimers();
-    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => JSON.parse(init!.body as string)[0].taskType === 'videoInference'
-      ? timedOut()
-      : runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 401));
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => JSON.parse(init!.body as string)[0].taskType === 'videoInference' ? timedOut() : lookupAnswer());
     vi.stubGlobal('fetch', fetchMock);
     expect((await withoutWaiting(provider().handleRequest(create()))).statusCode).toBe(504);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('looks a task up again after an edge\'s 403, which may pass', async () => {
+    vi.useFakeTimers();
+    let looks = 0;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (JSON.parse(init!.body as string)[0].taskType === 'videoInference') return timedOut();
+      return ++looks === 1 ? new Response('<html>forbidden</html>', { status: 403 }) : knowsTask(true)(init);
+    }));
+    expect((await withoutWaiting(provider().handleRequest(create()))).statusCode).toBe(200);
+    expect(looks).toBe(2);
   });
 
   it('finds a task Runware registers only after the first look', async () => {

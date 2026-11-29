@@ -112,9 +112,10 @@ const plugin: AntseedProviderPlugin = {
         if (attempt > 0) await new Promise(resolve => setTimeout(resolve, TASK_LOOKUP_DELAY_MS));
         try {
           const response = await call([{ taskType: 'getResponse', taskUUID }], AbortSignal.timeout(TASK_LOOKUP_TIMEOUT_MS));
-          // A refused key answers the same every time; a rate limit, a server error or an edge's 403 may not.
-          if (response.status === 401) return false;
-          if (runwareData(await readJson(response)).some(entry => entry.taskUUID === taskUUID && entry.taskType === 'videoInference')) return true;
+          const answer = await readJson(response);
+          // A key Runware refuses answers the same every time; a rate limit, a server error or an edge's 403 may not.
+          if (response.status === 401 || runwareErrors(answer).some(entry => entry.code === 'invalidApiKey')) return false;
+          if (runwareData(answer).some(entry => entry.taskUUID === taskUUID && entry.taskType === 'videoInference')) return true;
         } catch {
           // Looked up again after the delay.
         }

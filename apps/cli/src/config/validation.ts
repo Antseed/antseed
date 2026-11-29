@@ -114,7 +114,7 @@ export function assertNoNewSellerPriceProblems(before: Record<string, SellerProv
   const lines = [
     ...problemsAdded(sellerCachedPriceProblems, before, after),
     ...unpriced,
-    ...(unpriced.length > 0 ? ['Add the unit pricing with --unit-billing-models, or as unitBillingModels on the service.'] : []),
+    ...(unpriced.length > 0 ? ['Set it with `antseed config seller add-service --unit-billing-models`, or as `unitBillingModels` on the service.'] : []),
   ];
   if (lines.length > 0) throw new Error(lines.join('\n'));
 }

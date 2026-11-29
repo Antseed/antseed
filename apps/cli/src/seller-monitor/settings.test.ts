@@ -291,6 +291,8 @@ test('the dashboard neither adds nor turns on a model without the unit pricing i
     /runware bills per image or video; add its models in the config file/)
   assert.throws(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }),
     /runware\/kling needs unit pricing for the fal-video protocol[^]*config file/)
+  // A provider the seller doesn't start can't stop it from starting.
+  assert.doesNotThrow(() => applySellerSettingsPatch(raw(), { pricing: [{ provider: 'runware', service: 'kling', enabled: true }] }, ['openai']))
   // Other edits still save, and leave no seller block behind in a config without one.
   assert.deepEqual(applySellerSettingsPatch(raw(), { maxConcurrentBuyers: 4 }), ['maxConcurrentBuyers'])
   const noSeller: Record<string, unknown> = { identity: {} }

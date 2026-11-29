@@ -262,16 +262,19 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
   for (const key of Object.keys(patch)) if (!known.has(key)) bad(`Unknown setting: ${key}`)
   const fields: string[] = []
   const seller = () => child(raw, 'seller')
-  // The providers the seller would start with, as the loader reads them; undefined for a config the caller refuses as
-  // invalid anyway. Only model adds and pricing edits change which services need unit pricing, so only those are checked.
+  // The providers the seller starts, as the loader reads them. Only a pricing edit can turn on a model without the unit
+  // pricing its plugin needs (adds under such a plugin are refused below). Both callers refuse a config that doesn't
+  // parse, before the edit (409) and after it (400), so undefined here only defers to that refusal.
   const effectiveProviders = () => {
     try {
-      return configFromObject(structuredClone(raw)).seller.providers
+      const providers = configFromObject(structuredClone(raw)).seller.providers
+      const started = startedProviders?.filter((name) => Object.hasOwn(providers, name)) ?? []
+      return started.length > 0 ? Object.fromEntries(started.map((name) => [name, providers[name]!])) : providers
     } catch {
       return undefined
     }
   }
-  const providersBefore = patch.pricing !== undefined || patch.addServices !== undefined ? effectiveProviders() : undefined
+  const providersBefore = patch.pricing !== undefined ? effectiveProviders() : undefined
 
   if (patch.displayName !== undefined) {
     if (typeof patch.displayName !== 'string' || patch.displayName.trim().length > 64) bad('displayName must be text of at most 64 characters')
@@ -489,7 +492,7 @@ export function applySellerSettingsPatch(raw: JsonObject, body: unknown, started
   const providersAfter = providersBefore && effectiveProviders()
   if (providersBefore && providersAfter) {
     const unpriced = problemsAdded(sellerUnitPricingProblems, providersBefore, providersAfter)
-    if (unpriced.length > 0) bad(`${unpriced.join('; ')}. Add its unit prices in the config file first.`)
+    if (unpriced.length > 0) bad(`${unpriced.join('; ')}. Unit prices for a model are set in the config file; set them there, then turn the model on.`)
   }
   return fields
 }
