@@ -2559,8 +2559,9 @@ export class BuyerProxy {
         resolve()
       })
     })
-    // The listener is this buyer's, so the data dir is too.
-    this._conversations.takeOwnership()
+    // Not before the listener is this buyer's: one that finds the port taken
+    // leaves the data dir to the buyer already running on it.
+    this._conversations.cleanUpLegacyFiles()
     try {
       const address = this._server.address()
       await this._teeControl.publish(this._stateDir, typeof address === 'object' && address ? address.port : this._port)

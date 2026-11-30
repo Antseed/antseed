@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isRoutingSelection, type RoutingSelection, type RoutingServiceTarget } from '@antseed/node'
 import { isCursorEnvironmentSnippet, normalizeLegacySnippet } from './conversation-identity.js'
@@ -17,8 +17,8 @@ import { isCursorEnvironmentSnippet, normalizeLegacySnippet } from './conversati
  *
  * A record never holds request or response content. Older versions also
  * stored a `snippet` (the start of the chat's first prompt). Loading a file
- * never writes; the buyer that owns the data dir rewrites it without the
- * snippets when it starts (see `takeOwnership`).
+ * never writes; a buyer rewrites it without the snippets once its proxy is
+ * listening (see `cleanUpLegacyFiles`).
  */
 
 export type ConversationRouterSelection = Extract<RoutingSelection, { kind: 'router' }> & { service: RoutingServiceTarget }
@@ -63,6 +63,8 @@ export type StoredConversation = {
 export const CONVERSATIONS_FILE = 'conversations.json'
 /** Temp files of atomic writes: one per write now, a single fixed name before. */
 const TMP_FILE_PATTERN = /^conversations\.json(\.[0-9a-f-]+)?\.tmp$/
+/** A temp file younger than this may belong to a write in progress, here or in another buyer on the data dir. */
+const TMP_FILE_MIN_AGE_MS = 60_000
 /** LRU cap — oldest by lastActiveAt beyond this are pruned. */
 const MAX_CONVERSATIONS = 50
 /** Conversations idle longer than this are pruned. */
@@ -70,6 +72,11 @@ const MAX_IDLE_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_LABEL_CHARS = 120
 const LEGACY_DROID_TITLE_MAX_INPUT_TOKENS = 1_500n
 const LEGACY_DROID_CHAT_MIN_INPUT_TOKENS = 5_000n
+
+/** Says what failed without the file's contents: an error code and a file name at most. */
+function warn(message: string, error: unknown): void {
+  console.warn(`[buyer-proxy] ${message}: ${(error as NodeJS.ErrnoException).code ?? 'unknown error'}`)
+}
 
 export function conversationId(tool: string, sessionKey: string): string {
   return `${tool}:${sessionKey}`
@@ -91,9 +98,10 @@ function hasLegacySnippet(value: unknown): boolean {
   return !!value && typeof value === 'object' && 'snippet' in value
 }
 
-/** A row as loaded, with the `snippet` an older version stored beside it in
-    the form that version compared ('' when the row takes no part in the Droid
-    cleanup). It is used once, to heal legacy rows, and is never kept or written. */
+/** A row as loaded. A Droid row also has the `snippet` an older version
+    stored beside it, in the form that version compared ('' when the row takes
+    no part in the Droid cleanup). It is used once, on load, and is never kept
+    or written. */
 type LoadedConversation = { record: StoredConversation; legacySnippet: string }
 
 function sanitizeRecord(value: unknown): LoadedConversation | null {
@@ -109,7 +117,8 @@ function sanitizeRecord(value: unknown): LoadedConversation | null {
   // A count no version could have written (a fraction, say) heals to 0, and
   // its row is left out of the Droid cleanup, which reasons from that count.
   const malformedCount = typeof count === 'number' && count > 0 && requestCount === 0
-  return { legacySnippet: malformedCount ? '' : normalizeLegacySnippet(rawSnippet), record: {
+  const legacySnippet = normalizedTool === 'droid' && !malformedCount ? normalizeLegacySnippet(rawSnippet) : ''
+  return { legacySnippet, record: {
     id: conversationId(normalizedTool, sessionKey),
     tool: normalizedTool,
     sessionKey,
@@ -163,8 +172,8 @@ export class ConversationStore {
   private _writeQueue: Promise<void> = Promise.resolve()
   /** The file as last loaded holds what a rewrite removes: stored snippets, or text that does not parse. */
   private _needsRewrite = false
-  /** This process has changed the store since it loaded the file. */
-  private _changed = false
+  /** This process has queued a write of the store since it loaded the file. */
+  private _writeQueued = false
 
   constructor(dataDir: string) {
     this._dir = dataDir
@@ -172,7 +181,7 @@ export class ConversationStore {
     this._loadSync()
   }
 
-  /** Reads the file into memory. Never writes: see `takeOwnership`. */
+  /** Reads the file into memory. Never writes: see `cleanUpLegacyFiles`. */
   private _loadSync(): void {
     this._byId.clear()
     this._needsRewrite = false
@@ -209,29 +218,59 @@ export class ConversationStore {
   }
 
   /**
-   * For the buyer whose proxy holds the listener, once, before it serves a
-   * request. Until then the file may belong to a buyer that is already running
-   * on the same data dir (`buyer start` hands over to it when the port is
-   * taken), so loading never writes. That buyer may also have saved since this
-   * one loaded, so the file is read again. Then what older versions left is
-   * removed: stored snippets, and the temp file of an interrupted write.
+   * Removes what older versions left on disk: the snippets stored in the file,
+   * and the temp file of an interrupted write. A buyer calls it once its proxy
+   * holds the listener, before it serves a request.
+   *
+   * Loading never does this, because `buyer start` hands over to a buyer that
+   * already holds the port, and that buyer is still using the file. Holding a
+   * listener is no claim on the data dir either (a second buyer can run on
+   * another port), so nothing here assumes this buyer is alone. The file is
+   * read and rewritten in one synchronous step, from what is on disk at that
+   * moment, and a temp file young enough to belong to a write in progress is
+   * left for later. Between buyers that share a data dir the file stays last
+   * write wins, as it was.
    */
-  takeOwnership(): void {
-    if (!this._changed) this._loadSync()
-    const rewrite = this._needsRewrite
-    void this._enqueue(async () => {
-      await this._removeTempFiles()
-      if (rewrite) await this._write()
-    })
+  cleanUpLegacyFiles(tempFileMinAgeMs = TMP_FILE_MIN_AGE_MS): void {
+    // A store this process has already queued a write of is rewritten by that write.
+    if (!this._writeQueued) {
+      this._loadSync()
+      if (this._needsRewrite) this._rewriteSync()
+    }
+    // Queued so that flush() waits for it; a failure in it stops nothing else.
+    void this._enqueue(() => this._removeStaleTempFiles(tempFileMinAgeMs, true))
   }
 
-  /* Each write has finished or failed before the next task runs, so every
-     temp file found here was left behind. */
-  private async _removeTempFiles(): Promise<void> {
+  private _rewriteSync(): void {
+    const tmp = this._tmpPath()
+    try {
+      writeFileSync(tmp, this._payload(), 'utf8')
+      renameSync(tmp, this._file)
+      this._needsRewrite = false
+    } catch (error) {
+      warn(`Could not rewrite ${CONVERSATIONS_FILE} without what an older version stored in it`, error)
+      try { rmSync(tmp, { force: true }) } catch { /* nothing to clean */ }
+    }
+  }
+
+  private async _removeStaleTempFiles(minAgeMs: number, retry: boolean): Promise<void> {
     const names = await readdir(this._dir).catch(() => [])
-    await Promise.all(names
-      .filter((name) => TMP_FILE_PATTERN.test(name))
-      .map((name) => rm(join(this._dir, name), { force: true })))
+    let tooYoung = false
+    for (const name of names) {
+      if (!TMP_FILE_PATTERN.test(name)) continue
+      const path = join(this._dir, name)
+      try {
+        if (minAgeMs > 0 && Date.now() - (await stat(path)).mtimeMs < minAgeMs) tooYoung = true
+        else await rm(path)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') warn(`Could not remove the leftover temp file ${name}`, error)
+      }
+    }
+    // A temp file an older version left just before this start is removed once
+    // it has aged. Twice the floor, so that it is past it however the timer fires.
+    if (tooYoung && retry) {
+      setTimeout(() => void this._enqueue(() => this._removeStaleTempFiles(minAgeMs, false)), 2 * minAgeMs).unref()
+    }
   }
 
   /* The map's insertion order tracks recency (touch() re-inserts), so ties
@@ -250,15 +289,23 @@ export class ConversationStore {
   }
 
   private _enqueue(task: () => Promise<void>): Promise<void> {
-    this._writeQueue = this._writeQueue.then(task).catch(() => { /* keep the queue alive after a failed write */ })
+    this._writeQueue = this._writeQueue.then(task).catch(() => { /* keep the queue alive after a failed task */ })
     return this._writeQueue
   }
 
-  /** Atomic write. The temp file is this write's own, so two buyers on one data dir never share one. */
+  private _payload(): string {
+    return JSON.stringify({ conversations: [...this._byId.values()] }, null, 2)
+  }
+
+  /** Each write has its own temp file, so two buyers on one data dir never share one. */
+  private _tmpPath(): string {
+    return `${this._file}.${randomUUID()}.tmp`
+  }
+
   private async _write(): Promise<void> {
-    const payload = JSON.stringify({ conversations: [...this._byId.values()] }, null, 2)
+    const payload = this._payload()
     await mkdir(this._dir, { recursive: true })
-    const tmp = `${this._file}.${randomUUID()}.tmp`
+    const tmp = this._tmpPath()
     try {
       await writeFile(tmp, payload, 'utf8')
       await rename(tmp, this._file)
@@ -270,7 +317,7 @@ export class ConversationStore {
 
   /** Serialized atomic write; returns the queued write promise. */
   private _persist(): Promise<void> {
-    this._changed = true
+    this._writeQueued = true
     return this._enqueue(() => this._write())
   }
 

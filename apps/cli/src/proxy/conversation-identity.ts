@@ -306,9 +306,11 @@ export function isCursorEnvironmentSnippet(text: string): boolean {
 const LEGACY_SNIPPET_MAX_CHARS = 80
 
 /** A `snippet` an older version stored, in the form that version gave it on
-    load: '' for a title instruction, machine context or an instruction doc,
-    otherwise the text without markup, cut to the old length. The store
-    compares legacy Droid rows by it on load; nothing keeps the result. */
+    load: '' for a title instruction, Cursor's environment preamble, a
+    recommended-plugins list or an instruction doc, otherwise the text cut to
+    the old length with its tags stripped (what a wrapper such as
+    `<system-reminder>` encloses stays). The store compares legacy Droid rows
+    by it on load; nothing keeps the result. */
 export function normalizeLegacySnippet(text: string): string {
   if (!text || looksLikeTitleRequest(text) || isDiscardedConversationContext(text)) return ''
   const stripped = stripMarkup(text)

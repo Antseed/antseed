@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -328,7 +328,7 @@ test('reload re-attributes legacy Cursor rows and drops every stored snippet', a
     for (const id of ['claude-code:old1', 'opencode:old2', 'cursor:old3', 'codex-desktop:old4']) {
       assert.equal('snippet' in (store.get(id) ?? {}), false, `${id} kept its snippet`)
     }
-    store.takeOwnership()
+    store.cleanUpLegacyFiles()
     await store.flush()
     const written = await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')
     assert.equal(written.includes('snippet'), false)
@@ -485,7 +485,7 @@ test('records which router chose the latest turn, and clears it for a direct tur
   await store.flush()
 })
 
-test('the owning buyer removes first-prompt snippets older versions wrote to conversations.json', async () => {
+test('the cleanup removes first-prompt snippets older versions wrote to conversations.json', async () => {
   const dir = await makeDir()
   try {
     const file = join(dir, CONVERSATIONS_FILE)
@@ -501,7 +501,7 @@ test('the owning buyer removes first-prompt snippets older versions wrote to con
 
     // No request is needed: an idle buyer must not keep old snippets.
     const store = new ConversationStore(dir)
-    store.takeOwnership()
+    store.cleanUpLegacyFiles()
     await store.flush()
 
     const written = await readFile(file, 'utf8')
@@ -519,13 +519,13 @@ test('the owning buyer removes first-prompt snippets older versions wrote to con
   }
 })
 
-test('the owning buyer rewrites a conversations.json that cannot be parsed', async () => {
+test('the cleanup rewrites a conversations.json that cannot be parsed', async () => {
   const dir = await makeDir()
   try {
     const file = join(dir, CONVERSATIONS_FILE)
     await writeFile(file, '{"conversations":[{"tool":"codex","sessionKey":"s1","snippet":"half written prompt', 'utf8')
     const store = new ConversationStore(dir)
-    store.takeOwnership()
+    store.cleanUpLegacyFiles()
     await store.flush()
     assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { conversations: [] })
   } finally {
@@ -544,7 +544,7 @@ test('loading a conversations.json from an older version writes nothing', async 
     await writeFile(file, legacy, 'utf8')
     await writeFile(`${file}.tmp`, legacy, 'utf8')
 
-    // A buyer that has not taken the data dir may be sharing it with one that is running.
+    // A buyer whose proxy is not listening may be sharing the data dir with one that is running.
     const store = new ConversationStore(dir)
     await store.flush()
 
@@ -556,7 +556,7 @@ test('loading a conversations.json from an older version writes nothing', async 
   }
 })
 
-test('the owning buyer keeps what another buyer saved after it loaded', async () => {
+test('the cleanup keeps what another buyer saved after this one loaded', async () => {
   const dir = await makeDir()
   try {
     const file = join(dir, CONVERSATIONS_FILE)
@@ -567,7 +567,7 @@ test('the owning buyer keeps what another buyer saved after it loaded', async ()
 
     // The buyer that was still running names the chat, then stops.
     await writeFile(file, JSON.stringify({ conversations: [{ ...row, label: 'Named meanwhile' }] }), 'utf8')
-    store.takeOwnership()
+    store.cleanUpLegacyFiles()
     await store.flush()
 
     assert.equal(store.get('codex:s1')?.label, 'Named meanwhile')
@@ -579,12 +579,12 @@ test('the owning buyer keeps what another buyer saved after it loaded', async ()
   }
 })
 
-test('the owning buyer keeps its own changes instead of reading the file again', async () => {
+test('the cleanup keeps this buyer\'s own changes instead of reading the file again', async () => {
   const dir = await makeDir()
   try {
     const store = new ConversationStore(dir)
     const { id } = store.touch({ tool: 'codex', sessionKey: 's1' })
-    store.takeOwnership()
+    store.cleanUpLegacyFiles()
     assert.ok(store.get(id))
     await store.flush()
     assert.ok(new ConversationStore(dir).get(id))
@@ -593,7 +593,7 @@ test('the owning buyer keeps its own changes instead of reading the file again',
   }
 })
 
-test('the owning buyer removes the temp file of an interrupted write, with no conversations.json', async () => {
+test('the cleanup removes the temp file of an interrupted write, with no conversations.json', async () => {
   const dir = await makeDir()
   try {
     // Older versions wrote the whole snapshot, snippets included, here before renaming it.
@@ -601,7 +601,7 @@ test('the owning buyer removes the temp file of an interrupted write, with no co
     await writeFile(join(dir, `${CONVERSATIONS_FILE}.6f1c7d0e-0b1f-4f7e-9a59-2f0d3a1c4b5e.tmp`), '{"conversations":[]}', 'utf8')
     await writeFile(join(dir, 'buyer.state.json'), '{}', 'utf8')
     const store = new ConversationStore(dir)
-    store.takeOwnership()
+    store.cleanUpLegacyFiles(0)
     await store.flush()
     assert.deepEqual(await readdir(dir), ['buyer.state.json'])
 
@@ -630,7 +630,7 @@ test('a malformed request count in one row does not cost the other rows', async 
     }), 'utf8')
 
     const store = new ConversationStore(dir)
-    store.takeOwnership()
+    store.cleanUpLegacyFiles()
     await store.flush()
 
     // The odd row is kept, out of the Droid cleanup, with its count healed.
@@ -669,6 +669,79 @@ test('legacy Droid rows are compared the way older versions compared their snipp
     assert.ok(store.get('droid:instruction-large'))
     assert.equal(store.get('droid:wrapped-title'), null)
     assert.ok(store.get('droid:plain-chat'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('the cleanup leaves a temp file that may belong to a write in progress, and removes it once it has aged', async () => {
+  const dir = await makeDir()
+  try {
+    // Another buyer on the same data dir, of this version or an older one, is in the middle of a write.
+    const inProgress = [`${CONVERSATIONS_FILE}.tmp`, `${CONVERSATIONS_FILE}.6f1c7d0e-0b1f-4f7e-9a59-2f0d3a1c4b5e.tmp`]
+    for (const name of inProgress) await writeFile(join(dir, name), '{"conversations":[]}', 'utf8')
+    const store = new ConversationStore(dir)
+    store.cleanUpLegacyFiles(200)
+    await store.flush()
+    assert.deepEqual((await readdir(dir)).sort(), [...inProgress].sort())
+
+    // Nothing renamed them: they were left behind after all.
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    await store.flush()
+    assert.deepEqual(await readdir(dir), [])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('the cleanup rewrites conversations.json even when a leftover temp file cannot be removed', async (t) => {
+  const dir = await makeDir()
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const warnings: string[] = []
+  t.mock.method(console, 'warn', (message: string) => { warnings.push(message) })
+  const file = join(dir, CONVERSATIONS_FILE)
+  const now = Date.now()
+  await writeFile(file, JSON.stringify({
+    conversations: [{ tool: 'codex', sessionKey: 's1', snippet: 'draft the reply to the landlord', label: 'Kept name', createdAt: now, lastActiveAt: now }],
+  }), 'utf8')
+  await mkdir(join(dir, `${CONVERSATIONS_FILE}.tmp`))
+
+  const store = new ConversationStore(dir)
+  store.cleanUpLegacyFiles(0)
+  await store.flush()
+
+  const written = await readFile(file, 'utf8')
+  assert.equal(written.includes('snippet'), false)
+  assert.equal(written.includes('landlord'), false)
+  assert.equal(written.includes('Kept name'), true)
+  // The failure is reported, by file name and error code only.
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0]!, /Could not remove the leftover temp file conversations\.json\.tmp: \w+$/)
+})
+
+test('a second buyer on the same data dir does not disturb the first one\'s conversations', async () => {
+  const dir = await makeDir()
+  try {
+    const file = join(dir, CONVERSATIONS_FILE)
+    const first = new ConversationStore(dir)
+    first.cleanUpLegacyFiles()
+    const { id } = first.touch({ tool: 'codex', sessionKey: 's1' })
+    first.setLabel(id, 'Named by the first')
+    await first.flush()
+    const saved = await readFile(file, 'utf8')
+
+    // The second starts on another port: it reads what the first saved and writes nothing.
+    const second = new ConversationStore(dir)
+    second.cleanUpLegacyFiles()
+    await second.flush()
+    assert.equal(second.get(id)?.label, 'Named by the first')
+    assert.equal(await readFile(file, 'utf8'), saved)
+
+    // The first one's next save goes through as before.
+    first.setLabel(id, 'Renamed by the first')
+    await first.flush()
+    assert.equal(new ConversationStore(dir).get(id)?.label, 'Renamed by the first')
+    assert.deepEqual(await readdir(dir), [CONVERSATIONS_FILE])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
