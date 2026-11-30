@@ -45,11 +45,11 @@ describe('automatic wallet result delivery', () => {
     const delivery = new WalletResultDelivery(send);
     delivery.markCancelled('request-1', 0);
     delivery.enqueue({ id: 'request-1', hash: '0xabc' });
-    expect(await delivery.deliver('request-1')).toBeNull();
+    await delivery.deliver('request-1');
     // The poll now reports no active request; the late hash is still delivered.
     await delivery.deliver(null);
     expect(delivery.hasCancelledResults).toBe(true);
-    expect(await delivery.deliverCancelled(1_000)).toEqual([{ id: 'request-1', hash: '0xabc' }]);
+    await delivery.deliverCancelled(1_000);
     expect(send).toHaveBeenCalledTimes(2);
     expect(delivery.hasCancelledResults).toBe(false);
   });
@@ -66,6 +66,25 @@ describe('automatic wallet result delivery', () => {
     send.mockClear();
     await delivery.deliverCancelled(120_000);
     expect(send).not.toHaveBeenCalled();
+    expect(delivery.hasCancelledResults).toBe(false);
+  });
+
+  it('retries a hash whose first report failed after another tab cancelled its request', async () => {
+    const send = vi.fn().mockRejectedValueOnce(new Error('Offline')).mockResolvedValue(undefined);
+    const delivery = new WalletResultDelivery(send);
+    delivery.enqueue({ id: 'request-1', hash: '0xabc' });
+    await delivery.deliver('request-1');
+    // Another tab cancelled it: the server now reports no active request.
+    delivery.retireInactive(null);
+    await delivery.deliverCancelled();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(delivery.hasCancelledResults).toBe(false);
+  });
+
+  it('keeps the active request\'s result on its normal path', () => {
+    const delivery = new WalletResultDelivery(vi.fn());
+    delivery.enqueue({ id: 'request-1', hash: '0xabc' });
+    delivery.retireInactive('request-1');
     expect(delivery.hasCancelledResults).toBe(false);
   });
 });

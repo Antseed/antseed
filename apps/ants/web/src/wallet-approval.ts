@@ -8,6 +8,8 @@ export type CancelOutcome = { ok: true; released: boolean } | { ok: false; error
  */
 export class ApprovalGuard {
   private active: string | null = null;
+  /** The job of the claimed request, for watching it after a cancel. */
+  private activeJob: string | undefined;
   private readonly cancelled = new Set<string>();
   private readonly cancels = new Map<string, Promise<CancelOutcome>>();
 
@@ -16,10 +18,15 @@ export class ApprovalGuard {
   }
 
   /** Take the guard for `id`; false while another request is being approved. */
-  claim(id: string): boolean {
+  claim(id: string, jobId?: string): boolean {
     if (this.active) return false;
     this.active = id;
+    this.activeJob = jobId;
     return true;
+  }
+
+  get currentJob(): string | undefined {
+    return this.active ? this.activeJob : undefined;
   }
 
   /** Release the guard if `id` still holds it; true when it did. */
@@ -52,9 +59,14 @@ export class ApprovalGuard {
     return outcome;
   }
 
-  /** After `begin` returns: wait for a cancel in flight, then open the wallet only if `id` is still live and held. */
-  async readyToPrompt(id: string): Promise<boolean> {
+  /**
+   * After `begin` returns: wait for a cancel in flight, then open the wallet only if `id` is still held
+   * here and the server still has it open. A cancel whose answer was lost looks failed to this tab,
+   * so the server's state, not the cancel's outcome, decides.
+   */
+  async readyToPrompt(id: string, isLive: () => Promise<boolean>): Promise<boolean> {
     await this.cancels.get(id);
-    return this.active === id && !this.cancelled.has(id);
+    if (this.active !== id || this.cancelled.has(id)) return false;
+    return isLive();
   }
 }

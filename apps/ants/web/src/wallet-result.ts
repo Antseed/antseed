@@ -23,34 +23,36 @@ export class WalletResultDelivery {
     return [...this.cancelled.keys()].some(id => this.results.has(id));
   }
 
-  /** Send the queued result for `activeId`; returns it once acknowledged. */
-  async deliver(activeId: string | null): Promise<WalletResult | null> {
-    if (!activeId || this.delivering.has(activeId)) return null;
+  async deliver(activeId: string | null): Promise<void> {
+    if (!activeId || this.delivering.has(activeId)) return;
     const result = this.results.get(activeId);
-    if (!result) return null;
+    if (!result) return;
     this.delivering.add(activeId);
     try {
       await this.send(result);
       this.results.delete(activeId);
-      return result;
     } catch (error) {
       // The server refused it (for example, the request expired); retrying cannot help.
       if (this.cancelled.has(activeId) && isRefusal(error)) this.forget(activeId);
-      return null;
     } finally {
       this.delivering.delete(activeId);
     }
   }
 
-  /** Retry every cancelled request's result; returns the results acknowledged by this call. */
-  async deliverCancelled(now = Date.now()): Promise<WalletResult[]> {
-    const delivered: WalletResult[] = [];
+  /**
+   * A queued result whose request is no longer the server's active one (cancelled here or in another
+   * tab, or expired) can only arrive late now: move it to the late-delivery retries.
+   */
+  retireInactive(activeId: string | null, now = Date.now()): void {
+    for (const id of this.results.keys()) if (id !== activeId) this.markCancelled(id, now);
+  }
+
+  /** Retry every cancelled request's result until acknowledged, refused, or too old. */
+  async deliverCancelled(now = Date.now()): Promise<void> {
     for (const [id, at] of this.cancelled) {
       if (now - at > this.maxAgeMs) { this.forget(id); continue; }
-      const result = await this.deliver(id);
-      if (result) delivered.push(result);
+      await this.deliver(id);
     }
-    return delivered;
   }
 
   private forget(id: string): void {

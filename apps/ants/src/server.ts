@@ -9,7 +9,8 @@ import fastifyStatic from '@fastify/static';
 import type { AbstractSigner } from 'ethers';
 import { loadOrCreateIdentity, resolveChainConfig } from '@antseed/node';
 import { AntsContext, type AntsChainConfig } from './service/context.js';
-import { JobRunner } from './jobs.js';
+import { JobRunner, describeError } from './jobs.js';
+import type { JobView } from './api-types.js';
 import { assertSelectedWallet, registerRoutes } from './routes.js';
 import { BrowserSigning } from './browser-signer.js';
 import { getAddress, ZeroAddress, id as eventId } from 'ethers';
@@ -179,6 +180,19 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
   // A hosted session (no web bundle) does not tell browsers where the host keeps its files.
   registerRoutes(app, { ctx: context, jobs, views, readOnly, dataDir: options.serveWeb === false ? null : dataDir, selectedAddress, originBuyer, browserSigning, onAuthorize: options.onAuthorize, rememberTransaction });
   if (browserSigning) {
+    /**
+     * A transaction the wallet sent after its request was cancelled, bookkept like an ordinary confirmed
+     * step: position history and the read barrier first, then the Activity step, then fresh views.
+     */
+    const recordLateConfirmation = async (job: JobView, hash: string) => {
+      context.invalidate();
+      try { await rememberTransaction(hash, job.owner); }
+      catch (error) { console.warn(`[ants] could not record transaction ${hash}: ${describeError(error)}`); }
+      jobs.recordLate(job.id, 'Sent by your wallet after you cancelled', hash);
+      context.invalidate();
+      views.invalidate();
+      notifyHost();
+    };
     /** The running job the pending wallet request belongs to; the notice and a late confirmation use the same one. */
     const walletJob = () => {
       const transaction = browserSigning.request;
@@ -228,13 +242,7 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
     app.post<{ Body: { id: string } }>('/api/wallet/cancel', async (request, reply) => {
       try {
         const job = walletJob();
-        const owner = job?.owner;
-        browserSigning.abandon(request.body?.id, job && (tx => {
-          jobs.recordLate(job.id, 'Sent by your wallet after you cancelled', tx.hash);
-          views.invalidate();
-          void rememberTransaction(tx.hash, owner).catch(() => { /* Position history refreshes on the next confirmed action. */ });
-          notifyHost();
-        }));
+        browserSigning.abandon(request.body?.id, job && (tx => { void recordLateConfirmation(job, tx.hash); }));
         return { ok: true, data: {} };
       }
       catch (error) { return reply.code(409).send({ ok: false, error: error instanceof Error ? error.message : String(error) }); }

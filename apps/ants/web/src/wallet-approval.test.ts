@@ -21,7 +21,7 @@ describe('wallet approval guard', () => {
     let acknowledge!: () => void;
     const cancelled = guard.cancel('first', () => new Promise<void>(resolve => { acknowledge = resolve; }));
     // `begin` returned while the cancel is still in flight: the prompt waits for its outcome.
-    const ready = guard.readyToPrompt('first');
+    const ready = guard.readyToPrompt('first', async () => true);
     acknowledge();
     await cancelled;
     expect(await ready).toBe(false);
@@ -33,7 +33,7 @@ describe('wallet approval guard', () => {
     guard.claim('first');
     let refuse!: (error: Error) => void;
     const cancelled = guard.cancel('first', () => new Promise<void>((_, reject) => { refuse = reject; }));
-    const ready = guard.readyToPrompt('first');
+    const ready = guard.readyToPrompt('first', async () => true);
     refuse(new Error('Offline'));
     expect(await cancelled).toMatchObject({ ok: false });
     // The request is still live on the server, so its approval goes on instead of stranding it.
@@ -45,6 +45,24 @@ describe('wallet approval guard', () => {
     const guard = new ApprovalGuard();
     guard.claim('first');
     guard.markCancelled('first');
-    expect(await guard.readyToPrompt('first')).toBe(false);
+    expect(await guard.readyToPrompt('first', async () => true)).toBe(false);
+  });
+
+  it('does not open the wallet when the server applied a cancel whose answer was lost', async () => {
+    const guard = new ApprovalGuard();
+    guard.claim('first');
+    // The server cancelled the request, but the response never arrived.
+    const cancelled = guard.cancel('first', async () => { throw new Error('Failed to fetch'); });
+    const ready = guard.readyToPrompt('first', async () => false);
+    expect(await cancelled).toMatchObject({ ok: false });
+    expect(await ready).toBe(false);
+  });
+
+  it('keeps the claimed request\'s job only while it is held', () => {
+    const guard = new ApprovalGuard();
+    guard.claim('first', 'job-1');
+    expect(guard.currentJob).toBe('job-1');
+    guard.release('first');
+    expect(guard.currentJob).toBeUndefined();
   });
 });

@@ -13,6 +13,13 @@ import * as service from './service/index.js';
 const directories: string[] = [];
 const servers: AntsServer[] = [];
 
+interface PendingContext {
+  server: AntsServer;
+  selected: { address: string };
+  connect: (address: string) => Promise<unknown>;
+  headers: Record<string, string>;
+}
+
 describe('selected account browser sessions', () => {
   async function setup() {
     vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
@@ -126,7 +133,7 @@ describe('selected account browser sessions', () => {
   });
 
   /** Start an action whose single transaction waits on the browser wallet; resolves once its request is pending. */
-  async function pendingRequest(context: Awaited<ReturnType<typeof setup>>) {
+  async function pendingRequest(context: PendingContext, receipt?: object) {
     const { server, selected, connect, headers } = context;
     const destination = Wallet.createRandom().address;
     const hash = `0x${'ab'.repeat(32)}`;
@@ -137,6 +144,7 @@ describe('selected account browser sessions', () => {
       call: async () => '0x',
       waitForTransaction: () => new Promise(resolve => { confirmReceipt = resolve; }),
       getTransaction: async () => ({ from: selected.address, to: destination, chainId: 31337n, nonce: 0, data: '0x', value: 0n, hash }),
+      getTransactionReceipt: async () => receipt ?? null,
     };
     vi.spyOn(server.context, 'provider').mockReturnValue(provider as never);
     vi.spyOn(service, 'registerBinding').mockImplementation(async () => {
@@ -264,6 +272,32 @@ describe('selected account browser sessions', () => {
     await vi.waitFor(() => expect(server.busy).toBe(false));
   });
 
+  it('remembers a late position for the wallet that started the action after a switch', async () => {
+    vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
+    const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-late-owner-test-'));
+    directories.push(dataDir);
+    const first = Wallet.createRandom();
+    const pools = Wallet.createRandom().address;
+    const server = await createAntsServer({ port: 0, dataDir, address: first.address,
+      chain: { chainId: 'base-local', evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '', sellerPoolsAddress: pools } });
+    servers.push(server);
+    const headers = { authorization: `Bearer ${server.token}` };
+    const connect = (address: string) => server.app.inject({ method: 'POST', url: '/api/wallet', headers, payload: { address, chainId: 31337 } });
+    const topic = (value: string | bigint) => zeroPadValue(toBeHex(value), 32);
+    const minted = { from: first.address, status: 1, blockNumber: 5, logs: [{ address: pools, topics: [id('Transfer(address,address,uint256)'), topic(0n), topic(first.address), topic(42n)] }] };
+    vi.spyOn(server.context, 'requirePools').mockReturnValue({ positionsBatch: async () => [{ id: 42, owner: first.address }] } as never);
+    const request = await pendingRequest({ server, selected: first, connect, headers }, minted);
+    await request.begin();
+    await request.cancel();
+    await vi.waitFor(() => expect(server.busy).toBe(false));
+    // The user switches wallets before the cancelled transaction confirms.
+    expect((await connect(Wallet.createRandom().address)).statusCode).toBe(200);
+    await request.submit();
+    await request.confirm();
+    await vi.waitFor(async () => expect((await request.job()).steps.map((step: { hash?: string }) => step.hash)).toContain(request.hash));
+    expect(server.context.localPositionIds.get(42)).toBe(first.address);
+  });
+
   it('refuses to cancel a submitted wallet transaction', async () => {
     const context = await setup();
     const request = await pendingRequest(context);
@@ -307,25 +341,6 @@ it('remembers the latest confirmed transaction in the current dashboard session'
   const restarted = await createAntsServer(options);
   servers.push(restarted);
   expect([...restarted.context.positionReadBarriers]).toEqual([]);
-});
-
-it('remembers a late position for the wallet that started the action after a switch', async () => {
-  vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
-  const registration = vi.spyOn(routes, 'registerRoutes');
-  const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-late-owner-test-'));
-  directories.push(dataDir);
-  const original = Wallet.createRandom().address;
-  const pools = Wallet.createRandom().address;
-  const server = await createAntsServer({ port: 0, dataDir, address: original, chain: { chainId: 'base-local', evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '', sellerPoolsAddress: pools } });
-  servers.push(server);
-  const topic = (value: string | bigint) => zeroPadValue(toBeHex(value), 32);
-  const receipt = { from: original, status: 1, blockNumber: 5, logs: [{ address: pools, topics: [id('Transfer(address,address,uint256)'), topic(0n), topic(original), topic(42n)] }] };
-  vi.spyOn(server.context.provider(), 'getTransactionReceipt').mockResolvedValue(receipt as unknown as TransactionReceipt);
-  vi.spyOn(server.context, 'requirePools').mockReturnValue({ positionsBatch: async () => [{ id: 42, owner: original }] } as never);
-  // The user switched wallets before the cancelled transaction confirmed.
-  server.context.address = Wallet.createRandom().address;
-  await registration.mock.calls[0]![1].rememberTransaction!(`0x${'ab'.repeat(32)}`, original);
-  expect(server.context.localPositionIds.get(42)).toBe(original);
 });
 
 it.each([true, false])('correlates a wallet request only with its running owner job (active=%s)', async active => {

@@ -69,8 +69,6 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
   const syncedIdentity = useRef<string | null>(null);
   const syncQueue = useRef<Promise<void>>(Promise.resolve());
   const delivery = useRef(new WalletResultDelivery(result => request('/api/wallet/result', { method: 'POST', body: result })));
-  /** Each request's job, so a cancelled request's job can be watched for a late transaction. */
-  const requestJobs = useRef(new Map<string, string>());
   const transactionActive = useRef(false);
   transactionActive.current = running || busy || pending !== null;
   const wrongChain = !!account.address && account.chainId !== config.evmChainId;
@@ -126,17 +124,17 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
         const next = await request<BrowserTransaction | null>('/api/wallet/request');
         if (!stopped) {
           setPending(next);
-          if (next?.jobId) requestJobs.current.set(next.id, next.jobId);
           // Gone without this tab's cancel (another tab cancelled it): stop waiting on a wallet call that
-          // may never settle, never prompt for it, and still report a hash the wallet sends for it.
+          // may never settle, never prompt for it, and watch its job for a late transaction.
           const held = approval.current.current;
           if (held && next?.id !== held) {
             approval.current.markCancelled(held);
-            delivery.current.markCancelled(held);
-            const jobId = requestJobs.current.get(held);
+            const jobId = approval.current.currentJob;
             if (jobId) followJob(jobId);
             if (approval.current.release(held)) setBusy(false);
           }
+          // Any queued result that is not the active request's (even after its guard was released) goes late.
+          delivery.current.retireInactive(next?.id ?? null);
           await delivery.current.deliver(next?.id ?? null);
           await delivery.current.deliverCancelled();
         }
@@ -176,15 +174,19 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
   const approve = useCallback(async () => {
     if (!pending || !wallet || pending.submittedHash) return;
     const id = pending.id;
-    if (!approval.current.claim(id)) return;
+    if (!approval.current.claim(id, pending.jobId)) return;
     setBusy(true); setError(null);
     let startedHere = false;
     try {
       if (wallet.account.address.toLowerCase() !== pending.from.toLowerCase() || account.address?.toLowerCase() !== pending.from.toLowerCase() || account.chainId !== pending.chainId || wallet.chain.id !== pending.chainId || config.evmChainId !== pending.chainId) throw new Error('Connect the wallet and network shown in this request.');
       await post('/api/wallet/begin', { id });
       startedHere = true;
-      // A cancel racing `begin` decides first: no prompt for a cancelled job, and a refused cancel goes on.
-      if (!(await approval.current.readyToPrompt(id))) return;
+      // A cancel racing `begin` settles first; then the server's own state decides whether the prompt opens.
+      const isLive = async () => {
+        const live = await request<BrowserTransaction | null>('/api/wallet/request');
+        return live?.id === id && !live.submittedHash;
+      };
+      if (!(await approval.current.readyToPrompt(id, isLive))) return;
       const hash = await wallet.sendTransaction({ account: wallet.account, chain: wallet.chain, to: pending.to as `0x${string}`, data: pending.data as `0x${string}`, value: BigInt(pending.value) });
       delivery.current.enqueue({ id, hash });
       announced.current.set(id, 'submitted');
