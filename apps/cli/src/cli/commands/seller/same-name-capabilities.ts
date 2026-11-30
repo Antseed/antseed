@@ -1,4 +1,4 @@
-import type { Provider, ServiceCapabilities } from '@antseed/node'
+import { canonicalJson, type Provider, type ServiceCapabilities } from '@antseed/node'
 
 type CapabilityMap = Record<string, ServiceCapabilities>
 
@@ -56,13 +56,4 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
   return [...restored.values()].map(({ name, services }) =>
     `Providers named "${name}" read different capabilities from their upstreams for ${services.join(', ')}; announcing the configured capabilities for all of them`,
   )
-}
-
-/** JSON with object keys sorted, so equal values compare equal (as the node compares them). */
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
-  if (value && typeof value === 'object') {
-    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`).join(',')}}`
-  }
-  return JSON.stringify(value) ?? 'null'
 }

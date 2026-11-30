@@ -1,6 +1,6 @@
 import type { AntseedProviderPlugin, Provider } from '@antseed/node';
 import {
-  BaseProvider,
+  AfterInitProvider,
   StaticTokenProvider,
   isImageModelId,
   isSpeechModelId,
@@ -19,21 +19,6 @@ import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
 import { announceVeniceSpeechVoices, withSpeechServiceCapabilityDefaults } from './speech.js';
 import { announceUpstreamReasoning } from './reasoning.js';
-
-/** A relay that reads upstream listings after its token is ready. */
-class OpenAiProvider extends BaseProvider {
-  constructor(
-    private readonly afterInit: (() => Promise<void>) | undefined,
-    config: ConstructorParameters<typeof BaseProvider>[0],
-  ) {
-    super(config);
-  }
-
-  override async init(): Promise<void> {
-    await super.init();
-    await this.afterInit?.();
-  }
-}
 
 const SPECIAL_OPENAI_COMPAT_PROVIDERS = ['openrouter', 'venice'] as const;
 type OpenAiCompatFlavor = 'generic' | (typeof SPECIAL_OPENAI_COMPAT_PROVIDERS)[number];
@@ -310,7 +295,8 @@ const plugin: AntseedProviderPlugin = {
       flavor,
       imageEditModelMap,
     ));
-    // OpenRouter's catalogue has no level list per host and Venice's listing has none, so neither is read.
+    // OpenRouter lists levels per model but not per host, so its catalogue is not read. Venice lists them
+    // per model (`model_spec.capabilities.reasoningEffortOptions`), but that listing is not read yet.
     const fillsReasoning = flavor === 'generic'
       && servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities).length > 0;
     // Filled in place at init, so the provider holds the object even when the seller configured none.
@@ -339,7 +325,7 @@ const plugin: AntseedProviderPlugin = {
         )
       : undefined;
 
-    const baseProvider = new OpenAiProvider(announceReasoning, {
+    const baseProvider = new AfterInitProvider({
       name: 'openai',
       services: allowedServices,
       pricing,
@@ -360,7 +346,7 @@ const plugin: AntseedProviderPlugin = {
         ...(pathRewrite ? { pathRewrite } : {}),
         ...(fallbackUpstreams ? { fallbackUpstreams } : {}),
       },
-    });
+    }, announceReasoning);
     if (flavor !== 'venice') return baseProvider;
     // Venice lists each speech model's voices; announce them unless the seller listed its own.
     const announceSpeechVoices = serviceCapabilities

@@ -65,9 +65,11 @@ up to 20 seconds. When providers with the same name offer a service and their up
 fill it differently, `antseed seller start` announces the configured capabilities for
 all of them and prints a warning, since buyers see one entry per provider name.
 
-Not read: OpenRouter's catalogue (it has no list per host), Venice's model listing (it
-publishes no levels), Anthropic's Models API (Messages is out of scope for the list), and
-vLLM or SGLang (they publish no levels).
+Not read: OpenRouter's catalogue (it lists levels per model in `reasoning.supported_efforts`,
+but not per host, and the host that serves a request may accept others), Venice's model
+listing (it lists levels per model in `model_spec.capabilities.reasoningEffortOptions`;
+the plugin doesn't read it yet), Anthropic's Models API (Messages is out of scope for the
+list), and vLLM or SGLang (they publish no levels).
 
 ## Wire format
 

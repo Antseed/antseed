@@ -1,21 +1,6 @@
 import type { AntseedProviderPlugin, Provider, ServiceApiProtocol } from '@antseed/node';
-import { BaseProvider, StaticTokenProvider, parseServiceAliasMap, parseServiceCapabilitiesJson, parseServicePricingJson, servicesAwaitingReasoning } from '@antseed/provider-core';
+import { AfterInitProvider, StaticTokenProvider, parseServiceAliasMap, parseServiceCapabilitiesJson, parseServicePricingJson, servicesAwaitingReasoning } from '@antseed/provider-core';
 import { announceLocalReasoning } from './reasoning.js';
-
-/** A relay that reads the local server's model metadata after its token is ready. */
-class LocalLlmProvider extends BaseProvider {
-  constructor(
-    private readonly afterInit: (() => Promise<void>) | undefined,
-    config: ConstructorParameters<typeof BaseProvider>[0],
-  ) {
-    super(config);
-  }
-
-  override async init(): Promise<void> {
-    await super.init();
-    await this.afterInit?.();
-  }
-}
 
 function parseNonNegativeNumber(raw: string | undefined, key: string, fallback: number): number {
   const parsed = raw === undefined ? fallback : Number.parseFloat(raw);
@@ -94,7 +79,8 @@ const plugin: AntseedProviderPlugin = {
         )
       : undefined;
 
-    return new LocalLlmProvider(announceReasoning, {
+    // Reads the local server's model metadata once the token is ready.
+    return new AfterInitProvider({
       name: 'local-llm',
       services: allowedServices,
       pricing,
@@ -109,7 +95,7 @@ const plugin: AntseedProviderPlugin = {
         allowedServices,
         serviceRewriteMap,
       },
-    });
+    }, announceReasoning);
   },
 };
 

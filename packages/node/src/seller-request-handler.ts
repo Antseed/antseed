@@ -145,8 +145,8 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
   }
 }
 
-/** JSON with object keys sorted, so equal values compare equal. */
-function canonicalJson(value: unknown): string {
+/** JSON with object keys sorted, so equal values compare equal (the same-name check's rule). */
+export function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (value && typeof value === 'object') {
     return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`).join(',')}}`;
