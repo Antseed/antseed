@@ -2559,9 +2559,6 @@ export class BuyerProxy {
         resolve()
       })
     })
-    // Not before the listener is this buyer's: one that finds the port taken
-    // leaves the data dir to the buyer already running on it.
-    this._conversations.cleanUpLegacyFiles()
     try {
       const address = this._server.address()
       await this._teeControl.publish(this._stateDir, typeof address === 'object' && address ? address.port : this._port)
@@ -2569,6 +2566,9 @@ export class BuyerProxy {
       await new Promise<void>((resolve) => this._server.close(() => resolve()))
       throw error
     }
+    // Not before this buyer is the one running: one that finds the port taken
+    // leaves the data dir to the buyer already on it.
+    await this._conversations.takeOwnership()
     this._startBackgroundRefresh()
     this._startSuspendHeartbeat()
     // Trigger initial discovery immediately so the desktop can show services
@@ -2652,6 +2652,7 @@ export class BuyerProxy {
     }
     await this._writeStateFile('stopped')
     await this._conversations.flush()
+    await this._conversations.release()
     // Requests in flight finish (a supervisor restarting the buyer holds new
     // ones meanwhile), up to the drain limit.
     return new Promise((resolve) => {

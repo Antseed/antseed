@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isRoutingSelection, type RoutingSelection, type RoutingServiceTarget } from '@antseed/node'
+import { processExists } from '../gateway/process-exists.js'
+import { acquirePidFileLock, LockHeldError, type FileLock } from '../verifier/atomic-files.js'
 import { isCursorEnvironmentSnippet, normalizeLegacySnippet } from './conversation-identity.js'
 
 /**
@@ -17,8 +19,8 @@ import { isCursorEnvironmentSnippet, normalizeLegacySnippet } from './conversati
  *
  * A record never holds request or response content. Older versions also
  * stored a `snippet` (the start of the chat's first prompt). Loading a file
- * never writes; a buyer rewrites it without the snippets once its proxy is
- * listening (see `cleanUpLegacyFiles`).
+ * never writes; the buyer that holds the store's lock rewrites it without the
+ * snippets (see `takeOwnership`).
  */
 
 export type ConversationRouterSelection = Extract<RoutingSelection, { kind: 'router' }> & { service: RoutingServiceTarget }
@@ -61,10 +63,10 @@ export type StoredConversation = {
 }
 
 export const CONVERSATIONS_FILE = 'conversations.json'
-/** Temp files of atomic writes: one per write now, a single fixed name before. */
-const TMP_FILE_PATTERN = /^conversations\.json(\.[0-9a-f-]+)?\.tmp$/
-/** A temp file younger than this may belong to a write in progress, here or in another buyer on the data dir. */
-const TMP_FILE_MIN_AGE_MS = 60_000
+/** Held by the one buyer on the data dir that cleans up what older versions left in it. */
+const LOCK_FILE = `${CONVERSATIONS_FILE}.lock`
+/** Temp files of atomic writes. A write's own file names its process (`<pid>.<uuid>`); older versions had one name for every write. */
+const TMP_FILE_PATTERN = /^conversations\.json(?:\.(\d+)\.[0-9a-f-]+)?\.tmp$/
 /** LRU cap — oldest by lastActiveAt beyond this are pruned. */
 const MAX_CONVERSATIONS = 50
 /** Conversations idle longer than this are pruned. */
@@ -73,9 +75,13 @@ const MAX_LABEL_CHARS = 120
 const LEGACY_DROID_TITLE_MAX_INPUT_TOKENS = 1_500n
 const LEGACY_DROID_CHAT_MIN_INPUT_TOKENS = 5_000n
 
-/** Says what failed without the file's contents: an error code and a file name at most. */
-function warn(message: string, error: unknown): void {
-  console.warn(`[buyer-proxy] ${message}: ${(error as NodeJS.ErrnoException).code ?? 'unknown error'}`)
+/** What a load found on disk; a missing file is `current`. */
+type LoadedFile = 'current' | 'legacy' | 'unparseable'
+
+/** Says what failed without the file's contents: a file name and an error code at most. */
+function warn(message: string, error?: unknown): void {
+  const code = error === undefined ? '' : `: ${(error as NodeJS.ErrnoException).code ?? 'unknown error'}`
+  console.warn(`[buyer-proxy] ${message}${code}`)
 }
 
 export function conversationId(tool: string, sessionKey: string): string {
@@ -170,8 +176,7 @@ export class ConversationStore {
   private readonly _file: string
   private readonly _byId = new Map<string, StoredConversation>()
   private _writeQueue: Promise<void> = Promise.resolve()
-  /** The file as last loaded holds what a rewrite removes: stored snippets, or text that does not parse. */
-  private _needsRewrite = false
+  private _lock: FileLock | null = null
   /** This process has queued a write of the store since it loaded the file. */
   private _writeQueued = false
 
@@ -181,26 +186,25 @@ export class ConversationStore {
     this._loadSync()
   }
 
-  /** Reads the file into memory. Never writes: see `cleanUpLegacyFiles`. */
-  private _loadSync(): void {
+  /** Reads the file into memory. Never writes: see `takeOwnership`. */
+  private _loadSync(): LoadedFile {
     this._byId.clear()
-    this._needsRewrite = false
     let raw: string
     try {
       raw = readFileSync(this._file, 'utf8')
     } catch {
-      return // first run — no file yet
+      return 'current' // first run — no file yet
     }
     let parsed: { conversations?: unknown } | null
     try {
       parsed = JSON.parse(raw) as { conversations?: unknown } | null
     } catch {
-      this._needsRewrite = true // corrupted file, which may hold a snippet — start clean
-      return
+      return 'unparseable'
     }
+    let legacy = false
     try {
       const rows = Array.isArray(parsed?.conversations) ? parsed.conversations : []
-      const legacy = rows.some(hasLegacySnippet)
+      legacy = rows.some(hasLegacySnippet)
       const loaded = rows
         .map(sanitizeRecord)
         .filter((row): row is LoadedConversation => row !== null)
@@ -209,36 +213,57 @@ export class ConversationStore {
       for (const { record } of loaded) {
         if (!duplicates?.has(record.id)) this._byId.set(record.id, record)
       }
-      this._needsRewrite = legacy
     } catch {
       // Rows that cannot be read are no reason to replace a file that parses.
       this._byId.clear()
+      return 'current'
     }
     this._prune()
+    return legacy ? 'legacy' : 'current'
   }
 
   /**
-   * Removes what older versions left on disk: the snippets stored in the file,
-   * and the temp file of an interrupted write. A buyer calls it once its proxy
-   * holds the listener, before it serves a request.
+   * Takes the store's lock and, holding it, removes what older versions left
+   * on disk: the snippets stored in the file, and the temp file of an
+   * interrupted write. A buyer calls it once its proxy is listening, and holds
+   * the lock until `release`.
    *
-   * Loading never does this, because `buyer start` hands over to a buyer that
-   * already holds the port, and that buyer is still using the file. Holding a
-   * listener is no claim on the data dir either (a second buyer can run on
-   * another port), so nothing here assumes this buyer is alone. The file is
-   * read and rewritten in one synchronous step, from what is on disk at that
-   * moment, and a temp file young enough to belong to a write in progress is
-   * left for later. Between buyers that share a data dir the file stays last
-   * write wins, as it was.
+   * Only the holder cleans up, because a buyer is not alone on its data dir
+   * for having started: `buyer start` hands over to a buyer that already holds
+   * the port, and a second buyer can run on another port. A buyer that finds
+   * the lock held changes nothing on disk here. It still saves its own
+   * conversations as before, and the file stays last write wins between the
+   * two.
+   *
+   * The lock is new, so a buyer of an older version does not take it: stop it
+   * before a newer one starts on the same data dir.
    */
-  cleanUpLegacyFiles(tempFileMinAgeMs = TMP_FILE_MIN_AGE_MS): void {
-    // A store this process has already queued a write of is rewritten by that write.
+  async takeOwnership(): Promise<void> {
+    if (this._lock) return
+    try {
+      this._lock = await acquirePidFileLock(join(this._dir, LOCK_FILE))
+    } catch (error) {
+      if (!(error instanceof LockHeldError)) warn('Could not lock the conversation store, so what an older version left in it stays', error)
+      return
+    }
+    // A store this process has already queued a write of is rewritten by that
+    // write. Otherwise the file is read again: a buyer that held the lock
+    // before may have saved since this one loaded.
     if (!this._writeQueued) {
-      this._loadSync()
-      if (this._needsRewrite) this._rewriteSync()
+      const found = this._loadSync()
+      if (found === 'legacy') this._rewriteSync()
+      // It is left for a person to repair or remove, until a conversation is next saved.
+      else if (found === 'unparseable') warn(`${CONVERSATIONS_FILE} cannot be parsed; the next saved conversation replaces it`)
     }
     // Queued so that flush() waits for it; a failure in it stops nothing else.
-    void this._enqueue(() => this._removeStaleTempFiles(tempFileMinAgeMs, true))
+    void this._enqueue(() => this._removeLeftoverTempFiles())
+  }
+
+  /** Gives the lock up, for the next buyer on the data dir. */
+  async release(): Promise<void> {
+    const lock = this._lock
+    this._lock = null
+    await lock?.release().catch((error: unknown) => warn('Could not release the conversation store lock', error))
   }
 
   private _rewriteSync(): void {
@@ -246,30 +271,25 @@ export class ConversationStore {
     try {
       writeFileSync(tmp, this._payload(), 'utf8')
       renameSync(tmp, this._file)
-      this._needsRewrite = false
     } catch (error) {
       warn(`Could not rewrite ${CONVERSATIONS_FILE} without what an older version stored in it`, error)
       try { rmSync(tmp, { force: true }) } catch { /* nothing to clean */ }
     }
   }
 
-  private async _removeStaleTempFiles(minAgeMs: number, retry: boolean): Promise<void> {
+  /**
+   * A temp file is left behind once the process that was writing it is gone.
+   * The single name of older versions names no process: such a buyer does not
+   * share a data dir with this one (see `takeOwnership`).
+   */
+  private async _removeLeftoverTempFiles(): Promise<void> {
     const names = await readdir(this._dir).catch(() => [])
-    let tooYoung = false
     for (const name of names) {
-      if (!TMP_FILE_PATTERN.test(name)) continue
-      const path = join(this._dir, name)
-      try {
-        if (minAgeMs > 0 && Date.now() - (await stat(path)).mtimeMs < minAgeMs) tooYoung = true
-        else await rm(path)
-      } catch (error) {
+      const writer = TMP_FILE_PATTERN.exec(name)
+      if (!writer || (writer[1] !== undefined && processExists(Number(writer[1])))) continue
+      await rm(join(this._dir, name)).catch((error: unknown) => {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') warn(`Could not remove the leftover temp file ${name}`, error)
-      }
-    }
-    // A temp file an older version left just before this start is removed once
-    // it has aged. Twice the floor, so that it is past it however the timer fires.
-    if (tooYoung && retry) {
-      setTimeout(() => void this._enqueue(() => this._removeStaleTempFiles(minAgeMs, false)), 2 * minAgeMs).unref()
+      })
     }
   }
 
@@ -297,9 +317,9 @@ export class ConversationStore {
     return JSON.stringify({ conversations: [...this._byId.values()] }, null, 2)
   }
 
-  /** Each write has its own temp file, so two buyers on one data dir never share one. */
+  /** Each write has its own temp file, named after this process: two buyers on one data dir never share one. */
   private _tmpPath(): string {
-    return `${this._file}.${randomUUID()}.tmp`
+    return `${this._file}.${process.pid}.${randomUUID()}.tmp`
   }
 
   private async _write(): Promise<void> {

@@ -6025,11 +6025,7 @@ async function writeLegacyConversations(dir: string): Promise<string> {
     conversations: [{ tool: 'codex', sessionKey: 's1', snippet: 'summarize the acme merger memo', label: 'Kept name', createdAt: now, lastActiveAt: now }],
   })
   await writeFile(join(dir, CONVERSATIONS_FILE), legacy, 'utf8')
-  // The temp file of a write that was interrupted a while ago.
-  const leftover = join(dir, `${CONVERSATIONS_FILE}.tmp`)
-  await writeFile(leftover, legacy, 'utf8')
-  const anHourAgo = new Date(now - 60 * 60_000)
-  await utimes(leftover, anHourAgo, anHourAgo)
+  await writeFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), legacy, 'utf8')
   return legacy
 }
 
@@ -6076,29 +6072,28 @@ test('a buyer that finds its port taken leaves conversations.json to the buyer t
   assert.equal(await readFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), 'utf8'), legacy)
 })
 
-test('a second buyer on another port and the same data dir leaves the first one\'s conversation writes alone', async (t) => {
+test('a second buyer on another port and the same data dir leaves the cleanup to the first', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-conv-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  await writeLegacyConversations(dir)
   const first = makeStartableProxy(dir, 0)
   await first.start()
   t.after(() => first.stop())
-  const firstStore = (first as any)._conversations as ConversationStore
-  firstStore.setLabel('codex:s1', 'Named by the first')
-  await firstStore.flush()
-  // The first buyer is in the middle of its next write when the second starts.
-  const inProgress = `${CONVERSATIONS_FILE}.${randomUUID()}.tmp`
-  await writeFile(join(dir, inProgress), '{"conversations":[]}', 'utf8')
-  const saved = await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')
+  // Whatever is on disk when the second buyer starts is the first one's to clean up,
+  // and the first is in the middle of a write.
+  const legacy = await writeLegacyConversations(dir)
+  const inProgress = `${CONVERSATIONS_FILE}.${process.pid}.${randomUUID()}.tmp`
+  await writeFile(join(dir, inProgress), legacy, 'utf8')
+  const names = (await readdir(dir)).sort()
 
   const second = makeStartableProxy(dir, 0)
   await second.start()
   t.after(() => second.stop())
   await ((second as any)._conversations as ConversationStore).flush()
 
-  assert.equal(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8'), saved)
-  assert.equal((await readdir(dir)).includes(inProgress), true, 'the write in progress lost its temp file')
-  assert.equal(((second as any)._conversations as ConversationStore).get('codex:s1')?.label, 'Named by the first')
+  assert.equal(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8'), legacy)
+  assert.equal(await readFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), 'utf8'), legacy)
+  assert.equal(await readFile(join(dir, inProgress), 'utf8'), legacy)
+  for (const name of names) assert.equal((await readdir(dir)).includes(name), true, `${name} is gone`)
 })
 
 test('conversation control endpoints list, rename, pin, reject bad pins, delete', async () => {

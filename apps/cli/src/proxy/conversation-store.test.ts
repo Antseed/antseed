@@ -1,9 +1,18 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { ConversationStore, CONVERSATIONS_FILE, conversationId } from './conversation-store.js'
+
+const LOCK_FILE = `${CONVERSATIONS_FILE}.lock`
+const WRITE_ID = '6f1c7d0e-0b1f-4f7e-9a59-2f0d3a1c4b5e'
+
+/** The id of a process that has exited. */
+function gonePid(): number {
+  return spawnSync(process.execPath, ['-e', '']).pid
+}
 
 async function makeDir(): Promise<string> {
   return mkdtemp(join(tmpdir(), 'antseed-conv-'))
@@ -328,7 +337,7 @@ test('reload re-attributes legacy Cursor rows and drops every stored snippet', a
     for (const id of ['claude-code:old1', 'opencode:old2', 'cursor:old3', 'codex-desktop:old4']) {
       assert.equal('snippet' in (store.get(id) ?? {}), false, `${id} kept its snippet`)
     }
-    store.cleanUpLegacyFiles()
+    await store.takeOwnership()
     await store.flush()
     const written = await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')
     assert.equal(written.includes('snippet'), false)
@@ -485,7 +494,7 @@ test('records which router chose the latest turn, and clears it for a direct tur
   await store.flush()
 })
 
-test('the cleanup removes first-prompt snippets older versions wrote to conversations.json', async () => {
+test('the buyer that holds the lock removes first-prompt snippets older versions wrote to conversations.json', async () => {
   const dir = await makeDir()
   try {
     const file = join(dir, CONVERSATIONS_FILE)
@@ -501,7 +510,7 @@ test('the cleanup removes first-prompt snippets older versions wrote to conversa
 
     // No request is needed: an idle buyer must not keep old snippets.
     const store = new ConversationStore(dir)
-    store.cleanUpLegacyFiles()
+    await store.takeOwnership()
     await store.flush()
 
     const written = await readFile(file, 'utf8')
@@ -519,18 +528,22 @@ test('the cleanup removes first-prompt snippets older versions wrote to conversa
   }
 })
 
-test('the cleanup rewrites a conversations.json that cannot be parsed', async () => {
+test('a conversations.json that cannot be parsed is left as it is, with a warning that shows none of it', async (t) => {
   const dir = await makeDir()
-  try {
-    const file = join(dir, CONVERSATIONS_FILE)
-    await writeFile(file, '{"conversations":[{"tool":"codex","sessionKey":"s1","snippet":"half written prompt', 'utf8')
-    const store = new ConversationStore(dir)
-    store.cleanUpLegacyFiles()
-    await store.flush()
-    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { conversations: [] })
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const warnings: string[] = []
+  t.mock.method(console, 'warn', (message: string) => { warnings.push(message) })
+  const file = join(dir, CONVERSATIONS_FILE)
+  // Only the end is missing: the labels and routes in it can still be recovered by hand.
+  const damaged = '{"conversations":[{"tool":"codex","sessionKey":"s1","label":"Kept name","snippet":"half written prompt'
+  await writeFile(file, damaged, 'utf8')
+
+  const store = new ConversationStore(dir)
+  await store.takeOwnership()
+  await store.flush()
+
+  assert.equal(await readFile(file, 'utf8'), damaged)
+  assert.deepEqual(warnings, ['[buyer-proxy] conversations.json cannot be parsed; the next saved conversation replaces it'])
 })
 
 test('loading a conversations.json from an older version writes nothing', async () => {
@@ -556,7 +569,7 @@ test('loading a conversations.json from an older version writes nothing', async 
   }
 })
 
-test('the cleanup keeps what another buyer saved after this one loaded', async () => {
+test('the buyer that holds the lock keeps what another buyer saved after this one loaded', async () => {
   const dir = await makeDir()
   try {
     const file = join(dir, CONVERSATIONS_FILE)
@@ -567,7 +580,7 @@ test('the cleanup keeps what another buyer saved after this one loaded', async (
 
     // The buyer that was still running names the chat, then stops.
     await writeFile(file, JSON.stringify({ conversations: [{ ...row, label: 'Named meanwhile' }] }), 'utf8')
-    store.cleanUpLegacyFiles()
+    await store.takeOwnership()
     await store.flush()
 
     assert.equal(store.get('codex:s1')?.label, 'Named meanwhile')
@@ -579,12 +592,12 @@ test('the cleanup keeps what another buyer saved after this one loaded', async (
   }
 })
 
-test('the cleanup keeps this buyer\'s own changes instead of reading the file again', async () => {
+test('the buyer that holds the lock keeps its own changes instead of reading the file again', async () => {
   const dir = await makeDir()
   try {
     const store = new ConversationStore(dir)
     const { id } = store.touch({ tool: 'codex', sessionKey: 's1' })
-    store.cleanUpLegacyFiles()
+    await store.takeOwnership()
     assert.ok(store.get(id))
     await store.flush()
     assert.ok(new ConversationStore(dir).get(id))
@@ -593,23 +606,26 @@ test('the cleanup keeps this buyer\'s own changes instead of reading the file ag
   }
 })
 
-test('the cleanup removes the temp file of an interrupted write, with no conversations.json', async () => {
+test('the buyer that holds the lock removes the temp files of writers that are gone, with no conversations.json', async () => {
   const dir = await makeDir()
   try {
     // Older versions wrote the whole snapshot, snippets included, here before renaming it.
     await writeFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), '{"conversations":[{"tool":"codex","sessionKey":"s1","snippet":"half written prompt"}]}', 'utf8')
-    await writeFile(join(dir, `${CONVERSATIONS_FILE}.6f1c7d0e-0b1f-4f7e-9a59-2f0d3a1c4b5e.tmp`), '{"conversations":[]}', 'utf8')
+    await writeFile(join(dir, `${CONVERSATIONS_FILE}.${gonePid()}.${WRITE_ID}.tmp`), '{"conversations":[]}', 'utf8')
+    // A buyer that is still running, in the middle of a write.
+    const inProgress = `${CONVERSATIONS_FILE}.${process.pid}.${WRITE_ID}.tmp`
+    await writeFile(join(dir, inProgress), '{"conversations":[]}', 'utf8')
     await writeFile(join(dir, 'buyer.state.json'), '{}', 'utf8')
     const store = new ConversationStore(dir)
-    store.cleanUpLegacyFiles(0)
+    await store.takeOwnership()
     await store.flush()
-    assert.deepEqual(await readdir(dir), ['buyer.state.json'])
+    assert.deepEqual((await readdir(dir)).sort(), ['buyer.state.json', inProgress, LOCK_FILE].sort())
 
     // Its own writes leave no temp file either.
     store.touch({ tool: 'codex', sessionKey: 's1' })
     store.setLabel('codex:s1', 'Named')
     await store.flush()
-    assert.deepEqual((await readdir(dir)).sort(), ['buyer.state.json', CONVERSATIONS_FILE])
+    assert.deepEqual((await readdir(dir)).sort(), ['buyer.state.json', CONVERSATIONS_FILE, inProgress, LOCK_FILE].sort())
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -630,7 +646,7 @@ test('a malformed request count in one row does not cost the other rows', async 
     }), 'utf8')
 
     const store = new ConversationStore(dir)
-    store.cleanUpLegacyFiles()
+    await store.takeOwnership()
     await store.flush()
 
     // The odd row is kept, out of the Droid cleanup, with its count healed.
@@ -674,27 +690,7 @@ test('legacy Droid rows are compared the way older versions compared their snipp
   }
 })
 
-test('the cleanup leaves a temp file that may belong to a write in progress, and removes it once it has aged', async () => {
-  const dir = await makeDir()
-  try {
-    // Another buyer on the same data dir, of this version or an older one, is in the middle of a write.
-    const inProgress = [`${CONVERSATIONS_FILE}.tmp`, `${CONVERSATIONS_FILE}.6f1c7d0e-0b1f-4f7e-9a59-2f0d3a1c4b5e.tmp`]
-    for (const name of inProgress) await writeFile(join(dir, name), '{"conversations":[]}', 'utf8')
-    const store = new ConversationStore(dir)
-    store.cleanUpLegacyFiles(200)
-    await store.flush()
-    assert.deepEqual((await readdir(dir)).sort(), [...inProgress].sort())
-
-    // Nothing renamed them: they were left behind after all.
-    await new Promise((resolve) => setTimeout(resolve, 600))
-    await store.flush()
-    assert.deepEqual(await readdir(dir), [])
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-test('the cleanup rewrites conversations.json even when a leftover temp file cannot be removed', async (t) => {
+test('conversations.json is rewritten even when a leftover temp file cannot be removed', async (t) => {
   const dir = await makeDir()
   t.after(() => rm(dir, { recursive: true, force: true }))
   const warnings: string[] = []
@@ -707,7 +703,7 @@ test('the cleanup rewrites conversations.json even when a leftover temp file can
   await mkdir(join(dir, `${CONVERSATIONS_FILE}.tmp`))
 
   const store = new ConversationStore(dir)
-  store.cleanUpLegacyFiles(0)
+  await store.takeOwnership()
   await store.flush()
 
   const written = await readFile(file, 'utf8')
@@ -719,29 +715,75 @@ test('the cleanup rewrites conversations.json even when a leftover temp file can
   assert.match(warnings[0]!, /Could not remove the leftover temp file conversations\.json\.tmp: \w+$/)
 })
 
-test('a second buyer on the same data dir does not disturb the first one\'s conversations', async () => {
+/** What an older version leaves: a file with snippets, and the temp file of an interrupted write. */
+async function writeLegacyFiles(dir: string): Promise<string> {
+  const now = Date.now()
+  const legacy = JSON.stringify({
+    conversations: [{ tool: 'codex', sessionKey: 's1', snippet: 'draft the reply to the landlord', label: 'Kept name', createdAt: now, lastActiveAt: now }],
+  })
+  await writeFile(join(dir, CONVERSATIONS_FILE), legacy, 'utf8')
+  await writeFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), legacy, 'utf8')
+  return legacy
+}
+
+test('a buyer that finds the lock held changes nothing on disk, and still saves its own conversations', async () => {
   const dir = await makeDir()
   try {
     const file = join(dir, CONVERSATIONS_FILE)
     const first = new ConversationStore(dir)
-    first.cleanUpLegacyFiles()
-    const { id } = first.touch({ tool: 'codex', sessionKey: 's1' })
-    first.setLabel(id, 'Named by the first')
+    await first.takeOwnership()
     await first.flush()
-    const saved = await readFile(file, 'utf8')
+    // Whatever is on disk when the second buyer starts is the first one's to clean up.
+    const legacy = await writeLegacyFiles(dir)
+    const names = (await readdir(dir)).sort()
 
-    // The second starts on another port: it reads what the first saved and writes nothing.
     const second = new ConversationStore(dir)
-    second.cleanUpLegacyFiles()
+    await second.takeOwnership()
     await second.flush()
-    assert.equal(second.get(id)?.label, 'Named by the first')
-    assert.equal(await readFile(file, 'utf8'), saved)
+    assert.equal(await readFile(file, 'utf8'), legacy)
+    assert.equal(await readFile(`${file}.tmp`, 'utf8'), legacy)
+    assert.deepEqual((await readdir(dir)).sort(), names)
 
-    // The first one's next save goes through as before.
-    first.setLabel(id, 'Renamed by the first')
+    second.setLabel('codex:s1', 'Named by the second')
+    await second.flush()
+    assert.equal(new ConversationStore(dir).get('codex:s1')?.label, 'Named by the second')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('the lock of a buyer that is gone is taken over', async () => {
+  const dir = await makeDir()
+  try {
+    await writeLegacyFiles(dir)
+    await writeFile(join(dir, LOCK_FILE), JSON.stringify({ pid: gonePid(), token: 'left-behind' }), 'utf8')
+
+    const store = new ConversationStore(dir)
+    await store.takeOwnership()
+    await store.flush()
+
+    assert.equal((await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')).includes('snippet'), false)
+    assert.deepEqual((await readdir(dir)).sort(), [CONVERSATIONS_FILE, LOCK_FILE])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a released lock goes to the next buyer on the data dir', async () => {
+  const dir = await makeDir()
+  try {
+    const first = new ConversationStore(dir)
+    await first.takeOwnership()
     await first.flush()
-    assert.equal(new ConversationStore(dir).get(id)?.label, 'Renamed by the first')
-    assert.deepEqual(await readdir(dir), [CONVERSATIONS_FILE])
+    await first.release()
+    assert.deepEqual(await readdir(dir), [])
+
+    await writeLegacyFiles(dir)
+    const second = new ConversationStore(dir)
+    await second.takeOwnership()
+    await second.flush()
+    assert.equal((await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')).includes('snippet'), false)
+    assert.deepEqual((await readdir(dir)).sort(), [CONVERSATIONS_FILE, LOCK_FILE])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

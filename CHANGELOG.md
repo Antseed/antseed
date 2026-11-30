@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Buyer (CLI, desktop, gateway): the buyer's conversation store no longer keeps any prompt text. `conversations.json` in the buyer data dir used to hold the first 80 characters of each conversation's first user message as a `snippet`, whatever the gateway's content logging setting, and nothing read it. The field is gone from the file and from `GET /_antseed/conversations`, and a buyer that starts with a file from an older version rewrites it without the snippets as soon as its proxy is listening, and removes the temp file an interrupted write may have left beside it. The rest of each record (session key, route, spend and token counters) is unchanged.
+- Buyer (CLI, desktop, gateway): the buyer's conversation store no longer keeps any prompt text. `conversations.json` in the buyer data dir used to hold the first 80 characters of each conversation's first user message as a `snippet`, whatever the gateway's content logging setting, and nothing read it. The field is gone from the file and from `GET /_antseed/conversations`, and a buyer that starts with a file from an older version rewrites it without the snippets as soon as its proxy is listening, and removes the temp file an interrupted write may have left beside it. When two buyers share a data dir, only the first to start does this: it holds `conversations.json.lock` while it runs. Stop a buyer of an older version before you start a newer one on the same data dir. A file that cannot be parsed is left as it is, with a warning, until a conversation is next saved. The rest of each record (session key, route, spend and token counters) is unchanged.
 
 ## 2026-11-30 — CLI 0.1.268, Node 0.2.197, Desktop 0.2.102
 
