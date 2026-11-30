@@ -113,3 +113,35 @@ describe('video job holds', () => {
     expect(JSON.parse(new TextDecoder().decode(adapted.body)).error.antseed_fault).toBe('peer');
   });
 });
+
+describe('seller errors sent as an event stream', () => {
+  const sse = (statusCode: number, frames: string[]) => ({
+    requestId: 'r1',
+    statusCode,
+    headers: { 'content-type': 'text/event-stream' },
+    body: new TextEncoder().encode(frames.map((frame) => `${frame}\n\n`).join('')),
+  });
+  const errorOf = (response: { body: Uint8Array }) => JSON.parse(new TextDecoder().decode(response.body)).error;
+
+  it("keeps a chat seller's message and code when it fails before any output", () => {
+    const adapted = adaptPeerFaultErrorResponse(sse(400, [
+      'event: error\ndata: {"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"This prompt is longer than the model allows."}}',
+    ]), 'openai-chat-completions');
+    expect(adapted.statusCode).toBe(400);
+    expect(adapted.headers['content-type']).toBe('application/json');
+    expect(errorOf(adapted)).toMatchObject({ code: 'context_length_exceeded', message: 'This prompt is longer than the model allows.' });
+  });
+
+  it("keeps a Responses seller's failure event, with CR line endings too", () => {
+    const frame = 'event: response.failed\rdata: {"type":"response.failed","response":{"error":{"code":"context_length_exceeded","message":"Too long for this model."}}}';
+    const adapted = adaptPeerFaultErrorResponse(sse(400, [frame]), 'openai-responses');
+    expect(adapted.headers['content-type']).toBe('application/json');
+    expect(errorOf(adapted)).toMatchObject({ code: 'context_length_exceeded', message: 'Too long for this model.' });
+  });
+
+  it('still wraps a seller failure it cannot read, as JSON', () => {
+    const adapted = adaptPeerFaultErrorResponse(sse(500, ['data: upstream exploded']), 'openai-chat-completions');
+    expect(adapted.headers['content-type']).toBe('application/json');
+    expect(errorOf(adapted)).toMatchObject({ antseed_fault: 'peer', peer_message: expect.stringContaining('upstream exploded') });
+  });
+});

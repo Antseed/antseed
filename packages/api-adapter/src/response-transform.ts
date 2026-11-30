@@ -120,7 +120,7 @@ export function errorEventStreamAsJson(
     .filter(([name]) => !['content-type', 'content-length', 'cache-control'].includes(name.toLowerCase())));
   // A JSON error body under an event-stream header: it already is the error, only the header is wrong.
   if (parseJsonRecord(text.trim())) return { ...response, headers: jsonHeaders(headers) };
-  const error = findEventStreamError(text);
+  const error = findEventStreamError(eventStreamData(text));
   const fallbackMessage = text.trim().slice(0, 1_000) || 'Upstream error';
   const message = typeof error?.message === 'string' && error.message.length > 0 ? error.message : fallbackMessage;
   const body = protocol === 'anthropic-messages'
@@ -129,13 +129,18 @@ export function errorEventStreamAsJson(
   return { ...response, headers: jsonHeaders(headers), body: encodeJson(body) };
 }
 
-function findEventStreamError(text: string): Record<string, unknown> | null {
-  for (const event of text.split(/\r?\n\r?\n/)) {
-    const data = event.split(/\r?\n/)
+/** Each event's data, in order, `[DONE]` left out. Lines end in LF, CRLF or a lone CR, as SSE allows. */
+function eventStreamData(text: string): string[] {
+  return text.replace(/\r\n?/g, '\n').split(/\n\n/)
+    .map((event) => event.split('\n')
       .filter((line) => line.startsWith('data:'))
       .map((line) => line.slice(5).replace(/^ /, ''))
-      .join('\n');
-    if (!data || data === '[DONE]') continue;
+      .join('\n'))
+    .filter((data) => data.length > 0 && data !== '[DONE]');
+}
+
+function findEventStreamError(events: readonly string[]): Record<string, unknown> | null {
+  for (const data of events) {
     const parsed = parseJsonRecord(data);
     if (!parsed) continue;
     if (isRecord(parsed.error)) return parsed.error;

@@ -2103,6 +2103,14 @@ describe('errorEventStreamAsJson', () => {
     expect(decode(errorEventStreamAsJson(sse(500, failed), 'openai-responses')).error).toMatchObject({ message: 'Broke', code: 'server_error' });
   });
 
+  it('reads frames whose lines end in a lone CR or CRLF', () => {
+    const failed = JSON.stringify({ type: 'response.failed', response: { status: 'failed', error: { code: 'server_error', message: 'Broke' } } });
+    for (const eol of ['\r', '\r\n']) {
+      const text = `event: response.failed${eol}data: ${failed}${eol}${eol}`;
+      expect(decode(errorEventStreamAsJson(sse(500, text), 'openai-responses')).error).toMatchObject({ message: 'Broke', code: 'server_error' });
+    }
+  });
+
   it('reads an Anthropic error event into the Anthropic envelope', () => {
     const event = `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } })}\n\n`;
     expect(decode(errorEventStreamAsJson(sse(529, event), 'anthropic-messages'))).toEqual({
