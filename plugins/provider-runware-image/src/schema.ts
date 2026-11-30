@@ -113,8 +113,13 @@ const present = <K extends string, V>(key: K, value: V | undefined): Partial<Rec
 /** The numbers of a non-empty list, or undefined when anything in it is not one. */
 const numbers = (value: unknown): number[] | undefined => {
   if (!Array.isArray(value) || value.length === 0) return undefined;
-  const parsed = value.map(number).filter((item): item is number => item !== undefined);
-  return parsed.length === value.length ? parsed : undefined;
+  const parsed: number[] = [];
+  for (const item of value) {
+    const parsedItem = number(item);
+    if (parsedItem === undefined) return undefined;
+    parsed.push(parsedItem);
+  }
+  return parsed;
 };
 const positive = (value: unknown): number | undefined => {
   const parsed = number(value);

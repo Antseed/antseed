@@ -24,6 +24,9 @@ const SIZE = /^(\d{2,5})x(\d{2,5})$/;
 /** OpenAI's default size, sent when a model needs a size and the request names none (see also `withDefaultSize`). */
 const DEFAULT_SIZE = 1024;
 
+/** A Runware `imageInference` task, with the UUID its answer is matched by. */
+export type RunwareImageTask = Record<string, unknown> & { taskUUID: string };
+
 export interface EditImages {
   /** The images to edit, as data URLs. */
   images: string[];
@@ -49,7 +52,7 @@ const fitsDefaultSize = (schema: RunwareImageSchema): boolean => withinLimits(DE
  * size even though its schema doesn't require one (Seedream 5.0, FLUX 3). Null when the task names a size or resolution,
  * or the model takes no `WIDTHxHEIGHT` or not that one: the refusal then stands.
  */
-export function withDefaultSize(task: Record<string, unknown>, schema: RunwareImageSchema | null, taskUUID: string): Record<string, unknown> | null {
+export function withDefaultSize(task: RunwareImageTask, schema: RunwareImageSchema | null, taskUUID: string): RunwareImageTask | null {
   if (task.width !== undefined || task.resolution !== undefined || !takesDimensions(schema) || (schema && !fitsDefaultSize(schema))) return null;
   return { ...task, taskUUID, width: DEFAULT_SIZE, height: DEFAULT_SIZE };
 }
@@ -94,7 +97,7 @@ export function runwareImageTask(
   fields: Record<string, unknown>,
   edit: EditImages | null,
   taskUUID: string,
-): Record<string, unknown> {
+): RunwareImageTask {
   const takes = (field: string) => !schema || schema.fields.has(field);
   const takesSetting = (field: string) => !schema || schema.settings.has(field);
   const takesInput = (field: string) => !schema || schema.inputs.has(field);
@@ -107,7 +110,7 @@ export function runwareImageTask(
   const maxImages = Math.min(MAX_IMAGES, schema?.maxResults ?? MAX_IMAGES);
   const count = fields.n === undefined ? 1 : Number(fields.n);
   if (!Number.isSafeInteger(count) || count < 1 || count > maxImages) throw new RequestError(400, `n must be an integer from 1 to ${maxImages}.`, 'n');
-  const task: Record<string, unknown> = { taskType: 'imageInference', taskUUID, model: air, positivePrompt: prompt, numberResults: count, includeCost: true };
+  const task: RunwareImageTask = { taskType: 'imageInference', taskUUID, model: air, positivePrompt: prompt, numberResults: count, includeCost: true };
   const settings: Record<string, unknown> = {};
   const inputs: Record<string, unknown> = {};
 

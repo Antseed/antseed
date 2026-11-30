@@ -40,7 +40,7 @@ import {
   type RunwareError,
 } from '@antseed/provider-core';
 import { isServedStatus, RUNWARE_MODEL_INDEX_URL, runwareImageSchema, runwareModelEntries, type RunwareImageSchema, type RunwareModelEntry } from './schema.js';
-import { PROTOCOL, runwareImageTask, supportedParameters, takesEditImages, withDefaultSize } from './translate.js';
+import { PROTOCOL, runwareImageTask, type RunwareImageTask, supportedParameters, takesEditImages, withDefaultSize } from './translate.js';
 
 export { RUNWARE_DEFAULT_BASE_URL };
 
@@ -215,9 +215,9 @@ const plugin: AntseedProviderPlugin = {
 
       type Attempt =
         | { unread: SerializedHttpResponse }
-        | { sent: Record<string, unknown>; upstream: Response; answer: Record<string, unknown> | null; verdict: RunwareCreateAnswer };
+        | { sent: RunwareImageTask; upstream: Response; answer: Record<string, unknown> | null; verdict: RunwareCreateAnswer };
       /** Sends a task and reads Runware's answer, kept with the task sent, or the response to give when it can't be read. */
-      const submit = async (sent: Record<string, unknown>): Promise<Attempt> => {
+      const submit = async (sent: RunwareImageTask): Promise<Attempt> => {
         const upstream = await runwareTasks(apiUrl, authorization, [sent], signal);
         // A rate limit or a refused key says all by its status; its body may never come.
         const byStatus = runwareCreateStatus(upstream.status) !== undefined;
@@ -228,7 +228,7 @@ const plugin: AntseedProviderPlugin = {
         }
         const answer = body ? parseJsonObject(body) : null;
         // Classified as the video plugin classifies a create: the seller's account, a rate limit, or the request refused.
-        return { sent, upstream, answer, verdict: classifyRunwareCreate(upstream.status, answer, sent.taskUUID as string) };
+        return { sent, upstream, answer, verdict: classifyRunwareCreate(upstream.status, answer, sent.taskUUID) };
       };
 
       let attempt = await submit(task);
@@ -244,7 +244,7 @@ const plugin: AntseedProviderPlugin = {
       }
       if ('unread' in attempt) return attempt.unread;
       const { sent, upstream, answer, verdict } = attempt;
-      const taskUUID = sent.taskUUID as string;
+      const { taskUUID } = sent;
       switch (verdict.outcome) {
         case 'out_of_credit':
           return openAiError(request.requestId, 402, 'The seller\'s upstream account is out of credit');

@@ -376,44 +376,51 @@ describe('requests', () => {
     expect([envelope.statusCode, parse(envelope).error.message]).toEqual([400, 'The prompt was flagged.']);
   });
 
-  it('sends a generation without a size as asked, and again once at the default size if Runware refuses it for that', async () => {
+  describe('a generation without a size', () => {
     const missing = () => json({ errors: [{ code: 'missingDimensionParameters', message: 'Missing dimension parameters.' }] }, 400);
-    // A model that refuses a generation without a size gets it again at 1024x1024.
-    const refusing = runwareApi(task => (task.width === undefined ? missing() : json({ data: [{ taskType: 'imageInference', taskUUID: task.taskUUID, imageBase64Data: 'QQ==' }] })));
-    vi.stubGlobal('fetch', refusing);
-    const response = await (await ready()).handleRequest(generation({ model: SEEDREAM, prompt: 'x' }));
-    expect(response.statusCode).toBe(200);
-    const sent = sentTasks(refusing);
-    expect(sent.map(task => [task.width, task.height])).toEqual([[undefined, undefined], [1024, 1024]]);
-    expect(sent[1]!.taskUUID).not.toBe(sent[0]!.taskUUID);
-    // FLUX 3 says it as a missing width and height.
-    const flux = runwareApi(task => (task.width === undefined ? json({ errors: [{ code: 'missingParameter', parameter: 'width and height', message: 'Missing required parameter.' }] }, 400) : json({ data: [{ taskType: 'imageInference', taskUUID: task.taskUUID, imageBase64Data: 'QQ==' }] })));
-    vi.stubGlobal('fetch', flux);
-    expect((await (await ready()).handleRequest(generation({ model: SEEDREAM, prompt: 'x' }))).statusCode).toBe(200);
-    expect(sentTasks(flux)).toHaveLength(2);
-    // A model that picks its own size is never sent one, explicit auto included.
-    const choosing = runwareApi();
-    vi.stubGlobal('fetch', choosing);
-    expect((await (await ready()).handleRequest(generation({ model: GPT, prompt: 'x', size: 'auto' }))).statusCode).toBe(200);
-    expect(sentTask(choosing)).not.toHaveProperty('width');
-    // A refusal that stands after the resend, or one for another reason, is passed on after one try each.
-    const always = runwareApi(() => missing());
-    vi.stubGlobal('fetch', always);
-    expect((await (await ready()).handleRequest(generation({ model: SEEDREAM, prompt: 'x' }))).statusCode).toBe(400);
-    expect(sentTasks(always)).toHaveLength(2);
-    const other = runwareApi(() => json({ errors: [{ code: 'invalidPositivePrompt', message: 'Invalid prompt.' }] }, 400));
-    vi.stubGlobal('fetch', other);
-    expect((await (await ready()).handleRequest(generation({ model: SEEDREAM, prompt: 'x' }))).statusCode).toBe(400);
-    expect(sentTasks(other)).toHaveLength(1);
-    // Never a second paid task: not when Runware made an image for the task, nor for an error about another task.
-    const madeOne = runwareApi(task => json({ data: [{ taskType: 'imageInference', taskUUID: task.taskUUID, imageBase64Data: 'QQ==' }], errors: [{ code: 'missingDimensionParameters', taskUUID: task.taskUUID }] }));
-    vi.stubGlobal('fetch', madeOne);
-    await (await ready()).handleRequest(generation({ model: SEEDREAM, prompt: 'x' }));
-    expect(sentTasks(madeOne)).toHaveLength(1);
-    const elsewhere = runwareApi(() => json({ errors: [{ code: 'missingDimensionParameters', taskUUID: 'another-task' }] }, 400));
-    vi.stubGlobal('fetch', elsewhere);
-    expect((await (await ready()).handleRequest(generation({ model: SEEDREAM, prompt: 'x' }))).statusCode).toBe(400);
-    expect(sentTasks(elsewhere)).toHaveLength(1);
+    const image = (task: Record<string, unknown>) => json({ data: [{ taskType: 'imageInference', taskUUID: task.taskUUID, imageBase64Data: 'QQ==' }] });
+    const send = async (fetchMock: ReturnType<typeof runwareApi>, body: object = { model: SEEDREAM, prompt: 'x' }) => {
+      vi.stubGlobal('fetch', fetchMock);
+      return (await ready()).handleRequest(generation(body));
+    };
+
+    it('is sent again once at the default size, under a new task UUID, when Runware refuses it for that', async () => {
+      const refusing = runwareApi(task => (task.width === undefined ? missing() : image(task)));
+      expect((await send(refusing)).statusCode).toBe(200);
+      const sent = sentTasks(refusing);
+      expect(sent.map(task => [task.width, task.height])).toEqual([[undefined, undefined], [1024, 1024]]);
+      expect(sent[1]!.taskUUID).not.toBe(sent[0]!.taskUUID);
+    });
+
+    it('is sent again when Runware names the missing width and height (FLUX 3)', async () => {
+      const flux = runwareApi(task => (task.width === undefined ? json({ errors: [{ code: 'missingParameter', parameter: 'width and height', message: 'Missing required parameter.' }] }, 400) : image(task)));
+      expect((await send(flux)).statusCode).toBe(200);
+      expect(sentTasks(flux)).toHaveLength(2);
+    });
+
+    it('is never sent a size when the model picks its own, explicit auto included', async () => {
+      const choosing = runwareApi();
+      expect((await send(choosing, { model: GPT, prompt: 'x', size: 'auto' })).statusCode).toBe(200);
+      expect(sentTask(choosing)).not.toHaveProperty('width');
+    });
+
+    it('passes on a refusal that stands after the resend, or one for another reason, after one try each', async () => {
+      const always = runwareApi(() => missing());
+      expect((await send(always)).statusCode).toBe(400);
+      expect(sentTasks(always)).toHaveLength(2);
+      const other = runwareApi(() => json({ errors: [{ code: 'invalidPositivePrompt', message: 'Invalid prompt.' }] }, 400));
+      expect((await send(other)).statusCode).toBe(400);
+      expect(sentTasks(other)).toHaveLength(1);
+    });
+
+    it('never buys a second image: not when Runware made one for the task, nor for an error about another task', async () => {
+      const madeOne = runwareApi(task => json({ data: [{ taskType: 'imageInference', taskUUID: task.taskUUID, imageBase64Data: 'QQ==' }], errors: [{ code: 'missingDimensionParameters', taskUUID: task.taskUUID }] }));
+      await send(madeOne);
+      expect(sentTasks(madeOne)).toHaveLength(1);
+      const elsewhere = runwareApi(() => json({ errors: [{ code: 'missingDimensionParameters', taskUUID: 'another-task' }] }, 400));
+      expect((await send(elsewhere)).statusCode).toBe(400);
+      expect(sentTasks(elsewhere)).toHaveLength(1);
+    });
   });
 
   it('answers Runware\'s rate limit 429 with its Retry-After, whether its status or its body says it', async () => {
