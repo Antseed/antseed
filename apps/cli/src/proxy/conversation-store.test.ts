@@ -37,6 +37,25 @@ test('conversation router settings persist independently, clone inputs and clear
   assert.equal(new ConversationStore(dir).get(first.id)?.routingSelection, null)
 })
 
+test('a burst of requests is written once, when the batch timer fires, not once per change', async (context) => {
+  const dir = await makeDir()
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const store = new ConversationStore(dir)
+  context.after(async () => { await store.flush(); await rm(dir, { recursive: true, force: true }) })
+  for (let i = 0; i < 100; i += 1) {
+    const record = store.touch({ tool: 'vpr', sessionKey: `chat-${i % 5}`, lastModel: 'a'.repeat(40) + '@model' })
+    store.recordRoutedModel(record.id, 'a'.repeat(40) + '@model')
+    store.setLastRouter(record.id, i % 2 === 0 ? null : 'b'.repeat(40) + '@router')
+  }
+  context.mock.timers.tick(1_999)
+  await assert.rejects(readFile(join(dir, CONVERSATIONS_FILE), 'utf8'), { code: 'ENOENT' })
+
+  context.mock.timers.tick(1)
+  await store.flush()
+  const raw = JSON.parse(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')) as { conversations: unknown[] }
+  assert.equal(raw.conversations.length, 5)
+})
+
 test('explicit model pins replace router overrides but automatic affinity does not', async (context) => {
   const dir = await makeDir()
   const store = new ConversationStore(dir)
