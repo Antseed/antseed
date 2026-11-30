@@ -2537,6 +2537,9 @@ export class BuyerProxy {
 
   async start(): Promise<void> {
     this._startedAtMs = Date.now()
+    // A previous stop() closed state writes; this lifecycle saves its own.
+    this._peerStatePersistClosed = false
+    this._conversations.reopen()
     // Read behind the start, so the first model list already has reference prices.
     this._referencePrices.current()
     this._initialDiscoveryPending = true
@@ -2675,7 +2678,7 @@ export class BuyerProxy {
     // chats: write those last, so the next buyer starts from them.
     this._peerStatePersistClosed = true
     await this._flushPeerState().catch(() => {})
-    await this._conversations.flush()
+    await this._conversations.close()
     this._spendAttribution.close()
   }
 
