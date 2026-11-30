@@ -53,6 +53,12 @@ import {
   SYSTEM_ROUTED_MODEL_HEADER,
 } from './request-utils.js'
 
+/** Peer ids in the discovered peer list a buyer saved to `dir`. */
+async function persistedPeerIds(dir: string): Promise<string[]> {
+  const state = JSON.parse(await readFile(join(dir, 'buyer.state.json'), 'utf8')) as { discoveredPeers?: Array<{ peerId: string }> }
+  return state.discoveredPeers?.map((peer) => peer.peerId) ?? []
+}
+
 function makePeer(seed: string, providers: string[]): PeerInfo {
   const repeated = (seed.repeat(40) + 'a'.repeat(40)).slice(0, 40)
   return {
@@ -2132,8 +2138,7 @@ test('the complete startup sweep is written when it ends, not after the batch in
   })
   ;(proxy as any)._refreshPeersNow = async () => []
   t.after(() => proxy.stop())
-  const onDisk = async () => (JSON.parse(await readFile(join(dir, 'buyer.state.json'), 'utf8')) as { discoveredPeers?: Array<{ peerId: string }> })
-    .discoveredPeers?.map((peer) => peer.peerId) ?? []
+  const onDisk = () => persistedPeerIds(dir)
   await proxy.start()
 
   const first = makePeer('a', ['anthropic'])
@@ -2179,8 +2184,7 @@ test('BuyerProxy starts incremental discovery on startup', async (t) => {
   discovered.emit('peers:discovered', [peer])
   await proxy.stop()
   assert.equal(sweepCalls, 2)
-  const state = JSON.parse(await readFile(join(dir, 'buyer.state.json'), 'utf8')) as { discoveredPeers?: Array<{ peerId: string }> }
-  assert.deepEqual(state.discoveredPeers?.map((entry) => entry.peerId), [peer.peerId])
+  assert.deepEqual(await persistedPeerIds(dir), [peer.peerId])
 })
 
 test('selectCandidatePeersForRouting enforces explicit provider overrides even without request protocol', () => {
@@ -2330,8 +2334,7 @@ test('peer refresh control endpoint answers once the refreshed peers are on disk
     dataDir: dir,
     node: { discoverPeers: async () => discovered.shift() ?? [] } as any,
   })
-  const onDisk = async () => (JSON.parse(await readFile(join(dir, 'buyer.state.json'), 'utf8')) as { discoveredPeers: Array<{ peerId: string }> })
-    .discoveredPeers.map((peer) => peer.peerId)
+  const onDisk = () => persistedPeerIds(dir)
 
   // The first refresh fills an empty file; the second replaces a list already on disk.
   for (const expected of [makePeer('a', []).peerId, makePeer('b', []).peerId]) {

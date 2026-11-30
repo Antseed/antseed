@@ -146,8 +146,8 @@ export class ConversationStore {
   private readonly _byId = new Map<string, StoredConversation>()
   private _writeQueue: Promise<void> = Promise.resolve()
   private _persistTimer: ReturnType<typeof setTimeout> | null = null
-  /** Records changed since the last write started; set again when that write fails. */
-  private _dirty = false
+  /** Set by close(): a stopped buyer never writes again, so it can't overwrite its successor's file. */
+  private _closed = false
 
   constructor(dataDir: string) {
     this._dir = dataDir
@@ -192,23 +192,25 @@ export class ConversationStore {
 
   /** Start the batch timer; the change is written when it fires or on flush(). */
   private _schedulePersist(): void {
-    this._dirty = true
-    if (this._persistTimer) return
+    if (this._persistTimer || this._closed) return
     this._persistTimer = setTimeout(() => { void this.flush() }, PERSIST_DELAY_MS)
     this._persistTimer.unref?.()
   }
 
   /** Queue one serialized atomic write of the current records; returns the queued write promise. */
   private _enqueueWrite(): Promise<void> {
-    this._dirty = false
     this._writeQueue = this._writeQueue.then(async () => {
       const payload = JSON.stringify({ conversations: [...this._byId.values()] }, null, 2)
       await mkdir(this._dir, { recursive: true })
       const tmp = `${this._file}.tmp`
       await writeFile(tmp, payload, 'utf8')
       await rename(tmp, this._file)
-    }).catch(() => {
-      // Keep the queue alive, and the batch pending: the next timer or flush() writes it again.
+    }).catch((err) => {
+      if (this._closed) {
+        console.error('[proxy] conversations.json write failed at shutdown:', err instanceof Error ? err.message : String(err))
+        return
+      }
+      // Keep the queue alive, and the batch pending: the timer writes it again.
       this._schedulePersist()
     })
     return this._writeQueue
@@ -219,9 +221,20 @@ export class ConversationStore {
     if (this._persistTimer) {
       clearTimeout(this._persistTimer)
       this._persistTimer = null
+      this._enqueueWrite()
     }
-    if (this._dirty) this._enqueueWrite()
     await this._writeQueue
+  }
+
+  /** The last write, at shutdown: a failure is logged and never retried later. */
+  async close(): Promise<void> {
+    this._closed = true
+    await this.flush()
+  }
+
+  /** Undo close() when the same buyer starts again. */
+  reopen(): void {
+    this._closed = false
   }
 
   /**

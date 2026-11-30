@@ -71,6 +71,27 @@ test('a batch whose write failed is written by the next flush, with no new activ
   assert.deepEqual(raw.conversations.map((record) => record.id), [conversationId('vpr', 'kept')])
 })
 
+test('a closed store never writes again after its last write failed', async (context) => {
+  const dir = await makeDir()
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  context.after(() => rm(dir, { recursive: true, force: true }))
+  const stopped = new ConversationStore(dir)
+  await mkdir(join(dir, CONVERSATIONS_FILE, 'blocker'), { recursive: true })
+  stopped.touch({ tool: 'vpr', sessionKey: 'old' })
+  await stopped.close()
+
+  // The next buyer takes the directory over and saves its own chats.
+  await rm(join(dir, CONVERSATIONS_FILE), { recursive: true })
+  const successor = new ConversationStore(dir)
+  successor.touch({ tool: 'vpr', sessionKey: 'new' })
+  await successor.flush()
+  context.mock.timers.tick(60_000)
+  await stopped.flush()
+
+  const raw = JSON.parse(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')) as { conversations: Array<{ id: string }> }
+  assert.deepEqual(raw.conversations.map((record) => record.id), [conversationId('vpr', 'new')])
+})
+
 test('explicit model pins replace router overrides but automatic affinity does not', async (context) => {
   const dir = await makeDir()
   const store = new ConversationStore(dir)
