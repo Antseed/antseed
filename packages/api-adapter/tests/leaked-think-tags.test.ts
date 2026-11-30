@@ -56,10 +56,11 @@ function responsesStream(frames: string[]): { text: string; reasoning: string; i
 }
 
 /** The text a Messages client sees, and the block types it was given. */
-function messagesStream(frames: string[]): { text: string; blocks: string[] } {
+function messagesStream(frames: string[]): { text: string; thinking: string; blocks: string[] } {
   const events = translateStream('anthropic-messages', frames);
   return {
     text: events.filter((e) => e.event === 'content_block_delta' && e.data.delta.type === 'text_delta').map((e) => e.data.delta.text).join(''),
+    thinking: events.filter((e) => e.event === 'content_block_delta' && e.data.delta.type === 'thinking_delta').map((e) => e.data.delta.thinking).join(''),
     blocks: events.filter((e) => e.event === 'content_block_start').map((e) => e.data.content_block.type),
   };
 }
@@ -119,11 +120,11 @@ describe('think markup leaked at the start of a chat answer', () => {
       }
     });
 
-    it('is stripped from a streamed Messages answer however the deltas cut it', () => {
+    it('is stripped from a streamed Messages answer however the deltas cut it, and its reasoning is a thinking block', () => {
       for (const deltas of [[content], ...everySplit(content)]) {
         const seen = messagesStream(contentFrames(deltas));
-        expect({ deltas, text: seen.text }).toEqual({ deltas, text });
-        expect(seen.blocks).toEqual(text ? ['text'] : []);
+        expect({ deltas, text: seen.text, thinking: seen.thinking }).toEqual({ deltas, text, thinking: reasoning });
+        expect(seen.blocks).toEqual([...(reasoning ? ['thinking'] : []), ...(text ? ['text'] : [])]);
       }
     });
 
@@ -134,7 +135,8 @@ describe('think markup leaked at the start of a chat answer', () => {
       if (reasoning) expect(responses.output[0].content).toEqual([{ type: 'reasoning_text', text: reasoning }]);
 
       const messages = buffered('anthropic-messages', chatBody(content));
-      expect(messages.content).toEqual(text ? [{ type: 'text', text }] : []);
+      expect(messages.content.filter((block: Json) => block.type === 'text')).toEqual(text ? [{ type: 'text', text }] : []);
+      expect(messages.content.filter((block: Json) => block.type === 'thinking').map((block: Json) => block.thinking)).toEqual(reasoning ? [reasoning] : []);
 
       const sse = decoder.decode(translateBuffered('openai-responses', chatBody(content), true));
       expect(sse).not.toContain('think>');
