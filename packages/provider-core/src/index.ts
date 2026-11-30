@@ -5,13 +5,17 @@ export { StaticTokenProvider, OAuthTokenProvider, createTokenProvider, type Auth
 export { OAuthRefreshError } from './token-providers.js';
 export type { TokenProvider, TokenProviderState, OAuthState, OAuthStateStore } from './token-providers.js';
 export { BaseProvider, type BaseProviderConfig } from './base-provider.js';
-export { normalizeServiceModelMap, parseServiceAliasMap } from './service-alias.js';
+export { normalizeServiceModelMap, parseServiceAliasMap, serviceAliasGroups, serviceAliasKey } from './service-alias.js';
 export { withPinnedUpstreamModel } from './pinned-upstream-model.js';
 export {
   parseNonNegativeNumber,
   parseServiceCapabilitiesJson,
   parseServiceUnitBillingModelsJson,
+  MAX_CONCURRENCY_CONFIG_FIELD,
+  parseMaxConcurrency,
+  parseMinBalanceUsd,
   parseRequiredUnitPricing,
+  UNIT_BILLING_MODELS_CONFIG_FIELD,
   parseServicePricingJson,
   parseFallbackUpstreamsJson,
   type FallbackUpstreamConfig,
@@ -26,10 +30,12 @@ export {
   stripRelayResponseHeaders,
   type StripRelayRequestHeadersOptions,
 } from './http-headers.js';
-export { DEFAULT_MAX_VIDEO_DOWNLOADS, MAX_VIDEO_DOWNLOADS_CONFIG_FIELD, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, createVideoResponseStreamer, parseMaxVideoDownloads, readVideoJson, retrieveVideo, streamVideoResponse, VideoFile, videoDownloadSignal, videoDownloadError, videoJsonResponse, videoSubmitTimeoutMs } from './video-download.js';
-export { firstVideoField, videoProviderBaseUrl, videoProviderServices, videoUrlList } from './video-request.js';
+export { DEFAULT_MAX_VIDEO_DOWNLOADS, MAX_VIDEO_DOWNLOADS_CONFIG_FIELD, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, createVideoResponseStreamer, fetchVideoFile, parseMaxVideoDownloads, readCompleteVideoJson, readVideoJson, retrieveVideo, streamVideoResponse, VideoFile, videoDownloadSignal, videoDownloadError, videoJsonResponse, VideoJsonTooLargeError, videoSubmitTimeoutMs, type VideoFetch, type VideoFileOptions, type VideoSource, type VideoStreamer } from './video-download.js';
+export { isSecureUpstreamUrl, isSecureVideoBaseUrl, VIDEO_FRAME_FIELDS, videoFrames, videoProviderBaseUrl, videoProviderServices, videoUrlList } from './video-request.js';
 export { FAL_PLATFORM_URL, FAL_SCHEMA_URL, falEndpointInput, falErrorReason, falUpstreamAccountStatus, isFalEndpointId, readFalAccount, readFalModelStatuses, type FalAccount, type FalEndpointInput, type FalSchemaProperty } from './fal.js';
 export { openAiError } from './openai-error.js';
-export { ImageRequestError, imageDataUrl, imageRequestService, readBounded, readImageEditForm, type BilledImageForm } from './image-request.js';
+export { readBounded } from './bounded-read.js';
+export { readDurableJsonRecord, readJsonRecord, readJsonRecordStrict, writeJsonFileAtomic } from './json-file.js';
+export { ImageRequestError, imageDataUrl, imageRequestService, readImageEditForm, type BilledImageForm } from './image-request.js';
 export { RUNWARE_DEFAULT_BASE_URL, readRunwareAccountStatus, runwareApiUrl, runwareData, runwareErrorReason, runwareErrors, runwareTasks, type RunwareError } from './runware.js';
 export { ANTHROPIC_DEFAULT_VERSION, anthropicMessagesRelay, anthropicRejectedSamplingFields } from './anthropic-messages.js';

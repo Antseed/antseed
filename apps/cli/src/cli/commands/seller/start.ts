@@ -51,6 +51,8 @@ import { ensurePluginsUpToDate } from '../../../plugins/drift.js'
 import { dropDisabledServices, pricedSellerServices, resolveEffectiveSellerConfig, resolveSellerFreeTier, type SellerRuntimeOverrides } from '../../../config/effective.js'
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js'
 import { sellerCachedPriceProblems } from '../../../config/validation.js'
+import { ALIAS_MAP_KEY, inlineServiceAliases, inlineUnitPricing } from '../../../config/seller-start.js'
+import { UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core'
 import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antseed/ant-agent'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
@@ -94,13 +96,15 @@ export function gasHealthState(
 export function selectSellerProviderNames(
   sellerConfig: SellerCLIConfig,
   rawNames?: string,
-): { selected: string[]; unknown: string[] } {
+): { selected: string[]; unknown: string[]; chosen: boolean } {
   const configured = Object.keys(sellerConfig.providers)
-  const selected = typeof rawNames === 'string' && rawNames.trim().length > 0
+  // Chosen with --provider; otherwise every configured provider, those added later included.
+  const chosen = typeof rawNames === 'string' && rawNames.trim().length > 0
+  const selected = chosen
     ? rawNames.split(',').map((name) => name.trim()).filter((name) => name.length > 0)
     : configured
   const unknown = selected.filter((name) => !sellerConfig.providers[name])
-  return { selected, unknown }
+  return { selected, unknown, chosen }
 }
 
 function parseOptionalBoolEnv(value: string | undefined): boolean | null {
@@ -417,26 +421,20 @@ export function buildSellerPluginRuntimeEnv(
   // `provider.serviceCategories` in seed.ts below. Keeping categories out of
   // the plugin env avoids dead noise in process.env.
   const servicePricing: Record<string, unknown> = {}
-  const serviceAliasMap: Record<string, string> = {}
+  const serviceAliasMap = inlineServiceAliases(providerCfg.services)
   const serviceImageEditModelMap: Record<string, string> = {}
   const serviceCapabilities: Record<string, unknown> = {}
-  const serviceUnitBillingModels: Record<string, unknown> = {}
+  const serviceUnitBillingModels = inlineUnitPricing(providerCfg.services)
   const serviceExtraProtocols: Record<string, unknown> = {}
   for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services)) {
     if (serviceCfg.pricing) {
       servicePricing[serviceId] = serviceCfg.pricing
-    }
-    if (serviceCfg.upstreamModel && serviceCfg.upstreamModel !== serviceId) {
-      serviceAliasMap[serviceId] = serviceCfg.upstreamModel
     }
     if (serviceCfg.imageEditModel) {
       serviceImageEditModelMap[serviceId] = serviceCfg.imageEditModel
     }
     if (serviceCfg.capabilities) {
       serviceCapabilities[serviceId] = serviceCfg.capabilities
-    }
-    if (serviceCfg.unitBillingModels) {
-      serviceUnitBillingModels[serviceId] = serviceCfg.unitBillingModels
     }
     if (serviceCfg.extraProtocols !== undefined) {
       serviceExtraProtocols[serviceId] = serviceCfg.extraProtocols
@@ -446,7 +444,7 @@ export function buildSellerPluginRuntimeEnv(
     runtimeEnv['ANTSEED_SERVICE_PRICING_JSON'] = JSON.stringify(servicePricing)
   }
   if (Object.keys(serviceAliasMap).length > 0) {
-    runtimeEnv['ANTSEED_SERVICE_ALIAS_MAP_JSON'] = JSON.stringify(serviceAliasMap)
+    runtimeEnv[ALIAS_MAP_KEY] = JSON.stringify(serviceAliasMap)
   }
   if (Object.keys(serviceImageEditModelMap).length > 0) {
     runtimeEnv['ANTSEED_SERVICE_IMAGE_EDIT_MODEL_MAP_JSON'] = JSON.stringify(serviceImageEditModelMap)
@@ -455,7 +453,7 @@ export function buildSellerPluginRuntimeEnv(
     runtimeEnv['ANTSEED_SERVICE_CAPABILITIES_JSON'] = JSON.stringify(serviceCapabilities)
   }
   if (Object.keys(serviceUnitBillingModels).length > 0) {
-    runtimeEnv['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'] = JSON.stringify(serviceUnitBillingModels)
+    runtimeEnv[UNIT_BILLING_MODELS_CONFIG_FIELD.key] = JSON.stringify(serviceUnitBillingModels)
   }
   if (Object.keys(serviceExtraProtocols).length > 0) {
     runtimeEnv['ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON'] = JSON.stringify(serviceExtraProtocols)
@@ -524,7 +522,7 @@ export function getUnsupportedUnitBillingWarning(
     .filter(([, service]) => service.unitBillingModels !== undefined)
     .map(([serviceId]) => serviceId)
   if (configuredServices.length === 0) return undefined
-  if (configFields.some((field) => field.key === 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON')) {
+  if (configFields.some((field) => field.key === UNIT_BILLING_MODELS_CONFIG_FIELD.key)) {
     return undefined
   }
   return `Provider "${providerName}" (${providerConfig.plugin}) ignores unitBillingModels for service(s): ${configuredServices.join(', ')} because its plugin does not support unit billing.`
@@ -1279,6 +1277,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           defaultOutputUsdPerMillion: primaryProvider.pricing.defaults.outputUsdPerMillion,
           // The providers this seller starts with (`--provider`, or all configured), models turned off or not.
           selectedProviders: providerSelection.selected,
+          // Without --provider, the next start takes every configured provider, those added since included.
+          providersChosen: providerSelection.chosen,
           providerPricing: Object.fromEntries(registeredProviders.map((provider, index) => {
             const providerName = selectedProviderNames[index]!
             return [providerName, {
@@ -1468,7 +1468,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         }
         // A restart keeps the link (and the sessions signed with it), so an open dashboard reconnects.
         const previousToken = previousDashboardToken(globalOpts.dataDir)
-        const dashboardOptions = { dataDir: globalOpts.dataDir, configPath: resolveConfigPath(globalOpts.config), version: pkg.version, host: '127.0.0.1', restart, ...(previousToken ? { token: previousToken } : {}), log: (line: string) => console.log(chalk.dim(line)) }
+        const dashboardOptions = { dataDir: globalOpts.dataDir, configPath: resolveConfigPath(globalOpts.config), version: pkg.version, host: '127.0.0.1', restart, sellerEnv: process.env, ...(previousToken ? { token: previousToken } : {}), log: (line: string) => console.log(chalk.dim(line)) }
         // The flag's port; else the one the last run served on (an open page reconnects there after a restart),
         // then the default, then any free one.
         const previousPort = previousDashboardPort(globalOpts.dataDir)

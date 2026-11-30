@@ -1,8 +1,12 @@
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider, ProviderStreamCallbacks, SerializedHttpRequest } from '@antseed/node';
-import { JOB_DEADLINE_MS, jobRequestId } from './api.js';
-import plugin, { RUNWARE_DEFAULT_BASE_URL } from './index.js';
-import { RUNWARE_VIDEO_MODELS, runwareRequestProblem, runwareTask, supportedParameters } from './translate.js';
+import { keyTag, CREATE_BUDGET_MS, createSubmitTimeoutMs, JOB_DEADLINE_MS, jobRequestId } from './api.js';
+import { FAILED_JOB_RETENTION_MS, FAILED_JOBS_DIR } from './failed-jobs.js';
+import plugin, { KNOWN_UPSTREAM_MODELS, RUNWARE_DEFAULT_BASE_URL } from './index.js';
+import { RUNWARE_VIDEO_MODELS, supportedParameters } from './translate.js';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -22,8 +26,6 @@ const SERVICE = 'bytedance/seedance-2.5/text-to-video';
 const KLING = 'kling/v3/standard/text-to-video';
 const SEEDANCE = RUNWARE_VIDEO_MODELS['bytedance:seedance@2.5']!;
 const SEEDANCE_2_0 = RUNWARE_VIDEO_MODELS['bytedance:seedance@2.0']!;
-const SEEDANCE_FAST = RUNWARE_VIDEO_MODELS['bytedance:seedance@2.0-fast']!;
-const KLING_STANDARD = RUNWARE_VIDEO_MODELS['klingai:kling-video@3-standard']!;
 const pricing = { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.27, match: { resolution: '720p' } }] } };
 const config = {
   RUNWARE_VIDEO_API_KEY: 'seller-secret',
@@ -39,12 +41,15 @@ const request = (path: string, body: object, headers: Record<string, string> = {
 const create = (body: object = { model: SERVICE, prompt: 'an ant', duration: 5, resolution: '720p' }) => request('/fal/v1/video/queue', body);
 const TASK = '0b8f9c3e-6a52-4c1f-9d55-2f0f6c1b7a10';
 /** The request_id of TASK accepted `ageMs` ago. */
-const jobId = (ageMs = 0) => jobRequestId(TASK, Date.now() - ageMs);
+const KEY = keyTag('seller-secret');
+const jobId = (ageMs = 0) => jobRequestId(TASK, Date.now() - ageMs, SERVICE, KEY);
 const retrieve = (ageMs = 0) => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobId(ageMs) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
 const stream = (p: Provider, req = retrieve(), callbacks: Partial<ProviderStreamCallbacks> = {}) =>
   p.handleRequestStream!(req, { signal: new AbortController().signal, onResponseStart() {}, onResponseChunk() {}, ...callbacks });
 const parse = (body: Uint8Array) => JSON.parse(Buffer.from(body).toString());
 const runware = (body: object, status = 200) => new Response(JSON.stringify(body), { status });
+/** A response body that breaks off before any of it arrives. */
+const brokenBody = () => new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('connection reset')); } });
 const tasksOf = (call: unknown[]) => JSON.parse((call as [string, RequestInit])[1].body as string);
 const sentTasks = (fetchMock: ReturnType<typeof vi.fn>, call = 0) => tasksOf(fetchMock.mock.calls[call]!);
 /** Runware acknowledges an async create by echoing its task UUID. */
@@ -53,27 +58,19 @@ const runwareApi = () => vi.fn(async (_url: string, init?: RequestInit) => {
   return runware({ data: [{ taskType: task.taskType, taskUUID: task.taskUUID }] });
 });
 
-/** A minimal MP4 of `ms` milliseconds, as an inline source. */
-const sourceMp4 = (ms: number) => {
-  const box = (type: string, ...children: Buffer[]) => {
-    const head = Buffer.alloc(8);
-    head.write(type, 4, 'latin1');
-    const out = Buffer.concat([head, ...children]);
-    out.writeUInt32BE(out.length);
-    return out;
-  };
-  const u32 = (...values: number[]) => Buffer.concat(values.map(value => { const b = Buffer.alloc(4); b.writeUInt32BE(value); return b; }));
-  const header = u32(0, 0, 0, 1000, ms);
-  const mp4 = Buffer.concat([
-    box('ftyp', Buffer.from('isom\0\0\0\0isom', 'latin1')),
-    box('moov', box('mvhd', header), box('trak', box('mdia', box('mdhd', header), box('hdlr', u32(0, 0), Buffer.from('vide'), u32(0, 0, 0), Buffer.alloc(1)),
-      box('minf', box('stbl', box('stts', u32(0, 1, 1, ms)), box('stsz', u32(0, 0, 1))))))),
-    box('mdat', Buffer.alloc(64)),
-  ]);
-  return `data:video/mp4;base64,${mp4.toString('base64')}`;
-};
-
 describe('runware-video config', () => {
+  it('refuses at start two services that differ only by case, which would share one alias entry', () => {
+    expect(() => plugin.createProvider({ ...config, ANTSEED_ALLOWED_SERVICES: `${SERVICE},${SERVICE.toUpperCase()}` })).toThrow('differ only by case');
+  });
+
+  it('serves the models the CLI registry lists for it, so the CLI refuses the mappings this plugin would', async () => {
+    // The registry's source module (it imports only types), so the lists are compared as values.
+    const { knownUpstreamModels, requiresHttpsBaseUrl } = await import('../../../apps/cli/src/plugins/registry.js');
+    expect(knownUpstreamModels('@antseed/provider-runware-video')).toEqual(KNOWN_UPSTREAM_MODELS);
+    // And that it starts only on https, as the plugin refuses otherwise.
+    expect(requiresHttpsBaseUrl('@antseed/provider-runware-video')).toBe(true);
+  });
+
   it('requires a key, services, a known model and pricing', () => {
     expect(() => plugin.createProvider({ ...config, RUNWARE_VIDEO_API_KEY: '' })).toThrow('RUNWARE_VIDEO_API_KEY');
     expect(() => plugin.createProvider({ ...config, ANTSEED_ALLOWED_SERVICES: '' })).toThrow('ANTSEED_ALLOWED_SERVICES');
@@ -110,233 +107,13 @@ describe('runware-video config', () => {
   });
 });
 
-describe('runwareRequestProblem', () => {
-  it('requires a whole-second duration', () => {
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x' })).toContain('duration is required');
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: null })).toContain('duration is required');
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 2.5 })).toContain('whole number');
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: '5s' })).toBeNull();
-  });
-
-  it.each(['video_url', 'audio_url'])('refuses an unpriced source in %s', (field) => {
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, [field]: 'https://example.com/a' })).toContain(field);
-    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, [field]: 'https://example.com/a' })).toContain(field);
-  });
-
-  it('refuses each family\'s inputs on the other', () => {
-    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, reference_image_urls: ['https://a/1.png'] })).toContain('reference_image_urls');
-    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, video_urls: ['https://a/v.mp4'] })).toContain('video_urls');
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, multi_prompt: [] })).toContain('multi_prompt');
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, elements: [] })).toContain('elements');
-  });
-
-  it('refuses a resolution or aspect ratio the model has no size for', () => {
-    expect(runwareRequestProblem(SEEDANCE_FAST, { prompt: 'x', duration: 5, resolution: '1080p' })).toContain('resolution must be one of 480p, 720p');
-    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, resolution: '1080p' })).toContain('resolution must be one of 720p');
-    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, aspect_ratio: '4:3' })).toContain('aspect_ratio must be one of auto, 16:9, 1:1, 9:16');
-    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, aspect_ratio: 'auto' })).toBeNull();
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, resolution: '4k', aspect_ratio: '21:9' })).toBeNull();
-    // Billing prices the resolution as spelled, so only the model's own spelling is taken.
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, resolution: '4K' })).toContain('resolution must be one of 480p, 720p, 1080p, 4k');
-  });
-
-  it('reads sizes only from the model\'s own table, never an inherited property', () => {
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, aspect_ratio: 'constructor' })).toContain('aspect_ratio must be one of');
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, resolution: 'toString' })).toContain('resolution must be one of');
-    expect(runwareRequestProblem(SEEDANCE_2_0, { image_url: 'https://a/1.png', duration: 5, aspect_ratio: 'hasOwnProperty' })).toContain('aspect_ratio must be one of');
-    expect(() => plugin.createProvider({ ...config, ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ [SERVICE]: 'constructor' }) })).toThrow('Unsupported Runware model');
-  });
-
-  it('caps references at what each model takes', () => {
-    const many = (n: number) => Array.from({ length: n }, (_, i) => `https://a/${i}.mp4`);
-    expect(runwareRequestProblem(SEEDANCE_2_0, { prompt: 'x', duration: 5, video_urls: many(4) })).toContain('at most 3 reference videos');
-    expect(runwareRequestProblem(SEEDANCE_2_0, { prompt: 'x', duration: 5, video_urls: many(3) })).toBeNull();
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, audio_urls: many(11) })).toContain('at most 10 reference audio');
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, image_urls: many(31) })).toContain('at most 30 reference images');
-  });
-
-  it('takes a ratio beside a start image only where Runware can size it', () => {
-    expect(runwareRequestProblem(SEEDANCE_2_0, { image_url: 'https://a/1.png', duration: 5, aspect_ratio: '9:16' })).toBeNull();
-    expect(runwareRequestProblem(SEEDANCE_2_0, { image_url: 'https://a/1.png', duration: 5, aspect_ratio: '5:4' })).toContain('aspect_ratio must be one of');
-    expect(runwareRequestProblem(SEEDANCE, { image_url: 'https://a/1.png', duration: 5, aspect_ratio: '9:16' })).toContain('keeps the image\'s ratio');
-    expect(runwareRequestProblem(SEEDANCE, { image_url: 'https://a/1.png', duration: 5, aspect_ratio: 'auto' })).toBeNull();
-    // A start image decides Kling's ratio, so a requested one (which billing would price) is refused.
-    expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, aspect_ratio: '16:9' })).toContain('keeps the image\'s ratio');
-    expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, aspect_ratio: 'auto' })).toBeNull();
-  });
-
-  it('refuses frame and reference combinations Runware cannot take', () => {
-    expect(runwareRequestProblem(SEEDANCE, { end_image_url: 'https://a/2.png', duration: 5 })).toContain('needs a start image');
-    expect(runwareRequestProblem(SEEDANCE, { image_url: 'https://a/1.png', reference_image_urls: ['https://a/2.png'], duration: 5 })).toContain('cannot be combined');
-    expect(runwareRequestProblem(SEEDANCE, { image_url: 'https://a/1.png', audio_urls: ['https://a/a.mp3'], duration: 5 })).toContain('cannot be combined');
-  });
-
-  it('takes only MP4 output, since only MP4 counts as delivered', () => {
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, output_format: 'mov' })).toContain('output_format must be mp4');
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, output_format: 'mp4', codec: 'H264', bitrate_mode: 'high' })).toBeNull();
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, codec: 'H265' })).toContain('codec');
-  });
-
-  it('sends a seed in Runware\'s range on Seedance 2.5, and drops it on models that take none, as it does cfg_scale', () => {
-    for (const seed of [0, 7, 2_147_483_647]) expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, seed })).toBeNull();
-    for (const seed of [-1, 1.5, '7', 2_147_483_648]) {
-      expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, seed })).toBe('seed must be a whole number from 0 to 2147483647');
-    }
-    expect(runwareRequestProblem(SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '720p', seed: 7 })).toBeNull();
-    expect(runwareTask('bytedance:seedance@2.0', SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '720p', seed: 7 }, 'u')).not.toHaveProperty('seed');
-    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, seed: 7 })).toBeNull();
-    expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, seed: 7 }, 'u')).not.toHaveProperty('seed');
-  });
-
-  it('refuses a media list with an entry it would not send, since billing counts the list as given', () => {
-    for (const videos of [[''], [42], ['https://a/v.mp4', null], 'https://a/v.mp4']) {
-      expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, video_urls: videos })).toBe('video_urls must be a list of URLs');
-    }
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, reference_image_urls: [''] })).toBe('reference_image_urls must be a list of URLs');
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, video_urls: [] })).toBeNull();
-    expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: [{ frontal_image_url: 'https://a/f.png', reference_image_urls: [7] }] }))
-      .toContain('must be a list of URLs');
-  });
-
-  it('takes a draft only at 480p on Seedance 2.5', () => {
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, draft: true, resolution: '480p' })).toBeNull();
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, draft: true, resolution: '720p' })).toContain('480p');
-    expect(runwareRequestProblem(SEEDANCE_2_0, { prompt: 'x', duration: 5, draft: true, resolution: '480p' })).toContain('not supported');
-  });
-
-  it('edits only an inline source as long as the paid duration, and extends any one source', () => {
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', task: 'editing', video_urls: [sourceMp4(6_100)], duration: 6 })).toBeNull();
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', task: 'editing', video_urls: [sourceMp4(6_100)], duration: 10 })).toContain('source length');
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', task: 'editing', video_urls: ['https://a/v.mp4'], duration: 6 })).toContain('inline');
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', task: 'extension', video_urls: ['https://a/v.mp4'], duration: 4 })).toBeNull();
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', task: 'extension', video_urls: [sourceMp4(3_000)], duration: 4 })).toBeNull();
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', task: 'extension', video_urls: ['https://a/1.mp4', 'https://a/2.mp4'], duration: 4 })).toContain('exactly one');
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', task: 'extension', video_urls: ['https://a/v.mp4'], duration: 4, aspect_ratio: '9:16' })).toContain('source\'s ratio');
-    expect(runwareRequestProblem(SEEDANCE_2_0, { prompt: 'x', task: 'extension', video_urls: ['https://a/v.mp4'], duration: 4 })).toContain('not supported');
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', task: 'remix', duration: 4 })).toContain('task must be');
-  });
-
-  it('takes media inline or as public https URLs, and nothing that could name media in the seller\'s account', () => {
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, video_urls: ['data:video/mp4;base64,AAAA'], audio_urls: ['data:audio/mpeg;base64,AAAA'] })).toBeNull();
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, image_urls: ['DATA:image/png;base64,AAAA'], audio_urls: ['https://a/a.mp3'] })).toBeNull();
-    expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: [{ video_url: 'data:video/mp4;base64,AAAA' }] })).toBeNull();
-    const refused = 'send media as public https URLs or inline data: URLs';
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, video_urls: ['http://a/v.mp4'] })).toBe(refused);
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', duration: 5, audio_urls: ['67558f64-a03b-42f6-b0ee-4053e3eb381c'] })).toBe(refused);
-    expect(runwareRequestProblem(SEEDANCE, { image_url: 'https://user:pw@a/1.png', duration: 5 })).toBe(refused);
-    expect(runwareRequestProblem(SEEDANCE, { prompt: 'x', task: 'extension', video_urls: ['00000000-0000-4000-8000-000000000000'], duration: 4 })).toBe(refused);
-    expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: [{ frontal_image_url: 'file:///etc/passwd' }] })).toBe(refused);
-  });
-
-  it('checks Kling elements, shots and shot type', () => {
-    const element = { frontal_image_url: 'https://a/f.png', reference_image_urls: ['https://a/r.png'] };
-    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, elements: [element] })).toContain('need a start image');
-    expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', prompt: '@Element1 waves', duration: 5, elements: [element] })).toBeNull();
-    expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: [element, element, element, element] })).toContain('at most 3');
-    expect(runwareRequestProblem(KLING_STANDARD, { image_url: 'https://a/1.png', duration: 5, elements: [{ video_url: 'https://a/1.mp4' }, { video_url: 'https://a/2.mp4' }] })).toContain('one element');
-    expect(runwareRequestProblem(KLING_STANDARD, { duration: 5, multi_prompt: [{ prompt: 'a', duration: '2' }, { prompt: 'b', duration: 3 }] })).toBeNull();
-    expect(runwareRequestProblem(KLING_STANDARD, { duration: 5, multi_prompt: [{ prompt: 'a', duration: 2 }] })).toContain('add up');
-    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, multi_prompt: [{ prompt: 'a', duration: 5 }] })).toContain('not both');
-    expect(runwareRequestProblem(KLING_STANDARD, { duration: 5, shot_type: 'intelligent', multi_prompt: [{ prompt: 'a', duration: 5 }] })).toContain('cannot be combined');
-    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, shot_type: 'wide' })).toContain('shot_type');
-  });
-});
-
-describe('runwareTask', () => {
-  it('translates a Seedance text request with the size for its resolution, 16:9 by default', () => {
-    expect(runwareTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'an ant', duration: '5s', resolution: '720p', generate_audio: false, seed: 7 }, 'u')).toEqual({
-      taskType: 'videoInference', taskUUID: 'u', model: 'bytedance:seedance@2.5', deliveryMethod: 'async', includeCost: true,
-      positivePrompt: 'an ant', duration: 5, width: 1280, height: 720, seed: 7, settings: { audio: false },
-    });
-  });
-
-  it('sends the model\'s size for an aspect ratio, and the default size for auto', () => {
-    expect(runwareTask('bytedance:seedance@2.0', SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '480p', aspect_ratio: '9:16' }, 'u')).toMatchObject({ width: 496, height: 864 });
-    expect(runwareTask('bytedance:seedance@2.0', SEEDANCE_2_0, { prompt: 'x', duration: 5, resolution: '1080p', aspect_ratio: 'auto' }, 'u')).toMatchObject({ width: 1920, height: 1080 });
-  });
-
-  it('sends frames with the resolution, or with a size where the model takes one beside them', () => {
-    const task = runwareTask('bytedance:seedance@2.5', SEEDANCE, { start_image_url: 'https://a/1.png', end_image_url: 'https://a/2.png', duration: 5, resolution: '1080p' }, 'u');
-    expect(task).toMatchObject({ resolution: '1080p', inputs: { frameImages: ['https://a/1.png', 'https://a/2.png'] } });
-    expect(task).not.toHaveProperty('width');
-    const sized = runwareTask('bytedance:seedance@2.0', SEEDANCE_2_0, { image_url: 'data:image/png;base64,AAAA', aspect_ratio: '1:1', duration: 5, resolution: '480p' }, 'u');
-    expect(sized).toMatchObject({ width: 640, height: 640, inputs: { frameImages: ['data:image/png;base64,AAAA'] } });
-    expect(sized).not.toHaveProperty('resolution');
-  });
-
-  it('sends the reference videos billing counts, from whichever of the two names lists any', () => {
-    expect(runwareTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'x', reference_video_urls: [], video_urls: ['https://a/v.mp4'], duration: 5, resolution: '480p' }, 'u').inputs)
-      .toEqual({ referenceVideos: ['https://a/v.mp4'] });
-  });
-
-  it('sends reference images, videos and audio as given, inline or by URL', () => {
-    const task = runwareTask('bytedance:seedance@2.5', SEEDANCE, {
-      prompt: 'x', image_urls: ['https://a/1.png', 7], video_urls: ['https://a/v.mp4'], audio_urls: ['data:audio/mpeg;base64,AAAA'], duration: 5, resolution: '480p',
-    }, 'u');
-    expect(task.inputs).toEqual({ referenceImages: ['https://a/1.png'], referenceVideos: ['https://a/v.mp4'], referenceAudios: ['data:audio/mpeg;base64,AAAA'] });
-  });
-
-  it('edits a source at its own length and extends one by the paid duration', () => {
-    const source = sourceMp4(6_100);
-    const edit = runwareTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'night', task: 'editing', video_urls: [source], duration: 6, resolution: '480p' }, 'u');
-    expect(edit).toMatchObject({ duration: 'auto', resolution: '480p', inputs: { video: source }, settings: { operation: 'edit' } });
-    expect(edit).not.toHaveProperty('width');
-    const extend = runwareTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'go on', task: 'extension', video_urls: ['https://a/v.mp4'], duration: 4, resolution: '480p' }, 'u');
-    expect(extend).toMatchObject({ duration: 4, resolution: '480p', inputs: { video: 'https://a/v.mp4' }, settings: { operation: 'extend' } });
-    expect(extend).not.toHaveProperty('width');
-  });
-
-  it('sends a draft and the high bitrate', () => {
-    expect(runwareTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'x', duration: 5, resolution: '480p', draft: true, bitrate_mode: 'high' }, 'u'))
-      .toMatchObject({ outputQuality: 99, settings: { draft: true } });
-  });
-
-  it('turns Kling sound on unless the create turns it off, as fal does', () => {
-    expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', negative_prompt: 'blur', duration: 5, cfg_scale: 0.7 }, 'u')).toEqual({
-      taskType: 'videoInference', taskUUID: 'u', model: 'klingai:kling-video@3-standard', deliveryMethod: 'async', includeCost: true,
-      positivePrompt: 'x', negativePrompt: 'blur', duration: 5, width: 1280, height: 720, providerSettings: { klingai: { sound: true } },
-    });
-    expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, generate_audio: false, aspect_ratio: '9:16' }, 'u'))
-      .toMatchObject({ width: 720, height: 1280, providerSettings: { klingai: { sound: false } } });
-  });
-
-  it('sends Kling the same output quality as Seedance (Runware prices it the same: measured at the plain per-second rate)', () => {
-    expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, bitrate_mode: 'high', output_format: 'mp4', codec: 'H264' }, 'u'))
-      .toMatchObject({ outputQuality: 99 });
-    expect(runwareRequestProblem(KLING_STANDARD, { prompt: 'x', duration: 5, output_format: 'webm' })).toContain('output_format must be mp4');
-  });
-
-  it('translates Kling elements, their prompt names, shots and the intelligent shot type', () => {
-    const task = runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, {
-      image_url: 'https://a/1.png', prompt: '@Element1 meets @Element2', duration: 5,
-      elements: [{ frontal_image_url: 'https://a/f.png', reference_image_urls: ['https://a/r.png'] }, { video_url: 'https://a/clip.mp4' }],
-    }, 'u');
-    expect(task).toMatchObject({
-      positivePrompt: '<<<element_1>>> meets <<<element_2>>>',
-      inputs: {
-        frameImages: ['https://a/1.png'],
-        elements: [
-          { id: 'element_1', description: 'Element 1', frontalImage: 'https://a/f.png', images: ['https://a/r.png'] },
-          { id: 'element_2', description: 'Element 2', videos: ['https://a/clip.mp4'] },
-        ],
-      },
-    });
-    expect(task).not.toHaveProperty('width');
-    expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { duration: 5, multi_prompt: [{ prompt: 'a @Element1', duration: '2' }, { prompt: 'b', duration: 3 }] }, 'u'))
-      .toMatchObject({ providerSettings: { klingai: { sound: true, multiPrompt: [{ prompt: 'a <<<element_1>>>', duration: 2 }, { prompt: 'b', duration: 3 }] } } });
-    expect(runwareTask('klingai:kling-video@3-standard', KLING_STANDARD, { prompt: 'x', duration: 5, shot_type: 'intelligent' }, 'u'))
-      .toMatchObject({ providerSettings: { klingai: { shotType: 'intelligence' } } });
-  });
-
-  it('never forwards fields it does not translate', () => {
-    expect(runwareTask('bytedance:seedance@2.5', SEEDANCE, { prompt: 'x', duration: 5, num_videos: 4, webhook_url: 'https://a', return_last_frame: true }, 'u')).toEqual({
-      taskType: 'videoInference', taskUUID: 'u', model: 'bytedance:seedance@2.5', deliveryMethod: 'async', includeCost: true,
-      positivePrompt: 'x', duration: 5, width: 1280, height: 720,
-    });
-  });
-});
-
 describe('create', () => {
+  it('refuses at start a model name that is an inherited property, and before payment an option that is not text', () => {
+    expect(() => plugin.createProvider({ ...config, ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ [SERVICE]: 'constructor' }) })).toThrow('Unsupported Runware model');
+    expect(provider().checkRequest?.(create({ model: SERVICE, prompt: 'x', duration: 5, resolution: '720p', codec: { toString: null } }))).toMatchObject({ statusCode: 422 });
+  });
+
+
   it('submits an async task and returns its UUID with the time it was accepted', async () => {
     const fetchMock = runwareApi();
     vi.stubGlobal('fetch', fetchMock);
@@ -372,17 +149,44 @@ describe('create', () => {
     expect(Buffer.from(response.body).toString()).not.toContain('runware.ai');
   });
 
-  it('passes a refusal on with its reason', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'invalidDuration', message: 'Invalid value for duration.' }] }, 400)));
+  it.each([400, 200])('passes a refusal answered %i on with its reason', async (status) => {
+    const fetchMock = vi.fn(async () => runware({ data: [], errors: [{ code: 'invalidDuration', message: 'Invalid value for duration.' }] }, status));
+    vi.stubGlobal('fetch', fetchMock);
     const response = await provider().handleRequest(create());
     expect(response.statusCode).toBe(400);
     expect(parse(response.body).error).toEqual({ code: 'runware_request_rejected', message: 'Invalid value for duration.' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('answers 502 on a rejected key, a server error, a missing acknowledgment or a network failure', async () => {
+  it.each([401, 400, 200])('answers a key Runware refuses with HTTP %i as a bare 401, which the seller masks as its upstream being unavailable', async (status) => {
+    const fetchMock = vi.fn(async () => runware({ data: [], errors: [{ code: 'invalidApiKey', message: 'Invalid API key: sk-seller-secret.' }] }, status));
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await provider().handleRequest(create());
+    expect(response.statusCode).toBe(401);
+    expect(parse(response.body).error.code).toBe('upstream_auth_failed');
+    expect(Buffer.from(response.body).toString()).not.toContain('sk-seller-secret');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers a bare HTTP 401 as the seller\'s refused key too, as soon as it arrives', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('unauthorized', { status: 401 })));
+    expect((await provider().handleRequest(create())).statusCode).toBe(401);
+    // A body that breaks off after the 401 changes nothing, and nothing is looked up.
+    const fetchMock = vi.fn(async () => new Response(brokenBody(), { status: 401 }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect((await provider().handleRequest(create())).statusCode).toBe(401);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('finds a refused key or an empty account in any error entry, not only the first', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidDuration', message: 'Invalid value for duration.' }, { code: 'invalidApiKey' }] }, 400)));
+    expect((await provider().handleRequest(create())).statusCode).toBe(401);
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidDuration' }, { code: 'insufficientCredits' }] }, 400)));
+    expect((await provider().handleRequest(create())).statusCode).toBe(402);
+  });
+
+  it('answers 502 on a server error, a missing acknowledgment or a network failure', async () => {
     vi.useFakeTimers();
-    vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 401)));
-    expect((await provider().handleRequest(create())).statusCode).toBe(502);
     vi.stubGlobal('fetch', vi.fn(async () => new Response('oops', { status: 500 })));
     expect((await withoutWaiting(provider().handleRequest(create()))).statusCode).toBe(502);
     vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [] })));
@@ -408,7 +212,7 @@ describe('create', () => {
     vi.stubGlobal('fetch', fetchMock);
     const response = await provider().handleRequest(create());
     expect(response.statusCode).toBe(200);
-    expect(parse(response.body).request_id).toMatch(new RegExp(`^${sentTasks(fetchMock)[0].taskUUID}-[0-9a-z]+$`));
+    expect(parse(response.body).request_id).toMatch(new RegExp(`^${sentTasks(fetchMock)[0].taskUUID}-[0-9a-z]+-[0-9a-f]{8}-${KEY}$`));
     expect(sentTasks(fetchMock, 1)).toEqual([{ taskType: 'getResponse', taskUUID: sentTasks(fetchMock)[0].taskUUID }]);
   });
 
@@ -417,8 +221,11 @@ describe('create', () => {
     const answers = (createAnswer: () => Response) => vi.fn(async (_url: string, init?: RequestInit) => JSON.parse(init!.body as string)[0].taskType === 'videoInference' ? createAnswer() : knowsTask(false)(init));
     let fetchMock = answers(timedOut);
     vi.stubGlobal('fetch', fetchMock);
-    expect(parse((await withoutWaiting(provider().handleRequest(create()))).body).error.code).toBe('upstream_upload_timeout');
+    expect(parse((await withoutWaiting(provider().handleRequest(create()))).body).error.code).toBe('upstream_timeout');
     expect(fetchMock).toHaveBeenCalledTimes(4);
+    // Only a large create is told its upload was too slow.
+    const large = create({ model: SERVICE, prompt: 'x'.repeat(1_200_000), duration: 5, resolution: '720p' });
+    expect(parse((await withoutWaiting(provider().handleRequest(large))).body).error).toMatchObject({ code: 'upstream_upload_timeout', message: expect.stringContaining('1.2 MB') });
     fetchMock = answers(() => runware({ data: [] }));
     vi.stubGlobal('fetch', fetchMock);
     expect(parse((await withoutWaiting(provider().handleRequest(create()))).body).error.code).toBe('runware_request_failed');
@@ -427,6 +234,7 @@ describe('create', () => {
 
   it.each([
     ['a 401', () => new Response('unauthorized', { status: 401 })],
+    ['a 401 whose body breaks off', () => new Response(brokenBody(), { status: 401 })],
     ['its invalidApiKey code', () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 403)],
   ])('stops looking a task up once Runware refuses the key with %s', async (_name, lookupAnswer) => {
     vi.useFakeTimers();
@@ -455,16 +263,167 @@ describe('create', () => {
     expect(looks).toBe(2);
   });
 
+  it('looks a lost create up only within the create\'s budget, so a job found still reaches the buyer in time', async () => {
+    vi.useFakeTimers();
+    let looks = 0;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (JSON.parse(init!.body as string)[0].taskType !== 'videoInference') {
+        looks += 1;
+        return knowsTask(false)(init);
+      }
+      // A large create whose answer is lost almost at the end of the budget.
+      vi.setSystemTime(Date.now() + CREATE_BUDGET_MS - 1_000);
+      return timedOut();
+    }));
+    expect((await withoutWaiting(provider().handleRequest(create()))).statusCode).toBe(504);
+    expect(looks).toBe(1);
+  });
+
+  it('caps the submit time of a large create so its lookups still fit the budget', () => {
+    expect(createSubmitTimeoutMs(64 * 1024 * 1024)).toBeLessThanOrEqual(CREATE_BUDGET_MS - 19_000);
+    expect(createSubmitTimeoutMs(1_000)).toBe(61_000);
+  });
+
+  it('passes a rate limit on with its retry hint as soon as it arrives, so the buyer backs off', async () => {
+    const broken = () => new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('connection reset')); } });
+    for (const body of [JSON.stringify({ errors: [{ code: 'tooManyRequests' }] }), broken()]) {
+      const fetchMock = vi.fn(async () => new Response(body, { status: 429, headers: { 'retry-after': '7' } }));
+      vi.stubGlobal('fetch', fetchMock);
+      const response = await provider().handleRequest(create());
+      expect(response.statusCode).toBe(429);
+      expect(response.headers['retry-after']).toBe('7');
+      expect(parse(response.body).error.code).toBe('upstream_rate_limited');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('passes on a rate limit Runware reports in a 2xx body, with its retry hint', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ data: [], errors: [{ code: 'rateLimitExceeded', message: 'Slow down.' }] }), { status: 200, headers: { 'retry-after': '4' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await provider().handleRequest(create());
+    expect(response.statusCode).toBe(429);
+    expect(response.headers['retry-after']).toBe('4');
+    expect(parse(response.body).error.code).toBe('upstream_rate_limited');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('looks up a create answered with a bare HTTP 408, which a proxy may send after passing the create on', async () => {
+    let created = '';
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const [task] = JSON.parse(init!.body as string);
+      if (task.taskType === 'videoInference') {
+        created = task.taskUUID;
+        return new Response('Request Timeout', { status: 408 });
+      }
+      return runware({ data: [{ taskType: 'videoInference', taskUUID: created }] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await provider().handleRequest(create());
+    expect(response.statusCode).toBe(200);
+    expect(parse(response.body).status).toBe('IN_QUEUE');
+    expect(sentTasks(fetchMock, 1)[0].taskType).toBe('getResponse');
+  });
+
+  it('looks up a create Runware answered with a temporary error, which is no refusal', async () => {
+    let created = '';
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const [task] = JSON.parse(init!.body as string);
+      if (task.taskType === 'videoInference') {
+        created = task.taskUUID;
+        return runware({ data: [], errors: [{ code: 'timeoutRequest', message: 'Timed out.', taskUUID: created }] });
+      }
+      return runware({ data: [{ taskType: 'videoInference', taskUUID: created }] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await provider().handleRequest(create());
+    expect(response.statusCode).toBe(200);
+    expect(parse(response.body).status).toBe('IN_QUEUE');
+    expect(sentTasks(fetchMock, 1)[0].taskType).toBe('getResponse');
+  });
+
+  it('sends the seller key only over https, or plain http to this machine', () => {
+    expect(() => provider({ RUNWARE_VIDEO_BASE_URL: 'http://runware.example' })).toThrow(/must use https/);
+    expect(() => provider({ RUNWARE_VIDEO_BASE_URL: 'http://localhost:8080' })).not.toThrow();
+    expect(() => provider({ RUNWARE_VIDEO_BASE_URL: 'https://runware.example' })).not.toThrow();
+  });
+
   it.each([
     ['an explicit refusal', () => runware({ data: [], errors: [{ code: 'invalidDuration', message: 'Invalid value for duration.' }] }, 400)],
     ['a rejected key', () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 401)],
-    ['a rate limit', () => runware({ errors: [{ code: 'tooManyRequests', message: 'Slow down.' }] }, 429)],
+    ['a rate limit', () => new Response(JSON.stringify({ errors: [{ code: 'tooManyRequests', message: 'Slow down.' }] }), { status: 429, headers: { 'retry-after': '7' } })],
     ['a connection that never opened', () => { throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }) }); }],
   ])('looks nothing up after %s, a clear no', async (_name, answer) => {
     const fetchMock = vi.fn(async () => answer());
     vi.stubGlobal('fetch', fetchMock);
     await provider().handleRequest(create());
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['aspect_ratio', { unit: 'video_seconds', priceUsd: 0.05, match: { aspect_ratio: '16:9' } }, [{}, { aspect_ratio: 'auto' }], { aspect_ratio: '16:9' }],
+    ['generate_audio', { unit: 'video_seconds', priceUsd: 0.05, match: { audio: 'true' } }, [{}, { generate_audio: null }], { generate_audio: null, audio: false }],
+  ])('refuses a create that leaves out %s when the price depends on it, before payment', (field, surcharge, leftOut, named) => {
+    const priced = { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.27, match: { resolution: '720p' } }, surcharge] } };
+    const p = provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [SERVICE]: priced, [KLING]: priced }) });
+    for (const service of [SERVICE, KLING]) {
+      for (const body of leftOut) {
+        expect(p.checkRequest?.(create({ model: service, prompt: 'x', duration: 5, resolution: '720p', ...body }))).toMatchObject({ statusCode: 422, message: expect.stringContaining(`${field} is required`) });
+      }
+      expect(p.checkRequest?.(create({ model: service, prompt: 'x', duration: 5, resolution: '720p', ...named }))).toBeNull();
+      // A value billing can't read is refused as such.
+      expect(p.checkRequest?.(create({ model: service, prompt: 'x', duration: 5, resolution: '720p', audio: 'yes' }))).toMatchObject({ statusCode: 422, message: 'Video "audio" must be true or false' });
+    }
+  });
+
+  it('asks for an option only where it decides the price: a ratio priced only at 4k is no concern at 720p', () => {
+    const tiers = { 'fal-video': { version: 1, components: [
+      { unit: 'video_seconds', priceUsd: 0.27, match: { resolution: '720p' } },
+      { unit: 'video_seconds', priceUsd: 1.2, match: { resolution: '4k', aspect_ratio: '16:9' } },
+      { unit: 'video_seconds', priceUsd: 1.1, match: { resolution: '4k', aspect_ratio: '9:16' } },
+    ] } };
+    const p = provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [SERVICE]: tiers, [KLING]: tiers }) });
+    expect(p.checkRequest?.(create({ model: SERVICE, prompt: 'x', duration: 5, resolution: '720p', aspect_ratio: 'auto' }))).toBeNull();
+    expect(p.checkRequest?.(create({ model: SERVICE, prompt: 'x', duration: 5, resolution: '720p' }))).toBeNull();
+    expect(p.checkRequest?.(create({ model: SERVICE, prompt: 'x', duration: 5, resolution: '4k', aspect_ratio: 'auto' })))
+      .toMatchObject({ statusCode: 422, message: 'aspect_ratio is required: this service is priced by aspect ratio' });
+    expect(p.checkRequest?.(create({ model: SERVICE, prompt: 'x', duration: 5, resolution: '4k', aspect_ratio: '9:16' }))).toBeNull();
+    // Left out, the resolution itself still decides the price.
+    expect(p.checkRequest?.(create({ model: SERVICE, prompt: 'x', duration: 5 }))).toMatchObject({ statusCode: 422, message: 'resolution is required: this service is priced by resolution' });
+  });
+
+  it('asks for an option only where the requested model\'s own price depends on it', () => {
+    // One table for both services: the sound surcharge applies to Kling alone.
+    const shared = { 'fal-video': { version: 1, components: [
+      { unit: 'video_seconds', priceUsd: 0.27, match: { resolution: '720p' } },
+      { unit: 'video_seconds', priceUsd: 0.1, match: { model: KLING, audio: 'true' } },
+    ] } };
+    const p = provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [SERVICE]: shared, [KLING]: shared }) });
+    expect(p.checkRequest?.(create({ model: SERVICE, prompt: 'x', duration: 5, resolution: '720p' }))).toBeNull();
+    expect(p.checkRequest?.(create({ model: KLING, prompt: 'x', duration: 5, resolution: '720p' }))).toMatchObject({ statusCode: 422, message: 'generate_audio is required: this service is priced by audio' });
+  });
+
+  it('serves a create naming auto where a price for auto applies, as with a start image that keeps its own ratio', () => {
+    const priced = (ratios: string[]) => JSON.stringify({ [SERVICE]: pricing, [KLING]: { 'fal-video': { version: 1,
+      components: ratios.map(ratio => ({ unit: 'video_seconds', priceUsd: 0.3, match: { resolution: '720p', aspect_ratio: ratio } })) } } });
+    const startImage = { model: KLING, prompt: 'x', duration: 5, resolution: '720p', image_url: 'https://example.com/a.png', aspect_ratio: 'auto' };
+    expect(provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: priced(['16:9', 'auto']) }).checkRequest?.(create(startImage))).toBeNull();
+    expect(provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: priced(['16:9']) }).checkRequest?.(create(startImage)))
+      .toMatchObject({ statusCode: 422, message: 'aspect_ratio is required: this service is priced by aspect ratio' });
+  });
+
+  it('refuses reference videos whose matching price is free, since Runware bills their seconds', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const freeReference = { 'fal-video': { version: 1, components: [
+      { unit: 'video_seconds', priceUsd: 0.27, match: { resolution: '720p' } },
+      { unit: 'video_generations', priceUsd: 0 },
+      { unit: 'video_generations', priceUsd: 0, match: { reference_video: 'true' } },
+    ] } };
+    const p = provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [SERVICE]: freeReference, [KLING]: pricing }) });
+    const req = create({ model: SERVICE, prompt: 'x', duration: 5, resolution: '720p', video_urls: ['https://a/v.mp4'] });
+    expect(p.checkRequest?.(req)).toMatchObject({ statusCode: 400, code: 'unsupported_video_input' });
+    expect((await p.handleRequest(req)).statusCode).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('refuses reference videos and extensions the price does not cover, before payment', async () => {
@@ -555,10 +514,65 @@ describe('retrieve', () => {
 
   it('ends a job Runware no longer knows as FAILED, so its payment channel is released', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', message: 'Task not found', taskUUID: TASK }] }, 400)));
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: TASK }] }, 400)));
     const response = await stream(provider());
     expect(response.statusCode).toBe(200);
     expect(parse(response.body)).toEqual({ status: 'FAILED', error: 'Runware no longer has this job' });
+  });
+
+  it('leaves a job open when a key other than the one that submitted it reports it lost, and delivers it if that key\'s account has it', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    // The seller switched to another key (or provider) while the job was out: that account may not know the task.
+    const other = provider({ RUNWARE_VIDEO_API_KEY: 'other-key', ANTSEED_DATA_DIR: dataDir });
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: TASK }] }, 400)));
+    const lost = await stream(other);
+    expect(lost.statusCode).toBe(502);
+    expect(Buffer.from(lost.body).toString()).not.toContain('FAILED');
+    expect(existsSync(join(dataDir, FAILED_JOBS_DIR))).toBe(false);
+    // The same account under a new key still has it: delivered.
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] })
+      : new Response(Buffer.from('mp4-bytes'), { status: 200, headers: { 'content-type': 'video/mp4' } })));
+    expect((await stream(other)).headers['content-type']).not.toBe('application/json');
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('ends a job on a failure Runware reports for it under a new key of the same account', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'contentModerated', status: 'error', message: 'Content moderated', taskUUID: TASK }] }, 400)));
+    expect(parse((await stream(provider({ RUNWARE_VIDEO_API_KEY: 'rotated-key' }))).body)).toEqual({ status: 'FAILED', error: 'Content moderated' });
+  });
+
+  it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0)('remembers a deadline failure it could not save, so a seller clock set back can\'t reopen the job', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    const records = join(dataDir, FAILED_JOBS_DIR);
+    mkdirSync(records);
+    // Records read but can't be written.
+    chmodSync(records, 0o500);
+    try {
+      const fetchMock = vi.fn(async () => runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] }));
+      vi.stubGlobal('fetch', fetchMock);
+      const late = retrieve(JOB_DEADLINE_MS + 1);
+      const p = provider({ ANTSEED_DATA_DIR: dataDir });
+      expect(parse((await stream(p, late)).body)).toMatchObject({ status: 'FAILED' });
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() - 10 * 60_000);
+      expect(parse((await stream(p, late)).body)).toMatchObject({ status: 'FAILED', error: expect.stringContaining('deadline') });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      chmodSync(records, 0o700);
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([401, 429, 503])('answers a poll Runware answers %i without waiting for its body, which may never come', async (status) => {
+    const stalled = new ReadableStream<Uint8Array>({ start() {} });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stalled, { status })));
+    const response = await stream(provider());
+    expect(response.statusCode).toBe(502);
+    expect(parse(response.body).error.code).toBe('video_status_unavailable');
   });
 
   it.each([
@@ -589,7 +603,7 @@ describe('retrieve', () => {
   it.each([
     ['still processing', { data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'processing' }] }],
     ['never queued', { data: [] }],
-    ['finished only after the deadline', { data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/v.mp4' }] }],
+    ['finished only after the deadline', { data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] }],
   ])('ends a job %s past the deadline as FAILED', async (_name, answer) => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.stubGlobal('fetch', vi.fn(async () => runware(answer)));
@@ -602,7 +616,7 @@ describe('retrieve', () => {
 
   it('streams the finished video without sending the seller key to the result URL', async () => {
     const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
-      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4', cost: 1.15 }] })
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4', cost: 1.15 }] })
       : new Response(Buffer.from('mp4-bytes'), { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': '9' } }));
     vi.stubGlobal('fetch', fetchMock);
     const chunks: Uint8Array[] = [];
@@ -610,21 +624,291 @@ describe('retrieve', () => {
     expect(response.statusCode).toBe(200);
     expect(Buffer.concat(chunks).toString()).toBe('mp4-bytes');
     expect(fetchMock.mock.calls[0]![1]?.headers).toMatchObject({ authorization: 'Bearer seller-secret' });
-    expect(fetchMock.mock.calls[1]![0]).toBe('https://vm.example/video.mp4');
+    expect(fetchMock.mock.calls[1]![0]).toBe('https://vm.runware.ai/video.mp4');
     expect(JSON.stringify(fetchMock.mock.calls[1]![1]?.headers)).not.toContain('seller-secret');
+    // A redirect could send the seller anywhere, plain HTTP included.
+    expect(fetchMock.mock.calls[1]![1]?.redirect).toBe('error');
+  });
+
+  it('keeps a job open past its deadline while a retrieve admitted before it is still delivering the video, and while its charge settles', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const acceptedAt = Date.now() - JOB_DEADLINE_MS + 60_000;
+    const retrieveJob = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(TASK, acceptedAt, SERVICE, KEY) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
+    let finish!: () => void;
+    const video = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array(4)); finish = () => controller.close(); } });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4' }] })
+      : new Response(video, { status: 200, headers: { 'content-type': 'video/mp4' } })));
+    const p = provider();
+    let started = false;
+    const first = stream(p, retrieveJob(), { onResponseStart() { started = true; } });
+    await vi.waitFor(() => expect(started).toBe(true));
+    // The deadline passes while the video is still on its way.
+    vi.spyOn(Date, 'now').mockReturnValue(acceptedAt + JOB_DEADLINE_MS + 1);
+    expect(parse((await stream(p, retrieveJob())).body)).toEqual({ status: 'IN_PROGRESS' });
+    finish();
+    await first;
+    // The seller charges the video after the retrieve returns, so the channel stays open a while longer.
+    expect(parse((await stream(p, retrieveJob())).body)).toEqual({ status: 'IN_PROGRESS' });
+    vi.advanceTimersByTime(60_000);
+    expect(parse((await stream(p, retrieveJob())).body)).toMatchObject({ status: 'FAILED' });
+  });
+
+  it('keeps a job open when another poll reports it lost while a retrieve is still delivering the video', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let finish!: () => void;
+    const video = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array(4)); finish = () => controller.close(); } });
+    let polls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url !== `${RUNWARE_DEFAULT_BASE_URL}/v1`) return new Response(video, { status: 200, headers: { 'content-type': 'video/mp4' } });
+      // The first poll finds the video; a later one, from another client, gets Runware's "not found".
+      return (polls += 1) === 1
+        ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4' }] })
+        : runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: TASK }] }, 400);
+    }));
+    const p = provider();
+    let started = false;
+    const first = stream(p, retrieve(), { onResponseStart() { started = true; } });
+    await vi.waitFor(() => expect(started).toBe(true));
+    expect(parse((await stream(p, retrieve())).body)).toEqual({ status: 'IN_PROGRESS' });
+    finish();
+    await first;
+  });
+
+  it('remembers a job it reported failed across a restart, in the seller\'s data directory', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    const fetchMock = vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: TASK }] }, 400));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(parse((await stream(provider({ ANTSEED_DATA_DIR: dataDir }), retrieve())).body)).toMatchObject({ status: 'FAILED' });
+    // A new seller process reads the record and never asks Runware about the job again.
+    expect(parse((await stream(provider({ ANTSEED_DATA_DIR: dataDir }), retrieve())).body)).toEqual({ status: 'FAILED', error: 'Runware no longer has this job' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('keeps the failed jobs of every Runware provider that shares the data directory', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    const OTHER = '1c9e0d4f-7b63-4d2a-8e66-3a1d7c2b8b21';
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      const [task] = JSON.parse(init!.body as string);
+      return runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: task.taskUUID }] }, 400);
+    }));
+    const retrieveTask = (taskUUID: string) => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(taskUUID, Date.now(), SERVICE, KEY) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
+    // Two providers, each failing its own job, each saving the file after the other loaded it.
+    const first = provider({ ANTSEED_DATA_DIR: dataDir });
+    const second = provider({ ANTSEED_DATA_DIR: dataDir });
+    await stream(first, retrieveTask(TASK));
+    await stream(second, retrieveTask(OTHER));
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const restarted = provider({ ANTSEED_DATA_DIR: dataDir });
+    for (const taskUUID of [TASK, OTHER]) expect(parse((await stream(restarted, retrieveTask(taskUUID))).body)).toMatchObject({ status: 'FAILED' });
+    expect(fetchMock).not.toHaveBeenCalled();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('leaves a job open, not failed, when it can\'t save the failure', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // A file where the data directory should be: nothing can be saved in it.
+    const dir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    const notADir = join(dir, 'file');
+    writeFileSync(notADir, '');
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: TASK }] }, 400)));
+    const response = await stream(provider({ ANTSEED_DATA_DIR: notADir }), retrieve());
+    expect(response.statusCode).toBe(502);
+    expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('saves no upstream reason for a content-free seller, which keeps no request content', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubEnv('ANTSEED_CONTENT_FREE_LOGS', '1');
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'contentModerated', status: 'error', message: 'The prompt "a secret plan" was refused', taskUUID: TASK }] }, 400)));
+    // The buyer still gets Runware's reason; the record on disk does not.
+    expect(parse((await stream(provider({ ANTSEED_DATA_DIR: dataDir }), retrieve())).body)).toEqual({ status: 'FAILED', error: 'The prompt "a secret plan" was refused' });
+    const saved = readFileSync(join(dataDir, FAILED_JOBS_DIR, `${TASK}.json`), 'utf8');
+    expect(saved).not.toContain('secret');
+    expect(JSON.parse(saved).reason).toBe('Runware reports the job failed');
+    vi.unstubAllEnvs();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('ends a job at its deadline even when nothing can be saved, since the deadline follows from the request ID', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    const notADir = join(dir, 'file');
+    writeFileSync(notADir, '');
+    vi.stubGlobal('fetch', vi.fn());
+    expect(parse((await stream(provider({ ANTSEED_DATA_DIR: notADir }), retrieve(JOB_DEADLINE_MS + 1))).body)).toMatchObject({ status: 'FAILED' });
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('saves a deadline failure, so a seller clock set back afterwards can\'t reopen the job', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    const fetchMock = vi.fn(async () => runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const late = retrieve(JOB_DEADLINE_MS + 1);
+    const p = provider({ ANTSEED_DATA_DIR: dataDir });
+    expect(parse((await stream(p, late)).body)).toMatchObject({ status: 'FAILED', error: expect.stringContaining('deadline') });
+    // The clock set back ten minutes puts the job before its deadline again; it stays failed, also after a restart.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() - 10 * 60_000);
+    for (const again of [p, provider({ ANTSEED_DATA_DIR: dataDir })]) {
+      expect(parse((await stream(again, late)).body)).toMatchObject({ status: 'FAILED', error: expect.stringContaining('deadline') });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('serves a job only under the service that accepted it', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    // A job of the Seedance service, fetched under the Kling one.
+    const crossed = request('/fal/v1/video/retrieve', { model: KLING, request_id: jobId() }, { 'x-antseed-service': KLING, 'x-antseed-video-download': 'video-stream-v1' });
+    const response = await stream(provider(), crossed);
+    expect(response.statusCode).toBe(404);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('polls nothing it might have failed while its saved record can\'t be read', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    mkdirSync(join(dataDir, FAILED_JOBS_DIR));
+    writeFileSync(join(dataDir, FAILED_JOBS_DIR, `${TASK}.json`), '{ broken');
+    const fetchMock = vi.fn(async () => runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const p = provider({ ANTSEED_DATA_DIR: dataDir });
+    expect((await stream(p, retrieve())).statusCode).toBe(502);
+    expect(fetchMock).not.toHaveBeenCalled();
+    // Its deadline still ends the job, whose record then holds that failure.
+    expect(parse((await stream(p, retrieve(JOB_DEADLINE_MS + 1))).body)).toMatchObject({ status: 'FAILED' });
+    expect(JSON.parse(readFileSync(join(dataDir, FAILED_JOBS_DIR, `${TASK}.json`), 'utf8'))).toMatchObject({ reason: expect.stringContaining('deadline') });
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('delivers a job whose poll first met a task-scoped rate limit, which never ends it', async () => {
+    let polls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url !== `${RUNWARE_DEFAULT_BASE_URL}/v1`) return new Response(Buffer.from('mp4'), { status: 200, headers: { 'content-type': 'video/mp4' } });
+      return (polls += 1) === 1
+        ? runware({ data: [], errors: [{ code: 'tooManyRequests', message: 'Slow down.', taskUUID: TASK }] })
+        : runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4' }] });
+    }));
+    const p = provider();
+    expect((await stream(p, retrieve())).statusCode).toBe(502);
+    expect((await stream(p, retrieve())).statusCode).toBe(200);
+  });
+
+  it('removes failed jobs a day past their deadline when it starts', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    const OLD = '1c9e0d4f-7b63-4d2a-8e66-3a1d7c2b8b21';
+    const records = join(dataDir, FAILED_JOBS_DIR);
+    mkdirSync(records);
+    writeFileSync(join(records, `${TASK}.json`), JSON.stringify({ acceptedAt: Date.now() - JOB_DEADLINE_MS - 1, reason: 'past its deadline' }));
+    writeFileSync(join(records, `${OLD}.json`), JSON.stringify({ acceptedAt: Date.now() - FAILED_JOB_RETENTION_MS - 1, reason: 'expired' }));
+    provider({ ANTSEED_DATA_DIR: dataDir });
+    expect(readdirSync(records)).toEqual([`${TASK}.json`]);
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('never delivers a job it reported failed, even when Runware later finds it', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let polls = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url !== `${RUNWARE_DEFAULT_BASE_URL}/v1`) return new Response(Buffer.from('mp4'), { status: 200, headers: { 'content-type': 'video/mp4' } });
+      return (polls += 1) === 1
+        ? runware({ data: [], errors: [{ code: 'taskNotFound', status: 'error', message: 'Task not found', taskUUID: TASK }] }, 400)
+        : runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4' }] });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const p = provider();
+    expect(parse((await stream(p, retrieve())).body)).toEqual({ status: 'FAILED', error: 'Runware no longer has this job' });
+    // FAILED closed the job's payment channel: the next retrieve answers the same without asking Runware.
+    expect(parse((await stream(p, retrieve())).body)).toEqual({ status: 'FAILED', error: 'Runware no longer has this job' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases a job at the deadline when the video it fetched was never sent', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const acceptedAt = Date.now() - JOB_DEADLINE_MS + 60_000;
+    const retrieveJob = () => request('/fal/v1/video/retrieve', { model: SERVICE, request_id: jobRequestId(TASK, acceptedAt, SERVICE, KEY) }, { 'x-antseed-service': SERVICE, 'x-antseed-video-download': 'video-stream-v1' });
+    // The result link answers with something other than a video, so the streamer refuses it before sending anything.
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4' }] })
+      : new Response('<html>error</html>', { status: 200, headers: { 'content-type': 'text/html' } })));
+    const p = provider();
+    expect((await stream(p, retrieveJob())).statusCode).not.toBe(200);
+    vi.spyOn(Date, 'now').mockReturnValue(acceptedAt + JOB_DEADLINE_MS + 1);
+    expect(parse((await stream(p, retrieveJob())).body)).toMatchObject({ status: 'FAILED' });
   });
 
   it.each([404, 410])('keeps the job open when the result link answers %i, so the buyer polls for a fresh one', async (status) => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
-      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.example/video.mp4' }] })
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/video.mp4' }] })
       : new Response('gone', { status })));
     const response = await stream(provider());
     expect(response.statusCode).toBe(502);
     expect(parse(response.body).error.code).toBe('video_download_unavailable');
   });
 
+  it.each(['https://169.254.169.254/latest/meta-data', 'https://files.internal.example/v.mp4', 'https://runware.ai.example/v.mp4'])('never contacts a result host other than Runware\'s own, such as %s', async (videoURL) => {
+    const fetchMock = vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
+      ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL }] })
+      : new Response(Buffer.from('mp4-bytes'), { status: 200, headers: { 'content-type': 'video/mp4' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await stream(provider());
+    // A retryable error, not FAILED: the job's channel stays open, and its deadline still ends it.
+    expect(response.statusCode).toBe(502);
+    expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends a job Runware reports failed even when two retrieves learn of it together', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => { answer = resolve; });
+    let polls = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      polls += 1;
+      await answered;
+      return runware({ data: [], errors: [{ code: 'contentModerated', status: 'error', message: 'Content moderated', taskUUID: TASK }] }, 400);
+    }));
+    const p = provider();
+    const both = [stream(p), stream(p)];
+    await vi.waitFor(() => expect(polls).toBe(2));
+    answer();
+    const statuses = (await Promise.all(both)).map((response) => parse(response.body).status);
+    expect(statuses).toContain('FAILED');
+  });
+
+  it('opens no result file while every download slot is taken', async () => {
+    let release!: () => void;
+    const holding = new Promise<void>((resolve) => { release = resolve; });
+    const mediaFetches: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === `${RUNWARE_DEFAULT_BASE_URL}/v1`) return runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] });
+      mediaFetches.push(url);
+      await holding;
+      return new Response(Buffer.from('mp4-bytes'), { status: 200, headers: { 'content-type': 'video/mp4' } });
+    }));
+    const p = provider({ ANTSEED_MAX_VIDEO_DOWNLOADS: '1' });
+    const first = stream(p);
+    await vi.waitFor(() => expect(mediaFetches).toHaveLength(1));
+    const busy = await stream(p);
+    expect(busy.statusCode).toBe(429);
+    expect(parse(busy.body).error.code).toBe('video_download_busy');
+    expect(mediaFetches).toHaveLength(1);
+    release();
+    await first;
+  });
+
   it('refuses a result that is not https', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [{ taskUUID: TASK, status: 'success', videoURL: 'http://vm.example/video.mp4' }] })));
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [{ taskUUID: TASK, status: 'success', videoURL: 'http://vm.runware.ai/video.mp4' }] })));
     expect((await stream(provider())).statusCode).toBe(502);
   });
 
@@ -635,6 +919,13 @@ describe('retrieve', () => {
 });
 
 describe('checkUpstreamAccount', () => {
+  it('reads Runware\'s account error codes whatever the status', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 400)));
+    expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unavailable' });
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'insufficientCredits', message: 'Top up.' }] }, 400)));
+    expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unavailable', outOfCredit: true });
+  });
+
   const account = (balance: unknown) => vi.fn(async () => runware({ data: [{ taskType: 'accountManagement', operation: 'getDetails', balance }] }));
 
   it('reads the balance with a free account call', async () => {
@@ -654,6 +945,18 @@ describe('checkUpstreamAccount', () => {
   it('reports a rejected key as unavailable', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidApiKey' }] }, 401)));
     expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unavailable' });
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidApiKey', message: 'Invalid API key.' }] }, 403)));
+    expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unavailable' });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 401 })));
+    expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unavailable' });
+    // Read by its status alone: a body that breaks off after the 401 leaves the check no less clear.
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(brokenBody(), { status: 401 })));
+    expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unavailable' });
+  });
+
+  it('counts a bare 403, which an edge in front of Runware may answer, as unclear', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<html>forbidden</html>', { status: 403 })));
+    expect(await provider().checkUpstreamAccount!()).toMatchObject({ status: 'unknown' });
   });
 
   it('never counts an unclear answer against the seller', async () => {

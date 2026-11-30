@@ -39,9 +39,12 @@ export function runwareData(body: Record<string, unknown> | null | undefined): R
   return Array.isArray(body?.data) ? body.data.filter((entry): entry is Record<string, unknown> => typeof entry === 'object' && entry !== null) : [];
 }
 
+/** Runware messages are capped before cleaning: the pattern looks back from each link, so a long message would take long to clean. */
+const MAX_REASON_SCAN = 1_000;
+
 /** A readable reason from a Runware error, without the account links Runware adds. */
 export function runwareErrorReason(entry: RunwareError | undefined): string | undefined {
-  const message = typeof entry?.message === 'string' ? entry.message.replace(/,?\s*(?:please\s+)?[^.,]*https?:\/\/\S+/gi, '').trim() : '';
+  const message = typeof entry?.message === 'string' ? entry.message.slice(0, MAX_REASON_SCAN).replace(/,?\s*(?:please\s+)?[^.,]*https?:\/\/\S+/gi, '').trim() : '';
   if (message) return message.slice(0, 500);
   return typeof entry?.code === 'string' && entry.code.trim() ? entry.code.slice(0, 500) : undefined;
 }
@@ -58,10 +61,17 @@ export async function readRunwareAccountStatus(apiUrl: string, authorization: st
       [{ taskType: 'accountManagement', taskUUID: randomUUID(), operation: 'getDetails' }],
       AbortSignal.timeout(ACCOUNT_CHECK_TIMEOUT_MS),
     );
-    const body = await readVideoJson(response);
-    if (response.status === 401 || response.status === 403) {
-      return { status: 'unavailable', reason: `Runware rejected the API key (HTTP ${response.status})` };
+    const keyRefused: UpstreamAccountStatus = { status: 'unavailable', reason: `Runware rejected the API key (HTTP ${response.status})` };
+    // As soon as it arrives: a body that never comes changes nothing.
+    if (response.status === 401) {
+      await response.body?.cancel().catch(() => {});
+      return keyRefused;
     }
+    const body = await readVideoJson(response);
+    const codes = new Set(runwareErrors(body).map(entry => entry.code));
+    // A 403 alone may come from an edge in front of Runware, not from Runware refusing the key.
+    if (codes.has('invalidApiKey')) return keyRefused;
+    if (codes.has('insufficientCredits')) return { status: 'unavailable', reason: 'Runware reports the account is out of credit', outOfCredit: true };
     const balance = runwareData(body)[0]?.balance;
     if (!response.ok || typeof balance !== 'number' || !Number.isFinite(balance)) {
       return { status: 'unknown', reason: `Runware account check returned HTTP ${response.status}` };

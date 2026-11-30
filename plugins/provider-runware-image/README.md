@@ -10,7 +10,7 @@ export RUNWARE_IMAGE_API_KEY=<seller-runware-key>
 ```
 
 - `RUNWARE_IMAGE_API_KEY`: Runware API key, sent as `Authorization: Bearer <key>`
-- `RUNWARE_IMAGE_BASE_URL`: optional, defaults to `https://api.runware.ai`
+- `RUNWARE_IMAGE_BASE_URL`: optional, defaults to `https://api.runware.ai` (the plugin adds `/v1`). It must use https (plain http only for localhost), without credentials, query or fragment, since the seller key and buyer images go to it.
 - `ANTSEED_ALLOWED_SERVICES`: the services to sell (64 characters at most), each a Runware model ID (AIR) such as `runware:108@1`, or a name of your own that `ANTSEED_SERVICE_ALIAS_MAP_JSON` maps to one
 - `ANTSEED_SERVICE_ALIAS_MAP_JSON`: optional, service → Runware model ID (`upstreamModel` in the seller config). Buyers call the service by its own name; the seller sends it to the model.
 - `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON`: `openai-images` pricing with `output_images`, optionally matched on `size`, `quality`, `resolution` or `input_images` (see [Pricing](#pricing))
@@ -51,7 +51,7 @@ OpenAI fields are mapped to Runware's:
 
 - `prompt` → `positivePrompt`
 - `n` → `numberResults` (1 to 10, or fewer when the model takes fewer)
-- `size` → `width` and `height` (`WIDTHxHEIGHT`, within the model's limits). No size, or `auto`, sends none: models with a default size use it, and Runware refuses the others.
+- `size` → `width` and `height` (`WIDTHxHEIGHT`, within the model's limits). No size, or `auto`, sends none to a model with a default size of its own, and OpenAI's default `1024x1024` to a model whose schema requires one (Qwen-Image, FLUX.2).
 - `resolution` → `resolution`, one of the model's tiers (`1K`, `2K`, `4K`, …), instead of a size
 - `quality` → `settings.quality`, one of the model's values (GPT Image: `low`, `medium`, `high`, …)
 - `background` → `settings.background`; `moderation: "low"` → `settings.moderation` when the model takes it
@@ -62,7 +62,7 @@ OpenAI fields are mapped to Runware's:
 
 ## Pricing
 
-Price each service at Runware's price for its dearest output for each billed option. Runware's image prices depend on the model: by pixels for many (Seedream, FLUX), by `quality` and size for GPT Image, by `resolution` tier for Nano Banana. A request that leaves out `size` or `quality` is billed as `auto`: price `auto` at what the model makes by default, or at its dearest choice when the model chooses (`quality: "auto"` on GPT Image).
+Price each service at Runware's price for its dearest output for each billed option. Runware's image prices depend on the model: by pixels for many (Seedream, FLUX), by `quality` and size for GPT Image, by `resolution` tier for Nano Banana. A request that leaves out `size` or `quality` is billed as `auto`: price `auto` at what the model makes by default (`1024x1024` where it needs a size), or at its dearest choice when the model chooses (`quality: "auto"` on GPT Image).
 
 Runware bills the images an edit sends as input for some models (GPT Image among them). Price those with `input_images` components, the number of image files the edit sends, on top of the output price, as the `provider-fal-image` README describes.
 

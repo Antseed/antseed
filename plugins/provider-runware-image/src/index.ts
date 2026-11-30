@@ -8,10 +8,17 @@ import {
   ImageRequestError as RequestError,
   imageDataUrl,
   imageRequestService,
+  isSecureUpstreamUrl,
+  MAX_CONCURRENCY_CONFIG_FIELD,
   openAiError,
+  parseMaxConcurrency,
+  parseMinBalanceUsd,
   parseRequiredUnitPricing,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
+  serviceAliasGroups,
+  serviceAliasKey,
+  UNIT_BILLING_MODELS_CONFIG_FIELD,
   readBounded,
   readImageEditForm,
   readRunwareAccountStatus,
@@ -69,25 +76,29 @@ const plugin: AntseedProviderPlugin = {
     },
     { key: 'ANTSEED_ALLOWED_SERVICES', label: 'Services', type: 'string[]', required: true },
     { key: 'ANTSEED_SERVICE_ALIAS_MAP_JSON', label: 'Service Aliases', type: 'string', description: 'JSON map of announced service → Runware model (AIR)' },
-    { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Unit Pricing', type: 'string', required: true },
+    UNIT_BILLING_MODELS_CONFIG_FIELD,
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
-    { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Concurrency', type: 'number', default: 10 },
+    MAX_CONCURRENCY_CONFIG_FIELD,
   ],
   createProvider(config): Provider {
     const apiKey = config['RUNWARE_IMAGE_API_KEY']?.trim();
     if (!apiKey) throw new Error('RUNWARE_IMAGE_API_KEY is required');
-    const apiUrl = runwareApiUrl(providerBaseUrl(config['RUNWARE_IMAGE_BASE_URL'], RUNWARE_DEFAULT_BASE_URL, 'RUNWARE_IMAGE_BASE_URL'));
+    const baseUrl = providerBaseUrl(config['RUNWARE_IMAGE_BASE_URL'], RUNWARE_DEFAULT_BASE_URL, 'RUNWARE_IMAGE_BASE_URL');
+    // The seller key and buyer images go to it.
+    if (!isSecureUpstreamUrl(baseUrl)) throw new Error('RUNWARE_IMAGE_BASE_URL must use https (plain http only for localhost)');
+    const apiUrl = runwareApiUrl(baseUrl);
     const services = providerServices(config['ANTSEED_ALLOWED_SERVICES']);
     // A service is the Runware model it names, unless the alias map sends it to another.
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
-    const airOf = new Map(services.map(service => [service, aliases?.[service.toLowerCase()] ?? service]));
+    // The alias map is keyed case-blind, so two services that differ only by case would share one model.
+    const [twins] = serviceAliasGroups(services);
+    if (twins) throw new Error(`Services ${twins.join(', ')} differ only by case: their Runware models would come from one alias entry`);
+    const airOf = new Map(services.map(service => [service, aliases?.[serviceAliasKey(service)] ?? service]));
     const invalid = services.find(service => !AIR.test(airOf.get(service)!));
     if (invalid) throw new Error(`Invalid Runware model (AIR) for ${invalid}: ${airOf.get(invalid)} (expected creator:family@version, such as bytedance:seedream@5.0-pro)`);
-    const serviceUnitBillingModels = parseRequiredUnitPricing(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'], services, PROTOCOL);
-    const maxConcurrency = Number(config['ANTSEED_MAX_CONCURRENCY'] ?? 10);
-    if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('ANTSEED_MAX_CONCURRENCY must be a positive integer');
-    const minBalanceUsd = Number(config['RUNWARE_IMAGE_MIN_BALANCE_USD'] ?? 0);
-    if (!Number.isFinite(minBalanceUsd) || minBalanceUsd < 0) throw new Error('RUNWARE_IMAGE_MIN_BALANCE_USD must be a non-negative number');
+    const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
+    const maxConcurrency = parseMaxConcurrency(config);
+    const minBalanceUsd = parseMinBalanceUsd(config, 'RUNWARE_IMAGE_MIN_BALANCE_USD');
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Bearer ${apiKey}`;
 

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider, SerializedHttpRequest } from '@antseed/node';
-import plugin, { falImageInput, falImageSchema, isFalMediaUrl } from './index.js';
+import { readBounded as sharedReadBounded } from '@antseed/provider-core';
+import plugin, { falImageInput, falImageSchema, isFalMediaUrl, readBounded } from './index.js';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -213,4 +214,8 @@ it('marks a service unavailable when fal drops its edit endpoint', async () => {
         : Response.json({ error: { message: 'Endpoint(s) not found' } }, { status: 404 }))
     : new Response(''));
   expect(await created.checkServiceHealth!([MODEL])).toEqual({ [MODEL]: { status: 'unavailable', reason: `fal no longer offers ${EDIT}` } });
+});
+
+it('still exports readBounded for importers of this package', () => {
+  expect(readBounded).toBe(sharedReadBounded);
 });

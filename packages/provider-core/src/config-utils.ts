@@ -1,4 +1,4 @@
-import type { Provider, ServiceApiProtocol, ServiceCapabilities, ServiceUnitBillingModelsV1, UnitBillingComponentV1, UnitBillingModelV1 } from '@antseed/node';
+import type { ConfigField, Provider, ServiceApiProtocol, ServiceCapabilities, ServiceUnitBillingModelsV1, UnitBillingComponentV1, UnitBillingModelV1 } from '@antseed/node';
 import { MAX_SERVICES_PER_PROVIDER, MAX_SERVICE_NAME_LENGTH, isKnownServiceApiProtocol, validateServiceCapabilityFields, validateUnitBillingModelForProtocolV1 } from '@antseed/node';
 
 export function parseNonNegativeNumber(raw: string | undefined, key: string, fallback: number): number {
@@ -113,12 +113,49 @@ function normalizeUnitBillingModel(raw: Record<string, unknown>, field: string):
   return { version: 1, components };
 }
 
+export const DEFAULT_MAX_CONCURRENCY = 10;
+
+/** The media plugins' `ANTSEED_MAX_CONCURRENCY` setting, read by `parseMaxConcurrency`. */
+export const MAX_CONCURRENCY_CONFIG_FIELD: ConfigField = {
+  key: 'ANTSEED_MAX_CONCURRENCY',
+  label: 'Concurrency',
+  type: 'number',
+  default: DEFAULT_MAX_CONCURRENCY,
+};
+
+/** A plugin setting that must be a positive integer, `fallback` unless set. */
+export function parsePositiveIntegerSetting(config: Record<string, string | undefined>, key: string, fallback: number): number {
+  const value = Number(config[key] ?? fallback);
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${key} must be a positive integer`);
+  return value;
+}
+
+/** A media plugin's minimum upstream balance in USD under `key`: services stop being advertised at or below it, 0 unless set. */
+export function parseMinBalanceUsd(config: Record<string, string | undefined>, key: string): number {
+  const value = Number(config[key] ?? 0);
+  if (!Number.isFinite(value) || value < 0) throw new Error(`${key} must be a non-negative number`);
+  return value;
+}
+
+/** A media plugin's `ANTSEED_MAX_CONCURRENCY`: how many requests it serves at once, 10 unless set. */
+export function parseMaxConcurrency(config: Record<string, string | undefined>): number {
+  return parsePositiveIntegerSetting(config, MAX_CONCURRENCY_CONFIG_FIELD.key, DEFAULT_MAX_CONCURRENCY);
+}
+
+/** The media plugins' required `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` setting, read by `parseRequiredUnitPricing`. */
+export const UNIT_BILLING_MODELS_CONFIG_FIELD: ConfigField = {
+  key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON',
+  label: 'Unit Pricing',
+  type: 'string',
+  required: true,
+};
+
 /**
  * Unit pricing for services that cannot be served without it (the media plugins): parsed like
  * {@link parseServiceUnitBillingModelsJson}, and every service must have a model for `protocol`.
  */
-export function parseRequiredUnitPricing(raw: string | undefined, services: readonly string[], protocol: ServiceApiProtocol): ServiceUnitBillingModelsV1 {
-  const models = parseServiceUnitBillingModelsJson(raw) ?? {};
+export function parseRequiredUnitPricing(config: Record<string, string | undefined>, services: readonly string[], protocol: ServiceApiProtocol): ServiceUnitBillingModelsV1 {
+  const models = parseServiceUnitBillingModelsJson(config[UNIT_BILLING_MODELS_CONFIG_FIELD.key]) ?? {};
   const missing = services.find(service => !models[service]?.[protocol]);
   if (missing) throw new Error(`Missing ${protocol} unit pricing for ${missing}`);
   return models;

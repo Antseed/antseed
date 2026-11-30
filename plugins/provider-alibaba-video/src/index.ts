@@ -4,10 +4,13 @@ import { nativeVideoRoute, parseJsonObject, requestService, videoDurationSeconds
 import {
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
+  MAX_CONCURRENCY_CONFIG_FIELD,
+  parseMaxConcurrency,
   parseRequiredUnitPricing,
+  UNIT_BILLING_MODELS_CONFIG_FIELD,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
-  firstVideoField,
+  videoFrames,
   parseMaxVideoDownloads,
   readVideoJson as readJson,
   retrieveVideo,
@@ -52,13 +55,14 @@ export function alibabaRequestProblem(input: Record<string, unknown>): string | 
   if (unsupported) return `${unsupported} is not supported by this seller`;
   // The buyer pays for `duration`, and Model Studio picks its own length without one.
   if (input.duration === undefined || input.duration === null) return 'duration is required: this service is paid by the second';
+  // A spelling billing can't read (such as "5.0") would be left out of the task, and Model Studio would pick its own length.
+  if (typeof videoDurationSeconds(input.duration) !== 'number') return 'duration must be a whole number of seconds';
   return null;
 }
 
 /** Model Studio's task body for an Antseed create. */
 export function alibabaTaskBody(model: string, input: Record<string, unknown>): Record<string, unknown> {
-  const firstFrame = firstVideoField(input, ['start_image_url', 'image_url']);
-  const lastFrame = firstVideoField(input, ['end_image_url']);
+  const { first: firstFrame, last: lastFrame } = videoFrames(input);
   const references = videoUrlList(input.reference_image_urls);
   const media = [
     ...(firstFrame ? [{ type: 'first_frame', url: firstFrame }] : []),
@@ -103,9 +107,9 @@ const plugin: AntseedProviderPlugin = {
     { key: 'ALIBABA_VIDEO_API_KEY', label: 'Model Studio API Key', type: 'secret', required: true },
     { key: 'ANTSEED_ALLOWED_SERVICES', label: 'Services', type: 'string[]', required: true },
     { key: 'ANTSEED_SERVICE_ALIAS_MAP_JSON', label: 'Service Aliases', type: 'string' },
-    { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Unit Pricing', type: 'string', required: true },
+    UNIT_BILLING_MODELS_CONFIG_FIELD,
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
-    { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Concurrency', type: 'number', default: 10 },
+    MAX_CONCURRENCY_CONFIG_FIELD,
     MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   ],
   createProvider(config): Provider {
@@ -115,9 +119,8 @@ const plugin: AntseedProviderPlugin = {
 
     const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
-    const serviceUnitBillingModels = parseRequiredUnitPricing(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'], services, PROTOCOL);
-    const maxConcurrency = Number(config['ANTSEED_MAX_CONCURRENCY'] ?? 10);
-    if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('ANTSEED_MAX_CONCURRENCY must be a positive integer');
+    const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
+    const maxConcurrency = parseMaxConcurrency(config);
     const maxDownloads = parseMaxVideoDownloads(config);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Bearer ${apiKey}`;
@@ -247,7 +250,9 @@ const plugin: AntseedProviderPlugin = {
             return error(request, 502, 'video_download_unavailable', 'Model Studio result has no video');
           }
           // Result URLs are signed; never send the seller key to them.
-          return new VideoFile(await fetch(output.video_url, { headers: { 'accept-encoding': 'identity' }, signal }));
+          // Model Studio's result links have been fetched following redirects; only https ones are followed.
+          // Fetched only once a download slot is free, so a busy seller never opens the file.
+          return VideoFile.at(output.video_url, signal, { followHttpsRedirects: true });
         });
       },
     };

@@ -92,6 +92,11 @@ describe('configuration', () => {
     expect(() => provider({ ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ [GPT]: 'gpt-image-2' }) })).toThrow(/Invalid Runware model/);
     expect(() => provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [GPT]: price }) })).toThrow(/Missing openai-images unit pricing/);
     expect(() => provider({ RUNWARE_IMAGE_BASE_URL: 'https://user:pw@api.runware.ai' })).toThrow(/RUNWARE_IMAGE_BASE_URL/);
+    // The seller key and buyer images go there: plain http only to this machine.
+    expect(() => provider({ RUNWARE_IMAGE_BASE_URL: 'http://runware.example' })).toThrow(/must use https/);
+    expect(() => provider({ RUNWARE_IMAGE_BASE_URL: 'http://127.0.0.1:8080' })).not.toThrow();
+    // The alias map is keyed case-blind, so services differing only by case would share one model.
+    expect(() => provider({ ANTSEED_ALLOWED_SERVICES: `${GPT},${GPT.toUpperCase()}`, ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [GPT]: price, [GPT.toUpperCase()]: price }) })).toThrow(/differ only by case/);
     expect(provider().serviceApiProtocols).toEqual({ [GPT]: ['openai-images'], [SEEDREAM]: ['openai-images'] });
   });
 
@@ -165,6 +170,21 @@ describe('runwareImageTask', () => {
     expect(() => task({ prompt: 'x', size: 'square_hd' })).toThrow(/Unsupported size/);
     expect(() => task({ prompt: 'x', n: 11 })).toThrow(/n must be an integer from 1 to 10/);
     expect(() => task({ prompt: 'x', n: 1.5 })).toThrow(/n must be an integer/);
+  });
+
+  it('sends OpenAI\'s default size to a model that needs one when the request names none', () => {
+    // Qwen-Image and FLUX.2 require width and height (here through an allOf part); OpenAI clients often leave size out.
+    const doc = schemaDocument({ width: { type: 'integer', minimum: 256, maximum: 2048 }, height: { type: 'integer', minimum: 256, maximum: 2048 } });
+    const needsSize = runwareImageSchema({ ...doc, components: { schemas: { ...doc.components.schemas, Task: { allOf: [{ required: ['width', 'height'] }], ...doc.components.schemas.Task } } } })!;
+    expect(needsSize.sizeRequired).toBe(true);
+    expect(gpt.sizeRequired).toBe(false);
+    expect(task({ prompt: 'x' }, needsSize)).toMatchObject({ width: 1024, height: 1024 });
+    expect(task({ prompt: 'x', size: 'auto' }, needsSize)).toMatchObject({ width: 1024, height: 1024 });
+    expect(task({ prompt: 'x', size: '512x768' }, needsSize)).toMatchObject({ width: 512, height: 768 });
+    // A model with its own default gets no size.
+    expect(task({ prompt: 'x' })).not.toHaveProperty('width');
+    const small = runwareImageSchema(schemaDocument({ width: { type: 'integer', maximum: 512 }, height: { type: 'integer', maximum: 512 } }))!;
+    expect(() => task({ prompt: 'x' }, { ...small, sizeRequired: true })).toThrow(/needs a size/);
   });
 
   it('refuses unknown fields, a missing prompt, and options the model has no place for', () => {

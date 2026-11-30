@@ -17,6 +17,15 @@ describe('runwareErrorReason', () => {
   });
 });
 
+describe('runwareErrorReason on a long message', () => {
+  it('cleans and caps it quickly, link or not', () => {
+    const started = performance.now();
+    expect(runwareErrorReason({ code: 'x', message: 'a'.repeat(1_000_000) })).toHaveLength(500);
+    expect(runwareErrorReason({ code: 'x', message: `${'b '.repeat(400_000)}, see https://my.runware.ai/wallet` })).toHaveLength(500);
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+});
+
 describe('runwareErrors and runwareData', () => {
   it('keep only object entries of a list', () => {
     expect(runwareErrors({ errors: [{ code: 'x' }, null, 'y'] })).toEqual([{ code: 'x' }]);
@@ -46,6 +55,16 @@ describe('readRunwareAccountStatus', () => {
 
   it('reports a rejected key as unavailable, and anything unreadable as unknown', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidApiKey' }] }, 401)));
+    expect(await readRunwareAccountStatus(API, 'Bearer k', 0)).toMatchObject({ status: 'unavailable' });
+    // A 403 alone may come from an edge in front of Runware; only Runware's own code refuses the key.
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('forbidden', { status: 403 })));
+    expect((await readRunwareAccountStatus(API, 'Bearer k', 0)).status).toBe('unknown');
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'invalidApiKey' }] }, 403)));
+    expect(await readRunwareAccountStatus(API, 'Bearer k', 0)).toMatchObject({ status: 'unavailable' });
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ errors: [{ code: 'insufficientCredits' }] }, 402)));
+    expect(await readRunwareAccountStatus(API, 'Bearer k', 0)).toMatchObject({ status: 'unavailable', outOfCredit: true });
+    // A 401 is the key refused, without waiting for a body that may never come.
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream({ start() {} }), { status: 401 })));
     expect(await readRunwareAccountStatus(API, 'Bearer k', 0)).toMatchObject({ status: 'unavailable' });
     vi.stubGlobal('fetch', vi.fn(async () => new Response('busy', { status: 503 })));
     expect((await readRunwareAccountStatus(API, 'Bearer k', 0)).status).toBe('unknown');

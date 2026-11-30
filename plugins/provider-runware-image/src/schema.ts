@@ -45,6 +45,8 @@ export interface RunwareImageSchema {
   outputFormats?: string[];
   width: Range;
   height: Range;
+  /** Whether the model needs `width` and `height` (Qwen-Image, FLUX.2): it has no size of its own. */
+  sizeRequired: boolean;
   maxResults?: number;
   maxReferenceImages?: number;
 }
@@ -75,7 +77,14 @@ function resolver(document: Node) {
     }
     return merged;
   };
-  return { resolve, properties };
+  /** The fields a node requires, with its `allOf` parts'. */
+  const required = (value: unknown): Set<string> => {
+    const node = resolve(value);
+    const names = new Set<string>(strings(node?.required) ?? []);
+    for (const part of node && Array.isArray(node.allOf) ? node.allOf : []) for (const name of required(part)) names.add(name);
+    return names;
+  };
+  return { resolve, properties, required };
 }
 
 const strings = (value: unknown): string[] | undefined =>
@@ -89,10 +98,12 @@ const range = (node: Node | undefined): Range => ({
 /** An image model's request fields from its Runware schema, or null when it has no image task. */
 export function runwareImageSchema(document: unknown): RunwareImageSchema | null {
   if (!isNode(document)) return null;
-  const { resolve, properties } = resolver(document);
+  const { resolve, properties, required } = resolver(document);
   const components = isNode(document.components) && isNode(document.components.schemas) ? document.components.schemas : undefined;
   const body = resolve(components?.RequestBody);
-  const task = properties(body?.type === 'array' ? body.items : body);
+  const taskNode = body?.type === 'array' ? body.items : body;
+  const task = properties(taskNode);
+  const requiredFields = required(taskNode);
   if (resolve(task.taskType)?.const !== undefined && resolve(task.taskType)?.const !== 'imageInference') return null;
   if (!task.positivePrompt && !task.inputs) return null;
   const settings = properties(task.settings);
@@ -108,6 +119,7 @@ export function runwareImageSchema(document: unknown): RunwareImageSchema | null
     ...(strings(task.outputFormat?.enum) ? { outputFormats: strings(task.outputFormat?.enum) } : {}),
     width: range(task.width),
     height: range(task.height),
+    sizeRequired: requiredFields.has('width') || requiredFields.has('height'),
     ...(number(task.numberResults?.maximum) !== undefined ? { maxResults: number(task.numberResults?.maximum) } : {}),
     ...(number(referenceImages?.maxItems) !== undefined ? { maxReferenceImages: number(referenceImages?.maxItems) } : {}),
   };

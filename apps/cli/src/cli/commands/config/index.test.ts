@@ -5,6 +5,7 @@ import { resolvePluginPackage } from '../../../plugins/registry.js';
 import {
   isDynamicKey,
   redactConfig,
+  removeSellerService,
   resolveConfigKeyPath,
   setConfigValue,
   setValidatedConfigValue,
@@ -182,3 +183,23 @@ test('config seller set refuses a cached-input price above the input price, but 
   const services = JSON.parse(readFileSync(path, 'utf-8')).seller.providers.inference.services;
   assert.equal(services['kimi-k2'].pricing.cachedInputUsdPerMillion, 0.01);
 });
+
+test('remove-service refuses the last service of a provider whose plugin needs its services listed, and only then', () => {
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const providers = () => ({
+    runware: { plugin: 'runware-video', services: { seedance: { upstreamModel: 'bytedance:seedance@2.5', unitBillingModels: { 'fal-video': perSecond } } } },
+    router: { plugin: 'free-model-router', services: { 'free-router': {} } },
+    openai: { plugin: 'openai', services: { chat: {}, embed: {} } },
+  });
+  const edited = providers();
+  assert.throws(() => removeSellerService(edited, 'runware', 'seedance', {}), /seedance is the last service of runware[^]*remove-provider runware[^]*providers\.runware\.services\.seedance\.enabled false/);
+  assert.deepEqual(Object.keys(edited.runware.services), ['seedance']);
+  // A plugin with its own default services goes back to them.
+  assert.match(removeSellerService(edited, 'router', 'free-router', {}).join('\n'), /router has no services left: its plugin starts with its default services/);
+  assert.deepEqual(edited.router.services, {});
+  // The seller's environment may list the services instead, as this shell's does: a warning.
+  assert.match(removeSellerService(edited, 'runware', 'seedance', { ANTSEED_ALLOWED_SERVICES: 'seedance' }).join('\n'), /runware has no services left: the seller starts it only if its own environment sets ANTSEED_ALLOWED_SERVICES/);
+  assert.deepEqual(removeSellerService(edited, 'openai', 'embed', {}), []);
+  assert.deepEqual(Object.keys(edited.openai.services), ['chat']);
+});
+

@@ -1,14 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities } from '@antseed/node';
-import { isContentFreeLogging } from '@antseed/node';
-import { nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem } from '@antseed/api-adapter';
+import { ANTSEED_STREAMING_RESPONSE_HEADER, isContentFreeLogging } from '@antseed/node';
+import { nativeVideoRoute, parseJsonObject, retrieveService } from '@antseed/api-adapter';
 import {
   buildServiceApiProtocols,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
+  serviceAliasGroups,
+  serviceAliasKey,
+  MAX_CONCURRENCY_CONFIG_FIELD,
+  isSecureUpstreamUrl,
+  parseMaxConcurrency,
+  parseMinBalanceUsd,
   parseRequiredUnitPricing,
+  UNIT_BILLING_MODELS_CONFIG_FIELD,
   MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
+  fetchVideoFile,
   parseMaxVideoDownloads,
   readRunwareAccountStatus,
   readVideoJson as readJson,
@@ -16,7 +24,6 @@ import {
   RUNWARE_DEFAULT_BASE_URL,
   runwareApiUrl,
   runwareData,
-  runwareErrorReason,
   runwareErrors,
   runwareTasks,
   VideoFile,
@@ -24,27 +31,58 @@ import {
   videoJsonResponse as json,
   videoProviderBaseUrl,
   videoProviderServices,
-  videoSubmitTimeoutMs,
 } from '@antseed/provider-core';
-import { JOB_DEADLINE_MS, jobRequestId, parseJobRequestId } from './api.js';
-import { PROTOCOL, RUNWARE_VIDEO_MODELS, runwareRequestProblem, runwareTask, supportedParameters, type RunwareVideoModel } from './translate.js';
+import {
+  keyTag,
+  CREATE_BUDGET_MS,
+  serviceTag,
+  classifyRunwareCreate,
+  classifyRunwarePoll,
+  type RunwareCreateAnswer,
+  type RunwarePoll,
+  createSubmitTimeoutMs,
+  isRunwareMediaHost,
+  isUnavailablePollStatus,
+  JOB_DEADLINE_MS,
+  jobRequestId,
+  parseJobRequestId,
+  runwareCreateStatus,
+  TASK_LOOKUP_ATTEMPTS,
+  TASK_LOOKUP_DELAY_MS,
+  TASK_LOOKUP_TIMEOUT_MS,
+} from './api.js';
+import { deliveryTracker } from './deliveries.js';
+import { failedJobStore } from './failed-jobs.js';
+import { createPriceProblem, createPricing, type CreatePricing } from './pricing.js';
+import { checkRunwareCreate, PROTOCOL, RUNWARE_VIDEO_MODELS, runwareTask, supportedParameters, type RunwareCreate, type RunwareVideoModel } from './translate.js';
 
 export { RUNWARE_DEFAULT_BASE_URL };
+/** The Runware models (AIRs) a service may map to; the CLI's registry lists the same ones (`knownModels`). */
+export const KNOWN_UPSTREAM_MODELS: readonly string[] = Object.keys(RUNWARE_VIDEO_MODELS);
 
-/** How often, how far apart and how long a create with a lost answer is looked up: Runware may still be registering the task. */
-const TASK_LOOKUP_ATTEMPTS = 3;
-const TASK_LOOKUP_DELAY_MS = 2_000;
-const TASK_LOOKUP_TIMEOUT_MS = 5_000;
 /** Connection errors from before a request reached Runware: such a create cannot have made a task. */
 const NOT_CONNECTED_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+
+/** A create this large spends most of its time uploading. */
+const LARGE_CREATE_BYTES = 1024 * 1024;
+
+/** A service this provider serves: its Runware model (AIR), how to talk to it, and its pricing as the create checks read it. */
+interface ServiceTarget {
+  service: string;
+  air: string;
+  model: RunwareVideoModel;
+  pricing: CreatePricing;
+}
+
+/** A retrieve's answer while the job's status can't be known: the buyer polls again. */
+function statusUnavailable(request: SerializedHttpRequest) {
+  return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
+}
 
 function neverReachedRunware(cause: unknown): boolean {
   const code = (cause as { cause?: { code?: unknown } } | undefined)?.cause?.code;
   return typeof code === 'string' && NOT_CONNECTED_CODES.has(code);
 }
-
-/** Codes that describe the seller's account, not the job: the job may still finish once the seller fixes them. */
-const ACCOUNT_ERROR_CODES = new Set(['insufficientCredits', 'invalidApiKey']);
 
 const plugin: AntseedProviderPlugin = {
   name: 'runware-video',
@@ -58,47 +96,52 @@ const plugin: AntseedProviderPlugin = {
     { key: 'RUNWARE_VIDEO_MIN_BALANCE_USD', label: 'Minimum Balance (USD)', type: 'number', default: 0 },
     { key: 'ANTSEED_ALLOWED_SERVICES', label: 'Services', type: 'string[]', required: true },
     { key: 'ANTSEED_SERVICE_ALIAS_MAP_JSON', label: 'Service Aliases', type: 'string' },
-    { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Unit Pricing', type: 'string', required: true },
+    UNIT_BILLING_MODELS_CONFIG_FIELD,
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
-    { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Concurrency', type: 'number', default: 10 },
+    MAX_CONCURRENCY_CONFIG_FIELD,
     MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   ],
   createProvider(config): Provider {
     const apiKey = config['RUNWARE_VIDEO_API_KEY']?.trim();
     if (!apiKey) throw new Error('RUNWARE_VIDEO_API_KEY is required');
-    const apiUrl = runwareApiUrl(videoProviderBaseUrl(config['RUNWARE_VIDEO_BASE_URL'], RUNWARE_DEFAULT_BASE_URL, 'RUNWARE_VIDEO_BASE_URL'));
+    const baseUrl = videoProviderBaseUrl(config['RUNWARE_VIDEO_BASE_URL'], RUNWARE_DEFAULT_BASE_URL, 'RUNWARE_VIDEO_BASE_URL');
+    // The seller key and buyer media go to it.
+    if (!isSecureUpstreamUrl(baseUrl)) throw new Error('RUNWARE_VIDEO_BASE_URL must use https (plain http only for localhost)');
+    const apiUrl = runwareApiUrl(baseUrl);
     const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
-    /** Each service's Runware model (AIR) and how to talk to it, checked once here. */
-    const upstreamOf = new Map<string, { air: string; model: RunwareVideoModel }>();
-    for (const service of services) {
-      const air = aliases?.[service.toLowerCase()] ?? service;
+    // The alias map is keyed case-blind, so two services that differ only by case would share one model and lose the other.
+    const [twins] = serviceAliasGroups(services);
+    if (twins) throw new Error(`Services ${twins.join(', ')} differ only by case: their Runware models would come from one alias entry`);
+    const upstreams = services.map(service => {
+      const air = aliases?.[serviceAliasKey(service)] ?? service;
       const model = Object.hasOwn(RUNWARE_VIDEO_MODELS, air) ? RUNWARE_VIDEO_MODELS[air] : undefined;
       if (!model) throw new Error(`Unsupported Runware model for ${service}: ${air} (supported: ${Object.keys(RUNWARE_VIDEO_MODELS).join(', ')})`);
-      upstreamOf.set(service, { air, model });
-    }
-    const serviceUnitBillingModels = parseRequiredUnitPricing(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'], services, PROTOCOL);
-    const maxConcurrency = Number(config['ANTSEED_MAX_CONCURRENCY'] ?? 10);
-    if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('ANTSEED_MAX_CONCURRENCY must be a positive integer');
-    const minBalanceUsd = Number(config['RUNWARE_VIDEO_MIN_BALANCE_USD'] ?? 0);
-    if (!Number.isFinite(minBalanceUsd) || minBalanceUsd < 0) throw new Error('RUNWARE_VIDEO_MIN_BALANCE_USD must be a non-negative number');
+      return { service, air, model };
+    });
+    const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
+    /** Each service's Runware model (AIR), how to talk to it, and its pricing as the create checks read it, fixed for the provider's life. */
+    const targets = new Map<string, ServiceTarget>(upstreams.map(upstream => [upstream.service, {
+      ...upstream,
+      pricing: createPricing(serviceUnitBillingModels[upstream.service]?.[PROTOCOL]?.components ?? []),
+    }]));
+    const maxConcurrency = parseMaxConcurrency(config);
+    const minBalanceUsd = parseMinBalanceUsd(config, 'RUNWARE_VIDEO_MIN_BALANCE_USD');
+    const dataDir = config['ANTSEED_DATA_DIR']?.trim() || undefined;
     const maxDownloads = parseMaxVideoDownloads(config);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Bearer ${apiKey}`;
+    /** The tag of this provider's Runware key, in each job's request ID. */
+    const submittingKey = keyTag(apiKey);
 
     const serviceCapabilities: Record<string, ServiceCapabilities> = Object.fromEntries(
-      [...upstreamOf].map(([service, { model }]) => [service, { supportedParameters: supportedParameters(model), ...configuredCapabilities?.[service], outputs: ['video'] }]),
+      [...targets].map(([service, { model }]) => [service, { supportedParameters: supportedParameters(model), ...configuredCapabilities?.[service], outputs: ['video'] }]),
     );
 
-    const target = (requested: string | undefined) => {
-      const upstream = requested ? upstreamOf.get(requested) : undefined;
-      return upstream && requested ? { service: requested, ...upstream } : undefined;
-    };
-    /** A create names its service as `model` in the body the caller parsed. */
-    const createTarget = (body: Record<string, unknown> | null) => target(typeof body?.model === 'string' && body.model ? body.model : undefined);
-    /** A retrieve names its service in the `x-antseed-service` header. */
-    const retrieveTarget = (request: SerializedHttpRequest) =>
-      target(Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'x-antseed-service')?.[1]?.trim());
+    /** A service this seller serves, with its Runware model and pricing. */
+    const targetOf = (service: string | undefined) => service ? targets.get(service) : undefined;
+    /** A create names its service as `model` in the body the caller already parsed. */
+    const createTargetOf = (body: Record<string, unknown>) => targetOf(typeof body.model === 'string' && body.model ? body.model : undefined);
 
     const call = (tasks: Record<string, unknown>[], signal: AbortSignal) => runwareTasks(apiUrl, authorization, tasks, signal);
 
@@ -106,14 +149,24 @@ const plugin: AntseedProviderPlugin = {
      * Whether Runware took a task whose create got no clear answer (a timeout, a server error, or no acknowledgement).
      * It answers a task it knows as its own `videoInference`, and one it doesn't as a `getResponse` that is `processing`.
      */
-    const runwareHasTask = async (taskUUID: string): Promise<boolean> => {
+    const runwareHasTask = async (taskUUID: string, until: number): Promise<boolean> => {
       for (let attempt = 0; attempt < TASK_LOOKUP_ATTEMPTS; attempt += 1) {
-        if (attempt > 0) await new Promise(resolve => setTimeout(resolve, TASK_LOOKUP_DELAY_MS));
+        if (attempt > 0) {
+          // A lookup past `until` would answer after the buyer stopped waiting for the job.
+          if (until - Date.now() <= TASK_LOOKUP_DELAY_MS) return false;
+          await new Promise(resolve => setTimeout(resolve, TASK_LOOKUP_DELAY_MS));
+        }
+        const left = until - Date.now();
+        if (left <= 0) return false;
         try {
-          const response = await call([{ taskType: 'getResponse', taskUUID }], AbortSignal.timeout(TASK_LOOKUP_TIMEOUT_MS));
-          const answer = await readJson(response);
+          const response = await call([{ taskType: 'getResponse', taskUUID }], AbortSignal.timeout(Math.min(TASK_LOOKUP_TIMEOUT_MS, left)));
           // A key Runware refuses answers the same every time; a rate limit, a server error or an edge's 403 may not.
-          if (response.status === 401 || runwareErrors(answer).some(entry => entry.code === 'invalidApiKey')) return false;
+          if (response.status === 401) {
+            await response.body?.cancel().catch(() => {});
+            return false;
+          }
+          const answer = await readJson(response);
+          if (runwareErrors(answer).some(entry => entry.code === 'invalidApiKey')) return false;
           if (runwareData(answer).some(entry => entry.taskUUID === taskUUID && entry.taskType === 'videoInference')) return true;
         } catch {
           // Looked up again after the delay.
@@ -122,20 +175,12 @@ const plugin: AntseedProviderPlugin = {
       return false;
     };
 
-    /**
-     * Why a create can't go upstream at the service's price, or null. Runware bills reference videos, edits
-     * and extensions on the input's seconds too, so they need a `reference_video: "true"` price.
-     */
-    const createProblem = (request: SerializedHttpRequest, service: string, model: RunwareVideoModel, body: Record<string, unknown>): ProviderRequestRefusal | null => {
-      const components = serviceUnitBillingModels?.[service]?.[PROTOCOL]?.components;
-      const unpriced = referenceVideoPriceProblem(request, service, components, undefined, body);
-      if (unpriced) return { statusCode: 400, code: 'unsupported_video_input', message: unpriced };
-      // Billing prices the resolution a create names, so a service priced by resolution needs one; the model's default has no price.
-      if (typeof body.resolution !== 'string' && components?.some(component => component.match?.resolution !== undefined)) {
-        return { statusCode: 422, code: 'invalid_video_request', message: 'resolution is required: this service is priced by resolution' };
-      }
-      const refused = runwareRequestProblem(model, body);
-      return refused ? { statusCode: 422, code: 'invalid_video_request', message: refused } : null;
+    /** A create's checked fields for its task, or why it can't go upstream at the service's price or be sent as asked. */
+    const checkCreate = (request: SerializedHttpRequest, target: ServiceTarget, body: Record<string, unknown>): { create: RunwareCreate } | { refusal: ProviderRequestRefusal } => {
+      const unpriced = createPriceProblem(target.pricing, request, target.service, body);
+      if (unpriced) return { refusal: unpriced };
+      const checked = checkRunwareCreate(target.model, body);
+      return 'problem' in checked ? { refusal: { statusCode: 422, code: 'invalid_video_request', message: checked.problem } } : checked;
     };
 
     // Run before any payment, so a refused create costs the buyer nothing.
@@ -143,8 +188,10 @@ const plugin: AntseedProviderPlugin = {
       const videoRoute = nativeVideoRoute(request);
       if (videoRoute?.action !== 'create') return null;
       const body = parseJsonObject(request.body);
-      const create = createTarget(body);
-      return body && create ? createProblem(request, create.service, create.model, body) : null;
+      const target = body ? createTargetOf(body) : undefined;
+      if (!body || !target) return null;
+      const checked = checkCreate(request, target, body);
+      return 'refusal' in checked ? checked.refusal : null;
     };
 
     let active = 0;
@@ -154,37 +201,50 @@ const plugin: AntseedProviderPlugin = {
       if (videoRoute?.action !== 'create') return error(request, 400, 'unsupported_video_request', 'Unsupported video endpoint or service');
       const body = parseJsonObject(request.body);
       if (!body) return error(request, 400, 'invalid_video_request', 'Video request must be a JSON object');
-      const create = createTarget(body);
+      const create = createTargetOf(body);
       if (!create) return error(request, 400, 'unsupported_video_request', 'Unsupported video endpoint or service');
       const { service, air, model } = create;
       // The seller checks this before payment too (checkRequest).
-      const refused = createProblem(request, service, model, body);
-      if (refused) return error(request, refused.statusCode, refused.code, refused.message);
+      const checked = checkCreate(request, create, body);
+      if ('refusal' in checked) return error(request, checked.refusal.statusCode, checked.refusal.code, checked.refusal.message);
       if (active >= maxConcurrency) return error(request, 429, 'max_concurrency', 'Max concurrency reached');
       active += 1;
       const taskUUID = randomUUID();
-      const accepted = () => json(request, 200, { model: service, request_id: jobRequestId(taskUUID, Date.now()), status: 'IN_QUEUE' });
+      const until = Date.now() + CREATE_BUDGET_MS;
+      const accepted = () => json(request, 200, { model: service, request_id: jobRequestId(taskUUID, Date.now(), service, submittingKey), status: 'IN_QUEUE' });
       try {
-        const upstream = await call([runwareTask(air, model, body, taskUUID)], AbortSignal.timeout(videoSubmitTimeoutMs(request.body.length)));
-        const answer = await readJson(upstream);
-        const rejection = runwareErrors(answer)[0];
-        if (rejection?.code === 'insufficientCredits') {
-          return error(request, 402, 'upstream_out_of_credit', 'The seller\'s upstream account is out of credit');
+        const upstream = await call([runwareTask(air, model, checked.create, taskUUID)], AbortSignal.timeout(createSubmitTimeoutMs(request.body.length)));
+        // A rate limit is passed on with its hint, so the buyer backs off; Runware took nothing, so nothing is looked up.
+        const rateLimited = () => {
+          const retryAfter = upstream.headers.get('retry-after');
+          return error(request, 429, 'upstream_rate_limited', 'Runware is limiting this seller\'s requests; try again later', retryAfter ? { 'retry-after': retryAfter } : {});
+        };
+        // A refused key is the seller's problem, not the buyer's request: a bare 401, which the seller shows the buyer as its
+        // upstream being unavailable.
+        const keyRefused = () => error(request, 401, 'upstream_auth_failed', 'Runware rejected the seller\'s API key');
+        // A rate limit or a refused key by status, as soon as it arrives: a body that never comes changes nothing.
+        const byStatus = runwareCreateStatus(upstream.status);
+        if (byStatus) await upstream.body?.cancel().catch(() => {});
+        const answer: RunwareCreateAnswer = byStatus ? { outcome: byStatus } : classifyRunwareCreate(upstream.status, await readJson(upstream), taskUUID);
+        switch (answer.outcome) {
+          case 'accepted': return accepted();
+          case 'key_refused': return keyRefused();
+          case 'out_of_credit': return error(request, 402, 'upstream_out_of_credit', 'The seller\'s upstream account is out of credit');
+          case 'rate_limited': return rateLimited();
+          case 'refused': return json(request, answer.status, { error: { code: 'runware_request_rejected', message: answer.reason } });
+          // A job Runware runs is billed to the seller, so one it may have taken is looked up and still handed to the buyer.
+          case 'unclear': if (await runwareHasTask(taskUUID, until)) return accepted(); break;
+          case 'not_taken': break;
         }
-        if (upstream.status >= 400 && upstream.status < 500 && upstream.status !== 401 && upstream.status !== 403 && upstream.status !== 429) {
-          return json(request, upstream.status, { error: { code: 'runware_request_rejected', message: runwareErrorReason(rejection) ?? `Runware answered HTTP ${upstream.status}` } });
-        }
-        if (upstream.ok && !rejection && runwareData(answer).some(entry => entry.taskUUID === taskUUID)) return accepted();
-        // A job Runware runs is billed to the seller, so one it may have taken without saying so is looked up and still
-        // handed to the buyer. A 4xx (a refusal, a refused key, a rate limit) is a clear no.
-        const unclear = upstream.status >= 500 || (upstream.ok && !rejection);
-        if (unclear && await runwareHasTask(taskUUID)) return accepted();
         return error(request, 502, 'runware_request_failed', 'Runware did not accept the request');
       } catch (cause) {
         // A timeout can't tell whether Runware got the request, so it is looked up; a connection that never opened is not.
-        if (!neverReachedRunware(cause) && await runwareHasTask(taskUUID)) return accepted();
+        if (!neverReachedRunware(cause) && await runwareHasTask(taskUUID, until)) return accepted();
         if (cause instanceof Error && cause.name === 'TimeoutError') {
-          return error(request, 504, 'upstream_upload_timeout', `Sending the request to Runware timed out (${(request.body.length / 1_000_000).toFixed(1)} MB). Send media as public https URLs or smaller files`);
+          // Only a large create is slowed by its upload; a small one timed out waiting for Runware's answer.
+          return request.body.length > LARGE_CREATE_BYTES
+            ? error(request, 504, 'upstream_upload_timeout', `Sending the request to Runware timed out (${(request.body.length / 1_000_000).toFixed(1)} MB). Send media as public https URLs or smaller files`)
+            : error(request, 504, 'upstream_timeout', 'Runware did not answer the request in time');
         }
         return error(request, 502, 'runware_request_failed', 'Could not submit the request to Runware');
       } finally {
@@ -193,6 +253,34 @@ const plugin: AntseedProviderPlugin = {
     };
 
     const streamUpstream = createVideoResponseStreamer(maxDownloads);
+    const deliveries = deliveryTracker();
+    /** Where Runware says a task stands. A status that says nothing about the job is read as soon as it arrives: its body may never come. */
+    const pollRunware = async (taskUUID: string, signal: AbortSignal): Promise<RunwarePoll> => {
+      const response = await call([{ taskType: 'getResponse', taskUUID }], signal);
+      if (isUnavailablePollStatus(response.status)) {
+        await response.body?.cancel().catch(() => {});
+        return { state: 'unavailable' };
+      }
+      return classifyRunwarePoll(response.status, await readJson(response), taskUUID);
+    };
+    const failedJobs = failedJobStore(dataDir);
+    /**
+     * Ends a job Runware reports failed, with Runware's `reason` for the buyer: FAILED, which lets the seller release the
+     * job's one-off payment channel at once, also for a job Runware no longer knows. Unless another retrieve is still
+     * delivering its video, whose charge needs that channel; then the job stays IN_PROGRESS until that retrieve is done.
+     */
+    const endJob = (request: SerializedHttpRequest, job: { service: string; taskUUID: string; acceptedAt: number; reason: string; othersDelivering: boolean }) => {
+      if (job.othersDelivering) return json(request, 200, { status: 'IN_PROGRESS' });
+      // A moderation reason can describe the buyer's prompt or media. A content-free seller keeps no request content, so
+      // neither its log nor its saved record holds the reason.
+      const contentFree = isContentFreeLogging();
+      // Unsaved, the job stays open and ends at its deadline, which needs no record.
+      if (!failedJobs.record(job.taskUUID, { acceptedAt: job.acceptedAt, reason: contentFree ? 'Runware reports the job failed' : job.reason })) {
+        return statusUnavailable(request);
+      }
+      console.warn(`[runware-video] ${job.service} job ${job.taskUUID} failed${contentFree ? '' : `: ${job.reason}`}`);
+      return json(request, 200, { status: 'FAILED', error: job.reason });
+    };
 
     return {
       name: 'runware-video',
@@ -210,60 +298,71 @@ const plugin: AntseedProviderPlugin = {
       async handleRequestStream(request, callbacks) {
         const videoRoute = nativeVideoRoute(request);
         if (videoRoute?.action !== 'retrieve') return handleRequest(request);
-        const retrieve = retrieveTarget(request);
+        const retrieve = targetOf(retrieveService(request));
         if (!retrieve || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or request_id');
         const { service } = retrieve;
         const job = parseJobRequestId(videoRoute.resourceId);
-        return retrieveVideo(request, callbacks, streamUpstream, 'Runware', async (signal) => {
-          if (!job) return error(request, 404, 'resource_not_found', 'Video job not found');
-          const { taskUUID, acceptedAt } = job;
-          // A lost task would report `processing` forever, and an upstream that keeps failing would answer nothing. From the
-          // deadline on, the job ends whatever Runware would say, success included: FAILED releases its payment channel,
-          // after which a delivery could not be paid for.
-          if (Date.now() - acceptedAt > JOB_DEADLINE_MS) {
-            console.warn(`[runware-video] ${service} job ${taskUUID} is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`);
-            return json(request, 200, { status: 'FAILED', error: `The job is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline` });
-          }
-          const response = await call([{ taskType: 'getResponse', taskUUID }], signal);
-          const body = await readJson(response);
-          const errors = runwareErrors(body);
-          // Only an error that names this task and says why can end it.
-          const failure = errors.find(entry => entry.taskUUID === taskUUID && typeof entry.code === 'string' && !ACCOUNT_ERROR_CODES.has(entry.code));
-          const rawData = body?.data;
-          // A temporary, account or unreadable answer must not end the job: FAILED releases its payment channel.
-          if (response.status === 401 || response.status === 403 || response.status === 429 || response.status >= 500
-            || (!failure && (errors.length > 0 || !Array.isArray(rawData) || rawData.some(entry => typeof entry !== 'object' || entry === null)))) {
-            return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
-          }
-          if (failure) {
-            // FAILED lets the seller release the job's one-off payment channel at once, also for a job Runware no longer knows.
-            const reason = /not.?found/i.test(String(failure.code))
-              ? 'Runware no longer has this job'
-              : runwareErrorReason(failure) ?? 'Runware reports the job failed';
-            // A moderation reason can describe the buyer's prompt or media.
-            console.warn(`[runware-video] ${service} job ${taskUUID} failed${isContentFreeLogging() ? '' : `: ${reason}`}`);
-            return json(request, 200, { status: 'FAILED', error: reason });
-          }
-          const entries = runwareData(body);
-          const result = entries.find(entry => entry.taskUUID === taskUUID);
-          // Only a well-formed answer says where the job is: no entries yet, or this task's entry with its status.
-          if (!response.ok || (entries.length > 0 && typeof result?.status !== 'string')) {
-            return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
-          }
-          if (!result || result.status === 'processing') return json(request, 200, { status: result ? 'IN_PROGRESS' : 'IN_QUEUE' });
-          if (result.status !== 'success') return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
-          if (typeof result.videoURL !== 'string' || !result.videoURL.startsWith('https://')) {
-            return error(request, 502, 'video_download_unavailable', 'Runware result has no video');
-          }
-          // Never send the seller key to the result URL.
-          const file = await fetch(result.videoURL, { headers: { 'accept-encoding': 'identity' }, signal });
-          if (file.status === 404 || file.status === 410) {
-            // A stale result link is not a gone job: the buyer polls again for a fresh one.
-            await file.body?.cancel();
-            return error(request, 502, 'video_download_unavailable', 'Runware result is not available; try again');
-          }
-          return new VideoFile(file);
-        });
+        const hold = deliveries.hold();
+        let delivered = false;
+        try {
+          const response = await retrieveVideo(request, callbacks, streamUpstream, 'Runware', async (signal) => {
+            // A job is served only under the service that accepted it: under another, a provider could ask another Runware
+            // account, or end a job its own provider is still delivering.
+            if (!job || job.serviceTag !== serviceTag(service)) return error(request, 404, 'resource_not_found', 'Video job not found');
+            const { taskUUID, acceptedAt } = job;
+            const failed = failedJobs.lookup(taskUUID);
+            if (failed && failed !== 'unreadable') return json(request, 200, { status: 'FAILED', error: failed.reason });
+            // A lost task would report `processing` forever, and an upstream that keeps failing would answer nothing. From the
+            // deadline on, the job ends whatever Runware would say, success included: FAILED releases its payment channel,
+            // after which a delivery could not be paid for. A retrieve admitted before the deadline may still be delivering
+            // the video, and its charge needs the channel, so the job stays open until that retrieve is done.
+            if (Date.now() - acceptedAt > JOB_DEADLINE_MS) {
+              // Only a delivery still in flight holds the job open.
+              if (hold.othersDelivering(taskUUID)) return json(request, 200, { status: 'IN_PROGRESS' });
+              const reason = `The job is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`;
+              // Saved where it can be, so a seller clock set back afterwards can't put the job before its deadline again
+              // once FAILED closed its channel; kept in memory where it can't. The deadline follows from the request ID
+              // itself, so it ends the job even when nothing can be saved: a broken data directory must not hold every
+              // channel open.
+              failedJobs.record(taskUUID, { acceptedAt, reason }, { keepUnsaved: true });
+              console.warn(`[runware-video] ${service} job ${taskUUID}: ${reason}`);
+              return json(request, 200, { status: 'FAILED', error: reason });
+            }
+            // Without the record of failed jobs, this one might be a job already failed, whose channel is closed: it is not
+            // polled until the record can be read again (its deadline still ends it).
+            if (failed === 'unreadable') return statusUnavailable(request);
+            hold.claim(taskUUID);
+            const poll = await pollRunware(taskUUID, signal);
+            if (poll.state === 'unavailable') return statusUnavailable(request);
+            if (poll.state === 'failed') {
+              // A task Runware doesn't know is lost only under the key that submitted it: another (a new provider's, or a new
+              // key of the same account) may just not know it, so the job stays open (its deadline still ends it). A failure
+              // Runware reports for the task is final under any key that can see it.
+              if (poll.lost && job.keyTag !== submittingKey) return statusUnavailable(request);
+              // This retrieve delivers nothing: it lets go first, so two that learn of the failure together don't each
+              // wait for the other.
+              hold.release(false);
+              return endJob(request, { service, taskUUID, acceptedAt, reason: poll.reason, othersDelivering: hold.othersDelivering(taskUUID) });
+            }
+            if (poll.state === 'queued') return json(request, 200, { status: 'IN_QUEUE' });
+            if (poll.state === 'processing') return json(request, 200, { status: 'IN_PROGRESS' });
+            const { videoURL } = poll;
+            if (!videoURL) return error(request, 502, 'video_download_unavailable', 'Runware result has no video');
+            // Fetched only once a download slot is free, so a busy seller never opens the file.
+            return new VideoFile(async () => {
+              const file = await fetchVideoFile(videoURL, signal, { allowedHost: isRunwareMediaHost });
+              if (file.status !== 404 && file.status !== 410) return { file };
+              // A stale result link is not a gone job: the buyer polls again for a fresh one.
+              await file.body?.cancel();
+              return { answer: error(request, 502, 'video_download_unavailable', 'Runware result is not available; try again') };
+            });
+          });
+          // The streamer marks a video it sent in full; any other answer delivered nothing.
+          delivered = response.headers[ANTSEED_STREAMING_RESPONSE_HEADER] === '1';
+          return response;
+        } finally {
+          hold.release(delivered);
+        }
       },
     };
   },

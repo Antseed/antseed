@@ -16,6 +16,28 @@ export function videoProviderBaseUrl(value: string | undefined, fallback: string
   return baseUrl;
 }
 
+/** Whether an upstream URL is safe to send a seller key and buyer media to: https, or plain http only to this machine. */
+export function isSecureUpstreamUrl(url: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(url);
+    return protocol === 'https:' || (protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(hostname));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether `value` is a base URL a video provider can start on (`videoProviderBaseUrl`) and safely send its key and buyer
+ * media to (`isSecureUpstreamUrl`).
+ */
+export function isSecureVideoBaseUrl(value: string): boolean {
+  try {
+    return isSecureUpstreamUrl(videoProviderBaseUrl(value, '', 'base URL'));
+  } catch {
+    return false;
+  }
+}
+
 /** A video provider's services (`ANTSEED_ALLOWED_SERVICES`): at least one, each at most `MAX_SERVICE_NAME_LENGTH` characters. */
 export function videoProviderServices(value: string | undefined): string[] {
   const services = parseCsv(value);
@@ -37,4 +59,17 @@ export function firstVideoField(input: Record<string, unknown>, fields: readonly
 /** The non-empty strings of a list field, such as reference image URLs; anything else in it is dropped. */
 export function videoUrlList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((url): url is string => typeof url === 'string' && url.length > 0) : [];
+}
+
+/** fal's names for a create's first frame, in order of precedence, and its last frame. */
+const FIRST_FRAME_FIELDS = ['start_image_url', 'image_url'] as const;
+const LAST_FRAME_FIELDS = ['end_image_url'] as const;
+/** Every field `videoFrames` reads a frame from. */
+export const VIDEO_FRAME_FIELDS: readonly string[] = [...FIRST_FRAME_FIELDS, ...LAST_FRAME_FIELDS];
+
+/** A create's first and last frame images, by fal's names. */
+export function videoFrames(input: Record<string, unknown>): { first?: string; last?: string } {
+  const first = firstVideoField(input, FIRST_FRAME_FIELDS);
+  const last = firstVideoField(input, LAST_FRAME_FIELDS);
+  return { ...(first ? { first } : {}), ...(last ? { last } : {}) };
 }

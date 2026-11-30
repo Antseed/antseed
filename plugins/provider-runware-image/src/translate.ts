@@ -21,6 +21,8 @@ const OUTPUT_FORMATS: Record<string, string> = { png: 'PNG', jpeg: 'JPG', webp: 
 /** OpenAI's own limit on `n`. */
 const MAX_IMAGES = 10;
 const SIZE = /^(\d{2,5})x(\d{2,5})$/;
+/** OpenAI's default size, sent when a model needs a size and the request names none. */
+const DEFAULT_SIZE = 1024;
 
 export interface EditImages {
   /** The images to edit, as data URLs. */
@@ -102,6 +104,13 @@ export function runwareImageTask(
     // Runware refuses both; a request priced by both would buy one of them.
     if (dimensions) throw new RequestError(400, 'Send size or resolution, not both.', 'resolution');
     task.resolution = resolution;
+  }
+  if (!dimensions && !resolution && schema?.sizeRequired) {
+    // OpenAI clients often leave the size out, and Runware refuses such a model's task without one.
+    const fits = (limits: { min?: number; max?: number }) => (limits.min ?? 0) <= DEFAULT_SIZE && DEFAULT_SIZE <= (limits.max ?? Infinity);
+    if (!fits(schema.width) || !fits(schema.height)) throw new RequestError(400, 'This model needs a size: send WIDTHxHEIGHT.', 'size');
+    task.width = DEFAULT_SIZE;
+    task.height = DEFAULT_SIZE;
   }
 
   const quality = text(fields.quality);

@@ -16,7 +16,11 @@ import {
   parseCsv,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
+  MAX_CONCURRENCY_CONFIG_FIELD,
+  parseMaxConcurrency,
+  parseMinBalanceUsd,
   parseRequiredUnitPricing,
+  UNIT_BILLING_MODELS_CONFIG_FIELD,
   readBounded,
   readFalAccount,
   readFalModelStatuses,
@@ -24,6 +28,8 @@ import {
 } from '@antseed/provider-core';
 
 export const FAL_IMAGE_DEFAULT_BASE_URL = 'https://fal.run';
+/** Kept for importers of this package: the bounded body reader now lives in provider-core. */
+export { readBounded };
 
 const PROTOCOL = 'openai-images';
 const GENERATIONS_PATH = '/v1/images/generations';
@@ -184,10 +190,10 @@ const plugin: AntseedProviderPlugin = {
     { key: 'FAL_IMAGE_API_KEY', label: 'fal API Key', type: 'secret', required: true },
     { key: 'ANTSEED_ALLOWED_SERVICES', label: 'Services', type: 'string[]', required: true },
     { key: 'ANTSEED_SERVICE_ALIAS_MAP_JSON', label: 'Service Aliases', type: 'string', description: 'JSON map of announced service → fal endpoint ID' },
-    { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Unit Pricing', type: 'string', required: true },
+    UNIT_BILLING_MODELS_CONFIG_FIELD,
     { key: 'ANTSEED_SERVICE_IMAGE_EDIT_MODEL_MAP_JSON', label: 'Edit Endpoints', type: 'string', description: 'JSON map of service → fal edit endpoint ID' },
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
-    { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Concurrency', type: 'number', default: 10 },
+    MAX_CONCURRENCY_CONFIG_FIELD,
     {
       key: 'FAL_IMAGE_MIN_BALANCE_USD',
       label: 'Minimum Balance (USD)',
@@ -214,7 +220,7 @@ const plugin: AntseedProviderPlugin = {
     const endpointOf = (service: string) => aliases?.[service.toLowerCase()] ?? service;
     const invalid = services.find(service => !isFalEndpointId(endpointOf(service)));
     if (invalid) throw new Error(`Invalid fal endpoint ID: ${endpointOf(invalid)}`);
-    const serviceUnitBillingModels = parseRequiredUnitPricing(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON'], services, PROTOCOL);
+    const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
 
     const editEndpoints = new Map<string, string>();
     const editMap = parseJsonObject(Buffer.from(config['ANTSEED_SERVICE_IMAGE_EDIT_MODEL_MAP_JSON'] ?? '{}'));
@@ -227,10 +233,8 @@ const plugin: AntseedProviderPlugin = {
       editEndpoints.set(advertised, endpoint);
     }
 
-    const maxConcurrency = Number(config['ANTSEED_MAX_CONCURRENCY'] ?? 10);
-    if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('ANTSEED_MAX_CONCURRENCY must be a positive integer');
-    const minBalanceUsd = Number(config['FAL_IMAGE_MIN_BALANCE_USD'] ?? 0);
-    if (!Number.isFinite(minBalanceUsd) || minBalanceUsd < 0) throw new Error('FAL_IMAGE_MIN_BALANCE_USD must be a non-negative number');
+    const maxConcurrency = parseMaxConcurrency(config);
+    const minBalanceUsd = parseMinBalanceUsd(config, 'FAL_IMAGE_MIN_BALANCE_USD');
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Key ${apiKey}`;
 

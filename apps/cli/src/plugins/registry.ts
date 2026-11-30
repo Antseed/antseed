@@ -1,4 +1,4 @@
-import type { ServiceApiProtocol } from '@antseed/node'
+import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/node'
 
 export interface TrustedPlugin {
   name: string
@@ -9,6 +9,16 @@ export interface TrustedPlugin {
   version?: string
   /** A provider that refuses to start unless every service has unit pricing for this protocol. */
   unitBillingProtocol?: ServiceApiProtocol
+  /**
+   * The only upstream models a provider serves (its plugin's `KNOWN_UPSTREAM_MODELS`): it refuses to start on another,
+   * so the CLI and the seller dashboard refuse to save a service mapped to one.
+   */
+  knownModels?: readonly string[]
+  /**
+   * A provider that sends its key and buyer media to its base URL, so it starts only on an https URL (plain http only to
+   * this machine) without credentials, query or fragment: the CLI and the seller dashboard refuse to save another.
+   */
+  httpsOnly?: true
 }
 
 export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
@@ -16,8 +26,9 @@ export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
   { name: 'fal-video', type: 'provider', description: 'fal.ai video models (queue API)', package: '@antseed/provider-fal-video', unitBillingProtocol: 'fal-video' },
   { name: 'fal-image', type: 'provider', description: 'fal.ai image models (OpenAI Images API)', package: '@antseed/provider-fal-image', unitBillingProtocol: 'openai-images' },
   { name: 'alibaba-video', type: 'provider', description: 'Alibaba Cloud Model Studio video models (Wan, HappyHorse)', package: '@antseed/provider-alibaba-video', unitBillingProtocol: 'fal-video' },
-  { name: 'runware-video', type: 'provider', description: 'Runware video models (Seedance, Kling)', package: '@antseed/provider-runware-video', unitBillingProtocol: 'fal-video' },
-  { name: 'runware-image', type: 'provider', description: 'Runware image models through the OpenAI Images API', package: '@antseed/provider-runware-image', unitBillingProtocol: 'openai-images' },
+  { name: 'runware-video', type: 'provider', description: 'Runware video models (Seedance, Kling)', package: '@antseed/provider-runware-video', unitBillingProtocol: 'fal-video', httpsOnly: true,
+    knownModels: ['bytedance:seedance@2.5', 'bytedance:seedance@2.0', 'bytedance:seedance@2.0-fast', 'klingai:kling-video@3-standard', 'klingai:kling-video@3-pro'] },
+  { name: 'runware-image', type: 'provider', description: 'Runware image models through the OpenAI Images API', package: '@antseed/provider-runware-image', unitBillingProtocol: 'openai-images', httpsOnly: true },
   {
     name: 'anthropic',
     type: 'provider',
@@ -101,7 +112,30 @@ export const TRUSTED_PLUGINS: TrustedPlugin[] = [
 
 /** The protocol a trusted provider's services must be unit-priced for, named by alias or npm package. */
 export function requiredUnitBillingProtocol(nameOrPackage: string): ServiceApiProtocol | undefined {
-  return TRUSTED_PLUGINS.find((plugin) => plugin.name === nameOrPackage || plugin.package === nameOrPackage)?.unitBillingProtocol
+  return trustedPlugin(nameOrPackage)?.unitBillingProtocol
+}
+
+/** The only upstream models a plugin serves, or undefined when it takes any (see `TrustedPlugin.knownModels`). */
+export function knownUpstreamModels(nameOrPackage: string): readonly string[] | undefined {
+  return trustedPlugin(nameOrPackage)?.knownModels
+}
+
+/** Whether a plugin starts only on an https base URL (see `TrustedPlugin.httpsOnly`). */
+export function requiresHttpsBaseUrl(nameOrPackage: string): boolean {
+  return trustedPlugin(nameOrPackage)?.httpsOnly === true
+}
+
+/**
+ * The name a trusted native-video provider runs under, or undefined for any other plugin. The seller keys a video offer
+ * by it and refuses to start on two providers of one name offering the same video service.
+ */
+export function videoProviderName(nameOrPackage: string): string | undefined {
+  const plugin = trustedPlugin(nameOrPackage)
+  return plugin && isNativeVideoProtocol(plugin.unitBillingProtocol) ? plugin.name : undefined
+}
+
+function trustedPlugin(nameOrPackage: string): TrustedPlugin | undefined {
+  return TRUSTED_PLUGINS.find((plugin) => plugin.name === nameOrPackage || plugin.package === nameOrPackage)
 }
 
 export function resolvePluginPackage(nameOrPackage: string): string {
