@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { VIDEO_DOWNLOAD_BUSY_CODE as NODE_BUSY_CODE } from '@antseed/node';
 import type { SerializedHttpRequest } from '@antseed/node';
-import { DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, VideoFile, createVideoResponseStreamer, fetchVideoFile, readCompleteVideoJson, readVideoJson, parseMaxVideoDownloads, VideoJsonTooLargeError, retrieveVideo, streamVideoResponse, videoDownloadSignal, videoJsonResponse } from './video-download.js';
+import { type VideoStreamer, DEFAULT_MAX_VIDEO_DOWNLOADS, VIDEO_DOWNLOAD_BUSY_CODE, VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS, VideoFile, createVideoResponseStreamer, fetchVideoFile, readCompleteVideoJson, readVideoJson, parseMaxVideoDownloads, VideoJsonTooLargeError, retrieveVideo, streamVideoResponse, videoDownloadSignal, videoJsonResponse } from './video-download.js';
 
 const request: SerializedHttpRequest = { requestId: 'r', method: 'POST', path: '/fal/v1/video/retrieve', headers: {}, body: new Uint8Array(0) };
 
@@ -53,11 +53,33 @@ describe('retrieveVideo', () => {
     const failsEarly = vi.fn(async () => { throw new Error('body errored'); });
     const early = await retrieveVideo(retrieve, callbacks(), failsEarly, 'Upstream', async () => new VideoFile(new Response('mp4')));
     expect(early.statusCode).toBe(502);
-    const failsLate: typeof streamVideoResponse = async (req, _upstream, cb) => {
+    const failsLate: VideoStreamer = async (req, _upstream, cb) => {
       cb.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'video/mp4' }, body: new Uint8Array(0) });
       throw new Error('cut off');
     };
     await expect(retrieveVideo(retrieve, callbacks(), failsLate, 'Upstream', async () => new VideoFile(new Response('mp4')))).rejects.toThrow('cut off');
+  });
+
+  it('fetches a video file only once a download slot is free, and sends what the fetch answers instead of a file', async () => {
+    const stream = createVideoResponseStreamer(1);
+    let release!: () => void;
+    const holding = new Promise<void>((resolve) => { release = resolve; });
+    // One download holds the only slot.
+    const first = retrieveVideo(retrieve, callbacks(), stream, 'Upstream', async () => new VideoFile(async () => {
+      await holding;
+      return new Response('not a video', { status: 500 });
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const fetched = vi.fn(async () => new Response('mp4'));
+    const busy = await retrieveVideo(retrieve, callbacks(), stream, 'Upstream', async () => new VideoFile(fetched));
+    expect(busy.statusCode).toBe(429);
+    expect(fetched).not.toHaveBeenCalled();
+    release();
+    await first;
+    // A fetch may answer an error to send as is.
+    const stale = await retrieveVideo(retrieve, callbacks(), stream, 'Upstream', async () => new VideoFile(async () => videoJsonResponse(retrieve, 502, { error: 'stale link' })));
+    expect(stale.statusCode).toBe(502);
+    expect(JSON.parse(Buffer.from(stale.body).toString())).toEqual({ error: 'stale link' });
   });
 
   it('streams a returned video file', async () => {

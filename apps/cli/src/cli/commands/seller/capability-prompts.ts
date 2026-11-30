@@ -24,55 +24,51 @@ export async function askUntil<T>(rl: Prompt, query: string, read: (answer: stri
 function askUntilValid<T>(
   rl: Prompt,
   query: string,
-  parse: (raw: string) => { value: T } | { error: string },
+  parse: (raw: string) => { value: T } | { problem: string },
 ): Promise<T | undefined> {
-  return askUntil<T | undefined>(rl, query, (raw) => {
-    if (!raw) return { value: undefined };
-    const parsed = parse(raw);
-    return 'error' in parsed ? { problem: parsed.error } : parsed;
-  });
+  return askUntil<T | undefined>(rl, query, (raw) => raw ? parse(raw) : { value: undefined });
 }
 
-function parseTokenCount(field: 'contextWindow' | 'maxOutputTokens'): (raw: string) => { value: number } | { error: string } {
+function parseTokenCount(field: 'contextWindow' | 'maxOutputTokens'): (raw: string) => { value: number } | { problem: string } {
   return (raw) => {
     const value = Number(raw);
     if (!Number.isSafeInteger(value) || value <= 0) {
-      return { error: 'Enter a positive integer, or press enter to skip.' };
+      return { problem: 'Enter a positive integer, or press enter to skip.' };
     }
     const candidate: ServiceCapabilities = field === 'contextWindow' ? { contextWindow: value } : { maxOutputTokens: value };
     const errors = validateServiceCapabilityFields(candidate);
-    if (errors.length > 0) return { error: errors.join('; ') };
+    if (errors.length > 0) return { problem: errors.join('; ') };
     return { value };
   };
 }
 
-function parseYesNo(raw: string): { value: boolean } | { error: string } {
+function parseYesNo(raw: string): { value: boolean } | { problem: string } {
   const normalized = raw.toLowerCase();
   if (normalized === 'y' || normalized === 'yes') return { value: true };
   if (normalized === 'n' || normalized === 'no') return { value: false };
-  return { error: 'Enter y or n, or press enter to leave unknown.' };
+  return { problem: 'Enter y or n, or press enter to leave unknown.' };
 }
 
 function splitCsv(raw: string): string[] {
   return raw.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);
 }
 
-function parseModalities(field: 'inputs' | 'outputs'): (raw: string) => { value: ServiceCapabilityModality[] } | { error: string } {
+function parseModalities(field: 'inputs' | 'outputs'): (raw: string) => { value: ServiceCapabilityModality[] } | { problem: string } {
   return (raw) => {
     const modalities = splitCsv(raw) as ServiceCapabilityModality[];
-    if (modalities.length === 0) return { error: 'Enter at least one value, or press enter to skip.' };
+    if (modalities.length === 0) return { problem: 'Enter at least one value, or press enter to skip.' };
     const candidate: ServiceCapabilities = field === 'inputs' ? { inputs: modalities } : { outputs: modalities };
     const errors = validateServiceCapabilityFields(candidate);
-    if (errors.length > 0) return { error: errors.join('; ') };
+    if (errors.length > 0) return { problem: errors.join('; ') };
     return { value: modalities };
   };
 }
 
-function parseSupportedParameters(raw: string): { value: string[] } | { error: string } {
+function parseSupportedParameters(raw: string): { value: string[] } | { problem: string } {
   const parameters = splitCsv(raw);
-  if (parameters.length === 0) return { error: 'Enter at least one value, or press enter to skip.' };
+  if (parameters.length === 0) return { problem: 'Enter at least one value, or press enter to skip.' };
   const errors = validateServiceCapabilityFields({ supportedParameters: parameters });
-  if (errors.length > 0) return { error: errors.join('; ') };
+  if (errors.length > 0) return { problem: errors.join('; ') };
   return { value: parameters };
 }
 

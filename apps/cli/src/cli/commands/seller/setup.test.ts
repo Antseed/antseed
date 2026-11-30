@@ -119,7 +119,7 @@ test('setupServiceIdProblem refuses a case-only twin only for a plugin that read
 });
 
 test('the wizard warns, without refusing, about a video service another provider of the same plugin offers', async () => {
-  const { videoOfferedBy } = await import('../../../config/validation.js');
+  const { videoOfferedBy } = await import('../../../config/seller-start.js');
   const others = {
     runware: { plugin: '@antseed/provider-runware-video', services: { seedance: {}, old: { enabled: false } } },
     fal: { plugin: 'fal-video', services: { kling: {} } },

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, UpstreamAccountStatus } from '@antseed/node';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, isContentFreeLogging } from '@antseed/node';
-import { nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter';
+import { nativeVideoRoute, parseJsonObject, retrieveService } from '@antseed/api-adapter';
 import {
   buildServiceApiProtocols,
   parseServiceAliasMap,
@@ -27,7 +27,7 @@ import {
   videoProviderServices,
 } from '@antseed/provider-core';
 import {
-  accountTag,
+  keyTag,
   CREATE_BUDGET_MS,
   serviceTag,
   classifyRunwareCreate,
@@ -122,8 +122,8 @@ const plugin: AntseedProviderPlugin = {
     const maxDownloads = parseMaxVideoDownloads(config);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Bearer ${apiKey}`;
-    /** The tag of this provider's Runware account, in each job's request ID. */
-    const account = accountTag(apiKey);
+    /** The tag of this provider's Runware key, in each job's request ID. */
+    const submittingKey = keyTag(apiKey);
 
     const serviceCapabilities: Record<string, ServiceCapabilities> = Object.fromEntries(
       [...targets].map(([service, { model }]) => [service, { supportedParameters: supportedParameters(model), ...configuredCapabilities?.[service], outputs: ['video'] }]),
@@ -208,7 +208,7 @@ const plugin: AntseedProviderPlugin = {
       active += 1;
       const taskUUID = randomUUID();
       const until = Date.now() + CREATE_BUDGET_MS;
-      const accepted = () => json(request, 200, { model: service, request_id: jobRequestId(taskUUID, Date.now(), service, account), status: 'IN_QUEUE' });
+      const accepted = () => json(request, 200, { model: service, request_id: jobRequestId(taskUUID, Date.now(), service, submittingKey), status: 'IN_QUEUE' });
       try {
         const upstream = await call([runwareTask(air, model, checked.create, taskUUID)], AbortSignal.timeout(createSubmitTimeoutMs(request.body.length)));
         // A rate limit is passed on with its hint, so the buyer backs off; Runware took nothing, so nothing is looked up.
@@ -317,8 +317,7 @@ const plugin: AntseedProviderPlugin = {
       async handleRequestStream(request, callbacks) {
         const videoRoute = nativeVideoRoute(request);
         if (videoRoute?.action !== 'retrieve') return handleRequest(request);
-        // A retrieve names its service in the `x-antseed-service` header, which `requestService` reads for one.
-        const retrieve = targetOf(requestService(request));
+        const retrieve = targetOf(retrieveService(request));
         if (!retrieve || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or request_id');
         const { service } = retrieve;
         const job = parseJobRequestId(videoRoute.resourceId);
@@ -362,22 +361,24 @@ const plugin: AntseedProviderPlugin = {
             const poll = classifyRunwarePoll(response.status, await readJson(response), taskUUID);
             if (poll.state === 'unavailable') return unavailable();
             if (poll.state === 'failed') {
-              // A task Runware doesn't know is lost only to the account that took it: another, after the seller switched
-              // providers, may just not know it, so the job stays open (its deadline still ends it). A failure Runware reports
-              // for the task is final under any key that can see it, the same account's new one included.
-              if (poll.lost && job.accountTag !== account) return unavailable();
+              // A task Runware doesn't know is lost only under the key that submitted it: another (a new provider's, or a new
+              // key of the same account) may just not know it, so the job stays open (its deadline still ends it). A failure
+              // Runware reports for the task is final under any key that can see it.
+              if (poll.lost && job.keyTag !== submittingKey) return unavailable();
               return endJob(request, { service, taskUUID, acceptedAt, reason: poll.reason, othersDelivering: hold.othersDelivering(taskUUID) });
             }
             if (poll.state === 'queued') return json(request, 200, { status: 'IN_QUEUE' });
             if (poll.state === 'processing') return json(request, 200, { status: 'IN_PROGRESS' });
-            if (!poll.videoURL) return error(request, 502, 'video_download_unavailable', 'Runware result has no video');
-            const file = await fetchVideoFile(poll.videoURL, signal, { allowedHost: isRunwareMediaHost });
-            if (file.status === 404 || file.status === 410) {
+            const { videoURL } = poll;
+            if (!videoURL) return error(request, 502, 'video_download_unavailable', 'Runware result has no video');
+            // Fetched only once a download slot is free, so a busy seller never opens the file.
+            return new VideoFile(async () => {
+              const file = await fetchVideoFile(videoURL, signal, { allowedHost: isRunwareMediaHost });
+              if (file.status !== 404 && file.status !== 410) return file;
               // A stale result link is not a gone job: the buyer polls again for a fresh one.
               await file.body?.cancel();
               return error(request, 502, 'video_download_unavailable', 'Runware result is not available; try again');
-            }
-            return new VideoFile(file);
+            });
           });
           // The streamer marks a video it sent in full; any other answer delivered nothing.
           delivered = response.headers[ANTSEED_STREAMING_RESPONSE_HEADER] === '1';

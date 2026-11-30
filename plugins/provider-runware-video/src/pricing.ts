@@ -1,6 +1,6 @@
 import type { ProviderRequestRefusal, SerializedHttpRequest, UnitBillingComponentV1 } from '@antseed/node';
-import { nativeVideoAttributes, nativeVideoFacts, referenceVideoAttributesPriceProblem } from '@antseed/api-adapter';
-import { aspectRatioOf, audioOf } from './translate.js';
+import { falVideoAudio, nativeVideoAttributes, nativeVideoFacts, referenceVideoAttributesPriceProblem } from '@antseed/api-adapter';
+import { aspectRatioOf } from './translate.js';
 
 /**
  * The options a create must name where its price depends on them: left out, the plugin or Runware picks them (the model's
@@ -10,7 +10,7 @@ import { aspectRatioOf, audioOf } from './translate.js';
 const PRICED_OPTIONS = [
   { key: 'resolution', field: 'resolution', label: 'resolution', named: (body: Record<string, unknown>) => typeof body.resolution === 'string' ? body.resolution : undefined },
   { key: 'aspect_ratio', field: 'aspect_ratio', label: 'aspect ratio', named: aspectRatioOf },
-  { key: 'audio', field: 'generate_audio', label: 'audio', named: audioOf },
+  { key: 'audio', field: 'generate_audio', label: 'audio', named: falVideoAudio },
 ] as const;
 
 /** A service's pricing as the create checks read it, worked out once from its components. */

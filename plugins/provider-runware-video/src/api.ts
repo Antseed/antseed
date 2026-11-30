@@ -43,20 +43,20 @@ const TASK_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 /**
  * The `request_id` a buyer gets for an accepted job: the Runware task UUID, when it was accepted (milliseconds,
- * base 36), the tag of the service it was accepted under and the tag of the Runware account that took it, each after a
+ * base 36), the tag of the service it was accepted under and the tag of the Runware key that submitted it, each after a
  * dash. The time travels with the job, so a lost task can be ended without the seller keeping any state; the seller only
  * lets a buyer fetch the jobs it accepted for that buyer.
  */
-export function jobRequestId(taskUUID: string, acceptedAt: number, service: string, account: string): string {
-  return `${taskUUID}-${acceptedAt.toString(36)}-${serviceTag(service)}-${account}`;
+export function jobRequestId(taskUUID: string, acceptedAt: number, service: string, key: string): string {
+  return `${taskUUID}-${acceptedAt.toString(36)}-${serviceTag(service)}-${key}`;
 }
 
 /**
- * A short tag of the Runware account a provider's key belongs to, which names neither: only that account can say a job
- * it took failed, since another (after the seller switched providers or keys) may just not know the task.
+ * A short tag of the Runware key a provider submits with, which doesn't name it: only that key can end a job as lost,
+ * since another (a new provider's, or a new key of the same account) may just not know the task.
  */
-export function accountTag(apiKey: string): string {
-  return createHash('sha256').update(`runware-account\u0000${apiKey}`).digest('hex').slice(0, 8);
+export function keyTag(apiKey: string): string {
+  return createHash('sha256').update(`runware-key\u0000${apiKey}`).digest('hex').slice(0, 8);
 }
 
 /** A short tag of the service a job was accepted under: a retrieve is served only under that service. */
@@ -64,13 +64,13 @@ export function serviceTag(service: string): string {
   return createHash('sha256').update(service).digest('hex').slice(0, 8);
 }
 
-/** The task UUID, acceptance time, service tag and account tag of a `request_id`, or null when this plugin didn't make it. */
-export function parseJobRequestId(requestId: string): { taskUUID: string; acceptedAt: number; serviceTag: string; accountTag: string } | null {
+/** The task UUID, acceptance time, service tag and key tag of a `request_id`, or null when this plugin didn't make it. */
+export function parseJobRequestId(requestId: string): { taskUUID: string; acceptedAt: number; serviceTag: string; keyTag: string } | null {
   const taskUUID = requestId.slice(0, 36);
   const rest = /^-([0-9a-z]{1,11})-([0-9a-f]{8})-([0-9a-f]{8})$/.exec(requestId.slice(36));
   if (!TASK_UUID.test(taskUUID) || !rest) return null;
   const acceptedAt = parseInt(rest[1]!, 36);
-  return Number.isSafeInteger(acceptedAt) ? { taskUUID, acceptedAt, serviceTag: rest[2]!, accountTag: rest[3]! } : null;
+  return Number.isSafeInteger(acceptedAt) ? { taskUUID, acceptedAt, serviceTag: rest[2]!, keyTag: rest[3]! } : null;
 }
 
 /** Codes that describe the seller's account, not the job: the job may still finish once the seller fixes them. */

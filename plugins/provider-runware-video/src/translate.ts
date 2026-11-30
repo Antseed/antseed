@@ -198,8 +198,6 @@ function sizeOf(model: RunwareVideoModel, resolution: string, aspectRatio: strin
   return sizes && Object.hasOwn(sizes, ratio) ? sizes[ratio] : undefined;
 }
 
-/** The create's audio choice, read as billing reads it. */
-export const audioOf = falVideoAudio;
 
 function taskOf(input: Record<string, unknown>): string {
   return typeof input.task === 'string' ? input.task : 'reference';
@@ -252,7 +250,7 @@ function readCreate(model: RunwareVideoModel, input: Record<string, unknown>): R
     references: seedanceReferences(input),
     elements: klingElements(input),
     sourceTask: sourceVideoTask(input),
-    audio: audioOf(input),
+    audio: falVideoAudio(input),
     shots: Array.isArray(input.multi_prompt)
       ? (input.multi_prompt as KlingShot[]).map(shot => ({ prompt: shot?.prompt, duration: durationSeconds(shot?.duration) }))
       : [],

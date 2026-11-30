@@ -1,18 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { accountTag, classifyRunwareCreate, classifyRunwarePoll, isUnavailablePollStatus, jobRequestId, parseJobRequestId, runwareErrorReason, serviceTag } from './api.js';
+import { keyTag, classifyRunwareCreate, classifyRunwarePoll, isUnavailablePollStatus, jobRequestId, parseJobRequestId, runwareErrorReason, serviceTag } from './api.js';
 
 const TASK = '0b8f9c3e-6a52-4c1f-9d55-2f0f6c1b7a10';
 
 describe('job request IDs', () => {
-  it('carry the task UUID, the time the job was accepted, and tags of its service and Runware account', () => {
-    const account = accountTag('seller-secret');
-    const id = jobRequestId(TASK, 1_795_000_000_000, 'bytedance/seedance-2.5/text-to-video', account);
+  it('carry the task UUID, the time the job was accepted, and tags of its service and the Runware key that submitted it', () => {
+    const key = keyTag('seller-secret');
+    const id = jobRequestId(TASK, 1_795_000_000_000, 'bytedance/seedance-2.5/text-to-video', key);
     expect(id).toMatch(/^[A-Za-z0-9-]{1,128}$/);
-    expect(parseJobRequestId(id)).toEqual({ taskUUID: TASK, acceptedAt: 1_795_000_000_000, serviceTag: serviceTag('bytedance/seedance-2.5/text-to-video'), accountTag: account });
+    expect(parseJobRequestId(id)).toEqual({ taskUUID: TASK, acceptedAt: 1_795_000_000_000, serviceTag: serviceTag('bytedance/seedance-2.5/text-to-video'), keyTag: key });
     expect(serviceTag('a')).not.toBe(serviceTag('b'));
-    // The tag names neither the key nor the account.
-    expect(account).toMatch(/^[0-9a-f]{8}$/);
-    expect(accountTag('other-key')).not.toBe(account);
+    // The tag doesn't name the key.
+    expect(key).toMatch(/^[0-9a-f]{8}$/);
+    expect(keyTag('other-key')).not.toBe(key);
   });
 
   it.each([TASK, `${TASK}-`, `${TASK}-ZZ`, `${TASK}-!`, `${TASK}-abc`, `${TASK}-abc-xyz12345`, `${TASK}-abc-0123abcd`, `${TASK}-abc-0123abcd-xyz12345`, 'x'.repeat(40), `not-a-uuid-at-all-0000000000000000000-abc`])('refuse %s', (id) => {

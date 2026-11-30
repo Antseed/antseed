@@ -1,3 +1,5 @@
+import { statSync } from 'node:fs';
+import { join } from 'node:path';
 import { readJsonRecordStrict, writeJsonFileAtomic } from '@antseed/provider-core';
 import { JOB_DEADLINE_MS } from './api.js';
 
@@ -33,13 +35,25 @@ export interface FailedJobStore {
 
 export function failedJobStore(dataDir: string | undefined): FailedJobStore {
   let unreadableWarned = false;
+  /** The saved file as it was when last read (time, size, inode): another provider's save changes it. */
+  let readVersion: string | undefined;
+  const fileVersion = (): string => {
+    try {
+      const { mtimeMs, size, ino } = statSync(join(dataDir!, FAILED_JOBS_FILE));
+      return `${mtimeMs}:${size}:${ino}`;
+    } catch {
+      return 'none';
+    }
+  };
   /** The saved failures, or null while the file can't be read (read again at the next lookup). */
   const load = (): Map<string, FailedJob> | null => {
     if (!dataDir) return new Map();
+    const version = fileVersion();
     try {
       const stored = readJsonRecordStrict(dataDir, FAILED_JOBS_FILE);
       const jobs = current(stored);
       unreadableWarned = false;
+      readVersion = version;
       if (Object.keys(stored).length > jobs.size) save(jobs);
       return jobs;
     } catch (err) {
@@ -67,7 +81,9 @@ export function failedJobStore(dataDir: string | undefined): FailedJobStore {
     lookup(taskUUID) {
       const remembered = unsaved.get(taskUUID);
       if (remembered) return remembered;
-      jobs ??= load();
+      // Read again once another provider sharing the file saved to it; a copy already read is kept if it can't be.
+      if (!jobs) jobs = load();
+      else if (dataDir && fileVersion() !== readVersion) jobs = load() ?? jobs;
       return jobs ? jobs.get(taskUUID) : 'unreadable';
     },
     record(taskUUID, job, options) {

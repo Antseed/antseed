@@ -85,10 +85,7 @@ export function nativeVideoDelivered(response: SerializedHttpResponse, requested
 
 export function requestService(request: SerializedHttpRequest): string | undefined {
   const route = nativeVideoRoute(request);
-  if (route?.action === 'retrieve') {
-    const header = Object.entries(request.headers).find(([key]) => key.toLowerCase() === 'x-antseed-service')?.[1];
-    return header?.trim() || undefined;
-  }
+  if (route?.action === 'retrieve') return retrieveService(request);
   const body = extractRequestBodyFields(request.headers, request.body);
   if (route) {
     return typeof body?.model === 'string' && body.model.length > 0 ? body.model : undefined;
@@ -96,6 +93,12 @@ export function requestService(request: SerializedHttpRequest): string | undefin
   const service = body?.service ?? body?.model;
   if (typeof service === 'string' && service.trim()) return service.trim();
   return undefined;
+}
+
+/** The service a native video retrieve names, in its `x-antseed-service` header (its body names only the job). */
+export function retrieveService(request: SerializedHttpRequest): string | undefined {
+  const header = Object.entries(request.headers).find(([key]) => key.toLowerCase() === 'x-antseed-service')?.[1];
+  return header?.trim() || undefined;
 }
 
 export interface NativeVideoFacts {

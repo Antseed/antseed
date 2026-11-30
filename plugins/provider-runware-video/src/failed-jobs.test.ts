@@ -30,6 +30,17 @@ describe('failedJobStore', () => {
     expect(failedJobStore(dir).lookup('unknown')).toBeUndefined();
   });
 
+  it('sees a failure another running provider saved after it read the file', () => {
+    const one = failedJobStore(dir);
+    const other = failedJobStore(dir);
+    expect(other.lookup(A)).toBeUndefined();
+    expect(one.record(A, { acceptedAt: Date.now(), reason: 'refused' })).toBe(true);
+    expect(other.lookup(A)).toMatchObject({ reason: 'refused' });
+    // A copy already read is kept while the file can't be read.
+    writeFileSync(join(dir, FAILED_JOBS_FILE), '{not json');
+    expect(other.lookup(A)).toMatchObject({ reason: 'refused' });
+  });
+
   it('keeps a failure a day past its deadline, then removes it when the file is read', () => {
     writeFileSync(join(dir, FAILED_JOBS_FILE), JSON.stringify({
       [A]: { acceptedAt: Date.now() - JOB_DEADLINE_MS - 1, reason: 'past its deadline' },

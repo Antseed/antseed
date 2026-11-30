@@ -598,7 +598,9 @@ const plugin: AntseedProviderPlugin = {
           }
           // fal media URLs are public; never send the seller key to them.
           // fal's result links have been fetched following redirects; only https ones are followed.
-          return new VideoFile(await fetchVideoFile(video.url, signal, { followHttpsRedirects: true }));
+          // Fetched only once a download slot is free, so a busy seller never opens the file.
+          const videoURL = video.url;
+          return new VideoFile(() => fetchVideoFile(videoURL, signal, { followHttpsRedirects: true }));
         });
       },
     };

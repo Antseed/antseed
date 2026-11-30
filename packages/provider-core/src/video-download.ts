@@ -208,17 +208,36 @@ export function parseMaxVideoDownloads(config: Record<string, string | undefined
   return parsePositiveIntegerSetting(config, MAX_VIDEO_DOWNLOADS_CONFIG_FIELD.key, DEFAULT_MAX_VIDEO_DOWNLOADS);
 }
 
-/** {@link streamVideoResponse} limited to `maxDownloads` at a time; call once per provider instance. */
-export function createVideoResponseStreamer(maxDownloads: number): typeof streamVideoResponse {
+/**
+ * A finished video: the result file's upstream response, or how to fetch it once a download slot is free, which may
+ * answer an error to send instead (a stale link, say).
+ */
+export type VideoSource = Response | (() => Promise<Response | SerializedHttpResponse>);
+
+/** Streams a {@link VideoSource} to the buyer, as {@link createVideoResponseStreamer} makes one. */
+export type VideoStreamer = (
+  request: SerializedHttpRequest,
+  source: VideoSource,
+  callbacks: ProviderStreamCallbacks,
+  download: { signal: AbortSignal; progress: () => void },
+) => Promise<SerializedHttpResponse>;
+
+/**
+ * {@link streamVideoResponse} limited to `maxDownloads` at a time; call once per provider instance. A file still to be
+ * fetched is fetched only once it has a slot, so a busy seller never opens it.
+ */
+export function createVideoResponseStreamer(maxDownloads: number): VideoStreamer {
   let activeDownloads = 0;
-  return async (request, upstream, callbacks, download) => {
+  return async (request, source, callbacks, download) => {
     if (activeDownloads >= maxDownloads) {
-      await upstream.body?.cancel();
+      if (source instanceof Response) await source.body?.cancel();
       return videoDownloadError(request, 429, VIDEO_DOWNLOAD_BUSY_CODE, 'Too many concurrent video downloads; retry shortly',
         { 'retry-after': String(VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS) });
     }
     activeDownloads += 1;
     try {
+      const upstream = source instanceof Response ? source : await source();
+      if (!(upstream instanceof Response)) return upstream;
       return await streamVideoResponse(request, upstream, callbacks, download);
     } finally {
       activeDownloads -= 1;
@@ -227,11 +246,11 @@ export function createVideoResponseStreamer(maxDownloads: number): typeof stream
 }
 
 /**
- * A finished video to stream to the buyer: the result file's upstream response. Return it from a
- * {@link retrieveVideo} poll; any other answer (a status, an error) is sent as is.
+ * A finished video to stream to the buyer (see {@link VideoSource}). Return it from a {@link retrieveVideo} poll; any
+ * other answer (a status, an error) is sent as is.
  */
 export class VideoFile {
-  constructor(readonly response: Response) {}
+  constructor(readonly source: VideoSource) {}
 }
 
 /**
@@ -243,7 +262,7 @@ export class VideoFile {
 export async function retrieveVideo(
   request: SerializedHttpRequest,
   callbacks: ProviderStreamCallbacks,
-  stream: typeof streamVideoResponse,
+  stream: VideoStreamer,
   upstreamName: string,
   poll: (signal: AbortSignal) => Promise<SerializedHttpResponse | VideoFile>,
 ): Promise<SerializedHttpResponse> {
@@ -264,7 +283,7 @@ export async function retrieveVideo(
   try {
     const answer = await poll(download.signal);
     if (!(answer instanceof VideoFile)) return answer;
-    return await stream(request, answer.response, tracked, download);
+    return await stream(request, answer.source, tracked, download);
   } catch (cause) {
     if (started) throw cause;
     return videoDownloadError(request, download.signal.aborted ? 504 : 502, 'video_download_failed', `Could not retrieve video from ${upstreamName}`);

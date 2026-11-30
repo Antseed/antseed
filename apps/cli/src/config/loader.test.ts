@@ -1455,7 +1455,8 @@ test('sellerCachedPriceProblems names each price buyers would skip, and an edit 
 });
 
 test('an edit is refused when it maps a service to an upstream model its plugin refuses at start', async () => {
-  const { assertNoNewSellerServiceProblems, sellerStartProblems } = await import('./validation.js');
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const { sellerStartProblems } = await import('./seller-start.js');
   const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
   const pricing = { unitBillingModels: { 'fal-video': perSecond } };
   const providers: Record<string, SellerProviderConfig> = {
@@ -1483,7 +1484,8 @@ test('an edit is refused when it maps a service to an upstream model its plugin 
 });
 
 test('the model check reads the alias map the seller starts with: the config\'s replaces the environment\'s', async () => {
-  const { assertNoNewSellerServiceProblems, sellerStartProblems } = await import('./validation.js');
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const { sellerStartProblems } = await import('./seller-start.js');
   const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
   // Seedance's Runware model comes from the seller's environment alone.
   const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: { seedance: { unitBillingModels: { 'fal-video': perSecond } } } } };
@@ -1511,7 +1513,7 @@ test('the model check reads the alias map the seller starts with: the config\'s 
 });
 
 test('an edit that makes a provider read a malformed environment alias map is a problem, named without the value', async () => {
-  const { startProblemsAdded } = await import('./validation.js');
+  const { startProblemsAdded } = await import('./seller-start.js');
   const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
   // The inline alias masks the environment's map; turning its service off exposes it.
   const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: {

@@ -252,7 +252,9 @@ const plugin: AntseedProviderPlugin = {
           }
           // Result URLs are signed; never send the seller key to them.
           // Model Studio's result links have been fetched following redirects; only https ones are followed.
-          return new VideoFile(await fetchVideoFile(output.video_url, signal, { followHttpsRedirects: true }));
+          // Fetched only once a download slot is free, so a busy seller never opens the file.
+          const videoURL = output.video_url;
+          return new VideoFile(() => fetchVideoFile(videoURL, signal, { followHttpsRedirects: true }));
         });
       },
     };
