@@ -297,28 +297,6 @@ function looksLikeCursorEnvironment(text: string): boolean {
     && normalized.includes(' shell:')
 }
 
-/** True for a `snippet` an older version stored from Cursor's environment
-    preamble; the store uses it to re-attribute those legacy rows on load. */
-export function isCursorEnvironmentSnippet(text: string): boolean {
-  return looksLikeCursorEnvironment(text)
-}
-
-const LEGACY_SNIPPET_MAX_CHARS = 80
-
-/** A `snippet` an older version stored, in the form that version gave it on
-    load: '' for a title instruction, Cursor's environment preamble, a
-    recommended-plugins list or an instruction doc, otherwise the text cut to
-    the old length with its tags stripped (what a wrapper such as
-    `<system-reminder>` encloses stays). The store compares legacy Droid rows
-    by it on load; nothing keeps the result. */
-export function normalizeLegacySnippet(text: string): string {
-  if (!text || looksLikeTitleRequest(text) || isDiscardedConversationContext(text)) return ''
-  const stripped = stripMarkup(text)
-  if (INSTRUCTION_DOC_PATTERN.test(stripped)) return ''
-  if (stripped.length <= LEGACY_SNIPPET_MAX_CHARS) return stripped
-  return `${stripped.slice(0, LEGACY_SNIPPET_MAX_CHARS - 1).trimEnd()}…`
-}
-
 function normalizeConversationText(text: string): string {
   if (isDiscardedConversationContext(text)) return ''
   const cursorQuery = /<user_query(?:\s[^>]*)?>([\s\S]*?)<\/user_query>/i.exec(text)?.[1]

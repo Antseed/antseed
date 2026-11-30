@@ -147,7 +147,7 @@ import {
   withUpstreamSessionHeader,
   type ConversationIdentity,
 } from './conversation-identity.js'
-import { ConversationStore, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
+import { ConversationStore, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag } from './spend-attribution.js'
@@ -177,7 +177,6 @@ import { ChainReadCache } from './chain-read-cache.js'
 import { isClientCredentialHeader } from './credential-headers.js'
 import { nonLocalRequestReason } from './local-request-guard.js'
 import { loadConfig } from '../config/loader.js'
-import { processExists } from '../process-exists.js'
 import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../config/defaults.js'
 import { InvalidRouterOptionsError, ModelRoutingClient, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
 import {
@@ -1456,8 +1455,6 @@ export class BuyerProxy {
   private readonly _routingModels = new RoutingModelsCache()
   private readonly _modelRoutingClient: ModelRoutingClientApi
   private _conversations!: ConversationStore
-  /** The cleanup of what older versions left beside the conversation store, started by start(). */
-  private _conversationCleanup: Promise<void> = Promise.resolve()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -1597,7 +1594,7 @@ export class BuyerProxy {
       onLog: (message) => console.warn(`[proxy] ${message}`),
     })
     this._configPath = config.configPath ?? null
-    this._conversations = new ConversationStore(config.dataDir)
+    this._conversations = new ConversationStore()
     this._pinnedPeer = config.pinnedPeerId?.toLowerCase() ?? null
     this._routingPreferences = config.routingPreferences
       ? {
@@ -2580,13 +2577,9 @@ export class BuyerProxy {
       await new Promise<void>((resolve) => this._server.close(() => resolve()))
       throw error
     }
-    // Not before this buyer is the one running: one that finds the port taken
-    // leaves the data dir to the buyer already on it. The buyer it replaces is
-    // read before this one names itself in buyer.state.json.
-    const replaced = await this._otherBuyerOnDataDir()
-    this._conversationCleanup = this._conversations.cleanUpAfterOlderVersions(async () => (
-      replaced !== null && processExists(replaced) ? replaced : this._otherBuyerOnDataDir()
-    ))
+    // Once this buyer is the one running: one that finds the port taken leaves
+    // the data dir to the buyer already on it.
+    await removeLegacyConversationFiles(this._stateDir)
     this._startBackgroundRefresh()
     this._startSuspendHeartbeat()
     // Trigger initial discovery immediately so the desktop can show services
@@ -2680,12 +2673,10 @@ export class BuyerProxy {
         resolve()
       })
     })
-    // Requests that finished while draining changed seller health and their
-    // chats: write those last, so the next buyer starts from them.
+    // Requests that finished while draining changed seller health: write it
+    // last, so the next buyer starts from it.
     this._peerStatePersistClosed = true
     await this._flushPeerState().catch(() => {})
-    await this._conversations.close()
-    await this._conversationCleanup
     this._spendAttribution.close()
   }
 
@@ -2883,17 +2874,6 @@ export class BuyerProxy {
     }))
     this._stateWriteChain = write.catch(() => {})
     return write
-  }
-
-  /**
-   * The pid of another buyer that buyer.state.json names and that is still
-   * running, or null. Whether it says connected or stopped: a stopping buyer
-   * saves its conversations last, after it has stopped listening.
-   */
-  private async _otherBuyerOnDataDir(): Promise<number | null> {
-    const state = await readJsonStateFileKeys(this._stateFile, ['pid']).catch(() => null)
-    const pid = state?.pid
-    return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 && pid !== process.pid && processExists(pid) ? pid : null
   }
 
   private async _writeStateFile(state: 'connected' | 'stopped'): Promise<void> {
