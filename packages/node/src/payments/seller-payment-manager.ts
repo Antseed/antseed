@@ -3261,8 +3261,7 @@ export class SellerPaymentManager {
     try {
       buyerAuth = await this._verifyBuyerCloseAuth(session, payload);
     } catch (err) {
-      debugWarn(`[SellerPayment] Could not verify close authorization: ${formatRpcErrorForLog(err)}`);
-      return reject('invalid_auth', 'could not verify close authorization');
+      return reject('invalid_auth', err instanceof Error ? err.message : String(err));
     }
     if (buyerAuth) {
       // An auth above the deposit cannot be settled: close() would revert and
@@ -3382,7 +3381,8 @@ export class SellerPaymentManager {
 
   /**
    * Verify a SpendingAuth attached to a CloseChannelRequest. Returns null when
-   * the buyer attached nothing.
+   * the buyer attached nothing; throws with a caller-safe message when the
+   * attached auth does not check out.
    */
   private async _verifyBuyerCloseAuth(
     session: StoredChannel,
@@ -3408,8 +3408,12 @@ export class SellerPaymentManager {
       throw new Error('metadataHash does not match metadata');
     }
 
-    const { channels } = await this._resolvedAddresses!;
-    const channelsDomain = makeChannelsDomain(this._config.chainId, channels);
+    const addresses = await this._resolvedAddresses?.catch((err: unknown) => {
+      debugWarn(`[SellerPayment] Could not resolve contract addresses for close authorization: ${formatRpcErrorForLog(err)}`);
+      return null;
+    });
+    if (!addresses) throw new Error('could not resolve contract addresses');
+    const channelsDomain = makeChannelsDomain(this._config.chainId, addresses.channels);
     const recovered = verifyTypedData(
       channelsDomain,
       SPENDING_AUTH_TYPES,
