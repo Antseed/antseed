@@ -1,0 +1,299 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Provider, SerializedHttpRequest } from '@antseed/node';
+import plugin, { RUNWARE_DEFAULT_BASE_URL } from './index.js';
+import { RUNWARE_MODEL_INDEX_URL, runwareImageSchema, runwareModelEntries, type RunwareImageSchema } from './schema.js';
+import { runwareImageTask, supportedParameters } from './translate.js';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+const GPT = 'gpt-image-2';
+const SEEDREAM = 'seedream-5-pro';
+const AIRS: Record<string, string> = { [GPT]: 'openai:gpt-image@2', [SEEDREAM]: 'bytedance:seedream@5.0-pro' };
+const API = `${RUNWARE_DEFAULT_BASE_URL}/v1`;
+const price = { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.1 }] } };
+const config = (overrides: Record<string, string> = {}) => ({
+  RUNWARE_IMAGE_API_KEY: 'seller-secret',
+  ANTSEED_ALLOWED_SERVICES: `${GPT},${SEEDREAM}`,
+  ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify(AIRS),
+  ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [GPT]: price, [SEEDREAM]: price }),
+  ...overrides,
+});
+const provider = (overrides: Record<string, string> = {}): Provider => plugin.createProvider(config(overrides));
+
+/** A minimal OpenAPI document in the shape Runware publishes for each model. */
+const schemaDocument = (task: Record<string, unknown>) => ({
+  openapi: '3.1.0',
+  components: { schemas: {
+    RequestBody: { type: 'array', items: { $ref: '#/components/schemas/Task' } },
+    Task: { type: 'object', properties: { taskType: { type: 'string' }, positivePrompt: { type: 'string' }, numberResults: { type: 'integer', minimum: 1, maximum: 20 }, outputFormat: { type: 'string', enum: ['JPG', 'PNG', 'WEBP'] }, ...task } },
+  } },
+});
+const GPT_SCHEMA = schemaDocument({
+  width: { type: 'integer', minimum: 16, maximum: 3840 },
+  height: { type: 'integer', minimum: 16, maximum: 3840 },
+  settings: { type: 'object', properties: { quality: { type: 'string', enum: ['auto', 'high', 'medium', 'low'] }, background: { type: 'string', enum: ['auto', 'opaque'] }, moderation: { type: 'string' } } },
+  inputs: { type: 'object', properties: { referenceImages: { type: 'array', maxItems: 16 }, maskImage: { type: 'string' } } },
+});
+const SEEDREAM_SCHEMA = schemaDocument({
+  width: { type: 'integer', minimum: 256, maximum: 16383 },
+  height: { type: 'integer', minimum: 256, maximum: 16383 },
+  resolution: { type: 'string', enum: ['1K', '2K'] },
+  inputs: { type: 'object', properties: { referenceImages: { type: 'array', maxItems: 10 } } },
+});
+const INDEX = [
+  { id: 'openai-gpt-image-2', air: AIRS[GPT], status: 'deprecated', schema: 'https://runware.ai/docs/models/openai-gpt-image-2/schema.json' },
+  { id: 'bytedance-seedream-5-0-pro', air: AIRS[SEEDREAM], status: 'live', schema: 'https://runware.ai/docs/models/bytedance-seedream-5-0-pro/schema.json' },
+];
+const gpt = runwareImageSchema(GPT_SCHEMA)!;
+const seedream = runwareImageSchema(SEEDREAM_SCHEMA)!;
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+/** Runware's docs and task API: images are echoed back for the task UUID sent. */
+const runwareApi = (answer?: (task: Record<string, unknown>) => Response) => vi.fn(async (url: string, init?: RequestInit) => {
+  if (url === RUNWARE_MODEL_INDEX_URL) return json(INDEX);
+  if (url.endsWith('openai-gpt-image-2/schema.json')) return json(GPT_SCHEMA);
+  if (url.endsWith('bytedance-seedream-5-0-pro/schema.json')) return json(SEEDREAM_SCHEMA);
+  const [task] = JSON.parse(init!.body as string) as Record<string, unknown>[];
+  if (answer) return answer(task!);
+  const results = Array.from({ length: Number(task!.numberResults ?? 1) }, (_, index) => ({
+    taskType: 'imageInference', taskUUID: task!.taskUUID, imageUUID: `i${index}`,
+    ...(task!.outputType === 'URL' ? { imageURL: `https://im.runware.ai/image/${index}.png` } : { imageBase64Data: Buffer.from(`png-${index}`).toString('base64') }),
+  }));
+  return json({ data: results });
+});
+const sentTask = (fetchMock: ReturnType<typeof runwareApi>) => {
+  const call = fetchMock.mock.calls.find(([url]) => url === API);
+  return JSON.parse(call![1]!.body as string)[0] as Record<string, unknown>;
+};
+const generation = (body: object, headers: Record<string, string> = {}): SerializedHttpRequest => ({
+  requestId: 'r', method: 'POST', path: '/v1/images/generations', headers: { 'content-type': 'application/json', ...headers }, body: Buffer.from(JSON.stringify(body)),
+});
+const edit = (fields: Record<string, string>, files: Array<[string, string]>): SerializedHttpRequest => {
+  const boundary = 'b0undary';
+  const parts = [
+    ...Object.entries(fields).map(([name, value]) => `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`),
+    ...files.map(([name, value]) => `--${boundary}\r\nContent-Disposition: form-data; name="${name}"; filename="${name}.png"\r\nContent-Type: image/png\r\n\r\n${value}\r\n`),
+  ];
+  return { requestId: 'r', method: 'POST', path: '/v1/images/edits', headers: { 'content-type': `multipart/form-data; boundary=${boundary}` }, body: Buffer.from(`${parts.join('')}--${boundary}--\r\n`) };
+};
+const parse = (response: { body: Uint8Array }) => JSON.parse(Buffer.from(response.body).toString());
+const ready = async (overrides: Record<string, string> = {}) => {
+  const p = provider(overrides);
+  await p.init!();
+  return p;
+};
+
+describe('configuration', () => {
+  it('needs a key, valid Runware models and unit pricing for every service', () => {
+    expect(() => provider({ RUNWARE_IMAGE_API_KEY: '' })).toThrow(/RUNWARE_IMAGE_API_KEY/);
+    expect(() => provider({ ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ [GPT]: 'gpt-image-2' }) })).toThrow(/Invalid Runware model/);
+    expect(() => provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [GPT]: price }) })).toThrow(/Missing openai-images unit pricing/);
+    expect(() => provider({ RUNWARE_IMAGE_BASE_URL: 'https://user:pw@api.runware.ai' })).toThrow(/RUNWARE_IMAGE_BASE_URL/);
+    expect(provider().serviceApiProtocols).toEqual({ [GPT]: ['openai-images'], [SEEDREAM]: ['openai-images'] });
+  });
+
+  it('announces the OpenAI fields each model takes, from its Runware schema', async () => {
+    vi.stubGlobal('fetch', runwareApi());
+    const p = await ready();
+    expect(p.serviceCapabilities?.[GPT]).toMatchObject({ inputs: ['text', 'image'], outputs: ['image'] });
+    expect(p.serviceCapabilities?.[GPT]?.supportedParameters).toEqual(expect.arrayContaining(['quality', 'mask', 'image', 'background']));
+    expect(p.serviceCapabilities?.[SEEDREAM]?.supportedParameters).toEqual(expect.arrayContaining(['resolution', 'image']));
+    expect(p.serviceCapabilities?.[SEEDREAM]?.supportedParameters).not.toContain('quality');
+  });
+
+  it('runs without a schema it could not read, leaving the checks to Runware', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('down', { status: 503 })));
+    const p = await ready();
+    expect(p.serviceCapabilities?.[GPT]?.supportedParameters).toBeUndefined();
+    expect(p.serviceCapabilities?.[GPT]?.inputs).toEqual(['text', 'image']);
+  });
+
+  it('reads Runware\'s docs without the seller key, which goes only to its task API', async () => {
+    const fetchMock = runwareApi();
+    vi.stubGlobal('fetch', fetchMock);
+    await (await ready()).handleRequest(generation({ model: GPT, prompt: 'x', size: '1024x1024' }));
+    for (const [url, init] of fetchMock.mock.calls) {
+      if (url === API) expect((init as RequestInit).headers).toMatchObject({ authorization: 'Bearer seller-secret' });
+      else expect(JSON.stringify((init as RequestInit | undefined)?.headers ?? {})).not.toContain('seller-secret');
+    }
+  });
+});
+
+describe('schema', () => {
+  it('reads fields, settings, inputs and their limits, through $refs', () => {
+    expect([...gpt.settings]).toEqual(['quality', 'background', 'moderation']);
+    expect(gpt.qualities).toEqual(['auto', 'high', 'medium', 'low']);
+    expect(gpt.width).toEqual({ min: 16, max: 3840 });
+    expect(gpt.maxReferenceImages).toBe(16);
+    expect(seedream.resolutions).toEqual(['1K', '2K']);
+    expect(supportedParameters(seedream)).toEqual(['image', 'n', 'output_compression', 'output_format', 'prompt', 'resolution', 'response_format', 'size']);
+    expect(runwareImageSchema({})).toBeNull();
+  });
+
+  it('takes only schema URLs on Runware\'s docs from the model list', () => {
+    const entries = runwareModelEntries([...INDEX, { air: 'evil:x@1', status: 'live', schema: 'https://example.com/schema.json' }], [AIRS[GPT]!, 'evil:x@1']);
+    expect(entries.get(AIRS[GPT]!)).toEqual({ status: 'deprecated', schemaUrl: INDEX[0]!.schema });
+    expect(entries.get('evil:x@1')).toEqual({ status: 'live' });
+  });
+});
+
+describe('runwareImageTask', () => {
+  const task = (fields: Record<string, unknown>, schema: RunwareImageSchema | null = gpt, images: { images: string[]; mask?: string } | null = null) =>
+    runwareImageTask('openai:gpt-image@2', schema, fields, images, 'u');
+
+  it('maps the OpenAI fields billing prices exactly, and answers PNG inline by default', () => {
+    expect(task({ prompt: 'a bird', n: 2, size: '1536x1024', quality: 'high', background: 'opaque', moderation: 'low', user: 'u1' })).toEqual({
+      taskType: 'imageInference', taskUUID: 'u', model: 'openai:gpt-image@2', positivePrompt: 'a bird', numberResults: 2, includeCost: true,
+      width: 1536, height: 1024, outputFormat: 'PNG', outputType: 'base64Data', settings: { quality: 'high', background: 'opaque', moderation: 'low' },
+    });
+    expect(task({ prompt: 'x', response_format: 'url', output_format: 'webp', output_compression: 100 })).toMatchObject({ outputType: 'URL', outputFormat: 'WEBP', outputQuality: 99 });
+    expect(task({ prompt: 'x', quality: 'auto', size: 'auto' })).not.toHaveProperty('settings');
+    expect(runwareImageTask('bytedance:seedream@5.0-pro', seedream, { prompt: 'x', resolution: '2K' }, null, 'u')).toMatchObject({ resolution: '2K' });
+  });
+
+  it('refuses a priced option the model does not take, rather than make a different image than the one billed', () => {
+    expect(() => task({ prompt: 'x', resolution: '2K' })).toThrow(/does not take "resolution"/);
+    expect(() => task({ prompt: 'x', quality: 'high' }, seedream)).toThrow(/does not take "quality"/);
+    expect(() => task({ prompt: 'x', quality: 'max' })).toThrow(/quality must be one of auto, high, medium, low/);
+    expect(() => task({ prompt: 'x', resolution: '4K' }, seedream)).toThrow(/resolution must be one of 1K, 2K/);
+    expect(() => task({ prompt: 'x', size: '1024x1024', resolution: '1K' }, seedream)).toThrow(/size or resolution, not both/);
+    expect(() => task({ prompt: 'x', size: '128x128' }, seedream)).toThrow(/width from 256 to 16383/);
+    expect(() => task({ prompt: 'x', size: 'square_hd' })).toThrow(/Unsupported size/);
+    expect(() => task({ prompt: 'x', n: 11 })).toThrow(/n must be an integer from 1 to 10/);
+    expect(() => task({ prompt: 'x', n: 1.5 })).toThrow(/n must be an integer/);
+  });
+
+  it('refuses unknown fields, a missing prompt, and options the model has no place for', () => {
+    expect(() => task({ prompt: 'x', numberResults: 4 })).toThrow(/Unsupported field "numberResults"/);
+    expect(() => task({ prompt: ' ' })).toThrow(/prompt is required/);
+    expect(() => task({ prompt: 'x', seed: 3 })).toThrow(/does not take "seed"/);
+    expect(() => task({ prompt: 'x', background: 'transparent' })).toThrow(/background must be one of auto, opaque/);
+    expect(() => task({ prompt: 'x', response_format: 'png' })).toThrow(/response_format/);
+    expect(() => task({ prompt: 'x', output_format: 'gif' })).toThrow(/output_format/);
+    expect(() => task({ prompt: 'x', moderation: 'off' })).toThrow(/moderation/);
+    // moderation is no price, so a model without it ignores "low".
+    expect(task({ prompt: 'x', moderation: 'low' }, seedream)).not.toHaveProperty('settings');
+  });
+
+  it('sends edit images and a mask as inputs, within the model\'s limits', () => {
+    expect(task({ prompt: 'x' }, gpt, { images: ['data:image/png;base64,QQ=='], mask: 'data:image/png;base64,Qg==' })).toMatchObject({
+      inputs: { referenceImages: ['data:image/png;base64,QQ=='], maskImage: 'data:image/png;base64,Qg==' },
+    });
+    expect(() => task({ prompt: 'x' }, seedream, { images: ['a'], mask: 'b' })).toThrow(/does not take a mask/);
+    expect(() => task({ prompt: 'x' }, seedream, { images: Array.from({ length: 11 }, () => 'a') })).toThrow(/up to 10 images/);
+    const textOnly = runwareImageSchema(schemaDocument({ width: { type: 'integer' }, height: { type: 'integer' } }))!;
+    expect(() => task({ prompt: 'x' }, textOnly, { images: ['a'] })).toThrow(/takes no input image/);
+    expect(supportedParameters(textOnly)).not.toContain('image');
+  });
+
+  it('starts an image-to-image model from one seed image, with its mask', () => {
+    const imageToImage = runwareImageSchema(schemaDocument({ width: { type: 'integer' }, height: { type: 'integer' }, inputs: { type: 'object', properties: { seedImage: { type: 'string' }, maskImage: { type: 'string' } } } }))!;
+    expect(task({ prompt: 'x' }, imageToImage, { images: ['a'], mask: 'm' })).toMatchObject({ inputs: { seedImage: 'a', maskImage: 'm' } });
+    expect(() => task({ prompt: 'x' }, imageToImage, { images: ['a', 'b'] })).toThrow(/one image at a time/);
+    expect(supportedParameters(imageToImage)).toEqual(expect.arrayContaining(['image', 'mask']));
+    // A mask alone is no edit this plugin can send.
+    const maskOnly = runwareImageSchema(schemaDocument({ width: { type: 'integer' }, inputs: { type: 'object', properties: { maskImage: { type: 'string' } } } }))!;
+    expect(supportedParameters(maskOnly)).not.toContain('mask');
+  });
+
+  it('sends every mapped field when the schema is unknown', () => {
+    expect(task({ prompt: 'x', quality: 'high', resolution: '2K', seed: 4, negative_prompt: 'blur' }, null)).toMatchObject({
+      resolution: '2K', seed: 4, negativePrompt: 'blur', settings: { quality: 'high' },
+    });
+  });
+});
+
+describe('requests', () => {
+  it('generates through Runware and answers in OpenAI form, one entry per image', async () => {
+    const fetchMock = runwareApi();
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await (await ready()).handleRequest(generation({ model: GPT, prompt: 'a bird', n: 2, size: '1024x1024', quality: 'low' }, { 'x-antseed-service': GPT }));
+    expect(response.statusCode).toBe(200);
+    expect(parse(response).data).toEqual([{ b64_json: Buffer.from('png-0').toString('base64') }, { b64_json: Buffer.from('png-1').toString('base64') }]);
+    expect(sentTask(fetchMock)).toMatchObject({ model: AIRS[GPT], numberResults: 2, width: 1024, height: 1024, settings: { quality: 'low' } });
+  });
+
+  it('returns Runware\'s public image URL when asked, never fetched with the seller key', async () => {
+    const fetchMock = runwareApi();
+    vi.stubGlobal('fetch', fetchMock);
+    const response = await (await ready()).handleRequest(generation({ model: SEEDREAM, prompt: 'x', resolution: '1K', response_format: 'url' }));
+    expect(parse(response).data).toEqual([{ url: 'https://im.runware.ai/image/0.png' }]);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith('https://im.runware.ai'))).toBe(false);
+  });
+
+  it('sends edit images as data URLs and refuses an edit read differently from how it was billed', async () => {
+    const fetchMock = runwareApi();
+    vi.stubGlobal('fetch', fetchMock);
+    const p = await ready();
+    const response = await p.handleRequest(edit({ model: GPT, prompt: 'make it blue', size: '1024x1024' }, [['image[]', 'A'], ['image[]', 'B'], ['mask', 'C']]));
+    expect(response.statusCode).toBe(200);
+    expect(sentTask(fetchMock)).toMatchObject({ inputs: { referenceImages: [`data:image/png;base64,${Buffer.from('A').toString('base64')}`, `data:image/png;base64,${Buffer.from('B').toString('base64')}`], maskImage: `data:image/png;base64,${Buffer.from('C').toString('base64')}` } });
+    const json = { ...edit({ model: GPT, prompt: 'x' }, []), headers: { 'content-type': 'application/json' } };
+    expect((await p.handleRequest(json)).statusCode).toBe(415);
+  });
+
+  it('refuses an unknown model or a routing header naming another, before calling Runware', async () => {
+    const fetchMock = runwareApi();
+    vi.stubGlobal('fetch', fetchMock);
+    const p = await ready();
+    expect((await p.handleRequest(generation({ model: 'other', prompt: 'x' }))).statusCode).toBe(400);
+    expect((await p.handleRequest(generation({ model: GPT, prompt: 'x' }, { 'x-antseed-service': SEEDREAM }))).statusCode).toBe(400);
+    expect((await p.handleRequest({ ...generation({ model: GPT, prompt: 'x' }), path: '/v1/images/variations' })).statusCode).toBe(404);
+    expect(fetchMock.mock.calls.some(([url]) => url === API)).toBe(false);
+  });
+
+  it('passes on Runware\'s refusal of the request, and keeps the seller\'s account problems from the buyer', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const answer = (response: Response) => runwareApi(() => response);
+    const send = async (response: Response) => {
+      vi.stubGlobal('fetch', answer(response));
+      return (await ready()).handleRequest(generation({ model: GPT, prompt: 'x', size: '1024x1024' }));
+    };
+    const refused = await send(json({ errors: [{ code: 'invalidPositivePrompt', message: 'Invalid value for positivePrompt.' }] }, 400));
+    expect([refused.statusCode, parse(refused).error.message]).toEqual([400, 'Invalid value for positivePrompt.']);
+    const credit = await send(json({ errors: [{ code: 'insufficientCredits', message: 'Insufficient credits, top up at https://my.runware.ai/wallet' }] }, 400));
+    expect(credit.statusCode).toBe(402);
+    expect(Buffer.from(credit.body).toString()).not.toContain('runware.ai');
+    expect((await send(json({ errors: [{ code: 'invalidApiKey' }] }, 401))).statusCode).toBe(502);
+    expect((await send(json({ errors: [{ code: 'tooManyRequests' }] }, 429))).statusCode).toBe(502);
+    expect((await send(json({ data: [] }))).statusCode).toBe(502);
+    expect((await send(json({ data: [{ taskUUID: 'another', imageBase64Data: 'QQ==' }] }))).statusCode).toBe(502);
+  });
+
+  it('answers 504 when Runware takes too long, and 429 past its concurrency', async () => {
+    vi.stubGlobal('fetch', runwareApi(() => { throw Object.assign(new Error('timed out'), { name: 'TimeoutError' }); }));
+    expect((await (await ready()).handleRequest(generation({ model: GPT, prompt: 'x' }))).statusCode).toBe(504);
+    let release!: () => void;
+    vi.stubGlobal('fetch', runwareApi(() => new Promise<Response>(resolve => { release = () => resolve(json({ data: [] })); }) as unknown as Response));
+    const p = provider({ ANTSEED_MAX_CONCURRENCY: '1' });
+    const first = p.handleRequest(generation({ model: GPT, prompt: 'x' }));
+    await vi.waitFor(() => expect(release).toBeDefined());
+    expect((await p.handleRequest(generation({ model: GPT, prompt: 'x' }))).statusCode).toBe(429);
+    release();
+    await first;
+  });
+});
+
+describe('health', () => {
+  it('reads each model\'s status from Runware\'s public model list, a free call', async () => {
+    const index = (rows: unknown) => vi.fn(async () => json(rows));
+    vi.stubGlobal('fetch', index(INDEX));
+    expect(await provider().checkServiceHealth!([GPT, SEEDREAM])).toEqual({ [GPT]: { status: 'available' }, [SEEDREAM]: { status: 'available' } });
+    vi.stubGlobal('fetch', index([{ ...INDEX[1], status: 'coming-soon' }]));
+    expect(await provider().checkServiceHealth!([GPT, SEEDREAM])).toEqual({
+      [GPT]: { status: 'unknown', reason: `Runware does not list ${AIRS[GPT]} publicly` },
+      [SEEDREAM]: { status: 'unavailable', reason: `Runware reports ${AIRS[SEEDREAM]} coming-soon` },
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('down', { status: 503 })));
+    expect((await provider().checkServiceHealth!([GPT]))[GPT]?.status).toBe('unknown');
+  });
+
+  it('stops advertising when the Runware balance runs out', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ data: [{ taskType: 'accountManagement', balance: 3 }] })));
+    expect(await provider({ RUNWARE_IMAGE_MIN_BALANCE_USD: '5' }).checkUpstreamAccount!()).toMatchObject({ status: 'unavailable', outOfCredit: true });
+  });
+});

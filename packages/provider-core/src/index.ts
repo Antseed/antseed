@@ -30,4 +30,6 @@ export { DEFAULT_MAX_VIDEO_DOWNLOADS, MAX_VIDEO_DOWNLOADS_CONFIG_FIELD, VIDEO_DO
 export { firstVideoField, videoProviderBaseUrl, videoProviderServices, videoUrlList } from './video-request.js';
 export { FAL_PLATFORM_URL, FAL_SCHEMA_URL, falEndpointInput, falErrorReason, falUpstreamAccountStatus, isFalEndpointId, readFalAccount, readFalModelStatuses, type FalAccount, type FalEndpointInput, type FalSchemaProperty } from './fal.js';
 export { openAiError } from './openai-error.js';
+export { ImageRequestError, imageDataUrl, imageRequestService, readBounded, readImageEditForm, type BilledImageForm } from './image-request.js';
+export { RUNWARE_DEFAULT_BASE_URL, readRunwareAccountStatus, runwareApiUrl, runwareData, runwareErrorReason, runwareErrors, runwareTasks, type RunwareError } from './runware.js';
 export { ANTHROPIC_DEFAULT_VERSION, anthropicMessagesRelay, anthropicRejectedSamplingFields } from './anthropic-messages.js';

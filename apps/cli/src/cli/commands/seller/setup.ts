@@ -163,6 +163,8 @@ export function getSellerSetupCredentialHint(pluginName: string): string {
       return 'export FAL_VIDEO_API_KEY=<seller-fal-key>';
     case 'runware-video':
       return 'export RUNWARE_VIDEO_API_KEY=<seller-runware-key>';
+    case 'runware-image':
+      return 'export RUNWARE_IMAGE_API_KEY=<seller-runware-key>';
     default:
       return `set the credentials required by ${pluginName}`;
   }

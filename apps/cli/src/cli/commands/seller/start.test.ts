@@ -5,6 +5,22 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+test('the Runware image plugin gets its base URL, key and image pricing under its own prefix', () => {
+  const config = createDefaultConfig();
+  config.seller.providers = { images: { plugin: 'runware-image', baseUrl: 'https://seller.example.test', apiKeyEnv: 'TEST_IMAGE_KEY', services: { model: { unitBillingModels: { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.05 }] } } } } } };
+  const previous = process.env['TEST_IMAGE_KEY'];
+  process.env['TEST_IMAGE_KEY'] = 'seller-key';
+  try {
+    const env = buildSellerPluginRuntimeEnv(config.seller, 'images');
+    assert.equal(env['RUNWARE_IMAGE_BASE_URL'], 'https://seller.example.test');
+    assert.equal(env['RUNWARE_IMAGE_API_KEY'], 'seller-key');
+    assert.equal(JSON.parse(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']!).model['openai-images'].components[0].unit, 'output_images');
+  } finally {
+    if (previous === undefined) delete process.env['TEST_IMAGE_KEY'];
+    else process.env['TEST_IMAGE_KEY'] = previous;
+  }
+});
+
 test('native video runtime configuration maps each video seller endpoint to its credentials', () => {
   for (const [plugin, prefix, protocol] of [['venice-video', 'VENICE_VIDEO', 'venice-video'], ['fal-video', 'FAL_VIDEO', 'fal-video'], ['alibaba-video', 'ALIBABA_VIDEO', 'fal-video'], ['runware-video', 'RUNWARE_VIDEO', 'fal-video']] as const) {
     const config = createDefaultConfig();

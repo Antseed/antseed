@@ -17,6 +17,7 @@ export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
   { name: 'fal-image', type: 'provider', description: 'fal.ai image models (OpenAI Images API)', package: '@antseed/provider-fal-image', unitBillingProtocol: 'openai-images' },
   { name: 'alibaba-video', type: 'provider', description: 'Alibaba Cloud Model Studio video models (Wan, HappyHorse)', package: '@antseed/provider-alibaba-video', unitBillingProtocol: 'fal-video' },
   { name: 'runware-video', type: 'provider', description: 'Runware video models (Seedance, Kling)', package: '@antseed/provider-runware-video', unitBillingProtocol: 'fal-video' },
+  { name: 'runware-image', type: 'provider', description: 'Runware image models through the OpenAI Images API', package: '@antseed/provider-runware-image', unitBillingProtocol: 'openai-images' },
   {
     name: 'anthropic',
     type: 'provider',

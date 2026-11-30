@@ -28,6 +28,7 @@ test('requiredUnitBillingProtocol names the pricing a unit-priced provider needs
   assert.equal(requiredUnitBillingProtocol('runware-video'), 'fal-video')
   assert.equal(requiredUnitBillingProtocol('@antseed/provider-runware-video'), 'fal-video')
   assert.equal(requiredUnitBillingProtocol('fal-image'), 'openai-images')
+  assert.equal(requiredUnitBillingProtocol('runware-image'), 'openai-images')
   assert.equal(requiredUnitBillingProtocol('openai'), undefined)
   assert.equal(requiredUnitBillingProtocol('@someone/other-plugin'), undefined)
 })

@@ -136,6 +136,21 @@ Venice answers with the image file; the seller returns it as an OpenAI images re
 
 Generation and edits share the service's `openai-images` price, and seller startup warns when a paired service has none. Venice can charge more for an edit than for a generation (for some models, also per extra input image or for `2K`/`4K` output), so set the price to cover the dearer case.
 
+### Runware image models
+
+The `runware-image` plugin sells Runware's image models through the OpenAI Images API. Set `--upstream` to the Runware model ID (its AIR), and give every service `openai-images` pricing:
+
+```bash
+export RUNWARE_IMAGE_API_KEY=<your-runware-key>
+antseed config seller add-provider runware-images --plugin runware-image
+
+antseed config seller add-service runware-images qwen-image \
+  --upstream 'runware:108@1' \
+  --unit-billing-models '{"openai-images":{"version":1,"components":[{"unit":"output_images","priceUsd":0.006}]}}'
+```
+
+At startup the seller reads each model's request schema from Runware's docs and announces the fields it takes, and edits when the model takes input images. It maps `size`, `quality`, `resolution`, `n`, `background`, `output_format` and `response_format` to Runware's fields and refuses a priced option the model does not take, so the image made is the one billed. Runware's prices depend on the model (by pixels, by quality and size, or by resolution tier), so price each billed option at its dearest. Each health sweep reads the model's status and the Runware balance, both free calls. The [plugin README](https://github.com/Antseed/antseed/tree/main/plugins/provider-runware-image) lists every field.
+
 ### Edit input images
 
 Some upstreams bill each image an edit sends as input, on top of the output (some fal edit endpoints charge per input image, more for larger ones). An edit is priced with `input_images`, the number of image files it sends (`image`, `image[]` and `mask` parts, counted the same way by buyer and seller), and a generation has none. Components add up, so add one component per count you accept, worth that many input images at the upstream's dearest input price:

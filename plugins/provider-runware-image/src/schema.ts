@@ -1,0 +1,114 @@
+/* What a Runware image model takes, read from the OpenAPI schema Runware publishes for it. */
+
+/** Runware's list of public models, each with its AIR, status and schema URL. */
+export const RUNWARE_MODEL_INDEX_URL = 'https://runware.ai/docs/models/index.json';
+const SCHEMA_URL_PREFIX = 'https://runware.ai/docs/models/';
+
+export interface RunwareModelEntry {
+  status: string;
+  schemaUrl?: string;
+}
+
+/** The index entries for `airs`, by AIR. A schema URL outside Runware's docs is left out. */
+export function runwareModelEntries(index: unknown, airs: readonly string[]): Map<string, RunwareModelEntry> {
+  const wanted = new Set(airs);
+  const entries = new Map<string, RunwareModelEntry>();
+  for (const row of Array.isArray(index) ? index : []) {
+    if (typeof row !== 'object' || row === null) continue;
+    const { air, status, schema } = row as Record<string, unknown>;
+    if (typeof air !== 'string' || !wanted.has(air) || typeof status !== 'string') continue;
+    entries.set(air, { status, ...(typeof schema === 'string' && schema.startsWith(SCHEMA_URL_PREFIX) ? { schemaUrl: schema } : {}) });
+  }
+  return entries;
+}
+
+/** Whether Runware still serves a model with this index status. */
+export function isServedStatus(status: string): boolean {
+  return status === 'live' || status === 'deprecated';
+}
+
+export interface Range {
+  min?: number;
+  max?: number;
+}
+
+export interface RunwareImageSchema {
+  /** The task's own fields (`width`, `resolution`, `seed`, ...). */
+  fields: Set<string>;
+  /** Fields inside `settings` (`quality`, `background`, `moderation`, ...). */
+  settings: Set<string>;
+  /** Fields inside `inputs` (`referenceImages`, `maskImage`). */
+  inputs: Set<string>;
+  qualities?: string[];
+  resolutions?: string[];
+  backgrounds?: string[];
+  outputFormats?: string[];
+  width: Range;
+  height: Range;
+  maxResults?: number;
+  maxReferenceImages?: number;
+}
+
+type Node = Record<string, unknown>;
+
+const isNode = (value: unknown): value is Node => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** Follows local `$ref`s (`#/components/schemas/...`), and merges `allOf` parts' properties. */
+function resolver(document: Node) {
+  const resolve = (value: unknown, depth = 0): Node | undefined => {
+    if (!isNode(value) || depth > 20) return undefined;
+    const ref = value.$ref;
+    if (typeof ref !== 'string') return value;
+    if (!ref.startsWith('#/')) return undefined;
+    let target: unknown = document;
+    for (const part of ref.slice(2).split('/')) target = isNode(target) ? target[part.replace(/~1/g, '/').replace(/~0/g, '~')] : undefined;
+    return resolve(target, depth + 1);
+  };
+  const properties = (value: unknown): Record<string, Node> => {
+    const node = resolve(value);
+    if (!node) return {};
+    const merged: Record<string, Node> = {};
+    for (const part of Array.isArray(node.allOf) ? node.allOf : []) Object.assign(merged, properties(part));
+    for (const [name, property] of Object.entries(isNode(node.properties) ? node.properties : {})) {
+      const resolved = resolve(property);
+      if (resolved) merged[name] = resolved;
+    }
+    return merged;
+  };
+  return { resolve, properties };
+}
+
+const strings = (value: unknown): string[] | undefined =>
+  Array.isArray(value) && value.length > 0 && value.every(item => typeof item === 'string') ? value as string[] : undefined;
+const number = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+const range = (node: Node | undefined): Range => ({
+  ...(number(node?.minimum) !== undefined ? { min: number(node?.minimum) } : {}),
+  ...(number(node?.maximum) !== undefined ? { max: number(node?.maximum) } : {}),
+});
+
+/** An image model's request fields from its Runware schema, or null when it has no image task. */
+export function runwareImageSchema(document: unknown): RunwareImageSchema | null {
+  if (!isNode(document)) return null;
+  const { resolve, properties } = resolver(document);
+  const components = isNode(document.components) && isNode(document.components.schemas) ? document.components.schemas : undefined;
+  const body = resolve(components?.RequestBody);
+  const task = properties(body?.type === 'array' ? body.items : body);
+  if (resolve(task.taskType)?.const !== undefined && resolve(task.taskType)?.const !== 'imageInference') return null;
+  if (!task.positivePrompt && !task.inputs) return null;
+  const settings = properties(task.settings);
+  const inputs = properties(task.inputs);
+  const referenceImages = resolve(inputs.referenceImages);
+  return {
+    fields: new Set(Object.keys(task)),
+    settings: new Set(Object.keys(settings)),
+    inputs: new Set(Object.keys(inputs)),
+    ...(strings(settings.quality?.enum) ? { qualities: strings(settings.quality?.enum) } : {}),
+    ...(strings(task.resolution?.enum) ? { resolutions: strings(task.resolution?.enum) } : {}),
+    ...(strings(settings.background?.enum) ? { backgrounds: strings(settings.background?.enum) } : {}),
+    ...(strings(task.outputFormat?.enum) ? { outputFormats: strings(task.outputFormat?.enum) } : {}),
+    width: range(task.width),
+    height: range(task.height),
+    ...(number(task.numberResults?.maximum) !== undefined ? { maxResults: number(task.numberResults?.maximum) } : {}),
+    ...(number(referenceImages?.maxItems) !== undefined ? { maxReferenceImages: number(referenceImages?.maxItems) } : {}),
+  };
+}
