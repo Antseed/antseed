@@ -282,6 +282,27 @@ antseed config seller add-service alibaba-video wan3.0-video \
 
 API keys belong to one region. The plugin uses the Singapore endpoint unless you set `baseUrl`. Buyers must send `duration`, and video and audio inputs are refused before payment, because Model Studio bills an input video on top of the output. The plugin translates text, first and last frames, and reference images. Each health sweep checks the key only: Model Studio has no free per-model check for video or a balance API, so an account out of credit shows up as a rejected create.
 
+### Runware models
+
+The `runware-video` plugin relays Runware's Seedance 2.0, Seedance 2.0 Fast, Seedance 2.5 and Kling 3.0 models. It serves the `fal-video` protocol and takes fal's request fields for the same models, so buyers use it like any fal service, and every service needs `fal-video` pricing. Set `--upstream` to the Runware model (its AIR):
+
+```bash
+export RUNWARE_VIDEO_API_KEY='replace-with-your-runware-key'
+antseed config seller add-provider runware --plugin runware-video
+
+antseed config seller add-service runware bytedance/seedance-2.5/text-to-video \
+  --upstream 'bytedance:seedance@2.5' \
+  --unit-billing-models '{"fal-video":{"version":1,"components":[
+    {"unit":"video_seconds","priceUsd":0.13,"match":{"resolution":"480p"}},
+    {"unit":"video_seconds","priceUsd":0.27,"match":{"resolution":"720p"}}]}}'
+```
+
+**What buyers can send.** For Seedance the plugin translates resolutions up to 4K, aspect ratios, first and last frames, reference images, videos and audio, editing and extending a video (Seedance 2.5 only), draft previews and audio; for Kling, frames, elements, multi-shot prompts, the intelligent shot type and sound. A few fal fields with no Runware equivalent, such as Kling's `cfg_scale`, are not sent. Media can be public https URLs or inline: inline media goes inside the Runware task, so the plugin uploads nothing separately (what Runware keeps of a task's inputs is up to its retention policy). Buyers must send `duration`, and `resolution` spelled as priced (`720p`, `4k`) when the service is priced by resolution; an edit's source must be an inline MP4 as long as `duration`, and only MP4 output is offered, since only an MP4 counts as delivered.
+
+**Pricing.** Reference videos, edits and extensions are billed by Runware on the input's seconds too, so price them with a flat `video_generations` component matched on `"reference_video": "true"` for Runware's cap on reference video, in total (30 seconds on Seedance 2.5, 15.2 on Seedance 2.0 and 2.0 Fast), together with an unconditional `{"unit":"video_generations","priceUsd":0}` component (once any component prices `video_generations`, every create carries one, and a create without a reference video needs a price for it too). Kling costs more with sound, which is on unless the create turns it off, so price Kling at the with-sound rate. The [plugin README](https://github.com/Antseed/antseed/tree/main/plugins/provider-runware-video) lists every field and the pricing rules.
+
+**Jobs and health.** From 60 minutes after a job was accepted, no new retrieve is admitted: the job is reported failed, which releases its payment channel. A retrieve admitted before then may still finish polling and start or finish its download, and the job stays open until it is done. The plugin keeps almost no state: only the jobs it reported failed, in the seller's data directory. Finished videos are fetched only from Runware's own hosts. Each health sweep reads the Runware balance, a free call, and stops advertising the services when it falls to `RUNWARE_VIDEO_MIN_BALANCE_USD` (default 0).
+
 ### Video edit models
 
 Video-to-video models take a buyer's source video (`video_url`) and change part of it: a new character from an image (MiniMax H3 Max Recast, Kling V3 motion control), or a text instruction (Kling v4 edit, Wan 2.7 edit). Add them like any other video service; the plugin does the rest at startup:

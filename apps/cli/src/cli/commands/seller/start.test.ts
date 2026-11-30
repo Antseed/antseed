@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 test('native video runtime configuration maps each video seller endpoint to its credentials', () => {
-  for (const [plugin, prefix, protocol] of [['venice-video', 'VENICE_VIDEO', 'venice-video'], ['fal-video', 'FAL_VIDEO', 'fal-video'], ['alibaba-video', 'ALIBABA_VIDEO', 'fal-video']] as const) {
+  for (const [plugin, prefix, protocol] of [['venice-video', 'VENICE_VIDEO', 'venice-video'], ['fal-video', 'FAL_VIDEO', 'fal-video'], ['alibaba-video', 'ALIBABA_VIDEO', 'fal-video'], ['runware-video', 'RUNWARE_VIDEO', 'fal-video']] as const) {
     const config = createDefaultConfig();
     config.seller.providers = { video: { plugin, baseUrl: 'https://seller.example.test', apiKeyEnv: 'TEST_VIDEO_KEY', services: { model: { unitBillingModels: { [protocol]: { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.1 }] } } } } } };
     const previous = process.env['TEST_VIDEO_KEY'];
@@ -566,6 +566,8 @@ test('selectSellerProviderNames defaults to all configured providers', () => {
 
   assert.deepEqual(selection.selected, ['anthropic', 'together']);
   assert.deepEqual(selection.unknown, []);
+  assert.equal(selection.chosen, false);
+  assert.equal(selectSellerProviderNames(config.seller, '  ').chosen, false);
 });
 
 test('selectSellerProviderNames parses comma-separated provider filters and reports unknown names', () => {
@@ -579,6 +581,7 @@ test('selectSellerProviderNames parses comma-separated provider filters and repo
 
   assert.deepEqual(selection.selected, ['together', 'missing']);
   assert.deepEqual(selection.unknown, ['missing']);
+  assert.equal(selection.chosen, true);
 });
 
 test('buildSellerPluginRuntimeEnv resolves fallback upstream keys and model names', () => {
