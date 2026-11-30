@@ -146,8 +146,8 @@ export class ConversationStore {
   private readonly _byId = new Map<string, StoredConversation>()
   private _writeQueue: Promise<void> = Promise.resolve()
   private _persistTimer: ReturnType<typeof setTimeout> | null = null
-  /** Set by close(): a stopped buyer never writes again, so it can't overwrite its successor's file. */
-  private _closed = false
+  /** Set by close(): no more batch timers or retries, so a stopped buyer can't overwrite its successor's file. */
+  private _backgroundWritesClosed = false
 
   constructor(dataDir: string) {
     this._dir = dataDir
@@ -192,13 +192,13 @@ export class ConversationStore {
 
   /** Start the batch timer; the change is written when it fires or on flush(). */
   private _schedulePersist(): void {
-    if (this._persistTimer || this._closed) return
+    if (this._persistTimer || this._backgroundWritesClosed) return
     this._persistTimer = setTimeout(() => { void this.flush() }, PERSIST_DELAY_MS)
     this._persistTimer.unref?.()
   }
 
-  /** Queue one serialized atomic write of the current records; returns the queued write promise. */
-  private _enqueueWrite(): Promise<void> {
+  /** Queue one serialized atomic write of the current records. */
+  private _enqueueWrite(): void {
     this._writeQueue = this._writeQueue.then(async () => {
       const payload = JSON.stringify({ conversations: [...this._byId.values()] }, null, 2)
       await mkdir(this._dir, { recursive: true })
@@ -206,14 +206,13 @@ export class ConversationStore {
       await writeFile(tmp, payload, 'utf8')
       await rename(tmp, this._file)
     }).catch((err) => {
-      if (this._closed) {
+      if (this._backgroundWritesClosed) {
         console.error('[proxy] conversations.json write failed at shutdown:', err instanceof Error ? err.message : String(err))
         return
       }
       // Keep the queue alive, and the batch pending: the timer writes it again.
       this._schedulePersist()
     })
-    return this._writeQueue
   }
 
   /** Write any pending change now and wait for it (tests / shutdown). */
@@ -228,13 +227,13 @@ export class ConversationStore {
 
   /** The last write, at shutdown: a failure is logged and never retried later. */
   async close(): Promise<void> {
-    this._closed = true
+    this._backgroundWritesClosed = true
     await this.flush()
   }
 
   /** Undo close() when the same buyer starts again. */
   reopen(): void {
-    this._closed = false
+    this._backgroundWritesClosed = false
   }
 
   /**

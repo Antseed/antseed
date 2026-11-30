@@ -9,6 +9,12 @@ async function makeDir(): Promise<string> {
   return mkdtemp(join(tmpdir(), 'antseed-conv-'))
 }
 
+/** Ids of the conversations saved in `dir`, read from the raw file. */
+async function savedConversationIds(dir: string): Promise<string[]> {
+  const raw = JSON.parse(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')) as { conversations: Array<{ id: string }> }
+  return raw.conversations.map((record) => record.id)
+}
+
 test('conversation router settings persist independently, clone inputs and clear back to inheritance', async (context) => {
   const dir = await makeDir()
   const store = new ConversationStore(dir)
@@ -67,8 +73,7 @@ test('a batch whose write failed is written by the next flush, with no new activ
 
   await rm(join(dir, CONVERSATIONS_FILE), { recursive: true })
   await store.flush()
-  const raw = JSON.parse(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')) as { conversations: Array<{ id: string }> }
-  assert.deepEqual(raw.conversations.map((record) => record.id), [conversationId('vpr', 'kept')])
+  assert.deepEqual(await savedConversationIds(dir), [conversationId('vpr', 'kept')])
 })
 
 test('a closed store never writes again after its last write failed', async (context) => {
@@ -88,8 +93,7 @@ test('a closed store never writes again after its last write failed', async (con
   context.mock.timers.tick(60_000)
   await stopped.flush()
 
-  const raw = JSON.parse(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')) as { conversations: Array<{ id: string }> }
-  assert.deepEqual(raw.conversations.map((record) => record.id), [conversationId('vpr', 'new')])
+  assert.deepEqual(await savedConversationIds(dir), [conversationId('vpr', 'new')])
 })
 
 test('explicit model pins replace router overrides but automatic affinity does not', async (context) => {
