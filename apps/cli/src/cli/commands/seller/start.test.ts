@@ -878,10 +878,35 @@ test('the unreachable-RPC prerequisite failure never prints the secret parts of 
       pricedServiceIds: ['kimi-k2.6'],
     },
   });
-  assert.match(output, /No answer from https:\/\/lb\.drpc\.live\/…, https:\/\/fallback\.example\.test\/… after/);
+  assert.match(output, /No answer from https:\/\/lb\.drpc\.live\/… and 1 fallback after/);
   for (const secret of ['primary-secret-key', 'rpc-user-secret', 'rpc-pass-secret', 'apikey', 'fallback-secret-key']) {
     assert.ok(!output.includes(secret), `${JSON.stringify(secret)} leaked in: ${output}`);
   }
+});
+
+test('seller startup omits fallback origins when all RPC probes fail', async (t) => {
+  const config = createDefaultConfig();
+  const pricedServiceIds = ['priced-model'];
+  const rpcUrls = [
+    'https://primary.example.test/v2/primary-key',
+    'https://private-fallback-a.example.test/v2/example-key',
+    'https://private-fallback-b.example.test/v2/example-key',
+  ];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }));
+  const decision = await resolveSellerPaymentsAfterRpcProbe({
+    paymentsEnabled: true, settlementEnv: null, rpcUrls, pricedServiceIds,
+    probe: (urls) => probeRpcUrls(urls, { attempts: 1 }),
+  });
+  assert.deepEqual(decision, { paymentsEnabled: true, rpcReachable: false });
+  assert.equal(fetch.mock.callCount(), rpcUrls.length);
+
+  const output = await capturePrerequisiteErrors({
+    dataDir: '/tmp/no-identity-here', config, effectiveSeller: config.seller, providerNames: [],
+    paymentsEnabled: decision.paymentsEnabled, runtimePricingOverride: false, skipChainChecks: false,
+    unreachableRpc: { urls: rpcUrls, pricedServiceIds },
+  });
+  assert.equal(output.includes('private-fallback-'), false);
+  assert.match(output, /No answer from https:\/\/primary\.example\.test\/… and 2 fallbacks after/);
 });
 
 test('the on-chain readiness failure never prints the secret parts of the RPC URLs in the chain error', async (t) => {

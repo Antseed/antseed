@@ -211,9 +211,12 @@ export async function assertSellerPrerequisites(input: {
   // 3. On-chain readiness — only when payments are actually on.
   if (paymentsEnabled && config.payments.crypto && !skipChainChecks && unreachableRpc) {
     // A priced seller must not fall back to serving for free: fail closed.
+    const [primaryRpcUrl, ...fallbacks] = unreachableRpc.urls
+    const fallbackCount = fallbacks.length
+    const fallbackSummary = fallbackCount > 0 ? ` and ${fallbackCount} fallback${fallbackCount === 1 ? '' : 's'}` : ''
     failures.push({
       title: 'Base RPC unreachable',
-      detail: `No answer from ${unreachableRpc.urls.map(redact).join(', ')} after ${RPC_PROBE_ATTEMPTS} tries (${RPC_PROBE_TIMEOUT_MS / 1000} s each). `
+      detail: `No answer from ${redact(primaryRpcUrl ?? '')}${fallbackSummary} after ${RPC_PROBE_ATTEMPTS} tries (${RPC_PROBE_TIMEOUT_MS / 1000} s each). `
         + `This seller charges for ${unreachableRpc.pricedServiceIds.join(', ')}, so it needs the chain to check registration and gas and to settle payments. `
         + 'Check the network, or set a working RPC with --base-rpc-url or payments.crypto.rpcUrl. To run without payments (local testing only), set ANTSEED_ENABLE_SETTLEMENT=false.',
     })
