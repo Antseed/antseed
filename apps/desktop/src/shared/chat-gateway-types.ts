@@ -17,6 +17,8 @@ export type ChatModel = {
   maxOutputTokens?: number;
   /** Each seller's announced output limit, by seller (lowercase, no 0x): what a chat pinned to one may ask for. */
   maxOutputTokensBySeller?: Record<string, number>;
+  /** Some seller of it announces no output limit. */
+  outputLimitUnannounced?: boolean;
   /** Sellers offering it, as the gateway lists them (before routing policy). */
   sellers: number;
   /** Some seller serves it for $0 to everyone (not only to stakers). */

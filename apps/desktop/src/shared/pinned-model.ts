@@ -60,15 +60,6 @@ export function modelReasons(
   return Boolean(peerId && model.reasoningSellerIds?.includes(peerId));
 }
 
-/** The output limit a chat on `modelId` may ask for: the pinned seller's own, else the lowest the model's sellers announce. */
-export function modelMaxOutputTokens(
-  model: { maxOutputTokens?: number; maxOutputTokensBySeller?: Record<string, number> },
-  modelId: string,
-): number | undefined {
-  const { peerId } = splitPinnedModel(modelId);
-  return (peerId ? model.maxOutputTokensBySeller?.[normalizeSellerId(peerId)] : undefined) ?? model.maxOutputTokens;
-}
-
 /**
  * Whether an image model can edit an image. Unpinned, one seller that takes
  * image input is enough: the gateway sends edits only to sellers that do.

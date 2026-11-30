@@ -12,6 +12,7 @@ import type { GatewayEndpoint } from '../gateway/service.js';
 import { gatewayRequestHeaders } from '../gateway/request-headers.js';
 import type { AnthropicGatewayModel } from './anthropic-thinking.js';
 import { PREFER_PEER_HEADER } from './auto-seller.js';
+import { normalizeSellerId, splitPinnedModel } from '../../shared/pinned-model.js';
 
 /** pi-ai provider id for gateway models; never sent on the wire. */
 export const GATEWAY_PROVIDER_ID = 'antseed-gateway';
@@ -28,8 +29,8 @@ export type GatewayModelOptions = {
   protocol: ChatServiceProtocol;
   supportsImages: boolean;
   contextWindow?: number;
-  /** The output limit the sellers that can serve the request announce (`modelMaxOutputTokens`). */
-  maxOutputTokens?: number;
+  /** `max_tokens` for each reply (`chatMaxTokens`); the fallback when unset. */
+  maxTokens?: number;
   /** The sellers that can serve the request declare reasoning (`modelReasons`). */
   reasoning?: boolean;
   /** The desktop chat, sent as its session id so the buyer keeps chats apart (two can open the same way). */
@@ -39,21 +40,36 @@ export type GatewayModelOptions = {
 };
 
 /**
- * The most the chat asks for in one reply. A seller that checks a request's
- * cost against the buyer's reserve (at most $1 by default) refuses one whose
- * `max_tokens` priced at its output rate does not fit, and 32k fits for most models.
+ * The most the chat asks for in one reply: pi-ai's own cap on an agent turn.
+ * A seller that checks a request's cost against the buyer's reserve (at most
+ * $1 by default) refuses one whose `max_tokens` priced at its output rate does
+ * not fit, and 32k fits for most models.
  */
-export const CHAT_MAX_OUTPUT_TOKENS_CEILING = 32_768;
+export const CHAT_MAX_OUTPUT_TOKENS_CEILING = 32_000;
 /**
- * What the chat asks for when no seller announces an output limit. Nearly
- * every chat model accepts it; a higher fixed value is refused by the models
- * whose limit is lower.
+ * What the chat asks a seller that announces no output limit for. Nearly every
+ * chat model accepts it; a higher fixed value is refused by models whose limit is lower.
  */
 export const CHAT_DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
+/** Auto never asks for less than this (what the chat always asked for before), so one seller's low announcement can't cut every chat on the model. */
+export const CHAT_MIN_AUTO_OUTPUT_TOKENS = 8_192;
 
-/** `max_tokens` for a chat request: the sellers' announced limit (`modelMaxOutputTokens`), capped at the ceiling. */
-export function chatMaxTokens(announced?: number): number {
-  return Math.min(announced ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS, CHAT_MAX_OUTPUT_TOKENS_CEILING);
+type OutputLimits = Pick<ChatModel, 'maxOutputTokens' | 'maxOutputTokensBySeller' | 'outputLimitUnannounced'>;
+
+/**
+ * `max_tokens` for a chat on `modelId`, capped at the ceiling. Pinned: that
+ * seller's announced limit. Auto: the lowest limit any seller announces, a
+ * seller that announces none counting as the default, never below the Auto
+ * floor. Without a limit: the default.
+ */
+export function chatMaxTokens(model: OutputLimits | null, modelId: string): number {
+  const cap = (tokens: number): number => Math.min(tokens, CHAT_MAX_OUTPUT_TOKENS_CEILING);
+  const { peerId } = splitPinnedModel(modelId);
+  if (peerId) return cap(model?.maxOutputTokensBySeller?.[normalizeSellerId(peerId)] ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS);
+  const lowest = model?.maxOutputTokens;
+  if (lowest === undefined) return CHAT_DEFAULT_MAX_OUTPUT_TOKENS;
+  const known = model?.outputLimitUnannounced ? Math.min(lowest, CHAT_DEFAULT_MAX_OUTPUT_TOKENS) : lowest;
+  return cap(Math.max(known, CHAT_MIN_AUTO_OUTPUT_TOKENS));
 }
 
 /** The desktop chat's session header (the buyer's `x-<tool>-session-id` convention). */
@@ -70,7 +86,7 @@ type GatewayChatModel =
  * explicit bearer header: the Anthropic SDK otherwise only sends `x-api-key`,
  * which the gateway does not accept.
  */
-export function makeGatewayModel({ modelId, endpoint, protocol, supportsImages, contextWindow, maxOutputTokens, reasoning = false, conversationId, preferredPeerId }: GatewayModelOptions): GatewayChatModel {
+export function makeGatewayModel({ modelId, endpoint, protocol, supportsImages, contextWindow, maxTokens, reasoning = false, conversationId, preferredPeerId }: GatewayModelOptions): GatewayChatModel {
   // The OpenAI SDK appends /responses or /chat/completions to the base URL;
   // the Anthropic SDK appends /v1/messages itself.
   const baseUrl = protocol === 'anthropic-messages' ? endpoint.origin : `${endpoint.origin}/v1`;
@@ -83,7 +99,7 @@ export function makeGatewayModel({ modelId, endpoint, protocol, supportsImages, 
     input: (supportsImages ? ['text', 'image'] : ['text']) as ('text' | 'image')[],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: contextWindow ?? ANTSEED_MODEL_CONTEXT_WINDOW,
-    maxTokens: chatMaxTokens(maxOutputTokens),
+    maxTokens: maxTokens ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS,
     headers: {
       ...gatewayRequestHeaders(endpoint),
       ...(conversationId ? { [DESKTOP_SESSION_HEADER]: conversationId } : {}),

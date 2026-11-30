@@ -68,10 +68,11 @@ import { normalizeServiceId } from './normalize.js';
 import { asErrorMessage } from '../utils.js';
 import {
   GATEWAY_PROVIDER_ID,
+  chatMaxTokens,
   makeGatewayModel,
   type ChatModel,
 } from './gateway-model.js';
-import { modelAcceptsImages, modelMaxOutputTokens, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
+import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { registerGatewayAnthropic } from './anthropic-thinking.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
 import { grantShellGateway } from './gateway-shell-relay.js';
@@ -323,7 +324,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       conversationId,
       preferredPeerId,
       ...(chatModel?.contextWindow ? { contextWindow: chatModel.contextWindow } : {}),
-      ...(chatModel ? { maxOutputTokens: modelMaxOutputTokens(chatModel, serviceId) } : {}),
+      maxTokens: chatMaxTokens(chatModel, serviceId),
     });
 
     const authStorage = AuthStorage.inMemory();
@@ -346,6 +347,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       );
     }
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
+    // Compact while a full reply still fits the context window.
+    settingsManager.applyOverrides({ compaction: { reserveTokens: Math.max(settingsManager.getCompactionReserveTokens(), gatewayModel.maxTokens) } });
     const toolApprovalExtension = (pi: ExtensionAPI) => {
       pi.on('tool_call', async (event) => {
         if (!requiresToolApproval(permissionMode, event.toolName)) {
