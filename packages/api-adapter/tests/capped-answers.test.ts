@@ -3,7 +3,7 @@ import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter } from '../src/stream-transform.js';
 import type { ServiceApiProtocol } from '../src/types.js';
 import { parseSseBuffer } from '../src/utils.js';
-import { translateChatBody, translateChatStream } from './chat-stream-support.js';
+import { sseEvents, translateChatBody, translateChatStream } from './chat-stream-support.js';
 
 // A chat seller's answer that its output cap (`finish_reason: "length"`) or a content filter
 // (`finish_reason: "content_filter"`) cut off, translated for a Responses or a Messages client.
@@ -52,9 +52,7 @@ const buffered = (to: ServiceApiProtocol, body: Json, includeReasoning = true): 
   JSON.parse(decoder.decode(translateChatBody(to, body, false, includeReasoning))) as Json;
 
 const bufferedAsStream = (to: ServiceApiProtocol, body: Json): Array<{ event: string | null; data: Json }> =>
-  parseSseBuffer(decoder.decode(translateChatBody(to, body, true))).events
-    .filter((e) => e.data !== '[DONE]')
-    .map((e) => ({ event: e.event, data: JSON.parse(e.data) as Json }));
+  sseEvents(decoder.decode(translateChatBody(to, body, true)));
 
 const REASONS: Array<{ finish: string; reason: string; stopReason: string | null }> = [
   { finish: 'length', reason: 'max_output_tokens', stopReason: 'max_tokens' },

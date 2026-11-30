@@ -21,6 +21,11 @@ export function translateChatStream(to: ServiceApiProtocol, frames: string[], in
   let sse = '';
   for (const f of frames) for (const out of adapter.adaptChunk({ requestId: 'r', data: encoder.encode(f), done: false })) sse += decoder.decode(out.data);
   for (const out of adapter.adaptChunk({ requestId: 'r', data: encoder.encode('data: [DONE]\n\n'), done: true })) sse += decoder.decode(out.data);
+  return sseEvents(sse);
+}
+
+/** A translated stream's events: each SSE event's name and JSON data, without the `[DONE]` marker. */
+export function sseEvents(sse: string): TranslatedEvent[] {
   return parseSseBuffer(sse).events
     .filter((e) => e.data !== '[DONE]')
     .map((e) => ({ event: e.event, data: JSON.parse(e.data) as Record<string, any> }));

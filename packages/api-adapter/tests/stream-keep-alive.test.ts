@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { createStreamingAdapter } from '../src/stream-transform.js';
 import type { ServiceApiProtocol } from '../src/types.js';
-import { parseSseBuffer, type StreamingResponseAdapter } from '../src/utils.js';
+import { sseEvents } from './chat-stream-support.js';
+import { type StreamingResponseAdapter } from '../src/utils.js';
 
 // While a seller is silent (some write a whole tool call's arguments in one chunk at the end), the translated
 // stream asks for a keep-alive event: one the client's protocol defines, so its stream reader counts it as
@@ -27,7 +28,7 @@ const keepAlive = (adapter: StreamingResponseAdapter): string | null => {
 };
 
 const events = (sse: string): Array<{ event: string | null; data: Json }> =>
-  parseSseBuffer(sse).events.filter((e) => e.data !== '[DONE]').map((e) => ({ event: e.event, data: JSON.parse(e.data) as Json }));
+  sseEvents(sse);
 
 /** A stream where the seller goes silent after the text, then sends a whole tool call at once. */
 function silentToolCallStream(to: ServiceApiProtocol, silences: number): { sse: string; keepAlives: string[]; before: string | null; after: string | null } {

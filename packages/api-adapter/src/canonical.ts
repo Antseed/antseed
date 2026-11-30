@@ -1300,7 +1300,9 @@ function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | un
   };
   const objects = tools.filter((raw): raw is Record<string, unknown> => Boolean(raw) && typeof raw === 'object' && !Array.isArray(raw));
   // Plain functions keep their names whatever comes first; namespaced ones take what is left.
-  const taken = new Set(objects.map(functionTool).filter((tool) => tool !== null).map((tool) => tool.name));
+  const taken = new Set(objects
+    .filter((tool) => tool.type === 'function' && typeof tool.name === 'string' && tool.name.length > 0)
+    .map((tool) => tool.name as string));
 
   const out: CanonicalFunctionTool[] = [];
   for (const tool of objects) {

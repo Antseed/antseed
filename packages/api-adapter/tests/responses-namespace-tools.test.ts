@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { transformRequest } from '../src/request-transform.js';
 import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter } from '../src/stream-transform.js';
-import { parseSseBuffer } from '../src/utils.js';
+import { sseEvents } from './chat-stream-support.js';
 
 // Codex groups some function tools in a `namespace` tool and expects their calls back with the tool's own
 // name and a `namespace` field. A Chat Completions seller knows only flat functions.
@@ -218,7 +218,7 @@ describe('a chat seller\'s calls to flattened namespace tools, returned to a Res
     feed(frame({}, 'tool_calls'));
     feed('data: [DONE]\n\n', true);
 
-    const events = parseSseBuffer(sse).events.filter((e) => e.data !== '[DONE]').map((e) => ({ event: e.event, data: JSON.parse(e.data) as Json }));
+    const events = sseEvents(sse);
     const added = events.filter((e) => e.event === 'response.output_item.added').map((e) => e.data.item);
     expect(callsOf(added).map(({ arguments: _a, ...call }) => call)).toEqual(EXPECTED_CALLS.map(({ arguments: _a, ...call }) => call));
     expect(callsOf(events.filter((e) => e.event === 'response.output_item.done').map((e) => e.data.item))).toEqual(EXPECTED_CALLS);
@@ -248,7 +248,7 @@ describe('a chat seller\'s calls to flattened namespace tools, returned to a Res
     const answer = JSON.parse(decoder.decode(buffered(false).body)) as Json;
     expect(callsOf(answer.output)).toEqual(EXPECTED_CALLS);
 
-    const events = parseSseBuffer(decoder.decode(buffered(true).body)).events.filter((e) => e.data !== '[DONE]').map((e) => ({ event: e.event, data: JSON.parse(e.data) as Json }));
+    const events = sseEvents(decoder.decode(buffered(true).body));
     expect(callsOf(events.filter((e) => e.event === 'response.output_item.done').map((e) => e.data.item))).toEqual(EXPECTED_CALLS);
   });
 

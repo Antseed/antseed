@@ -11,7 +11,7 @@ import {
   type NamespacedToolNames,
 } from './canonical.js';
 import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
-import { encodeJson, encodeText, finishReasonWithCutToolCall, parseJsonObject, reasoningUsageFields, responsesEndTurn, type ReportedUsage } from './utils.js';
+import { encodeJson, encodeText, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, reasoningUsageFields, responsesEndTurn, type ReportedUsage } from './utils.js';
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -134,7 +134,7 @@ function withoutLeadingThinkMarkup(response: CanonicalLlmResponse, requestedMode
   return {
     ...response,
     output,
-    ...(reasoning.trim().length > 0
+    ...(hasReasoningText(reasoning)
       ? { reasoning, reasoningModel: response.reasoningModel ?? (requestedModel || response.model) }
       : {}),
   };

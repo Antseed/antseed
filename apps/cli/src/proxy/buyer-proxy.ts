@@ -5817,25 +5817,19 @@ export class BuyerProxy {
           'x-antseed-provider': selectedRoutePlan.provider,
         },
       }
+      // What the answer is translated back with, buffered or streamed: the same request facts either way.
+      const answerTranslation = {
+        from: strategy.to,
+        to: strategy.from,
+        fallbackModel: transformed.requestedModel,
+        includeReasoning: transformed.includeReasoning,
+        namespacedTools: transformed.namespacedTools,
+        maxOutputTokens: transformed.maxOutputTokens,
+      }
       adaptResponse = (response: SerializedHttpResponse) =>
-        transformResponse(response, {
-          from: strategy.to,
-          to: strategy.from,
-          streamRequested: transformed.streamRequested,
-          fallbackModel: transformed.requestedModel,
-          includeReasoning: transformed.includeReasoning,
-          namespacedTools: transformed.namespacedTools,
-          maxOutputTokens: transformed.maxOutputTokens,
-        }) ?? response
+        transformResponse(response, { ...answerTranslation, streamRequested: transformed.streamRequested }) ?? response
       if (transformed.streamRequested) {
-        streamResponseAdapter = createStreamingAdapter({
-          from: strategy.to,
-          to: strategy.from,
-          fallbackModel: transformed.requestedModel,
-          includeReasoning: transformed.includeReasoning,
-          namespacedTools: transformed.namespacedTools,
-          maxOutputTokens: transformed.maxOutputTokens,
-        })
+        streamResponseAdapter = createStreamingAdapter(answerTranslation)
         if (!streamResponseAdapter) {
           res.writeHead(502, { 'content-type': 'text/plain' })
           res.end(`Failed to create stream adapter for ${transformKey}`)
