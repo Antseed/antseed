@@ -5393,14 +5393,19 @@ export class BuyerProxy {
       // A cached pin that the refresh's sweep missed: its own topic still finds it.
       if (!pinnedDiscovered) topicLookup ??= lookUpPinTopic()
     }
-    if (!pinnedDiscovered && topicLookup) {
-      const found = await topicLookup
-      if (found) {
-        this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
-        discoveredPeers = [found, ...discoveredPeers.filter((peer) => peer.peerId !== found.peerId)]
-        ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
-        pinnedDiscovered = true
-      }
+    const adoptPin = (found: PeerInfo | null): void => {
+      if (!found) return
+      this._replacePeers([found, ...this._cachedPeers.filter((peer) => peer.peerId !== found.peerId)])
+      discoveredPeers = [found, ...discoveredPeers.filter((peer) => peer.peerId !== found.peerId)]
+      ;({ candidatePeers: routingPeers, routePlanByPeerId: routingPlans } = selectPeers(discoveredPeers))
+      pinnedDiscovered = true
+    }
+    if (!pinnedDiscovered && topicLookup) adoptPin(await topicLookup)
+    if (!pinnedDiscovered && typeof this._node.findPeer === 'function') {
+      // A seller too old to announce its own topic is found only by the
+      // wildcard sweep, and one sweep covers only some shards: the pin gets
+      // one more before it is reported unreachable.
+      adoptPin(await this._node.findPeer(pinnedPeerId).catch(() => null))
     }
 
     if (!pinnedDiscovered) {

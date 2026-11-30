@@ -3848,8 +3848,42 @@ test('a pinned peer missing from the cache is looked up on its own topic during 
   assert.equal(res.statusCode, 502, res.body)
   assert.match(res.body, /is not reachable right now/)
   assert.ok(events.indexOf('lookup-start') < events.indexOf('refresh-end'), `the topic lookup runs while the refresh does, not after it: ${events.join(', ')}`)
-  // The refresh already is the wildcard scan, so the lookup must not run a second one.
-  assert.deepEqual(lookups, [{ peerId: pinnedPeerId, options: { wildcardFallback: false } }])
+  // The refresh already is the wildcard scan, so the parallel lookup must not run a second one;
+  // only once both miss does the pin get one more sweep, for a seller without its own topic.
+  assert.deepEqual(lookups, [
+    { peerId: pinnedPeerId, options: { wildcardFallback: false } },
+    { peerId: pinnedPeerId, options: undefined },
+  ])
+})
+
+test('a pin on a seller without its own topic gets one more sweep when the refresh misses it', async () => {
+  const pinned = makeCataloguePeer('c')
+  const other = makeCataloguePeer('b')
+  const proxy = makeBuyerProxyWithPeers([other], [other], permissiveRouter())
+  ;(proxy as any)._getPeers = async () => [other]
+  const lookups: unknown[] = []
+  ;(proxy as any)._node.findPeer = async (peerId: string, options?: { wildcardFallback?: boolean }) => {
+    lookups.push(options ?? null)
+    // An older seller announces no topic of its own; only the next shards of the wildcard sweep reach it.
+    return options?.wildcardFallback === false ? null : (peerId === pinned.peerId ? pinned : null)
+  }
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    return {
+      requestId: request.requestId,
+      statusCode: 200,
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from('{"choices":[{"message":{"content":"ok"}}]}'),
+    }
+  }
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-antseed-pin-peer': pinned.peerId },
+    body: { model: 'gpt-5', messages: [] },
+  }))
+  assert.equal(res.statusCode, 200, res.body)
+  assert.deepEqual(attempts, [pinned.peerId])
+  assert.deepEqual(lookups, [{ wildcardFallback: false }, null])
 })
 
 test('a cached pin that a stale-cache refresh misses is still looked up on its own topic', async () => {
