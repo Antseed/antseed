@@ -6,7 +6,7 @@ Sells Runware image models through the OpenAI Images API. Buyers use any OpenAI 
 
 ```bash
 antseed config seller add-provider runware-images --plugin runware-image
-export RUNWARE_IMAGE_API_KEY=<seller-runware-key>
+export RUNWARE_IMAGE_API_KEY='replace-with-your-runware-key'
 ```
 
 - `RUNWARE_IMAGE_API_KEY`: Runware API key, sent as `Authorization: Bearer <key>`
@@ -20,7 +20,6 @@ export RUNWARE_IMAGE_API_KEY=<seller-runware-key>
 ```json
 "runware-images": {
   "plugin": "runware-image",
-  "apiKeyEnv": "RUNWARE_API_KEY",
   "services": {
     "qwen-image": {
       "upstreamModel": "runware:108@1",
@@ -36,7 +35,7 @@ export RUNWARE_IMAGE_API_KEY=<seller-runware-key>
 }
 ```
 
-Any Runware image model can be sold. At startup the seller reads each model's request schema from Runware's docs (`https://runware.ai/docs/models/index.json` and the schema it links) and announces the OpenAI fields the model takes as `supportedParameters`, and `inputs: ["text", "image"]` when it edits images. When a schema can't be read, every mapped field is sent and Runware refuses what the model does not take; each health sweep tries the schema again, and the service announces its fields once it is read. Until then buyers' automatic routing sends the service no edits, which need `image` in its `supportedParameters`. For a model without a public schema, set `supportedParameters` in `ANTSEED_SERVICE_CAPABILITIES_JSON` (with `image`, and `mask` where it takes one, for edits).
+Any Runware image model can be sold. At startup the seller reads each model's request schema from Runware's docs (`https://runware.ai/docs/models/index.json` and the schema it links) and announces the OpenAI fields the model takes as `supportedParameters`, and `inputs: ["text", "image"]` when it edits images. When a schema can't be read, every mapped field of a generation is sent and Runware refuses what the model does not take, and edits are refused: only the schema says whether a model takes several reference images or one seed image. Health sweeps try a missing schema again, and the service announces its fields and takes edits once it is read. A model Runware does not list publicly has no schema, so it sells generations only. Schemas already read are read again every 6 hours, keeping the last one when a read fails; capabilities set in `ANTSEED_SERVICE_CAPABILITIES_JSON` are never replaced.
 
 Each health sweep reads the model's status from the same list, a free call: a model Runware lists as anything but `live` or `deprecated` stops being advertised, and one it does not list publicly is reported unknown. The sweep also reads the account balance with Runware's free `accountManagement` task.
 
@@ -66,6 +65,6 @@ Price each service at Runware's price for its dearest output for each billed opt
 
 Runware bills the images an edit sends as input for some models (GPT Image among them). Price those with `input_images` components, the number of image files the edit sends, on top of the output price, as the `provider-fal-image` README describes.
 
-Runware's refusal of a request is passed on with its reason (its own 4xx status, or `400` for a refusal in a successful answer), and a rate limit `429` with Runware's `Retry-After`; neither counts against the service's health. An exhausted account is answered `402`, and a refused key or an unclear answer `502`.
+Runware's refusal of a request is passed on with its reason (its own 4xx status, or `400` for a refusal in a successful answer), and a rate limit `429` with Runware's `Retry-After`; neither counts against the service's health. An exhausted Runware account reaches the buyer as `503 upstream_unavailable` (the seller's runtime replaces the plugin's `402`, so the account stays private), and a refused key or an unclear answer as `502`.
 
-Runware makes the images while the request waits, for up to 5 minutes. A generation that takes longer is answered `504` and not charged, though Runware may still bill the seller for it.
+Runware makes the images while the request waits, for up to 4 minutes, which leaves the buyer (who waits 5) time for payment, an edit's upload and the answer. A generation that takes longer is answered `504` and not charged, though Runware may still bill the seller for it.

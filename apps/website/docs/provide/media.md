@@ -141,7 +141,7 @@ Generation and edits share the service's `openai-images` price, and seller start
 The `runware-image` plugin sells Runware's image models through the OpenAI Images API. Set `--upstream` to the Runware model ID (its AIR), and give every service `openai-images` pricing:
 
 ```bash
-export RUNWARE_IMAGE_API_KEY=<your-runware-key>
+export RUNWARE_IMAGE_API_KEY='replace-with-your-runware-key'
 antseed config seller add-provider runware-images --plugin runware-image
 
 antseed config seller add-service runware-images qwen-image \

@@ -53,7 +53,8 @@ export function takesEditImages(schema: RunwareImageSchema): boolean {
 
 /**
  * Runware's `imageInference` task for an OpenAI image request (and an edit's images). Without the model's schema
- * every mapped field is sent and Runware validates them; with it, a field the model does not take is refused here.
+ * every mapped field of a generation is sent and Runware validates them, and an edit is refused; with it, a field the
+ * model does not take is refused here.
  * Throws an `ImageRequestError` for a request the seller refuses.
  */
 export function runwareImageTask(
@@ -154,12 +155,15 @@ export function runwareImageTask(
   task.outputType = responseFormat === 'url' ? 'URL' : 'base64Data';
 
   if (edit) {
+    // How a model takes images (several references, or one seed image) is in its schema alone; a guess could send them
+    // in a field the model ignores.
+    if (!schema) throw new RequestError(400, 'The seller could not read this model\'s Runware schema, which says how it takes images; try the edit again later.', 'image');
     if (takesInput('referenceImages')) {
-      if (schema?.maxReferenceImages !== undefined && edit.images.length > schema.maxReferenceImages) {
+      if (schema.maxReferenceImages !== undefined && edit.images.length > schema.maxReferenceImages) {
         throw new RequestError(400, `This model takes up to ${schema.maxReferenceImages} images.`, 'image');
       }
       inputs.referenceImages = edit.images;
-    } else if (schema?.inputs.has('seedImage')) {
+    } else if (schema.inputs.has('seedImage')) {
       // Image-to-image models (Qwen-Image, FLUX dev) start from one image.
       if (edit.images.length > 1) throw new RequestError(400, 'This model edits one image at a time.', 'image');
       inputs.seedImage = edit.images[0];

@@ -114,12 +114,35 @@ describe('configuration', () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('down', { status: 503 })));
     const p = await ready();
     expect(p.serviceCapabilities?.[GPT]?.supportedParameters).toBeUndefined();
-    expect(p.serviceCapabilities?.[GPT]?.inputs).toEqual(['text', 'image']);
+    // How the model takes images is in its schema alone, so it takes no edits until then.
+    expect(p.serviceCapabilities?.[GPT]?.inputs).toEqual(['text']);
+    expect((await p.handleRequest(edit({ model: GPT, prompt: 'x', size: '1024x1024' }, [['image', 'A']]))).statusCode).toBe(400);
     // Once the docs answer, the service announces its fields, edits included, without a restart.
     vi.stubGlobal('fetch', runwareApi());
     await p.checkServiceHealth!([GPT, SEEDREAM]);
-    expect(p.serviceCapabilities?.[GPT]?.supportedParameters).toEqual(expect.arrayContaining(['image', 'mask', 'quality']));
+    expect(p.serviceCapabilities?.[GPT]).toMatchObject({ inputs: ['text', 'image'], supportedParameters: expect.arrayContaining(['image', 'mask', 'quality']) });
     expect(p.serviceCapabilities?.[SEEDREAM]?.supportedParameters).toEqual(expect.arrayContaining(['image', 'resolution']));
+  });
+
+  it('reads a schema again after a while, keeping the last one when the read fails and what the seller configured', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    vi.stubGlobal('fetch', runwareApi());
+    const p = await ready({ ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({ [SEEDREAM]: { supportedParameters: ['prompt', 'n'] } }) });
+    expect(p.serviceCapabilities?.[GPT]?.supportedParameters).toContain('quality');
+    // Runware drops quality from the model; within the refresh interval nothing is read again.
+    const withoutQuality = schemaDocument({ width: { type: 'integer' }, height: { type: 'integer' }, inputs: { type: 'object', properties: { referenceImages: { type: 'array' } } } });
+    const fetchMock = runwareApi();
+    fetchMock.mockImplementation(async (url: string) => url === RUNWARE_MODEL_INDEX_URL ? json(INDEX) : url.endsWith('openai-gpt-image-2/schema.json') ? json(withoutQuality) : new Response('down', { status: 503 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await p.checkServiceHealth!([GPT]);
+    expect(p.serviceCapabilities?.[GPT]?.supportedParameters).toContain('quality');
+    now.mockReturnValue(1_000_000 + 6 * 60 * 60_000);
+    await p.checkServiceHealth!([GPT]);
+    expect(p.serviceCapabilities?.[GPT]?.supportedParameters).not.toContain('quality');
+    // Seedream's read failed: its last schema stays, and its configured parameters were never replaced.
+    expect(p.serviceCapabilities?.[SEEDREAM]).toMatchObject({ inputs: ['text', 'image'], supportedParameters: ['prompt', 'n'] });
+    expect(runwareImageTask(AIRS[SEEDREAM]!, null, { prompt: 'x', resolution: '1K' }, null, 'u')).toMatchObject({ resolution: '1K' });
   });
 
   it('reads a schema whose allOf parts lead back to themselves, and starts on it', async () => {
@@ -240,10 +263,12 @@ describe('runwareImageTask', () => {
     expect(supportedParameters(maskOnly)).not.toContain('mask');
   });
 
-  it('sends every mapped field when the schema is unknown', () => {
+  it('sends every mapped field of a generation when the schema is unknown, and refuses an edit', () => {
     expect(task({ prompt: 'x', quality: 'high', resolution: '2K', seed: 4, negative_prompt: 'blur' }, null)).toMatchObject({
       resolution: '2K', seed: 4, negativePrompt: 'blur', settings: { quality: 'high' },
     });
+    // A seed-image model would ignore images sent as references, so the field is not guessed.
+    expect(() => task({ prompt: 'x' }, null, { images: ['a'] })).toThrow(/could not read this model's Runware schema/);
   });
 });
 

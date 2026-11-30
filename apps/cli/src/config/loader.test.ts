@@ -1483,6 +1483,22 @@ test('an edit is refused when it maps a service to an upstream model its plugin 
   assert.doesNotThrow(() => assertNoNewSellerServiceProblems(enabled, respelled));
 });
 
+test('an edit is refused when it maps a Runware image service to a model ID that is no Runware AIR', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const { sellerStartProblems } = await import('./seller-start.js');
+  const pricing = { unitBillingModels: { 'openai-images': { version: 1 as const, components: [{ unit: 'output_images' as const, priceUsd: 0.006 }] } } };
+  const providers: Record<string, SellerProviderConfig> = { images: { plugin: 'runware-image', services: { 'qwen-image': { ...pricing, upstreamModel: 'runware:108@1' } } } };
+  assert.deepEqual(sellerStartProblems(providers), []);
+  // The service id buyers know, with no upstream model, is not a Runware model.
+  const added = structuredClone(providers);
+  added.images!.services['flux-2'] = pricing;
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, added), /images\/flux-2 maps to flux-2, which its plugin does not serve[^]*a Runware model ID \(AIR\), such as runware:108@1/);
+  // The seller's environment map, when it alone maps the services, is checked too.
+  const fromEnv: Record<string, SellerProviderConfig> = { images: { plugin: 'runware-image', services: { 'qwen-image': pricing } } };
+  assert.deepEqual(sellerStartProblems(fromEnv, { ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ 'qwen-image': 'runware:108@1' }) }), []);
+  assert.match(sellerStartProblems(fromEnv, { ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ 'qwen-image': 'qwen' }) })[0]?.text ?? '', /images\/qwen-image maps to qwen, which its plugin does not serve/);
+});
+
 test('the model check reads the alias map the seller starts with: the config\'s replaces the environment\'s', async () => {
   const { assertNoNewSellerServiceProblems } = await import('./validation.js');
   const { sellerStartProblems } = await import('./seller-start.js');

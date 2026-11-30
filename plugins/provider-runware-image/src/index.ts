@@ -44,8 +44,13 @@ import { PROTOCOL, runwareImageTask, supportedParameters, takesEditImages } from
 export { RUNWARE_DEFAULT_BASE_URL };
 
 const GENERATIONS_PATH = '/v1/images/generations';
-/** Runware makes the images while the request waits. */
-const REQUEST_TIMEOUT_MS = 5 * 60_000;
+/**
+ * Runware makes the images while the request waits. The buyer waits 5 minutes from sending the request, so a minute is
+ * left for its payment, an edit's upload and delivering the answer, a timeout's included.
+ */
+const REQUEST_TIMEOUT_MS = 4 * 60_000;
+/** How often a schema already read is read again, so the seller follows the options Runware adds or drops. */
+const SCHEMA_REFRESH_MS = 6 * 60 * 60_000;
 const DOCS_TIMEOUT_MS = 15_000;
 /** Runware's answer carries every image inline, beside a few fields per image; a larger one can't reach the buyer. */
 const MAX_RESULT_BYTES = MAX_IMAGE_ANSWER_BYTES + 1024 * 1024;
@@ -128,35 +133,49 @@ const plugin: AntseedProviderPlugin = {
     const authorization = `Bearer ${apiKey}`;
 
     const serviceCapabilities: Record<string, ServiceCapabilities> = Object.fromEntries(services.map(service => [service, {
-      inputs: ['text', 'image'],
+      // Edits wait for the model's schema, which says how it takes images.
+      inputs: ['text'],
       outputs: ['image'],
       ...configuredCapabilities?.[service],
     }]));
     const airs = [...new Set(airOf.values())];
-    // AIR → its schema; models whose schema could not be read yet are missing.
+    // AIR → its schema, kept when a later read fails; models whose schema could not be read yet are missing.
     const schemas = new Map<string, RunwareImageSchema>();
+    const schemaReadAt = new Map<string, number>();
+
+    /** Announces what a service takes from its model's schema, leaving what the seller configured. */
+    const announce = (service: string, schema: RunwareImageSchema) => {
+      const capabilities = serviceCapabilities[service]!;
+      const configured = configuredCapabilities?.[service];
+      if (!configured?.inputs) capabilities.inputs = takesEditImages(schema) ? ['text', 'image'] : ['text'];
+      if (configured?.supportedParameters) return;
+      const parameters = supportedParameters(schema);
+      if (validateServiceCapabilityFields({ supportedParameters: parameters }).length === 0) capabilities.supportedParameters = parameters;
+      else delete capabilities.supportedParameters;
+    };
 
     /**
-     * Reads the schemas still missing, and announces the OpenAI fields each service takes from its schema. Startup reads
-     * them all; each health check retries the ones Runware's docs did not answer, so a service that could not announce
-     * its fields (and, without them, gets no automatic edits) does once the docs are back.
+     * Reads the schemas that are missing or due for a refresh, and announces each service's fields from its schema.
+     * Startup reads them all; health checks retry the ones Runware's docs did not answer, so a service that could not
+     * announce its fields (and, without them, takes no edits) does once the docs are back, and refresh the others.
+     * Returns the models whose schema is still missing.
      */
     const learnSchemas = async (entries: Map<string, RunwareModelEntry>): Promise<string[]> => {
-      const missing = airs.filter(air => !schemas.has(air));
-      await Promise.all(missing.map(async air => {
+      const now = Date.now();
+      const due = airs.filter(air => now - (schemaReadAt.get(air) ?? -Infinity) >= SCHEMA_REFRESH_MS);
+      const read = new Set<string>();
+      await Promise.all(due.map(async air => {
         const schema = await readSchema(entries.get(air));
-        if (schema) schemas.set(air, schema);
+        if (!schema) return;
+        schemas.set(air, schema);
+        schemaReadAt.set(air, now);
+        read.add(air);
       }));
       for (const service of services) {
-        const schema = schemas.get(airOf.get(service)!);
-        const capabilities = serviceCapabilities[service]!;
-        if (!schema || !missing.includes(airOf.get(service)!)) continue;
-        if (!configuredCapabilities?.[service]?.inputs && !takesEditImages(schema)) capabilities.inputs = ['text'];
-        if (capabilities.supportedParameters) continue;
-        const parameters = supportedParameters(schema);
-        if (validateServiceCapabilityFields({ supportedParameters: parameters }).length === 0) capabilities.supportedParameters = parameters;
+        const air = airOf.get(service)!;
+        if (read.has(air)) announce(service, schemas.get(air)!);
       }
-      return missing.filter(air => !schemas.has(air));
+      return airs.filter(air => !schemas.has(air));
     };
 
     const init = async () => {
@@ -245,11 +264,11 @@ const plugin: AntseedProviderPlugin = {
       getCapacity: () => ({ current: active, max: maxConcurrency }),
       init,
       handleRequest,
-      // Free: Runware's public model list says whether each model is still served, and where the schemas still unread are.
+      // Free: Runware's public model list says whether each model is still served, and where its schema is.
       async checkServiceHealth(checked) {
         const index = await readDocsJson(RUNWARE_MODEL_INDEX_URL);
-        if (schemas.size < airs.length && Array.isArray(index)) await learnSchemas(runwareModelEntries(index, airs));
-        const entries = runwareModelEntries(index, checked.map(service => airOf.get(service) ?? service));
+        const entries = runwareModelEntries(index, airs);
+        if (Array.isArray(index)) await learnSchemas(entries);
         return Object.fromEntries(checked.map((service): [string, ServiceHealthStatus] => {
           if (!Array.isArray(index)) return [service, { status: 'unknown', reason: 'Runware model list unavailable' }];
           const air = airOf.get(service) ?? service;
