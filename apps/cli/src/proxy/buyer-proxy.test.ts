@@ -1106,6 +1106,27 @@ for (const status of [400, 402, 404, 408, 422, 504]) {
   })
 }
 
+test('ranked routing tries the next recommendation when no seller lists a recommended model any more', async () => {
+  const { proxy, peers, calls, client } = makeRankedRoutingFixture([200], [
+    { serviceId: 'model-a' },
+    { serviceId: 'model-b', peerId: 'b'.repeat(40) },
+  ])
+  const selectRoute = client.selectRoute.bind(client)
+  client.selectRoute = async (...args) => {
+    const routes = await selectRoute(...args)
+    // The catalogue changes between ranking and dispatch: no seller lists model-a now.
+    for (const peer of peers) {
+      delete peer.providerServiceApiProtocols!['openai']!.services!['model-a']
+      delete peer.providerPricing!['openai']!.services!['model-a']
+    }
+    return routes
+  }
+  const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [] } }))
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(calls.routing, 1)
+  assert.deepEqual(routedAttempts(calls.requests), [['b'.repeat(40), 'model-b']])
+})
+
 test('ranked routing exhausts only listed destinations and never purchases another decision', async () => {
   const { proxy, peers, calls } = makeRankedRoutingFixture([503, 503])
   const response = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [] } }))

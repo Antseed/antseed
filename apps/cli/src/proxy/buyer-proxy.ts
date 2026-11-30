@@ -811,6 +811,8 @@ type PeerDispatchResult =
     done: false; statusCode: number; responseBody: Buffer; responseHeaders: Record<string, string>; errorMessage: string | null
     /** The seller no longer serves the model: a stale catalog entry, not a rejected request. */
     modelNotFound?: boolean
+    /** No discovered seller lists the model (the buyer's own 404): no seller was asked. */
+    unlistedModel?: boolean
     /** A 2xx answer with no text and no tool call, held back so another seller can be asked. */
     emptyAnswer?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
@@ -4679,7 +4681,9 @@ export class BuyerProxy {
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
       // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (result.errorMessage !== null || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+      // A model no seller lists any more cost nothing: the next recommendation may be served.
+      const fallsBack = RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode) || result.unlistedModel === true
+      if (result.errorMessage !== null || isBuyerFault(result) || !fallsBack) break
       log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
     }
     if (signal.aborted) return
@@ -5128,8 +5132,8 @@ export class BuyerProxy {
         }
         // 404 when no seller lists the model at all; 502 when one does but
         // none can take this request (routing policy, pricing, cooldowns).
-        const notFoundStatus = isListed() ? 502 : 404
-        return dispatchFailure(capabilityRequired ? 422 : notFoundStatus, { 'content-type': 'application/json' }, JSON.stringify({
+        const unlisted = !capabilityRequired && !isListed()
+        const failure = dispatchFailure(capabilityRequired ? 422 : unlisted ? 404 : 502, { 'content-type': 'application/json' }, JSON.stringify({
           error: capabilityRequired
             ? {
                 type: 'required_capability_unavailable',
@@ -5144,6 +5148,7 @@ export class BuyerProxy {
                 param: 'model',
               },
         }))
+        return unlisted ? { ...failure, unlistedModel: true } : failure
       }
 
       let lastRetry: PeerDispatchResult | null = null
