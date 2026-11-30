@@ -208,11 +208,11 @@ export function parseMaxVideoDownloads(config: Record<string, string | undefined
   return parsePositiveIntegerSetting(config, MAX_VIDEO_DOWNLOADS_CONFIG_FIELD.key, DEFAULT_MAX_VIDEO_DOWNLOADS);
 }
 
-/**
- * A finished video: the result file's upstream response, or how to fetch it once a download slot is free, which may
- * answer an error to send instead (a stale link, say).
- */
-export type VideoSource = Response | (() => Promise<Response | SerializedHttpResponse>);
+/** What fetching a finished video gave: the file's upstream response, or an answer to send instead (a stale link, say). */
+export type VideoFetch = { file: Response } | { answer: SerializedHttpResponse };
+
+/** A finished video: the result file's upstream response, or how to fetch it once a download slot is free. */
+export type VideoSource = Response | (() => Promise<VideoFetch>);
 
 /** Streams a {@link VideoSource} to the buyer, as {@link createVideoResponseStreamer} makes one. */
 export type VideoStreamer = (
@@ -230,15 +230,15 @@ export function createVideoResponseStreamer(maxDownloads: number): VideoStreamer
   let activeDownloads = 0;
   return async (request, source, callbacks, download) => {
     if (activeDownloads >= maxDownloads) {
-      if (source instanceof Response) await source.body?.cancel();
+      if (typeof source !== 'function') await source.body?.cancel();
       return videoDownloadError(request, 429, VIDEO_DOWNLOAD_BUSY_CODE, 'Too many concurrent video downloads; retry shortly',
         { 'retry-after': String(VIDEO_DOWNLOAD_BUSY_RETRY_AFTER_SECONDS) });
     }
     activeDownloads += 1;
     try {
-      const upstream = source instanceof Response ? source : await source();
-      if (!(upstream instanceof Response)) return upstream;
-      return await streamVideoResponse(request, upstream, callbacks, download);
+      if (typeof source !== 'function') return await streamVideoResponse(request, source, callbacks, download);
+      const fetched = await source();
+      return 'answer' in fetched ? fetched.answer : await streamVideoResponse(request, fetched.file, callbacks, download);
     } finally {
       activeDownloads -= 1;
     }

@@ -866,6 +866,24 @@ describe('retrieve', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it('ends a job Runware reports failed even when two retrieves learn of it together', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let answer!: () => void;
+    const answered = new Promise<void>((resolve) => { answer = resolve; });
+    let polls = 0;
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      polls += 1;
+      await answered;
+      return runware({ data: [], errors: [{ code: 'contentModerated', status: 'error', message: 'Content moderated', taskUUID: TASK }] }, 400);
+    }));
+    const p = provider();
+    const both = [stream(p), stream(p)];
+    await vi.waitFor(() => expect(polls).toBe(2));
+    answer();
+    const statuses = (await Promise.all(both)).map((response) => parse(response.body).status);
+    expect(statuses).toContain('FAILED');
+  });
+
   it('opens no result file while every download slot is taken', async () => {
     let release!: () => void;
     const holding = new Promise<void>((resolve) => { release = resolve; });

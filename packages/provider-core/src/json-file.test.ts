@@ -26,7 +26,7 @@ vi.mock('node:fs', async (original) => {
   };
 });
 
-const { readJsonRecordStrict, writeJsonFileAtomic } = await import('./json-file.js');
+const { readDurableJsonRecord, readJsonRecordStrict, writeJsonFileAtomic } = await import('./json-file.js');
 
 let dir: string;
 afterEach(() => {
@@ -111,5 +111,18 @@ describe('writeJsonFileAtomic', () => {
     }
     expect([...seen]).toEqual(['record.json']);
     expect(readJsonRecordStrict(dir, 'record.json')).toEqual({ i: 4 });
+  });
+});
+
+describe('readDurableJsonRecord', () => {
+  it('reads a record only once its directory is on disk, so one whose sync failed counts only when a sync works', () => {
+    dir = mkdtempSync(join(tmpdir(), 'json-file-'));
+    if (process.platform === 'win32') return;
+    // The rename lands but its directory sync fails: the record is visible, not yet durable.
+    writeJsonFileAtomic(dir, 'record.json', { a: 1 });
+    sync.failOnce = dir;
+    expect(() => readDurableJsonRecord(dir, 'record.json')).toThrow('EIO');
+    expect(readDurableJsonRecord(dir, 'record.json')).toEqual({ a: 1 });
+    expect(readDurableJsonRecord(join(dir, 'missing'), 'record.json')).toEqual({});
   });
 });

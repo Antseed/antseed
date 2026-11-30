@@ -8,7 +8,7 @@ import { getGlobalOptions } from '../types.js';
 import { loadConfig, saveConfig } from '../../../config/loader.js';
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js';
 import { assertValidConfig } from '../../../config/validation.js';
-import { inlineServiceAliases, sellerStartProblems, videoOfferedBy } from '../../../config/seller-start.js';
+import { inlineServiceAliases, sellerStartProblems, sellerUnitPricingProblems, videoOfferedBy } from '../../../config/seller-start.js';
 import { TRUSTED_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, videoProviderName } from '../../../plugins/registry.js';
 import { installPlugin } from '../../../plugins/manager.js';
 import type { AntseedConfig, SellerProviderConfig, SellerServiceConfig } from '../../../config/types.js';
@@ -142,6 +142,16 @@ export function setupProviderModelWarnings(providerName: string, entry: SellerPr
     warnings.push(`${native.map((service) => `${providerName}/${service}`).join(', ')} ${native.length === 1 ? 'is' : 'are'} named by ${native.length === 1 ? 'its' : 'their'} own model ID, so the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON, if set, maps ${native.length === 1 ? 'it' : 'them'} instead; keep it free of ${native.length === 1 ? 'it' : 'them'}`);
   }
   return warnings;
+}
+
+/**
+ * Warnings for a provider the wizard is about to save whose plugin needs unit pricing that this shell's
+ * `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` doesn't supply, when its services take their prices from there (`env`).
+ * Only warnings: a service manager may set the seller's own environment apart from this shell.
+ */
+export function setupPricingWarnings(providerName: string, entry: SellerProviderConfig, env: NodeJS.ProcessEnv): string[] {
+  return sellerUnitPricingProblems({ [providerName]: entry }, env)
+    .map((problem) => `${problem}, unless the seller's own ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it`);
 }
 
 /** A provider's inline unit pricing replaces the environment's whole map at start, so its models can't mix the two. */
@@ -405,7 +415,7 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
           const capabilities = await promptServiceCapabilities(rl, setupServiceKind(pluginName, upstream.upstreamModel ?? serviceId));
           const unitPriced = requiredUnitBillingProtocol(pluginName);
           const billing = await askUntil(rl, unitPriced
-            ? `Unit billing models JSON by protocol (required, with a ${unitPriced} model, or env to use the seller's environment): `
+            ? `Unit billing models JSON by protocol (required, with a ${unitPriced} model, or env to use the seller's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON): `
             : 'Unit billing models JSON by protocol (optional): ', (answer) => {
             const parsed = setupUnitBillingAnswer(pluginName, answer, pricingSource);
             return checked(parsed.problem ?? null, parsed);
@@ -453,7 +463,9 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
         });
 
         config.seller.providers[providerName] = providerEntry;
-        for (const warning of setupProviderModelWarnings(providerName, providerEntry, process.env, mappedByEnv)) console.log(chalk.yellow(`  ${warning}`));
+        for (const warning of [...setupProviderModelWarnings(providerName, providerEntry, process.env, mappedByEnv), ...setupPricingWarnings(providerName, providerEntry, process.env)]) {
+          console.log(chalk.yellow(`  ${warning}`));
+        }
 
         // Optional verifier SDK — advertised in metadata so buyers can attest this node.
         const verifiers = TRUSTED_PLUGINS.filter((plugin) => plugin.type === 'verifier');

@@ -254,7 +254,7 @@ const plugin: AntseedProviderPlugin = {
           // Model Studio's result links have been fetched following redirects; only https ones are followed.
           // Fetched only once a download slot is free, so a busy seller never opens the file.
           const videoURL = output.video_url;
-          return new VideoFile(() => fetchVideoFile(videoURL, signal, { followHttpsRedirects: true }));
+          return new VideoFile(async () => ({ file: await fetchVideoFile(videoURL, signal, { followHttpsRedirects: true }) }));
         });
       },
     };

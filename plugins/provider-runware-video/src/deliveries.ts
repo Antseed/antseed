@@ -8,7 +8,10 @@ export const DELIVERY_SETTLE_MS = 60_000;
 export interface DeliveryHold {
   othersDelivering(taskUUID: string): boolean;
   claim(taskUUID: string): void;
-  /** Only a video sent in full is charged, after its retrieve returns, so its job stays held while that charge settles. */
+  /**
+   * Only a video sent in full is charged, after its retrieve returns, so its job stays held while that charge settles.
+   * Released once: a retrieve that knows it won't deliver lets go before asking whether others are delivering.
+   */
   release(delivered: boolean): void;
 }
 
@@ -20,6 +23,7 @@ export function deliveryTracker(): { hold(): DeliveryHold } {
   const deliveries = new Map<string, number>();
   return {
     hold() {
+      /** The job this retrieve holds, until it lets go. */
       let claimed: string | undefined;
       return {
         othersDelivering: (taskUUID) => (deliveries.get(taskUUID) ?? 0) > (claimed === taskUUID ? 1 : 0),
@@ -31,6 +35,7 @@ export function deliveryTracker(): { hold(): DeliveryHold } {
         release: (delivered) => {
           const taskUUID = claimed;
           if (!taskUUID) return;
+          claimed = undefined;
           const drop = () => {
             const left = (deliveries.get(taskUUID) ?? 1) - 1;
             if (left > 0) deliveries.set(taskUUID, left);

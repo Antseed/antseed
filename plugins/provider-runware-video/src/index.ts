@@ -32,6 +32,7 @@ import {
   serviceTag,
   classifyRunwareCreate,
   classifyRunwarePoll,
+  type RunwareCreateAnswer,
   createSubmitTimeoutMs,
   isRunwareMediaHost,
   isUnavailablePollStatus,
@@ -68,6 +69,11 @@ interface ServiceTarget {
   air: string;
   model: RunwareVideoModel;
   pricing: CreatePricing;
+}
+
+/** A retrieve's answer while the job's status can't be known: the buyer polls again. */
+function statusUnavailable(request: SerializedHttpRequest) {
+  return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
 }
 
 function neverReachedRunware(cause: unknown): boolean {
@@ -221,11 +227,8 @@ const plugin: AntseedProviderPlugin = {
         const keyRefused = () => error(request, 401, 'upstream_auth_failed', 'Runware rejected the seller\'s API key');
         // A rate limit or a refused key by status, as soon as it arrives: a body that never comes changes nothing.
         const byStatus = runwareCreateStatus(upstream.status);
-        if (byStatus) {
-          await upstream.body?.cancel().catch(() => {});
-          return byStatus === 'rate_limited' ? rateLimited() : keyRefused();
-        }
-        const answer = classifyRunwareCreate(upstream.status, await readJson(upstream), taskUUID);
+        if (byStatus) await upstream.body?.cancel().catch(() => {});
+        const answer: RunwareCreateAnswer = byStatus ? { outcome: byStatus } : classifyRunwareCreate(upstream.status, await readJson(upstream), taskUUID);
         switch (answer.outcome) {
           case 'accepted': return accepted();
           case 'key_refused': return keyRefused();
@@ -267,7 +270,7 @@ const plugin: AntseedProviderPlugin = {
       const contentFree = isContentFreeLogging();
       // Unsaved, the job stays open and ends at its deadline, which needs no record.
       if (!failedJobs.record(job.taskUUID, { acceptedAt: job.acceptedAt, reason: contentFree ? 'Runware reports the job failed' : job.reason })) {
-        return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
+        return statusUnavailable(request);
       }
       console.warn(`[runware-video] ${job.service} job ${job.taskUUID} failed${contentFree ? '' : `: ${job.reason}`}`);
       return json(request, 200, { status: 'FAILED', error: job.reason });
@@ -349,22 +352,24 @@ const plugin: AntseedProviderPlugin = {
             }
             // Without the record of failed jobs, this one might be a job already failed, whose channel is closed: it is not
             // polled until the record can be read again (its deadline still ends it).
-            if (failed === 'unreadable') return error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
+            if (failed === 'unreadable') return statusUnavailable(request);
             hold.claim(taskUUID);
-            const unavailable = () => error(request, 502, 'video_status_unavailable', 'Video status is unavailable');
             const response = await call([{ taskType: 'getResponse', taskUUID }], signal);
             // As soon as it arrives: a status that says nothing about the job needs no body, which may never come.
             if (isUnavailablePollStatus(response.status)) {
               await response.body?.cancel().catch(() => {});
-              return unavailable();
+              return statusUnavailable(request);
             }
             const poll = classifyRunwarePoll(response.status, await readJson(response), taskUUID);
-            if (poll.state === 'unavailable') return unavailable();
+            if (poll.state === 'unavailable') return statusUnavailable(request);
             if (poll.state === 'failed') {
               // A task Runware doesn't know is lost only under the key that submitted it: another (a new provider's, or a new
               // key of the same account) may just not know it, so the job stays open (its deadline still ends it). A failure
               // Runware reports for the task is final under any key that can see it.
-              if (poll.lost && job.keyTag !== submittingKey) return unavailable();
+              if (poll.lost && job.keyTag !== submittingKey) return statusUnavailable(request);
+              // This retrieve delivers nothing: it lets go first, so two that learn of the failure together don't each
+              // wait for the other.
+              hold.release(false);
               return endJob(request, { service, taskUUID, acceptedAt, reason: poll.reason, othersDelivering: hold.othersDelivering(taskUUID) });
             }
             if (poll.state === 'queued') return json(request, 200, { status: 'IN_QUEUE' });
@@ -374,10 +379,10 @@ const plugin: AntseedProviderPlugin = {
             // Fetched only once a download slot is free, so a busy seller never opens the file.
             return new VideoFile(async () => {
               const file = await fetchVideoFile(videoURL, signal, { allowedHost: isRunwareMediaHost });
-              if (file.status !== 404 && file.status !== 410) return file;
+              if (file.status !== 404 && file.status !== 410) return { file };
               // A stale result link is not a gone job: the buyer polls again for a fresh one.
               await file.body?.cancel();
-              return error(request, 502, 'video_download_unavailable', 'Runware result is not available; try again');
+              return { answer: error(request, 502, 'video_download_unavailable', 'Runware result is not available; try again') };
             });
           });
           // The streamer marks a video it sent in full; any other answer delivered nothing.

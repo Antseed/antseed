@@ -1,6 +1,6 @@
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
-import { readJsonRecordStrict, writeJsonFileAtomic } from '@antseed/provider-core';
+import { readDurableJsonRecord, readJsonRecordStrict, writeJsonFileAtomic } from '@antseed/provider-core';
 import { JOB_DEADLINE_MS } from './api.js';
 
 export const FAILED_JOBS_FILE = 'runware-video-failed-jobs.json';
@@ -50,7 +50,8 @@ export function failedJobStore(dataDir: string | undefined): FailedJobStore {
     if (!dataDir) return new Map();
     const version = fileVersion();
     try {
-      const stored = readJsonRecordStrict(dataDir, FAILED_JOBS_FILE);
+      // Read as on disk: a failure another write made visible counts once it is durable, as FAILED needs.
+      const stored = readDurableJsonRecord(dataDir, FAILED_JOBS_FILE);
       const jobs = current(stored);
       unreadableWarned = false;
       readVersion = version;
@@ -81,9 +82,14 @@ export function failedJobStore(dataDir: string | undefined): FailedJobStore {
     lookup(taskUUID) {
       const remembered = unsaved.get(taskUUID);
       if (remembered) return remembered;
-      // Read again once another provider sharing the file saved to it; a copy already read is kept if it can't be.
+      // Read again once another provider sharing the file saved to it. If it can't be, the failures already read still
+      // count, but any other job may be one the change recorded failed, so it isn't polled.
       if (!jobs) jobs = load();
-      else if (dataDir && fileVersion() !== readVersion) jobs = load() ?? jobs;
+      else if (dataDir && fileVersion() !== readVersion) {
+        const fresh = load();
+        if (!fresh) return jobs.get(taskUUID) ?? 'unreadable';
+        jobs = fresh;
+      }
       return jobs ? jobs.get(taskUUID) : 'unreadable';
     },
     record(taskUUID, job, options) {

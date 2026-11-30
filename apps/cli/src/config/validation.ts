@@ -6,17 +6,14 @@ import type {
   AntseedConfig,
   SellerFreeTierCLIConfig,
   SellerProviderConfig,
-  SellerServiceConfig,
   TokenPricingUsdPerMillion,
 } from './types.js';
-import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers, type ServiceUnitBillingModelsV1 } from '@antseed/node';
+import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers } from '@antseed/node';
 import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
-import { requiredUnitBillingProtocol } from '../plugins/registry.js';
-import { ALIAS_MAP_KEY, enabledServices, startProblemsAdded } from './seller-start.js';
-import { parseServiceUnitBillingModelsJson, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
+import { ALIAS_MAP_KEY, configUnitPricingProblems, environmentUnitPricing, startProblemsAdded, unpricedServices, type UnpricedService } from './seller-start.js';
 
 const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
@@ -80,74 +77,6 @@ export function sellerCachedPriceProblems(providers: Record<string, SellerProvid
     }
   }
   return problems;
-}
-
-/**
- * Every service of a plugin that needs unit pricing without it for that plugin's protocol, one line each: the seller
- * refuses to start with one. Pricing comes as at start (see `startingUnitPricing`). `env` is the seller's environment;
- * null when it can't be read (a dashboard beside a seller started elsewhere), and then a provider whose pricing would
- * come only from that environment is not judged.
- */
-/** The services the config itself leaves unpriced, judged without any environment (see `sellerUnitPricingProblems`). */
-export function configUnitPricingProblems(providers: Record<string, SellerProviderConfig>): string[] {
-  return sellerUnitPricingProblems(providers, null);
-}
-
-export function sellerUnitPricingProblems(providers: Record<string, SellerProviderConfig>, env: NodeJS.ProcessEnv | null = process.env): string[] {
-  return unpricedServices(providers, env ? environmentUnitPricing(env) : null)
-    .map(({ provider, service, protocol }) => `${provider}/${service} needs unit pricing for the ${protocol} protocol, or the seller refuses to start`);
-}
-
-type UnitPricingMap = ServiceUnitBillingModelsV1;
-
-/** `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON` from `env`, read as the plugin reads it (a map it would refuse prices nothing). */
-function environmentUnitPricing(env: NodeJS.ProcessEnv): UnitPricingMap {
-  try {
-    return parseServiceUnitBillingModelsJson(env[UNIT_BILLING_MODELS_CONFIG_FIELD.key]) ?? {};
-  } catch {
-    return {};
-  }
-}
-
-interface UnpricedService {
-  provider: string;
-  service: string;
-  protocol: string;
-}
-
-function unpricedServices(providers: Record<string, SellerProviderConfig>, envPricing: UnitPricingMap | null): UnpricedService[] {
-  const unpriced: UnpricedService[] = [];
-  for (const [provider, providerCfg] of Object.entries(providers)) {
-    const protocol = requiredUnitBillingProtocol(providerCfg.plugin?.trim() ?? '');
-    if (!protocol) continue;
-    const enabled = enabledServices(providerCfg);
-    const pricing = startingUnitPricing(enabled, envPricing);
-    if (!pricing) continue;
-    for (const service of Object.keys(enabled)) {
-      if (!pricing[service]?.[protocol]) unpriced.push({ provider, service, protocol });
-    }
-  }
-  return unpriced;
-}
-
-/** The services' own `unitBillingModels` by service id, as `seller start` passes them to the plugin. */
-export function inlineUnitPricing(services: Record<string, SellerServiceConfig> | undefined): Record<string, NonNullable<SellerServiceConfig['unitBillingModels']>> {
-  const pricing: Record<string, NonNullable<SellerServiceConfig['unitBillingModels']>> = {};
-  for (const [serviceId, service] of Object.entries(services ?? {})) {
-    if (service.unitBillingModels) pricing[serviceId] = service.unitBillingModels;
-  }
-  return pricing;
-}
-
-/**
- * The unit pricing a provider's plugin starts with: its services' own pricing when any has some, which replaces the
- * environment's map, and otherwise that map. Undefined when the pricing would come from an environment that can't be
- * read (`envPricing` null).
- */
-function startingUnitPricing(enabled: Record<string, SellerServiceConfig>, envPricing: UnitPricingMap | null): UnitPricingMap | undefined {
-  const inline = inlineUnitPricing(enabled);
-  if (Object.keys(inline).length > 0) return inline;
-  return envPricing ?? undefined;
 }
 
 /**

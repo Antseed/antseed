@@ -570,7 +570,8 @@ const plugin: AntseedProviderPlugin = {
           const downloadUrl = upstream.status === 200 && parseJsonObject(body)?.status === 'COMPLETED'
             ? takeDownloadUrl(queueId)
             : undefined;
-          if (downloadUrl) return new VideoFile(await fetchVideoFile(downloadUrl, signal));
+          // Fetched only once a download slot is free, so a busy seller never opens the file.
+          if (downloadUrl) return new VideoFile(async () => ({ file: await fetchVideoFile(downloadUrl, signal) }));
           const failed = terminalRetrieveFailure(upstream.status, body);
           if (failed) {
             // A refusal reason can describe the buyer's prompt or media.

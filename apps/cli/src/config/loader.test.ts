@@ -1668,7 +1668,8 @@ test('an edit is refused when it adds a service ID the plugin would trim to anot
 });
 
 test('an edit is refused when it leaves a service of a unit-priced plugin without pricing for its protocol', async () => {
-  const { assertNoNewSellerServiceProblems, sellerUnitPricingProblems } = await import('./validation.js');
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const { sellerUnitPricingProblems } = await import('./seller-start.js');
   const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
   const providers: Record<string, SellerProviderConfig> = {
     runware: { plugin: 'runware-video', services: { seedance: { unitBillingModels: { 'fal-video': perSecond } } } },

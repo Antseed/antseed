@@ -67,19 +67,30 @@ describe('retrieveVideo', () => {
     // One download holds the only slot.
     const first = retrieveVideo(retrieve, callbacks(), stream, 'Upstream', async () => new VideoFile(async () => {
       await holding;
-      return new Response('not a video', { status: 500 });
+      return { file: new Response('not a video', { status: 500 }) };
     }));
     await new Promise((resolve) => setTimeout(resolve, 0));
-    const fetched = vi.fn(async () => new Response('mp4'));
+    const fetched = vi.fn(async () => ({ file: new Response('mp4') }));
     const busy = await retrieveVideo(retrieve, callbacks(), stream, 'Upstream', async () => new VideoFile(fetched));
     expect(busy.statusCode).toBe(429);
     expect(fetched).not.toHaveBeenCalled();
     release();
     await first;
     // A fetch may answer an error to send as is.
-    const stale = await retrieveVideo(retrieve, callbacks(), stream, 'Upstream', async () => new VideoFile(async () => videoJsonResponse(retrieve, 502, { error: 'stale link' })));
+    const stale = await retrieveVideo(retrieve, callbacks(), stream, 'Upstream', async () => new VideoFile(async () => ({ answer: videoJsonResponse(retrieve, 502, { error: 'stale link' }) })));
     expect(stale.statusCode).toBe(502);
     expect(JSON.parse(Buffer.from(stale.body).toString())).toEqual({ error: 'stale link' });
+  });
+
+  it('streams a response from another fetch implementation as a file, not as a fetcher', async () => {
+    // Response-like, but not this realm's Response.
+    const foreign = new Proxy(new Response('mp4', { headers: { 'content-type': 'video/mp4' } }), {
+      getPrototypeOf: () => Object.prototype,
+      get: (target, key) => { const value = Reflect.get(target, key, target); return typeof value === 'function' ? value.bind(target) : value; },
+    });
+    expect(foreign instanceof Response).toBe(false);
+    const response = await retrieveVideo(retrieve, callbacks(), createVideoResponseStreamer(1), 'Upstream', async () => new VideoFile(foreign as Response));
+    expect(response.statusCode).not.toBe(502);
   });
 
   it('streams a returned video file', async () => {

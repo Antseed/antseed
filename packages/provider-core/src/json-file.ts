@@ -34,6 +34,22 @@ export function readJsonRecordStrict(dir: string, name: string): Record<string, 
 const unsyncedDirectories = new Set<string>();
 
 /**
+ * `readJsonRecordStrict` for a record only on-disk contents may count: the directory is synced first, so a record
+ * another write made visible but couldn't put on disk (its directory sync failed) counts only once it is there. Throws
+ * when that sync fails, as for a file that can't be read.
+ */
+export function readDurableJsonRecord(dir: string, name: string): Record<string, unknown> {
+  try {
+    syncDirectory(dir);
+  } catch (err) {
+    // No directory yet: nothing was written.
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw err;
+  }
+  return readJsonRecordStrict(dir, name);
+}
+
+/**
  * Writes `data` as `name` in `dir`, readable by the owner only, through a temporary file so a crash never leaves half of
  * it, and on disk before it returns, so a record a caller acts on survives a power loss (also the directories it had to
  * create for it). Throws on failure.

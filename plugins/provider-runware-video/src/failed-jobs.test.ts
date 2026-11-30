@@ -36,9 +36,10 @@ describe('failedJobStore', () => {
     expect(other.lookup(A)).toBeUndefined();
     expect(one.record(A, { acceptedAt: Date.now(), reason: 'refused' })).toBe(true);
     expect(other.lookup(A)).toMatchObject({ reason: 'refused' });
-    // A copy already read is kept while the file can't be read.
+    // A copy already read is kept while the file can't be read, but a job missing from it isn't taken as unfailed.
     writeFileSync(join(dir, FAILED_JOBS_FILE), '{not json');
     expect(other.lookup(A)).toMatchObject({ reason: 'refused' });
+    expect(other.lookup(B)).toBe('unreadable');
   });
 
   it('keeps a failure a day past its deadline, then removes it when the file is read', () => {

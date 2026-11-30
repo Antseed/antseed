@@ -618,14 +618,16 @@ async function saveConfigValue(configPath: string, key: string, value: string): 
  * Returns warnings about the edit (see `assertNoNewSellerServiceProblems`).
  */
 export function setValidatedConfigValue(raw: Record<string, unknown>, key: string, value: string): string[] {
-  const effective = configFromObject(structuredClone(raw)) as unknown as Record<string, unknown>;
+  const effective = configFromObject(structuredClone(raw));
+  // The path helpers walk the config as plain data.
+  const tree = effective as unknown as Record<string, unknown>;
   // Resolve once against the effective config so the file gets the same path.
-  const parts = resolveConfigKeyPath(effective, key);
-  assertSellerProviderKeyPath(effective, parts, key);
-  const before = structuredClone((effective as unknown as AntseedConfig).seller.providers);
-  setConfigPath(effective, parts, key, value);
-  assertValidConfig(effective as unknown as AntseedConfig);
-  const warnings = assertNoNewSellerServiceProblems(before, (effective as unknown as AntseedConfig).seller.providers);
+  const parts = resolveConfigKeyPath(tree, key);
+  assertSellerProviderKeyPath(tree, parts, key);
+  const before = structuredClone(effective.seller.providers);
+  setConfigPath(tree, parts, key, value);
+  assertValidConfig(effective);
+  const warnings = assertNoNewSellerServiceProblems(before, effective.seller.providers);
   setConfigPath(raw, parts, key, value);
   return warnings;
 }

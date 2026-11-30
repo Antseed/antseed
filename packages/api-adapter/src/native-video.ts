@@ -97,8 +97,7 @@ export function requestService(request: SerializedHttpRequest): string | undefin
 
 /** The service a native video retrieve names, in its `x-antseed-service` header (its body names only the job). */
 export function retrieveService(request: SerializedHttpRequest): string | undefined {
-  const header = Object.entries(request.headers).find(([key]) => key.toLowerCase() === 'x-antseed-service')?.[1];
-  return header?.trim() || undefined;
+  return headerValue(request.headers, 'x-antseed-service').trim() || undefined;
 }
 
 export interface NativeVideoFacts {
