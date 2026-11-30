@@ -25,6 +25,10 @@ export function readJsonRecordStrict(dir: string, name: string): Record<string, 
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
     throw err;
   }
+  return parseJsonRecord(text, name);
+}
+
+function parseJsonRecord(text: string, name: string): Record<string, unknown> {
   const parsed = JSON.parse(text) as unknown;
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`${name} does not hold a JSON object`);
   return parsed as Record<string, unknown>;
@@ -34,19 +38,20 @@ export function readJsonRecordStrict(dir: string, name: string): Record<string, 
 const unsyncedDirectories = new Set<string>();
 
 /**
- * `readJsonRecordStrict` for a record only on-disk contents may count: the directory is synced first, so a record
- * another write made visible but couldn't put on disk (its directory sync failed) counts only once it is there. Throws
- * when that sync fails, as for a file that can't be read.
+ * The top-level object of `name` in `dir` as it is on disk, or undefined when there is no such file. A file a write made
+ * visible may not be durable yet (that write's directory sync failed), so the directory is synced after the read: what
+ * was read is then on disk. Throws when the file can't be read or parsed, holds no object, or the sync fails.
  */
-export function readDurableJsonRecord(dir: string, name: string): Record<string, unknown> {
+export function readDurableJsonRecord(dir: string, name: string): Record<string, unknown> | undefined {
+  let text: string;
   try {
-    syncDirectory(dir);
+    text = readFileSync(join(dir, name), 'utf8');
   } catch (err) {
-    // No directory yet: nothing was written.
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw err;
   }
-  return readJsonRecordStrict(dir, name);
+  syncDirectory(dir);
+  return parseJsonRecord(text, name);
 }
 
 /**

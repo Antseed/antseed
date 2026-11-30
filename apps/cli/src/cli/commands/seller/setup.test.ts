@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolvePluginPackage } from '../../../plugins/registry.js';
-import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupBaseUrlProblem, setupPricingWarnings, setupProviderModelWarnings, setupServiceIdProblem, setupServiceKind, setupSharedVideoWarning, setupUnitBillingAnswer, setupUpstreamModelAnswer } from './setup.js';
+import { applySellerSetupRpcUrl, buildSellerSetupProviderEntry, getSellerSetupCredentialHint, parsePriceAnswer, setupCachedPriceProblem, setupBaseUrlProblem, setupPricingWarnings, setupProviderModelWarnings, setupServiceIdProblem, setupServiceKind, setupServiceNeeded, setupSharedVideoWarning, setupUnitBillingAnswer, setupUpstreamModelAnswer } from './setup.js';
 
 test('resolvePluginPackage resolves trusted plugin aliases', () => {
   assert.equal(resolvePluginPackage('openai'), '@antseed/provider-openai');
@@ -207,4 +207,12 @@ test('setupPricingWarnings names a service whose env pricing this shell does not
   assert.deepEqual(setupPricingWarnings('runware', entry, { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ seedance: { 'fal-video': perSecond } }) }), []);
   // Priced in the config: the environment doesn't count.
   assert.deepEqual(setupPricingWarnings('runware', { ...entry, services: { seedance: { ...entry.services.seedance, unitBillingModels: { 'fal-video': perSecond } } } } as never, {}), []);
+});
+
+test('setupServiceNeeded keeps the wizard asking until a plugin that needs its services listed has one', () => {
+  assert.match(setupServiceNeeded('runware-video', []) ?? '', /runware-video starts only with its services listed and priced: add at least one/);
+  assert.equal(setupServiceNeeded('runware-video', ['seedance']), null);
+  // A plugin that serves without a list may be saved without one.
+  assert.equal(setupServiceNeeded('openai', []), null);
+  assert.equal(setupServiceNeeded('free-model-router', []), null);
 });

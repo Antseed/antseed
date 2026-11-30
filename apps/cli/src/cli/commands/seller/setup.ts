@@ -14,7 +14,7 @@ import { installPlugin } from '../../../plugins/manager.js';
 import type { AntseedConfig, SellerProviderConfig, SellerServiceConfig } from '../../../config/types.js';
 import { isImageModelId, isSecureVideoBaseUrl, serviceAliasKey } from '@antseed/provider-core';
 import { parseServiceUnitBillingModelsInput } from '../../../config/service-metadata.js';
-import { askUntil, promptServiceCapabilities, type ServiceKind } from './capability-prompts.js';
+import { askUntil, promptServiceCapabilities, type Prompt, type ServiceKind } from './capability-prompts.js';
 import { createIdentityClient, createStakingClient, normalizeHttpRpcUrl } from '../../payment-utils.js';
 
 export function buildSellerSetupProviderEntry(input: {
@@ -200,6 +200,74 @@ function checked<T>(problem: string | null, value: T): { value: T } | { problem:
   return problem ? { problem } : { value };
 }
 
+/** Where a provider's earlier services took their models and unit prices from, which later ones can't mix. */
+interface SetupSources {
+  aliases?: 'env' | 'inline';
+  pricing?: 'env' | 'inline';
+  /** The services whose model the seller's environment alias map is to supply. */
+  mappedByEnv: string[];
+}
+
+/** Why the wizard can't stop adding services yet, or null: a plugin that needs its services listed gets at least one. */
+export function setupServiceNeeded(pluginName: string, added: readonly string[]): string | null {
+  return added.length === 0 && requiredUnitBillingProtocol(pluginName)
+    ? `${pluginName} starts only with its services listed and priced: add at least one (or press Ctrl+C to leave setup without saving).`
+    : null;
+}
+
+/** One service's questions (model, prices, categories, capabilities, unit pricing), assembled into its config. */
+async function interviewService(
+  rl: Prompt,
+  { pluginName, serviceId, inputUsd, outputUsd }: { pluginName: string; serviceId: string; inputUsd?: number; outputUsd?: number },
+  sources: SetupSources,
+): Promise<SellerServiceConfig> {
+  const knownModels = knownUpstreamModels(pluginName);
+  if (knownModels) console.log(chalk.dim(`  ${pluginName} serves: ${knownModels.join(', ')}`));
+  const upstream = await askUntil(rl, knownModels
+    ? `Upstream model [${serviceId}], or ${ENVIRONMENT_ALIAS_ANSWER} if the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON maps it: `
+    : `Upstream model [${serviceId}]: `, (answer) => {
+    const parsed = setupUpstreamModelAnswer(pluginName, serviceId, answer, sources.aliases);
+    return 'problem' in parsed ? parsed : { value: parsed };
+  });
+  if (upstream.fromEnv) {
+    sources.aliases = 'env';
+    sources.mappedByEnv.push(serviceId);
+  } else if (upstream.upstreamModel) {
+    sources.aliases = 'inline';
+  }
+  const svcInput = await askPrice(rl, 'Input price (USD/1M, or enter for provider default): ');
+  const svcOutput = await askPrice(rl, 'Output price (USD/1M, or enter for provider default): ');
+  // A model with its own prices doesn't take the provider's cached-input price, so ask for its own.
+  const ownPrices = svcInput !== undefined || svcOutput !== undefined;
+  const svcCached = ownPrices
+    ? await askPrice(rl, 'Cached-input price (USD/1M, enter to bill it at the input price): ', (value) => setupCachedPriceProblem(value, svcInput ?? inputUsd ?? 0))
+    : undefined;
+  const categories = (await rl.question('Categories (comma-separated, e.g., chat,coding): ')).split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);
+  const capabilities = await promptServiceCapabilities(rl, setupServiceKind(pluginName, upstream.upstreamModel ?? serviceId));
+  const unitPriced = requiredUnitBillingProtocol(pluginName);
+  const billing = await askUntil(rl, unitPriced
+    ? `Unit billing models JSON by protocol (required, with a ${unitPriced} model, or env to use the seller's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON): `
+    : 'Unit billing models JSON by protocol (optional): ', (answer) => {
+    const parsed = setupUnitBillingAnswer(pluginName, answer, sources.pricing);
+    return checked(parsed.problem ?? null, parsed);
+  });
+  if (billing.fromEnv) sources.pricing = 'env';
+  else if (billing.models) sources.pricing = 'inline';
+
+  return {
+    ...(upstream.upstreamModel ? { upstreamModel: upstream.upstreamModel } : {}),
+    // A price left blank is the provider default, as the prompt says.
+    ...(ownPrices ? { pricing: {
+      inputUsdPerMillion: svcInput ?? inputUsd ?? 0,
+      outputUsdPerMillion: svcOutput ?? outputUsd ?? 0,
+      ...(svcCached !== undefined ? { cachedInputUsdPerMillion: svcCached } : {}),
+    } } : {}),
+    ...(categories.length > 0 ? { categories } : {}),
+    ...(capabilities ? { capabilities } : {}),
+    ...(billing.models ? { unitBillingModels: billing.models } : {}),
+  };
+}
+
 async function askPrice(
   rl: { question(query: string): Promise<string> },
   query: string,
@@ -369,15 +437,15 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
         const services: Record<string, SellerServiceConfig> = {};
         // This provider's entry is replaced as a whole; the others stay.
         const otherProviders = Object.fromEntries(Object.entries(config.seller.providers).filter(([name]) => name !== providerName));
-        let pricingSource: 'env' | 'inline' | undefined;
-        let aliasSource: 'env' | 'inline' | undefined;
-        /** The services whose model the seller's environment alias map is to supply. */
-        const mappedByEnv: string[] = [];
-        let addMore = true;
-        while (addMore) {
-          const serviceIdInput = await rl.question('Service ID (e.g., claude-sonnet-4-6, gpt-4o): ');
-          const serviceId = serviceIdInput.trim();
-          if (!serviceId) break;
+        const sources: SetupSources = { mappedByEnv: [] };
+        for (;;) {
+          const serviceId = (await rl.question('Service ID (e.g., claude-sonnet-4-6, gpt-4o): ')).trim();
+          if (!serviceId) {
+            const needed = setupServiceNeeded(pluginName, Object.keys(services));
+            if (!needed) break;
+            console.log(chalk.yellow(`  ${needed}`));
+            continue;
+          }
           const idProblem = setupServiceIdProblem(pluginName, serviceId, Object.keys(services));
           if (idProblem) {
             console.log(chalk.yellow(`  ${idProblem}`));
@@ -385,72 +453,9 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
           }
           const sharedWith = videoOfferedBy(otherProviders, pluginName, serviceId);
           if (sharedWith) console.log(chalk.yellow(`  ${setupSharedVideoWarning(sharedWith, providerName, serviceId)}`));
-
-          const knownModels = knownUpstreamModels(pluginName);
-          if (knownModels) console.log(chalk.dim(`  ${pluginName} serves: ${knownModels.join(', ')}`));
-          const upstream = await askUntil(rl, knownModels
-            ? `Upstream model [${serviceId}], or ${ENVIRONMENT_ALIAS_ANSWER} if the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON maps it: `
-            : `Upstream model [${serviceId}]: `, (answer) => {
-            const parsed = setupUpstreamModelAnswer(pluginName, serviceId, answer, aliasSource);
-            return 'problem' in parsed ? parsed : { value: parsed };
-          });
-          if (upstream.fromEnv) {
-            aliasSource = 'env';
-            mappedByEnv.push(serviceId);
-          } else if (upstream.upstreamModel) {
-            aliasSource = 'inline';
-          }
-          const svcInput = await askPrice(rl, 'Input price (USD/1M, or enter for provider default): ');
-          const svcOutput = await askPrice(rl, 'Output price (USD/1M, or enter for provider default): ');
-          // A model with its own prices doesn't take the provider's cached-input price, so ask for its own.
-          const ownPrices = svcInput !== undefined || svcOutput !== undefined;
-          const svcCached = ownPrices
-            ? await askPrice(
-                rl,
-                'Cached-input price (USD/1M, enter to bill it at the input price): ',
-                (value) => setupCachedPriceProblem(value, svcInput ?? inputUsd ?? 0),
-              )
-            : undefined;
-          const categoriesStr = await rl.question('Categories (comma-separated, e.g., chat,coding): ');
-          const capabilities = await promptServiceCapabilities(rl, setupServiceKind(pluginName, upstream.upstreamModel ?? serviceId));
-          const unitPriced = requiredUnitBillingProtocol(pluginName);
-          const billing = await askUntil(rl, unitPriced
-            ? `Unit billing models JSON by protocol (required, with a ${unitPriced} model, or env to use the seller's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON): `
-            : 'Unit billing models JSON by protocol (optional): ', (answer) => {
-            const parsed = setupUnitBillingAnswer(pluginName, answer, pricingSource);
-            return checked(parsed.problem ?? null, parsed);
-          });
-          const unitBillingModels = billing.models;
-          if (billing.fromEnv) pricingSource = 'env';
-          else if (billing.models) pricingSource = 'inline';
-
-          const service: SellerServiceConfig = {};
-          if (upstream.upstreamModel) service.upstreamModel = upstream.upstreamModel;
-
-          if (ownPrices) {
-            // A price left blank is the provider default, as the prompt says.
-            service.pricing = {
-              inputUsdPerMillion: svcInput ?? inputUsd ?? 0,
-              outputUsdPerMillion: svcOutput ?? outputUsd ?? 0,
-              ...(svcCached !== undefined ? { cachedInputUsdPerMillion: svcCached } : {}),
-            };
-          }
-
-          if (categoriesStr.trim()) {
-            service.categories = categoriesStr.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);
-          }
-          if (capabilities) {
-            service.capabilities = capabilities;
-          }
-          if (unitBillingModels) {
-            service.unitBillingModels = unitBillingModels;
-          }
-
-          services[serviceId] = service;
+          services[serviceId] = await interviewService(rl, { pluginName, serviceId, inputUsd, outputUsd }, sources);
           console.log(chalk.green(`  Added: ${serviceId}`));
-
-          const moreInput = await rl.question('\nAdd another service? (y/N): ');
-          addMore = moreInput.trim().toLowerCase() === 'y';
+          if ((await rl.question('\nAdd another service? (y/N): ')).trim().toLowerCase() !== 'y') break;
         }
 
         const providerEntry = buildSellerSetupProviderEntry({
@@ -463,7 +468,7 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
         });
 
         config.seller.providers[providerName] = providerEntry;
-        for (const warning of [...setupProviderModelWarnings(providerName, providerEntry, process.env, mappedByEnv), ...setupPricingWarnings(providerName, providerEntry, process.env)]) {
+        for (const warning of [...setupProviderModelWarnings(providerName, providerEntry, process.env, sources.mappedByEnv), ...setupPricingWarnings(providerName, providerEntry, process.env)]) {
           console.log(chalk.yellow(`  ${warning}`));
         }
 

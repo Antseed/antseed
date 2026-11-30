@@ -277,6 +277,18 @@ it.each([
   expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
 });
 
+it.each([
+  ['a short HTML page', () => new Response('<html>conflict</html>', { status: 409, headers: { 'content-type': 'text/html' } })],
+  ['an empty answer', () => new Response('', { status: 409 })],
+])('keeps a completed job open when its result answers %s with a status that says nothing final', async (_name, answer) => {
+  vi.stubGlobal('fetch', vi.fn()
+    .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))
+    .mockResolvedValueOnce(answer()));
+  const response = await stream(plugin.createProvider(config) as Provider);
+  expect(response.statusCode).toBe(502);
+  expect(Buffer.from(response.body).toString()).not.toContain('FAILED');
+});
+
 it('reports a job as FAILED without a reason when fal gives none', async () => {
   vi.stubGlobal('fetch', vi.fn()
     .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))

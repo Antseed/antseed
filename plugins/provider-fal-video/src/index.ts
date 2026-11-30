@@ -30,7 +30,6 @@ import {
   videoSubmitTimeoutMs,
   videoProviderBaseUrl,
   videoProviderServices,
-  fetchVideoFile,
 } from '@antseed/provider-core';
 
 export const FAL_DEFAULT_BASE_URL = 'https://queue.fal.run';
@@ -583,6 +582,9 @@ const plugin: AntseedProviderPlugin = {
           if (!resultResponse.ok) {
             // Only fal's documented 500 downstream_service_error is a temporary status that ends the job.
             if (temporary && !(resultResponse.status === 500 && isFalJobFailure(result))) return unavailable();
+            // An answer that isn't fal's (empty, or not a JSON object: an edge's page) says only its status, as an unread
+            // one does: only a status that means fal refused the job or no longer has it is final on its own.
+            if (result === null && !FAL_JOB_ENDED_STATUSES.has(resultResponse.status)) return unavailable();
             // fal reports a job it refused (bad input, content checks) as COMPLETED and answers its result with
             // a 4xx; a job whose result is already gone answers 404 "Request not found". A job whose model failed
             // behind fal is COMPLETED too, and its result answers 500 downstream_service_error on every fetch.
@@ -599,8 +601,7 @@ const plugin: AntseedProviderPlugin = {
           // fal media URLs are public; never send the seller key to them.
           // fal's result links have been fetched following redirects; only https ones are followed.
           // Fetched only once a download slot is free, so a busy seller never opens the file.
-          const videoURL = video.url;
-          return new VideoFile(async () => ({ file: await fetchVideoFile(videoURL, signal, { followHttpsRedirects: true }) }));
+          return VideoFile.at(video.url, signal, { followHttpsRedirects: true });
         });
       },
     };

@@ -1,10 +1,10 @@
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider, ProviderStreamCallbacks, SerializedHttpRequest } from '@antseed/node';
 import { keyTag, CREATE_BUDGET_MS, createSubmitTimeoutMs, JOB_DEADLINE_MS, jobRequestId } from './api.js';
-import { FAILED_JOB_RETENTION_MS } from './failed-jobs.js';
+import { FAILED_JOB_RETENTION_MS, FAILED_JOBS_DIR } from './failed-jobs.js';
 import plugin, { KNOWN_UPSTREAM_MODELS, RUNWARE_DEFAULT_BASE_URL } from './index.js';
 import { RUNWARE_VIDEO_MODELS, supportedParameters } from './translate.js';
 
@@ -529,7 +529,7 @@ describe('retrieve', () => {
     const lost = await stream(other);
     expect(lost.statusCode).toBe(502);
     expect(Buffer.from(lost.body).toString()).not.toContain('FAILED');
-    expect(existsSync(join(dataDir, 'runware-video-failed-jobs.json'))).toBe(false);
+    expect(existsSync(join(dataDir, FAILED_JOBS_DIR))).toBe(false);
     // The same account under a new key still has it: delivered.
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url === `${RUNWARE_DEFAULT_BASE_URL}/v1`
       ? runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] })
@@ -547,9 +547,10 @@ describe('retrieve', () => {
   it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0)('remembers a deadline failure it could not save, so a seller clock set back can\'t reopen the job', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
-    writeFileSync(join(dataDir, 'runware-video-failed-jobs.json'), '{}');
-    // The record reads but can't be written.
-    chmodSync(dataDir, 0o500);
+    const records = join(dataDir, FAILED_JOBS_DIR);
+    mkdirSync(records);
+    // Records read but can't be written.
+    chmodSync(records, 0o500);
     try {
       const fetchMock = vi.fn(async () => runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] }));
       vi.stubGlobal('fetch', fetchMock);
@@ -561,7 +562,7 @@ describe('retrieve', () => {
       expect(parse((await stream(p, late)).body)).toMatchObject({ status: 'FAILED', error: expect.stringContaining('deadline') });
       expect(fetchMock).not.toHaveBeenCalled();
     } finally {
-      chmodSync(dataDir, 0o700);
+      chmodSync(records, 0o700);
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
@@ -729,9 +730,9 @@ describe('retrieve', () => {
     vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'contentModerated', status: 'error', message: 'The prompt "a secret plan" was refused', taskUUID: TASK }] }, 400)));
     // The buyer still gets Runware's reason; the record on disk does not.
     expect(parse((await stream(provider({ ANTSEED_DATA_DIR: dataDir }), retrieve())).body)).toEqual({ status: 'FAILED', error: 'The prompt "a secret plan" was refused' });
-    const saved = readFileSync(join(dataDir, 'runware-video-failed-jobs.json'), 'utf8');
+    const saved = readFileSync(join(dataDir, FAILED_JOBS_DIR, `${TASK}.json`), 'utf8');
     expect(saved).not.toContain('secret');
-    expect(JSON.parse(saved)[TASK].reason).toBe('Runware reports the job failed');
+    expect(JSON.parse(saved).reason).toBe('Runware reports the job failed');
     vi.unstubAllEnvs();
     rmSync(dataDir, { recursive: true, force: true });
   });
@@ -774,18 +775,19 @@ describe('retrieve', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('polls nothing it might have failed while the saved record can\'t be read, and never overwrites it', async () => {
+  it('polls nothing it might have failed while its saved record can\'t be read', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
-    writeFileSync(join(dataDir, 'runware-video-failed-jobs.json'), '{ broken');
+    mkdirSync(join(dataDir, FAILED_JOBS_DIR));
+    writeFileSync(join(dataDir, FAILED_JOBS_DIR, `${TASK}.json`), '{ broken');
     const fetchMock = vi.fn(async () => runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] }));
     vi.stubGlobal('fetch', fetchMock);
     const p = provider({ ANTSEED_DATA_DIR: dataDir });
     expect((await stream(p, retrieve())).statusCode).toBe(502);
     expect(fetchMock).not.toHaveBeenCalled();
-    // Its deadline still ends the job, and the unreadable file stays as it was.
+    // Its deadline still ends the job, whose record then holds that failure.
     expect(parse((await stream(p, retrieve(JOB_DEADLINE_MS + 1))).body)).toMatchObject({ status: 'FAILED' });
-    expect(readFileSync(join(dataDir, 'runware-video-failed-jobs.json'), 'utf8')).toBe('{ broken');
+    expect(JSON.parse(readFileSync(join(dataDir, FAILED_JOBS_DIR, `${TASK}.json`), 'utf8'))).toMatchObject({ reason: expect.stringContaining('deadline') });
     rmSync(dataDir, { recursive: true, force: true });
   });
 
@@ -802,15 +804,15 @@ describe('retrieve', () => {
     expect((await stream(p, retrieve())).statusCode).toBe(200);
   });
 
-  it('removes failed jobs a day past their deadline from the saved file when it starts', () => {
+  it('removes failed jobs a day past their deadline when it starts', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
     const OLD = '1c9e0d4f-7b63-4d2a-8e66-3a1d7c2b8b21';
-    writeFileSync(join(dataDir, 'runware-video-failed-jobs.json'), JSON.stringify({
-      [TASK]: { acceptedAt: Date.now() - JOB_DEADLINE_MS - 1, reason: 'past its deadline' },
-      [OLD]: { acceptedAt: Date.now() - FAILED_JOB_RETENTION_MS - 1, reason: 'expired' },
-    }));
+    const records = join(dataDir, FAILED_JOBS_DIR);
+    mkdirSync(records);
+    writeFileSync(join(records, `${TASK}.json`), JSON.stringify({ acceptedAt: Date.now() - JOB_DEADLINE_MS - 1, reason: 'past its deadline' }));
+    writeFileSync(join(records, `${OLD}.json`), JSON.stringify({ acceptedAt: Date.now() - FAILED_JOB_RETENTION_MS - 1, reason: 'expired' }));
     provider({ ANTSEED_DATA_DIR: dataDir });
-    expect(Object.keys(JSON.parse(readFileSync(join(dataDir, 'runware-video-failed-jobs.json'), 'utf8')))).toEqual([TASK]);
+    expect(readdirSync(records)).toEqual([`${TASK}.json`]);
     rmSync(dataDir, { recursive: true, force: true });
   });
 

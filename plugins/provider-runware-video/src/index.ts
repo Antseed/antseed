@@ -33,6 +33,7 @@ import {
   classifyRunwareCreate,
   classifyRunwarePoll,
   type RunwareCreateAnswer,
+  type RunwarePoll,
   createSubmitTimeoutMs,
   isRunwareMediaHost,
   isUnavailablePollStatus,
@@ -257,6 +258,15 @@ const plugin: AntseedProviderPlugin = {
 
     const streamUpstream = createVideoResponseStreamer(maxDownloads);
     const deliveries = deliveryTracker();
+    /** Where Runware says a task stands. A status that says nothing about the job is read as soon as it arrives: its body may never come. */
+    const pollRunware = async (taskUUID: string, signal: AbortSignal): Promise<RunwarePoll> => {
+      const response = await call([{ taskType: 'getResponse', taskUUID }], signal);
+      if (isUnavailablePollStatus(response.status)) {
+        await response.body?.cancel().catch(() => {});
+        return { state: 'unavailable' };
+      }
+      return classifyRunwarePoll(response.status, await readJson(response), taskUUID);
+    };
     const failedJobs = failedJobStore(dataDir);
     /**
      * Ends a job Runware reports failed, with Runware's `reason` for the buyer: FAILED, which lets the seller release the
@@ -354,13 +364,7 @@ const plugin: AntseedProviderPlugin = {
             // polled until the record can be read again (its deadline still ends it).
             if (failed === 'unreadable') return statusUnavailable(request);
             hold.claim(taskUUID);
-            const response = await call([{ taskType: 'getResponse', taskUUID }], signal);
-            // As soon as it arrives: a status that says nothing about the job needs no body, which may never come.
-            if (isUnavailablePollStatus(response.status)) {
-              await response.body?.cancel().catch(() => {});
-              return statusUnavailable(request);
-            }
-            const poll = classifyRunwarePoll(response.status, await readJson(response), taskUUID);
+            const poll = await pollRunware(taskUUID, signal);
             if (poll.state === 'unavailable') return statusUnavailable(request);
             if (poll.state === 'failed') {
               // A task Runware doesn't know is lost only under the key that submitted it: another (a new provider's, or a new

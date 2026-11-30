@@ -251,6 +251,11 @@ export function createVideoResponseStreamer(maxDownloads: number): VideoStreamer
  */
 export class VideoFile {
   constructor(readonly source: VideoSource) {}
+
+  /** The finished video at `url`, fetched as `fetchVideoFile` does only once a download slot is free. */
+  static at(url: string, signal: AbortSignal, options?: VideoFileOptions): VideoFile {
+    return new VideoFile(async () => ({ file: await fetchVideoFile(url, signal, options) }));
+  }
 }
 
 /**

@@ -115,14 +115,18 @@ describe('writeJsonFileAtomic', () => {
 });
 
 describe('readDurableJsonRecord', () => {
-  it('reads a record only once its directory is on disk, so one whose sync failed counts only when a sync works', () => {
+  it('reads a record and then syncs its directory, so what it read is on disk', () => {
     dir = mkdtempSync(join(tmpdir(), 'json-file-'));
-    if (process.platform === 'win32') return;
-    // The rename lands but its directory sync fails: the record is visible, not yet durable.
     writeJsonFileAtomic(dir, 'record.json', { a: 1 });
-    sync.failOnce = dir;
-    expect(() => readDurableJsonRecord(dir, 'record.json')).toThrow('EIO');
+    sync.synced = [];
     expect(readDurableJsonRecord(dir, 'record.json')).toEqual({ a: 1 });
-    expect(readDurableJsonRecord(join(dir, 'missing'), 'record.json')).toEqual({});
+    if (process.platform !== 'win32') expect(sync.synced).toEqual([dir]);
+    // A record whose directory sync fails is not taken as read.
+    if (process.platform !== 'win32') {
+      sync.failOnce = dir;
+      expect(() => readDurableJsonRecord(dir, 'record.json')).toThrow('EIO');
+    }
+    expect(readDurableJsonRecord(dir, 'missing.json')).toBeUndefined();
+    expect(readDurableJsonRecord(join(dir, 'missing'), 'record.json')).toBeUndefined();
   });
 });

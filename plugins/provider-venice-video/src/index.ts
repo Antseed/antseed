@@ -16,7 +16,6 @@ import {
   retrieveVideo,
   videoDownloadError,
   videoJsonResponse,
-  fetchVideoFile,
   readJsonRecord,
   videoProviderServices,
   writeJsonFileAtomic,
@@ -571,7 +570,7 @@ const plugin: AntseedProviderPlugin = {
             ? takeDownloadUrl(queueId)
             : undefined;
           // Fetched only once a download slot is free, so a busy seller never opens the file.
-          if (downloadUrl) return new VideoFile(async () => ({ file: await fetchVideoFile(downloadUrl, signal) }));
+          if (downloadUrl) return VideoFile.at(downloadUrl, signal);
           const failed = terminalRetrieveFailure(upstream.status, body);
           if (failed) {
             // A refusal reason can describe the buyer's prompt or media.
