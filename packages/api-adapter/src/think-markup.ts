@@ -32,6 +32,12 @@ export interface LeadingThinkMarkupFilter {
 
 const LEADING_WHITESPACE = /^\s*/;
 
+/**
+ * How much of an open block is held before it is settled as reasoning. A leaked block this long is the model
+ * thinking, not an answer that names the tag; holding it any longer would only delay the client.
+ */
+export const MAX_HELD_BLOCK_CHARS = 32_768;
+
 /** Strips a leading think block or a lone closing think tag from an answer's text, streamed delta by delta. */
 export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
   // start: still deciding whether the text opens with a tag. block: inside a leading <tag>…</tag>, held whole
@@ -42,6 +48,8 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
   let closeTag = '';
   // The whitespace and opening tag of a held block, given back if the block turns out to be text.
   let blockOpening = '';
+  // How much of `held` has been searched for the closing tag: each delta is read once, not the block again.
+  let searched = 0;
 
   const afterTag = (rest: string, pieces: ThinkMarkupPiece[]): void => {
     state = 'afterTag';
@@ -52,21 +60,29 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
   };
 
   const inBlock = (pieces: ThinkMarkupPiece[]): void => {
-    const end = held.indexOf(closeTag);
+    // A closing tag can straddle the last delta: search from just before where the last search ended.
+    const end = held.indexOf(closeTag, Math.max(0, searched - (closeTag.length - 1)));
+    searched = held.length;
     if (end >= 0) {
       const reasoning = held.slice(0, end);
       const rest = held.slice(end + closeTag.length);
       held = '';
+      searched = 0;
       blockOpening = '';
       if (reasoning.length > 0) pieces.push({ kind: 'reasoning', text: reasoning });
       afterTag(rest, pieces);
       return;
     }
-    if (state === 'block') return;
+    if (state === 'block' && held.length <= MAX_HELD_BLOCK_CHARS) return;
+    if (state === 'block') {
+      state = 'thinking';
+      blockOpening = '';
+    }
     // Settled as reasoning: it streams, holding back only what could be the start of the closing tag.
     const keep = partialSuffixLength(held, closeTag);
     if (held.length > keep) pieces.push({ kind: 'reasoning', text: held.slice(0, held.length - keep) });
     held = held.slice(held.length - keep);
+    searched = held.length;
   };
 
   const atStart = (pieces: ThinkMarkupPiece[]): void => {
@@ -74,6 +90,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
     for (const tag of THINK_TAGS) {
       if (start.startsWith(`</${tag}>`)) {
         held = '';
+        searched = 0;
         afterTag(start.slice(tag.length + 3), pieces);
         return;
       }
@@ -82,6 +99,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
         closeTag = `</${tag}>`;
         blockOpening = held.slice(0, held.length - start.length + tag.length + 2);
         held = start.slice(tag.length + 2);
+        searched = 0;
         inBlock(pieces);
         return;
       }
@@ -90,6 +108,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
     state = 'text';
     pieces.push({ kind: 'text', text: held });
     held = '';
+    searched = 0;
   };
 
   return {
@@ -118,6 +137,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       // The start stays undecided: a lone closing tag right after the call is still the seller's markup.
       const text = held;
       held = '';
+      searched = 0;
       return [{ kind: 'text', text }];
     },
     end(turnEnded) {
@@ -125,6 +145,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       const asText = state === 'block' && turnEnded;
       const rest = asText ? blockOpening + held : held;
       held = '';
+      searched = 0;
       blockOpening = '';
       if (rest.length === 0) return [];
       return [{ kind: open && !asText ? 'reasoning' : 'text', text: rest }];

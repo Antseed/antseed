@@ -3,6 +3,7 @@ import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter } from '../src/stream-transform.js';
 import type { ServiceApiProtocol } from '../src/types.js';
 import { parseSseBuffer } from '../src/utils.js';
+import { createLeadingThinkMarkupFilter } from '../src/think-markup.js';
 import { translateChatBody, translateChatStream } from './chat-stream-support.js';
 
 // Some chat sellers leak the model's think markup into `content`: a lone closing tag (`</mm:think>`, as one
@@ -304,4 +305,29 @@ describe('think markup from a Messages or Responses seller', () => {
     ].join('');
     expect(stream('openai-responses', 'anthropic-messages', responsesSse)).toContain(JSON.stringify(LITERAL).slice(1, -1));
   });
+});
+
+describe('a long think block that does not close', () => {
+  it('is held only up to a bound, then streams as reasoning while it goes on', () => {
+    const chunk = 'x'.repeat(1000);
+    const frames = [frame({ role: 'assistant' }), frame({ content: '<think>' }), ...Array.from({ length: 60 }, () => frame({ content: chunk }))];
+    const events = translateChatStream('openai-responses', [...frames, frame({}, 'length')]);
+    const reasoningDeltas = events.filter((e) => e.event === 'response.reasoning_text.delta');
+    // Streaming starts well before the end, and all of the block arrives, in order.
+    expect(reasoningDeltas.length).toBeGreaterThan(1);
+    expect(reasoningDeltas.map((e) => e.data.delta).join('')).toBe(chunk.repeat(60));
+    expect(events.filter((e) => e.event === 'response.output_text.delta')).toEqual([]);
+  });
+
+  it('reads each delta once: a block of many small deltas is not rescanned from its start', () => {
+    const filter = createLeadingThinkMarkupFilter();
+    const pieces = [...filter.push('<think>')];
+    const started = performance.now();
+    for (let i = 0; i < 100_000; i++) pieces.push(...filter.push('ab'));
+    pieces.push(...filter.push('</think>Done.'), ...filter.end(true));
+    expect(performance.now() - started).toBeLessThan(1500);
+    expect(pieces.filter((p) => p.kind === 'reasoning').map((p) => p.text).join('')).toBe('ab'.repeat(100_000));
+    expect(pieces.filter((p) => p.kind === 'text').map((p) => p.text).join('')).toBe('Done.');
+  });
+
 });
