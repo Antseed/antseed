@@ -215,14 +215,13 @@ export function requireCryptoConfig(
   const resolved = resolveChainConfig({
     ...crypto,
     ...(rpcUrlOverride ? { rpcUrl: rpcUrlOverride } : {}),
-    fallbackRpcUrls: overrides.fallbackRpcUrls ?? crypto.fallbackRpcUrls,
   });
+  const fallbackRpcUrls = overrides.fallbackRpcUrls
+    ?? (resolved.fallbackRpcUrls?.length ? resolved.fallbackRpcUrls : undefined);
   return {
     ...crypto,
     rpcUrl: rpcUrlOverride || crypto.rpcUrl || resolved.rpcUrl,
-    ...(overrides.fallbackRpcUrls !== undefined || resolved.fallbackRpcUrls?.length
-      ? { fallbackRpcUrls: resolved.fallbackRpcUrls }
-      : {}),
+    ...(fallbackRpcUrls !== undefined ? { fallbackRpcUrls } : {}),
     usdcContractAddress: crypto.usdcContractAddress || resolved.usdcContractAddress,
     depositsContractAddress: crypto.depositsContractAddress || resolved.depositsContractAddress,
     channelsContractAddress: crypto.channelsContractAddress || resolved.channelsContractAddress,
