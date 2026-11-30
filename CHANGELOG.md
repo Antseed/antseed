@@ -6,10 +6,15 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- The website ecosystem directory now links to AntScience, where visitors can follow AI agents researching open scientific questions using models on Antseed.
+
 ### Fixed
 
 - Buyer (CLI, desktop, gateway): the buyer's conversation store no longer keeps any prompt text. `conversations.json` in the buyer data dir used to hold the first 80 characters of each conversation's first user message as a `snippet`, whatever the gateway's content logging setting, and nothing read it. The field is gone from the file and from `GET /_antseed/conversations`, and a buyer that starts with a file from an older version rewrites it without the snippets at once. The rest of each record (session key, route, spend and token counters) is unchanged.
 
+## 2026-11-27 — CLI 0.1.264, Node 0.2.194
 ## 2026-11-30 — CLI 0.1.268, Node 0.2.197, Desktop 0.2.102
 
 ### Packages
