@@ -123,6 +123,18 @@ export class JobRunner {
     return job;
   }
 
+  /**
+   * Record a transaction the wallet sent after its request was cancelled. The job already failed and
+   * ran no later step; this keeps the confirmed transaction in Activity so it is not retried blindly.
+   */
+  recordLate(id: string, label: string, hash: string): void {
+    const job = this.jobs.get(id);
+    if (!job || job.steps.some(step => step.hash === hash)) return;
+    job.steps.push({ at: Date.now(), label, hash });
+    if (job.status === 'failed') job.error = 'You cancelled this wallet request, but your wallet sent it anyway and it confirmed on-chain. Later steps of this action were not run. Check your positions before retrying.';
+    this.persist();
+  }
+
   private prune(): void {
     const cutoff = Date.now() - JOB_RETENTION_MS;
     for (const [id, job] of this.jobs) {

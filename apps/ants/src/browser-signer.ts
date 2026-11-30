@@ -17,13 +17,21 @@ export interface BrowserTransaction {
   submittedHash?: string;
   approvalStarted?: boolean;
 }
-interface Pending {
+/** What a submitted hash is checked against before it counts as the reviewed transaction. */
+interface Reviewed {
   request: BrowserTransaction;
   provider: Provider;
   nonceFloor: number;
+}
+interface Pending extends Reviewed {
   resolve: (tx: TransactionResponse) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+/** A request cancelled while its wallet prompt was open: the wallet may still send it. */
+interface Abandoned extends Reviewed {
+  onLate: (tx: TransactionResponse) => void;
+  at: number;
 }
 
 /** How long an unopened request waits for someone to click Approve. */
@@ -41,11 +49,19 @@ async function isDelegatedAccount(provider: Provider, address: string): Promise<
   return (await provider.getCode(address)).toLowerCase().startsWith('0xef0100');
 }
 
+/** No hash reported and no wallet prompt opened: dropping it cannot lose a transaction. */
+const isUnopened = (request: BrowserTransaction) => !request.submittedHash && !request.approvalStarted;
+
+function assertHash(hash: string | undefined): asserts hash is string {
+  if (!hash || !/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new Error('Invalid transaction hash.');
+}
+
 const sleep = (ms: number) => new Promise<void>((resolve) => { const t = setTimeout(resolve, ms); t.unref?.(); });
 
 /** One wallet approval at a time. No private key or local transaction signer is held here. */
 export class BrowserSigning {
   private pending: Pending | null = null;
+  private readonly abandoned = new Map<string, Abandoned>();
   private generation = 0;
   constructor(private readonly chainId: number) {}
   get request(): BrowserTransaction | null { return this.pending?.request ?? null; }
@@ -56,11 +72,13 @@ export class BrowserSigning {
     this.generation++;
     const pending = this.pending;
     // A broadcast transaction must still be reconciled. The old signer cannot start another step.
-    if (pending && !pending.request.submittedHash && !pending.request.approvalStarted) {
-      clearTimeout(pending.timer);
-      this.pending = null;
-      pending.reject(new Error(reason));
-    }
+    if (pending && isUnopened(pending.request)) this.drop(pending, reason);
+  }
+  /** Clear the active request and fail the step waiting on it. */
+  private drop(pending: Pending, reason: string): void {
+    clearTimeout(pending.timer);
+    if (this.pending === pending) this.pending = null;
+    pending.reject(new Error(reason));
   }
   async send(address: string, provider: Provider, generation: number, tx: TransactionRequest): Promise<TransactionResponse> {
     if (generation !== this.generation) throw new Error('The signing wallet changed. Reopen the action.');
@@ -83,32 +101,35 @@ export class BrowserSigning {
     const timer = setTimeout(() => {
       const pending = this.pending;
       if (!pending || pending.request.id !== id || pending.request.submittedHash) return;
-      this.pending = null;
-      pending.reject(new Error(pending.request.approvalStarted
+      this.drop(pending, pending.request.approvalStarted
         ? 'Wallet approval expired. If you confirmed this transaction in your wallet, check it there before retrying; nothing was automatically resubmitted.'
-        : 'Wallet approval expired. No transaction was automatically retried.'));
+        : 'Wallet approval expired. No transaction was automatically retried.');
     }, ms);
     timer.unref();
     return timer;
   }
   /** True when a switch may drop the pending request: nothing was submitted and no wallet prompt is open. */
   get switchable(): boolean {
-    const request = this.pending?.request;
-    return !!request && !request.submittedHash && !request.approvalStarted;
+    return !!this.pending && isUnopened(this.pending.request);
   }
   /**
    * Abandon a request the user can no longer finish (wallet prompt closed or lost, page reloaded).
-   * Once a transaction hash was reported it must still be reconciled, so it cannot be cancelled.
+   * The waiting step fails, so the action runs no later step. If the wallet prompt was open, the
+   * wallet may still send it: a hash reported later is verified like any other and passed to
+   * `onLate`, so the transaction is recorded instead of silently landing.
    */
-  abandon(id: string): void {
+  abandon(id: string, onLate?: (tx: TransactionResponse) => void): void {
     const pending = this.pending;
     if (!pending || pending.request.id !== id) throw new Error('This wallet request is no longer active.');
     if (pending.request.submittedHash) throw new Error('This transaction was already submitted. Wait for its confirmation.');
-    clearTimeout(pending.timer);
-    this.pending = null;
-    pending.reject(new Error(pending.request.approvalStarted
-      ? 'You cancelled this wallet request. If your wallet still shows it, reject it there; nothing was automatically resubmitted.'
-      : 'You cancelled this wallet request. No transaction was submitted.'));
+    if (isUnopened(pending.request)) {
+      this.drop(pending, 'You cancelled this wallet request. No transaction was submitted.');
+      return;
+    }
+    const now = Date.now();
+    for (const [key, entry] of this.abandoned) if (now - entry.at > APPROVAL_WINDOW_MS) this.abandoned.delete(key);
+    if (onLate) this.abandoned.set(id, { request: pending.request, provider: pending.provider, nonceFloor: pending.nonceFloor, onLate, at: now });
+    this.drop(pending, 'You cancelled this wallet request, but your wallet may still send it. Reject it there if it is still open. A transaction it already sent is recorded in Activity once it confirms; check Activity before retrying.');
   }
   begin(id: string): void {
     const pending = this.pending;
@@ -122,40 +143,56 @@ export class BrowserSigning {
   }
   async complete(id: string, hash?: string, error?: string): Promise<void> {
     const pending = this.pending;
-    if (!pending || pending.request.id !== id) throw new Error('This wallet request is no longer active.');
+    if (!pending || pending.request.id !== id) return this.completeAbandoned(id, hash, error);
     if (pending.request.submittedHash) {
       if (pending.request.submittedHash === hash) return;
       throw new Error('A transaction has already been submitted for this request.');
     }
     if (error) {
-      clearTimeout(pending.timer); this.pending = null;
-      pending.reject(new Error(safeWalletFailure(error)));
+      this.drop(pending, safeWalletFailure(error));
       return;
     }
-    if (!hash || !/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new Error('Invalid transaction hash.');
+    assertHash(hash);
     pending.request.submittedHash = hash;
     clearTimeout(pending.timer);
     // Keep HTTP acknowledgment short; the job continues only after chain verification.
     void (async () => {
-      try {
-        const receipt = await this.awaitReceipt(pending.provider, hash);
-        if (!receipt) throw new Error(`Transaction ${hash} was not confirmed within 30 minutes. It may still be pending in your wallet; check it there before retrying. Nothing was automatically resubmitted.`);
-        const tx = await this.lookupTransaction(pending.provider, hash);
-        const expected = pending.request;
-        if (!tx) throw new Error(`Transaction ${hash} confirmed but could not be read back from the RPC endpoints. Check it in the explorer before retrying.`);
-        const sameSender = tx.nonce >= pending.nonceFloor && tx.chainId === BigInt(expected.chainId) && getAddress(tx.from) === expected.from;
-        const verbatim = sameSender && !!tx.to && getAddress(tx.to) === expected.to && tx.data.toLowerCase() === expected.data.toLowerCase() && tx.value === BigInt(expected.value);
-        // An EIP-7702 smart account (MetaMask's delegator) routes the call through its delegation
-        // framework, so the outer transaction targets that framework instead of our contract.
-        // Accept it when the same account sent it and the reviewed contract emitted an event in the receipt.
-        if (!verbatim && !(sameSender && await isDelegatedAccount(pending.provider, expected.from) && receipt.logs.some(log => getAddress(log.address) === expected.to))) {
-          throw new Error('Submitted transaction does not match the reviewed wallet request.');
-        }
-        if (receipt.status !== 1) throw new Error('Transaction failed on-chain. Check the transaction before retrying.');
-        pending.resolve(tx);
-      } catch (err) { pending.reject(err instanceof Error ? err : new Error(String(err))); }
+      try { pending.resolve(await this.verify(pending, hash)); }
+      catch (err) { pending.reject(err instanceof Error ? err : new Error(String(err))); }
       finally { if (this.pending === pending) this.pending = null; }
     })();
+  }
+  /** A wallet answering after its request was cancelled: record a sent transaction, ignore a rejection. */
+  private completeAbandoned(id: string, hash?: string, error?: string): void {
+    const late = this.abandoned.get(id);
+    if (!late) throw new Error('This wallet request is no longer active.');
+    if (error) { this.abandoned.delete(id); return; }
+    if (late.request.submittedHash) {
+      if (late.request.submittedHash === hash) return;
+      throw new Error('A transaction has already been submitted for this request.');
+    }
+    assertHash(hash);
+    late.request.submittedHash = hash;
+    void this.verify(late, hash).then(late.onLate, () => { /* Not the reviewed transaction, or it failed: nothing to record. */ })
+      .finally(() => this.abandoned.delete(id));
+  }
+  /** Wait for `hash` and check it is the reviewed transaction, sent by the same wallet, and that it succeeded. */
+  private async verify(reviewed: Reviewed, hash: string): Promise<TransactionResponse> {
+    const receipt = await this.awaitReceipt(reviewed.provider, hash);
+    if (!receipt) throw new Error(`Transaction ${hash} was not confirmed within 30 minutes. It may still be pending in your wallet; check it there before retrying. Nothing was automatically resubmitted.`);
+    const tx = await this.lookupTransaction(reviewed.provider, hash);
+    const expected = reviewed.request;
+    if (!tx) throw new Error(`Transaction ${hash} confirmed but could not be read back from the RPC endpoints. Check it in the explorer before retrying.`);
+    const sameSender = tx.nonce >= reviewed.nonceFloor && tx.chainId === BigInt(expected.chainId) && getAddress(tx.from) === expected.from;
+    const verbatim = sameSender && !!tx.to && getAddress(tx.to) === expected.to && tx.data.toLowerCase() === expected.data.toLowerCase() && tx.value === BigInt(expected.value);
+    // An EIP-7702 smart account (MetaMask's delegator) routes the call through its delegation
+    // framework, so the outer transaction targets that framework instead of our contract.
+    // Accept it when the same account sent it and the reviewed contract emitted an event in the receipt.
+    if (!verbatim && !(sameSender && await isDelegatedAccount(reviewed.provider, expected.from) && receipt.logs.some(log => getAddress(log.address) === expected.to))) {
+      throw new Error('Submitted transaction does not match the reviewed wallet request.');
+    }
+    if (receipt.status !== 1) throw new Error('Transaction failed on-chain. Check the transaction before retrying.');
+    return tx;
   }
   /** ethers 6 rejects with TIMEOUT rather than resolving null; keep polling in slices while the transaction may still land. */
   private async awaitReceipt(provider: Provider, hash: string): Promise<TransactionReceipt | null> {

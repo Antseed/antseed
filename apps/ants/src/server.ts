@@ -184,7 +184,8 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
         if (next === ZeroAddress) throw new Error('Connect a non-zero wallet address.');
         if (next && body.chainId !== chain.evmChainId) throw new Error('Switch your wallet to the dashboard network.');
         const current = await context.signer?.getAddress() ?? null;
-        if (next && selectedAddress && !jobs.busy) await assertSelectedWallet(context, selectedAddress, next, 'connection');
+        // Check the wallet before a switch may drop an unopened request, so an unrelated wallet cannot cancel it.
+        if (next && selectedAddress && (!jobs.busy || browserSigning.switchable)) await assertSelectedWallet(context, selectedAddress, next, 'connection');
         // A tab without a wallet (still reconnecting, or a second tab opened from VPR) must not
         // downgrade the connected session; only an explicit disconnect clears the signer.
         if (next === current || (next === null && !body.disconnect)) {
@@ -194,8 +195,9 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
           return { ok: true, data: { changed: false } };
         }
         // Check before cancelling: a refused switch must not poison the running job's signer.
-        // An unopened approval is dropped on switch (the job fails); an open prompt or a submitted
-        // transaction keeps the session until it is approved, rejected or cancelled from its notice.
+        // A switch drops an unopened approval (the job fails). An open wallet prompt keeps the session
+        // until it is approved, rejected or cancelled; a submitted transaction until it confirms.
+        // Rechecked after the wallet check above, which may have waited on the chain.
         if (jobs.busy && !(next === null && body.disconnect) && !browserSigning.switchable) return reply.code(409).send({ ok: false, error: 'A wallet request is still open. Approve or reject it in your wallet, or cancel it from its notification.' });
         browserSigning.cancel();
         context.address = selectedAddress ?? next ?? context.address;
@@ -217,7 +219,17 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
       catch (error) { return reply.code(409).send({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
     app.post<{ Body: { id: string } }>('/api/wallet/cancel', async (request, reply) => {
-      try { browserSigning.abandon(request.body?.id); return { ok: true, data: {} }; }
+      try {
+        const transaction = browserSigning.request;
+        const job = transaction ? jobs.list(selectedAddress ?? transaction.from).find(item => item.status === 'running') : undefined;
+        browserSigning.abandon(request.body?.id, job && (tx => {
+          jobs.recordLate(job.id, 'Sent by your wallet after you cancelled', tx.hash);
+          views.invalidate();
+          void rememberTransaction(tx.hash).catch(() => { /* Position history refreshes on the next confirmed action. */ });
+          try { options.onActionFinished?.(); } catch { /* The host can refresh on focus. */ }
+        }));
+        return { ok: true, data: {} };
+      }
       catch (error) { return reply.code(409).send({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
     app.get('/api/wallet/request', async () => {

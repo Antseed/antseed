@@ -175,6 +175,8 @@ export function JobsProvider({ children }: { children: ReactNode }) {
         for (const step of job.steps) {
           if (!step.hash || seen.hashes.has(step.hash)) continue;
           seen.hashes.add(step.hash);
+          // A transaction recorded after its job ended (sent after a cancel) changes balances too.
+          if (seen.terminal) { finished = true; confirmed = true; }
           if (!silent) pushToast({ tone: 'success', jobId: job.id, title: `${titleForJob(job.id)} · Confirmed`, body: step.label, hash: step.hash, sticky: false });
         }
         if (job.status !== 'running' && !seen.terminal) {

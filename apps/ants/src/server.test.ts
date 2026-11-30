@@ -125,16 +125,17 @@ describe('selected account browser sessions', () => {
     await vi.waitFor(() => expect(server.busy).toBe(false));
   });
 
-  it.each(['unopened', 'opened', 'submitted'])('handles disconnect during an %s wallet request safely', async phase => {
-    const { server, selected, connect, headers } = await setup();
+  /** Start an action whose single transaction waits on the browser wallet; resolves once its request is pending. */
+  async function pendingRequest(context: Awaited<ReturnType<typeof setup>>) {
+    const { server, selected, connect, headers } = context;
     const destination = Wallet.createRandom().address;
     const hash = `0x${'ab'.repeat(32)}`;
-    let confirm!: (receipt: { status: number }) => void;
+    let confirmReceipt: ((receipt: { status: number; logs: [] }) => void) | undefined;
     const provider = {
       getNetwork: async () => ({ chainId: 31337n }),
       getTransactionCount: async () => 0,
       call: async () => '0x',
-      waitForTransaction: () => new Promise(resolve => { confirm = resolve; }),
+      waitForTransaction: () => new Promise(resolve => { confirmReceipt = resolve; }),
       getTransaction: async () => ({ from: selected.address, to: destination, chainId: 31337n, nonce: 0, data: '0x', value: 0n, hash }),
     };
     vi.spyOn(server.context, 'provider').mockReturnValue(provider as never);
@@ -143,95 +144,122 @@ describe('selected account browser sessions', () => {
       return { hash: transaction.hash } as never;
     });
     await connect(selected.address);
-    const response = await server.app.inject({ method: 'POST', url: '/api/seller/register', headers, payload: {} });
-    const jobId = response.json().data.id;
+    const jobId: string = (await server.app.inject({ method: 'POST', url: '/api/seller/register', headers, payload: {} })).json().data.id;
     let requestId = '';
     await vi.waitFor(async () => {
       const pending = (await server.app.inject({ url: '/api/wallet/request', headers })).json().data;
       expect(pending).not.toBeNull();
       requestId = pending.id;
     });
-    if (phase !== 'unopened') await server.app.inject({ method: 'POST', url: '/api/wallet/begin', headers, payload: { id: requestId } });
-    if (phase === 'submitted') await server.app.inject({ method: 'POST', url: '/api/wallet/result', headers, payload: { id: requestId, hash } });
+    const post = (url: string, payload: object) => server.app.inject({ method: 'POST', url, headers, payload });
+    return {
+      hash,
+      jobId,
+      requestId,
+      begin: () => post('/api/wallet/begin', { id: requestId }),
+      submit: () => post('/api/wallet/result', { id: requestId, hash }),
+      cancel: () => post('/api/wallet/cancel', { id: requestId }),
+      pending: async () => (await server.app.inject({ url: '/api/wallet/request', headers })).json().data,
+      job: async () => (await server.app.inject({ url: `/api/jobs/${jobId}`, headers })).json().data,
+      confirm: async () => {
+        await vi.waitFor(() => expect(confirmReceipt).toBeTypeOf('function'));
+        confirmReceipt!({ status: 1, logs: [] });
+      },
+    };
+  }
+
+  it.each(['unopened', 'opened', 'submitted'])('handles disconnect during an %s wallet request safely', async phase => {
+    const context = await setup();
+    const { server, selected, headers } = context;
+    const request = await pendingRequest(context);
+    if (phase !== 'unopened') await request.begin();
+    if (phase === 'submitted') await request.submit();
     const disconnected = await server.app.inject({ method: 'POST', url: '/api/wallet', headers, payload: { disconnect: true } });
     expect(disconnected.statusCode).toBe(200);
     expect(server.context.signer).toBeUndefined();
     expect(server.context.address).toBe(selected.address);
     if (phase !== 'unopened') {
       expect(server.busy).toBe(true);
-      if (phase === 'opened') await server.app.inject({ method: 'POST', url: '/api/wallet/result', headers, payload: { id: requestId, hash } });
-      await vi.waitFor(() => expect(confirm).toBeTypeOf('function'));
-      confirm({ status: 1 });
+      if (phase === 'opened') await request.submit();
+      await request.confirm();
     }
     await vi.waitFor(() => expect(server.busy).toBe(false));
-    const job = (await server.app.inject({ url: `/api/jobs/${jobId}`, headers })).json().data;
+    const job = await request.job();
     expect(job.status).toBe(phase === 'unopened' ? 'failed' : 'done');
     if (phase === 'unopened') expect(job.error).toContain('Wallet or network changed');
   });
 
   it.each(['unopened', 'opened'])('never leaves an %s wallet request blocking the session', async phase => {
-    const { server, selected, operator, connect, headers } = await setup();
-    const destination = Wallet.createRandom().address;
-    const provider = { getNetwork: async () => ({ chainId: 31337n }), getTransactionCount: async () => 0, call: async () => '0x' };
-    vi.spyOn(server.context, 'provider').mockReturnValue(provider as never);
-    vi.spyOn(service, 'registerBinding').mockImplementation(async () => {
-      const transaction = await server.context.requireSigner().sendTransaction({ to: destination });
-      return { hash: transaction.hash } as never;
-    });
-    await connect(selected.address);
-    const jobId = (await server.app.inject({ method: 'POST', url: '/api/seller/register', headers, payload: {} })).json().data.id;
-    let requestId = '';
-    await vi.waitFor(async () => {
-      const pending = (await server.app.inject({ url: '/api/wallet/request', headers })).json().data;
-      expect(pending).not.toBeNull();
-      requestId = pending.id;
-    });
+    const context = await setup();
+    const { server, operator, connect } = context;
+    const request = await pendingRequest(context);
     if (phase === 'opened') {
-      await server.app.inject({ method: 'POST', url: '/api/wallet/begin', headers, payload: { id: requestId } });
+      await request.begin();
       // The wallet prompt may still be open, so a switch waits; the user can cancel the lost request.
       expect((await connect(operator.address)).statusCode).toBe(409);
-      expect((await server.app.inject({ method: 'POST', url: '/api/wallet/cancel', headers, payload: { id: requestId } })).statusCode).toBe(200);
+      expect((await request.cancel()).statusCode).toBe(200);
       await vi.waitFor(() => expect(server.busy).toBe(false));
     }
     expect((await connect(operator.address)).statusCode).toBe(200);
     expect(await server.context.signer!.getAddress()).toBe(operator.address);
     await vi.waitFor(() => expect(server.busy).toBe(false));
-    const job = (await server.app.inject({ url: `/api/jobs/${jobId}`, headers })).json().data;
+    const job = await request.job();
     expect(job.status).toBe('failed');
     expect(job.error).toContain(phase === 'opened' ? 'You cancelled this wallet request' : 'Wallet or network changed');
   });
 
+  it('records a transaction the wallet sends after its open request was cancelled', async () => {
+    const context = await setup();
+    const { server } = context;
+    const request = await pendingRequest(context);
+    await request.begin();
+    expect((await request.cancel()).statusCode).toBe(200);
+    await vi.waitFor(() => expect(server.busy).toBe(false));
+    expect((await request.job()).error).toContain('your wallet may still send it');
+    // The session is free for a new action while the old request can still be reconciled.
+    expect(await request.pending()).toBeNull();
+    expect((await request.submit()).statusCode).toBe(200);
+    await request.confirm();
+    await vi.waitFor(async () => expect((await request.job()).steps.map((step: { hash?: string }) => step.hash)).toContain(request.hash));
+    const job = await request.job();
+    expect(job.status).toBe('failed');
+    expect(job.error).toContain('your wallet sent it anyway and it confirmed on-chain');
+  });
+
+  it('forgets a cancelled unopened request instead of reconciling it', async () => {
+    const context = await setup();
+    const request = await pendingRequest(context);
+    expect((await request.cancel()).statusCode).toBe(200);
+    await vi.waitFor(() => expect(context.server.busy).toBe(false));
+    expect((await request.job()).error).toContain('No transaction was submitted');
+    expect((await request.submit()).statusCode).toBe(400);
+  });
+
+  it('rejects an unrelated wallet without dropping the pending request', async () => {
+    const context = await setup();
+    const { server, selected, connect } = context;
+    const request = await pendingRequest(context);
+    const mismatch = await connect(Wallet.createRandom().address);
+    expect(mismatch.statusCode).toBe(400);
+    expect(mismatch.json().error).toContain('Wallet mismatch');
+    expect((await request.pending())?.id).toBe(request.requestId);
+    expect(await server.context.signer!.getAddress()).toBe(selected.address);
+    expect(server.busy).toBe(true);
+    await request.cancel();
+    await vi.waitFor(() => expect(server.busy).toBe(false));
+  });
+
   it('refuses to cancel a submitted wallet transaction', async () => {
-    const { server, selected, connect, headers } = await setup();
-    const destination = Wallet.createRandom().address;
-    let confirm!: (receipt: { status: number }) => void;
-    const hash = `0x${'cd'.repeat(32)}`;
-    const provider = {
-      getNetwork: async () => ({ chainId: 31337n }), getTransactionCount: async () => 0, call: async () => '0x',
-      waitForTransaction: () => new Promise(resolve => { confirm = resolve; }),
-      getTransaction: async () => ({ from: selected.address, to: destination, chainId: 31337n, nonce: 0, data: '0x', value: 0n, hash }),
-    };
-    vi.spyOn(server.context, 'provider').mockReturnValue(provider as never);
-    vi.spyOn(service, 'registerBinding').mockImplementation(async () => {
-      const transaction = await server.context.requireSigner().sendTransaction({ to: destination });
-      return { hash: transaction.hash } as never;
-    });
-    await connect(selected.address);
-    await server.app.inject({ method: 'POST', url: '/api/seller/register', headers, payload: {} });
-    let requestId = '';
-    await vi.waitFor(async () => {
-      const pending = (await server.app.inject({ url: '/api/wallet/request', headers })).json().data;
-      expect(pending).not.toBeNull();
-      requestId = pending.id;
-    });
-    await server.app.inject({ method: 'POST', url: '/api/wallet/begin', headers, payload: { id: requestId } });
-    await server.app.inject({ method: 'POST', url: '/api/wallet/result', headers, payload: { id: requestId, hash } });
-    const cancelled = await server.app.inject({ method: 'POST', url: '/api/wallet/cancel', headers, payload: { id: requestId } });
+    const context = await setup();
+    const request = await pendingRequest(context);
+    await request.begin();
+    await request.submit();
+    const cancelled = await request.cancel();
     expect(cancelled.statusCode).toBe(409);
     expect(cancelled.json().error).toContain('already submitted');
-    await vi.waitFor(() => expect(confirm).toBeTypeOf('function'));
-    confirm({ status: 1 });
-    await vi.waitFor(() => expect(server.busy).toBe(false));
+    await request.confirm();
+    await vi.waitFor(() => expect(context.server.busy).toBe(false));
+    expect((await request.job()).status).toBe('done');
   });
 });
 afterEach(async () => {
