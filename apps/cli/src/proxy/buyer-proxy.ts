@@ -1513,8 +1513,10 @@ export class BuyerProxy {
   private _peerStatePersistTimer: ReturnType<typeof setTimeout> | null = null
   /** performance.now() when the last peer state write was queued, so a wall-clock jump can't stretch the interval. */
   private _lastPeerStateQueuedAt: number | null = null
-  /** buyer.state.json holds a non-empty peer list (hydrated from it, or written by this process). */
-  private _peersOnDisk = false
+  /** A non-empty peer list was hydrated from buyer.state.json or written to it. */
+  private _peerListSaved = false
+  /** The first non-empty peer list is being written; later lists wait for the batch. */
+  private _firstPeerListQueued = false
   /** Set by stop() before its final write: later changes die with the process. */
   private _peerStatePersistClosed = false
   /** The peer cache changed since it was last written; saved with the next peer state write. */
@@ -2585,7 +2587,12 @@ export class BuyerProxy {
     this._startIncrementalDiscoverySweep()
     const sweep = this._node.peerDiscoverySweep
     if (sweep) {
-      const done = (): void => { this._initialDiscoveryPending = false }
+      const done = (): void => {
+        this._initialDiscoveryPending = false
+        // The sweep's partial lists went out batched: write the complete one
+        // now, since readers of the file trust any non-empty list.
+        void this._flushPeerState()
+      }
       sweep.then(done, done)
     } else {
       this._initialDiscoveryPending = false
@@ -2610,7 +2617,7 @@ export class BuyerProxy {
         return
       }
       this._cachedPeers = peers
-      this._peersOnDisk = true
+      this._peerListSaved = true
       this._teeVerification.observePeers(peers)
       // Preserve the original discovery timestamp so cacheAgeMs reflects how
       // long ago the persisted data was actually written, not startup time.
@@ -2805,19 +2812,22 @@ export class BuyerProxy {
     this._lastModelActivityAt = Date.now()
   }
 
-  /** Serialised read-modify-write to buyer.state.json. Returns the queued write promise. */
-  private _mergeStateFile(patch: Record<string, unknown>): Promise<void> {
-    this._stateWriteChain = this._stateWriteChain.then(async () => {
+  /** Serialised read-modify-write to buyer.state.json. Resolves false when the write failed. */
+  private _mergeStateFile(patch: Record<string, unknown>): Promise<boolean> {
+    const write = this._stateWriteChain.then(async () => {
       try {
         await mergeJsonStateFile(this._stateDir, this._stateFile, patch)
+        return true
       } catch (err) {
         // Non-fatal for the proxy, but the write itself is lost — session
         // pin, default route, and peer-cache updates in this patch were not
         // persisted. Always audible: state writes are minutes apart.
         console.error('[proxy] buyer.state.json write failed:', err instanceof Error ? err.message : String(err))
+        return false
       }
-    }).catch(() => {})
-    return this._stateWriteChain
+    })
+    this._stateWriteChain = write.then(() => {}, () => {})
+    return write
   }
 
   private async _serializeVideoJob(job: string, run: () => Promise<void>): Promise<void> {
@@ -2949,7 +2959,7 @@ export class BuyerProxy {
     this._cacheLastUpdatedAtMs = Date.now()
     this._cacheMutationEpoch += 1
     this._peersPersistPending = true
-    if (!this._peersOnDisk && merged.length > 0 && !this._peerStatePersistClosed) {
+    if (!this._peerListSaved && !this._firstPeerListQueued && merged.length > 0 && !this._peerStatePersistClosed) {
       // Readers of the file (network browse) run their own discovery while it
       // has no peers, so the first list is written at once.
       this._queuePeerStateWrite()
@@ -3230,29 +3240,37 @@ export class BuyerProxy {
     this._heartbeatHandle.unref?.()
   }
 
-  /** One write for health and, when it changed, the peer cache. */
-  private async _persistPeerState(): Promise<void> {
-    this._lastPeerStateQueuedAt = performance.now()
-    const now = this._now()
-    this._peerHealth = prunePeerHealth(this._peerHealth, now)
-    const peers = this._peersPersistPending ? this._peersStatePatch() : {}
-    if (this._peersPersistPending && this._cachedPeers.length > 0) this._peersOnDisk = true
-    this._peersPersistPending = false
-    await this._mergeStateFile({
-      ...peers,
-      peerHealth: serializePeerHealth(this._peerHealth),
-      sellerHealth: this._sellerHealth.serialize(now),
-      peerHealthUpdatedAt: now,
-    })
-  }
-
-  /** Queue the peer state write now, dropping any waiting batch timer. */
+  /**
+   * Queue one write for health and, when it changed, the peer cache, dropping
+   * any waiting batch timer. A failed write leaves the peer cache dirty and
+   * retries on the batch schedule.
+   */
   private _queuePeerStateWrite(): void {
     if (this._peerStatePersistTimer) {
       clearTimeout(this._peerStatePersistTimer)
       this._peerStatePersistTimer = null
     }
-    void this._persistPeerState()
+    this._lastPeerStateQueuedAt = performance.now()
+    const now = this._now()
+    this._peerHealth = prunePeerHealth(this._peerHealth, now)
+    const withPeers = this._peersPersistPending
+    const listsPeers = withPeers && this._cachedPeers.length > 0
+    this._peersPersistPending = false
+    if (listsPeers && !this._peerListSaved) this._firstPeerListQueued = true
+    void this._mergeStateFile({
+      ...(withPeers ? this._peersStatePatch() : {}),
+      peerHealth: serializePeerHealth(this._peerHealth),
+      sellerHealth: this._sellerHealth.serialize(now),
+      peerHealthUpdatedAt: now,
+    }).then((written) => {
+      if (listsPeers) this._firstPeerListQueued = false
+      if (written) {
+        if (listsPeers) this._peerListSaved = true
+        return
+      }
+      if (withPeers) this._peersPersistPending = true
+      this._schedulePeerStatePersist()
+    })
   }
 
   /** Write a waiting batch now and wait for every queued state write (batch timer, explicit refresh, shutdown). */

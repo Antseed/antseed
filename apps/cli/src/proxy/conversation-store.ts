@@ -191,10 +191,7 @@ export class ConversationStore {
   /** Start the batch timer; the change is written when it fires or on flush(). */
   private _schedulePersist(): void {
     if (this._persistTimer) return
-    this._persistTimer = setTimeout(() => {
-      this._persistTimer = null
-      void this._enqueueWrite()
-    }, PERSIST_DELAY_MS)
+    this._persistTimer = setTimeout(() => { void this.flush() }, PERSIST_DELAY_MS)
     this._persistTimer.unref?.()
   }
 

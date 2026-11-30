@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- The buyer no longer rewrites its state and conversation files several times a second. A busy buyer wrote gigabytes an hour to disk: every discovery update rewrote the whole discovered peer list in `buyer.state.json`, and every request rewrote `conversations.json` a few times. Peer cache and health changes are now saved together at most every 30 seconds, conversations at most every 2 seconds, and both are saved on shutdown.
+- The buyer no longer rewrites its state and conversation files several times a second. A busy buyer wrote gigabytes an hour to disk: every discovery update rewrote the whole discovered peer list in `buyer.state.json`, and every request rewrote `conversations.json` a few times. Background peer cache and health changes are now batched into one write at most every 30 seconds, and conversation changes into one write every 2 seconds. The first peer list, the end of the startup discovery sweep, an explicit peer refresh and shutdown still write at once.
 
 ## 2026-11-27 — CLI 0.1.264, Node 0.2.194
 ## 2026-11-30 — CLI 0.1.268, Node 0.2.197, Desktop 0.2.102
