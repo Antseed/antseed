@@ -18,6 +18,7 @@ import {
   parseSseBuffer,
   type StreamingResponseAdapter,
   reasoningUsageFields,
+  finishReasonWithCutToolCall,
   responsesEndTurn,
   type ReportedUsage,
 } from './utils.js';
@@ -30,6 +31,8 @@ export interface ServiceApiStreamTransformOptions {
   includeReasoning?: boolean;
   /** The request's flattened namespace functions (see `namespacedTools` on transformRequest). */
   namespacedTools?: NamespacedToolNames;
+  /** The request's output cap (see `maxOutputTokens` on transformRequest). */
+  maxOutputTokens?: number | null;
 }
 
 interface CanonicalStreamToolCall {
@@ -112,11 +115,21 @@ export function createStreamingAdapter(
     adaptStart: makeStreamingStartResponse,
     adaptChunk(chunk) {
       const fed = normalizer.feed(chunk);
-      const events = withNamespacedCalls(thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed, namespacedTools);
+      const events = withCutToolCall(withNamespacedCalls(thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed, namespacedTools), options.maxOutputTokens);
       return renderer.render(events, chunk);
     },
     keepAlive: () => renderer.keepAlive?.() ?? null,
   };
+}
+
+/** The end of an answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `finishReasonWithCutToolCall`). */
+function withCutToolCall(events: CanonicalStreamEvent[], maxOutputTokens: number | null | undefined): CanonicalStreamEvent[] {
+  return events.map((event) => {
+    if (event.type !== 'response_done') return event;
+    const finishReason = finishReasonWithCutToolCall(event.finishReason, event.toolCalls.at(-1)?.arguments, event.usage.outputTokens, maxOutputTokens);
+    if (finishReason === event.finishReason) return event;
+    return { ...event, finishReason, ...(event.endTurn !== undefined ? { endTurn: responsesEndTurn(event.toolCalls.length, finishReason) } : {}) };
+  });
 }
 
 /** A call to a flattened namespace function as the client defined it: the tool's own name and its namespace. */

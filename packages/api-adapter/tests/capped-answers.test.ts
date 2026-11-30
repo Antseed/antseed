@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { transformResponse } from '../src/response-transform.js';
+import { createStreamingAdapter } from '../src/stream-transform.js';
 import type { ServiceApiProtocol } from '../src/types.js';
 import { parseSseBuffer } from '../src/utils.js';
 import { translateChatBody, translateChatStream } from './chat-stream-support.js';
@@ -153,5 +155,43 @@ describe.each(REASONS)('a chat answer cut by finish_reason $finish, for a Messag
     expectStopReason(buffered(MESSAGES, chatBody(finish, 'text')).stop_reason, stopReason);
     const events = bufferedAsStream(MESSAGES, chatBody(finish, 'text'));
     expectStopReason(events.find((e) => e.event === 'message_delta')!.data.delta.stop_reason, stopReason);
+  });
+});
+
+describe('a tool call the cap cut, which the seller calls finished', () => {
+  // One seller ends an answer the cap cut inside a tool call with finish_reason "tool_calls", arguments cut mid-value.
+  const answer = (args: string, completionTokens: number): Json => ({
+    id: 'chatcmpl-c', object: 'chat.completion', model: 'example-model',
+    choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'write', arguments: args } }] }, finish_reason: 'tool_calls' }],
+    usage: { prompt_tokens: 9, completion_tokens: completionTokens },
+  });
+  const frames = (args: string, completionTokens: number): string[] => [
+    frame({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'write', arguments: args } }] }),
+    frame({}, 'tool_calls'),
+    `data: ${JSON.stringify({ id: 'chatcmpl-c', model: 'example-model', choices: [], usage: { prompt_tokens: 9, completion_tokens: completionTokens } })}\n\n`,
+  ];
+  const bufferedWithCap = (body: Json, maxOutputTokens: number | null): Json => JSON.parse(decoder.decode(transformResponse(
+    { requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(body)) },
+    { from: 'openai-chat-completions', to: RESPONSES, fallbackModel: 'example-model', includeReasoning: true, maxOutputTokens },
+  )!.body)) as Json;
+  const streamedWithCap = (f: string[], maxOutputTokens: number | null): Json => {
+    const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to: RESPONSES, fallbackModel: 'example-model', includeReasoning: true, maxOutputTokens })!;
+    let sse = '';
+    for (const x of [...f, 'data: [DONE]\n\n']) for (const out of adapter.adaptChunk({ requestId: 'r', data: encoder.encode(x), done: x.startsWith('data: [DONE]') })) sse += decoder.decode(out.data);
+    const last = parseSseBuffer(sse).events.filter((e) => e.data !== '[DONE]').at(-1)!;
+    return { event: last.event, ...(JSON.parse(last.data) as Json).response };
+  };
+
+  it('is reported as cut by the cap when it used the whole cap and its arguments stop mid-value, streamed and buffered', () => {
+    expect(bufferedWithCap(answer('{"path":', 600), 600)).toMatchObject({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, end_turn: false, output: [{ type: 'function_call', status: 'incomplete' }] });
+    expect(streamedWithCap(frames('{"path":', 600), 600)).toMatchObject({ event: 'response.incomplete', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, end_turn: false });
+  });
+
+  it('stays finished when its arguments are whole, when it stayed under the cap, or when no cap was set', () => {
+    expect(bufferedWithCap(answer('{"path":"a"}', 600), 600)).toMatchObject({ status: 'completed' });
+    expect(bufferedWithCap(answer('{"path":', 200), 600)).toMatchObject({ status: 'completed' });
+    expect(bufferedWithCap(answer('{"path":', 600), null)).toMatchObject({ status: 'completed' });
+    expect(streamedWithCap(frames('{"path":"a"}', 600), 600)).toMatchObject({ event: 'response.completed' });
+    expect(streamedWithCap(frames('{"path":', 200), 600)).toMatchObject({ event: 'response.completed' });
   });
 });

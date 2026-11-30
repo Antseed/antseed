@@ -5825,6 +5825,7 @@ export class BuyerProxy {
           fallbackModel: transformed.requestedModel,
           includeReasoning: transformed.includeReasoning,
           namespacedTools: transformed.namespacedTools,
+          maxOutputTokens: transformed.maxOutputTokens,
         }) ?? response
       if (transformed.streamRequested) {
         streamResponseAdapter = createStreamingAdapter({
@@ -5833,6 +5834,7 @@ export class BuyerProxy {
           fallbackModel: transformed.requestedModel,
           includeReasoning: transformed.includeReasoning,
           namespacedTools: transformed.namespacedTools,
+          maxOutputTokens: transformed.maxOutputTokens,
         })
         if (!streamResponseAdapter) {
           res.writeHead(502, { 'content-type': 'text/plain' })

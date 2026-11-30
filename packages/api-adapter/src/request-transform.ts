@@ -38,6 +38,11 @@ export interface ServiceApiRequestTransformResult {
    * client with the tool's own name and its `namespace`, as the client defined it.
    */
   namespacedTools: NamespacedToolNames;
+  /**
+   * The output cap the request set, or null. Pass it to `createStreamingAdapter` and `transformResponse`: an
+   * answer that used all of it and whose last tool call stops mid-value was cut, whatever the seller says.
+   */
+  maxOutputTokens: number | null;
 }
 
 export interface ServiceApiRequestTransformOptions {
@@ -111,6 +116,7 @@ export function transformRequest(
       requestedModel: normalized.model,
       includeReasoning: requestsReasoningState(options.from, body),
       namespacedTools: {},
+      maxOutputTokens: normalized.maxOutputTokens ?? null,
     };
   }
 
@@ -137,6 +143,7 @@ export function transformRequest(
     requestedModel: normalized.model,
     includeReasoning: requestsReasoningState(options.from, body),
     namespacedTools: namespacedToolNames(normalized),
+    maxOutputTokens: normalized.maxOutputTokens ?? null,
   };
 }
 

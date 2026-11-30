@@ -686,6 +686,23 @@ export function openAIResponsesItemStatus(
   return writtenLast || !toolArgumentsWhole(toolArguments) ? 'incomplete' : 'completed';
 }
 
+/**
+ * The finish reason of an answer, corrected for a seller that calls an answer its output cap cut inside a tool
+ * call finished (`tool_calls` or `stop`): when the answer used the whole cap the request set and its last
+ * call's arguments stop mid-value, the cap cut it (`length`). Without a known cap nothing is guessed.
+ */
+export function finishReasonWithCutToolCall(
+  finishReason: string | null,
+  lastToolArguments: unknown,
+  outputTokens: number,
+  maxOutputTokens: number | null | undefined,
+): string | null {
+  if (finishReason !== 'tool_calls' && finishReason !== 'stop') return finishReason;
+  if (typeof maxOutputTokens !== 'number' || maxOutputTokens <= 0 || outputTokens < maxOutputTokens) return finishReason;
+  if (typeof lastToolArguments !== 'string' || toolArgumentsWhole(lastToolArguments)) return finishReason;
+  return 'length';
+}
+
 /** Whether a tool call's arguments end where they should: none at all, or one whole JSON value. */
 function toolArgumentsWhole(args: unknown): boolean {
   if (typeof args !== 'string' || args.trim() === '') return true;

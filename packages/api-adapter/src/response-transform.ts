@@ -11,7 +11,7 @@ import {
   type NamespacedToolNames,
 } from './canonical.js';
 import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
-import { encodeJson, encodeText, parseJsonObject, reasoningUsageFields, responsesEndTurn, type ReportedUsage } from './utils.js';
+import { encodeJson, encodeText, finishReasonWithCutToolCall, parseJsonObject, reasoningUsageFields, responsesEndTurn, type ReportedUsage } from './utils.js';
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -22,6 +22,8 @@ export interface ServiceApiResponseTransformOptions {
   includeReasoning?: boolean;
   /** The request's flattened namespace functions (see `namespacedTools` on transformRequest). */
   namespacedTools?: NamespacedToolNames;
+  /** The request's output cap (see `maxOutputTokens` on transformRequest). */
+  maxOutputTokens?: number | null;
 }
 
 type ResponseNormalizer = (
@@ -65,7 +67,10 @@ export function transformResponse(
     requestedModel: options.fallbackModel ?? null,
   });
   // Only a Chat Completions server leaks think markup into the answer; other sellers' text is the answer.
-  const normalized = options.from === 'openai-chat-completions' ? withoutLeadingThinkMarkup(read, options.fallbackModel ?? null) : read;
+  const normalized = withCutToolCall(
+    options.from === 'openai-chat-completions' ? withoutLeadingThinkMarkup(read, options.fallbackModel ?? null) : read,
+    options.maxOutputTokens,
+  );
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = withNamespacedCalls(
     options.includeReasoning === true ? normalized : withoutReasoning,
@@ -133,6 +138,14 @@ function withoutLeadingThinkMarkup(response: CanonicalLlmResponse, requestedMode
       ? { reasoning, reasoningModel: response.reasoningModel ?? (requestedModel || response.model) }
       : {}),
   };
+}
+
+/** The answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `finishReasonWithCutToolCall`). */
+function withCutToolCall(response: CanonicalLlmResponse, maxOutputTokens: number | null | undefined): CanonicalLlmResponse {
+  const calls = response.output.filter((item) => item.type === 'function_call');
+  const stopReason = finishReasonWithCutToolCall(response.stopReason, calls.at(-1)?.arguments, response.usage.outputTokens, maxOutputTokens);
+  if (stopReason === response.stopReason) return response;
+  return { ...response, stopReason, ...(response.endTurn !== undefined ? { endTurn: responsesEndTurn(calls.length, stopReason) } : {}) };
 }
 
 /** A call to a flattened namespace function as the client defined it: the tool's own name and its namespace. */

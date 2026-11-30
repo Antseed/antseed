@@ -4820,6 +4820,32 @@ test('a translated stream whose seller sends its opening event with the headers 
   assert.equal(names.at(-1), 'response.completed')
 })
 
+test('a tool call the output cap cut is reported cut, even when a chat seller calls it finished', async () => {
+  const peer = makePeer('a', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer])
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+    requestId: request.requestId,
+    statusCode: 200,
+    headers: { 'content-type': 'application/json' },
+    body: Buffer.from(JSON.stringify({
+      id: 'chatcmpl-1', model: 'model-a', usage: { prompt_tokens: 5, completion_tokens: 600 },
+      choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'write', arguments: '{"path":' } }] } }],
+    })),
+  })
+  ;(proxy as any)._node.sendRequestStream = async () => { throw new Error('not streamed') }
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: { 'x-antseed-pin-peer': peer.peerId },
+    body: { model: 'model-a', input: 'Write the file.', max_output_tokens: 600, tools: [{ type: 'function', name: 'write', parameters: { type: 'object' } }] },
+  }))
+  assert.equal(res.statusCode, 200)
+  const answer = JSON.parse(res.body) as { status: string; incomplete_details?: { reason: string }; output: Array<{ status: string }> }
+  assert.equal(answer.status, 'incomplete')
+  assert.deepEqual(answer.incomplete_details, { reason: 'max_output_tokens' })
+  assert.equal(answer.output[0]!.status, 'incomplete')
+})
+
 test('a stream passed through untranslated gets no keep-alive, however long the seller is silent', async () => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = { 'openai-responses': { services: { 'model-a': ['openai-responses'] } } }
