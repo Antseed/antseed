@@ -221,6 +221,34 @@ test('a state file another process changed is read again, and its changes are ke
   }
 })
 
+test('discovery updates and answered requests share one throttled state write; stopping saves both', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-speed-'))
+  try {
+    const peers = makeNetwork().slice(0, 3)
+    const { proxy } = makeProxy(peers, dir)
+    const stateFile = join(dir, 'buyer.state.json')
+    await mergeJsonStateFile(dir, stateFile, { state: 'connected' })
+    const before = await stat(stateFile)
+
+    for (let i = 0; i < 200; i += 1) {
+      ;(proxy as any)._replacePeers(peers)
+      ;(proxy as any)._rememberSuccessfulPeer(peers[i % 3]!.peerId)
+    }
+    await (proxy as any)._stateWriteChain
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    const after = await stat(stateFile)
+    assert.deepEqual([after.ino, after.mtimeMs, after.size], [before.ino, before.mtimeMs, before.size], 'no write per discovery update')
+
+    await proxy.stop()
+    const state = JSON.parse(await readFile(stateFile, 'utf8')) as { discoveredPeers: Array<{ peerId: string }>; peerHealthUpdatedAt: number }
+    assert.equal(typeof state.peerHealthUpdatedAt, 'number')
+    assert.deepEqual(state.discoveredPeers.map((peer) => peer.peerId), peers.map((peer) => peer.peerId))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('answered requests do not write the state file one by one; stopping saves what they changed', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-speed-'))
   try {

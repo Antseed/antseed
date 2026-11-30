@@ -338,7 +338,11 @@ const BALANCE_FRESH_FLOOR_MS = 5_000
 const CONTROL_SECRET_RECHECK_MS = 1_000
 /** Floor between forced re-reads on a secret mismatch, so a stream of bad secrets can't hammer the disk. */
 const CONTROL_SECRET_FORCED_RECHECK_MS = 100
-const SELLER_HEALTH_PERSIST_DELAY_MS = 5_000
+/** buyer.state.json carries the whole discovered peer list (megabytes): peer
+    cache and health changes wait at least the delay, then go out together, at
+    most once per interval. */
+const STATE_PERSIST_DELAY_MS = 5_000
+const STATE_PERSIST_INTERVAL_MS = 30_000
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
 
 
@@ -1506,8 +1510,9 @@ export class BuyerProxy {
   private _sellerHealth = new SellerHealthBook()
   /** Requests in flight per seller, to stop sending a seller more than it says it can take at once. */
   private readonly _inFlightBySeller = new Map<string, number>()
-  private _peerHealthPersistTimer: ReturnType<typeof setTimeout> | null = null
-  /** A seller's last-reached time changed since the peer cache was written; saved with the next health write. */
+  private _statePersistTimer: ReturnType<typeof setTimeout> | null = null
+  private _lastStatePersistAt = 0
+  /** The peer cache changed since it was last written; saved with the next state write. */
   private _peersPersistPending = false
   private readonly _adaptiveRouting: NonNullable<BuyerProxyConfig['adaptiveRouting']>
   private _heartbeatHandle: ReturnType<typeof setInterval> | null = null
@@ -1912,23 +1917,24 @@ export class BuyerProxy {
   /** A seller answered: count the success and how fast the answer came. */
   private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: { firstTokenMs: number; streamMs?: number; outputTokens: number; streamed: boolean }): void {
     this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), this._now(), timing)
-    this._schedulePeerHealthPersist()
+    this._scheduleStatePersist()
   }
 
   /** A seller failed a request: count it against that seller and model. */
   private _recordSellerFailure(peerId: string, serviceId: string | null, reason: string, weight = 1): void {
     this._sellerHealth.recordFailure(peerId, this._healthServiceKey(serviceId), this._now(), reason, weight)
-    this._schedulePeerHealthPersist()
+    this._scheduleStatePersist()
   }
 
-  /** Seller health changes on every request: write it at most every few seconds, not per request. */
-  private _schedulePeerHealthPersist(): void {
-    if (this._peerHealthPersistTimer) return
-    this._peerHealthPersistTimer = setTimeout(() => {
-      this._peerHealthPersistTimer = null
-      void this._persistPeerHealthToState()
-    }, SELLER_HEALTH_PERSIST_DELAY_MS)
-    this._peerHealthPersistTimer.unref?.()
+  /** Seller health changes on every request and discovery on every sweep: never write per change. */
+  private _scheduleStatePersist(): void {
+    if (this._statePersistTimer) return
+    const delay = Math.max(STATE_PERSIST_DELAY_MS, this._lastStatePersistAt + STATE_PERSIST_INTERVAL_MS - Date.now())
+    this._statePersistTimer = setTimeout(() => {
+      this._statePersistTimer = null
+      void this._persistState()
+    }, delay)
+    this._statePersistTimer.unref?.()
   }
 
   /**
@@ -2619,10 +2625,10 @@ export class BuyerProxy {
   async stop(): Promise<void> {
     this._teeVerification.close()
     await this._teeControl.close()
-    if (this._peerHealthPersistTimer) {
-      clearTimeout(this._peerHealthPersistTimer)
-      this._peerHealthPersistTimer = null
-      await this._persistPeerHealthToState().catch(() => {})
+    if (this._statePersistTimer) {
+      clearTimeout(this._statePersistTimer)
+      this._statePersistTimer = null
+      await this._persistState().catch(() => {})
     }
     if (this._stateWatchDebounce) {
       clearTimeout(this._stateWatchDebounce)
@@ -2939,10 +2945,11 @@ export class BuyerProxy {
     this._checkTeeSellers(merged)
     this._cacheLastUpdatedAtMs = Date.now()
     this._cacheMutationEpoch += 1
-    this._persistPeersToState()
+    this._peersPersistPending = true
+    this._scheduleStatePersist()
   }
 
-  private _persistPeersToState(): void {
+  private _peersStatePatch(): Record<string, unknown> {
     this._peersPersistPending = false
     // Write discovered peers to buyer.state.json so the dashboard can read them
     // without running its own DHT node.
@@ -3020,11 +3027,11 @@ export class BuyerProxy {
     const onChainRefreshedAt = this._cachedPeers
       .map((p) => p.onChainStatsFetchedAt ?? 0)
       .reduce((max, v) => (v > max ? v : max), 0)
-    this._mergeStateFile({
+    return {
       discoveredPeers: peers,
       peersUpdatedAt: Date.now(),
       ...(onChainRefreshedAt > 0 ? { onChainStatsRefreshedAt: onChainRefreshedAt } : {}),
-    })
+    }
   }
 
   /**
@@ -3070,7 +3077,7 @@ export class BuyerProxy {
       )
     }
 
-    this._schedulePeerHealthPersist()
+    this._scheduleStatePersist()
   }
 
   /**
@@ -3137,7 +3144,7 @@ export class BuyerProxy {
     }
     if (changed) {
       log(`Cleared peer cooldowns for ${peerIds.length} peer(s): ${why}.`)
-      this._schedulePeerHealthPersist()
+      this._scheduleStatePersist()
     }
   }
 
@@ -3186,8 +3193,8 @@ export class BuyerProxy {
     }
     this._peerHealth.set(peerId, clearPeerHealthEntry(previous, now))
     // Every answered request lands here: the state file is megabytes, so it
-    // is written at most every few seconds, never once per request.
-    this._schedulePeerHealthPersist()
+    // is written at most every STATE_PERSIST_INTERVAL_MS, never once per request.
+    this._scheduleStatePersist()
 
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)
     if (cached) {
@@ -3215,12 +3222,13 @@ export class BuyerProxy {
     this._heartbeatHandle.unref?.()
   }
 
-  /** Persist health separately from `discoveredPeers`, which is rebuilt wholesale. */
-  private async _persistPeerHealthToState(): Promise<void> {
-    if (this._peersPersistPending) this._persistPeersToState()
+  /** One write for health and, when it changed, the peer cache. */
+  private async _persistState(): Promise<void> {
+    this._lastStatePersistAt = Date.now()
     const now = this._now()
     this._peerHealth = prunePeerHealth(this._peerHealth, now)
     await this._mergeStateFile({
+      ...(this._peersPersistPending ? this._peersStatePatch() : {}),
       peerHealth: serializePeerHealth(this._peerHealth),
       sellerHealth: this._sellerHealth.serialize(now),
       peerHealthUpdatedAt: now,
@@ -3540,7 +3548,7 @@ export class BuyerProxy {
       // the peer another chance, not asserting that it answered.
       this._rollbackPeerHealth([normalized], 'cleared by request')
       this._sellerHealth.forget(normalized)
-      void this._persistPeerHealthToState()
+      void this._persistState()
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: true, peerId: normalized }))
       return
