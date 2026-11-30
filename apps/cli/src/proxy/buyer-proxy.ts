@@ -1511,8 +1511,10 @@ export class BuyerProxy {
   /** Requests in flight per seller, to stop sending a seller more than it says it can take at once. */
   private readonly _inFlightBySeller = new Map<string, number>()
   private _peerStatePersistTimer: ReturnType<typeof setTimeout> | null = null
-  /** performance.now() of the last peer state write, so a wall-clock jump can't stretch the interval. */
-  private _lastPeerStatePersistAt: number | null = null
+  /** performance.now() when the last peer state write was queued, so a wall-clock jump can't stretch the interval. */
+  private _lastPeerStateQueuedAt: number | null = null
+  /** buyer.state.json holds a non-empty peer list (hydrated from it, or written by this process). */
+  private _peersOnDisk = false
   /** Set by stop() before its final write: later changes die with the process. */
   private _peerStatePersistClosed = false
   /** The peer cache changed since it was last written; saved with the next peer state write. */
@@ -1932,12 +1934,9 @@ export class BuyerProxy {
   /** Seller health changes on every request and discovery on every sweep: never write per change. */
   private _schedulePeerStatePersist(): void {
     if (this._peerStatePersistTimer || this._peerStatePersistClosed) return
-    const sinceLast = this._lastPeerStatePersistAt === null ? Infinity : performance.now() - this._lastPeerStatePersistAt
+    const sinceLast = this._lastPeerStateQueuedAt === null ? Infinity : performance.now() - this._lastPeerStateQueuedAt
     const delay = Math.max(PEER_STATE_PERSIST_DELAY_MS, PEER_STATE_PERSIST_INTERVAL_MS - sinceLast)
-    this._peerStatePersistTimer = setTimeout(() => {
-      this._peerStatePersistTimer = null
-      void this._persistPeerState()
-    }, delay)
+    this._peerStatePersistTimer = setTimeout(() => { void this._flushPeerState() }, delay)
     this._peerStatePersistTimer.unref?.()
   }
 
@@ -2611,6 +2610,7 @@ export class BuyerProxy {
         return
       }
       this._cachedPeers = peers
+      this._peersOnDisk = true
       this._teeVerification.observePeers(peers)
       // Preserve the original discovery timestamp so cacheAgeMs reflects how
       // long ago the persisted data was actually written, not startup time.
@@ -2949,7 +2949,13 @@ export class BuyerProxy {
     this._cacheLastUpdatedAtMs = Date.now()
     this._cacheMutationEpoch += 1
     this._peersPersistPending = true
-    this._schedulePeerStatePersist()
+    if (!this._peersOnDisk && merged.length > 0 && !this._peerStatePersistClosed) {
+      // Readers of the file (network browse) run their own discovery while it
+      // has no peers, so the first list is written at once.
+      this._queuePeerStateWrite()
+    } else {
+      this._schedulePeerStatePersist()
+    }
   }
 
   private _peersStatePatch(): Record<string, unknown> {
@@ -3226,10 +3232,11 @@ export class BuyerProxy {
 
   /** One write for health and, when it changed, the peer cache. */
   private async _persistPeerState(): Promise<void> {
-    this._lastPeerStatePersistAt = performance.now()
+    this._lastPeerStateQueuedAt = performance.now()
     const now = this._now()
     this._peerHealth = prunePeerHealth(this._peerHealth, now)
     const peers = this._peersPersistPending ? this._peersStatePatch() : {}
+    if (this._peersPersistPending && this._cachedPeers.length > 0) this._peersOnDisk = true
     this._peersPersistPending = false
     await this._mergeStateFile({
       ...peers,
@@ -3239,12 +3246,19 @@ export class BuyerProxy {
     })
   }
 
-  /** Write a waiting peer state batch now (explicit refresh, shutdown). */
+  /** Queue the peer state write now, dropping any waiting batch timer. */
+  private _queuePeerStateWrite(): void {
+    if (this._peerStatePersistTimer) {
+      clearTimeout(this._peerStatePersistTimer)
+      this._peerStatePersistTimer = null
+    }
+    void this._persistPeerState()
+  }
+
+  /** Write a waiting batch now and wait for every queued state write (batch timer, explicit refresh, shutdown). */
   private async _flushPeerState(): Promise<void> {
-    if (!this._peerStatePersistTimer) return
-    clearTimeout(this._peerStatePersistTimer)
-    this._peerStatePersistTimer = null
-    await this._persistPeerState()
+    if (this._peerStatePersistTimer) this._queuePeerStateWrite()
+    await this._stateWriteChain
   }
 
   private async _discoverPeersFromNetwork(): Promise<PeerInfo[]> {
@@ -3435,7 +3449,6 @@ export class BuyerProxy {
         const peers = await this._refreshPeersNow()
         // Callers read buyer.state.json right after (network browse): the refreshed list must be on disk.
         await this._flushPeerState()
-        await this._stateWriteChain
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true, total: peers.length }))
       } catch (err) {
@@ -3562,7 +3575,7 @@ export class BuyerProxy {
       // the peer another chance, not asserting that it answered.
       this._rollbackPeerHealth([normalized], 'cleared by request')
       this._sellerHealth.forget(normalized)
-      void this._persistPeerState()
+      this._queuePeerStateWrite()
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: true, peerId: normalized }))
       return

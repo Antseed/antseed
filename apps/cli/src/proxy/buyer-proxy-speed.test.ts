@@ -221,21 +221,27 @@ test('a state file another process changed is read again, and its changes are ke
   }
 })
 
-test('discovery updates and answered requests share one throttled state write; stopping saves both', async () => {
+test('the first discovered peers are written at once, later updates share one throttled write; stopping saves both', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-speed-'))
   try {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
     const peers = makeNetwork().slice(0, 3)
     const { proxy } = makeProxy(peers, dir)
     const stateFile = join(dir, 'buyer.state.json')
     await mergeJsonStateFile(dir, stateFile, { state: 'connected' })
+
+    ;(proxy as any)._replacePeers(peers)
+    await (proxy as any)._stateWriteChain
+    const first = JSON.parse(await readFile(stateFile, 'utf8')) as { discoveredPeers: Array<{ peerId: string }> }
+    assert.deepEqual(first.discoveredPeers.map((peer) => peer.peerId), peers.map((peer) => peer.peerId), 'first list written at once')
     const before = await stat(stateFile)
 
     for (let i = 0; i < 200; i += 1) {
-      ;(proxy as any)._replacePeers(peers)
-      ;(proxy as any)._rememberSuccessfulPeer(peers[i % 3]!.peerId)
+      ;(proxy as any)._replacePeers(peers.slice(0, 2))
+      ;(proxy as any)._rememberSuccessfulPeer(peers[i % 2]!.peerId)
     }
+    t.mock.timers.tick(4_999)
     await (proxy as any)._stateWriteChain
-    await new Promise((resolve) => setTimeout(resolve, 50))
 
     const after = await stat(stateFile)
     assert.deepEqual([after.ino, after.mtimeMs, after.size], [before.ino, before.mtimeMs, before.size], 'no write per discovery update')
@@ -243,7 +249,42 @@ test('discovery updates and answered requests share one throttled state write; s
     await proxy.stop()
     const state = JSON.parse(await readFile(stateFile, 'utf8')) as { discoveredPeers: Array<{ peerId: string }>; peerHealthUpdatedAt: number }
     assert.equal(typeof state.peerHealthUpdatedAt, 'number')
-    assert.deepEqual(state.discoveredPeers.map((peer) => peer.peerId), peers.map((peer) => peer.peerId))
+    assert.deepEqual(state.discoveredPeers.map((peer) => peer.peerId).sort(), peers.map((peer) => peer.peerId).sort(), 'carried-forward peers stay listed')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('stop() waits for a peer state write already queued when the drain ends', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-speed-'))
+  try {
+    const peers = makeNetwork().slice(0, 3)
+    const { proxy } = makeProxy(peers, dir)
+    const stateFile = join(dir, 'buyer.state.json')
+    await mergeJsonStateFile(dir, stateFile, { state: 'connected' })
+    const merge = (proxy as any)._mergeStateFile.bind(proxy)
+    // Peer state writes take a while to land, as on a slow disk.
+    ;(proxy as any)._mergeStateFile = (patch: Record<string, unknown>) => {
+      if (!('peerHealth' in patch)) return merge(patch)
+      const write = (proxy as any)._stateWriteChain
+        .then(() => new Promise((resolve) => setTimeout(resolve, 100)))
+        .then(() => mergeJsonStateFile(dir, stateFile, patch))
+      ;(proxy as any)._stateWriteChain = write
+      return write
+    }
+    const server = (proxy as any)._server
+    const close = server.close.bind(server)
+    server.close = (callback: () => void) => close(() => {
+      ;(proxy as any)._rememberSuccessfulPeer(peers[0]!.peerId)
+      // What the batch timer does when it fires during the drain.
+      void (proxy as any)._flushPeerState()
+      callback()
+    })
+
+    await proxy.stop()
+
+    const state = JSON.parse(await readFile(stateFile, 'utf8')) as { peerHealthUpdatedAt?: number }
+    assert.equal(typeof state.peerHealthUpdatedAt, 'number')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

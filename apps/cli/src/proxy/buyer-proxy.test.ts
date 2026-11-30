@@ -2278,20 +2278,23 @@ test('peer refresh control endpoint triggers immediate refresh', async () => {
 test('peer refresh control endpoint answers once the refreshed peers are on disk', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-refresh-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  const refreshedPeer = makePeer('a', ['anthropic'])
-  const proxy = makeBuyerProxyWithPeers([], [refreshedPeer])
-  ;(proxy as any)._stateDir = dir
-  ;(proxy as any)._stateFile = join(dir, 'buyer.state.json')
-  ;(proxy as any)._refreshPeersNow = async () => {
-    ;(proxy as any)._replacePeers([refreshedPeer])
-    return [refreshedPeer]
+  const discovered = [[makePeer('a', ['anthropic'])], [makePeer('b', ['anthropic'])]]
+  const proxy = new BuyerProxy({
+    adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+    port: 0,
+    dataDir: dir,
+    node: { discoverPeers: async () => discovered.shift() ?? [] } as any,
+  })
+  const onDisk = async () => (JSON.parse(await readFile(join(dir, 'buyer.state.json'), 'utf8')) as { discoveredPeers: Array<{ peerId: string }> })
+    .discoveredPeers.map((peer) => peer.peerId)
+
+  // The first refresh fills an empty file; the second replaces a list already on disk.
+  for (const expected of [makePeer('a', []).peerId, makePeer('b', []).peerId]) {
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: '/_antseed/peers/refresh' }))
+    assert.equal(res.statusCode, 200)
+    assert.ok((await onDisk()).includes(expected))
   }
-
-  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/_antseed/peers/refresh' }))
-
-  assert.equal(res.statusCode, 200)
-  const state = JSON.parse(await readFile(join(dir, 'buyer.state.json'), 'utf8')) as { discoveredPeers: Array<{ peerId: string }> }
-  assert.deepEqual(state.discoveredPeers.map((peer) => peer.peerId), [refreshedPeer.peerId])
+  await proxy.stop()
 })
 
 test('peers control endpoint exposes relay capability metadata', async () => {
