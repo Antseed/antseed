@@ -1493,6 +1493,10 @@ test('an edit is refused when it maps a Runware image service to a model ID that
   const added = structuredClone(providers);
   added.images!.services['flux-2'] = pricing;
   assert.throws(() => assertNoNewSellerServiceProblems(providers, added), /images\/flux-2 maps to flux-2, which its plugin does not serve[^]*a Runware model ID \(AIR\), such as runware:108@1/);
+  // A service named by its AIR would read as peer@service.
+  const pinned = structuredClone(providers);
+  pinned.images!.services['bfl:5@1'] = { ...pricing, upstreamModel: 'bfl:5@1' };
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, pinned), /images\/bfl:5@1 contains "@", which buyers read as peer@service/);
   // The seller's environment map, when it alone maps the services, is checked too.
   const fromEnv: Record<string, SellerProviderConfig> = { images: { plugin: 'runware-image', services: { 'qwen-image': pricing } } };
   assert.deepEqual(sellerStartProblems(fromEnv, { ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ 'qwen-image': 'runware:108@1' }) }), []);

@@ -90,6 +90,8 @@ describe('configuration', () => {
   it('needs a key, valid Runware models and unit pricing for every service', () => {
     expect(() => provider({ RUNWARE_IMAGE_API_KEY: '' })).toThrow(/RUNWARE_IMAGE_API_KEY/);
     expect(() => provider({ ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ [GPT]: 'gpt-image-2' }) })).toThrow(/Invalid Runware model/);
+    // Buyers read peer@service, so a service named by its AIR is refused.
+    expect(() => provider({ ANTSEED_ALLOWED_SERVICES: 'runware:108@1', ANTSEED_SERVICE_ALIAS_MAP_JSON: '{}', ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ 'runware:108@1': price }) })).toThrow(/contains "@"/);
     expect(() => provider({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ [GPT]: price }) })).toThrow(/Missing openai-images unit pricing/);
     expect(() => provider({ RUNWARE_IMAGE_BASE_URL: 'https://user:pw@api.runware.ai' })).toThrow(/RUNWARE_IMAGE_BASE_URL/);
     // The seller key and buyer images go there: plain http only to this machine.
@@ -146,7 +148,7 @@ describe('configuration', () => {
   });
 
   it('reads a schema whose allOf parts lead back to themselves, and starts on it', async () => {
-    const doc = schemaDocument({ width: { type: 'integer' }, inputs: { type: 'object', properties: { referenceImages: { type: 'array' } } } });
+    const doc = schemaDocument({ width: { type: 'integer' }, height: { type: 'integer' }, inputs: { type: 'object', properties: { referenceImages: { type: 'array' } } } });
     const schemas = { ...doc.components.schemas, Task: { ...doc.components.schemas.Task, allOf: [{ $ref: '#/components/schemas/Loop' }] }, Loop: { allOf: [{ $ref: '#/components/schemas/Task' }, { $ref: '#/components/schemas/Loop' }], required: ['width'] } };
     const cyclic = { ...doc, components: { schemas } };
     const parsed = runwareImageSchema(cyclic);
@@ -177,6 +179,10 @@ describe('schema', () => {
     expect(gpt.maxReferenceImages).toBe(16);
     expect(seedream.resolutions).toEqual(['1K', '2K']);
     expect(supportedParameters(seedream)).toEqual(['image', 'n', 'output_compression', 'output_format', 'prompt', 'resolution', 'response_format', 'size']);
+    // A model sized by resolution alone takes no WIDTHxHEIGHT, so it does not announce size.
+    const resolutionOnly = runwareImageSchema(schemaDocument({ resolution: { type: 'string', enum: ['1K', '2K'] } }))!;
+    expect(supportedParameters(resolutionOnly)).not.toContain('size');
+    expect(() => runwareImageTask('google:4@2', resolutionOnly, { prompt: 'x', size: '1024x1024' }, null, 'u')).toThrow(/does not take a size/);
     expect(runwareImageSchema({})).toBeNull();
   });
 
@@ -323,8 +329,13 @@ describe('requests', () => {
     const credit = await send(json({ errors: [{ code: 'insufficientCredits', message: 'Insufficient credits, top up at https://my.runware.ai/wallet' }] }, 400));
     expect(credit.statusCode).toBe(402);
     expect(Buffer.from(credit.body).toString()).not.toContain('runware.ai');
-    expect((await send(json({ errors: [{ code: 'invalidApiKey' }] }, 401))).statusCode).toBe(502);
-    expect((await send(json({ errors: [{ code: 'invalidApiKey' }] }, 200))).statusCode).toBe(502);
+    // A refused key is the seller's account: the runtime keeps it from the buyer, and it doesn't mark the model failing.
+    expect((await send(json({ errors: [{ code: 'invalidApiKey' }] }, 401))).statusCode).toBe(401);
+    expect((await send(json({ errors: [{ code: 'invalidApiKey' }] }, 200))).statusCode).toBe(401);
+    // An edge's bare 403 says nothing about the request; Runware's own refusal in a 403 does.
+    expect((await send(new Response('forbidden', { status: 403 }))).statusCode).toBe(502);
+    const coded = await send(json({ errors: [{ code: 'unsupportedModel', message: 'This model is not available.' }] }, 403));
+    expect([coded.statusCode, parse(coded).error.message]).toEqual([400, 'This model is not available.']);
     expect((await send(json({ data: [] }))).statusCode).toBe(502);
     expect((await send(json({ data: [{ taskUUID: 'another', imageBase64Data: 'QQ==' }] }))).statusCode).toBe(502);
     // A refusal Runware answers in a successful envelope is the request's, not a failing service.

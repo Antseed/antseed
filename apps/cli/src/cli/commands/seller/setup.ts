@@ -65,6 +65,7 @@ export function setupCachedPriceProblem(cached: number, input: number): string |
 export function setupServiceIdProblem(pluginName: string, serviceId: string, earlier: readonly string[]): string | null {
   if (serviceId.length > MAX_SERVICE_NAME_LENGTH) return `A service ID is at most ${MAX_SERVICE_NAME_LENGTH} characters, the most a seller announces.`;
   if (serviceId.includes(',')) return 'A service ID can\'t contain a comma: the seller passes its plugin the service IDs as a comma-separated list.';
+  if (upstreamModelFormat(pluginName) && serviceId.includes('@')) return `A ${pluginName} service ID can't contain "@", which buyers read as peer@service: name it without "@" (such as qwen-image) and give its model next.`;
   const twin = checksUpstreamModels(pluginName) && earlier.find((id) => id !== serviceId && serviceAliasKey(id) === serviceAliasKey(serviceId));
   return twin ? `${serviceId} differs from ${twin}, added already, only by case; the two would share one model alias.` : null;
 }
@@ -363,7 +364,7 @@ export function getSellerSetupCredentialHint(pluginName: string): string {
     case 'runware-video':
       return 'export RUNWARE_VIDEO_API_KEY=<seller-runware-key>';
     case 'runware-image':
-      return 'export RUNWARE_IMAGE_API_KEY=<seller-runware-key>';
+      return "export RUNWARE_IMAGE_API_KEY='replace-with-your-runware-key'";
     default:
       return `set the credentials required by ${pluginName}`;
   }

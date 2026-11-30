@@ -159,6 +159,8 @@ export function sellerStartProblems(providers: Record<string, SellerProviderConf
       if (service.length > MAX_SERVICE_NAME_LENGTH) other(`${provider}/${service} is longer than ${MAX_SERVICE_NAME_LENGTH} characters, the most a seller announces`);
       if (service.trim() !== service || service === '') other(`${provider}/"${service}" is blank or has leading or trailing spaces, which its plugin drops, so it finds no price or upstream model under the ID; rename it`);
       if (service.includes(',')) other(`${provider}/${service} contains a comma, so its plugin would get it as two services (seller start passes them as a comma-separated list); rename it`);
+      // Its models' IDs have an `@` (a Runware AIR), so a service named by one would read as `peer@service`; the plugin refuses it.
+      if (upstreamModelFormat(plugin) && service.includes('@')) other(`${provider}/${service} contains "@", which buyers read as peer@service, so the seller refuses to start; rename it and set its upstream model`);
       if (!videoName) continue;
       const key = `${videoName}\u0000${service}`;
       const offer = videoOffers.get(key) ?? { service, videoName, providers: [] };

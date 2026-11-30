@@ -134,13 +134,16 @@ export function classifyRunwareCreate(status: number, body: Record<string, unkno
   if (kinds.includes('rate_limited')) return { outcome: 'rate_limited' };
   // A refusal of the request (a 4xx other than the seller's own key), also one Runware answers 2xx, passes on with its
   // reason. A timeout (HTTP 408, which a proxy between may answer after passing the create on, or a temporary code such
-  // as Runware unavailable) is no refusal: Runware may have taken the job.
+  // as Runware unavailable) is no refusal: Runware may have taken the job. A 403 refuses the request only with Runware's
+  // own error code (an edge in front of it answers a bare one), and passes on as 400: the seller's runtime reads a 403
+  // as its own account refused.
   const rejection = errors[0];
   const timedOut = status === 408 || kinds.includes('temporary');
   const ok = status >= 200 && status < 300;
-  const refused = !timedOut && status >= 400 && status < 500 && status !== 403;
+  const coded = typeof rejection?.code === 'string' && rejection.code.trim() !== '';
+  const refused = !timedOut && status >= 400 && status < 500 && (status !== 403 || coded);
   if (refused || (ok && rejection && !timedOut)) {
-    return { outcome: 'refused', status: refused ? status : 400, reason: runwareErrorReason(rejection) ?? `Runware answered HTTP ${status}` };
+    return { outcome: 'refused', status: refused && status !== 403 ? status : 400, reason: runwareErrorReason(rejection) ?? `Runware answered HTTP ${status}` };
   }
   if (ok && !rejection && runwareData(body).some(entry => entry.taskUUID === taskUUID)) return { outcome: 'accepted' };
   // A task Runware runs is billed to the seller, so one it may have taken without saying so is unclear. An edge's bare

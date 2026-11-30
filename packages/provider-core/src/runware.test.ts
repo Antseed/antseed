@@ -91,6 +91,9 @@ describe('classifyRunwareCreate', () => {
     [502, null, { outcome: 'unclear' }],
     [200, { data: [] }, { outcome: 'unclear' }],
     [403, null, { outcome: 'not_taken' }],
+    [403, { errors: [{ code: 'invalidApiKey' }] }, { outcome: 'key_refused' }],
+    // Runware's own refusal in a 403 passes on as 400: the seller's runtime reads a 403 as its account refused.
+    [403, { errors: [{ code: 'unsupportedModel', message: 'Not available.' }] }, { outcome: 'refused', status: 400, reason: 'Not available.' }],
   ] as const)('reads HTTP %i %j', (status, body, outcome) => {
     expect(classifyRunwareCreate(status, body as Record<string, unknown> | null, TASK)).toEqual(outcome);
   });

@@ -116,6 +116,9 @@ const plugin: AntseedProviderPlugin = {
     if (!isSecureUpstreamUrl(baseUrl)) throw new Error('RUNWARE_IMAGE_BASE_URL must use https (plain http only for localhost)');
     const apiUrl = runwareApiUrl(baseUrl);
     const services = providerServices(config['ANTSEED_ALLOWED_SERVICES']);
+    // Buyers read `peer@service`, and an AIR has an `@`: a service is named apart from its model and mapped to it.
+    const pinned = services.find(service => service.includes('@'));
+    if (pinned) throw new Error(`Service ${pinned} contains "@", which buyers read as peer@service: name it without "@" and map it to its Runware model in ANTSEED_SERVICE_ALIAS_MAP_JSON`);
     // A service is the Runware model it names, unless the alias map sends it to another.
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     // The alias map is keyed case-blind, so two services that differ only by case would share one model.
@@ -229,11 +232,16 @@ const plugin: AntseedProviderPlugin = {
           if (data.length > 0) return imageAnswer(request.requestId, data);
           break;
         }
+        case 'key_refused':
+          // The seller's account, which the seller's runtime keeps from the buyer (it answers 503) and its account check
+          // tracks, so the model is not marked failing.
+          console.warn(`[runware-image] ${service} got no image: Runware refused the API key`);
+          return openAiError(request.requestId, 401, 'Runware refused the seller\'s API key');
         default:
-          // The seller's key refused, or no clear answer: the seller's problem, not the buyer's request.
+          // No clear answer: the seller's problem, not the buyer's request.
           break;
       }
-      console.warn(`[runware-image] ${service} got no image: ${verdict.outcome === 'key_refused' ? 'Runware refused the API key' : loggedReason(runwareErrors(answer)[0], upstream.status)}`);
+      console.warn(`[runware-image] ${service} got no image: ${loggedReason(runwareErrors(answer)[0], upstream.status)}`);
       return openAiError(request.requestId, 502, 'Runware returned no image');
     };
 

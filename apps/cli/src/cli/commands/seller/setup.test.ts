@@ -96,7 +96,9 @@ test('setupUpstreamModelAnswer keeps a Runware image service off a model ID that
   // The documented service alias, with the upstream answer left blank, would stop the seller at start.
   assert.match(problem(setupUpstreamModelAnswer('runware-image', 'qwen-image', '')), /runware-image serves a Runware model ID \(AIR\), such as runware:108@1; qwen-image would stop the seller[^]*or env if/);
   assert.deepEqual(setupUpstreamModelAnswer('runware-image', 'qwen-image', ' runware:108@1 '), { upstreamModel: 'runware:108@1' });
-  assert.deepEqual(setupUpstreamModelAnswer('runware-image', 'runware:108@1', ''), {});
+  // A service named by its AIR would read as peer@service, so its ID is refused before the model is asked.
+  assert.match(setupServiceIdProblem('runware-image', 'runware:108@1', []) ?? '', /can't contain "@"/);
+  assert.equal(setupServiceIdProblem('runware-video', 'klingai:kling-video@3-pro', []), null);
   assert.deepEqual(setupUpstreamModelAnswer('runware-image', 'qwen-image', 'env'), { fromEnv: true });
   assert.match(problem(setupUpstreamModelAnswer('runware-image', 'qwen-image', 'runware:108@1', 'env')), /mapped all here or all in the seller's environment/);
   assert.equal(setupServiceIdProblem('runware-image', 'Qwen-Image', ['qwen-image'])?.includes('only by case'), true);

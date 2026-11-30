@@ -35,7 +35,9 @@ const text = (value: unknown): string => typeof value === 'string' ? value.trim(
 /** The OpenAI fields a model takes, from its schema, announced as the service's supported parameters. */
 export function supportedParameters(schema: RunwareImageSchema): string[] {
   return [
-    'n', 'output_compression', 'output_format', 'prompt', 'response_format', 'size',
+    'n', 'output_compression', 'output_format', 'prompt', 'response_format',
+    // A model sized by `resolution` tiers alone refuses WIDTHxHEIGHT.
+    ...(schema.fields.has('width') && schema.fields.has('height') ? ['size'] : []),
     ...(schema.qualities || schema.settings.has('quality') ? ['quality'] : []),
     ...(schema.fields.has('resolution') ? ['resolution'] : []),
     ...(schema.settings.has('background') ? ['background'] : []),

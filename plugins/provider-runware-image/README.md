@@ -11,8 +11,8 @@ export RUNWARE_IMAGE_API_KEY='replace-with-your-runware-key'
 
 - `RUNWARE_IMAGE_API_KEY`: Runware API key, sent as `Authorization: Bearer <key>`
 - `RUNWARE_IMAGE_BASE_URL`: optional, defaults to `https://api.runware.ai` (the plugin adds `/v1`). It must use https (plain http only for localhost), without credentials, query or fragment, since the seller key and buyer images go to it.
-- `ANTSEED_ALLOWED_SERVICES`: the services to sell (64 characters at most), each a Runware model ID (AIR) such as `runware:108@1`, or a name of your own that `ANTSEED_SERVICE_ALIAS_MAP_JSON` maps to one
-- `ANTSEED_SERVICE_ALIAS_MAP_JSON`: optional, service → Runware model ID (`upstreamModel` in the seller config). Buyers call the service by its own name; the seller sends it to the model.
+- `ANTSEED_ALLOWED_SERVICES`: the services to sell (64 characters at most), each a name of your own without `@` (buyers read `peer@service`), such as `qwen-image`, that `ANTSEED_SERVICE_ALIAS_MAP_JSON` maps to a Runware model ID (AIR) such as `runware:108@1`
+- `ANTSEED_SERVICE_ALIAS_MAP_JSON`: service → Runware model ID (`upstreamModel` in the seller config), for every service. Buyers call the service by its own name; the seller sends it to the model.
 - `ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON`: `openai-images` pricing with `output_images`, optionally matched on `size`, `quality`, `resolution` or `input_images` (see [Pricing](#pricing))
 - `ANTSEED_SERVICE_CAPABILITIES_JSON`: optional capabilities to advertise
 - `RUNWARE_IMAGE_MIN_BALANCE_USD`: optional, default `0`. Models stop being advertised while the Runware balance is at or below it.
