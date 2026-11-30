@@ -5940,6 +5940,13 @@ export class BuyerProxy {
             if (adaptedStartResponse.body.length > 0) {
               res.write(Buffer.from(adaptedStartResponse.body))
             }
+            // A seller's first SSE bytes can come with the start response (a Messages seller's message_start).
+            // A translated stream reads them like any chunk, so its client stream opens now, not at the next chunk.
+            if (streamResponseAdapter && startResponse.body.length > 0) {
+              for (const adaptedChunk of streamResponseAdapter.adaptChunk({ requestId: startResponse.requestId, data: startResponse.body, done: false })) {
+                if (adaptedChunk.data.length > 0) res.write(Buffer.from(adaptedChunk.data))
+              }
+            }
             const adapterKeepAlive = streamResponseAdapter?.keepAlive?.bind(streamResponseAdapter)
             if (adapterKeepAlive) {
               keepAlive = startStreamKeepAlive(adapterKeepAlive, (bytes) => {
