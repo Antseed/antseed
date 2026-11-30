@@ -11,75 +11,77 @@ export type Prompt = { question(query: string): Promise<string> };
 
 const MODALITY_HINT = SERVICE_CAPABILITY_MODALITIES.join(', ');
 
-async function askUntilValid<T>(
-  rl: Prompt,
-  query: string,
-  parse: (raw: string) => { value: T } | { error: string },
-): Promise<T | undefined> {
+/** Asks `query` until `read` takes the trimmed answer (a blank one included), saying each time why it didn't. */
+export async function askUntil<T>(rl: Prompt, query: string, read: (answer: string) => { value: T } | { problem: string }): Promise<T> {
   for (;;) {
-    const raw = (await rl.question(query)).trim();
-    if (!raw) return undefined;
-    const parsed = parse(raw);
-    if ('error' in parsed) {
-      console.log(chalk.red(`  ${parsed.error}`));
-      continue;
-    }
-    return parsed.value;
+    const result = read((await rl.question(query)).trim());
+    if ('value' in result) return result.value;
+    console.log(chalk.yellow(`  ${result.problem}`));
   }
 }
 
-function parseTokenCount(field: 'contextWindow' | 'maxOutputTokens'): (raw: string) => { value: number } | { error: string } {
+/** `askUntil` for an optional field: a blank answer skips it. */
+function askUntilValid<T>(
+  rl: Prompt,
+  query: string,
+  parse: (raw: string) => { value: T } | { problem: string },
+): Promise<T | undefined> {
+  return askUntil<T | undefined>(rl, query, (raw) => raw ? parse(raw) : { value: undefined });
+}
+
+function parseTokenCount(field: 'contextWindow' | 'maxOutputTokens'): (raw: string) => { value: number } | { problem: string } {
   return (raw) => {
     const value = Number(raw);
     if (!Number.isSafeInteger(value) || value <= 0) {
-      return { error: 'Enter a positive integer, or press enter to skip.' };
+      return { problem: 'Enter a positive integer, or press enter to skip.' };
     }
     const candidate: ServiceCapabilities = field === 'contextWindow' ? { contextWindow: value } : { maxOutputTokens: value };
     const errors = validateServiceCapabilityFields(candidate);
-    if (errors.length > 0) return { error: errors.join('; ') };
+    if (errors.length > 0) return { problem: errors.join('; ') };
     return { value };
   };
 }
 
-function parseYesNo(raw: string): { value: boolean } | { error: string } {
+function parseYesNo(raw: string): { value: boolean } | { problem: string } {
   const normalized = raw.toLowerCase();
   if (normalized === 'y' || normalized === 'yes') return { value: true };
   if (normalized === 'n' || normalized === 'no') return { value: false };
-  return { error: 'Enter y or n, or press enter to leave unknown.' };
+  return { problem: 'Enter y or n, or press enter to leave unknown.' };
 }
 
 function splitCsv(raw: string): string[] {
   return raw.split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);
 }
 
-function parseModalities(field: 'inputs' | 'outputs'): (raw: string) => { value: ServiceCapabilityModality[] } | { error: string } {
+function parseModalities(field: 'inputs' | 'outputs'): (raw: string) => { value: ServiceCapabilityModality[] } | { problem: string } {
   return (raw) => {
     const modalities = splitCsv(raw) as ServiceCapabilityModality[];
-    if (modalities.length === 0) return { error: 'Enter at least one value, or press enter to skip.' };
+    if (modalities.length === 0) return { problem: 'Enter at least one value, or press enter to skip.' };
     const candidate: ServiceCapabilities = field === 'inputs' ? { inputs: modalities } : { outputs: modalities };
     const errors = validateServiceCapabilityFields(candidate);
-    if (errors.length > 0) return { error: errors.join('; ') };
+    if (errors.length > 0) return { problem: errors.join('; ') };
     return { value: modalities };
   };
 }
 
-function parseSupportedParameters(raw: string): { value: string[] } | { error: string } {
+function parseSupportedParameters(raw: string): { value: string[] } | { problem: string } {
   const parameters = splitCsv(raw);
-  if (parameters.length === 0) return { error: 'Enter at least one value, or press enter to skip.' };
+  if (parameters.length === 0) return { problem: 'Enter at least one value, or press enter to skip.' };
   const errors = validateServiceCapabilityFields({ supportedParameters: parameters });
-  if (errors.length > 0) return { error: errors.join('; ') };
+  if (errors.length > 0) return { problem: errors.join('; ') };
   return { value: parameters };
 }
 
 /** Which question set the guided flow asks; derived from the service's protocol. */
-export type ServiceKind = 'text' | 'image';
+export type ServiceKind = 'text' | 'image' | 'video';
 
 /**
  * Guided per-field capability prompts for the seller setup wizard: asks one
  * question per capability, skips anything left empty (absent means unknown),
  * and assembles the validated `capabilities` object. The question set depends
  * on the service kind — image services skip the token-limit and text-feature
- * questions and get image-parameter hints instead. Answering the opening
+ * questions and get image-parameter hints instead, and video services are asked
+ * only for their inputs, since their plugin announces the rest. Answering the opening
  * question with a pasted JSON object (starting with `{`) keeps the previous
  * paste-the-JSON path working.
  */
@@ -94,7 +96,16 @@ export async function promptServiceCapabilities(rl: Prompt, kind: ServiceKind = 
 
   console.log(chalk.gray('  Press enter to skip any field — omitted fields announce as "unknown".'));
   const caps: ServiceCapabilities = {};
-  if (kind === 'image') {
+  if (kind === 'video') {
+    // What the plugin announces (outputs, the request parameters its models take) would be replaced by an answer here.
+    console.log(chalk.gray('  Video service: its plugin announces the video output and each model\'s request parameters; paste JSON to replace them.'));
+    const inputs = await askUntilValid(
+      rl,
+      '  Input modalities (comma-separated; "text" for text to video, "text,image" with frames or reference images, add "video" or "audio" for references): ',
+      parseModalities('inputs'),
+    );
+    if (inputs !== undefined) caps.inputs = inputs;
+  } else if (kind === 'image') {
     console.log(chalk.gray('  Image service: outputs ["image"] is announced automatically.'));
     const inputs = await askUntilValid(
       rl,

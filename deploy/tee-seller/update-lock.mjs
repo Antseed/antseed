@@ -28,10 +28,10 @@ const npm = (args, cwd = here) => execFileSync('npm', args, { cwd, encoding: 'ut
 const tmp = mkdtempSync(join(tmpdir(), 'tee-seller-lock-'))
 let verifierVersion
 try {
-  const tarball = npm(['pack', `@antseed/cli@${cliVersion}`, '--pack-destination', tmp, '--silent'], tmp)
-  // package.json too, so Node loads the registry as ESM.
-  execFileSync('tar', ['-xzf', join(tmp, tarball), '-C', tmp, 'package/package.json', 'package/dist/plugins/registry.js'])
-  const { TRUSTED_VERIFIER_PLUGINS } = await import(pathToFileURL(join(tmp, 'package/dist/plugins/registry.js')).href)
+  // The registry imports other @antseed packages, so the CLI is installed with its dependencies (no scripts run) to load it.
+  writeFileSync(join(tmp, 'package.json'), '{ "private": true }\n')
+  npm(['install', `@antseed/cli@${cliVersion}`, '--ignore-scripts', '--no-audit', '--no-fund', '--silent'], tmp)
+  const { TRUSTED_VERIFIER_PLUGINS } = await import(pathToFileURL(join(tmp, 'node_modules/@antseed/cli/dist/plugins/registry.js')).href)
   verifierVersion = TRUSTED_VERIFIER_PLUGINS.find((plugin) => plugin.package === '@antseed/antseed-verifier')?.version
 } finally {
   rmSync(tmp, { recursive: true, force: true })
