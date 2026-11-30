@@ -1,11 +1,15 @@
+export type CancelOutcome = { ok: true; released: boolean } | { ok: false; error: unknown };
+
 /**
  * The wallet request this tab is approving. A wallet call may never settle (a lost prompt), so
  * cancelling releases the guard by request id, and a late answer for that id cannot release the
- * guard of a newer request. A cancel also stops a prompt that has not opened yet.
+ * guard of a newer request. A cancel also holds back a prompt that has not opened yet until the
+ * cancel's outcome is known.
  */
 export class ApprovalGuard {
   private active: string | null = null;
   private readonly cancelled = new Set<string>();
+  private readonly cancels = new Map<string, Promise<CancelOutcome>>();
 
   get current(): string | null {
     return this.active;
@@ -25,22 +29,32 @@ export class ApprovalGuard {
     return true;
   }
 
-  /** Mark `id` cancelled before the cancel request is sent, so a racing `begin` cannot open the wallet. */
-  cancelling(id: string): void {
+  /** `id` is gone without this tab's cancel (another tab cancelled it, or it expired): never prompt for it. */
+  markCancelled(id: string): void {
     this.cancelled.add(id);
-  }
-
-  /** The server refused the cancel: the request is still live. */
-  cancelFailed(id: string): void {
-    this.cancelled.delete(id);
   }
 
   wasCancelled(id: string): boolean {
     return this.cancelled.has(id);
   }
 
-  /** After `begin` returns: open the wallet only if this request still holds the guard and no cancel started. */
-  mayPrompt(id: string): boolean {
+  /**
+   * Cancel `id` through `send`. It is marked cancelled first, so a racing `begin` waits for the
+   * outcome instead of opening the wallet; a refused cancel unmarks it so that approval can go on.
+   */
+  cancel(id: string, send: () => Promise<unknown>): Promise<CancelOutcome> {
+    this.cancelled.add(id);
+    const outcome = send().then(
+      (): CancelOutcome => ({ ok: true, released: this.release(id) }),
+      (error: unknown): CancelOutcome => { this.cancelled.delete(id); return { ok: false, error }; },
+    ).finally(() => { if (this.cancels.get(id) === outcome) this.cancels.delete(id); });
+    this.cancels.set(id, outcome);
+    return outcome;
+  }
+
+  /** After `begin` returns: wait for a cancel in flight, then open the wallet only if `id` is still live and held. */
+  async readyToPrompt(id: string): Promise<boolean> {
+    await this.cancels.get(id);
     return this.active === id && !this.cancelled.has(id);
   }
 }

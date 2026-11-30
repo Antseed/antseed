@@ -28,7 +28,7 @@ describe('transaction toasts', () => {
       { id: 1, tone: 'info', title: 'Stake · Confirm in your wallet', sticky: true, action: { label: 'Cancel request', onClick: vi.fn() } },
     ] });
     const html = renderToStaticMarkup(createElement(Toasts));
-    expect(html).toContain('class="toast-action"');
+    expect(html).toContain('toast-action');
     expect(html).toContain('Cancel request');
   });
 

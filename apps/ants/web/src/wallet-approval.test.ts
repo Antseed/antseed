@@ -2,32 +2,49 @@ import { describe, expect, it } from 'vitest';
 import { ApprovalGuard } from './wallet-approval';
 
 describe('wallet approval guard', () => {
-  it('lets a cancelled wallet call that never settles stop blocking the next request', () => {
+  it('lets a cancelled wallet call that never settles stop blocking the next request', async () => {
     const guard = new ApprovalGuard();
     expect(guard.claim('first')).toBe(true);
     // The wallet call for "first" never returns; a second request cannot prompt yet.
     expect(guard.claim('second')).toBe(false);
     // Cancelling "first" releases it, so the next action in the same tab can prompt.
-    expect(guard.release('first')).toBe(true);
+    expect(await guard.cancel('first', async () => {})).toEqual({ ok: true, released: true });
     expect(guard.claim('second')).toBe(true);
     // A late answer for "first" must not release the newer request's guard.
     expect(guard.release('first')).toBe(false);
     expect(guard.current).toBe('second');
-    expect(guard.release('second')).toBe(true);
-    expect(guard.current).toBeNull();
   });
 
-  it('does not open the wallet when a cancel races a slow begin', () => {
+  it('does not open the wallet when a cancel racing a slow begin succeeds', async () => {
     const guard = new ApprovalGuard();
     guard.claim('first');
-    // `begin` is still in flight when the user cancels.
-    guard.cancelling('first');
-    expect(guard.mayPrompt('first')).toBe(false);
+    let acknowledge!: () => void;
+    const cancelled = guard.cancel('first', () => new Promise<void>(resolve => { acknowledge = resolve; }));
+    // `begin` returned while the cancel is still in flight: the prompt waits for its outcome.
+    const ready = guard.readyToPrompt('first');
+    acknowledge();
+    await cancelled;
+    expect(await ready).toBe(false);
     expect(guard.wasCancelled('first')).toBe(true);
-    // A refused cancel leaves the request live, so its prompt may open.
-    guard.cancelFailed('first');
-    expect(guard.mayPrompt('first')).toBe(true);
-    guard.release('first');
-    expect(guard.mayPrompt('first')).toBe(false);
+  });
+
+  it('opens the wallet after a cancel racing a slow begin fails', async () => {
+    const guard = new ApprovalGuard();
+    guard.claim('first');
+    let refuse!: (error: Error) => void;
+    const cancelled = guard.cancel('first', () => new Promise<void>((_, reject) => { refuse = reject; }));
+    const ready = guard.readyToPrompt('first');
+    refuse(new Error('Offline'));
+    expect(await cancelled).toMatchObject({ ok: false });
+    // The request is still live on the server, so its approval goes on instead of stranding it.
+    expect(await ready).toBe(true);
+    expect(guard.wasCancelled('first')).toBe(false);
+  });
+
+  it('never prompts for a request that disappeared', async () => {
+    const guard = new ApprovalGuard();
+    guard.claim('first');
+    guard.markCancelled('first');
+    expect(await guard.readyToPrompt('first')).toBe(false);
   });
 });

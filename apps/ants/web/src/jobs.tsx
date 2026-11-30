@@ -16,8 +16,10 @@ import { useWalletReadiness } from './wallet-readiness';
  */
 
 const POLL_MS = 2000;
-/** How long a transaction sent after its job ended (a cancelled request) is watched for. */
-const FOLLOW_MS = 10 * 60_000;
+/** How long a cancelled request is watched for a late transaction: the server's 30-minute confirmation window. */
+const FOLLOW_MS = 30 * 60_000;
+
+const hashedSteps = (job: JobView | undefined) => job?.steps.filter(step => !!step.hash).length ?? 0;
 const TOAST_MS = 8000;
 
 export type ToastTone = 'success' | 'danger' | 'info';
@@ -56,8 +58,8 @@ export interface JobsValue {
   dismissToast: (id: number) => void;
   pushToast: (toast: Omit<Toast, 'id'>) => void;
   titleForJob: (id: string) => string;
-  /** Keep polling until some job records `hash` (a wallet sent a cancelled request), for a bounded time. */
-  followTransaction: (hash: string) => void;
+  /** Keep polling a job whose wallet request was cancelled until it records another transaction, for a bounded time. */
+  followJob: (id: string) => void;
   /** POST an action; resolves with the running job (throws on 403/409/other errors). */
   start: (path: string, body: unknown) => Promise<JobView>;
 }
@@ -201,9 +203,14 @@ export function JobsProvider({ children }: { children: ReactNode }) {
     [pushToast, titleForJob],
   );
 
-  const [following, setFollowing] = useState<{ hash: string; until: number }[]>([]);
-  const followTransaction = useCallback((hash: string) => {
-    setFollowing(list => [...list.filter(item => item.hash !== hash), { hash, until: Date.now() + FOLLOW_MS }]);
+  const jobsRef = useRef<JobView[]>([]);
+  jobsRef.current = jobs;
+  const [following, setFollowing] = useState<{ id: string; after: number; until: number }[]>([]);
+  const followingRef = useRef(following);
+  followingRef.current = following;
+  const followJob = useCallback((id: string) => {
+    const after = hashedSteps(jobsRef.current.find(job => job.id === id));
+    setFollowing(list => list.some(item => item.id === id) ? list : [...list, { id, after, until: Date.now() + FOLLOW_MS }]);
   }, []);
 
   const silentRef = useRef(true);
@@ -213,11 +220,13 @@ export function JobsProvider({ children }: { children: ReactNode }) {
     try {
       const list = await api.jobs();
       ingest(list, silent);
-      const recorded = new Set(list.flatMap(job => job.steps.map(step => step.hash)));
-      setFollowing(items => {
-        const next = items.filter(item => item.until > Date.now() && !recorded.has(item.hash));
-        return next.length === items.length ? items : next;
-      });
+      if (followingRef.current.length) {
+        const now = Date.now();
+        setFollowing(items => {
+          const next = items.filter(item => item.until > now && hashedSteps(list.find(job => job.id === item.id)) <= item.after);
+          return next.length === items.length ? items : next;
+        });
+      }
       silentRef.current = false;
       setPollError(null);
     } catch (error) {
@@ -267,8 +276,8 @@ export function JobsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<JobsValue>(
-    () => ({ jobs, locallyStartedJobIds, pending, running, drawerOpen, pollError, toasts, setDrawerOpen, dismissToast, pushToast, titleForJob, followTransaction, start }),
-    [jobs, locallyStartedJobIds, pending, running, drawerOpen, pollError, toasts, dismissToast, pushToast, titleForJob, followTransaction, start],
+    () => ({ jobs, locallyStartedJobIds, pending, running, drawerOpen, pollError, toasts, setDrawerOpen, dismissToast, pushToast, titleForJob, followJob, start }),
+    [jobs, locallyStartedJobIds, pending, running, drawerOpen, pollError, toasts, dismissToast, pushToast, titleForJob, followJob, start],
   );
 
   return <JobsContext.Provider value={value}>{children}</JobsContext.Provider>;

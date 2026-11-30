@@ -35,7 +35,7 @@ export interface RouteContext {
   originBuyer: string;
   browserSigning?: import('./browser-signer.js').BrowserSigning;
   onAuthorize?: () => Promise<void>;
-  rememberTransaction?: (hash: string) => Promise<void>;
+  rememberTransaction?: (hash: string, owner?: string) => Promise<void>;
 }
 
 export async function assertSelectedWallet(ctx: AntsContext, selected: string, wallet: string, scope: 'connection' | 'wallet' | 'buyer'): Promise<void> {

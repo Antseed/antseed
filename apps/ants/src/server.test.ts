@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { Wallet, type TransactionReceipt } from 'ethers';
+import { Wallet, id, toBeHex, zeroPadValue, type TransactionReceipt } from 'ethers';
 import { AntsContext } from './service/context.js';
 import { createAntsServer, type AntsServer } from './server.js';
 import { BrowserSigning } from './browser-signer.js';
@@ -307,6 +307,25 @@ it('remembers the latest confirmed transaction in the current dashboard session'
   const restarted = await createAntsServer(options);
   servers.push(restarted);
   expect([...restarted.context.positionReadBarriers]).toEqual([]);
+});
+
+it('remembers a late position for the wallet that started the action after a switch', async () => {
+  vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
+  const registration = vi.spyOn(routes, 'registerRoutes');
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-late-owner-test-'));
+  directories.push(dataDir);
+  const original = Wallet.createRandom().address;
+  const pools = Wallet.createRandom().address;
+  const server = await createAntsServer({ port: 0, dataDir, address: original, chain: { chainId: 'base-local', evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '', sellerPoolsAddress: pools } });
+  servers.push(server);
+  const topic = (value: string | bigint) => zeroPadValue(toBeHex(value), 32);
+  const receipt = { from: original, status: 1, blockNumber: 5, logs: [{ address: pools, topics: [id('Transfer(address,address,uint256)'), topic(0n), topic(original), topic(42n)] }] };
+  vi.spyOn(server.context.provider(), 'getTransactionReceipt').mockResolvedValue(receipt as unknown as TransactionReceipt);
+  vi.spyOn(server.context, 'requirePools').mockReturnValue({ positionsBatch: async () => [{ id: 42, owner: original }] } as never);
+  // The user switched wallets before the cancelled transaction confirmed.
+  server.context.address = Wallet.createRandom().address;
+  await registration.mock.calls[0]![1].rememberTransaction!(`0x${'ab'.repeat(32)}`, original);
+  expect(server.context.localPositionIds.get(42)).toBe(original);
 });
 
 it.each([true, false])('correlates a wallet request only with its running owner job (active=%s)', async active => {

@@ -149,7 +149,8 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
     const saved = JSON.parse(await readFile(historyPath, 'utf8')) as Array<[number, string]>;
     for (const [positionId, owner] of saved) if (Number.isSafeInteger(positionId) && positionId > 0 && /^0x[0-9a-fA-F]{40}$/.test(owner)) context.localPositionIds.set(positionId, owner);
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not read local position history. Preserve the file and resolve the error before continuing.', { cause: error }); }
-  const rememberTransaction = async (hash: string) => {
+  /** Remember positions `hash` created for `owner` (the wallet that started the action, which may since have switched). */
+  const rememberTransaction = async (hash: string, owner: string = context.address) => {
     const receipt = await context.provider().getTransactionReceipt(hash);
     if (!receipt || receipt.status !== 1) return;
     const wallet = receipt.from.toLowerCase();
@@ -158,7 +159,7 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
     const ids = receipt.logs.filter(log => log.address.toLowerCase() === chain.sellerPoolsAddress?.toLowerCase() && log.topics.length === 4 && log.topics[0] === eventId('Transfer(address,address,uint256)')).map(log => Number(BigInt(log.topics[3]!)));
     if (!ids.length) return;
     const positions = await context.requirePools().positionsBatch([...new Set(ids)]);
-    for (const position of positions) if (position.owner.toLowerCase() === context.address.toLowerCase()) context.localPositionIds.set(position.id, position.owner);
+    for (const position of positions) if (position.owner.toLowerCase() === owner.toLowerCase()) context.localPositionIds.set(position.id, position.owner);
     await mkdir(path.dirname(historyPath), { recursive: true, mode: 0o700 });
     const temporary = `${historyPath}.${randomBytes(8).toString('hex')}.tmp`;
     await writeFile(temporary, JSON.stringify([...context.localPositionIds]), { mode: 0o600 });
@@ -178,6 +179,11 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
   // A hosted session (no web bundle) does not tell browsers where the host keeps its files.
   registerRoutes(app, { ctx: context, jobs, views, readOnly, dataDir: options.serveWeb === false ? null : dataDir, selectedAddress, originBuyer, browserSigning, onAuthorize: options.onAuthorize, rememberTransaction });
   if (browserSigning) {
+    /** The running job the pending wallet request belongs to; the notice and a late confirmation use the same one. */
+    const walletJob = () => {
+      const transaction = browserSigning.request;
+      return transaction ? jobs.running(selectedAddress ?? transaction.from) : undefined;
+    };
     app.post<{ Body: { address?: string; chainId?: number; refresh?: boolean; disconnect?: boolean } }>('/api/wallet', async (request, reply) => {
       const body = request.body ?? {};
       try {
@@ -221,12 +227,12 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
     });
     app.post<{ Body: { id: string } }>('/api/wallet/cancel', async (request, reply) => {
       try {
-        const transaction = browserSigning.request;
-        const job = transaction ? jobs.running(selectedAddress ?? transaction.from) : undefined;
+        const job = walletJob();
+        const owner = job?.owner;
         browserSigning.abandon(request.body?.id, job && (tx => {
           jobs.recordLate(job.id, 'Sent by your wallet after you cancelled', tx.hash);
           views.invalidate();
-          void rememberTransaction(tx.hash).catch(() => { /* Position history refreshes on the next confirmed action. */ });
+          void rememberTransaction(tx.hash, owner).catch(() => { /* Position history refreshes on the next confirmed action. */ });
           notifyHost();
         }));
         return { ok: true, data: {} };
@@ -235,7 +241,7 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
     });
     app.get('/api/wallet/request', async () => {
       const transaction = browserSigning.request;
-      const job = transaction ? jobs.running(selectedAddress ?? transaction.from) : undefined;
+      const job = walletJob();
       return { ok: true, data: transaction ? { ...transaction, ...(job ? { jobId: job.id } : {}) } : null };
     });
     app.post<{ Body: { id: string; hash?: string; error?: string } }>('/api/wallet/result', async (request, reply) => {

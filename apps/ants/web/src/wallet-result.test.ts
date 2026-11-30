@@ -45,7 +45,7 @@ describe('automatic wallet result delivery', () => {
     const delivery = new WalletResultDelivery(send);
     delivery.markCancelled('request-1', 0);
     delivery.enqueue({ id: 'request-1', hash: '0xabc' });
-    expect(await delivery.deliver('request-1')).toBe(false);
+    expect(await delivery.deliver('request-1')).toBeNull();
     // The poll now reports no active request; the late hash is still delivered.
     await delivery.deliver(null);
     expect(delivery.hasCancelledResults).toBe(true);

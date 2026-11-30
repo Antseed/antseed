@@ -14,6 +14,7 @@ import { WalletPromptGate } from './wallet-prompt';
 import { WalletResultDelivery } from './wallet-result';
 import { ApprovalGuard } from './wallet-approval';
 import { host } from './host';
+import { Button } from './components/ui';
 import type { BrowserTransaction } from '../../src/browser-signer';
 import '@rainbow-me/rainbowkit/styles.css';
 
@@ -57,7 +58,7 @@ const phaseOf = (transaction: BrowserTransaction): Phase => transaction.submitte
 /** Sync wallet identity before enabling jobs. Every transaction has an explicit wallet approval. */
 export function WalletControls({ config }: { config: DashboardConfig }) {
   const account = useAccount();
-  const { jobs, running, locallyStartedJobIds, pushToast, titleForJob, followTransaction } = useJobs();
+  const { jobs, running, locallyStartedJobIds, pushToast, titleForJob, followJob } = useJobs();
   const { data: wallet } = useWalletClient();
   const [pending, setPending] = useState<BrowserTransaction | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -68,10 +69,8 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
   const syncedIdentity = useRef<string | null>(null);
   const syncQueue = useRef<Promise<void>>(Promise.resolve());
   const delivery = useRef(new WalletResultDelivery(result => request('/api/wallet/result', { method: 'POST', body: result })));
-  /** Report late hashes of cancelled requests, then watch Activity until the server records them. */
-  const deliverCancelled = useCallback(async () => {
-    for (const result of await delivery.current.deliverCancelled()) if ('hash' in result) followTransaction(result.hash);
-  }, [followTransaction]);
+  /** Each request's job, so a cancelled request's job can be watched for a late transaction. */
+  const requestJobs = useRef(new Map<string, string>());
   const transactionActive = useRef(false);
   transactionActive.current = running || busy || pending !== null;
   const wrongChain = !!account.address && account.chainId !== config.evmChainId;
@@ -127,11 +126,19 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
         const next = await request<BrowserTransaction | null>('/api/wallet/request');
         if (!stopped) {
           setPending(next);
-          // Cancelled elsewhere (another tab): stop waiting on a wallet call that may never settle.
+          if (next?.jobId) requestJobs.current.set(next.id, next.jobId);
+          // Gone without this tab's cancel (another tab cancelled it): stop waiting on a wallet call that
+          // may never settle, never prompt for it, and still report a hash the wallet sends for it.
           const held = approval.current.current;
-          if (held && next?.id !== held && approval.current.release(held)) setBusy(false);
+          if (held && next?.id !== held) {
+            approval.current.markCancelled(held);
+            delivery.current.markCancelled(held);
+            const jobId = requestJobs.current.get(held);
+            if (jobId) followJob(jobId);
+            if (approval.current.release(held)) setBusy(false);
+          }
           await delivery.current.deliver(next?.id ?? null);
-          await deliverCancelled();
+          await delivery.current.deliverCancelled();
         }
       }
       catch { /* Normal API surfaces handle server errors. */ }
@@ -142,17 +149,16 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
     };
     void poll();
     return () => { stopped = true; clearTimeout(timer); };
-  }, [running, pending !== null, deliverCancelled]);
+  }, [running, pending !== null, followJob]);
   /** Abandon a request that can no longer finish; this tab stops waiting on its wallet call. */
-  const cancel = useCallback(async (id: string) => {
-    // Marked first so a racing `begin` does not open the wallet and a racing answer counts as late.
-    approval.current.cancelling(id);
-    try {
-      await post('/api/wallet/cancel', { id });
-      delivery.current.markCancelled(id);
-      if (approval.current.release(id)) setBusy(false);
-    } catch (e) { approval.current.cancelFailed(id); setError(describeError(e)); }
-  }, []);
+  const cancel = useCallback(async (id: string, jobId?: string) => {
+    const outcome = await approval.current.cancel(id, () => post('/api/wallet/cancel', { id }));
+    if (!outcome.ok) { setError(describeError(outcome.error)); return; }
+    delivery.current.markCancelled(id);
+    // The wallet may still send it; refresh when the server records that, even with Activity closed.
+    if (jobId) followJob(jobId);
+    if (outcome.released) setBusy(false);
+  }, [followJob]);
   useEffect(() => {
     if (!pending?.jobId) return;
     const job = jobs.find(item => item.id === pending.jobId);
@@ -163,7 +169,8 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
     announced.current.set(pending.id, phase);
     const id = pending.id;
     // Until a hash is reported, the request can always be abandoned so a lost prompt never blocks the session.
-    const action = phase === 'submitted' ? undefined : { label: 'Cancel request', onClick: () => void cancel(id) };
+    const jobId = pending.jobId;
+    const action = phase === 'submitted' ? undefined : { label: 'Cancel request', onClick: () => void cancel(id, jobId) };
     pushToast({ tone: 'info', jobId: pending.jobId, title: `${titleForJob(pending.jobId)} · ${PHASES[phase].title}`, body: PHASES[phase].body, hash: pending.submittedHash, sticky: true, ...(action ? { action } : {}) });
   }, [pending, jobs, pushToast, titleForJob, cancel]);
   const approve = useCallback(async () => {
@@ -176,8 +183,8 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
       if (wallet.account.address.toLowerCase() !== pending.from.toLowerCase() || account.address?.toLowerCase() !== pending.from.toLowerCase() || account.chainId !== pending.chainId || wallet.chain.id !== pending.chainId || config.evmChainId !== pending.chainId) throw new Error('Connect the wallet and network shown in this request.');
       await post('/api/wallet/begin', { id });
       startedHere = true;
-      // Cancelled while `begin` was in flight: never open a wallet prompt for a failed job.
-      if (!approval.current.mayPrompt(id)) return;
+      // A cancel racing `begin` decides first: no prompt for a cancelled job, and a refused cancel goes on.
+      if (!(await approval.current.readyToPrompt(id))) return;
       const hash = await wallet.sendTransaction({ account: wallet.account, chain: wallet.chain, to: pending.to as `0x${string}`, data: pending.data as `0x${string}`, value: BigInt(pending.value) });
       delivery.current.enqueue({ id, hash });
       announced.current.set(id, 'submitted');
@@ -187,7 +194,7 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
       pushToast({ tone: 'info', jobId: pending.jobId, title: `${titleForJob(pending.jobId ?? '')} · ${notice.title}`, body: notice.body, hash, sticky: !late });
       if (late) {
         delivery.current.markCancelled(id);
-        await deliverCancelled();
+        await delivery.current.deliverCancelled();
       } else await delivery.current.deliver(id);
     } catch (e) {
       const message = walletFailure(e);
@@ -196,7 +203,7 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
         await delivery.current.deliver(id);
       } else setError(message);
     } finally { if (approval.current.release(id)) setBusy(false); }
-  }, [pending, wallet, account.address, account.chainId, config.evmChainId, pushToast, titleForJob, deliverCancelled]);
+  }, [pending, wallet, account.address, account.chainId, config.evmChainId, pushToast, titleForJob]);
   const promptContext = useMemo(() => ({ transaction: pending, locallyStartedJobIds, accountAddress: account.address, accountChainId: account.chainId, walletAddress: wallet?.account.address, walletChainId: wallet?.chain.id, expectedChainId: config.evmChainId, busy, settling }), [pending, locallyStartedJobIds, account.address, account.chainId, wallet, config.evmChainId, busy, settling]);
   useEffect(() => {
     if (promptGate.current.claim(promptContext)) void approve();
@@ -205,7 +212,7 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
     <ConnectButton accountStatus="address" chainStatus="icon" showBalance={false} />
     {wrongChain && <span className="hint">Switch to {config.chainId} to continue.</span>}
     {/* Stays reachable after the approval notice is dismissed. */}
-    {pending && !pending.submittedHash && <button type="button" className="wallet-cancel" onClick={() => void cancel(pending.id)}>Cancel wallet request</button>}
+    {pending && !pending.submittedHash && <Button variant="outline" size="sm" onClick={() => void cancel(pending.id, pending.jobId)}>Cancel wallet request</Button>}
   </div>;
 }
 

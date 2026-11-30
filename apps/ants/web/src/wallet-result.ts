@@ -23,19 +23,20 @@ export class WalletResultDelivery {
     return [...this.cancelled.keys()].some(id => this.results.has(id));
   }
 
-  async deliver(activeId: string | null): Promise<boolean> {
-    if (!activeId || this.delivering.has(activeId)) return false;
+  /** Send the queued result for `activeId`; returns it once acknowledged. */
+  async deliver(activeId: string | null): Promise<WalletResult | null> {
+    if (!activeId || this.delivering.has(activeId)) return null;
     const result = this.results.get(activeId);
-    if (!result) return false;
+    if (!result) return null;
     this.delivering.add(activeId);
     try {
       await this.send(result);
       this.results.delete(activeId);
-      return true;
+      return result;
     } catch (error) {
       // The server refused it (for example, the request expired); retrying cannot help.
       if (this.cancelled.has(activeId) && isRefusal(error)) this.forget(activeId);
-      return false;
+      return null;
     } finally {
       this.delivering.delete(activeId);
     }
@@ -46,8 +47,8 @@ export class WalletResultDelivery {
     const delivered: WalletResult[] = [];
     for (const [id, at] of this.cancelled) {
       if (now - at > this.maxAgeMs) { this.forget(id); continue; }
-      const result = this.results.get(id);
-      if (result && await this.deliver(id)) delivered.push(result);
+      const result = await this.deliver(id);
+      if (result) delivered.push(result);
     }
     return delivered;
   }
