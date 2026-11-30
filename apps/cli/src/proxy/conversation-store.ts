@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { isRoutingSelection, type RoutingSelection, type RoutingServiceTarget } from '@antseed/node'
 import { acquirePidFileLock, LockHeldError, type FileLock } from '../pid-file-lock.js'
 import { processExists } from '../process-exists.js'
@@ -19,6 +20,10 @@ import { isCursorEnvironmentSnippet, normalizeLegacySnippet } from './conversati
  *
  * Every request touches its chat several times, so changes are coalesced into
  * at most one write per PERSIST_DELAY_MS; flush() writes at once.
+ *
+ * Buyers can share a data dir. A save takes a lock, reads the file and replays
+ * this buyer's changes since its last save on what it read, so it never drops
+ * what another buyer saved meanwhile.
  *
  * A record never holds request or response content. Older versions also
  * stored a `snippet` (the start of the chat's first prompt). Loading a file
@@ -66,11 +71,17 @@ export type StoredConversation = {
 }
 
 export const CONVERSATIONS_FILE = 'conversations.json'
-/** Held while a buyer replaces the file, and from read to replace when it rewrites an older version's file. */
+/** Held by a save from its read of the file to the rename that replaces it. */
 const LOCK_FILE = `${CONVERSATIONS_FILE}.lock`
-/** How long a buyer waits for another one to be done with the file. */
+/** How long a save waits for another buyer's save to finish. */
 const LOCK_WAIT_MS = 1_000
 const LOCK_RETRY_MS = 25
+/** A save holds the lock for one small write: a lock this old was left by a process that was killed. */
+const LOCK_STALE_MS = 30_000
+/** How soon the startup cleanup tries again when it could not have the lock. */
+const LOCKED_CLEANUP_RETRY_MS = 1_000
+/** How often the startup cleanup looks whether another buyer on the data dir has exited. */
+const OTHER_BUYER_POLL_MS = 500
 const TMP_FILE_PREFIX = `${CONVERSATIONS_FILE}.`
 /** The temp file every write of an older version used. */
 const LEGACY_TMP_FILE = `${TMP_FILE_PREFIX}tmp`
@@ -78,6 +89,8 @@ const LEGACY_TMP_FILE = `${TMP_FILE_PREFIX}tmp`
 const LEGACY_TMP_FILE_LEFT_BEHIND_MS = 10_000
 /** What follows the prefix in a write's own temp file: the process that writes it, then the write. */
 const TMP_FILE_SUFFIX_PATTERN = /^(\d+)\.[0-9a-f-]+\.tmp$/
+/** Changes kept for the next save while saves fail. Beyond it, the next save writes what this buyer holds. */
+const MAX_UNSAVED_CHANGES = 10_000
 /** LRU cap — oldest by lastActiveAt beyond this are pruned. */
 const MAX_CONVERSATIONS = 50
 /** Conversations idle longer than this are pruned. */
@@ -87,8 +100,10 @@ const MAX_LABEL_CHARS = 120
 const LEGACY_DROID_TITLE_MAX_INPUT_TOKENS = 1_500n
 const LEGACY_DROID_CHAT_MIN_INPUT_TOKENS = 5_000n
 
-/** What a load found on disk; a missing file is `current`. */
-type LoadedFile = 'current' | 'legacy' | 'unparseable'
+type Records = Map<string, StoredConversation>
+
+/** One change this buyer made, kept until a save replays it on the file as it is then. */
+type Change = (records: Records) => void
 
 /** Says what failed without the file's contents: a file name and an error code at most. */
 function warn(message: string, error?: unknown): void {
@@ -183,227 +198,79 @@ function legacyDroidTitleDuplicateIds(loaded: LoadedConversation[]): Set<string>
   return duplicateIds
 }
 
-export class ConversationStore {
-  private readonly _dir: string
-  private readonly _file: string
-  private readonly _byId = new Map<string, StoredConversation>()
-  private _writeQueue: Promise<void> = Promise.resolve()
-  private _persistTimer: ReturnType<typeof setTimeout> | null = null
-  /** This process has changed the store since it loaded the file, so its next write replaces the file. */
-  private _changedSinceLoad = false
-
-  constructor(dataDir: string) {
-    this._dir = dataDir
-    this._file = join(dataDir, CONVERSATIONS_FILE)
-    this._loadSync()
+/** The map's insertion order tracks recency (touch() re-inserts), so ties
+    on lastActiveAt — e.g. many chats touched in the same millisecond —
+    still evict oldest-first. */
+function pruneRecords(records: Records): void {
+  const cutoff = Date.now() - MAX_IDLE_MS
+  for (const [id, record] of records) {
+    if (record.lastActiveAt < cutoff) records.delete(id)
   }
+  while (records.size > MAX_CONVERSATIONS) {
+    const oldest = records.keys().next().value
+    if (oldest === undefined) break
+    records.delete(oldest)
+  }
+}
 
-  /** Reads the file into memory. Never writes: see `cleanUpAfterOlderVersions`. */
-  private _loadSync(): LoadedFile {
-    this._byId.clear()
-    let raw: string
-    try {
-      raw = readFileSync(this._file, 'utf8')
-    } catch {
-      return 'current' // first run — no file yet
+/**
+ * What the file holds. A missing file holds no records; `records` is null for
+ * a file that is there but cannot be read as conversations. `legacy`: it still
+ * has what an older version stored.
+ */
+function readConversationsFile(file: string): { records: Records | null; legacy: boolean } {
+  let raw: string
+  try {
+    raw = readFileSync(file, 'utf8')
+  } catch (error) {
+    // First run: no file yet.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { records: new Map(), legacy: false }
+    return { records: null, legacy: false }
+  }
+  try {
+    const parsed = JSON.parse(raw) as { conversations?: unknown } | null
+    const rows = Array.isArray(parsed?.conversations) ? parsed.conversations : []
+    const legacy = rows.some(hasLegacySnippet)
+    const loaded = rows
+      .map(sanitizeRecord)
+      .filter((row): row is LoadedConversation => row !== null)
+      .sort((a, b) => a.record.lastActiveAt - b.record.lastActiveAt) // map order tracks recency
+    const duplicates = legacy ? legacyDroidTitleDuplicateIds(loaded) : null
+    const records: Records = new Map()
+    for (const { record } of loaded) {
+      if (!duplicates?.has(record.id)) records.set(record.id, record)
     }
-    let parsed: { conversations?: unknown } | null
-    try {
-      parsed = JSON.parse(raw) as { conversations?: unknown } | null
-    } catch {
-      return 'unparseable'
-    }
-    let legacy = false
-    try {
-      const rows = Array.isArray(parsed?.conversations) ? parsed.conversations : []
-      legacy = rows.some(hasLegacySnippet)
-      const loaded = rows
-        .map(sanitizeRecord)
-        .filter((row): row is LoadedConversation => row !== null)
-        .sort((a, b) => a.record.lastActiveAt - b.record.lastActiveAt) // map order tracks recency
-      const duplicates = legacy ? legacyDroidTitleDuplicateIds(loaded) : null
-      for (const { record } of loaded) {
-        if (!duplicates?.has(record.id)) this._byId.set(record.id, record)
-      }
-    } catch {
-      // Rows that cannot be read are no reason to replace a file that parses.
-      this._byId.clear()
-      return 'current'
-    }
-    this._prune()
-    return legacy ? 'legacy' : 'current'
+    pruneRecords(records)
+    return { records, legacy }
+  } catch {
+    return { records: null, legacy: false }
   }
+}
 
-  /**
-   * Removes what older versions left on disk: the snippets stored in the file,
-   * and temp files of writes that never finished. A buyer calls it once its
-   * proxy is listening, and only when no other buyer runs on the data dir: one
-   * of an older version does not take the lock, and its temp file names no
-   * process.
-   *
-   * Loading never does this, because `buyer start` hands over to a buyer that
-   * already holds the port, and that buyer is still using the file.
-   */
-  cleanUpAfterOlderVersions(): Promise<void> {
-    // Queued behind this buyer's own writes, so that flush() waits for it.
-    return this._enqueue(async () => {
-      await this._rewriteLegacyFile()
-      await this._removeLeftoverTempFiles()
-    })
-  }
+/** Replaces the record `id` with `update(record)`; null when there is no such record. */
+function updateRecord(
+  records: Records,
+  id: string,
+  update: (record: StoredConversation) => StoredConversation,
+): StoredConversation | null {
+  const existing = records.get(id)
+  if (!existing) return null
+  const record = update(existing)
+  records.set(id, record)
+  return record
+}
 
-  private async _rewriteLegacyFile(): Promise<void> {
-    // Under the lock every save takes, so no buyer's save lands between the read and the replace.
-    const lock = await this._lockFile()
-    try {
-      // A store this process has changed is saved as it is, now instead of when
-      // the batch timer fires. Asked with the lock in hand: a request may have
-      // changed the store while this waited for it.
-      if (this._changedSinceLoad) {
-        await this._replaceFile()
-        return
-      }
-      if (!lock) {
-        warn(`Could not lock ${CONVERSATIONS_FILE}, so what an older version stored in it stays until the next start`)
-        return
-      }
-      // Read again: another buyer may have saved since this one loaded.
-      const found = this._loadSync()
-      if (found === 'legacy') await this._replaceFile()
-      // It is left for a person to repair or remove, until a conversation is next saved.
-      else if (found === 'unparseable') warn(`${CONVERSATIONS_FILE} cannot be parsed; the next saved conversation replaces it`)
-    } catch (error) {
-      warn(`Could not rewrite ${CONVERSATIONS_FILE} without what an older version stored in it`, error)
-    } finally {
-      await lock?.release().catch(() => { /* a lock whose process has exited is stale for the next one */ })
-    }
-  }
-
-  private async _removeLeftoverTempFiles(): Promise<void> {
-    const names = await readdir(this._dir).catch(() => [])
-    for (const name of names) {
-      if (!(await this._isLeftoverTempFile(name))) continue
-      await rm(join(this._dir, name)).catch((error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') warn(`Could not remove the leftover temp file ${name}`, error)
-      })
-    }
-  }
-
-  private async _isLeftoverTempFile(name: string): Promise<boolean> {
-    if (!name.startsWith(TMP_FILE_PREFIX)) return false
-    // The one name of older versions names no process, so its age decides.
-    if (name === LEGACY_TMP_FILE) {
-      const modifiedAt = await stat(join(this._dir, name)).then((found) => found.mtimeMs, () => null)
-      return modifiedAt !== null && Date.now() - modifiedAt >= LEGACY_TMP_FILE_LEFT_BEHIND_MS
-    }
-    // A write's own temp file is left behind once its process is gone.
-    const writer = TMP_FILE_SUFFIX_PATTERN.exec(name.slice(TMP_FILE_PREFIX.length))
-    return writer !== null && !processExists(Number(writer[1]))
-  }
-
-  /** Takes the lock, waiting a moment for another buyer to be done with the file. Null when it cannot be had. */
-  private async _lockFile(): Promise<FileLock | null> {
-    const giveUpAt = Date.now() + LOCK_WAIT_MS
-    for (;;) {
-      try {
-        return await acquirePidFileLock(join(this._dir, LOCK_FILE))
-      } catch (error) {
-        if (!(error instanceof LockHeldError) || Date.now() >= giveUpAt) return null
-      }
-      await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS))
-    }
-  }
-
-  private _prune(): void {
-    const cutoff = Date.now() - MAX_IDLE_MS
-    for (const [id, record] of this._byId) {
-      if (record.lastActiveAt < cutoff) this._byId.delete(id)
-    }
-    while (this._byId.size > MAX_CONVERSATIONS) {
-      const oldest = this._byId.keys().next().value
-      if (oldest === undefined) break
-      this._byId.delete(oldest)
-    }
-  }
-
-  private _enqueue(task: () => Promise<void>): Promise<void> {
-    this._writeQueue = this._writeQueue.then(task).catch(() => { /* keep the queue alive after a failed task */ })
-    return this._writeQueue
-  }
-
-  private _payload(): string {
-    return JSON.stringify({ conversations: [...this._byId.values()] }, null, 2)
-  }
-
-  /** Each write has its own temp file, named after this process: two buyers on one data dir never share one. */
-  private _tmpPath(): string {
-    return join(this._dir, `${TMP_FILE_PREFIX}${process.pid}.${randomUUID()}.tmp`)
-  }
-
-  /** Start the batch timer; the change is written when it fires or on flush(). */
-  private _schedulePersist(): void {
-    this._changedSinceLoad = true
-    if (this._persistTimer) return
-    this._persistTimer = setTimeout(() => { void this.flush() }, PERSIST_DELAY_MS)
-    this._persistTimer.unref?.()
-  }
-
-  /** Atomic replace of the file with the current records, in the mode of the file it replaces. */
-  private async _replaceFile(): Promise<void> {
-    const payload = this._payload()
-    await mkdir(this._dir, { recursive: true })
-    const mode = await stat(this._file).then((found) => found.mode & 0o777, () => undefined)
-    const tmp = this._tmpPath()
-    try {
-      await writeFile(tmp, payload, { encoding: 'utf8', mode })
-      await rename(tmp, this._file)
-    } catch (err) {
-      await rm(tmp, { force: true }).catch(() => { /* nothing to clean */ })
-      throw err
-    }
-  }
-
-  private async _write(): Promise<void> {
-    // Without the lock the save goes ahead, as saves did before there was one.
-    const lock = await this._lockFile()
-    try {
-      await this._replaceFile()
-    } finally {
-      await lock?.release().catch(() => { /* a lock whose process has exited is stale for the next one */ })
-    }
-  }
-
-  /** Write any pending change now and wait for it (tests / shutdown). */
-  flush(): Promise<void> {
-    if (this._persistTimer) {
-      clearTimeout(this._persistTimer)
-      this._persistTimer = null
-      return this._enqueue(() => this._write())
-    }
-    return this._writeQueue
-  }
-
-  /**
-   * Record activity for a conversation, creating it on first sight.
-   *
-   * The first model that actually serves the chat becomes its pin: the
-   * session default only steers chats that haven't resolved a request yet,
-   * so changing the default never re-routes an existing conversation.
-   */
-  touch(input: { tool: string; sessionKey: string; lastModel?: string | null }): StoredConversation {
-    const id = conversationId(input.tool, input.sessionKey)
-    const existing = this._byId.get(id)
-    const now = Date.now()
-    let record: StoredConversation
-    if (existing) {
-      record = {
+function touchRecord(records: Records, input: { tool: string; sessionKey: string; lastModel?: string | null }, now: number): StoredConversation {
+  const id = conversationId(input.tool, input.sessionKey)
+  const existing = records.get(id)
+  const record: StoredConversation = existing
+    ? {
         ...existing,
         lastActiveAt: now,
         lastModel: input.lastModel ?? existing.lastModel,
         pinnedModel: existing.pinnedModel ?? input.lastModel ?? null,
       }
-    } else {
-      record = {
+    : {
         id,
         tool: input.tool,
         sessionKey: input.sessionKey,
@@ -421,12 +288,237 @@ export class ConversationStore {
         createdAt: now,
         lastActiveAt: now,
       }
+  records.delete(id) // re-insert so map order tracks recency
+  records.set(id, record)
+  pruneRecords(records)
+  return record
+}
+
+export class ConversationStore {
+  private readonly _dir: string
+  private readonly _file: string
+  /** The file as this buyer last read or saved it, with its changes since. */
+  private _byId: Records
+  /** This buyer's changes since its last save, in order. */
+  private _changes: Change[] = []
+  /** Saves kept failing until there were too many changes to keep: the next save writes `_byId`. */
+  private _saveWhatThisBuyerHolds = false
+  private _lockHeldWarned = false
+  private _writeQueue: Promise<void> = Promise.resolve()
+  private _persistTimer: ReturnType<typeof setTimeout> | null = null
+  private readonly _closing = new AbortController()
+
+  constructor(dataDir: string) {
+    this._dir = dataDir
+    this._file = join(dataDir, CONVERSATIONS_FILE)
+    // Never writes: see `cleanUpAfterOlderVersions`.
+    this._byId = readConversationsFile(this._file).records ?? new Map()
+  }
+
+  /**
+   * Removes what older versions left on disk: the snippets stored in the
+   * file, and temp files of writes that never finished. A buyer calls it once
+   * its proxy is listening. Loading never does this, because `buyer start`
+   * hands over to a buyer that already holds the port and still uses the file.
+   *
+   * `otherBuyer` names another buyer that may still write to the data dir, or
+   * null. It may be of an older version, which takes no lock and would write
+   * the snippets back, so the cleanup waits until it has exited. Resolves when
+   * the cleanup is done, or on close().
+   */
+  async cleanUpAfterOlderVersions(otherBuyer: () => Promise<number | null>): Promise<void> {
+    const { signal } = this._closing
+    try {
+      for (;;) {
+        while ((await otherBuyer()) !== null) await sleep(OTHER_BUYER_POLL_MS, undefined, { ref: false, signal })
+        signal.throwIfAborted()
+        // A temp file of an older version may be too young to tell from a write in progress: look again once it is not.
+        const lookAgainInMs = await this._enqueue(() => this._cleanUp())
+        if (lookAgainInMs === null || lookAgainInMs === undefined) return
+        await sleep(lookAgainInMs, undefined, { ref: false, signal })
+      }
+    } catch (error) {
+      if (!signal.aborted) warn('Could not clean up what an older version left beside the conversation store', error)
     }
-    this._byId.delete(id) // re-insert so map order tracks recency
-    this._byId.set(id, record)
-    this._prune()
+  }
+
+  /** Stops a cleanup that waits, and writes what is pending. Changes it could not save are reported. */
+  async close(): Promise<void> {
+    this._closing.abort()
+    await this.flush()
+    if (this._changes.length > 0 || this._saveWhatThisBuyerHolds) warn('Conversation changes could not be saved before stopping')
+  }
+
+  /** One pass of the cleanup. Returns when to look again, or null when done. */
+  private async _cleanUp(): Promise<number | null> {
+    // A save reads the file again, without what an older version stored in it.
+    if (!(await this._save({ rewriteLegacy: true }))) return LOCKED_CLEANUP_RETRY_MS
+    return this._removeLeftoverTempFiles()
+  }
+
+  /** Removes the temp files of writes that never finished; returns when to look again at one too young to tell, or null. */
+  private async _removeLeftoverTempFiles(): Promise<number | null> {
+    let lookAgainInMs: number | null = null
+    for (const name of await readdir(this._dir).catch(() => [])) {
+      if (!name.startsWith(TMP_FILE_PREFIX)) continue
+      if (name === LEGACY_TMP_FILE) {
+        // The one name of older versions names no process, so its age decides.
+        const age = await stat(join(this._dir, name)).then((found) => Date.now() - found.mtimeMs, () => null)
+        if (age === null) continue
+        if (age < LEGACY_TMP_FILE_LEFT_BEHIND_MS) {
+          lookAgainInMs = LEGACY_TMP_FILE_LEFT_BEHIND_MS - age
+          continue
+        }
+      } else {
+        // A write's own temp file is left behind once its process is gone.
+        const writer = TMP_FILE_SUFFIX_PATTERN.exec(name.slice(TMP_FILE_PREFIX.length))
+        if (!writer || processExists(Number(writer[1]))) continue
+      }
+      await rm(join(this._dir, name)).catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') warn(`Could not remove the leftover temp file ${name}`, error)
+      })
+    }
+    return lookAgainInMs
+  }
+
+  /** Takes the lock, waiting a moment for another buyer's save to finish. Null when it cannot be had. */
+  private async _lockFile(): Promise<FileLock | null> {
+    const giveUpAt = Date.now() + LOCK_WAIT_MS
+    for (;;) {
+      try {
+        return await acquirePidFileLock(join(this._dir, LOCK_FILE), { staleAfterMs: LOCK_STALE_MS })
+      } catch (error) {
+        if (!(error instanceof LockHeldError) || Date.now() >= giveUpAt) return null
+      }
+      await sleep(LOCK_RETRY_MS)
+    }
+  }
+
+  /**
+   * Under the lock: reads the file, replays this buyer's changes on it and
+   * writes the result. A file that cannot be read is replaced by what this
+   * buyer holds. With `rewriteLegacy`, a file of an older version is rewritten
+   * even with no change to save. False when the lock could not be had: the
+   * file is then left as it is, and the changes wait for the next save.
+   */
+  private async _save(options: { rewriteLegacy?: boolean } = {}): Promise<boolean> {
+    const lock = await this._lockFile()
+    if (!lock) {
+      if (!this._lockHeldWarned) warn(`${CONVERSATIONS_FILE} is locked by another process; changes to it wait for the next save`)
+      this._lockHeldWarned = true
+      if ((this._changes.length > 0 || this._saveWhatThisBuyerHolds) && !this._closing.signal.aborted) this._schedulePersist()
+      return false
+    }
+    this._lockHeldWarned = false
+    try {
+      const changes = this._changes
+      const found = readConversationsFile(this._file)
+      const unsaved = changes.length > 0 || this._saveWhatThisBuyerHolds
+      if (!unsaved && !(options.rewriteLegacy && found.legacy)) {
+        // It is left for a person to repair or remove, until a conversation is next saved.
+        if (!found.records) {
+          if (options.rewriteLegacy) warn(`${CONVERSATIONS_FILE} cannot be read; the next saved conversation replaces it`)
+        } else {
+          this._byId = found.records
+        }
+        return true
+      }
+      let records: Records
+      if (found.records && !this._saveWhatThisBuyerHolds) {
+        records = found.records
+        for (const change of changes) change(records)
+        pruneRecords(records)
+      } else {
+        records = new Map(this._byId)
+      }
+      this._changes = []
+      const savedWhatThisBuyerHolds = this._saveWhatThisBuyerHolds
+      this._saveWhatThisBuyerHolds = false
+      try {
+        await this._replaceFile(records)
+      } catch (error) {
+        this._changes = [...changes, ...this._changes]
+        this._saveWhatThisBuyerHolds ||= savedWhatThisBuyerHolds
+        if (!this._closing.signal.aborted) this._schedulePersist()
+        throw error
+      }
+      // Too many changes came in while the file was written: what this buyer holds is saved next.
+      if (this._saveWhatThisBuyerHolds) return true
+      // Changes made while the file was written wait for the next save.
+      for (const change of this._changes) change(records)
+      this._byId = records
+      return true
+    } finally {
+      await lock.release().catch(() => { /* a lock whose process has exited is stale for the next one */ })
+    }
+  }
+
+  private _enqueue<T>(task: () => Promise<T>): Promise<T | undefined> {
+    const run = this._writeQueue.then(task)
+    // A failed task stops nothing queued after it.
+    this._writeQueue = run.then(() => undefined, () => undefined)
+    return run.catch(() => undefined)
+  }
+
+  /** Each write has its own temp file, named after this process: two buyers on one data dir never share one. */
+  private _tmpPath(): string {
+    return join(this._dir, `${TMP_FILE_PREFIX}${process.pid}.${randomUUID()}.tmp`)
+  }
+
+  /** Start the batch timer; the change is written when it fires or on flush(). */
+  private _schedulePersist(): void {
+    if (this._persistTimer) return
+    this._persistTimer = setTimeout(() => { void this.flush() }, PERSIST_DELAY_MS)
+    this._persistTimer.unref?.()
+  }
+
+  /** Atomic replace of the file, in the mode of the file it replaces. */
+  private async _replaceFile(records: Records): Promise<void> {
+    const payload = JSON.stringify({ conversations: [...records.values()] }, null, 2)
+    await mkdir(this._dir, { recursive: true })
+    const mode = await stat(this._file).then((found) => found.mode & 0o777, () => undefined)
+    const tmp = this._tmpPath()
+    try {
+      await writeFile(tmp, payload, { encoding: 'utf8', mode })
+      await rename(tmp, this._file)
+    } catch (err) {
+      await rm(tmp, { force: true }).catch(() => { /* nothing to clean */ })
+      throw err
+    }
+  }
+
+  /** Write any pending change now and wait for it (tests / shutdown). */
+  async flush(): Promise<void> {
+    if (this._persistTimer) {
+      clearTimeout(this._persistTimer)
+      this._persistTimer = null
+      await this._enqueue(() => this._save())
+    }
+    await this._writeQueue
+  }
+
+  /** Applies a change to what this buyer sees, and keeps it for the next save. */
+  private _change<T>(change: (records: Records) => T): T {
+    const result = change(this._byId)
+    if (this._changes.length >= MAX_UNSAVED_CHANGES) {
+      this._changes = []
+      this._saveWhatThisBuyerHolds = true
+    }
+    if (!this._saveWhatThisBuyerHolds) this._changes.push(change)
     this._schedulePersist()
-    return record
+    return result
+  }
+
+  /**
+   * Record activity for a conversation, creating it on first sight.
+   *
+   * The first model that actually serves the chat becomes its pin: the
+   * session default only steers chats that haven't resolved a request yet,
+   * so changing the default never re-routes an existing conversation.
+   */
+  touch(input: { tool: string; sessionKey: string; lastModel?: string | null }): StoredConversation {
+    const now = Date.now()
+    return this._change((records) => touchRecord(records, input, now))
   }
 
   /**
@@ -445,8 +537,7 @@ export class ConversationStore {
     delta: { amountUsdc: string; inputTokens: string; cachedInputTokens: string; outputTokens: string },
     countRequest = true,
   ): void {
-    const existing = this._byId.get(id)
-    if (!existing) return
+    if (!this._byId.has(id)) return
     let amount: bigint
     let input: bigint
     let cachedInput: bigint
@@ -463,15 +554,14 @@ export class ConversationStore {
     // tokens is malformed — clamp rather than let the subset exceed the whole.
     if (cachedInput > input) cachedInput = input
     if (amount <= 0n && input <= 0n && output <= 0n) return
-    this._byId.set(id, {
+    this._change((records) => updateRecord(records, id, (existing) => ({
       ...existing,
       spentUsdc: (BigInt(existing.spentUsdc) + (amount > 0n ? amount : 0n)).toString(),
       inputTokens: (BigInt(existing.inputTokens) + (input > 0n ? input : 0n)).toString(),
       cachedInputTokens: (BigInt(existing.cachedInputTokens) + (cachedInput > 0n ? cachedInput : 0n)).toString(),
       outputTokens: (BigInt(existing.outputTokens) + (output > 0n ? output : 0n)).toString(),
       requestCount: existing.requestCount + (countRequest ? 1 : 0),
-    })
-    this._schedulePersist()
+    })))
   }
 
   /** Newest-activity first (stable sort over reversed insertion order keeps
@@ -488,75 +578,60 @@ export class ConversationStore {
     return this._byId.get(conversationId(tool, sessionKey))?.pinnedModel ?? null
   }
 
-  /** `pinAtRouting`: the chat's pin when the request was routed. If it has
-      changed since (switched mid-flight), the newer pin is kept. */
   /** Record which routing service chose this turn's model, or null for a turn with no router. */
   setLastRouter(id: string, router: string | null): void {
     const existing = this._byId.get(id)
     if (!existing || existing.lastRouter === router) return
-    this._byId.set(id, { ...existing, lastRouter: router })
-    this._schedulePersist()
+    this._change((records) => updateRecord(records, id, (record) => ({ ...record, lastRouter: router })))
   }
 
+  /** `pinAtRouting`: the chat's pin when the request was routed. If it has
+      changed since (switched mid-flight), the newer pin is kept. */
   recordRoutedModel(id: string, routedModel: string, pinAtRouting?: string | null): StoredConversation | null {
-    const existing = this._byId.get(id)
-    if (!existing) return null
-    const record = {
+    if (!this._byId.has(id)) return null
+    const now = Date.now()
+    return this._change((records) => updateRecord(records, id, (existing) => ({
       ...existing,
       pinnedModel: (existing.peerSource === 'user' && existing.pinnedModel)
         || (pinAtRouting !== undefined && existing.pinnedModel !== pinAtRouting)
         ? existing.pinnedModel
         : routedModel,
       lastModel: routedModel,
-      lastActiveAt: Date.now(),
-    }
-    this._byId.set(id, record)
-    this._schedulePersist()
-    return record
+      lastActiveAt: now,
+    })))
   }
 
   setLabel(id: string, label: string | null): StoredConversation | null {
-    const existing = this._byId.get(id)
-    if (!existing) return null
+    if (!this._byId.has(id)) return null
     const clean = label?.replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL_CHARS) || null
-    const record = { ...existing, label: clean }
-    this._byId.set(id, record)
-    this._schedulePersist()
-    return record
+    return this._change((records) => updateRecord(records, id, (existing) => ({ ...existing, label: clean })))
   }
 
   setPinnedModel(id: string, pinnedModel: string | null, peerSource: 'auto' | 'user' = 'auto'): StoredConversation | null {
-    const existing = this._byId.get(id)
-    if (!existing) return null
+    if (!this._byId.has(id)) return null
     // A cleared pin has no peer to attribute, so the source resets with it.
-    const record = {
+    return this._change((records) => updateRecord(records, id, (existing) => ({
       ...existing,
       pinnedModel: pinnedModel || null,
       peerSource: pinnedModel ? peerSource : 'auto' as const,
       routingSelection: pinnedModel && peerSource === 'user' ? null : existing.routingSelection,
-    }
-    this._byId.set(id, record)
-    this._schedulePersist()
-    return record
+    })))
   }
 
   setRoutingSelection(id: string, selection: ConversationRouterSelection | null): StoredConversation | null {
     if (selection !== null && (!isRoutingSelection(selection) || selection.kind !== 'router' || !selection.service)) {
       throw new Error('Conversation routing requires a router and an exact routing-service target')
     }
-    const existing = this._byId.get(id)
-    if (!existing) return null
-    const record: StoredConversation = {
-      ...existing, routingSelection: structuredClone(selection), pinnedModel: null, peerSource: 'auto',
-    }
-    this._byId.set(id, record)
-    this._schedulePersist()
-    return record
+    if (!this._byId.has(id)) return null
+    const routingSelection = structuredClone(selection)
+    return this._change((records) => updateRecord(records, id, (existing) => ({
+      ...existing, routingSelection, pinnedModel: null, peerSource: 'auto',
+    })))
   }
 
   remove(id: string): boolean {
-    const removed = this._byId.delete(id)
-    if (removed) this._schedulePersist()
-    return removed
+    if (!this._byId.has(id)) return false
+    this._change((records) => { records.delete(id) })
+    return true
   }
 }

@@ -1456,6 +1456,8 @@ export class BuyerProxy {
   private readonly _routingModels = new RoutingModelsCache()
   private readonly _modelRoutingClient: ModelRoutingClientApi
   private _conversations!: ConversationStore
+  /** The cleanup of what older versions left beside the conversation store, started by start(). */
+  private _conversationCleanup: Promise<void> = Promise.resolve()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -2578,10 +2580,13 @@ export class BuyerProxy {
       await new Promise<void>((resolve) => this._server.close(() => resolve()))
       throw error
     }
-    // Not before this buyer is the one running (one that finds the port taken
-    // leaves the data dir to the buyer already on it), and not while another
-    // one runs on the data dir: it may be of an older version.
-    if (!(await this._anotherBuyerRunsOnDataDir())) await this._conversations.cleanUpAfterOlderVersions()
+    // Not before this buyer is the one running: one that finds the port taken
+    // leaves the data dir to the buyer already on it. The buyer it replaces is
+    // read before this one names itself in buyer.state.json.
+    const replaced = await this._otherBuyerOnDataDir()
+    this._conversationCleanup = this._conversations.cleanUpAfterOlderVersions(async () => (
+      replaced !== null && processExists(replaced) ? replaced : this._otherBuyerOnDataDir()
+    ))
     this._startBackgroundRefresh()
     this._startSuspendHeartbeat()
     // Trigger initial discovery immediately so the desktop can show services
@@ -2679,7 +2684,8 @@ export class BuyerProxy {
     // chats: write those last, so the next buyer starts from them.
     this._peerStatePersistClosed = true
     await this._flushPeerState().catch(() => {})
-    await this._conversations.flush()
+    await this._conversations.close()
+    await this._conversationCleanup
     this._spendAttribution.close()
   }
 
@@ -2879,12 +2885,15 @@ export class BuyerProxy {
     return write
   }
 
-  /** Whether buyer.state.json, which this buyer has yet to write, names another buyer that is still running. */
-  private async _anotherBuyerRunsOnDataDir(): Promise<boolean> {
-    const state = await readJsonStateFileKeys(this._stateFile, ['state', 'pid']).catch(() => null)
+  /**
+   * The pid of another buyer that buyer.state.json names and that is still
+   * running, or null. Whether it says connected or stopped: a stopping buyer
+   * saves its conversations last, after it has stopped listening.
+   */
+  private async _otherBuyerOnDataDir(): Promise<number | null> {
+    const state = await readJsonStateFileKeys(this._stateFile, ['pid']).catch(() => null)
     const pid = state?.pid
-    return state?.state === 'connected' && typeof pid === 'number' && Number.isInteger(pid) && pid > 0
-      && pid !== process.pid && processExists(pid)
+    return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 && pid !== process.pid && processExists(pid) ? pid : null
   }
 
   private async _writeStateFile(state: 'connected' | 'stopped'): Promise<void> {

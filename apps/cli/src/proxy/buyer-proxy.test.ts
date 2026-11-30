@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { EventEmitter } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -33,6 +33,7 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, CONVERSATIONS_FILE } from './conversation-store.js'
+import { writeLegacyFiles } from './conversation-test-support.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
@@ -6081,19 +6082,7 @@ test('a tracked chat turn leaves none of its prompt in conversations.json', asyn
   }
 })
 
-async function writeLegacyConversations(dir: string): Promise<string> {
-  const now = Date.now()
-  const legacy = JSON.stringify({
-    conversations: [{ tool: 'codex', sessionKey: 's1', snippet: 'summarize the acme merger memo', label: 'Kept name', createdAt: now, lastActiveAt: now }],
-  })
-  await writeFile(join(dir, CONVERSATIONS_FILE), legacy, 'utf8')
-  const interrupted = join(dir, `${CONVERSATIONS_FILE}.tmp`)
-  await writeFile(interrupted, legacy, 'utf8')
-  // Long enough ago that no write can still be using it.
-  const then = new Date(Date.now() - 60_000)
-  await utimes(interrupted, then, then)
-  return legacy
-}
+const LEGACY_PROMPT = 'summarize the acme merger memo'
 
 function makeStartableProxy(dir: string, port: number): BuyerProxy {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
@@ -6109,10 +6098,11 @@ function makeStartableProxy(dir: string, port: number): BuyerProxy {
 test('a starting buyer rewrites a conversations.json from an older version without its snippets', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-conv-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  await writeLegacyConversations(dir)
+  await writeLegacyFiles(dir, LEGACY_PROMPT)
   const proxy = makeStartableProxy(dir, 0)
 
   await proxy.start()
+  await (proxy as any)._conversationCleanup
   await proxy.stop()
 
   const written = await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')
@@ -6125,7 +6115,7 @@ test('a starting buyer rewrites a conversations.json from an older version witho
 test('a buyer that finds its port taken leaves conversations.json to the buyer that holds it', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-conv-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  const legacy = await writeLegacyConversations(dir)
+  const legacy = await writeLegacyFiles(dir, LEGACY_PROMPT)
   const running = createServer()
   await new Promise<void>((resolve) => running.listen(0, '127.0.0.1', resolve))
   t.after(() => new Promise((resolve) => running.close(resolve)))
@@ -6138,41 +6128,79 @@ test('a buyer that finds its port taken leaves conversations.json to the buyer t
   assert.equal(await readFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), 'utf8'), legacy)
 })
 
-test('a buyer that starts while another one runs on the same data dir cleans nothing up', async (t) => {
+test('a buyer cleans nothing up while buyer.state.json names another buyer that still runs, stopped or not', async (t) => {
+  for (const state of ['connected', 'stopped']) {
+    const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-conv-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    // The other buyer may be of an older version, which takes no lock, and a stopping one saves
+    // last. This test's parent stands in for it: a process that is running and is not this one.
+    await writeFile(join(dir, 'buyer.state.json'), JSON.stringify({ state, pid: process.ppid, port: 1 }), 'utf8')
+    const legacy = await writeLegacyFiles(dir, LEGACY_PROMPT)
+    const names = await readdir(dir)
+
+    const proxy = makeStartableProxy(dir, 0)
+    await proxy.start()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    await proxy.stop()
+
+    assert.equal(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8'), legacy, `rewritten while a ${state} buyer runs`)
+    assert.equal(await readFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), 'utf8'), legacy)
+    const found = new Set(await readdir(dir))
+    for (const name of names) assert.equal(found.has(name), true, `${name} is gone`)
+  }
+})
+
+test('a buyer cleans up after one that is gone, whatever buyer.state.json last said of it', async (t) => {
+  for (const state of ['connected', 'stopped']) {
+    const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-conv-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    await writeFile(join(dir, 'buyer.state.json'), JSON.stringify({ state, pid: spawnSync(process.execPath, ['-e', '']).pid, port: 1 }), 'utf8')
+    await writeLegacyFiles(dir, LEGACY_PROMPT)
+
+    const proxy = makeStartableProxy(dir, 0)
+    await proxy.start()
+    await (proxy as any)._conversationCleanup
+    await proxy.stop()
+
+    assert.equal((await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')).includes('snippet'), false, `snippets kept after a ${state} buyer`)
+    assert.equal((await readdir(dir)).includes(`${CONVERSATIONS_FILE}.tmp`), false, `temp file kept after a ${state} buyer`)
+  }
+})
+
+test('a buyer that replaces one still saving as it stops cleans up only after that one exits, and keeps its last save', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-conv-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  // The other buyer listens on another port and may be of an older version, which takes no
-  // lock. This test's parent stands in for it: a process that is running and is not this one.
-  await writeFile(join(dir, 'buyer.state.json'), JSON.stringify({ state: 'connected', pid: process.ppid, port: 1 }), 'utf8')
-  const legacy = await writeLegacyConversations(dir)
-  const names = await readdir(dir)
+  const file = join(dir, CONVERSATIONS_FILE)
+  await writeLegacyFiles(dir, LEGACY_PROMPT)
+  // The buyer being replaced has stopped listening. It is of an older version: its last save,
+  // made as it exits, holds a snippet and a pin the user chose meanwhile.
+  const pin = 'a'.repeat(40) + '@model-a'
+  const now = Date.now()
+  const lastSave = JSON.stringify({ conversations: [
+    { tool: 'codex', sessionKey: 's1', snippet: LEGACY_PROMPT, label: 'Kept name', pinnedModel: pin, peerSource: 'user', createdAt: now, lastActiveAt: now },
+  ] })
+  const replaced = spawn(process.execPath, ['-e', 'setTimeout(() => require("fs").writeFileSync(process.argv[1], process.argv[2]), 500)', file, lastSave])
+  const exited = once(replaced, 'exit')
+  await writeFile(join(dir, 'buyer.state.json'), JSON.stringify({ state: 'stopped', pid: replaced.pid, port: 1 }), 'utf8')
 
   const proxy = makeStartableProxy(dir, 0)
   await proxy.start()
   t.after(() => proxy.stop())
-  await ((proxy as any)._conversations as ConversationStore).flush()
+  // A request reaches the new buyer meanwhile.
+  const store = (proxy as any)._conversations as ConversationStore
+  store.touch({ tool: 'claude-code', sessionKey: 'new-turn' })
+  await exited
+  await (proxy as any)._conversationCleanup
+  await store.flush()
 
-  assert.equal(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8'), legacy)
-  assert.equal(await readFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), 'utf8'), legacy)
-  const found = new Set(await readdir(dir))
-  for (const name of names) assert.equal(found.has(name), true, `${name} is gone`)
-})
-
-test('a buyer cleans up after one that stopped, or that is gone without having said so', async (t) => {
-  for (const state of [{ state: 'stopped', pid: process.ppid }, { state: 'connected', pid: spawnSync(process.execPath, ['-e', '']).pid }]) {
-    const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-conv-'))
-    t.after(() => rm(dir, { recursive: true, force: true }))
-    await writeFile(join(dir, 'buyer.state.json'), JSON.stringify({ ...state, port: 1 }), 'utf8')
-    await writeLegacyConversations(dir)
-
-    const proxy = makeStartableProxy(dir, 0)
-    await proxy.start()
-    await proxy.stop()
-
-    const label = JSON.stringify(state.state)
-    assert.equal((await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')).includes('snippet'), false, `snippets kept after a ${label} buyer`)
-    assert.equal((await readdir(dir)).includes(`${CONVERSATIONS_FILE}.tmp`), false, `temp file kept after a ${label} buyer`)
-  }
+  const written = await readFile(file, 'utf8')
+  assert.equal(written.includes('acme'), false, 'conversations.json holds prompt text')
+  assert.equal(written.includes('snippet'), false, 'conversations.json holds a snippet field')
+  const saved = new ConversationStore(dir)
+  assert.equal(saved.get('codex:s1')?.pinnedModel, pin)
+  assert.equal(saved.get('codex:s1')?.label, 'Kept name')
+  assert.ok(saved.get('claude-code:new-turn'))
+  assert.equal((await readdir(dir)).includes(`${CONVERSATIONS_FILE}.tmp`), false, 'the interrupted write is still on disk')
 })
 
 test('conversation control endpoints list, rename, pin, reject bad pins, delete', async () => {

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { link, mkdir, open, readFile, rename, rm, stat, unlink } from 'node:fs/promises'
 import { readFileSync, unlinkSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { probeProcess } from './process-exists.js'
 
 const UNREADABLE_LOCK_STALE_MS = 60_000
 
@@ -21,9 +22,14 @@ export class LockHeldError extends Error {
 
 /**
  * Takes the lock at `path` without waiting; a dead owner's lock is taken over. `heldMessage` is what
- * another process trying the lock is told while this one holds it.
+ * another process trying the lock is told while this one holds it. With `staleAfterMs`, a lock older
+ * than that is taken over even while its owner's pid runs: for a lock only ever held for a moment, so
+ * that one left by a killed process whose pid was reused does not stay held.
  */
-export async function acquirePidFileLock(path: string, options: { heldMessage?: string } = {}): Promise<FileLock> {
+export async function acquirePidFileLock(
+  path: string,
+  options: { heldMessage?: string; staleAfterMs?: number } = {},
+): Promise<FileLock> {
   await mkdir(dirname(path), { recursive: true })
   const token = randomUUID()
   const contents = JSON.stringify({
@@ -56,7 +62,7 @@ export async function acquirePidFileLock(path: string, options: { heldMessage?: 
         }
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-        const stale = await readStaleLock(path)
+        const stale = await readStaleLock(path, options.staleAfterMs)
         if (stale === null) throw new LockHeldError(path, await readHeldMessage(path))
         await removeStaleLock(path, stale)
       }
@@ -82,7 +88,7 @@ export async function writeExclusive(path: string, text: string): Promise<void> 
  * Locks are linked into place fully written, so an unreadable lock is treated as held,
  * unless it is older than a minute (left behind by a crashed older build).
  */
-async function readStaleLock(path: string): Promise<string | null> {
+async function readStaleLock(path: string, staleAfterMs: number | undefined): Promise<string | null> {
   let text: string
   try {
     text = await readFile(path, 'utf8')
@@ -97,12 +103,8 @@ async function readStaleLock(path: string): Promise<string | null> {
     return (await isOlderThan(path, UNREADABLE_LOCK_STALE_MS)) ? text : null
   }
   if (!Number.isInteger(pid) || Number(pid) <= 0) return null
-  try {
-    process.kill(Number(pid), 0)
-    return null
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ESRCH' ? text : null
-  }
+  if (probeProcess(Number(pid)) === 'absent') return text
+  return staleAfterMs !== undefined && (await isOlderThan(path, staleAfterMs)) ? text : null
 }
 
 async function readHeldMessage(path: string): Promise<string | null> {
