@@ -177,6 +177,7 @@ import { ChainReadCache } from './chain-read-cache.js'
 import { isClientCredentialHeader } from './credential-headers.js'
 import { nonLocalRequestReason } from './local-request-guard.js'
 import { loadConfig } from '../config/loader.js'
+import { processExists } from '../process-exists.js'
 import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../config/defaults.js'
 import { InvalidRouterOptionsError, ModelRoutingClient, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
 import {
@@ -2577,9 +2578,10 @@ export class BuyerProxy {
       await new Promise<void>((resolve) => this._server.close(() => resolve()))
       throw error
     }
-    // Not before this buyer is the one running: one that finds the port taken
-    // leaves the data dir to the buyer already on it.
-    await this._conversations.takeOwnership()
+    // Not before this buyer is the one running (one that finds the port taken
+    // leaves the data dir to the buyer already on it), and not while another
+    // one runs on the data dir: it may be of an older version.
+    if (!(await this._anotherBuyerRunsOnDataDir())) await this._conversations.cleanUpAfterOlderVersions()
     this._startBackgroundRefresh()
     this._startSuspendHeartbeat()
     // Trigger initial discovery immediately so the desktop can show services
@@ -2678,7 +2680,6 @@ export class BuyerProxy {
     this._peerStatePersistClosed = true
     await this._flushPeerState().catch(() => {})
     await this._conversations.flush()
-    await this._conversations.release()
     this._spendAttribution.close()
   }
 
@@ -2876,6 +2877,14 @@ export class BuyerProxy {
     }))
     this._stateWriteChain = write.catch(() => {})
     return write
+  }
+
+  /** Whether buyer.state.json, which this buyer has yet to write, names another buyer that is still running. */
+  private async _anotherBuyerRunsOnDataDir(): Promise<boolean> {
+    const state = await readJsonStateFileKeys(this._stateFile, ['state', 'pid']).catch(() => null)
+    const pid = state?.pid
+    return state?.state === 'connected' && typeof pid === 'number' && Number.isInteger(pid) && pid > 0
+      && pid !== process.pid && processExists(pid)
   }
 
   private async _writeStateFile(state: 'connected' | 'stopped'): Promise<void> {

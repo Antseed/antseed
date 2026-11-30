@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
@@ -6086,7 +6087,11 @@ async function writeLegacyConversations(dir: string): Promise<string> {
     conversations: [{ tool: 'codex', sessionKey: 's1', snippet: 'summarize the acme merger memo', label: 'Kept name', createdAt: now, lastActiveAt: now }],
   })
   await writeFile(join(dir, CONVERSATIONS_FILE), legacy, 'utf8')
-  await writeFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), legacy, 'utf8')
+  const interrupted = join(dir, `${CONVERSATIONS_FILE}.tmp`)
+  await writeFile(interrupted, legacy, 'utf8')
+  // Long enough ago that no write can still be using it.
+  const then = new Date(Date.now() - 60_000)
+  await utimes(interrupted, then, then)
   return legacy
 }
 
@@ -6133,28 +6138,41 @@ test('a buyer that finds its port taken leaves conversations.json to the buyer t
   assert.equal(await readFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), 'utf8'), legacy)
 })
 
-test('a second buyer on another port and the same data dir leaves the cleanup to the first', async (t) => {
+test('a buyer that starts while another one runs on the same data dir cleans nothing up', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-conv-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  const first = makeStartableProxy(dir, 0)
-  await first.start()
-  t.after(() => first.stop())
-  // Whatever is on disk when the second buyer starts is the first one's to clean up,
-  // and the first is in the middle of a write.
+  // The other buyer listens on another port and may be of an older version, which takes no
+  // lock. This test's parent stands in for it: a process that is running and is not this one.
+  await writeFile(join(dir, 'buyer.state.json'), JSON.stringify({ state: 'connected', pid: process.ppid, port: 1 }), 'utf8')
   const legacy = await writeLegacyConversations(dir)
-  const inProgress = `${CONVERSATIONS_FILE}.${process.pid}.${randomUUID()}.tmp`
-  await writeFile(join(dir, inProgress), legacy, 'utf8')
-  const names = (await readdir(dir)).sort()
+  const names = await readdir(dir)
 
-  const second = makeStartableProxy(dir, 0)
-  await second.start()
-  t.after(() => second.stop())
-  await ((second as any)._conversations as ConversationStore).flush()
+  const proxy = makeStartableProxy(dir, 0)
+  await proxy.start()
+  t.after(() => proxy.stop())
+  await ((proxy as any)._conversations as ConversationStore).flush()
 
   assert.equal(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8'), legacy)
   assert.equal(await readFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), 'utf8'), legacy)
-  assert.equal(await readFile(join(dir, inProgress), 'utf8'), legacy)
-  for (const name of names) assert.equal((await readdir(dir)).includes(name), true, `${name} is gone`)
+  const found = new Set(await readdir(dir))
+  for (const name of names) assert.equal(found.has(name), true, `${name} is gone`)
+})
+
+test('a buyer cleans up after one that stopped, or that is gone without having said so', async (t) => {
+  for (const state of [{ state: 'stopped', pid: process.ppid }, { state: 'connected', pid: spawnSync(process.execPath, ['-e', '']).pid }]) {
+    const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-conv-'))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    await writeFile(join(dir, 'buyer.state.json'), JSON.stringify({ ...state, port: 1 }), 'utf8')
+    await writeLegacyConversations(dir)
+
+    const proxy = makeStartableProxy(dir, 0)
+    await proxy.start()
+    await proxy.stop()
+
+    const label = JSON.stringify(state.state)
+    assert.equal((await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')).includes('snippet'), false, `snippets kept after a ${label} buyer`)
+    assert.equal((await readdir(dir)).includes(`${CONVERSATIONS_FILE}.tmp`), false, `temp file kept after a ${label} buyer`)
+  }
 })
 
 test('conversation control endpoints list, rename, pin, reject bad pins, delete', async () => {

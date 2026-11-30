@@ -1,13 +1,29 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { acquirePidFileLock } from '../pid-file-lock.js'
 import { ConversationStore, CONVERSATIONS_FILE, conversationId } from './conversation-store.js'
 
 const LOCK_FILE = `${CONVERSATIONS_FILE}.lock`
 const WRITE_ID = '6f1c7d0e-0b1f-4f7e-9a59-2f0d3a1c4b5e'
+
+const LEGACY_TMP_FILE = `${CONVERSATIONS_FILE}.tmp`
+
+/** Dates a file a minute back: a write that old is not in progress. */
+async function leaveBehind(path: string): Promise<void> {
+  const then = new Date(Date.now() - 60_000)
+  await utimes(path, then, then)
+}
+
+/** Another buyer holding the store's lock, as it does while it saves. */
+function lockAsAnotherBuyer(dir: string): ReturnType<typeof acquirePidFileLock> {
+  return acquirePidFileLock(join(dir, LOCK_FILE))
+}
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /** The id of a process that has exited. */
 function gonePid(): number {
@@ -356,7 +372,7 @@ test('reload re-attributes legacy Cursor rows and drops every stored snippet', a
     for (const id of ['claude-code:old1', 'opencode:old2', 'cursor:old3', 'codex-desktop:old4']) {
       assert.equal('snippet' in (store.get(id) ?? {}), false, `${id} kept its snippet`)
     }
-    await store.takeOwnership()
+    await store.cleanUpAfterOlderVersions()
     await store.flush()
     const written = await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')
     assert.equal(written.includes('snippet'), false)
@@ -513,7 +529,7 @@ test('records which router chose the latest turn, and clears it for a direct tur
   await store.flush()
 })
 
-test('the buyer that holds the lock removes first-prompt snippets older versions wrote to conversations.json', async () => {
+test('the startup cleanup removes first-prompt snippets older versions wrote to conversations.json', async () => {
   const dir = await makeDir()
   try {
     const file = join(dir, CONVERSATIONS_FILE)
@@ -529,7 +545,7 @@ test('the buyer that holds the lock removes first-prompt snippets older versions
 
     // No request is needed: an idle buyer must not keep old snippets.
     const store = new ConversationStore(dir)
-    await store.takeOwnership()
+    await store.cleanUpAfterOlderVersions()
     await store.flush()
 
     const written = await readFile(file, 'utf8')
@@ -558,7 +574,7 @@ test('a conversations.json that cannot be parsed is left as it is, with a warnin
   await writeFile(file, damaged, 'utf8')
 
   const store = new ConversationStore(dir)
-  await store.takeOwnership()
+  await store.cleanUpAfterOlderVersions()
   await store.flush()
 
   assert.equal(await readFile(file, 'utf8'), damaged)
@@ -588,7 +604,7 @@ test('loading a conversations.json from an older version writes nothing', async 
   }
 })
 
-test('the buyer that holds the lock keeps what another buyer saved after this one loaded', async () => {
+test('the startup cleanup keeps what another buyer saved after this one loaded', async () => {
   const dir = await makeDir()
   try {
     const file = join(dir, CONVERSATIONS_FILE)
@@ -599,7 +615,7 @@ test('the buyer that holds the lock keeps what another buyer saved after this on
 
     // The buyer that was still running names the chat, then stops.
     await writeFile(file, JSON.stringify({ conversations: [{ ...row, label: 'Named meanwhile' }] }), 'utf8')
-    await store.takeOwnership()
+    await store.cleanUpAfterOlderVersions()
     await store.flush()
 
     assert.equal(store.get('codex:s1')?.label, 'Named meanwhile')
@@ -611,12 +627,12 @@ test('the buyer that holds the lock keeps what another buyer saved after this on
   }
 })
 
-test('the buyer that holds the lock keeps its own changes instead of reading the file again', async () => {
+test('the startup cleanup keeps this buyer\'s own changes instead of reading the file again', async () => {
   const dir = await makeDir()
   try {
     const store = new ConversationStore(dir)
     const { id } = store.touch({ tool: 'codex', sessionKey: 's1' })
-    await store.takeOwnership()
+    await store.cleanUpAfterOlderVersions()
     assert.ok(store.get(id))
     await store.flush()
     assert.ok(new ConversationStore(dir).get(id))
@@ -625,26 +641,27 @@ test('the buyer that holds the lock keeps its own changes instead of reading the
   }
 })
 
-test('the buyer that holds the lock removes the temp files of writers that are gone, with no conversations.json', async () => {
+test('the startup cleanup removes the temp files of writers that are gone, with no conversations.json', async () => {
   const dir = await makeDir()
   try {
     // Older versions wrote the whole snapshot, snippets included, here before renaming it.
-    await writeFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), '{"conversations":[{"tool":"codex","sessionKey":"s1","snippet":"half written prompt"}]}', 'utf8')
+    await writeFile(join(dir, LEGACY_TMP_FILE), '{"conversations":[{"tool":"codex","sessionKey":"s1","snippet":"half written prompt"}]}', 'utf8')
+    await leaveBehind(join(dir, LEGACY_TMP_FILE))
     await writeFile(join(dir, `${CONVERSATIONS_FILE}.${gonePid()}.${WRITE_ID}.tmp`), '{"conversations":[]}', 'utf8')
     // A buyer that is still running, in the middle of a write.
     const inProgress = `${CONVERSATIONS_FILE}.${process.pid}.${WRITE_ID}.tmp`
     await writeFile(join(dir, inProgress), '{"conversations":[]}', 'utf8')
     await writeFile(join(dir, 'buyer.state.json'), '{}', 'utf8')
     const store = new ConversationStore(dir)
-    await store.takeOwnership()
+    await store.cleanUpAfterOlderVersions()
     await store.flush()
-    assert.deepEqual((await readdir(dir)).sort(), ['buyer.state.json', inProgress, LOCK_FILE].sort())
+    assert.deepEqual((await readdir(dir)).sort(), ['buyer.state.json', inProgress].sort())
 
     // Its own writes leave no temp file either.
     store.touch({ tool: 'codex', sessionKey: 's1' })
     store.setLabel('codex:s1', 'Named')
     await store.flush()
-    assert.deepEqual((await readdir(dir)).sort(), ['buyer.state.json', CONVERSATIONS_FILE, inProgress, LOCK_FILE].sort())
+    assert.deepEqual((await readdir(dir)).sort(), ['buyer.state.json', CONVERSATIONS_FILE, inProgress].sort())
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -665,7 +682,7 @@ test('a malformed request count in one row does not cost the other rows', async 
     }), 'utf8')
 
     const store = new ConversationStore(dir)
-    await store.takeOwnership()
+    await store.cleanUpAfterOlderVersions()
     await store.flush()
 
     // The odd row is kept, out of the Droid cleanup, with its count healed.
@@ -719,10 +736,11 @@ test('conversations.json is rewritten even when a leftover temp file cannot be r
   await writeFile(file, JSON.stringify({
     conversations: [{ tool: 'codex', sessionKey: 's1', snippet: 'draft the reply to the landlord', label: 'Kept name', createdAt: now, lastActiveAt: now }],
   }), 'utf8')
-  await mkdir(join(dir, `${CONVERSATIONS_FILE}.tmp`))
+  await mkdir(join(dir, LEGACY_TMP_FILE))
+  await leaveBehind(join(dir, LEGACY_TMP_FILE))
 
   const store = new ConversationStore(dir)
-  await store.takeOwnership()
+  await store.cleanUpAfterOlderVersions()
   await store.flush()
 
   const written = await readFile(file, 'utf8')
@@ -741,34 +759,115 @@ async function writeLegacyFiles(dir: string): Promise<string> {
     conversations: [{ tool: 'codex', sessionKey: 's1', snippet: 'draft the reply to the landlord', label: 'Kept name', createdAt: now, lastActiveAt: now }],
   })
   await writeFile(join(dir, CONVERSATIONS_FILE), legacy, 'utf8')
-  await writeFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), legacy, 'utf8')
+  await writeFile(join(dir, LEGACY_TMP_FILE), legacy, 'utf8')
+  await leaveBehind(join(dir, LEGACY_TMP_FILE))
   return legacy
 }
 
-test('a buyer that finds the lock held changes nothing on disk, and still saves its own conversations', async () => {
+test('the temp file of an older version is kept while a write may still be using it', async () => {
   const dir = await makeDir()
   try {
-    const file = join(dir, CONVERSATIONS_FILE)
-    const first = new ConversationStore(dir)
-    await first.takeOwnership()
-    await first.flush()
-    // Whatever is on disk when the second buyer starts is the first one's to clean up.
-    const legacy = await writeLegacyFiles(dir)
-    const names = (await readdir(dir)).sort()
-
-    const second = new ConversationStore(dir)
-    await second.takeOwnership()
-    await second.flush()
-    assert.equal(await readFile(file, 'utf8'), legacy)
-    assert.equal(await readFile(`${file}.tmp`, 'utf8'), legacy)
-    assert.deepEqual((await readdir(dir)).sort(), names)
-
-    second.setLabel('codex:s1', 'Named by the second')
-    await second.flush()
-    assert.equal(new ConversationStore(dir).get('codex:s1')?.label, 'Named by the second')
+    // Written a moment ago: a buyer of an older version may be about to rename it.
+    await writeFile(join(dir, LEGACY_TMP_FILE), '{"conversations":[]}', 'utf8')
+    const store = new ConversationStore(dir)
+    await store.cleanUpAfterOlderVersions()
+    assert.deepEqual(await readdir(dir), [LEGACY_TMP_FILE])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('a save another buyer makes while the startup cleanup runs is not overwritten', async () => {
+  const dir = await makeDir()
+  try {
+    const file = join(dir, CONVERSATIONS_FILE)
+    const pin = 'a'.repeat(40) + '@model-a'
+    const now = Date.now()
+    const row = { tool: 'codex', sessionKey: 's1', snippet: 'draft the reply to the landlord', createdAt: now, lastActiveAt: now }
+    await writeFile(file, JSON.stringify({ conversations: [row] }), 'utf8')
+    const store = new ConversationStore(dir)
+
+    // The other buyer is in the middle of a save when this one's cleanup starts.
+    const saving = await lockAsAnotherBuyer(dir)
+    const cleanedUp = store.cleanUpAfterOlderVersions()
+    await pause(100)
+    await writeFile(file, JSON.stringify({ conversations: [{ ...row, pinnedModel: pin, peerSource: 'user' }] }), 'utf8')
+    await saving.release()
+    await cleanedUp
+
+    // The cleanup read the file only once the save was done.
+    const written = await readFile(file, 'utf8')
+    assert.equal(written.includes('snippet'), false)
+    assert.equal(new ConversationStore(dir).get('codex:s1')?.pinnedModel, pin)
+    assert.equal(store.get('codex:s1')?.pinnedModel, pin)
+    assert.deepEqual(await readdir(dir), [CONVERSATIONS_FILE])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a change made while the startup cleanup waits for the lock is kept', async () => {
+  const dir = await makeDir()
+  try {
+    await writeLegacyFiles(dir)
+    const store = new ConversationStore(dir)
+
+    const saving = await lockAsAnotherBuyer(dir)
+    const cleanedUp = store.cleanUpAfterOlderVersions()
+    await pause(100)
+    const { id } = store.touch({ tool: 'claude-code', sessionKey: 'arrived-meanwhile' })
+    await saving.release()
+    await cleanedUp
+
+    assert.ok(store.get(id))
+    const written = await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')
+    assert.equal(written.includes('arrived-meanwhile'), true)
+    assert.equal(written.includes('snippet'), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a save waits for the save of another buyer to finish', async () => {
+  const dir = await makeDir()
+  try {
+    const store = new ConversationStore(dir)
+    const { id } = store.touch({ tool: 'codex', sessionKey: 's1' })
+
+    const saving = await lockAsAnotherBuyer(dir)
+    const saved = store.flush()
+    await pause(100)
+    assert.equal((await readdir(dir)).includes(CONVERSATIONS_FILE), false, 'saved while the other buyer was saving')
+    await saving.release()
+    await saved
+
+    assert.ok(new ConversationStore(dir).get(id))
+    assert.deepEqual(await readdir(dir), [CONVERSATIONS_FILE])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a lock that stays held stops the startup cleanup, with a warning, and no save', async (t) => {
+  const dir = await makeDir()
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const warnings: string[] = []
+  t.mock.method(console, 'warn', (message: string) => { warnings.push(message) })
+  const file = join(dir, CONVERSATIONS_FILE)
+  const legacy = await writeLegacyFiles(dir)
+  const held = await lockAsAnotherBuyer(dir)
+  t.after(() => held.release())
+
+  const store = new ConversationStore(dir)
+  await store.cleanUpAfterOlderVersions()
+  assert.equal(await readFile(file, 'utf8'), legacy)
+  assert.deepEqual(warnings, ['[buyer-proxy] Could not lock conversations.json, so what an older version stored in it stays until the next start'])
+
+  // A save goes ahead after the wait, as saves did before there was a lock.
+  store.setLabel('codex:s1', 'Named meanwhile')
+  await store.flush()
+  assert.equal(new ConversationStore(dir).get('codex:s1')?.label, 'Named meanwhile')
+  assert.equal((await readFile(file, 'utf8')).includes('snippet'), false)
 })
 
 test('the lock of a buyer that is gone is taken over', async () => {
@@ -778,31 +877,31 @@ test('the lock of a buyer that is gone is taken over', async () => {
     await writeFile(join(dir, LOCK_FILE), JSON.stringify({ pid: gonePid(), token: 'left-behind' }), 'utf8')
 
     const store = new ConversationStore(dir)
-    await store.takeOwnership()
-    await store.flush()
+    await store.cleanUpAfterOlderVersions()
 
     assert.equal((await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')).includes('snippet'), false)
-    assert.deepEqual((await readdir(dir)).sort(), [CONVERSATIONS_FILE, LOCK_FILE])
+    assert.deepEqual(await readdir(dir), [CONVERSATIONS_FILE])
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
 })
 
-test('a released lock goes to the next buyer on the data dir', async () => {
+test('a conversations.json only its owner can read stays that way', { skip: process.platform === 'win32' }, async () => {
   const dir = await makeDir()
   try {
-    const first = new ConversationStore(dir)
-    await first.takeOwnership()
-    await first.flush()
-    await first.release()
-    assert.deepEqual(await readdir(dir), [])
-
+    const file = join(dir, CONVERSATIONS_FILE)
     await writeLegacyFiles(dir)
-    const second = new ConversationStore(dir)
-    await second.takeOwnership()
-    await second.flush()
-    assert.equal((await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')).includes('snippet'), false)
-    assert.deepEqual((await readdir(dir)).sort(), [CONVERSATIONS_FILE, LOCK_FILE])
+    await chmod(file, 0o600)
+
+    const store = new ConversationStore(dir)
+    await store.cleanUpAfterOlderVersions()
+    assert.equal((await readFile(file, 'utf8')).includes('snippet'), false)
+    assert.equal((await stat(file)).mode & 0o777, 0o600)
+
+    store.setLabel('codex:s1', 'Renamed')
+    await store.flush()
+    assert.equal((await readFile(file, 'utf8')).includes('Renamed'), true)
+    assert.equal((await stat(file)).mode & 0o777, 0o600)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
