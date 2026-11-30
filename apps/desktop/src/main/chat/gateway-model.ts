@@ -29,7 +29,7 @@ export type GatewayModelOptions = {
   protocol: ChatServiceProtocol;
   supportsImages: boolean;
   contextWindow?: number;
-  /** `max_tokens` for each reply (`chatMaxTokens`); the fallback when unset. */
+  /** `max_tokens` for each reply (`chatMaxTokens`), at most half the context window; the fallback when unset. */
   maxTokens?: number;
   /** The sellers that can serve the request declare reasoning (`modelReasons`). */
   reasoning?: boolean;
@@ -87,6 +87,7 @@ export function makeGatewayModel({ modelId, endpoint, protocol, supportsImages, 
   // The OpenAI SDK appends /responses or /chat/completions to the base URL;
   // the Anthropic SDK appends /v1/messages itself.
   const baseUrl = protocol === 'anthropic-messages' ? endpoint.origin : `${endpoint.origin}/v1`;
+  const window = contextWindow ?? ANTSEED_MODEL_CONTEXT_WINDOW;
   const base = {
     id: modelId,
     name: modelId,
@@ -95,8 +96,10 @@ export function makeGatewayModel({ modelId, endpoint, protocol, supportsImages, 
     reasoning: true,
     input: (supportsImages ? ['text', 'image'] : ['text']) as ('text' | 'image')[],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: contextWindow ?? ANTSEED_MODEL_CONTEXT_WINDOW,
-    maxTokens: maxTokens ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS,
+    contextWindow: window,
+    // At most half the window: the chat compacts at the window less `max_tokens`, so the prompt always keeps the
+    // other half, and prompt plus a full reply fit a model that counts both against its window.
+    maxTokens: Math.min(maxTokens ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS, Math.floor(window / 2)),
     headers: {
       ...gatewayRequestHeaders(endpoint),
       ...(conversationId ? { [DESKTOP_SESSION_HEADER]: conversationId } : {}),

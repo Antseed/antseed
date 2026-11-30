@@ -20,8 +20,9 @@ export const PARALLEL_TOOLS_MARKER = '[parallel-tools]';
  */
 export const SHELL_WRITE_MARKER = '[shell-write]';
 /**
- * `[long-write:N]` in a streamed prompt that offers `write`: the user turn is answered with one `write` call whose
- * file content is N output tokens (4 characters each), like an agent writing a big file. As an upstream does, the call
+ * `[long-write:N]` in the last user message of a streamed prompt that offers `write`: the turn is answered with one
+ * `write` call to `testbench-long-write-N.txt` whose content is N output tokens (4 characters each), like an agent
+ * writing a big file. As an upstream does, the call
  * stops at the request's `max_tokens` (or `max_completion_tokens`): a cut call ends with `finish_reason: "length"`,
  * its arguments unfinished, and reports `max_tokens` output tokens. The turn after the tool result gets the usual
  * text reply.
@@ -151,13 +152,14 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       entry.status = 'ok';
       return;
     }
-    const longWrite = content.match(LONG_WRITE_MARKER);
-    if (stream && longWrite && toolNames.includes('write') && body.messages?.at(-1)?.role === 'user') {
+    const lastMessage = body.messages?.at(-1);
+    const longWrite = lastMessage?.role === 'user' ? JSON.stringify(lastMessage.content ?? '').match(LONG_WRITE_MARKER) : null;
+    if (stream && longWrite && toolNames.includes('write')) {
       const wanted = Number(longWrite[1]);
       const maxTokens = requestedMaxTokens(body);
       const cut = maxTokens !== null && maxTokens < wanted;
       const outTokens = cut ? maxTokens : wanted;
-      const args = JSON.stringify({ path: 'testbench-long-write.txt', content: makeText(wanted) });
+      const args = JSON.stringify({ path: `testbench-long-write-${wanted}.txt`, content: makeText(wanted) });
       const sent = cut ? args.slice(0, outTokens * 4) : args;
       const finishReason = cut ? 'length' : 'tool_calls';
       Object.assign(entry, { completion: outTokens, cost: String(usageCost(pricing[body.model], { prompt, completion: outTokens })), toolCalls: 1 });

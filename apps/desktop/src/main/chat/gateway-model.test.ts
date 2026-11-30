@@ -75,14 +75,19 @@ test('Antseed entries carry name, type, vision and context window', () => {
   assert.equal(model.contextWindow, 131072);
 });
 
-test('a chat reply may be as long as the seller announces, up to 32,000 tokens, and 16,384 when none announces', () => {
-  const maxTokens = (entry: Parameters<typeof toChatModel>[0], serviceId = entry.id): number => makeGatewayModel({
-    modelId: serviceId,
-    endpoint: ENDPOINT,
-    protocol: 'openai-chat-completions',
-    supportsImages: false,
-    maxTokens: chatMaxTokens(toChatModel(entry), serviceId),
-  }).maxTokens;
+test('a chat reply may be as long as the seller announces, up to 32,000 tokens and half the context window, and 16,384 when none announces', () => {
+  // As the chat run builds it: the listing's context window and output limit.
+  const maxTokens = (entry: Parameters<typeof toChatModel>[0], serviceId = entry.id): number => {
+    const model = toChatModel(entry);
+    return makeGatewayModel({
+      modelId: serviceId,
+      endpoint: ENDPOINT,
+      protocol: 'openai-chat-completions',
+      supportsImages: false,
+      ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+      maxTokens: chatMaxTokens(model, serviceId),
+    }).maxTokens;
+  };
   const [roomy, tight, quiet] = ['a', 'b', 'c'].map((digit) => digit.repeat(40));
   const announcing = [
     { peerId: `0x${roomy!.toUpperCase()}`, capabilities: { maxOutputTokens: 65_536 } },
@@ -107,6 +112,9 @@ test('a chat reply may be as long as the seller announces, up to 32,000 tokens, 
   assert.equal(maxTokens({ id: 'gpt-x' }), 16_384);
   assert.equal(chatMaxTokens(null, 'unlisted'), 16_384);
   assert.equal(makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'anthropic-messages', supportsImages: false }).maxTokens, 16_384);
+  // At most half the context window, so the prompt keeps the other half: a small model announcing its whole window.
+  assert.equal(maxTokens({ id: 'small-window', context_length: 32_768, max_output_tokens: 32_000, peers: [{ peerId: 'jj', capabilities: { maxOutputTokens: 32_000 } }] }), 16_384);
+  assert.equal(maxTokens({ id: 'tiny-window', context_length: 8_192, peers: [{ peerId: 'kk' }] }), 4_096);
 });
 
 test('vision needs every peer to accept images unless the gateway guarantees it', () => {

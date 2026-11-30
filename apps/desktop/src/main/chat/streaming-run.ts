@@ -74,6 +74,7 @@ import {
 } from './gateway-model.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { registerGatewayAnthropic } from './anthropic-thinking.js';
+import { cutReplyGuard } from './cut-reply-guard.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
 import { grantShellGateway } from './gateway-shell-relay.js';
 import { resolveSystemPrompt } from './system-prompt.js';
@@ -349,8 +350,15 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
     // Compact while a full reply still fits the context window.
     settingsManager.applyOverrides({ compaction: { reserveTokens: Math.max(settingsManager.getCompactionReserveTokens(), gatewayModel.maxTokens) } });
+    const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
     const toolApprovalExtension = (pi: ExtensionAPI) => {
+      pi.on('message_end', (event) => {
+        cutReplies.messageEnded(event.message as { role?: string; stopReason?: string });
+      });
       pi.on('tool_call', async (event) => {
+        // Before approval: the user is never asked about a call whose arguments are cut off.
+        const cut = cutReplies.toolCall();
+        if (cut) return cut;
         if (!requiresToolApproval(permissionMode, event.toolName)) {
           return undefined;
         }

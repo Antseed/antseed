@@ -113,7 +113,12 @@ function summarizeToolItems(items: ToolRenderItem[]): string {
   const counts: Record<VerbBucket, number> = {
     edit: 0, read: 0, bash: 0, search: 0, browse: 0, write: 0, other: 0,
   };
-  for (const item of items) counts[bucketForKind(item.kind)] += 1;
+  // A failed call did nothing: it counts as failed, never as a file written or a command run.
+  let failed = 0;
+  for (const item of items) {
+    if (item.status === 'error') failed += 1;
+    else counts[bucketForKind(item.kind)] += 1;
+  }
 
   const phrase = (n: number, singular: string, plural: string) =>
     `${n} ${n === 1 ? singular : plural}`;
@@ -126,6 +131,7 @@ function summarizeToolItems(items: ToolRenderItem[]): string {
   if (counts.bash > 0)   parts.push(`Executed ${phrase(counts.bash, 'command', 'commands')}`);
   if (counts.browse > 0) parts.push(`Opened ${phrase(counts.browse, 'page',    'pages')}`);
   if (counts.other > 0)  parts.push(`Used ${phrase(counts.other,    'tool',    'tools')}`);
+  if (failed > 0)        parts.push(parts.length > 0 ? `${failed} failed` : `${phrase(failed, 'tool', 'tools')} failed`);
 
   if (parts.length === 0) return '';
   if (parts.length === 1) return parts[0];
@@ -134,11 +140,12 @@ function summarizeToolItems(items: ToolRenderItem[]): string {
 
 function buildToolRenderItem(block: ContentBlock, index: number): ToolRenderItem {
   const output = String(block.content || '');
-  const diff = extractToolDiff(block);
-  const diffStats = countDiffStats(diff);
   const status = block.status === 'running' || block.status === 'error' || block.status === 'success'
     ? block.status
     : 'success';
+  // A failed write changed no file, so its input is not shown as a diff.
+  const diff = status === 'error' ? '' : extractToolDiff(block);
+  const diffStats = countDiffStats(diff);
   return {
     id: String(block.id || `tool-${index}`),
     label: formatToolExecutionLabel(block.name, block.input),
