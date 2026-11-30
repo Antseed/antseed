@@ -107,6 +107,7 @@ import {
   type StoredChannel,
 } from "./payments/index.js";
 import { debugLog, debugWarn } from "./utils/debug.js";
+import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
 import { parsePublicAddress } from "./discovery/public-address.js";
 import { MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
 import { sanitizePeerDisplayName } from "./discovery/display-name.js";
@@ -2583,14 +2584,13 @@ export class AntseedNode extends EventEmitter {
             }
           })
           .catch((err) => {
-            const message = err instanceof Error ? err.message : String(err);
-            debugWarn(`[Node] CloseChannelRequest handler error for ${buyerPeerId.slice(0, 12)}...: ${message}`);
+            debugWarn(`[Node] CloseChannelRequest handler error for ${buyerPeerId.slice(0, 12)}...: ${formatRpcErrorForLog(err)}`);
             paymentMux.sendCloseChannelResult({
               version: 1,
               channelId: payload.channelId,
               status: 'rejected',
               code: 'close_failed',
-              reason: message,
+              reason: 'could not process channel close request',
             });
           });
       });

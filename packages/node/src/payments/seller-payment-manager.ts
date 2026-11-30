@@ -21,6 +21,7 @@ import {
   ZERO_METADATA_HASHES,
 } from './evm/signatures.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
+import { formatRpcErrorForLog } from './rpc-error-log.js';
 import { peerIdToAddress } from '../types/peer.js';
 import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store.js';
 import { classifyOnChainChannel, matchesChannelParties } from './channel-session-state.js';
@@ -3260,7 +3261,8 @@ export class SellerPaymentManager {
     try {
       buyerAuth = await this._verifyBuyerCloseAuth(session, payload);
     } catch (err) {
-      return reject('invalid_auth', err instanceof Error ? err.message : String(err));
+      debugWarn(`[SellerPayment] Could not verify close authorization: ${formatRpcErrorForLog(err)}`);
+      return reject('invalid_auth', 'could not verify close authorization');
     }
     if (buyerAuth) {
       // An auth above the deposit cannot be settled: close() would revert and
@@ -3318,7 +3320,8 @@ export class SellerPaymentManager {
     try {
       onChainSettled = (await this._channelsClient.getSession(channelId)).settled;
     } catch (err) {
-      return reject('close_failed', `could not read on-chain channel state: ${this._formatError(err)}`);
+      debugWarn(`[SellerPayment] Could not read on-chain channel state for close: ${formatRpcErrorForLog(err)}`);
+      return reject('close_failed', 'could not read on-chain channel state');
     }
 
     // Re-check after the awaits above: a request admitted while this handler
@@ -3358,9 +3361,8 @@ export class SellerPaymentManager {
       () => this._channelsClient.close(this._signer, channelId, finalAmount, metadata, sig),
     );
     if (!closeResult.closed) {
-      const message = this._formatError(closeResult.error);
-      debugWarn(`[SellerPayment] Buyer-requested close failed for ${channelId.slice(0, 18)}...: ${message}`);
-      return reject('close_failed', message, {
+      debugWarn(`[SellerPayment] Buyer-requested close failed for ${channelId.slice(0, 18)}...: ${formatRpcErrorForLog(closeResult.error)}`);
+      return reject('close_failed', 'could not submit on-chain close', {
         ...(this._isRetryableTxSubmissionFailure(closeResult.error) ? { retryAfterMs: CLOSE_RETRY_AFTER_MS } : {}),
       });
     }
@@ -3380,8 +3382,7 @@ export class SellerPaymentManager {
 
   /**
    * Verify a SpendingAuth attached to a CloseChannelRequest. Returns null when
-   * the buyer attached nothing; throws with a caller-safe message when the
-   * attached auth does not check out.
+   * the buyer attached nothing.
    */
   private async _verifyBuyerCloseAuth(
     session: StoredChannel,

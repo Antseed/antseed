@@ -13,6 +13,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Node: sellers report buyer-requested channel close failures with a short reason and keep RPC diagnostics in local logs.
 - Node: RPC reachability probes send credentials embedded in an RPC URL (`https://user:pass@host`) as Basic auth, as payment calls do, so such an endpoint is no longer reported unreachable.
 
 ## 2026-11-27 — CLI 0.1.264, Node 0.2.194
