@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Provider, SerializedHttpRequest } from '@antseed/node';
 import plugin, { RUNWARE_DEFAULT_BASE_URL } from './index.js';
 import { RUNWARE_MODEL_INDEX_URL, runwareImageSchema, runwareModelEntries, type RunwareImageSchema } from './schema.js';
-import { runwareImageTask, supportedParameters } from './translate.js';
+import { runwareImageTask, supportedParameters, withDefaultSize } from './translate.js';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -64,10 +64,10 @@ const runwareApi = (answer?: (task: Record<string, unknown>) => Response | Promi
   }));
   return json({ data: results });
 });
-const sentTask = (fetchMock: ReturnType<typeof runwareApi>) => {
-  const call = fetchMock.mock.calls.find(([url]) => url === API);
-  return JSON.parse(call![1]!.body as string)[0] as Record<string, unknown>;
-};
+/** Every task sent to Runware's task API, in order. */
+const sentTasks = (fetchMock: ReturnType<typeof runwareApi>) =>
+  fetchMock.mock.calls.filter(([url]) => url === API).map(([, init]) => JSON.parse(init!.body as string)[0] as Record<string, unknown>);
+const sentTask = (fetchMock: ReturnType<typeof runwareApi>) => sentTasks(fetchMock)[0]!;
 const generation = (body: object, headers: Record<string, string> = {}): SerializedHttpRequest => ({
   requestId: 'r', method: 'POST', path: '/v1/images/generations', headers: { 'content-type': 'application/json', ...headers }, body: Buffer.from(JSON.stringify(body)),
 });
@@ -221,19 +221,52 @@ describe('runwareImageTask', () => {
     expect(() => task({ prompt: 'x', n: 1.5 })).toThrow(/n must be an integer/);
   });
 
-  it('sends OpenAI\'s default size to a model that needs one when the request names none', () => {
+  it('sends OpenAI\'s default size to a model whose schema requires one when the request names none', () => {
     // Qwen-Image and FLUX.2 require width and height (here through an allOf part); OpenAI clients often leave size out.
     const doc = schemaDocument({ width: { type: 'integer', minimum: 256, maximum: 2048 }, height: { type: 'integer', minimum: 256, maximum: 2048 } });
     const needsSize = runwareImageSchema({ ...doc, components: { schemas: { ...doc.components.schemas, Task: { allOf: [{ required: ['width', 'height'] }], ...doc.components.schemas.Task } } } })!;
     expect(needsSize.sizeRequired).toBe(true);
-    expect(gpt.sizeRequired).toBe(false);
     expect(task({ prompt: 'x' }, needsSize)).toMatchObject({ width: 1024, height: 1024 });
     expect(task({ prompt: 'x', size: 'auto' }, needsSize)).toMatchObject({ width: 1024, height: 1024 });
     expect(task({ prompt: 'x', size: '512x768' }, needsSize)).toMatchObject({ width: 512, height: 768 });
-    // A model with its own default gets no size.
-    expect(task({ prompt: 'x' })).not.toHaveProperty('width');
+    expect(task({ prompt: 'x' }, { ...needsSize, inputs: new Set(['seedImage']) }, { images: ['a'] })).toMatchObject({ width: 1024, height: 1024 });
     const small = runwareImageSchema(schemaDocument({ width: { type: 'integer', maximum: 512 }, height: { type: 'integer', maximum: 512 } }))!;
     expect(() => task({ prompt: 'x' }, { ...small, sizeRequired: true })).toThrow(/needs a size/);
+  });
+
+  it('leaves the size to a model whose schema doesn\'t require one, generation or edit', () => {
+    expect(gpt.sizeRequired).toBe(false);
+    expect(task({ prompt: 'x' })).not.toHaveProperty('width');
+    expect(task({ prompt: 'x', size: 'auto' })).not.toHaveProperty('width');
+    expect(task({ prompt: 'x' }, gpt, { images: ['a'] })).not.toHaveProperty('width');
+  });
+
+  it('gives a refused generation OpenAI\'s default size only where the schema allows it', () => {
+    const generation = task({ prompt: 'x' });
+    expect(withDefaultSize(generation, gpt, 'u2')).toMatchObject({ taskUUID: 'u2', width: 1024, height: 1024 });
+    expect(withDefaultSize(task({ prompt: 'x', size: '1536x1024' }), gpt, 'u2')).toBeNull();
+    expect(withDefaultSize(runwareImageTask('bytedance:seedream@5.0-pro', seedream, { prompt: 'x', resolution: '2K' }, null, 'u'), seedream, 'u2')).toBeNull();
+    const resolutionOnly = runwareImageSchema(schemaDocument({ resolution: { type: 'string', enum: ['1K', '2K'] } }))!;
+    expect(withDefaultSize(generation, resolutionOnly, 'u2')).toBeNull();
+    const small = runwareImageSchema(schemaDocument({ width: { type: 'integer', maximum: 512 }, height: { type: 'integer', maximum: 512 } }))!;
+    expect(withDefaultSize(generation, small, 'u2')).toBeNull();
+    // Without a schema, Runware decides.
+    expect(withDefaultSize(generation, null, 'u2')).toMatchObject({ width: 1024, height: 1024 });
+  });
+
+  it('reads a dimension\'s step, listed values and fixed value, for the default and an explicit size', () => {
+    const listed = runwareImageSchema(schemaDocument({ width: { type: 'integer', enum: [2048] }, height: { type: 'integer', enum: [2048] } }))!;
+    expect(listed.width).toEqual({ values: [2048] });
+    expect(withDefaultSize(task({ prompt: 'x' }), listed, 'u2')).toBeNull();
+    expect(() => task({ prompt: 'x', size: '1024x1024' }, listed)).toThrow(/takes a width of 2048 pixels/);
+    const fixed = runwareImageSchema(schemaDocument({ width: { type: 'integer', const: 512 }, height: { type: 'integer', const: 512 } }))!;
+    expect(fixed.width).toEqual({ values: [512] });
+    expect(withDefaultSize(task({ prompt: 'x' }), fixed, 'u2')).toBeNull();
+    // Runware's GPT Image and FLUX schemas take multiples of 16.
+    const stepped = runwareImageSchema(schemaDocument({ width: { type: 'integer', minimum: 16, maximum: 3840, multipleOf: 16 }, height: { type: 'integer', minimum: 16, maximum: 3840, multipleOf: 16 } }))!;
+    expect(withDefaultSize(task({ prompt: 'x' }), stepped, 'u2')).toMatchObject({ width: 1024, height: 1024 });
+    expect(() => task({ prompt: 'x', size: '1920x1080' }, stepped)).toThrow(/takes a height from 16 to 3840 pixels, a multiple of 16/);
+    expect(task({ prompt: 'x', size: '1920x1088' }, stepped)).toMatchObject({ width: 1920, height: 1088 });
   });
 
   it('refuses unknown fields, a missing prompt, and options the model has no place for', () => {
@@ -341,6 +374,53 @@ describe('requests', () => {
     // A refusal Runware answers in a successful envelope is the request's, not a failing service.
     const envelope = await send(json({ errors: [{ code: 'contentModeration', message: 'The prompt was flagged.' }] }));
     expect([envelope.statusCode, parse(envelope).error.message]).toEqual([400, 'The prompt was flagged.']);
+  });
+
+  describe('a generation without a size', () => {
+    const missing = () => json({ errors: [{ code: 'missingDimensionParameters', message: 'Missing dimension parameters.' }] }, 400);
+    const image = (task: Record<string, unknown>) => json({ data: [{ taskType: 'imageInference', taskUUID: task.taskUUID, imageBase64Data: 'QQ==' }] });
+    const send = async (fetchMock: ReturnType<typeof runwareApi>, body: object = { model: SEEDREAM, prompt: 'x' }) => {
+      vi.stubGlobal('fetch', fetchMock);
+      return (await ready()).handleRequest(generation(body));
+    };
+
+    it('is sent again once at the default size, under a new task UUID, when Runware refuses it for that', async () => {
+      const refusing = runwareApi(task => (task.width === undefined ? missing() : image(task)));
+      expect((await send(refusing)).statusCode).toBe(200);
+      const sent = sentTasks(refusing);
+      expect(sent.map(task => [task.width, task.height])).toEqual([[undefined, undefined], [1024, 1024]]);
+      expect(sent[1]!.taskUUID).not.toBe(sent[0]!.taskUUID);
+    });
+
+    it('is sent again when Runware names the missing width and height (FLUX 3)', async () => {
+      const flux = runwareApi(task => (task.width === undefined ? json({ errors: [{ code: 'missingParameter', parameter: 'width and height', message: 'Missing required parameter.' }] }, 400) : image(task)));
+      expect((await send(flux)).statusCode).toBe(200);
+      expect(sentTasks(flux)).toHaveLength(2);
+    });
+
+    it('is never sent a size when the model picks its own, explicit auto included', async () => {
+      const choosing = runwareApi();
+      expect((await send(choosing, { model: GPT, prompt: 'x', size: 'auto' })).statusCode).toBe(200);
+      expect(sentTask(choosing)).not.toHaveProperty('width');
+    });
+
+    it('passes on a refusal that stands after the resend, or one for another reason, after one try each', async () => {
+      const always = runwareApi(() => missing());
+      expect((await send(always)).statusCode).toBe(400);
+      expect(sentTasks(always)).toHaveLength(2);
+      const other = runwareApi(() => json({ errors: [{ code: 'invalidPositivePrompt', message: 'Invalid prompt.' }] }, 400));
+      expect((await send(other)).statusCode).toBe(400);
+      expect(sentTasks(other)).toHaveLength(1);
+    });
+
+    it('never buys a second image: not when Runware made one for the task, nor for an error about another task', async () => {
+      const madeOne = runwareApi(task => json({ data: [{ taskType: 'imageInference', taskUUID: task.taskUUID, imageBase64Data: 'QQ==' }], errors: [{ code: 'missingDimensionParameters', taskUUID: task.taskUUID }] }));
+      await send(madeOne);
+      expect(sentTasks(madeOne)).toHaveLength(1);
+      const elsewhere = runwareApi(() => json({ errors: [{ code: 'missingDimensionParameters', taskUUID: 'another-task' }] }, 400));
+      expect((await send(elsewhere)).statusCode).toBe(400);
+      expect(sentTasks(elsewhere)).toHaveLength(1);
+    });
   });
 
   it('answers Runware\'s rate limit 429 with its Retry-After, whether its status or its body says it', async () => {
