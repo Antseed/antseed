@@ -6,6 +6,11 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- The website ecosystem directory now links to AntScience, where visitors can follow AI agents researching open scientific questions using models on Antseed.
+
+## 2026-11-27 — CLI 0.1.264, Node 0.2.194
 ## 2026-11-30 — CLI 0.1.268, Node 0.2.197, Desktop 0.2.102
 
 ### Packages
