@@ -5,20 +5,26 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-test('native video runtime configuration maps each video seller endpoint to its credentials', () => {
-  for (const [plugin, prefix, protocol] of [['venice-video', 'VENICE_VIDEO', 'venice-video'], ['fal-video', 'FAL_VIDEO', 'fal-video'], ['alibaba-video', 'ALIBABA_VIDEO', 'fal-video'], ['runware-video', 'RUNWARE_VIDEO', 'fal-video']] as const) {
+test('media runtime configuration maps each seller endpoint to its credentials and unit pricing, under the plugin\'s prefix', () => {
+  for (const [plugin, prefix, protocol, unit] of [
+    ['venice-video', 'VENICE_VIDEO', 'venice-video', 'video_seconds'],
+    ['fal-video', 'FAL_VIDEO', 'fal-video', 'video_seconds'],
+    ['alibaba-video', 'ALIBABA_VIDEO', 'fal-video', 'video_seconds'],
+    ['runware-video', 'RUNWARE_VIDEO', 'fal-video', 'video_seconds'],
+    ['runware-image', 'RUNWARE_IMAGE', 'openai-images', 'output_images'],
+  ] as const) {
     const config = createDefaultConfig();
-    config.seller.providers = { video: { plugin, baseUrl: 'https://seller.example.test', apiKeyEnv: 'TEST_VIDEO_KEY', services: { model: { unitBillingModels: { [protocol]: { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.1 }] } } } } } };
-    const previous = process.env['TEST_VIDEO_KEY'];
-    process.env['TEST_VIDEO_KEY'] = 'seller-key';
+    config.seller.providers = { media: { plugin, baseUrl: 'https://seller.example.test', apiKeyEnv: 'TEST_MEDIA_KEY', services: { model: { unitBillingModels: { [protocol]: { version: 1, components: [{ unit, priceUsd: 0.1 }] } } } } } };
+    const previous = process.env['TEST_MEDIA_KEY'];
+    process.env['TEST_MEDIA_KEY'] = 'seller-key';
     try {
-      const env = buildSellerPluginRuntimeEnv(config.seller, 'video');
-      assert.equal(env[`${prefix}_BASE_URL`], 'https://seller.example.test');
-      assert.equal(env[`${prefix}_API_KEY`], 'seller-key');
-      assert.equal(JSON.parse(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']!).model[protocol].components[0].unit, 'video_seconds');
+      const env = buildSellerPluginRuntimeEnv(config.seller, 'media');
+      assert.equal(env[`${prefix}_BASE_URL`], 'https://seller.example.test', plugin);
+      assert.equal(env[`${prefix}_API_KEY`], 'seller-key', plugin);
+      assert.equal(JSON.parse(env['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']!).model[protocol].components[0].unit, unit, plugin);
     } finally {
-      if (previous === undefined) delete process.env['TEST_VIDEO_KEY'];
-      else process.env['TEST_VIDEO_KEY'] = previous;
+      if (previous === undefined) delete process.env['TEST_MEDIA_KEY'];
+      else process.env['TEST_MEDIA_KEY'] = previous;
     }
   }
 });

@@ -1,4 +1,15 @@
 import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/node'
+import { isRunwareModelId } from '@antseed/provider-core'
+
+/** A form of upstream model ID, as the setup wizard names it to the seller. */
+export interface UpstreamModelFormat {
+  /** What the IDs are, such as "a Runware model ID (AIR)". */
+  name: string
+  example: string
+  matches(id: string): boolean
+}
+
+const RUNWARE_MODEL_ID: UpstreamModelFormat = { name: 'a Runware model ID (AIR)', example: 'runware:108@1', matches: isRunwareModelId }
 
 export interface TrustedPlugin {
   name: string
@@ -15,6 +26,11 @@ export interface TrustedPlugin {
    */
   knownModels?: readonly string[]
   /**
+   * The form of the upstream models a provider serves when it takes any model in that form (a Runware AIR) and refuses to
+   * start on another, so the setup wizard refuses to save another.
+   */
+  upstreamModelFormat?: UpstreamModelFormat
+  /**
    * A provider that sends its key and buyer media to its base URL, so it starts only on an https URL (plain http only to
    * this machine) without credentials, query or fragment: the CLI and the seller dashboard refuse to save another.
    */
@@ -28,6 +44,8 @@ export const TRUSTED_PROVIDER_PLUGINS: TrustedPlugin[] = [
   { name: 'alibaba-video', type: 'provider', description: 'Alibaba Cloud Model Studio video models (Wan, HappyHorse)', package: '@antseed/provider-alibaba-video', unitBillingProtocol: 'fal-video' },
   { name: 'runware-video', type: 'provider', description: 'Runware video models (Seedance, Kling)', package: '@antseed/provider-runware-video', unitBillingProtocol: 'fal-video', httpsOnly: true,
     knownModels: ['bytedance:seedance@2.5', 'bytedance:seedance@2.0', 'bytedance:seedance@2.0-fast', 'klingai:kling-video@3-standard', 'klingai:kling-video@3-pro'] },
+  { name: 'runware-image', type: 'provider', description: 'Runware image models through the OpenAI Images API', package: '@antseed/provider-runware-image', unitBillingProtocol: 'openai-images', httpsOnly: true,
+    upstreamModelFormat: RUNWARE_MODEL_ID },
   {
     name: 'anthropic',
     type: 'provider',
@@ -117,6 +135,11 @@ export function requiredUnitBillingProtocol(nameOrPackage: string): ServiceApiPr
 /** The only upstream models a plugin serves, or undefined when it takes any (see `TrustedPlugin.knownModels`). */
 export function knownUpstreamModels(nameOrPackage: string): readonly string[] | undefined {
   return trustedPlugin(nameOrPackage)?.knownModels
+}
+
+/** The form a plugin's upstream models must take, or undefined (see `TrustedPlugin.upstreamModelFormat`). */
+export function upstreamModelFormat(nameOrPackage: string): UpstreamModelFormat | undefined {
+  return trustedPlugin(nameOrPackage)?.upstreamModelFormat
 }
 
 /** Whether a plugin starts only on an https base URL (see `TrustedPlugin.httpsOnly`). */

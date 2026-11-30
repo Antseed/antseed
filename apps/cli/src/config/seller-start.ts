@@ -5,7 +5,7 @@
  */
 import { MAX_SERVICE_NAME_LENGTH, type ServiceUnitBillingModelsV1 } from '@antseed/node';
 import { isSecureVideoBaseUrl, normalizeServiceModelMap, parseServiceAliasMap, parseServiceUnitBillingModelsJson, serviceAliasGroups, serviceAliasKey, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
-import { knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, videoProviderName } from '../plugins/registry.js';
+import { knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, upstreamModelFormat, videoProviderName } from '../plugins/registry.js';
 import type { SellerProviderConfig, SellerServiceConfig } from './types.js';
 
 /**
@@ -159,6 +159,8 @@ export function sellerStartProblems(providers: Record<string, SellerProviderConf
       if (service.length > MAX_SERVICE_NAME_LENGTH) other(`${provider}/${service} is longer than ${MAX_SERVICE_NAME_LENGTH} characters, the most a seller announces`);
       if (service.trim() !== service || service === '') other(`${provider}/"${service}" is blank or has leading or trailing spaces, which its plugin drops, so it finds no price or upstream model under the ID; rename it`);
       if (service.includes(',')) other(`${provider}/${service} contains a comma, so its plugin would get it as two services (seller start passes them as a comma-separated list); rename it`);
+      // Its models' IDs have an `@` (a Runware AIR), so a service named by one would read as `peer@service`; the plugin refuses it.
+      if (upstreamModelFormat(plugin) && service.includes('@')) other(`${provider}/${service} contains "@", which buyers read as peer@service, so the seller refuses to start; rename it and set its upstream model`);
       if (!videoName) continue;
       const key = `${videoName}\u0000${service}`;
       const offer = videoOffers.get(key) ?? { service, videoName, providers: [] };
@@ -169,8 +171,8 @@ export function sellerStartProblems(providers: Record<string, SellerProviderConf
     if (requiresHttpsBaseUrl(plugin) && baseUrl && !isSecureVideoBaseUrl(baseUrl)) {
       other(`${provider}'s base URL must be https (plain http only to this machine), without credentials, query or fragment, since its key and buyer media go there; the seller refuses to start otherwise`);
     }
-    const known = knownUpstreamModels(plugin);
-    if (known) problems.push(...upstreamModelProblems(provider, enabled, known, env));
+    const served = servedUpstreamModels(plugin);
+    if (served) problems.push(...upstreamModelProblems(provider, enabled, served, env));
   }
   for (const [key, { service, videoName, providers: offering }] of videoOffers) {
     if (offering.length < 2) continue;
@@ -196,7 +198,21 @@ export function videoOfferedBy(providers: Record<string, SellerProviderConfig>, 
   })?.[0];
 }
 
-function upstreamModelProblems(provider: string, enabled: Record<string, SellerServiceConfig>, known: readonly string[], env: NodeJS.ProcessEnv | null): SellerStartProblem[] {
+/** The upstream models a plugin starts on, when it checks them: its known models, or models of one form (a Runware AIR). */
+interface ServedUpstreamModels {
+  matches(id: string): boolean
+  /** What to set instead, as "one of a, b" or "a Runware model ID (AIR), such as runware:108@1". */
+  expected: string
+}
+
+function servedUpstreamModels(plugin: string): ServedUpstreamModels | undefined {
+  const known = knownUpstreamModels(plugin);
+  if (known) return { matches: (id) => known.includes(id), expected: `one of ${known.join(', ')}` };
+  const format = upstreamModelFormat(plugin);
+  return format && { matches: format.matches, expected: `${format.name}, such as ${format.example}` };
+}
+
+function upstreamModelProblems(provider: string, enabled: Record<string, SellerServiceConfig>, served: ServedUpstreamModels, env: NodeJS.ProcessEnv | null): SellerStartProblem[] {
   const problems: SellerStartProblem[] = [];
   // The alias map is keyed case-blind: two such services would share one model, and the plugin refuses them.
   for (const twins of serviceAliasGroups(Object.keys(enabled))) {
@@ -215,9 +231,9 @@ function upstreamModelProblems(provider: string, enabled: Record<string, SellerS
   }
   for (const service of Object.keys(enabled)) {
     const upstream = aliases[serviceAliasKey(service)] ?? service;
-    if (known.includes(upstream)) continue;
+    if (served.matches(upstream)) continue;
     // The plugin is left out of the text: respelling it (alias or package) is not a new problem.
-    problems.push({ kind: 'unserved-model', text: `${provider}/${service} maps to ${upstream}, which its plugin does not serve, so the seller refuses to start; set its upstream model to one of ${known.join(', ')}` });
+    problems.push({ kind: 'unserved-model', text: `${provider}/${service} maps to ${upstream}, which its plugin does not serve, so the seller refuses to start; set its upstream model to ${served.expected}` });
   }
   return problems;
 }

@@ -17,7 +17,7 @@ import {
   parseServiceUnitBillingModelsInput,
 } from '../../../config/service-metadata.js';
 import { installPlugin } from '../../../plugins/manager.js';
-import { knownUpstreamModels, requiredUnitBillingProtocol, resolvePluginPackage } from '../../../plugins/registry.js';
+import { knownUpstreamModels, requiredUnitBillingProtocol, resolvePluginPackage, upstreamModelFormat } from '../../../plugins/registry.js';
 
 /**
  * Register the `antseed config` command and its subcommands.
@@ -228,7 +228,8 @@ export function registerConfigCommand(program: Command): void {
         for (const warning of warnings) console.warn(chalk.yellow(warning));
         const unitProtocol = requiredUnitBillingProtocol(pluginName);
         const knownModels = knownUpstreamModels(pluginName);
-        const upstream = knownModels ? ` --upstream <${knownModels.join(' | ')}>` : '';
+        const format = upstreamModelFormat(pluginName);
+        const upstream = knownModels ? ` --upstream <${knownModels.join(' | ')}>` : format ? ` --upstream <${format.example}>` : '';
         console.log(chalk.dim(unitProtocol
           ? `Next: antseed config seller add-service ${name} <serviceId>${upstream} --unit-billing-models '<JSON with ${unitProtocol} pricing>'`
           : `Next: antseed config seller add-service ${name} <serviceId>${upstream} --input <usd> --output <usd>`));

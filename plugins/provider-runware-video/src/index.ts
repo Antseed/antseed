@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, UpstreamAccountStatus } from '@antseed/node';
+import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities } from '@antseed/node';
 import { ANTSEED_STREAMING_RESPONSE_HEADER, isContentFreeLogging } from '@antseed/node';
 import { nativeVideoRoute, parseJsonObject, retrieveService } from '@antseed/api-adapter';
 import {
   buildServiceApiProtocols,
+  classifyRunwareCreate,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
   serviceAliasGroups,
@@ -18,8 +19,16 @@ import {
   createVideoResponseStreamer,
   fetchVideoFile,
   parseMaxVideoDownloads,
+  readRunwareAccountStatus,
   readVideoJson as readJson,
   retrieveVideo,
+  RUNWARE_DEFAULT_BASE_URL,
+  runwareApiUrl,
+  type RunwareCreateAnswer,
+  runwareCreateStatus,
+  runwareData,
+  runwareErrors,
+  runwareTasks,
   VideoFile,
   videoDownloadError as error,
   videoJsonResponse as json,
@@ -30,9 +39,7 @@ import {
   keyTag,
   CREATE_BUDGET_MS,
   serviceTag,
-  classifyRunwareCreate,
   classifyRunwarePoll,
-  type RunwareCreateAnswer,
   type RunwarePoll,
   createSubmitTimeoutMs,
   isRunwareMediaHost,
@@ -40,9 +47,6 @@ import {
   JOB_DEADLINE_MS,
   jobRequestId,
   parseJobRequestId,
-  runwareCreateStatus,
-  runwareData,
-  runwareErrors,
   TASK_LOOKUP_ATTEMPTS,
   TASK_LOOKUP_DELAY_MS,
   TASK_LOOKUP_TIMEOUT_MS,
@@ -52,12 +56,10 @@ import { failedJobStore } from './failed-jobs.js';
 import { createPriceProblem, createPricing, type CreatePricing } from './pricing.js';
 import { checkRunwareCreate, PROTOCOL, RUNWARE_VIDEO_MODELS, runwareTask, supportedParameters, type RunwareCreate, type RunwareVideoModel } from './translate.js';
 
-export const RUNWARE_DEFAULT_BASE_URL = 'https://api.runware.ai';
+export { RUNWARE_DEFAULT_BASE_URL };
 /** The Runware models (AIRs) a service may map to; the CLI's registry lists the same ones (`knownModels`). */
 export const KNOWN_UPSTREAM_MODELS: readonly string[] = Object.keys(RUNWARE_VIDEO_MODELS);
 
-const API_PATH = '/v1';
-const HEALTH_CHECK_TIMEOUT_MS = 15_000;
 /** Connection errors from before a request reached Runware: such a create cannot have made a task. */
 const NOT_CONNECTED_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
 
@@ -105,7 +107,7 @@ const plugin: AntseedProviderPlugin = {
     const baseUrl = videoProviderBaseUrl(config['RUNWARE_VIDEO_BASE_URL'], RUNWARE_DEFAULT_BASE_URL, 'RUNWARE_VIDEO_BASE_URL');
     // The seller key and buyer media go to it.
     if (!isSecureUpstreamUrl(baseUrl)) throw new Error('RUNWARE_VIDEO_BASE_URL must use https (plain http only for localhost)');
-    const apiUrl = `${baseUrl}${API_PATH}`;
+    const apiUrl = runwareApiUrl(baseUrl);
     const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     // The alias map is keyed case-blind, so two services that differ only by case would share one model and lose the other.
@@ -141,13 +143,7 @@ const plugin: AntseedProviderPlugin = {
     /** A create names its service as `model` in the body the caller already parsed. */
     const createTargetOf = (body: Record<string, unknown>) => targetOf(typeof body.model === 'string' && body.model ? body.model : undefined);
 
-    const call = (tasks: Record<string, unknown>[], signal: AbortSignal) => fetch(apiUrl, {
-      method: 'POST',
-      headers: { authorization, 'content-type': 'application/json' },
-      body: JSON.stringify(tasks),
-      redirect: 'error',
-      signal,
-    });
+    const call = (tasks: Record<string, unknown>[], signal: AbortSignal) => runwareTasks(apiUrl, authorization, tasks, signal);
 
     /**
      * Whether Runware took a task whose create got no clear answer (a timeout, a server error, or no acknowledgement).
@@ -298,35 +294,7 @@ const plugin: AntseedProviderPlugin = {
       checkRequest,
       handleRequest,
       // A free call: Runware reports the account balance, so the seller stops advertising when it runs out.
-      async checkUpstreamAccount(): Promise<UpstreamAccountStatus> {
-        try {
-          const response = await call(
-            [{ taskType: 'accountManagement', taskUUID: randomUUID(), operation: 'getDetails' }],
-            AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS),
-          );
-          const keyRefused: UpstreamAccountStatus = { status: 'unavailable', reason: `Runware rejected the API key (HTTP ${response.status})` };
-          // As soon as it arrives: a body that never comes changes nothing.
-          if (response.status === 401) {
-            await response.body?.cancel().catch(() => {});
-            return keyRefused;
-          }
-          const body = await readJson(response);
-          const codes = new Set(runwareErrors(body).map(entry => entry.code));
-          // A 403 alone may come from an edge in front of Runware, not from Runware refusing the key.
-          if (codes.has('invalidApiKey')) return keyRefused;
-          if (codes.has('insufficientCredits')) return { status: 'unavailable', reason: 'Runware reports the account is out of credit', outOfCredit: true };
-          const balance = runwareData(body)[0]?.balance;
-          if (!response.ok || typeof balance !== 'number' || !Number.isFinite(balance)) {
-            return { status: 'unknown', reason: `Runware account check returned HTTP ${response.status}` };
-          }
-          if (balance <= minBalanceUsd) {
-            return { status: 'unavailable', reason: `Runware balance $${balance.toFixed(2)} is at or below $${minBalanceUsd}`, outOfCredit: true };
-          }
-          return { status: 'available', balanceUsd: balance };
-        } catch (cause) {
-          return { status: 'unknown', reason: `Runware account check failed: ${cause instanceof Error ? cause.message : String(cause)}` };
-        }
-      },
+      checkUpstreamAccount: () => readRunwareAccountStatus(apiUrl, authorization, minBalanceUsd),
       async handleRequestStream(request, callbacks) {
         const videoRoute = nativeVideoRoute(request);
         if (videoRoute?.action !== 'retrieve') return handleRequest(request);

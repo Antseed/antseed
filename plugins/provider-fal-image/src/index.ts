@@ -8,6 +8,10 @@ import {
   falErrorReason,
   falUpstreamAccountStatus,
   getHeader,
+  imageAnswer,
+  ImageRequestError as RequestError,
+  imageDataUrl as dataUrl,
+  imageRequestService,
   isFalEndpointId,
   openAiError,
   parseCsv,
@@ -21,6 +25,7 @@ import {
   readBounded,
   readFalAccount,
   readFalModelStatuses,
+  readImageEditForm,
 } from '@antseed/provider-core';
 
 export const FAL_IMAGE_DEFAULT_BASE_URL = 'https://fal.run';
@@ -51,8 +56,6 @@ const PASSTHROUGH_FIELDS = new Set([
   'aspect_ratio', 'background', 'enable_safety_checker', 'negative_prompt', 'output_compression',
   'output_format', 'safety_tolerance', 'seed',
 ]);
-/** OpenAI clients send several images as repeated `image[]` parts, one image as `image`. */
-const IMAGE_FIELDS = new Set(['image', 'image[]']);
 
 /** Input fields of a fal endpoint, from its OpenAPI schema. */
 export interface FalImageSchema {
@@ -69,12 +72,6 @@ export function falImageSchema(schema: Record<string, unknown> | null, endpointI
   const presets = [imageSize?.enum, ...(Array.isArray(imageSize?.anyOf) ? imageSize.anyOf.map(option => option?.enum) : [])]
     .flatMap(values => Array.isArray(values) ? values.filter((value: unknown): value is string => typeof value === 'string') : []);
   return { fields: new Set(Object.keys(properties)), sizePresets: presets };
-}
-
-class RequestError extends Error {
-  constructor(readonly statusCode: number, message: string, readonly param?: string) {
-    super(message);
-  }
 }
 
 /**
@@ -175,48 +172,6 @@ async function openAiImage(image: { url: string }, responseFormat: 'b64_json' | 
   const bytes = file.ok ? await readBounded(file, MAX_IMAGE_BYTES) : null;
   if (!bytes) throw new Error(`Could not download the image from fal (HTTP ${file.status})`);
   return { b64_json: bytes.toString('base64') };
-}
-
-/** An edit's images and text fields from its multipart form. */
-async function readEditForm(request: SerializedHttpRequest): Promise<{ fields: Record<string, string>; images: Blob[]; mask?: Blob }> {
-  const contentType = getHeader(request.headers, 'content-type');
-  if (!/^multipart\/form-data(?:\s*;|$)/i.test(contentType)) throw new RequestError(415, 'Image edits require multipart/form-data.');
-  let form: FormData;
-  try {
-    form = await new Request('http://localhost', { method: 'POST', headers: { 'content-type': contentType }, body: request.body }).formData();
-  } catch {
-    throw new RequestError(400, 'Invalid multipart image edit request.');
-  }
-  // The seller priced this request from its own reading of the text fields, which
-  // skips oversized ones and keeps the first of a name. Anything read differently
-  // (a padded quality, a repeated field) could buy a dearer edit than the one billed.
-  const billedForm = parseMultipartForm(request.body, contentType);
-  const billed = billedForm?.fields ?? {};
-  const fields: Record<string, string> = {};
-  const images: Blob[] = [];
-  let mask: Blob | undefined;
-  for (const [field, value] of form.entries()) {
-    if (IMAGE_FIELDS.has(field) || field === 'mask') {
-      if (typeof value === 'string') throw new RequestError(400, `"${field}" must be an image file.`, field);
-      if (field === 'mask') mask = value;
-      else images.push(value);
-    } else if (typeof value !== 'string' || billed[field] !== value) {
-      throw new RequestError(400, `The "${field}" field is too long, repeated or a file.`, field);
-    } else {
-      fields[field] = value;
-    }
-  }
-  if (images.length === 0) throw new RequestError(400, 'Image edits require one or more image files.', 'image');
-  // fal bills each image sent as input, and the seller priced the edit by its own count of them.
-  if (images.length + (mask ? 1 : 0) !== (billedForm?.imageEditFiles ?? 0)) {
-    throw new RequestError(400, 'The image files could not be read the way the edit was priced.', 'image');
-  }
-  return { fields, images, ...(mask ? { mask } : {}) };
-}
-
-async function dataUrl(file: Blob): Promise<string> {
-  const type = file.type && /^image\/[a-z0-9.+-]+$/i.test(file.type) ? file.type : 'image/png';
-  return `data:${type};base64,${Buffer.from(await file.arrayBuffer()).toString('base64')}`;
 }
 
 /** Startup notice when the seller key cannot read the fal balance. */
@@ -333,17 +288,10 @@ const plugin: AntseedProviderPlugin = {
       if (request.method.toUpperCase() !== 'POST' || (!edit && path !== GENERATIONS_PATH)) {
         throw new RequestError(404, `Unsupported image endpoint ${request.method} ${request.path}`);
       }
-      const form = edit ? await readEditForm(request) : null;
+      const form = edit ? await readImageEditForm(request, parseMultipartForm(request.body, getHeader(request.headers, 'content-type'))) : null;
       const fields: Record<string, unknown> | null = form ? form.fields : parseJsonObject(request.body);
       if (!fields) throw new RequestError(400, 'Image request must be a JSON object.');
-      // The service the seller priced this request by; a routing header must name the same one.
-      const named = typeof (fields.service ?? fields.model) === 'string' ? String(fields.service ?? fields.model).trim() : '';
-      const service = services.find(candidate => candidate.toLowerCase() === named.toLowerCase());
-      if (!service) throw new RequestError(400, `Unknown image model "${named}".`, 'model');
-      const headerService = getHeader(request.headers, 'x-antseed-service').trim();
-      if (headerService && headerService.toLowerCase() !== service.toLowerCase()) {
-        throw new RequestError(400, `x-antseed-service "${headerService}" does not match the requested model "${service}".`, 'model');
-      }
+      const service = imageRequestService(request, fields, services);
       const endpoint = edit ? editEndpoints.get(service) : endpointOf(service);
       if (!endpoint) throw new RequestError(400, `Model "${service}" does not support image edits.`, 'model');
       const schema = schemas.get(endpoint) ?? null;
@@ -378,12 +326,7 @@ const plugin: AntseedProviderPlugin = {
       if (!upstream.ok || images.length === 0) return openAiError(request.requestId, 502, 'fal returned no image');
       const responseFormat = fields.response_format === 'url' ? 'url' : 'b64_json';
       const data = await Promise.all(images.map(image => openAiImage(image, responseFormat, signal)));
-      return {
-        requestId: request.requestId,
-        statusCode: 200,
-        headers: { 'content-type': 'application/json' },
-        body: Buffer.from(JSON.stringify({ created: Math.floor(Date.now() / 1000), data })),
-      };
+      return imageAnswer(request.requestId, data);
     };
 
     const handleRequest: Provider['handleRequest'] = async (request) => {

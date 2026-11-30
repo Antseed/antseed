@@ -9,7 +9,7 @@ import {
   type SerializedHttpRequest,
   type SerializedHttpResponse,
 } from '@antseed/node';
-import { readBounded } from './bounded-read.js';
+import { jsonObject, readBounded } from './bounded-read.js';
 import { parsePositiveIntegerSetting } from './config-utils.js';
 
 export function videoDownloadError(request: SerializedHttpRequest, statusCode: number, code: string, message: string, headers: Record<string, string> = {}): SerializedHttpResponse {
@@ -109,12 +109,7 @@ export async function readVideoJson(response: Response): Promise<Record<string, 
 export async function readCompleteVideoJson(response: Response): Promise<Record<string, unknown> | null> {
   const body = await readBounded(response, MAX_VIDEO_JSON_BYTES);
   if (!body) throw new VideoJsonTooLargeError();
-  try {
-    const parsed = JSON.parse(body.toString('utf8')) as unknown;
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
+  return jsonObject(body);
 }
 
 /** Time allowed to send a create and get its answer: 60 s plus 1 s per 256 KB of body, at most 10 min. */
