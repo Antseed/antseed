@@ -1,6 +1,6 @@
 {
   "name": "@antseed/payments",
-  "version": "0.1.121",
+  "version": "0.1.124",
   "description": "Buyer payments portal for Antseed",
   "files": [
     "dist"

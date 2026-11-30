@@ -36,6 +36,8 @@ export interface SellerMonitorOptions {
   verificationChecks?: VerificationChecks
   /** Restarting the seller from the dashboard: only the one `seller start` serves, and only under a supervisor that starts it again. */
   restart?: SellerRestartOption
+  /** The seller's own environment, when the dashboard runs in the seller's process (the one `seller start` serves), so settings edits can check prices it supplies. */
+  sellerEnv?: NodeJS.ProcessEnv
 }
 
 export interface SellerRestartOption {
@@ -138,7 +140,7 @@ export class SellerMonitor {
 
   async updateSettings(patch: unknown): Promise<SellerSettingsView & { changed: string[] }> {
     const { configPath, dataDir } = this.seller()
-    const { fields } = await updateSellerSettings(configPath, dataDir, patch)
+    const { fields } = await updateSellerSettings(configPath, dataDir, patch, this._options.sellerEnv ?? null)
     return { ...await this.settings(), changed: fields }
   }
 

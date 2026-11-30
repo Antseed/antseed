@@ -1,5 +1,6 @@
 import type { ChainId } from './types.js';
 import { DEPLOYED_CONTRACT_ADDRESSES } from './generated-contract-addresses.js';
+import { MULTICALL3_ADDRESS } from './evm/multicall.js';
 
 export interface RecognizedUsageDeployment {
   status: 'deployed' | 'active';
@@ -42,6 +43,8 @@ export interface ChainConfig {
    * after the primary).
    */
   fallbackRpcUrls?: string[];
+  /** Multicall3 deployment, for clients that batch view calls; absent where none is deployed (local chains). */
+  multicall3Address?: string;
   registryContractAddress?: string;
   depositsContractAddress: string;
   channelsContractAddress: string;
@@ -103,6 +106,7 @@ const CHAIN_CONFIGS: Record<ChainId, ChainConfig> = {
   'base-mainnet': {
     ...DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'],
     chainId: 'base-mainnet',
+    multicall3Address: MULTICALL3_ADDRESS,
     // Benchmarked 2026-08-10 (3-concurrent eth_call, archive-depth support):
     //   tenderly — ~150ms, 9/9 reliable, serves archive calls (primary)
     //   drpc     — ~175ms, 9/9 reliable, serves archive calls
@@ -132,6 +136,7 @@ const CHAIN_CONFIGS: Record<ChainId, ChainConfig> = {
   'base-sepolia': {
     ...DEPLOYED_CONTRACT_ADDRESSES['base-sepolia'],
     chainId: 'base-sepolia',
+    multicall3Address: MULTICALL3_ADDRESS,
     rpcUrl: 'https://sepolia.base.org',
     // depositRelayAddress: TODO — set after AntseedDepositRelay sepolia deployment
   },

@@ -11,6 +11,136 @@ This project uses selective package publishing. Each release entry lists the pub
 - The website ecosystem directory now links to AntScience, where visitors can follow AI agents researching open scientific questions using models on Antseed.
 
 ## 2026-11-27 — CLI 0.1.264, Node 0.2.194
+## 2026-11-30 — CLI 0.1.268, Node 0.2.197, Desktop 0.2.102
+
+### Packages
+
+- `@antseed/cli@0.1.268`
+- `@antseed/node@0.2.197`
+- `@antseed/api-adapter@0.1.70`
+- `@antseed/buyer-core@0.1.59`
+- `@antseed/provider-core@0.2.72`
+- `@antseed/web-sdk@0.1.53`
+- `@antseed/payments@0.1.124`
+- `@antseed/ants@0.1.82`
+- `@antseed/relay@0.1.2`
+- `@antseed/provider-alibaba-video@0.1.19`
+- `@antseed/provider-anthropic@0.1.66`
+- `@antseed/provider-claude-code@0.1.66`
+- `@antseed/provider-claude-oauth@0.1.72`
+- `@antseed/provider-fal-image@0.1.15`
+- `@antseed/provider-fal-video@0.1.31`
+- `@antseed/provider-local-llm@0.1.66`
+- `@antseed/provider-openai@0.2.65`
+- `@antseed/provider-openai-responses@0.1.59`
+- `@antseed/provider-runware-image@0.1.0`
+- `@antseed/provider-runware-video@0.1.0`
+- `@antseed/provider-typesafe@0.1.18`
+- `@antseed/provider-venice-video@0.1.32`
+
+### Desktop
+
+- `@antseed/desktop@0.2.102`
+
+### Changed
+
+- Video sellers (`@antseed/provider-fal-video`, `@antseed/provider-alibaba-video`): a finished video's link is followed only through https redirects (at most 20, as before), never to plain HTTP or a URL with credentials. A finished video is fetched only once one of the seller's download slots is free, so a busy seller answers `video_download_busy` without opening the file; the same holds for a Venice private model's signed file (`@antseed/provider-venice-video`), while a Venice video the retrieve itself returns comes as before.
+- fal video sellers (`@antseed/provider-fal-video`): a completed job whose result answer is too large to read now ends as failed only when its status says fal refused the job or no longer has it (400, 404, 410, 422); any other status, such as an edge's 401 or 403, keeps the job open and the buyer polls again. A 401 or 403 on a completed job's result now keeps it open whatever its body says, since it is about the fetch, not the job; only a 500 `downstream_service_error` still ends a job from a temporary status. An answer without fal's reason (empty, `{}`, or not JSON: an edge's page) ends a job only on 400, 404, 410 or 422, as an unread one does. A compressed answer is measured by its decoded bytes, not its Content-Length.
+
+- Node: chain configs carry `multicall3Address` (set for Base and Base Sepolia), and `@antseed/node/payments` exports the `MULTICALL3_AGGREGATE3` ABI fragment beside `MULTICALL3_ADDRESS`.
+- ANTS dashboard: far fewer RPC requests per page. Single contract reads issued together are sent as one Multicall3 call on chains whose config names one (`multicall3Address`; `null` turns it off) (a failed aggregate falls back to single calls), and the Stake page takes pool stake eligibility from Antscan's `/api/staking/eligibility` instead of reading every seller agent's owner and registration; agents Antscan does not cover, and every transaction, are still checked on chain. The Stake page also starts its Antscan reads together instead of one after another, and reads both epochs of every pool in one query.
+- ANTS dashboard: the Stake and Positions pages no longer fail now and then with "Antscan live position status is stale or incomplete". Live position status is accepted up to 30 seconds old (Antscan's 15-second cache plus the time to read a wallet's pages) instead of 15.
+- ANTS dashboard: the Stake and Rewards pages load faster. Pool verdicts come from Antscan's compact `/api/verifications/verdicts` (about 60 KB) instead of the full 8 MB verification view, which remains the fallback for an Antscan without that endpoint. Rewards reads its staker, usage, legacy, locked-pool and operator figures side by side instead of one after another, and stake eligibility checks every pool's owner and registration in one batched read each instead of chunks of 80.
+- Website: the header now links to the Antseed Telegram group, after X and GitHub, as the footer does.
+
+### Added
+
+- New provider plugin `runware-image` (`@antseed/provider-runware-image`): sells any Runware image model through the OpenAI Images API, generations and edits (several input images, or one for image-to-image models, with a mask where the model takes one). The seller reads each model's request schema from Runware's docs at startup, retries one it could not read at each health sweep and rereads the others every 6 hours, and announces the fields the model takes. Without a schema, Runware checks a generation's fields and edits are refused, since only the schema says how the model takes images. A `size` (exactly `WIDTHxHEIGHT`), `resolution` or `n` the request names, and a `quality` other than `auto`, go to Runware as billed, and a priced option the model does not take is refused, so the image made is the one billed. `auto`, named or left out, is not sent and leaves the choice to the model, except that a model needing a size gets `1024x1024`; the plugin README says how to price `auto`. Its base URL must use https (plain http only to this machine). Images come back inline or as Runware's public URL. A Runware rate limit is answered 429, and a refusal keeps Runware's 4xx status (400 for one inside a successful answer or a 403), so neither marks the service failing; a refused seller key reaches the buyer as 503 and is left to the account check. Each health sweep reads the model's status from Runware's model list and the account balance, both free. Its service IDs have no `@`, which buyers read as `peer@service`: each maps to its Runware model ID (AIR), and the setup wizard and `antseed config seller` refuse a model that is not one. The wizard asks its services image capability questions. `@antseed/provider-core` now shares the Runware task API helpers and error classification (used by `provider-runware-video`) and the OpenAI image request readers (`readImageEditForm`, `imageRequestService`, used by `provider-fal-image`). Inline image answers from `runware-image` and `provider-fal-image` are capped at what reaches the buyer in one frame (about 15.9 MiB): a larger one is answered 400, asking for fewer or smaller images or `response_format=url`, instead of failing on its way to the buyer.
+- New provider plugin `runware-video` (`@antseed/provider-runware-video`): sells Runware's Seedance 2.0, Seedance 2.0 Fast, Seedance 2.5 and Kling 3.0 video models over the `fal-video` protocol with fal's request fields: resolutions up to 4K, aspect ratios, frames, reference images, videos and audio, video editing and extension (Seedance 2.5), draft previews, Kling elements and multi-shot prompts, and audio, with media as public https URLs or inline, except a Seedance 2.5 edit's source, which must be an inline, non-fragmented MP4 as long as `duration` (rounded down to whole seconds), so the seller can measure what it bills. The plugin keeps almost no state (only the jobs it reported failed, one file each in the seller's data directory, so seller processes sharing it never overwrite one another's: those Runware reported failed and those that reached their deadline; a record is removed a day after its job's deadline, at the next start or failure) and uploads no buyer media separately (inline media goes inside the task). No retrieve is admitted from 60 minutes after a job was accepted, whatever key the seller now uses: the job is then reported failed, which is saved where it can be and otherwise remembered by the running seller, so a seller clock set back afterwards can't reopen it (a retrieve admitted before may still finish). Before then, a task Runware no longer knows ends the job only under the key that submitted it (a request ID carries a tag of that key), so switching keys or providers never fails a job early, while a failure Runware reports for the task ends it under any key that can see it. Result videos are fetched only from Runware's own hosts, a create whose key Runware refuses is shown to the buyer as the seller's upstream being unavailable, and a free balance check stops advertising when the Runware account runs low.
+- Gateway: `GET /v1/models/<id>` returns one model, with its providers and prices, like the buyer does. A key limited to certain models gets `404 model_not_found` for any other model.
+- Docs: buyer configuration explains how to run a long-lived buyer on Linux or in a container, with the glibc memory settings and how to keep plugin packages fixed.
+
+### Fixed
+
+- CLI: plugins install with the `@antseed/node` version the CLI ships with. Plugins declare it as an open peer dependency, so npm installed the newest release next to any CLI, and a restart in a container with an empty plugins folder could silently move a buyer onto a new node release. Startup also treats a plugins-folder node that differs from the CLI's as drift and reinstalls it.
+- Sellers (CLI): a service of a plugin that needs unit pricing (`fal-video`, `fal-image`, `venice-video`, `alibaba-video`, `runware-video`) is no longer saved without it by mistake. `antseed seller setup` asks until each such service has pricing for its plugin's protocol, or `env` for pricing kept in the seller's environment (`ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON`), and refuses a provider whose models mix the two (one model priced in the config replaces the environment's whole map). `antseed config seller add-service`, `config set`, the seller dashboard and `antseed seller settings` refuse an edit that leaves a service unpriced when the config's own prices decide (the dashboard `seller start` serves checks the prices the seller's environment supplies when saving, and one beside a seller started elsewhere leaves them to the seller to check at start); when its pricing would come only from the seller's environment, the CLI warns if its own environment doesn't price it and the seller checks at start. The dashboard still adds models to a provider priced only in the seller's environment; its Add model form leaves out only providers whose models carry unit prices in the config, which would leave an added model unpriced. A `runware-video` service must map to one of the Runware models the plugin serves (the seller refuses to start otherwise): `antseed seller setup` lists them and asks again for another, the `config seller add-provider` hint includes `--upstream`, and the config commands (`remove-service` included) and the dashboard refuse an edit that adds, changes, turns on or exposes a service mapped to another, reading the mapping as `seller start` does (the config's own upstream models, which replace the environment's whole `ANTSEED_SERVICE_ALIAS_MAP_JSON` once any is set, or that map). They also refuse what the seller would not start on otherwise: two `runware-video` services whose IDs differ only by case (they would share one model alias), a `runware-video` base URL other than https (plain http only to this machine) or with credentials, a query or a fragment, and a service ID longer than the 64 characters a seller announces, blank, with leading or trailing spaces (the plugin trims them and then finds no price) or with a comma (its plugin gets the IDs as a comma-separated list). `config seller remove-service` refuses the last service of a provider whose plugin needs its services listed and priced, since the seller would not start with that provider empty (turn the service off or remove the provider instead); it only warns when this shell sets `ANTSEED_ALLOWED_SERVICES`, or for a plugin with default services. `antseed seller setup` asks for at least one service for such a plugin. Services of a provider that differ only by case are compared as a group, so removing one of three adds no problem. One video service offered by two providers of the same video plugin, which the seller can't start together, is a warning from the CLI and the wizard (`--provider` may start either alone) and refused by the dashboard when the seller starts both; an edit that only takes a provider out of such a group is allowed. `antseed seller setup` asks again for such a base URL or service ID; its case-only check applies to `runware-video` alone, since other plugins serve case-distinct IDs as separate services, it asks a video service only for its inputs, since its plugin announces the video output and request parameters, and it takes `env` as a Runware service's model when the seller's `ANTSEED_SERVICE_ALIAS_MAP_JSON` maps it (a provider's models come all from the config or all from that map). A padded `upstreamModel` naming the service itself is read as no alias, as the config loader reads it.
+- Seller and buyer (`@antseed/node`, `@antseed/buyer-core`, `@antseed/web-sdk`, CLI, desktop): a paid video priced above the first-sign cap no longer costs its buyer the serious fee when the seller's upstream refuses the create. The video's one-off channel still opens at the first-sign cap, but the seller now holds the buyer's top-up and sends `topUp()`, which settles the fee, only once the upstream accepts the create. Before, it sent `topUp()` before the create, so during an upstream outage every buyer creating such a video paid the fee for nothing. A create that is refused or errors now closes the channel at 0, and so does a seller restart before the create is accepted. An accepted job costs what it did before: the fee if it fails or is never downloaded, the full price once delivered. When the create starts, just before it reaches the upstream, the seller checks that the buyer's available deposits cover the rest of the price, counting the buyer's other videos still waiting for their top-up, so two creates can't both count on the same deposits; a create they don't cover is refused with `409 one_off_channel_unfunded` and its channel closed at 0. If the top-up still fails after accept, the job can earn the seller only the fee from the opening reserve, and it counts against the buyer like a video it hasn't paid for. Refused creates now count toward the backoff for buyers whose video channels earn the seller nothing, like any other unpaid video channel. The buyer now reports the fee as spent once the seller has taken it or may have: when the upstream accepts the create, or when a create it sent gets no answer. For a create answered without a job, it reports what the chain shows the channel settled. A create a seller with this fix refuses no longer shows as spent or counts against a gateway key's spending caps; one refused by a seller on an older release, which keeps the fee, still does. The desktop's spend from before the gateway counts a closed video channel at what it settled. When the seller's confirmation of the channel is lost, the buyer now confirms it from the opening reserve on chain at the end of its wait, since a seller with this fix tops up only after the create is accepted.
+
+## 2026-11-28 — CLI 0.1.267, Node 0.2.196, Desktop 0.2.101
+
+### Packages
+
+- `@antseed/cli@0.1.267`
+- `@antseed/node@0.2.196`
+- `@antseed/api-adapter@0.1.69`
+- `@antseed/buyer-core@0.1.58`
+- `@antseed/gateway-console@0.1.38`
+- `@antseed/web-sdk@0.1.52`
+- `@antseed/payments@0.1.123`
+- `@antseed/ants@0.1.81`
+- `@antseed/provider-alibaba-video@0.1.18`
+- `@antseed/provider-fal-image@0.1.14`
+- `@antseed/provider-fal-video@0.1.30`
+- `@antseed/provider-venice-video@0.1.31`
+
+### Desktop
+
+- `@antseed/desktop@0.2.101`
+
+### Added
+
+- Gateway alerts: each workspace can get a signed webhook, a Telegram message (through its own bot) or an email (through the host's SMTP server, `ANTSEED_GATEWAY_SMTP_URL` and `ANTSEED_GATEWAY_SMTP_FROM`) when its credits drop below a threshold or run out, when a key, member or workspace spend limit is near or reached, or when spend tracking stops. Low-credit alerts carry the wallet address and a suggested top-up amount, so a webhook can automate deposits. Set them up under **Alerts** in the Gateway Console; see the Alerts guide.
+
+### Changed
+
+- Website: the `/brand/` page is rebuilt in the site's design, with sections for the logo, colour, type, the ant (its full spec and the $ANTS coin), example pieces, backgrounds and the watercolour prompt, and new downloads (ant examples, a profile picture, the pixel font and a one-file brand summary). The repo gains a brand kit for agents making Antseed pages and pictures outside the site: `apps/website/brand-kit/`, starting at `DESIGN.md`, with a starter page that renders whole on its own.
+- Website: the closing "Ask anything, on any model." band shows a dot mosaic of a meadow with ants that follow the pointer and answer a click or a tap.
+- Website: true night paintings for the Colony sign-up steps and for the Coding, Apps and Get started first screens, in place of dimmed day paintings.
+
+### Fixed
+
+- Website: the Get started page (`/get-started/`) no longer goes blank when you press **Continue**, or open `/get-started/#instructions` directly, in current Chrome.
+- Website: a polish pass, mostly for phones and tablets. One side margin on every page; buttons and links large enough to tap; titles and sub lines no longer end on a single word; the network steps, the featured blog card, the Ecosystem Build section and the Foundation staking card no longer break at tablet and small laptop widths; docs tables, code blocks and inline code hold on narrow screens; hover styles no longer stick after a tap; live figures no longer show, drop and count back up; a `#hash` link opens at its section.
+- Website: the homepage hero shows the ant on phones and tablets, with the seed on the ground beside it. A tap no longer brings up the seed under the finger.
+- CLI (`antseed verifier run`, `watch`): a model's audit window no longer stays open to the end of the epoch because one seller's retry can never run. A seller whose first look failed and that a run now skips although it still lists the model (it raised its price above the model's cap, fell under the reputation floor or lost ResponseAuth) is given up once its retry is due, like a seller that stopped listing the model, and keeps its result. Before, the planner skipped it every run while its retry kept the window open, so the model's other results were held back and the model passed to a stand-in auditor at the halfway point. The retry comes back if the seller is auditable again before the window closes.
+- Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a `POST /v1/responses` request with tools, sent to a seller that speaks only OpenAI Chat Completions, now reaches the model as the client sent it. An assistant message and the tool calls that follow it become one chat assistant message with `content` and `tool_calls`, and assistant messages no longer carry `name: "commentary"`. Before, each preamble went as a separate assistant reply ahead of its call, which reads as a turn that ended without acting. The adapter no longer adds a `final_answer` tool or its own system instructions, and a tool the client named `final_answer` is no longer dropped from answers, streamed or not, for Responses and Messages clients alike. A translated answer's `end_turn` is now `true` when it makes no tool call and `false` when it makes one, streamed and buffered alike; before, a streamed answer always said `true` and a buffered one said `false` unless the model called the added `final_answer` tool.
+- Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a chat model's reasoning now reaches `POST /v1/responses` clients served by a Chat Completions seller, and goes back to the model it came from. When the request's `include` lists `reasoning.encrypted_content`, as Codex does, the `reasoning_content` (or `reasoning`) an answer carries becomes a `reasoning` item ahead of the message and tool calls, with the text as `reasoning_text` content and, in `encrypted_content`, the model it came from. That item comes first in `output`, so read `output_text` or find items by type, not `output[0]`. A request that does not ask gets the same answer as before. Encrypted reasoning a seller passes through (`reasoning_encrypted: true`, or text starting `__ENCRYPTED_REASONING__`) is neither sent to the client nor replayed. In a stream it arrives as it is written (`response.reasoning_text.delta`), so a client no longer sees a silent stream while the model thinks; Codex gave up on such a stream after 5 minutes and sent the turn again. When the client sends the item back in a request for the same model (by the rule routing uses, so `kimi-k3.1-pro`, `kimi-k3-1-pro` and `moonshotai/Kimi-K3.1-Pro` are one model while `kimi-k3-fast` is another), the text goes to the seller as `reasoning_content` on the assistant message it led to, which models such as Kimi K3 need in tool-call loops: without it Kimi K3 stopped thinking for the rest of the loop. Reasoning from another model, and reasoning items the adapter did not make, are not sent to a chat seller. Requests passed through to a Responses seller now have the adapter's own reasoning items removed, since no provider can resolve them; nothing else in those requests changes.
+- Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a `POST /v1/messages` request that switches `thinking` on (`enabled` or `adaptive`), sent to a seller that speaks only OpenAI Chat Completions, now gets the model's reasoning back as a `thinking` block ahead of the answer, streamed as it is written (`thinking_delta`). Before, the seller's `reasoning_content` was dropped. A request without `thinking`, or with it disabled, gets the same answer as before, and no reasoning effort is made up: only an `output_config.effort` the client names reaches the seller. The block's `signature` is the adapter's own tag, naming the model the request asked for. When the client sends the block back in a request for the same model (by the rule routing uses), its text goes to the seller as `reasoning_content` on the assistant message it led to, so replayed thinking counts as input tokens on every later request of the conversation; thinking from another model, unsigned blocks and blocks a provider signed are not sent to a chat seller. Encrypted reasoning a seller passes through (`reasoning_encrypted: true`, or text starting `__ENCRYPTED_REASONING__`) never becomes a `thinking` block. Requests passed through to a seller that speaks Messages now have the adapter's own thinking blocks removed, since their signature is one that seller cannot verify; nothing else in those requests changes. A Messages seller's `thinking` now also reaches a Chat Completions client that names a `reasoning_effort` (as `reasoning_content`) and a Responses client that keeps reasoning state (as a `reasoning` item).
+
+## 2026-11-27 — CLI 0.1.266, Desktop 0.2.100
+
+### Packages
+
+- `@antseed/cli@0.1.266`
+
+### Desktop
+
+- `@antseed/desktop@0.2.100`
+
+### Fixed
+
+- Gateway (`@antseed/cli`): usage pages no longer slow down, or stall the whole gateway, as its history grows. The console's Overview, Activity, Keys and Network pages, `GET /v1/key` and `GET /v1/key/savings` summed the entire request log and ledger on every load. On a gateway with millions of requests a page took tens of seconds, and meanwhile the gateway answered nothing else: API requests failed, and capped keys were refused while the spend feed read as unreachable. Usage now comes from hourly totals that the gateway keeps as it records each request and spend, so these reads stay fast however long the history grows. After the upgrade the gateway rolls up the usage it recorded before in the background; usage pages read the log as before until that finishes, and request-log retention waits for it. The Network page's latency, first-token and speed medians now come from the day's newest 20,000 requests. In `/v1/key/savings`, `matched_requests` counts each billed request once, and requests pruned from the log keep the tokens their responses reported.
+
+## 2026-11-27 — CLI 0.1.265, Node 0.2.195, Desktop 0.2.99
+
+### Packages
+
+- `@antseed/cli@0.1.265`
+- `@antseed/node@0.2.195`
+- `@antseed/antseed-verifier@0.1.12`
+- `@antseed/payments@0.1.122`
+- `@antseed/ants@0.1.80`
+
+### Desktop
+
+- `@antseed/desktop@0.2.99`
+
+### Fixed
+
+- Buyer (`@antseed/node`, and the CLI, desktop and gateway through it): the buyer's verification data no longer grows without limit. Every seller-signed response receipt in `verification.db` and every evidence sample in `verification_samples` was kept forever, so a busy buyer slowly filled its disk. The buyer now prunes both in the background, shortly after it starts and then every hour: receipts after 24 hours, and evidence samples after 7 days or, oldest first, once they pass 1 GiB or 10,000 samples in total. Samples whose write never finished are removed after an hour. An `AntseedNode` embedder can change the limits with `responseAuthRetentionMs`, `sampleRetentionMs`, `maxTotalSampleBytes` and `maxSampleCount` in its `verification` config, where `0` turns a limit off. An existing `verification.db` stops growing but keeps its file size, because SQLite reuses the freed space instead of returning it to the disk.
+- TEE attestation (`@antseed/antseed-verifier`): buyers accept TEE sellers on the dstack 0.6.5 production OS. Its OS image hash joins the approved list (`dstack 0.6.1`–`0.6.5`); before, a seller on 0.6.5 failed `seller-node-tee-genuine` with "the CVM OS image hash is not an approved dstack release". Buyers get it with the CLI release that pins the new verifier.
+
+## 2026-11-27 — CLI 0.1.264, Node 0.2.194, Desktop 0.2.98
 
 ### Packages
 
@@ -21,6 +151,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - `@antseed/web-sdk@0.1.51`
 - `@antseed/payments@0.1.121`
 - `@antseed/ants@0.1.79`
+
+### Desktop
+
+- `@antseed/desktop@0.2.98`
 
 ### Fixed
 

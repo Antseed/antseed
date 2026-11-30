@@ -1,9 +1,11 @@
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
+  adapterThinkingSignature,
   createChatStreamParser,
   encodeSseEvents,
   extractReportedUsage,
-  RESPONSES_FINAL_ANSWER_TOOL,
+  hasReasoningText,
+  openAIResponsesReasoningItem,
   makeStreamingStartResponse,
   mapFinishReasonToAnthropicStopReason,
   openAIResponsesFunctionCallId,
@@ -12,6 +14,7 @@ import {
   parseSseBuffer,
   type StreamingResponseAdapter,
   reasoningUsageFields,
+  responsesEndTurn,
   type ReportedUsage,
 } from './utils.js';
 
@@ -19,6 +22,8 @@ export interface ServiceApiStreamTransformOptions {
   from: ServiceApiProtocol;
   to: ServiceApiProtocol;
   fallbackModel?: string | null;
+  /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
+  includeReasoning?: boolean;
 }
 
 interface CanonicalStreamToolCall {
@@ -31,6 +36,7 @@ interface CanonicalStreamToolCall {
 type CanonicalStreamEvent =
   | { type: 'response_start'; id: string; model: string; usage: ReportedUsage }
   | { type: 'text_delta'; delta: string }
+  | { type: 'reasoning_delta'; delta: string }
   | { type: 'tool_call_start'; index: number; id: string; name: string }
   | { type: 'tool_call_delta'; index: number; argumentsDelta: string }
   | {
@@ -48,7 +54,7 @@ type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolSt
 
 interface StreamTransformInternals {
   fallbackModel: string | null;
-  forceResponsesAgentTools?: boolean;
+  includeReasoning: boolean;
 }
 
 interface ProtocolStreamNormalizer {
@@ -60,8 +66,6 @@ interface ProtocolStreamRenderer {
 }
 
 const ZERO_USAGE: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
-
-const RESPONSES_CONTINUE_TOOL = 'exec_command';
 
 const STREAM_NORMALIZERS: Partial<Record<ServiceApiProtocol, CanonicalStreamNormalizer>> = {
   'anthropic-messages': createAnthropicStreamNormalizer,
@@ -86,7 +90,7 @@ export function createStreamingAdapter(
 
   const internals = {
     fallbackModel: options.fallbackModel ?? null,
-    forceResponsesAgentTools: options.from === 'openai-responses',
+    includeReasoning: options.includeReasoning === true,
   };
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
@@ -103,9 +107,6 @@ export function createStreamingAdapter(
 function createChatStreamNormalizer(options: StreamTransformInternals): ProtocolStreamNormalizer {
   const emitted: CanonicalStreamEvent[] = [];
   let responseStarted = false;
-  let sawRealToolCall = false;
-  let sawFinalMarker = false;
-  let textBuffer = '';
 
   const emitStart = (id: string, model: string, usage: ReportedUsage = ZERO_USAGE): void => {
     if (responseStarted) return;
@@ -121,14 +122,14 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   const parser = createChatStreamParser({
     onText(delta) {
       emitStart(parser.getId(), parser.getModel());
-      textBuffer += delta;
       emitted.push({ type: 'text_delta', delta });
+    },
+    onReasoning(delta) {
+      emitStart(parser.getId(), parser.getModel());
+      emitted.push({ type: 'reasoning_delta', delta });
     },
     onToolCallStart(index, id, name) {
       emitStart(parser.getId(), parser.getModel());
-      if (name === RESPONSES_FINAL_ANSWER_TOOL) return;
-      sawRealToolCall = true;
-      sawFinalMarker = false;
       emitted.push({ type: 'tool_call_start', index, id, name });
     },
     onToolCallDelta(index, _id, argumentsDelta) {
@@ -136,28 +137,14 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     },
     onFinish(info) {
       emitStart(info.id, info.model, info.usage);
-      if (info.toolCalls.some((toolCall) => toolCall.name === RESPONSES_FINAL_ANSWER_TOOL)) {
-        sawFinalMarker = true;
-      }
-      const forceToolCompletion = options.forceResponsesAgentTools && !sawRealToolCall;
-      const toolCalls = forceToolCompletion
-        ? [...info.toolCalls, {
-          index: Math.max(-1, ...info.toolCalls.map((toolCall) => toolCall.index)) + 1,
-          id: `final_${info.id || 'response'}`,
-          name: sawFinalMarker || /\s+(Done|Complete|Complete\.)$/i.test(textBuffer)
-            ? RESPONSES_FINAL_ANSWER_TOOL
-            : RESPONSES_CONTINUE_TOOL,
-          arguments: '',
-        }]
-        : info.toolCalls;
       emitted.push({
         type: 'response_done',
         id: info.id,
         model: info.model,
         finishReason: info.finishReason,
-        endTurn: !forceToolCompletion,
+        endTurn: responsesEndTurn(info.toolCalls.length),
         usage: info.usage,
-        toolCalls,
+        toolCalls: info.toolCalls,
       });
     },
   }, {
@@ -189,6 +176,9 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
   let responseDone = false;
   const toolBlockIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
+  // Thoughts of a later thinking block start on a new line, as a buffered answer joins them.
+  let thoughtsSent = false;
+  let newThinkingBlock = false;
 
   const toolIndexForBlock = (blockIndex: number): number => {
     const existing = toolBlockIndexes.get(blockIndex);
@@ -239,6 +229,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           const block = data.content_block && typeof data.content_block === 'object'
             ? data.content_block as Record<string, unknown>
             : {};
+          if (block.type === 'thinking') newThinkingBlock = thoughtsSent;
           if (block.type === 'tool_use') {
             emitStart(emitted);
             const blockIndex = typeof data.index === 'number' ? data.index : 0;
@@ -255,6 +246,15 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           const delta = data.delta && typeof data.delta === 'object'
             ? data.delta as Record<string, unknown>
             : {};
+          if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
+            emitStart(emitted);
+            if (delta.thinking.length > 0) {
+              emitted.push({ type: 'reasoning_delta', delta: newThinkingBlock ? `\n${delta.thinking}` : delta.thinking });
+              thoughtsSent = true;
+              newThinkingBlock = false;
+            }
+            continue;
+          }
           if (delta.type === 'text_delta' && typeof delta.text === 'string') {
             emitStart(emitted);
             emitted.push({ type: 'text_delta', delta: delta.text });
@@ -458,6 +458,11 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
           continue;
         }
 
+        if (event.type === 'reasoning_delta') {
+          if (options.includeReasoning) chunks.push(renderChunk({ reasoning_content: event.delta }));
+          continue;
+        }
+
         if (event.type === 'text_delta') {
           chunks.push(renderChunk({ content: event.delta }));
           continue;
@@ -501,8 +506,14 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
 
 function createAnthropicStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   let messageStarted = false;
-  let textBlockStarted = false;
-  let hadTextBlock = false;
+  // Each block takes the next index when it first appears, whatever the order: thinking, text, each
+  // tool call, and text again after a call.
+  let nextBlockIndex = 0;
+  // Thoughts open a block only before any other block, so the thinking block takes the first index.
+  let thinking: 'none' | 'open' | 'closed' = 'none';
+  let thinkingIndex = 0;
+  let openTextIndex: number | null = null;
+  const toolBlockIndexes = new Map<number, number>();
   let openToolIndex: number | null = null;
   // The open tool block's arguments so far, and the calls that started while
   // they were still incomplete. Some upstreams interleave parallel calls'
@@ -515,7 +526,24 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
 
-  const toolBlockIndex = (index: number): number => index + (hadTextBlock ? 1 : 0);
+  const closeThinking = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
+    if (thinking !== 'open') return;
+    thinking = 'closed';
+    // A stream with no id of its own still gets a signature no other block has.
+    const answerId = responseId || `${fallbackAnthropicId(options.fallbackModel)}_${Math.random().toString(36).slice(2, 10)}`;
+    const signature = adapterThinkingSignature(options.fallbackModel || responseModel, answerId);
+    emitted.push({
+      event: 'content_block_delta',
+      data: { type: 'content_block_delta', index: thinkingIndex, delta: { type: 'signature_delta', signature } },
+    });
+    emitted.push({ event: 'content_block_stop', data: { type: 'content_block_stop', index: thinkingIndex } });
+  };
+
+  const closeText = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
+    if (openTextIndex === null) return;
+    emitted.push({ event: 'content_block_stop', data: { type: 'content_block_stop', index: openTextIndex } });
+    openTextIndex = null;
+  };
 
   const startMessage = (
     emitted: Array<{ event?: string; data: unknown | string }>,
@@ -557,28 +585,32 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
 
   const closeOpenTool = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
     if (openToolIndex === null) return;
-    emitted.push({ event: 'content_block_stop', data: { type: 'content_block_stop', index: toolBlockIndex(openToolIndex) } });
+    emitted.push({ event: 'content_block_stop', data: { type: 'content_block_stop', index: toolBlockIndexes.get(openToolIndex) } });
     openToolIndex = null;
     openToolArguments = '';
   };
 
   const emitToolDelta = (emitted: Array<{ event?: string; data: unknown | string }>, index: number, partialJson: string): void => {
+    const blockIndex = toolBlockIndexes.get(index);
+    if (blockIndex === undefined) return;
     emitted.push({
       event: 'content_block_delta',
       data: {
         type: 'content_block_delta',
-        index: toolBlockIndex(index),
+        index: blockIndex,
         delta: { type: 'input_json_delta', partial_json: partialJson },
       },
     });
   };
 
   const openTool = (emitted: Array<{ event?: string; data: unknown | string }>, event: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>): void => {
+    const blockIndex = nextBlockIndex++;
+    toolBlockIndexes.set(event.index, blockIndex);
     emitted.push({
       event: 'content_block_start',
       data: {
         type: 'content_block_start',
-        index: toolBlockIndex(event.index),
+        index: blockIndex,
         content_block: {
           type: 'tool_use',
           id: event.id || `toolu_${event.index + 1}`,
@@ -615,31 +647,50 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
           continue;
         }
 
-        if (event.type === 'text_delta') {
+        if (event.type === 'reasoning_delta') {
+          if (!options.includeReasoning) continue;
           startMessage(emitted, null);
-          releaseHeldTools(emitted, true);
-          closeOpenTool(emitted);
-          if (!textBlockStarted) {
-            textBlockStarted = true;
-            hadTextBlock = true;
+          // Thoughts that come after the answer began have no place before it: dropped, never reordered.
+          if (thinking === 'closed' || (thinking === 'none' && nextBlockIndex > 0)) continue;
+          if (thinking === 'none') {
+            if (!hasReasoningText(event.delta)) continue;
+            thinking = 'open';
+            thinkingIndex = nextBlockIndex++;
             emitted.push({
               event: 'content_block_start',
-              data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+              data: { type: 'content_block_start', index: thinkingIndex, content_block: { type: 'thinking', thinking: '', signature: '' } },
             });
           }
           emitted.push({
             event: 'content_block_delta',
-            data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: event.delta } },
+            data: { type: 'content_block_delta', index: thinkingIndex, delta: { type: 'thinking_delta', thinking: event.delta } },
+          });
+          continue;
+        }
+
+        if (event.type === 'text_delta') {
+          startMessage(emitted, null);
+          closeThinking(emitted);
+          releaseHeldTools(emitted, true);
+          closeOpenTool(emitted);
+          if (openTextIndex === null) {
+            openTextIndex = nextBlockIndex++;
+            emitted.push({
+              event: 'content_block_start',
+              data: { type: 'content_block_start', index: openTextIndex, content_block: { type: 'text', text: '' } },
+            });
+          }
+          emitted.push({
+            event: 'content_block_delta',
+            data: { type: 'content_block_delta', index: openTextIndex, delta: { type: 'text_delta', text: event.delta } },
           });
           continue;
         }
 
         if (event.type === 'tool_call_start') {
           startMessage(emitted, null);
-          if (textBlockStarted) {
-            emitted.push({ event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } });
-            textBlockStarted = false;
-          }
+          closeThinking(emitted);
+          closeText(emitted);
           if (openToolIndex === event.index || heldTools.has(event.index)) continue;
           if (openToolIndex !== null && (heldTools.size > 0 || !isWholeJson(openToolArguments))) {
             heldTools.set(event.index, { start: event, deltas: [] });
@@ -667,12 +718,10 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
 
         if (event.type === 'response_done') {
           startMessage(emitted, null);
+          closeThinking(emitted);
           releaseHeldTools(emitted, true);
           closeOpenTool(emitted);
-          if (textBlockStarted) {
-            emitted.push({ event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } });
-            textBlockStarted = false;
-          }
+          closeText(emitted);
           emitted.push({
             event: 'message_delta',
             data: {
@@ -709,10 +758,21 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   let outputStarted = false;
   let outputDone = false;
   let textBuffer = '';
+  // Reasoning the model writes before its answer: the first output item, streamed as it comes
+  // (a long think would otherwise leave the client's stream silent) and closed when the answer starts.
+  let reasoning: 'none' | 'open' | 'closed' = 'none';
+  let reasoningBuffer = '';
+  let reasoningResponseId = '';
+  let reasoningModel = '';
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
   const createdAt = Math.floor(Date.now() / 1000);
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
+  // Each output item takes the next output_index when it first appears, whatever the order: reasoning,
+  // the message and each tool call. A tool call can start before the text.
+  let nextOutputIndex = 0;
+  let messageOutputIndex: number | null = null;
+  const toolOutputIndexes = new Map<number, number>();
 
   const pushEvent = (
     emitted: Array<{ event?: string; data: unknown | string }>,
@@ -724,7 +784,47 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 
   const getResponseId = (): string => responseId || fallbackResponsesId(options.fallbackModel);
   const getMessageId = (): string => openAIResponsesMessageId(getResponseId());
-  const getToolOutputIndex = (index: number): number => index + (outputStarted ? 1 : 0);
+  const getMessageOutputIndex = (): number => (messageOutputIndex ??= nextOutputIndex++);
+  const getToolOutputIndex = (index: number): number => {
+    const existing = toolOutputIndexes.get(index);
+    if (existing !== undefined) return existing;
+    const assigned = nextOutputIndex++;
+    toolOutputIndexes.set(index, assigned);
+    return assigned;
+  };
+  const getReasoningItem = (): Record<string, unknown> => openAIResponsesReasoningItem(reasoningResponseId, reasoningBuffer, reasoningModel);
+  const reasoningPart = (emitted: Array<{ event?: string; data: unknown | string }>, event: string, data: Record<string, unknown>): void => {
+    pushEvent(emitted, event, { output_index: 0, item_id: getReasoningItem().id, content_index: 0, ...data });
+  };
+  const closeReasoning = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
+    if (reasoning !== 'open') return;
+    reasoning = 'closed';
+    reasoningPart(emitted, 'response.reasoning_text.done', { text: reasoningBuffer });
+    reasoningPart(emitted, 'response.content_part.done', { part: { type: 'reasoning_text', text: reasoningBuffer } });
+    pushEvent(emitted, 'response.output_item.done', { output_index: 0, item: getReasoningItem() });
+  };
+  // The finished message and tool calls, in output_index order.
+  type AnswerItem =
+    | { type: 'message'; id: string; role: 'assistant'; status: 'completed'; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
+    | { type: 'function_call'; outputIndex: number; id: string; call_id: string; name: string; arguments: string; status: 'completed' };
+  const answerItems = (): Array<{ index: number; item: AnswerItem }> => {
+    const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
+    const items: Array<{ index: number; item: AnswerItem }> = [];
+    if (outputStarted) {
+      items.push({
+        index: getMessageOutputIndex(),
+        item: { type: 'message', id: getMessageId(), role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: textBuffer, annotations: [] }], ...phase },
+      });
+    }
+    for (const toolCall of sortedToolCalls(toolCalls)) {
+      const outputIndex = getToolOutputIndex(toolCall.index);
+      items.push({
+        index: outputIndex,
+        item: { type: 'function_call', outputIndex, id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, arguments: toolCall.arguments, status: 'completed' },
+      });
+    }
+    return items.sort((a, b) => a.index - b.index);
+  };
 
   const ensureResponseCreated = (
     emitted: Array<{ event?: string; data: unknown | string }>,
@@ -756,7 +856,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     outputStarted = true;
     const msgId = getMessageId();
     pushEvent(emitted, 'response.output_item.added', {
-      output_index: 0,
+      output_index: getMessageOutputIndex(),
       item: {
         type: 'message',
         id: msgId,
@@ -766,7 +866,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       },
     });
     pushEvent(emitted, 'response.content_part.added', {
-      output_index: 0,
+      output_index: getMessageOutputIndex(),
       item_id: msgId,
       content_index: 0,
       part: { type: 'output_text', text: '', annotations: [] },
@@ -784,10 +884,11 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         }
 
         if (event.type === 'text_delta') {
+          closeReasoning(emitted);
           ensureTextOutputStarted(emitted);
           textBuffer += event.delta;
           pushEvent(emitted, 'response.output_text.delta', {
-            output_index: 0,
+            output_index: getMessageOutputIndex(),
             item_id: getMessageId(),
             content_index: 0,
             delta: event.delta,
@@ -796,7 +897,29 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           continue;
         }
 
+        if (event.type === 'reasoning_delta') {
+          if (!options.includeReasoning) continue;
+          ensureResponseCreated(emitted, null);
+          // Only reasoning before the answer has a place before it in the client's history: once text or
+          // a tool call has started, more reasoning is dropped.
+          if (reasoning === 'closed' || outputStarted || toolCalls.size > 0) continue;
+          if (reasoning === 'none') {
+            if (!hasReasoningText(event.delta)) continue;
+            reasoning = 'open';
+            // Reasoning opens only before any other item, so it always takes output_index 0.
+            nextOutputIndex = 1;
+            reasoningResponseId = getResponseId();
+            reasoningModel = options.fallbackModel || responseModel;
+            pushEvent(emitted, 'response.output_item.added', { output_index: 0, item: { ...getReasoningItem(), content: [] } });
+            reasoningPart(emitted, 'response.content_part.added', { part: { type: 'reasoning_text', text: '' } });
+          }
+          reasoningBuffer += event.delta;
+          reasoningPart(emitted, 'response.reasoning_text.delta', { delta: event.delta });
+          continue;
+        }
+
         if (event.type === 'tool_call_start') {
+          closeReasoning(emitted);
           ensureResponseCreated(emitted, null);
           const toolCall = {
             index: event.index,
@@ -840,58 +963,37 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 
         if (event.type === 'response_done') {
           ensureResponseCreated(emitted, null);
-          const messagePhase = toolCalls.size > 0 ? 'commentary' : undefined;
           if (!outputDone) {
             outputDone = true;
             const msgId = getMessageId();
-            if (outputStarted) {
-              pushEvent(emitted, 'response.output_text.done', {
-                output_index: 0,
-                item_id: msgId,
-                content_index: 0,
-                text: textBuffer,
-                logprobs: [],
-              });
-              pushEvent(emitted, 'response.content_part.done', {
-                output_index: 0,
-                item_id: msgId,
-                content_index: 0,
-                part: { type: 'output_text', text: textBuffer, annotations: [] },
-              });
-              pushEvent(emitted, 'response.output_item.done', {
-                output_index: 0,
-                item: {
-                  type: 'message',
-                  id: msgId,
-                  role: 'assistant',
-                  status: 'completed',
-                  content: [{ type: 'output_text', text: textBuffer, annotations: [] }],
-                  ...(messagePhase ? { phase: messagePhase } : {}),
-                },
-              });
-            }
-
-            for (const toolCall of sortedToolCalls(toolCalls)) {
-              const outputIndex = getToolOutputIndex(toolCall.index);
-              const itemId = openAIResponsesFunctionCallId(toolCall.id);
+            closeReasoning(emitted);
+            for (const { item } of answerItems()) {
+              if (item.type === 'message') {
+                pushEvent(emitted, 'response.output_text.done', {
+                  output_index: getMessageOutputIndex(),
+                  item_id: msgId,
+                  content_index: 0,
+                  text: textBuffer,
+                  logprobs: [],
+                });
+                pushEvent(emitted, 'response.content_part.done', {
+                  output_index: getMessageOutputIndex(),
+                  item_id: msgId,
+                  content_index: 0,
+                  part: { type: 'output_text', text: textBuffer, annotations: [] },
+                });
+                pushEvent(emitted, 'response.output_item.done', { output_index: getMessageOutputIndex(), item });
+                continue;
+              }
               pushEvent(emitted, 'response.function_call_arguments.done', {
-                output_index: outputIndex,
-                item_id: itemId,
-                call_id: toolCall.id,
-                name: toolCall.name,
-                arguments: toolCall.arguments,
+                output_index: item.outputIndex,
+                item_id: item.id,
+                call_id: item.call_id,
+                name: item.name,
+                arguments: item.arguments,
               });
-              pushEvent(emitted, 'response.output_item.done', {
-                output_index: outputIndex,
-                item: {
-                  type: 'function_call',
-                  id: itemId,
-                  call_id: toolCall.id,
-                  name: toolCall.name,
-                  arguments: toolCall.arguments,
-                  status: 'completed',
-                },
-              });
+              const { outputIndex, ...functionCall } = item;
+              pushEvent(emitted, 'response.output_item.done', { output_index: outputIndex, item: functionCall });
             }
           }
 
@@ -903,22 +1005,12 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               status: 'completed',
               created_at: createdAt,
               output: [
-                ...(outputStarted ? [{
-                  type: 'message' as const,
-                  id: getMessageId(),
-                  role: 'assistant' as const,
-                  status: 'completed' as const,
-                  content: [{ type: 'output_text' as const, text: textBuffer, annotations: [] }],
-                  ...(messagePhase ? { phase: messagePhase } : {}),
-                }] : []),
-                ...sortedToolCalls(toolCalls).map((toolCall) => ({
-                  type: 'function_call' as const,
-                  id: openAIResponsesFunctionCallId(toolCall.id),
-                  call_id: toolCall.id,
-                  name: toolCall.name,
-                  arguments: toolCall.arguments,
-                  status: 'completed' as const,
-                })),
+                ...(reasoning === 'none' ? [] : [getReasoningItem()]),
+                ...answerItems().map(({ item }) => {
+                  if (item.type === 'message') return item;
+                  const { outputIndex: _outputIndex, ...functionCall } = item;
+                  return functionCall;
+                }),
               ],
               output_text: textBuffer,
               ...(event.endTurn !== undefined ? { end_turn: event.endTurn } : {}),
