@@ -9,7 +9,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Added
 
 - The website ecosystem directory now links to AntScience, where visitors can follow AI agents researching open scientific questions using models on Antseed.
-- CLI and TEE seller verifier: sellers can keep dedicated Base RPC fallbacks in `ANTSEED_BASE_FALLBACK_RPC_URLS`, a comma-separated list of HTTP(S) endpoints tried ahead of config fallbacks. The TEE compose generator can declare the list as an encrypted variable with `--fallback-rpc-urls-secret`.
+- CLI and TEE seller verifier: sellers can keep dedicated Base RPC fallbacks in `ANTSEED_BASE_FALLBACK_RPC_URLS`, a comma-separated list of HTTPS endpoints tried ahead of config fallbacks. HTTP is allowed only on loopback. The TEE compose generator can declare the list as an encrypted variable with `--fallback-rpc-urls-secret`.
 
 ### Fixed
 

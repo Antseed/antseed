@@ -104,11 +104,12 @@ take effect from the verifier release that includes them.
    Add `--rpc-url-secret` to pass `ANTSEED_BASE_RPC_URL` as a secret (or
    `--env ANTSEED_BASE_RPC_URL=<url>` for one without an API key in it, which buyers can read),
    `--fallback-rpc-urls-secret` to pass `ANTSEED_BASE_FALLBACK_RPC_URLS` as a secret, a
-   comma-separated list of HTTP(S) endpoints tried before `payments.crypto.fallbackRpcUrls`,
+   comma-separated list of HTTPS endpoints tried before `payments.crypto.fallbackRpcUrls`,
    `--alerts-token-secret` to pass the seller alerts' Telegram bot token as the secret
    `ANTSEED_ALERTS_TELEGRAM_TOKEN`, and
    `--env ANTSEED_VERIFIER_PROVIDER_...=<value>` for provider attestation settings. It prints the
    encrypted variables to allow. [`docker-compose.json`](docker-compose.json) is an example.
+   The fallback list allows HTTP only on loopback.
    Buyers need a verifier version that recognizes `ANTSEED_BASE_FALLBACK_RPC_URLS` to accept
    a compose file that declares it.
 3. Deploy it as a dstack app with KMS enabled. Pass the printed secrets as encrypted environment

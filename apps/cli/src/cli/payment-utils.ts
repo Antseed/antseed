@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { isIPv4 } from 'node:net';
 import { withEventCache } from '../verifier/event-cache.js';
 import chalk from 'chalk';
 import {
@@ -31,6 +32,7 @@ import {
   SellerPoolsRewardsClient,
   SellerRegistryClient,
 } from '@antseed/node/payments';
+import { isSecureUpstreamUrl } from '@antseed/provider-core';
 import type { Identity } from '@antseed/node';
 import type { AntseedConfig } from '../config/types.js';
 import { isBuyerProcessAlive } from '../status/node-status.js';
@@ -94,6 +96,14 @@ export function resolveBaseFallbackRpcUrls(
     .map((url) => normalizeHttpRpcUrl(url, name))
     .filter((url) => url !== undefined);
   if (!runtimeUrls?.length) return chain.fallbackRpcUrls;
+
+  for (const url of runtimeUrls) {
+    if (isSecureUpstreamUrl(url)) continue;
+    const { hostname } = new URL(url);
+    if (!isIPv4(hostname) || !hostname.startsWith('127.')) {
+      throw new Error(`${name} must use HTTPS except on loopback`);
+    }
+  }
 
   const urls = new Set([...runtimeUrls, ...(chain.fallbackRpcUrls ?? [])]);
   urls.delete(chain.rpcUrl);

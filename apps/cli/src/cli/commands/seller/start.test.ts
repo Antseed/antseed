@@ -565,7 +565,7 @@ test('seller start prepends unique runtime RPC fallbacks', () => {
   const primary = 'https://primary.example';
   const shared = 'https://shared.example';
   const configured = 'https://configured.example';
-  const secret = 'http://fallback.example/v2/example-key';
+  const secret = 'https://fallback.example/v2/example-key';
   const chain = { rpcUrl: primary, fallbackRpcUrls: [shared, configured] };
 
   const fallbacks = resolveBaseFallbackRpcUrls(chain, {
@@ -581,6 +581,18 @@ test('seller start rejects invalid runtime RPC fallbacks without echoing them', 
   assert.throws(() => resolveBaseFallbackRpcUrls(chain, {
     ANTSEED_BASE_FALLBACK_RPC_URLS: 'invalid-example-key',
   }), { message: 'ANTSEED_BASE_FALLBACK_RPC_URLS must be a valid http(s) URL' });
+});
+
+test('seller start allows HTTP runtime RPC fallbacks only on loopback', () => {
+  const chain = { rpcUrl: 'https://primary.example' };
+  assert.throws(() => resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: 'http://fallback.example/v2/example-key',
+  }), { message: 'ANTSEED_BASE_FALLBACK_RPC_URLS must use HTTPS except on loopback' });
+
+  const loopback = ['http://localhost:8545', 'http://127.0.0.2:8545', 'http://[::1]:8545'];
+  assert.deepEqual(resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: loopback.join(','),
+  }), loopback);
 });
 
 test('selectSellerProviderNames defaults to all configured providers', () => {
