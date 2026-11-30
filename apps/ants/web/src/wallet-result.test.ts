@@ -39,4 +39,33 @@ describe('automatic wallet result delivery', () => {
     expect(send).toHaveBeenCalledOnce();
     expect(send).toHaveBeenCalledWith({ id: 'request-1', hash: '0xabc' });
   });
+
+  it('keeps retrying a cancelled request\'s hash while no request is active', async () => {
+    const send = vi.fn().mockRejectedValueOnce(new Error('Offline')).mockResolvedValue(undefined);
+    const delivery = new WalletResultDelivery(send);
+    delivery.markCancelled('request-1', 0);
+    delivery.enqueue({ id: 'request-1', hash: '0xabc' });
+    expect(await delivery.deliver('request-1')).toBe(false);
+    // The poll now reports no active request; the late hash is still delivered.
+    await delivery.deliver(null);
+    expect(delivery.hasCancelledResults).toBe(true);
+    expect(await delivery.deliverCancelled(1_000)).toEqual([{ id: 'request-1', hash: '0xabc' }]);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(delivery.hasCancelledResults).toBe(false);
+  });
+
+  it('stops retrying a cancelled result the server refused or that is too old', async () => {
+    const refused = Object.assign(new Error('This wallet request is no longer active.'), { status: 400 });
+    const send = vi.fn(async (result: { id: string }) => { throw result.id === 'refused' ? refused : new Error('Offline'); });
+    const delivery = new WalletResultDelivery(send, 60_000);
+    delivery.markCancelled('refused', 0);
+    delivery.enqueue({ id: 'refused', hash: '0xabc' });
+    delivery.markCancelled('stale', 0);
+    delivery.enqueue({ id: 'stale', hash: '0xdef' });
+    await delivery.deliverCancelled(1_000);
+    send.mockClear();
+    await delivery.deliverCancelled(120_000);
+    expect(send).not.toHaveBeenCalled();
+    expect(delivery.hasCancelledResults).toBe(false);
+  });
 });

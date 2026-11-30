@@ -52,6 +52,13 @@ async function isDelegatedAccount(provider: Provider, address: string): Promise<
 /** No hash reported and no wallet prompt opened: dropping it cannot lose a transaction. */
 const isUnopened = (request: BrowserTransaction) => !request.submittedHash && !request.approvalStarted;
 
+/** True for a repeat of the reported hash; throws for a different one. */
+function alreadySubmitted(request: BrowserTransaction, hash: string | undefined): boolean {
+  if (!request.submittedHash) return false;
+  if (request.submittedHash === hash) return true;
+  throw new Error('A transaction has already been submitted for this request.');
+}
+
 function assertHash(hash: string | undefined): asserts hash is string {
   if (!hash || !/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new Error('Invalid transaction hash.');
 }
@@ -129,7 +136,7 @@ export class BrowserSigning {
     const now = Date.now();
     for (const [key, entry] of this.abandoned) if (now - entry.at > APPROVAL_WINDOW_MS) this.abandoned.delete(key);
     if (onLate) this.abandoned.set(id, { request: pending.request, provider: pending.provider, nonceFloor: pending.nonceFloor, onLate, at: now });
-    this.drop(pending, 'You cancelled this wallet request, but your wallet may still send it. Reject it there if it is still open. A transaction it already sent is recorded in Activity once it confirms; check Activity before retrying.');
+    this.drop(pending, 'You cancelled this wallet request, but your wallet may still send it. Reject it there if it is still open. Activity shows a transaction it sent only if this dashboard hears back from the wallet, so check your wallet history before retrying.');
   }
   begin(id: string): void {
     const pending = this.pending;
@@ -144,10 +151,7 @@ export class BrowserSigning {
   async complete(id: string, hash?: string, error?: string): Promise<void> {
     const pending = this.pending;
     if (!pending || pending.request.id !== id) return this.completeAbandoned(id, hash, error);
-    if (pending.request.submittedHash) {
-      if (pending.request.submittedHash === hash) return;
-      throw new Error('A transaction has already been submitted for this request.');
-    }
+    if (alreadySubmitted(pending.request, hash)) return;
     if (error) {
       this.drop(pending, safeWalletFailure(error));
       return;
@@ -167,14 +171,13 @@ export class BrowserSigning {
     const late = this.abandoned.get(id);
     if (!late) throw new Error('This wallet request is no longer active.');
     if (error) { this.abandoned.delete(id); return; }
-    if (late.request.submittedHash) {
-      if (late.request.submittedHash === hash) return;
-      throw new Error('A transaction has already been submitted for this request.');
-    }
+    if (alreadySubmitted(late.request, hash)) return;
     assertHash(hash);
     late.request.submittedHash = hash;
-    void this.verify(late, hash).then(late.onLate, () => { /* Not the reviewed transaction, or it failed: nothing to record. */ })
-      .finally(() => this.abandoned.delete(id));
+    void this.verify(late, hash).then(
+      tx => { try { late.onLate(tx); } catch { /* Recording is best effort; a detached failure must not crash the server. */ } },
+      () => { /* Not the reviewed transaction, or it failed: nothing to record. */ },
+    ).finally(() => this.abandoned.delete(id));
   }
   /** Wait for `hash` and check it is the reviewed transaction, sent by the same wallet, and that it succeeded. */
   private async verify(reviewed: Reviewed, hash: string): Promise<TransactionResponse> {

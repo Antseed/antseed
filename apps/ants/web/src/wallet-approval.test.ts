@@ -16,4 +16,18 @@ describe('wallet approval guard', () => {
     expect(guard.release('second')).toBe(true);
     expect(guard.current).toBeNull();
   });
+
+  it('does not open the wallet when a cancel races a slow begin', () => {
+    const guard = new ApprovalGuard();
+    guard.claim('first');
+    // `begin` is still in flight when the user cancels.
+    guard.cancelling('first');
+    expect(guard.mayPrompt('first')).toBe(false);
+    expect(guard.wasCancelled('first')).toBe(true);
+    // A refused cancel leaves the request live, so its prompt may open.
+    guard.cancelFailed('first');
+    expect(guard.mayPrompt('first')).toBe(true);
+    guard.release('first');
+    expect(guard.mayPrompt('first')).toBe(false);
+  });
 });

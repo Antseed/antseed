@@ -226,6 +226,21 @@ describe('selected account browser sessions', () => {
     expect(job.error).toContain('your wallet sent it anyway and it confirmed on-chain');
   });
 
+  it('keeps serving when the late confirmation cannot be saved to Activity', async () => {
+    const context = await setup();
+    const { server } = context;
+    const request = await pendingRequest(context);
+    await request.begin();
+    await request.cancel();
+    await vi.waitFor(() => expect(server.busy).toBe(false));
+    const persist = vi.spyOn(JobRunner.prototype as unknown as { persist: () => void }, 'persist').mockImplementation(() => { throw new Error('Disk full'); });
+    await request.submit();
+    await request.confirm();
+    await vi.waitFor(async () => expect((await request.job()).error).toContain('Activity could not be saved'));
+    expect(persist).toHaveBeenCalled();
+    expect((await request.job()).steps.map((step: { hash?: string }) => step.hash)).toContain(request.hash);
+  });
+
   it('forgets a cancelled unopened request instead of reconciling it', async () => {
     const context = await setup();
     const request = await pendingRequest(context);
@@ -301,12 +316,12 @@ it.each([true, false])('correlates a wallet request only with its running owner 
   const address = Wallet.createRandom().address;
   const transaction = { id: 'request-1', from: address, to: address, data: '0x', value: '0', chainId: 31337 };
   vi.spyOn(BrowserSigning.prototype, 'request', 'get').mockReturnValue(transaction);
-  const list = vi.spyOn(JobRunner.prototype, 'list').mockReturnValue([{ id: 'job-1', kind: 'move', owner: address, status: active ? 'running' : 'done', steps: [], startedAt: Date.now() }]);
+  const running = vi.spyOn(JobRunner.prototype, 'running').mockReturnValue(active ? { id: 'job-1', kind: 'move', owner: address, status: 'running', steps: [], startedAt: Date.now() } : undefined);
   const server = await createAntsServer({ port: 0, dataDir, address, chain: { chainId: 'base-local', evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [] } });
   servers.push(server);
   const response = await server.app.inject({ method: 'GET', url: '/api/wallet/request', headers: { authorization: `Bearer ${server.token}` } });
   expect(response.json()).toEqual({ ok: true, data: { ...transaction, ...(active ? { jobId: 'job-1' } : {}) } });
-  expect(list).toHaveBeenCalledWith(address);
+  expect(running).toHaveBeenCalledWith(address);
   expect(transaction).not.toHaveProperty('jobId');
 });
 

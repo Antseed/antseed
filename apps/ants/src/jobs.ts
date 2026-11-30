@@ -65,6 +65,12 @@ export class JobRunner {
     return this.jobs.get(id);
   }
 
+  /** The running job, if it belongs to `owner` (case-insensitive address match). */
+  running(owner: string): JobView | undefined {
+    const job = this.active ? this.jobs.get(this.active) : undefined;
+    return job?.status === 'running' && job.owner?.toLowerCase() === owner.toLowerCase() ? job : undefined;
+  }
+
   get busy(): boolean {
     return this.active !== null;
   }
@@ -132,7 +138,12 @@ export class JobRunner {
     if (!job || job.steps.some(step => step.hash === hash)) return;
     job.steps.push({ at: Date.now(), label, hash });
     if (job.status === 'failed') job.error = 'You cancelled this wallet request, but your wallet sent it anyway and it confirmed on-chain. Later steps of this action were not run. Check your positions before retrying.';
-    this.persist();
+    try {
+      this.persist();
+    } catch {
+      // The confirmation is still shown for this session; only the saved copy is missing.
+      job.error = `${job.error ?? 'Your wallet sent this transaction after you cancelled.'} Activity could not be saved, so it is not kept after a restart.`;
+    }
   }
 
   private prune(): void {

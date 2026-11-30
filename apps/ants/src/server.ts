@@ -166,11 +166,12 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
   };
   // Browser sessions have no wallet at startup; one journal per chain, with jobs tagged by owner.
   const journalPath = path.join(dataDir, 'ants-activity', browserSigning ? `${statePrefix}-browser.json` : `${statePrefix}-${context.address.toLowerCase()}.json`);
+  // A host refresh failure must not turn a successful transaction into a failed job.
+  const notifyHost = () => { try { options.onActionFinished?.(); } catch { /* The host can refresh on focus. */ } };
   const jobs = new JobRunner({
     onFinish: () => {
       views.invalidate();
-      // A host refresh failure must not turn a successful transaction into a failed job.
-      try { options.onActionFinished?.(); } catch { /* The host can refresh on focus. */ }
+      notifyHost();
     },
     ...(!readOnly || browserSigning ? { journalPath } : {}),
   });
@@ -221,12 +222,12 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
     app.post<{ Body: { id: string } }>('/api/wallet/cancel', async (request, reply) => {
       try {
         const transaction = browserSigning.request;
-        const job = transaction ? jobs.list(selectedAddress ?? transaction.from).find(item => item.status === 'running') : undefined;
+        const job = transaction ? jobs.running(selectedAddress ?? transaction.from) : undefined;
         browserSigning.abandon(request.body?.id, job && (tx => {
           jobs.recordLate(job.id, 'Sent by your wallet after you cancelled', tx.hash);
           views.invalidate();
           void rememberTransaction(tx.hash).catch(() => { /* Position history refreshes on the next confirmed action. */ });
-          try { options.onActionFinished?.(); } catch { /* The host can refresh on focus. */ }
+          notifyHost();
         }));
         return { ok: true, data: {} };
       }
@@ -234,7 +235,7 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
     });
     app.get('/api/wallet/request', async () => {
       const transaction = browserSigning.request;
-      const job = transaction ? jobs.list(selectedAddress ?? transaction.from).find(job => job.status === 'running') : undefined;
+      const job = transaction ? jobs.running(selectedAddress ?? transaction.from) : undefined;
       return { ok: true, data: transaction ? { ...transaction, ...(job ? { jobId: job.id } : {}) } : null };
     });
     app.post<{ Body: { id: string; hash?: string; error?: string } }>('/api/wallet/result', async (request, reply) => {
