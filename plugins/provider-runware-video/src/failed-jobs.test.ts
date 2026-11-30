@@ -56,6 +56,19 @@ describe('failedJobStore', () => {
     expect(saved()).toEqual([`${A}.json`]);
   });
 
+  it('removes old records when a failure is saved at most once an hour, not on every save', () => {
+    const store = failedJobStore(dataDir);
+    write(B, JSON.stringify({ acceptedAt: Date.now() - FAILED_JOB_RETENTION_MS - 1, reason: 'expired' }));
+    expect(store.record(A, { acceptedAt: Date.now(), reason: 'refused' })).toBe(true);
+    expect(saved()).toEqual([`${A}.json`, `${B}.json`].sort());
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 61 * 60_000);
+    const C = '2d0f1e5a-8c74-4e3b-9f77-4b2e8d3c9c32';
+    expect(store.record(C, { acceptedAt: Date.now(), reason: 'refused' })).toBe(true);
+    expect(saved()).toEqual([`${A}.json`, `${C}.json`].sort());
+    vi.useRealTimers();
+  });
+
   it('saves no failure already past retention, which its deadline ends anyway', () => {
     const store = failedJobStore(dataDir);
     expect(store.record(A, { acceptedAt: Date.now() - FAILED_JOB_RETENTION_MS - 1, reason: 'deadline' }, { keepUnsaved: true })).toBe(true);

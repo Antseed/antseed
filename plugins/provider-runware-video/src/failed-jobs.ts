@@ -10,6 +10,8 @@ export const FAILED_JOBS_DIR = 'runware-video-failed-jobs';
  * seller clock set back after it, which would put the job before its deadline again, must still find the record.
  */
 export const FAILED_JOB_RETENTION_MS = JOB_DEADLINE_MS + 24 * 60 * 60_000;
+/** How often saving a failure also removes the records past retention: each pass reads every record. */
+const PRUNE_INTERVAL_MS = 60 * 60_000;
 
 export interface FailedJob {
   acceptedAt: number;
@@ -21,7 +23,7 @@ export interface FailedJob {
  * answers the same and never delivers a video that could no longer be paid for. Each failure is its own file in the
  * seller's data directory, written once and synced, so the providers and seller processes sharing that directory never
  * overwrite one another's; without a data directory, they are kept in memory only. A record past
- * `FAILED_JOB_RETENTION_MS` is removed when the store opens and whenever a failure is saved.
+ * `FAILED_JOB_RETENTION_MS` is removed when the store opens, and when a failure is saved at most once an hour.
  */
 export interface FailedJobStore {
   /** A job's failure, if it has one; `unreadable` when its record can't be read, and then the job may not be polled. */
@@ -69,6 +71,7 @@ export function failedJobStore(dataDir: string | undefined): FailedJobStore {
       }
     }
   };
+  let prunedAt = Date.now();
   if (dir) prune(dir);
   return {
     lookup(taskUUID) {
@@ -94,7 +97,10 @@ export function failedJobStore(dataDir: string | undefined): FailedJobStore {
         if (expired(unsaved) || save(dir, id, unsaved)) memory.delete(id);
       }
       if (save(dir, taskUUID, job)) {
-        prune(dir);
+        if (Date.now() - prunedAt >= PRUNE_INTERVAL_MS) {
+          prunedAt = Date.now();
+          prune(dir);
+        }
         return true;
       }
       if (options?.keepUnsaved) memory.set(taskUUID, job);

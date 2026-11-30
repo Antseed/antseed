@@ -280,6 +280,7 @@ it.each([
 it.each([
   ['a short HTML page', () => new Response('<html>conflict</html>', { status: 409, headers: { 'content-type': 'text/html' } })],
   ['an empty answer', () => new Response('', { status: 409 })],
+  ['an empty JSON object', () => Response.json({}, { status: 409 })],
 ])('keeps a completed job open when its result answers %s with a status that says nothing final', async (_name, answer) => {
   vi.stubGlobal('fetch', vi.fn()
     .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))
