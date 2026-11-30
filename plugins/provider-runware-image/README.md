@@ -50,7 +50,7 @@ OpenAI fields are mapped to Runware's:
 
 - `prompt` → `positivePrompt`
 - `n` → `numberResults` (1 to 10, or fewer when the model takes fewer)
-- `size` → `width` and `height` (`WIDTHxHEIGHT` without leading zeros, as billing reads it, within the model's limits). A generation with no size, or `auto`, gets OpenAI's default `1024x1024` on any model that takes a width and height, since Runware refuses some models' generations without one even where the schema doesn't require it (Seedream 5.0 Pro). An edit with no size keeps the model's own choice (usually its reference image's size), except on a model whose schema requires a size (Qwen-Image, FLUX.2), which gets `1024x1024` too.
+- `size` → `width` and `height` (`WIDTHxHEIGHT` without leading zeros, as billing reads it, within the model's limits). A generation with no size, or `auto`, and no `resolution` gets OpenAI's default `1024x1024` on any model whose schema takes a width and height and allows 1024, since Runware refuses some models' generations without one even where the schema doesn't require it (Seedream 5.0 Pro). An edit with no size keeps the model's own choice (usually its reference image's size), except on a model whose schema requires a size (Qwen-Image, FLUX.2), which gets `1024x1024` too.
 - `resolution` → `resolution`, one of the model's tiers (`1K`, `2K`, `4K`, …), instead of a size
 - `quality` → `settings.quality`, one of the model's values (GPT Image: `low`, `medium`, `high`, …)
 - `background` → `settings.background`; `moderation: "low"` → `settings.moderation` when the model takes it
@@ -61,7 +61,7 @@ OpenAI fields are mapped to Runware's:
 
 ## Pricing
 
-Price each service at Runware's price for its dearest output for each billed option. Runware's image prices depend on the model: by pixels for many (Seedream, FLUX), by `quality` and size for GPT Image, by `resolution` tier for Nano Banana. A request that leaves out `size` or `quality` is billed as `auto`. A generation's `auto` size is sent as `1024x1024`, so price it there. An edit's `auto` size and an `auto` quality are not sent, so the model chooses: price them at what the model makes from its reference images, or at its dearest choice (`quality: "auto"` on GPT Image).
+Price each service at Runware's price for its dearest output for each billed option. Runware's image prices depend on the model: by pixels for many (Seedream, FLUX), by `quality` and size for GPT Image, by `resolution` tier for Nano Banana. A request that leaves out `size` or `quality` is billed as `auto`, for generations and edits alike, so one `auto` price covers both. The plugin sends `1024x1024` for an `auto` size in two cases: a generation without `resolution` on a model whose schema it read, that takes a width and height and allows 1024; and an edit on a model whose schema requires a size. Otherwise the model chooses: an edit's output usually follows its reference images, and a model read without its schema picks its own size. An `auto` quality is never sent, so the model chooses it too. Price each `auto` component at the dearest output that can match it on either endpoint: for example, the price of the largest size an edit can make, or the model's dearest quality (`quality: "auto"` on GPT Image). After upgrading, recheck existing `auto` prices against this.
 
 Runware bills the images an edit sends as input for some models (GPT Image among them). Price those with `input_images` components, the number of image files the edit sends, on top of the output price, as the `provider-fal-image` README describes.
 

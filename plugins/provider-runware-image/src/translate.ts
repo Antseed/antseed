@@ -1,6 +1,6 @@
 import type { ServiceApiProtocol } from '@antseed/node';
 import { ImageRequestError as RequestError } from '@antseed/provider-core';
-import type { RunwareImageSchema } from './schema.js';
+import type { Range, RunwareImageSchema } from './schema.js';
 
 /* Turning an OpenAI Images API request into Runware's `imageInference` task. */
 
@@ -32,12 +32,19 @@ export interface EditImages {
 
 const text = (value: unknown): string => typeof value === 'string' ? value.trim() : '';
 
+/** Whether a model takes `WIDTHxHEIGHT`: its schema has both fields, or the schema is unknown and Runware decides. */
+const takesDimensions = (schema: RunwareImageSchema | null): boolean => !schema || (schema.fields.has('width') && schema.fields.has('height'));
+
+/** Whether `value` is within a schema's limits for a dimension (none set: any). */
+const withinLimits = (value: number, limits: Range | undefined): boolean =>
+  (limits?.min === undefined || value >= limits.min) && (limits?.max === undefined || value <= limits.max);
+
 /** The OpenAI fields a model takes, from its schema, announced as the service's supported parameters. */
 export function supportedParameters(schema: RunwareImageSchema): string[] {
   return [
     'n', 'output_compression', 'output_format', 'prompt', 'response_format',
     // A model sized by `resolution` tiers alone refuses WIDTHxHEIGHT.
-    ...(schema.fields.has('width') && schema.fields.has('height') ? ['size'] : []),
+    ...(takesDimensions(schema) ? ['size'] : []),
     ...(schema.qualities || schema.settings.has('quality') ? ['quality'] : []),
     ...(schema.fields.has('resolution') ? ['resolution'] : []),
     ...(schema.settings.has('background') ? ['background'] : []),
@@ -85,13 +92,13 @@ export function runwareImageTask(
   const size = text(fields.size);
   const dimensions = SIZE.exec(size);
   if (dimensions) {
-    if (!takes('width') || !takes('height')) throw new RequestError(400, 'This model does not take a size; use resolution.', 'size');
+    if (!takesDimensions(schema)) throw new RequestError(400, 'This model does not take a size; use resolution.', 'size');
     const [width, height] = [Number(dimensions[1]), Number(dimensions[2])];
     // Billing prices the size as written: `01536x01024` would make a 1536x1024 image without matching its price.
     if (`${width}x${height}` !== size) throw new RequestError(400, `Unsupported size "${size}": send WIDTHxHEIGHT without leading zeros.`, 'size');
     for (const [value, limits, name] of [[width, schema?.width, 'width'], [height, schema?.height, 'height']] as const) {
-      if ((limits?.min !== undefined && value < limits.min) || (limits?.max !== undefined && value > limits.max)) {
-        throw new RequestError(400, `This model takes a ${name} from ${limits.min ?? 1} to ${limits.max ?? 'any'} pixels.`, 'size');
+      if (!withinLimits(value, limits)) {
+        throw new RequestError(400, `This model takes a ${name} from ${limits?.min ?? 1} to ${limits?.max ?? 'any'} pixels.`, 'size');
       }
     }
     task.width = width;
@@ -115,11 +122,9 @@ export function runwareImageTask(
     // and a generation without one from some models whose schema doesn't (Seedream 5.0 Pro), so a generation on any
     // model that takes a width and height gets OpenAI's default. An edit without one keeps the model's own choice
     // (usually its reference image's size), unless the model requires a size.
-    const fits = (limits: { min?: number; max?: number }) => (limits.min ?? 0) <= DEFAULT_SIZE && DEFAULT_SIZE <= (limits.max ?? Infinity);
-    const fitsDefault = fits(schema.width) && fits(schema.height);
+    const fitsDefault = withinLimits(DEFAULT_SIZE, schema.width) && withinLimits(DEFAULT_SIZE, schema.height);
     if (schema.sizeRequired && !fitsDefault) throw new RequestError(400, 'This model needs a size: send WIDTHxHEIGHT.', 'size');
-    const takesSize = schema.fields.has('width') && schema.fields.has('height');
-    if (schema.sizeRequired || (!edit && takesSize && fitsDefault)) {
+    if (schema.sizeRequired || (!edit && takesDimensions(schema) && fitsDefault)) {
       task.width = DEFAULT_SIZE;
       task.height = DEFAULT_SIZE;
     }
