@@ -21,7 +21,7 @@ const OUTPUT_FORMATS: Record<string, string> = { png: 'PNG', jpeg: 'JPG', webp: 
 /** OpenAI's own limit on `n`. */
 const MAX_IMAGES = 10;
 const SIZE = /^(\d{2,5})x(\d{2,5})$/;
-/** OpenAI's default size, sent when a model needs a size and the request names none. */
+/** OpenAI's default size, sent when the request names none (see `runwareImageTask`). */
 const DEFAULT_SIZE = 1024;
 
 export interface EditImages {
@@ -110,12 +110,19 @@ export function runwareImageTask(
     if (dimensions) throw new RequestError(400, 'Send size or resolution, not both.', 'resolution');
     task.resolution = resolution;
   }
-  if (!dimensions && !resolution && schema?.sizeRequired) {
-    // OpenAI clients often leave the size out, and Runware refuses such a model's task without one.
+  if (!dimensions && !resolution && schema) {
+    // OpenAI clients often leave the size out. Runware refuses a task without one from a model whose schema requires it,
+    // and a generation without one from some models whose schema doesn't (Seedream 5.0 Pro), so a generation on any
+    // model that takes a width and height gets OpenAI's default. An edit without one keeps the model's own choice
+    // (usually its reference image's size), unless the model requires a size.
     const fits = (limits: { min?: number; max?: number }) => (limits.min ?? 0) <= DEFAULT_SIZE && DEFAULT_SIZE <= (limits.max ?? Infinity);
-    if (!fits(schema.width) || !fits(schema.height)) throw new RequestError(400, 'This model needs a size: send WIDTHxHEIGHT.', 'size');
-    task.width = DEFAULT_SIZE;
-    task.height = DEFAULT_SIZE;
+    const fitsDefault = fits(schema.width) && fits(schema.height);
+    if (schema.sizeRequired && !fitsDefault) throw new RequestError(400, 'This model needs a size: send WIDTHxHEIGHT.', 'size');
+    const takesSize = schema.fields.has('width') && schema.fields.has('height');
+    if (schema.sizeRequired || (!edit && takesSize && fitsDefault)) {
+      task.width = DEFAULT_SIZE;
+      task.height = DEFAULT_SIZE;
+    }
   }
 
   // `auto` is the model's own choice, so it is not sent; anything else must be a value the model takes.

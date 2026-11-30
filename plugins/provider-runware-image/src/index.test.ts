@@ -221,7 +221,7 @@ describe('runwareImageTask', () => {
     expect(() => task({ prompt: 'x', n: 1.5 })).toThrow(/n must be an integer/);
   });
 
-  it('sends OpenAI\'s default size to a model that needs one when the request names none', () => {
+  it('sends OpenAI\'s default size to a generation that names none, and to an edit on a model that needs one', () => {
     // Qwen-Image and FLUX.2 require width and height (here through an allOf part); OpenAI clients often leave size out.
     const doc = schemaDocument({ width: { type: 'integer', minimum: 256, maximum: 2048 }, height: { type: 'integer', minimum: 256, maximum: 2048 } });
     const needsSize = runwareImageSchema({ ...doc, components: { schemas: { ...doc.components.schemas, Task: { allOf: [{ required: ['width', 'height'] }], ...doc.components.schemas.Task } } } })!;
@@ -230,9 +230,18 @@ describe('runwareImageTask', () => {
     expect(task({ prompt: 'x' }, needsSize)).toMatchObject({ width: 1024, height: 1024 });
     expect(task({ prompt: 'x', size: 'auto' }, needsSize)).toMatchObject({ width: 1024, height: 1024 });
     expect(task({ prompt: 'x', size: '512x768' }, needsSize)).toMatchObject({ width: 512, height: 768 });
-    // A model with its own default gets no size.
-    expect(task({ prompt: 'x' })).not.toHaveProperty('width');
+    // Runware refuses a generation without a size from some models whose schema doesn't require one (Seedream 5.0 Pro).
+    expect(gpt.sizeRequired).toBe(false);
+    expect(task({ prompt: 'x' })).toMatchObject({ width: 1024, height: 1024 });
+    expect(task({ prompt: 'x', size: 'auto' })).toMatchObject({ width: 1024, height: 1024 });
+    // An edit keeps the model's own choice (its reference image's size), unless the model needs a size.
+    expect(task({ prompt: 'x' }, gpt, { images: ['a'] })).not.toHaveProperty('width');
+    expect(task({ prompt: 'x' }, { ...needsSize, inputs: new Set(['seedImage']) }, { images: ['a'] })).toMatchObject({ width: 1024, height: 1024 });
+    // A model sized only by resolution tiers, or one whose limits exclude the default, gets none.
+    const resolutionOnly = runwareImageSchema(schemaDocument({ resolution: { type: 'string', enum: ['1K', '2K'] } }))!;
+    expect(task({ prompt: 'x' }, resolutionOnly)).not.toHaveProperty('width');
     const small = runwareImageSchema(schemaDocument({ width: { type: 'integer', maximum: 512 }, height: { type: 'integer', maximum: 512 } }))!;
+    expect(task({ prompt: 'x' }, small)).not.toHaveProperty('width');
     expect(() => task({ prompt: 'x' }, { ...small, sizeRequired: true })).toThrow(/needs a size/);
   });
 
