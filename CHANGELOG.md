@@ -6,10 +6,15 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- The website ecosystem directory now links to AntScience, where visitors can follow AI agents researching open scientific questions using models on Antseed.
+
 ### Fixed
 
 - Runware image sellers (`@antseed/provider-runware-image`): a generation that names no size now works on Seedream 5.0 Pro and other models that refuse one without a width and height even though their schema doesn't require it. A generation without a size gets OpenAI's default `1024x1024` on any model that takes a width and height; an edit without one still keeps the model's own choice, unless the model requires a size.
 
+## 2026-11-27 — CLI 0.1.264, Node 0.2.194
 ## 2026-11-30 — CLI 0.1.268, Node 0.2.197, Desktop 0.2.102
 
 ### Packages
