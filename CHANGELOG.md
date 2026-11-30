@@ -6,15 +6,24 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- The staking dashboard (standalone and in the gateway console) no longer stays stuck behind a wallet request that cannot finish. A wallet approval that was not submitted can be cancelled from its notification or next to the wallet button, switching wallets drops an unopened approval instead of failing with "Waiting for the previous wallet action to finish", and a transaction the wallet sends after its request was cancelled is still recorded in Activity once it confirms.
+
+## 2026-11-30 — provider-runware-image 0.1.1
+
+### Packages
+
+- `@antseed/provider-runware-image@0.1.1`
+
 ### Added
 
 - The website ecosystem directory now links to AntScience, where visitors can follow AI agents researching open scientific questions using models on Antseed.
 
 ### Fixed
 
-- The staking dashboard (standalone and in the gateway console) no longer stays stuck behind a wallet request that cannot finish. A wallet approval that was not submitted can be cancelled from its notification, switching wallets drops an unopened approval instead of failing with "Waiting for the previous wallet action to finish", and the dashboard stops showing that error on every reconnect.
+- Runware image sellers (`@antseed/provider-runware-image`): a generation that names no size now works on Seedream 5.0 and FLUX 3, which refuse one without a width and height though their schemas don't require it. Such a generation is still sent without a size, so a model that picks its own does; when Runware refuses it for having none, the plugin sends it again once at OpenAI's default `1024x1024`, if the model's schema allows that size. An explicit size that the schema's step or listed sizes exclude (for example 1920x1080 where sizes are multiples of 16) is now refused before calling Runware.
 
-## 2026-11-27 — CLI 0.1.264, Node 0.2.194
 ## 2026-11-30 — CLI 0.1.268, Node 0.2.197, Desktop 0.2.102
 
 ### Packages
