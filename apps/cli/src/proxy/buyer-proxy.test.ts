@@ -2275,6 +2275,25 @@ test('peer refresh control endpoint triggers immediate refresh', async () => {
   assert.deepEqual(body, { ok: true, total: 1 })
 })
 
+test('peer refresh control endpoint answers once the refreshed peers are on disk', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-refresh-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const refreshedPeer = makePeer('a', ['anthropic'])
+  const proxy = makeBuyerProxyWithPeers([], [refreshedPeer])
+  ;(proxy as any)._stateDir = dir
+  ;(proxy as any)._stateFile = join(dir, 'buyer.state.json')
+  ;(proxy as any)._refreshPeersNow = async () => {
+    ;(proxy as any)._replacePeers([refreshedPeer])
+    return [refreshedPeer]
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/_antseed/peers/refresh' }))
+
+  assert.equal(res.statusCode, 200)
+  const state = JSON.parse(await readFile(join(dir, 'buyer.state.json'), 'utf8')) as { discoveredPeers: Array<{ peerId: string }> }
+  assert.deepEqual(state.discoveredPeers.map((peer) => peer.peerId), [refreshedPeer.peerId])
+})
+
 test('peers control endpoint exposes relay capability metadata', async () => {
   const peer = makePeer('a', ['openai'])
   peer.capabilities = [CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1]

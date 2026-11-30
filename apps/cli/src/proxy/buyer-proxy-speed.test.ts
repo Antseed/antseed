@@ -249,6 +249,36 @@ test('discovery updates and answered requests share one throttled state write; s
   }
 })
 
+test('changes made while stop() drains requests are on disk when it returns', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-speed-'))
+  try {
+    const peers = makeNetwork().slice(0, 3)
+    const { proxy } = makeProxy(peers, dir)
+    const stateFile = join(dir, 'buyer.state.json')
+    await mergeJsonStateFile(dir, stateFile, { state: 'connected' })
+    const conversations = (proxy as any)._conversations
+    const server = (proxy as any)._server
+    const close = server.close.bind(server)
+    server.close = (callback: () => void) => close(() => {
+      // A request finishing during the drain, and a discovery update.
+      const chat = conversations.touch({ tool: 'claude-code', sessionKey: 'draining' })
+      conversations.recordRoutedModel(chat.id, `${peers[0]!.peerId}@model-0`)
+      ;(proxy as any)._replacePeers(peers)
+      callback()
+    })
+
+    await proxy.stop()
+
+    const saved = JSON.parse(await readFile(join(dir, 'conversations.json'), 'utf8')) as { conversations: Array<{ id: string; pinnedModel: string | null }> }
+    assert.deepEqual(saved.conversations.map(({ id, pinnedModel }) => ({ id, pinnedModel })), [{ id: 'claude-code:draining', pinnedModel: `${peers[0]!.peerId}@model-0` }])
+    const state = JSON.parse(await readFile(stateFile, 'utf8')) as { state: string; discoveredPeers: Array<{ peerId: string }> }
+    assert.equal(state.state, 'stopped')
+    assert.deepEqual(state.discoveredPeers.map((peer) => peer.peerId), peers.map((peer) => peer.peerId))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('answered requests do not write the state file one by one; stopping saves what they changed', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-speed-'))
   try {

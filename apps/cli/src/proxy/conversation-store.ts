@@ -188,17 +188,18 @@ export class ConversationStore {
     }
   }
 
-  private _persist(): void {
+  /** Start the batch timer; the change is written when it fires or on flush(). */
+  private _schedulePersist(): void {
     if (this._persistTimer) return
     this._persistTimer = setTimeout(() => {
       this._persistTimer = null
-      void this._write()
+      void this._enqueueWrite()
     }, PERSIST_DELAY_MS)
     this._persistTimer.unref?.()
   }
 
-  /** Serialized atomic write; returns the queued write promise. */
-  private _write(): Promise<void> {
+  /** Queue one serialized atomic write of the current records; returns the queued write promise. */
+  private _enqueueWrite(): Promise<void> {
     this._writeQueue = this._writeQueue.then(async () => {
       const payload = JSON.stringify({ conversations: [...this._byId.values()] }, null, 2)
       await mkdir(this._dir, { recursive: true })
@@ -214,7 +215,7 @@ export class ConversationStore {
     if (this._persistTimer) {
       clearTimeout(this._persistTimer)
       this._persistTimer = null
-      return this._write()
+      return this._enqueueWrite()
     }
     return this._writeQueue
   }
@@ -264,7 +265,7 @@ export class ConversationStore {
     this._byId.delete(id) // re-insert so map order tracks recency
     this._byId.set(id, record)
     this._prune()
-    this._persist()
+    this._schedulePersist()
     return record
   }
 
@@ -276,9 +277,8 @@ export class ConversationStore {
    * auth paths both advance the cumulative), so `countRequest` is the caller's
    * to decide: it knows which delta was the first for a given request id.
    *
-   * Not persisted on its own: touch() already schedules a write on every
-   * turn, so the counters ride along with it. At most the last few seconds
-   * of cost are lost on a hard kill.
+   * Scheduled like any other change, so a delta that lands after a write
+   * still reaches disk. On a hard kill, deltas since the last write are lost.
    */
   addSpend(
     id: string,
@@ -311,6 +311,7 @@ export class ConversationStore {
       outputTokens: (BigInt(existing.outputTokens) + (output > 0n ? output : 0n)).toString(),
       requestCount: existing.requestCount + (countRequest ? 1 : 0),
     })
+    this._schedulePersist()
   }
 
   /** Newest-activity first (stable sort over reversed insertion order keeps
@@ -334,7 +335,7 @@ export class ConversationStore {
     const existing = this._byId.get(id)
     if (!existing || existing.lastRouter === router) return
     this._byId.set(id, { ...existing, lastRouter: router })
-    this._persist()
+    this._schedulePersist()
   }
 
   recordRoutedModel(id: string, routedModel: string, pinAtRouting?: string | null): StoredConversation | null {
@@ -350,7 +351,7 @@ export class ConversationStore {
       lastActiveAt: Date.now(),
     }
     this._byId.set(id, record)
-    this._persist()
+    this._schedulePersist()
     return record
   }
 
@@ -360,7 +361,7 @@ export class ConversationStore {
     const clean = label?.replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL_CHARS) || null
     const record = { ...existing, label: clean }
     this._byId.set(id, record)
-    this._persist()
+    this._schedulePersist()
     return record
   }
 
@@ -375,7 +376,7 @@ export class ConversationStore {
       routingSelection: pinnedModel && peerSource === 'user' ? null : existing.routingSelection,
     }
     this._byId.set(id, record)
-    this._persist()
+    this._schedulePersist()
     return record
   }
 
@@ -389,13 +390,13 @@ export class ConversationStore {
       ...existing, routingSelection: structuredClone(selection), pinnedModel: null, peerSource: 'auto',
     }
     this._byId.set(id, record)
-    this._persist()
+    this._schedulePersist()
     return record
   }
 
   remove(id: string): boolean {
     const removed = this._byId.delete(id)
-    if (removed) this._persist()
+    if (removed) this._schedulePersist()
     return removed
   }
 }
