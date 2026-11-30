@@ -55,6 +55,11 @@ import {
   SYSTEM_ROUTED_MODEL_HEADER,
 } from './request-utils.js'
 
+/** The proxy's conversation store, typed, without widening the proxy's API. */
+function conversationStoreForTest(proxy: BuyerProxy): ConversationStore {
+  return proxy['_conversations']
+}
+
 /** Peer ids in the discovered peer list a buyer saved to `dir`. */
 async function persistedPeerIds(dir: string): Promise<string[]> {
   const state = JSON.parse(await readFile(join(dir, 'buyer.state.json'), 'utf8')) as { discoveredPeers?: Array<{ peerId: string }> }
@@ -227,7 +232,7 @@ test('the buyer and chat router selections pass their cost/quality tradeoff to t
   const router = localPlugin.createRouter({})
   const peers = [inferencePeer, routingPeer]
   const proxy = makeBuyerProxyWithPeers(peers, peers, router, undefined, undefined, client)
-  const store = (proxy as any)._conversations as ConversationStore
+  const store = conversationStoreForTest(proxy)
   ;(proxy as any)._mergeStateFile = async () => {}
   let inferenceCalls = 0
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
@@ -380,7 +385,7 @@ function chatRouterSelection(peer: string, costQualityTradeoff: number) {
 
 function makeConversationRoutingFixture() {
   const fixture = makeRankedRoutingFixture([])
-  const store = (fixture.proxy as any)._conversations as ConversationStore
+  const store = conversationStoreForTest(fixture.proxy)
   ;(fixture.proxy as any)._mergeStateFile = async () => {}
   const client = (fixture.proxy as any)._modelRoutingClient as ModelRoutingClientApi
   setRouter(fixture.proxy, chatRouterSelection('c', 5))
@@ -615,7 +620,7 @@ test('a router pinned as the default route serves the antseed alias through that
 test('a chat pinned to a router is ranked on every turn, through the alias and the system proxy', async () => {
   const fixture = makePinnedRouterFixture()
   const { proxy, calls, captured, target, model } = fixture
-  const store = (proxy as any)._conversations as ConversationStore
+  const store = conversationStoreForTest(proxy)
   ;(proxy as any)._mergeStateFile = async () => {}
   setDefaultModel(proxy, 'model-b')
   store.touch({ tool: 'vpr', sessionKey: 'chat-r' })
@@ -640,7 +645,7 @@ test('a chat\'s own router wins over a router pinned as the default route', asyn
   const chatRouter = makeRoutingPeer('e')
   const allPeers = [...peers, routingPeer, chatRouter]
   ;(proxy as any)._getPeers = async () => allPeers
-  const store = (proxy as any)._conversations as ConversationStore
+  const store = conversationStoreForTest(proxy)
   ;(proxy as any)._mergeStateFile = async () => {}
   setDefaultModel(proxy, model)
   store.touch({ tool: 'vpr', sessionKey: 'chat-b' })
@@ -6037,31 +6042,34 @@ test('a thread the tool opened for itself never becomes a chat', async () => {
   }
 })
 
-test('a tracked chat turn keeps none of its prompt, and writes no conversation file', async () => {
+test('a tracked chat turn keeps none of its prompt, and writes no conversation file, up to and after stop', async (t) => {
   const { proxy, dir } = await makeConversationProxy()
-  try {
-    ;(proxy as any)._defaultRoutedModel = `${'aa'.repeat(20)}@default-model`
-    const store = (proxy as any)._conversations
-    await invokeProxy(proxy, makeProxyRequest({
-      path: '/v1/messages',
-      headers: { 'user-agent': 'claude-cli/2.0 (external)', 'x-claude-code-session-id': 'cc_private' },
-      body: {
-        model: 'antseed',
-        messages: [{ role: 'user', content: 'summarize the acme merger memo' }],
-      },
-    }))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  ;(proxy as any)._defaultRoutedModel = `${'aa'.repeat(20)}@default-model`
+  const store = conversationStoreForTest(proxy)
+  await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'user-agent': 'claude-cli/2.0 (external)', 'x-claude-code-session-id': 'cc_private' },
+    body: {
+      model: 'antseed',
+      messages: [{ role: 'user', content: 'summarize the acme merger memo' }],
+    },
+  }))
 
-    // The chat is tracked for routing and spend, in memory and without any of its content.
-    assert.deepEqual(store.list().map((c: any) => c.id), ['claude-code:cc_private'])
-    assert.equal(JSON.stringify(store.list()).includes('acme'), false, 'the conversation record holds prompt text')
-    const list = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/conversations' }))
-    assert.equal(list.statusCode, 200)
-    assert.equal(list.body.includes('acme'), false, '/_antseed/conversations returns prompt text')
-    assert.equal(list.body.includes('snippet'), false, '/_antseed/conversations returns a snippet field')
-    assert.equal((await readdir(dir)).some((name) => name.startsWith('conversations.json')), false, 'a conversation file was written')
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
+  // The chat is tracked for routing and spend, in memory and without any of its content.
+  assert.deepEqual(store.list().map((c) => c.id), ['claude-code:cc_private'])
+  assert.equal(JSON.stringify(store.list()).includes('acme'), false, 'the conversation record holds prompt text')
+  const list = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/conversations' }))
+  assert.equal(list.statusCode, 200)
+  assert.equal(list.body.includes('acme'), false, '/_antseed/conversations returns prompt text')
+  assert.equal(list.body.includes('snippet'), false, '/_antseed/conversations returns a snippet field')
+
+  // Past the 2 seconds after which older versions saved a batch, and through the save at stop.
+  t.mock.timers.tick(5_000)
+  t.mock.timers.reset()
+  await proxy.stop()
+  assert.equal((await readdir(dir)).some((name) => name.startsWith('conversations.json')), false, 'a conversation file was written')
 })
 
 /** What an older version left: its conversation store, with the start of a prompt, and the temp file of an interrupted write. */

@@ -148,7 +148,7 @@ import {
   withUpstreamSessionHeader,
   type ConversationIdentity,
 } from './conversation-identity.js'
-import { ConversationStore, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
+import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag } from './spend-attribution.js'
@@ -4525,9 +4525,10 @@ export class BuyerProxy {
     const trackedConversationKey = conversationIdentity
       ? conversationIdentity.parentSessionKey ?? conversationIdentity.sessionKey
       : null
-    const storedConversation = conversationIdentity && trackedConversationKey
-      ? this._conversations.get(`${conversationIdentity.tool}:${trackedConversationKey}`)
+    const trackedConversationId = conversationIdentity && trackedConversationKey
+      ? conversationId(conversationIdentity.tool, trackedConversationKey)
       : null
+    const storedConversation = trackedConversationId ? this._conversations.get(trackedConversationId) : null
     // Use this chat's router override when present; otherwise follow the buyer's default choice.
     const conversationSelection = storedConversation?.routingSelection ?? null
     // Keep this request's choice stable; later selection changes affect subsequent requests.
@@ -4545,8 +4546,8 @@ export class BuyerProxy {
       // The key that groups a conversation's requests (it never leaves the
       // process), and whether the request carries turns from before.
       const cacheKey = conversationIdentity ? null : promptCacheKey(serializedReq)
-      const telemetryKey = conversationIdentity && trackedConversationKey
-        ? { value: `${conversationIdentity.tool}:${trackedConversationKey}`, source: conversationKeySource(conversationIdentity, serializedReq.headers, conversationBody) }
+      const telemetryKey = conversationIdentity && trackedConversationId
+        ? { value: trackedConversationId, source: conversationKeySource(conversationIdentity, serializedReq.headers, conversationBody) }
         : cacheKey ? { value: cacheKey, source: 'prompt_cache_key' as const } : null
       this._telemetry?.noteConversation(requestTrace, telemetryKey, hasEarlierTurns(conversationBody))
     }

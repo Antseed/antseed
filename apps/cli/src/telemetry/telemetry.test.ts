@@ -335,7 +335,7 @@ test('token counts: exact, and only as the seller reported them', () => {
   assert.equal('input_tokens' in failed.finish(503, false, 1)!, false, 'counts only for a successful answer')
 })
 
-test('conversation memory: counts turns, remembers the answering seller, stays bounded', () => {
+test('conversation memory: counts turns, remembers the seller of a resumed conversation without inventing a turn count, stays bounded', () => {
   const memory = new ConversationMemory(2)
   assert.deepEqual(memory.nextTurn('a', false), { turn: 1, previousSeller: null })
   memory.answered('a', 'seller-1')
@@ -360,6 +360,16 @@ test('a conversation older than the buyer: unknown turn and previous seller, the
   assert.equal(resumed!['seller_choice'], 'unknown_previous')
   assert.equal(next!['turn_bucket'], 'unknown')
   assert.equal(next!['seller_choice'], 'kept_previous')
+})
+
+test('a first turn with a prefilled answer is still a first turn', async (t) => {
+  const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200, OK_BODY)
+  const headers = { 'x-claude-code-session-id': '9c41e2d7-5b80-4f13-a6e2-0d7b3f9a8c54' }
+  await send(proxy, request({ model: 'gpt-5', messages: [{ role: 'user', content: 'list three colors' }, { role: 'assistant', content: '1.' }] }, headers))
+  await telemetry.close()
+  const [first] = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
+  assert.equal(first!['turn_bucket'], '1')
+  assert.equal(first!['seller_choice'], 'first_turn')
 })
 
 test('a conversation through the proxy: turn, kept seller, cache share; nothing added for the seller', async (t) => {

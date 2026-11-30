@@ -465,15 +465,16 @@ function turnBucket(turn: number): string {
  * sent or written to disk, and a restart starts it over.
  */
 export class ConversationMemory {
-  /** `turns` is null when the conversation began before this buyer started. */
+  /** `turns` is null when the first request seen here already carried earlier turns. */
   private readonly _entries = new Map<string, { turns: number | null; seller: string | null }>()
 
   constructor(private readonly _max = 5_000) {}
 
   /**
    * Counts a new turn and returns the seller that answered the last one.
-   * `resumed`: the request carries earlier turns of a conversation this buyer
-   * has not seen, which began before it started.
+   * `resumed`: the request carries earlier turns. For a conversation with no
+   * entry here, that means its turn number is unknown, for as long as the entry
+   * lasts, and so is the seller before, until a turn here is answered.
    */
   nextTurn(key: string, resumed: boolean): { turn: number | null; previousSeller: string | null } {
     let entry = this._entries.get(key)
@@ -695,14 +696,10 @@ export class BuyerTelemetry {
     if (!key) return
     trace.conversationKey = key.value
     trace.conversationKeySource = key.source
-    if (trace.clientRetry) {
-      // The same turn again: keep its turn number and the seller before it.
-      const { turn, previousSeller } = this._conversations.sameTurn(key.value, resumed)
-      trace.turn = turn
-      trace.previousSeller = previousSeller
-      return
-    }
-    const { turn, previousSeller } = this._conversations.nextTurn(key.value, resumed)
+    // A retry is the same turn again: it keeps its turn number and the seller before it.
+    const { turn, previousSeller } = trace.clientRetry
+      ? this._conversations.sameTurn(key.value, resumed)
+      : this._conversations.nextTurn(key.value, resumed)
     trace.turn = turn
     trace.previousSeller = previousSeller
   }

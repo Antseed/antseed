@@ -406,16 +406,17 @@ export function isTitleGenerationRequest(
 }
 
 /**
- * True when the request carries earlier turns of its conversation: an
- * assistant message or a tool call in Anthropic or OpenAI `messages` or
- * Responses `input`, or a `previous_response_id`.
+ * True when the request carries earlier turns of its conversation: a
+ * `previous_response_id`, or an assistant message or tool call in Anthropic or
+ * OpenAI `messages` or Responses `input` that something follows. A trailing
+ * assistant message is a prefill of this turn's answer, not an earlier turn.
  */
 export function hasEarlierTurns(parsedBody: Record<string, unknown> | null): boolean {
   if (!parsedBody) return false
   const previousResponseId = parsedBody['previous_response_id']
   if (typeof previousResponseId === 'string' && previousResponseId.length > 0) return true
-  return [parsedBody['messages'], parsedBody['input']].some((list) => Array.isArray(list) && list.some((item) => {
-    if (!item || typeof item !== 'object') return false
+  return [parsedBody['messages'], parsedBody['input']].some((list) => Array.isArray(list) && list.some((item, index) => {
+    if (index === list.length - 1 || !item || typeof item !== 'object') return false
     const { role, type } = item as Record<string, unknown>
     return role === 'assistant' || type === 'function_call' || type === 'function_call_output'
   }))

@@ -327,12 +327,15 @@ test('upstream session header: a client session_id is kept as sent', () => {
   assert.equal(withUpstreamSessionHeader(headers, identity), headers)
 })
 
-test('a request carries earlier turns when it has an assistant message, a tool call or a previous response', () => {
+test('a request carries earlier turns when it has an answered assistant message, a tool call or a previous response', () => {
   assert.equal(hasEarlierTurns(null), false)
   assert.equal(hasEarlierTurns({ messages: [{ role: 'system', content: 'be brief' }, { role: 'user', content: 'hi' }] }), false)
   assert.equal(hasEarlierTurns({ input: 'hi' }), false)
   assert.equal(hasEarlierTurns({ messages: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'hello' }, { role: 'user', content: 'and?' }] }), true)
-  assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'hi' }, { type: 'function_call', name: 'read', arguments: '{}' }] }), true)
-  assert.equal(hasEarlierTurns({ input: [{ type: 'function_call_output', output: 'ok' }] }), true)
+  assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'hello' }, { role: 'user', content: 'and?' }] }), true)
+  assert.equal(hasEarlierTurns({ input: [{ type: 'function_call', name: 'read', arguments: '{}' }, { type: 'function_call_output', output: 'ok' }] }), true)
+  // A trailing assistant message prefills this turn's answer.
+  assert.equal(hasEarlierTurns({ messages: [{ role: 'user', content: 'list three colors' }, { role: 'assistant', content: '1.' }] }), false)
+  assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'list three colors' }, { role: 'assistant', content: '1.' }] }), false)
   assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'and?' }], previous_response_id: 'resp_1' }), true)
 })
