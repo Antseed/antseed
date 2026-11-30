@@ -13,6 +13,10 @@ export type ChatModel = {
   /** Sellers that take image input, for a chat pinned to one when not all of them do. */
   imageInputSellerIds?: string[];
   contextWindow?: number;
+  /** The lowest output limit (tokens in one reply) the model's sellers announce; absent when none announces one. */
+  maxOutputTokens?: number;
+  /** Each seller's announced output limit, by seller (lowercase, no 0x): what a chat pinned to one may ask for. */
+  maxOutputTokensBySeller?: Record<string, number>;
   /** Sellers offering it, as the gateway lists them (before routing policy). */
   sellers: number;
   /** Some seller serves it for $0 to everyone (not only to stakers). */

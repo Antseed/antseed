@@ -22,6 +22,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - CLI: plugins install with the `@antseed/node` version the CLI ships with. Plugins declare it as an open peer dependency, so npm installed the newest release next to any CLI, and a restart in a container with an empty plugins folder could silently move a buyer onto a new node release. Startup also treats a plugins-folder node that differs from the CLI's as drift and reinstalls it.
+- Desktop: a chat reply may now be as long as its seller allows, up to 32,768 tokens, instead of always 8,192. A long agent run no longer stops without a word when the model hits 8,192 tokens in the middle of a large tool call, such as writing a big file. In Auto the chat asks for the lowest output limit the model's sellers announce; pinned to one seller, that seller's own. When no seller announces one, it asks for 16,384. With thinking on older Claude models, this also leaves more room for the answer after the thinking budget.
 
 ### Fixed
 

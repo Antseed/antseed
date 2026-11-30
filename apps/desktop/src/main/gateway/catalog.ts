@@ -192,6 +192,37 @@ function entryContextWindow(entry: GatewayModelEntry): number | undefined {
   return undefined;
 }
 
+function positiveTokens(value: unknown): number | undefined {
+  const tokens = Number(value);
+  return Number.isFinite(tokens) && tokens > 0 ? Math.floor(tokens) : undefined;
+}
+
+/** The output limit one listed peer announces (`capabilities.maxOutputTokens`). */
+function peerMaxOutputTokens(peer: Record<string, unknown>): number | undefined {
+  return positiveTokens(record(peer['capabilities'])['maxOutputTokens']);
+}
+
+/**
+ * The lowest output limit any of the entry's sellers announces, with the
+ * gateway's own (`max_output_tokens`, set when every seller announces one).
+ * A seller that announces none does not count.
+ */
+function entryMaxOutputTokens(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>): number | undefined {
+  const limits = [positiveTokens(entry['max_output_tokens']), ...peers.map(peerMaxOutputTokens)]
+    .filter((limit): limit is number => limit !== undefined);
+  return limits.length > 0 ? Math.min(...limits) : undefined;
+}
+
+/** Each seller's announced output limit, by seller id. */
+function maxOutputTokensBySeller(peers: Array<Record<string, unknown>>): Record<string, number> {
+  const limits: Record<string, number> = {};
+  for (const peer of peers) {
+    const limit = peerMaxOutputTokens(peer);
+    if (typeof peer['peerId'] === 'string' && limit !== undefined) limits[normalizeSellerId(peer['peerId'])] = limit;
+  }
+  return limits;
+}
+
 /** The offer summary the picker shows, worked out like the gateway console's chat. */
 function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>, options: CatalogOptions = {}): Pick<ChatModel, 'sellers' | 'free' | 'minImageUsd' | 'freeSellerId' | 'freeForStakers' | 'stakersOnlyFreeSellerIds' | 'tee' | 'teeEndToEnd' | 'toolUse' | 'reasoning' | 'inputUsdPerMillion' | 'outputUsdPerMillion'> {
   const declared = record(entry['capabilities']);
@@ -273,6 +304,8 @@ export function toChatModel(entry: GatewayModelEntry, options: CatalogOptions = 
   const type = entryType(entry, protocols);
   const name = typeof entry['name'] === 'string' && entry['name'].trim() ? entry['name'].trim() : entry.id;
   const contextWindow = entryContextWindow(entry);
+  const maxOutputTokens = entryMaxOutputTokens(entry, peers);
+  const sellerOutputLimits = maxOutputTokensBySeller(peers);
   const imageSellers = imageInputSellerIds(peers);
   const reasoningSellers = sellerIds(peers, peerReasons);
   const imagePrices = type === 'image' ? imageUsdBySeller(peers) : {};
@@ -286,6 +319,8 @@ export function toChatModel(entry: GatewayModelEntry, options: CatalogOptions = 
     supportsImages: entrySupportsImages(entry, peers),
     ...(imageSellers.length > 0 ? { imageInputSellerIds: imageSellers } : {}),
     ...(contextWindow ? { contextWindow } : {}),
+    ...(maxOutputTokens ? { maxOutputTokens } : {}),
+    ...(Object.keys(sellerOutputLimits).length > 0 ? { maxOutputTokensBySeller: sellerOutputLimits } : {}),
     ...(Object.keys(imagePrices).length > 0 ? { imageUsdBySeller: imagePrices } : {}),
     ...(videoPrice ? { videoPrice } : {}),
     ...entryOfferSummary(entry, peers, options),

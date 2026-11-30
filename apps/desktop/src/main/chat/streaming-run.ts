@@ -71,7 +71,7 @@ import {
   makeGatewayModel,
   type ChatModel,
 } from './gateway-model.js';
-import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
+import { modelAcceptsImages, modelMaxOutputTokens, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { registerGatewayAnthropic } from './anthropic-thinking.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
 import { grantShellGateway } from './gateway-shell-relay.js';
@@ -323,6 +323,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       conversationId,
       preferredPeerId,
       ...(chatModel?.contextWindow ? { contextWindow: chatModel.contextWindow } : {}),
+      ...(chatModel ? { maxOutputTokens: modelMaxOutputTokens(chatModel, serviceId) } : {}),
     });
 
     const authStorage = AuthStorage.inMemory();
