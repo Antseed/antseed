@@ -2,13 +2,14 @@ import { useMemo, type ComponentType, type ReactNode } from 'react'
 import { WagmiProvider, type Config } from 'wagmi'
 import { base, baseSepolia } from 'wagmi/chains'
 import { darkTheme, getDefaultConfig, lightTheme, RainbowKitProvider } from '@rainbow-me/rainbowkit'
-import { defineChain, http, type Chain } from 'viem'
+import { defineChain, fallback, http, type Chain } from 'viem'
 import type { ChainInfo } from '../api/types'
 import { isDarkNow } from '../app/theme'
 import '@rainbow-me/rainbowkit/styles.css'
 
-import { ANTSEED_RAINBOWKIT_NEUTRAL, BASE_PUBLIC_RPC_URLS } from '@antseed/wallet-config'
+import { ANTSEED_RAINBOWKIT_NEUTRAL } from '@antseed/wallet-config'
 import { WALLETCONNECT_PROJECT_ID } from '../config'
+import { baseRpcUrls } from './rpc-urls'
 
 /**
  * The gateway never hands the browser its own RPC URL; `rpcUrl` is a public
@@ -16,7 +17,7 @@ import { WALLETCONNECT_PROJECT_ID } from '../config'
  * wagmi's default; any other chain without one has no RPC for the browser.
  */
 function toChain(info: ChainInfo): Chain | null {
-  if (info.chainId === base.id) return { ...base, rpcUrls: { default: { http: info.rpcUrl ? [info.rpcUrl] : [...BASE_PUBLIC_RPC_URLS] } } }
+  if (info.chainId === base.id) return { ...base, rpcUrls: { default: { http: baseRpcUrls(info.rpcUrl) } } }
   if (info.chainId === baseSepolia.id) return info.rpcUrl ? { ...baseSepolia, rpcUrls: { default: { http: [info.rpcUrl] } } } : baseSepolia
   if (!info.rpcUrl) return null
   return defineChain({
@@ -29,6 +30,22 @@ function toChain(info: ChainInfo): Chain | null {
 }
 
 const configs = new Map<string, Config>()
+
+/**
+ * One endpoint keeps the original retry behaviour. More than one is tried in
+ * order: a single `http()` uses only the first URL, so a filtered, rate-limited
+ * or stalled host would otherwise strand every transaction the user starts.
+ *
+ * `rank: false` keeps that order instead of re-ranking by latency: the list is
+ * already ordered on purpose (the gateway's URL, then the benchmarked public
+ * ones), and with a host that cannot be reached at all it answers in ~0.1 s
+ * instead of ~1.4 s.
+ */
+function chainTransport(chain: Chain) {
+  const urls = chain.rpcUrls.default.http
+  if (urls.length === 1) return http(undefined, { retryCount: 2, retryDelay: 1_000 })
+  return fallback(urls.map((url) => http(url, { retryCount: 1, retryDelay: 1_000 })), { rank: false })
+}
 
 /** One wagmi config per chain, reused across mounts so the wallet connection survives page changes. */
 function configFor(info: ChainInfo | null): Config | null {
@@ -46,7 +63,7 @@ function configFor(info: ChainInfo | null): Config | null {
       // (and their receipts); balances come from the gateway API. Keep that
       // light on the public RPC: concurrent reads share one Multicall3 call,
       // receipts are polled every 4 s, and retries back off.
-      transports: Object.fromEntries(chains.map((chain) => [chain.id, http(undefined, { retryCount: 2, retryDelay: 1_000 })])),
+      transports: Object.fromEntries(chains.map((chain) => [chain.id, chainTransport(chain)])),
       batch: { multicall: { wait: 16 } },
       pollingInterval: 4_000,
       ssr: false,

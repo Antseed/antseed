@@ -21,6 +21,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Gateway console: wallet actions fall back across the public Base RPCs when the endpoint the gateway names cannot be reached. The browser built its transport from that one URL and never tried the others the console ships with, so a resolver that filters the host (Pi-hole, AdGuard, corporate DNS) stopped every transaction the user started with a bare `HTTP request failed`. Base now tries the gateway's URL first and then the shared public list, as the payments app already does.
 - CLI: plugins install with the `@antseed/node` version the CLI ships with. Plugins declare it as an open peer dependency, so npm installed the newest release next to any CLI, and a restart in a container with an empty plugins folder could silently move a buyer onto a new node release. Startup also treats a plugins-folder node that differs from the CLI's as drift and reinstalls it.
 
 ### Fixed
