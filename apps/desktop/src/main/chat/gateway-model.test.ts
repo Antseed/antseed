@@ -99,10 +99,9 @@ test('a chat reply may be as long as the seller announces, up to 32,000 tokens, 
   assert.equal(maxTokens(mixed, `${quiet!}@qwen3-coder`), 16_384);
   // Above the ceiling: capped.
   assert.equal(maxTokens({ id: 'big', max_output_tokens: 128_000, peers: [{ peerId: 'dd', capabilities: { maxOutputTokens: 128_000 } }] }), 32_000);
-  // One seller's low announcement can't take Auto below 8,192, but Auto never asks for more than any seller announces.
-  assert.equal(maxTokens({ id: 'low', max_output_tokens: 256, peers: [{ peerId: 'ee', capabilities: { maxOutputTokens: 65_536 } }, { peerId: 'ff', capabilities: { maxOutputTokens: 256 } }] }), 8_192);
-  assert.equal(maxTokens({ id: 'small', max_output_tokens: 4_096, peers: [{ peerId: 'hh', capabilities: { maxOutputTokens: 4_096 } }] }), 4_096);
-  assert.equal(maxTokens({ id: 'small-and-quiet', peers: [{ peerId: 'ii', capabilities: { maxOutputTokens: 4_096 } }, { peerId: 'jj' }] }), 8_192);
+  // A low limit is what Auto asks for, so the seller that announced it accepts the request too.
+  assert.equal(maxTokens({ id: 'small', max_output_tokens: 4_096, peers: [{ peerId: 'ee', capabilities: { maxOutputTokens: 4_096 } }, { peerId: 'ff', capabilities: { maxOutputTokens: 16_384 } }] }), 4_096);
+  assert.equal(maxTokens({ id: 'small-and-quiet', peers: [{ peerId: 'hh', capabilities: { maxOutputTokens: 4_096 } }, { peerId: 'ii' }] }), 4_096);
   // None announced: the fallback, for a plain OpenAI-compatible gateway too.
   assert.equal(maxTokens({ id: 'quiet', peers: [{ peerId: 'gg' }] }), 16_384);
   assert.equal(maxTokens({ id: 'gpt-x' }), 16_384);

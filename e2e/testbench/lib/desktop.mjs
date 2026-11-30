@@ -124,7 +124,7 @@ export async function startTestbenchGateway({ repo, manifest, reportDir, parentP
   const node = spawnCliNode({
     who: 'desktop-gateway',
     args: gatewayStartArgs({ entry, manifest, buyerPort, port }),
-    env: { ...env, ANTSEED_GATEWAY_PARENT_PID: String(parentPid) },
+    env: gatewayEnv(env, parentPid),
     logPath: join(reportDir, 'desktop-gateway.log'),
   });
   const url = `http://127.0.0.1:${port}`;
@@ -137,6 +137,14 @@ export async function startTestbenchGateway({ repo, manifest, reportDir, parentP
     await stop();
     throw error;
   }
+}
+
+/**
+ * The gateway's env: it reads the buyer's config, where a telemetry capture turns telemetry on, so it opts out of
+ * telemetry itself. Only the capture buyer sends any, to the local sink.
+ */
+export function gatewayEnv(env, parentPid) {
+  return { ...env, ANTSEED_TELEMETRY: '0', ANTSEED_GATEWAY_PARENT_PID: String(parentPid) };
 }
 
 /** `gateway start` options (they belong to the `start` subcommand, not `gateway`). */

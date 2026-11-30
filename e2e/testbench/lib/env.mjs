@@ -4,7 +4,7 @@ import { userInfo } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { Transform } from 'node:stream';
 
-const STRIPPED = /^(ANTSEED_|OPENAI_|ANTHROPIC_|VENICE_|FLOW_|FORK_|TESTBENCH_KEY_|ETH_|BASE_MAINNET_RPC_URL$|LOCAL_LLM_|TYPESAFE_|PINATA_)/;
+const STRIPPED = /^(ANTSEED_|OPENAI_|ANTHROPIC_|VENICE_|FLOW_|FORK_|TESTBENCH_KEY_|ETH_|BASE_MAINNET_RPC_URL$|LOCAL_LLM_|TYPESAFE_|PINATA_|POSTHOG_)/;
 export const FORBIDDEN_PORTS = new Set([6881, 6882, 8377, 3117]);
 
 /** The account's real home from the password database, independent of $HOME (which testbench processes override). */
@@ -24,7 +24,10 @@ export function assertTestbenchHome(home, actualHome = realHome()) {
   return home;
 }
 
-/** Environment for testbench processes: inherited env minus AntSeed/provider secrets, with a private HOME. */
+/**
+ * Environment for testbench processes: inherited env minus AntSeed/provider secrets and PostHog settings (telemetry
+ * goes only to a local sink, `buyer.telemetry: 'capture'`), with a private HOME.
+ */
 export function isolatedEnv(env, home, extra = {}) {
   assertTestbenchHome(home);
   const clean = Object.fromEntries(Object.entries(env).filter(([key, value]) => value !== undefined && !STRIPPED.test(key)));
