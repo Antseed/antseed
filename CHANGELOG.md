@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- The buyer no longer rewrites its state and conversation files several times a second. A busy buyer wrote gigabytes an hour to disk: every discovery update rewrote the whole discovered peer list in `buyer.state.json`, and every request rewrote `conversations.json` a few times. Background peer cache and health changes are now batched into one write at most every 30 seconds, and conversation changes into one write every 2 seconds. The first peer list, the end of the startup discovery sweep, an explicit peer refresh and shutdown still write at once.
+- The buyer no longer rewrites its state and conversation files several times a second. A busy buyer wrote gigabytes an hour to disk: every discovery update rewrote the whole discovered peer list in `buyer.state.json`, and every request rewrote `conversations.json` a few times. Background peer cache and health changes are now batched into one write at most every 30 seconds, and conversation changes into one write every 2 seconds. The first peer list, the end of the startup discovery sweep, an explicit peer refresh and shutdown still write at once. While the buyer runs, a batch whose write fails stays pending and is written again; a failed write at shutdown is logged and not retried.
 
 ## 2026-11-30 — provider-runware-image 0.1.1
 
