@@ -131,10 +131,11 @@ test('prunes beyond the LRU cap, keeping the most recently active', () => {
   assert.equal(store.get('codex:s59') !== null, true)
 })
 
-test('list returns newest activity first', async () => {
+test('list returns newest activity first', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 })
   const store = new ConversationStore()
   store.touch({ tool: 'codex', sessionKey: 'older' })
-  await new Promise((resolve) => setTimeout(resolve, 5))
+  t.mock.timers.setTime(2_000)
   store.touch({ tool: 'codex', sessionKey: 'newer' })
   const [first] = store.list()
   assert.equal(first?.sessionKey, 'newer')

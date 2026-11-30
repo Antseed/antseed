@@ -227,8 +227,7 @@ test('the buyer and chat router selections pass their cost/quality tradeoff to t
   const router = localPlugin.createRouter({})
   const peers = [inferencePeer, routingPeer]
   const proxy = makeBuyerProxyWithPeers(peers, peers, router, undefined, undefined, client)
-  const store = new ConversationStore()
-  ;(proxy as any)._conversations = store
+  const store = (proxy as any)._conversations as ConversationStore
   ;(proxy as any)._mergeStateFile = async () => {}
   let inferenceCalls = 0
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
@@ -379,10 +378,9 @@ function chatRouterSelection(peer: string, costQualityTradeoff: number) {
   return { kind: 'router' as const, service: { peerId: peer.repeat(40), provider: 'alpha', serviceId: 'alpha-route' }, options: { cost_quality_tradeoff: costQualityTradeoff } }
 }
 
-async function makeConversationRoutingFixture() {
+function makeConversationRoutingFixture() {
   const fixture = makeRankedRoutingFixture([])
-  const store = new ConversationStore()
-  ;(fixture.proxy as any)._conversations = store
+  const store = (fixture.proxy as any)._conversations as ConversationStore
   ;(fixture.proxy as any)._mergeStateFile = async () => {}
   const client = (fixture.proxy as any)._modelRoutingClient as ModelRoutingClientApi
   setRouter(fixture.proxy, chatRouterSelection('c', 5))
@@ -401,7 +399,7 @@ async function makeConversationRoutingFixture() {
 }
 
 test('chats keep independent routing-service targets and tradeoffs while unconfigured chats inherit defaults', async () => {
-  const { proxy, store, captured, update, request } = await makeConversationRoutingFixture()
+  const { proxy, store, captured, update, request } = makeConversationRoutingFixture()
   const first = chatRouterSelection('d', 9)
   const second = chatRouterSelection('e', 1)
   assert.equal((await update('chat-a', first)).statusCode, 200)
@@ -421,7 +419,7 @@ test('chats keep independent routing-service targets and tradeoffs while unconfi
 })
 
 test('chat routing overrides beat the buyer model default, inherit into children, and yield to explicit model pins', async () => {
-  const { proxy, peers, calls, captured, update, request, store } = await makeConversationRoutingFixture()
+  const { proxy, peers, calls, captured, update, request, store } = makeConversationRoutingFixture()
   ;setDefaultModel(proxy, 'model-b')
     store.setPinnedModel('vpr:chat-a', 'model-b', 'user')
   const selection = chatRouterSelection('d', 9)
@@ -445,7 +443,7 @@ test('chat routing overrides beat the buyer model default, inherit into children
 })
 
 test('chat routing updates reject malformed selections without partially changing the chat', async () => {
-  const { proxy, store, update } = await makeConversationRoutingFixture()
+  const { proxy, store, update } = makeConversationRoutingFixture()
   const selection = chatRouterSelection('d', 9)
   assert.equal((await update('chat-a', selection)).statusCode, 200)
   for (const invalid of [[], { kind: 'model', model: 'model-a' }, { kind: 'router' },
@@ -465,7 +463,7 @@ test('chat routing updates reject malformed selections without partially changin
 })
 
 test('a chat\'s router override routes its requests, and fails closed when the router stops listing the models', async () => {
-  const { proxy, client, captured, update, request } = await makeConversationRoutingFixture()
+  const { proxy, client, captured, update, request } = makeConversationRoutingFixture()
   const selection = chatRouterSelection('d', 9)
   await update('chat-a', selection)
   assert.equal((await request('chat-a')).statusCode, 200)
@@ -477,7 +475,7 @@ test('a chat\'s router override routes its requests, and fails closed when the r
 })
 
 test('chat and buyer selection changes leave in-flight requests using their original selection', { timeout: 5_000 }, async () => {
-  const { proxy, peers, client, update, request } = await makeConversationRoutingFixture()
+  const { proxy, peers, client, update, request } = makeConversationRoutingFixture()
   await update('chat-a', chatRouterSelection('d', 9))
   await update('chat-b', chatRouterSelection('e', 1))
   const waiting = new Map<string, { signal: AbortSignal; finish: () => void }>()
@@ -617,8 +615,7 @@ test('a router pinned as the default route serves the antseed alias through that
 test('a chat pinned to a router is ranked on every turn, through the alias and the system proxy', async () => {
   const fixture = makePinnedRouterFixture()
   const { proxy, calls, captured, target, model } = fixture
-  const store = new ConversationStore()
-  ;(proxy as any)._conversations = store
+  const store = (proxy as any)._conversations as ConversationStore
   ;(proxy as any)._mergeStateFile = async () => {}
   setDefaultModel(proxy, 'model-b')
   store.touch({ tool: 'vpr', sessionKey: 'chat-r' })
@@ -643,8 +640,7 @@ test('a chat\'s own router wins over a router pinned as the default route', asyn
   const chatRouter = makeRoutingPeer('e')
   const allPeers = [...peers, routingPeer, chatRouter]
   ;(proxy as any)._getPeers = async () => allPeers
-  const store = new ConversationStore()
-  ;(proxy as any)._conversations = store
+  const store = (proxy as any)._conversations as ConversationStore
   ;(proxy as any)._mergeStateFile = async () => {}
   setDefaultModel(proxy, model)
   store.touch({ tool: 'vpr', sessionKey: 'chat-b' })
@@ -667,8 +663,6 @@ test('a chat\'s own router wins over a router pinned as the default route', asyn
 
 test('an automatic chat route never turns a seller into a router pin', async () => {
   const { proxy, calls } = makePinnedRouterFixture()
-  const store = new ConversationStore()
-  ;(proxy as any)._conversations = store
   setDefaultModel(proxy, 'model-b')
   const response = await invokeProxy(proxy, makeProxyRequest({
     headers: { 'x-vpr-session-id': 'chat-plain' },

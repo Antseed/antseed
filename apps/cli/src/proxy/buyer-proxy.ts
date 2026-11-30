@@ -141,6 +141,7 @@ import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import {
   extractConversationIdentity,
   requestClientTool,
+  hasEarlierTurns,
   isCompletionRequestPath,
   isTitleGenerationRequest,
   parseRequestBodyObject,
@@ -1454,7 +1455,7 @@ export class BuyerProxy {
   private _defaultRouter: DefaultRouterSelection | null = null
   private readonly _routingModels = new RoutingModelsCache()
   private readonly _modelRoutingClient: ModelRoutingClientApi
-  private _conversations!: ConversationStore
+  private readonly _conversations = new ConversationStore()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -1594,7 +1595,6 @@ export class BuyerProxy {
       onLog: (message) => console.warn(`[proxy] ${message}`),
     })
     this._configPath = config.configPath ?? null
-    this._conversations = new ConversationStore()
     this._pinnedPeer = config.pinnedPeerId?.toLowerCase() ?? null
     this._routingPreferences = config.routingPreferences
       ? {
@@ -2580,7 +2580,9 @@ export class BuyerProxy {
       throw error
     }
     // Once this buyer is the one running: one that finds the port taken leaves
-    // the data dir to the buyer already on it.
+    // the data dir to the buyer already on it. A data dir has one buyer at a
+    // time: the desktop and the gateway start a new one only after the old
+    // one has exited, so no older version is left to write the file again.
     await removeLegacyConversationFiles(this._stateDir)
     this._startBackgroundRefresh()
     this._startSuspendHeartbeat()
@@ -4541,13 +4543,12 @@ export class BuyerProxy {
     const requestTrace = traceFor(res)
     if (requestTrace) {
       // The key that groups a conversation's requests (it never leaves the
-      // process), and the seller that answered its last turn before a restart.
+      // process), and whether the request carries turns from before.
       const cacheKey = conversationIdentity ? null : promptCacheKey(serializedReq)
       const telemetryKey = conversationIdentity && trackedConversationKey
         ? { value: `${conversationIdentity.tool}:${trackedConversationKey}`, source: conversationKeySource(conversationIdentity, serializedReq.headers, conversationBody) }
         : cacheKey ? { value: cacheKey, source: 'prompt_cache_key' as const } : null
-      const storedSeller = storedConversation?.lastModel ? parsePeerPinnedService(storedConversation.lastModel)?.peerId ?? null : null
-      this._telemetry?.noteConversation(requestTrace, telemetryKey, storedSeller ? normalizePeerId(storedSeller) : null)
+      this._telemetry?.noteConversation(requestTrace, telemetryKey, hasEarlierTurns(conversationBody))
     }
     const effectiveRoutedModel = chatPinnedModel ?? this._defaultRoutedModel
     // Where a router pin can come from besides the request's own model: the

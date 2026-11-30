@@ -207,11 +207,9 @@ function syntheticSessionKeyFromBody(body: Record<string, unknown> | null): stri
       if (record['role'] !== 'user') continue
       const isGenuineTurn = textFromContent(record['content'] ?? record['text']).some((raw) => {
         const text = normalizeConversationText(raw)
-        const normalized = stripMarkup(text)
-        return normalized.length > 0
-          && !looksLikeMachineContext(text)
-          && !looksLikeTitleRequest(text)
-          && !INSTRUCTION_DOC_PATTERN.test(normalized)
+        if (!text || looksLikeMachineContext(text) || looksLikeTitleRequest(text)) return false
+        const stripped = stripMarkup(text)
+        return stripped.length > 0 && !INSTRUCTION_DOC_PATTERN.test(stripped)
       })
       if (!isGenuineTurn) continue
       const stablePrefix = JSON.stringify(candidate.slice(0, index + 1))
@@ -326,12 +324,9 @@ function containsKnownTitleInstructionMarker(text: string): boolean {
 }
 
 /** Strip XML-ish tags (prompts often open with wrappers like `<session>`)
-    and collapse whitespace. */
+    and the whitespace around the text. */
 function stripMarkup(text: string): string {
-  return text
-    .replace(/<\/?[a-zA-Z][^<>]{0,120}>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
+  return text.replace(/<\/?[a-zA-Z][^<>]{0,120}>/g, ' ').trim()
 }
 
 function textFromContent(content: unknown): string[] {
@@ -408,6 +403,22 @@ export function isTitleGenerationRequest(
 
   const first = candidates.find((text) => text.trim().length > 0)
   return first !== undefined && looksLikeTitleRequest(first)
+}
+
+/**
+ * True when the request carries earlier turns of its conversation: an
+ * assistant message or a tool call in Anthropic or OpenAI `messages` or
+ * Responses `input`, or a `previous_response_id`.
+ */
+export function hasEarlierTurns(parsedBody: Record<string, unknown> | null): boolean {
+  if (!parsedBody) return false
+  const previousResponseId = parsedBody['previous_response_id']
+  if (typeof previousResponseId === 'string' && previousResponseId.length > 0) return true
+  return [parsedBody['messages'], parsedBody['input']].some((list) => Array.isArray(list) && list.some((item) => {
+    if (!item || typeof item !== 'object') return false
+    const { role, type } = item as Record<string, unknown>
+    return role === 'assistant' || type === 'function_call' || type === 'function_call_output'
+  }))
 }
 
 /** Convenience: parse a raw body for identity extraction. */

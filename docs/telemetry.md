@@ -264,11 +264,14 @@ Every event, from every product, includes this envelope:
     conversation's opening, for a known client that sends neither) or `none`.
     The key itself never leaves the process.
   - `turn_bucket` (`1`, `2_5`, `6_20`, `21_plus`, or `unknown` for a
-    conversation that began before the buyer started): which turn of its
+    conversation that began before the buyer started, which the buyer tells
+    from earlier turns in the first request it sees): which turn of its
     conversation this is. Omitted without a conversation.
   - `seller_choice`: `first_turn`, `kept_previous` (the seller that answered the
-    conversation's last turn answered this one), `switched`, `no_conversation`
-    or `no_answer` (the request did not succeed).
+    conversation's last turn answered this one), `switched`, `unknown_previous`
+    (the first turn this buyer saw of a conversation that began before it
+    started, so the seller before is not known), `no_conversation` or
+    `no_answer` (the request did not succeed).
   - `switch_reason`, only when `switched`: `previous_failed` (it was tried and
     failed), `previous_cooling_down`, `previous_unhealthy` (failing lately),
     `previous_unavailable` (no longer offering the model), `previous_excluded`

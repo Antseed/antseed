@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  hasEarlierTurns,
   extractConversationIdentity,
   isCompletionRequestPath,
   isTitleGenerationRequest,
@@ -324,4 +325,14 @@ test('upstream session header: a client session_id is kept as sent', () => {
   const identity = extractConversationIdentity(headers, null)
   assert.ok(identity)
   assert.equal(withUpstreamSessionHeader(headers, identity), headers)
+})
+
+test('a request carries earlier turns when it has an assistant message, a tool call or a previous response', () => {
+  assert.equal(hasEarlierTurns(null), false)
+  assert.equal(hasEarlierTurns({ messages: [{ role: 'system', content: 'be brief' }, { role: 'user', content: 'hi' }] }), false)
+  assert.equal(hasEarlierTurns({ input: 'hi' }), false)
+  assert.equal(hasEarlierTurns({ messages: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'hello' }, { role: 'user', content: 'and?' }] }), true)
+  assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'hi' }, { type: 'function_call', name: 'read', arguments: '{}' }] }), true)
+  assert.equal(hasEarlierTurns({ input: [{ type: 'function_call_output', output: 'ok' }] }), true)
+  assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'and?' }], previous_response_id: 'resp_1' }), true)
 })
