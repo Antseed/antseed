@@ -559,26 +559,30 @@ const plugin: AntseedProviderPlugin = {
           }
 
           const resultResponse = await get(requestUrl);
+          const unavailable = () => error(request, 502, 'video_result_unavailable', 'fal result is temporarily unavailable');
+          // A 401 or 403 is about this fetch (the key, or an edge in front of
+          // fal), not the job, which fal just reported complete: whatever its
+          // body says, it is not read.
+          if (resultResponse.status === 401 || resultResponse.status === 403) {
+            await resultResponse.body?.cancel().catch(() => {});
+            return unavailable();
+          }
           // A temporary fal error must not end the job: FAILED releases its
           // payment channel, and the next retrieve may still deliver the video.
-          // A 401 or 403 is about this fetch (the key, or an edge in front of
-          // fal), not the job, which fal just reported complete.
-          const temporary = [401, 403, 408, 429].includes(resultResponse.status) || resultResponse.status >= 500;
+          const temporary = resultResponse.status === 408 || resultResponse.status === 429 || resultResponse.status >= 500;
           let result: Record<string, unknown> | null;
           try {
             result = await readCompleteVideoJson(resultResponse);
           } catch (err) {
             if (!(err instanceof VideoJsonTooLargeError)) throw err;
             // A result too large to read says only its status. Only a status that means fal refused the job or no longer
-            // has it is final on its own, so the job ends without a reason; any other (an edge's or a key's 401 or 403
-            // among them) is unread, and the buyer polls again.
-            if (!FAL_JOB_ENDED_STATUSES.has(resultResponse.status)) return error(request, 502, 'video_result_unavailable', 'fal result is temporarily unavailable');
+            // has it is final on its own, so the job ends without a reason; any other is unread, and the buyer polls again.
+            if (!FAL_JOB_ENDED_STATUSES.has(resultResponse.status)) return unavailable();
             result = null;
           }
           if (!resultResponse.ok) {
-            if (temporary && !isFalJobFailure(result)) {
-              return error(request, 502, 'video_result_unavailable', 'fal result is temporarily unavailable');
-            }
+            // Only fal's documented 500 downstream_service_error is a temporary status that ends the job.
+            if (temporary && !(resultResponse.status === 500 && isFalJobFailure(result))) return unavailable();
             // fal reports a job it refused (bad input, content checks) as COMPLETED and answers its result with
             // a 4xx; a job whose result is already gone answers 404 "Request not found". A job whose model failed
             // behind fal is COMPLETED too, and its result answers 500 downstream_service_error on every fetch.

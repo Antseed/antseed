@@ -154,7 +154,7 @@ test('setupProviderModelWarnings names a provider whose Runware models the selle
   const byId = { plugin: 'runware-video', services: { 'bytedance:seedance@2.5': {} } };
   // Named by its own model ID, the service starts with whatever the seller's environment maps it to.
   assert.deepEqual(setupProviderModelWarnings('runware', byId, {}), [
-    "runware's services are named by their own model IDs, so the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON, if set, maps them instead; keep it free of them",
+    "runware/bytedance:seedance@2.5 is named by its own model ID, so the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON, if set, maps it instead; keep it free of it",
   ]);
   const remapped = setupProviderModelWarnings('runware', byId, { ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ 'bytedance:seedance@2.5': 'old-model' }) });
   assert.match(remapped[0] ?? '', /runware\/bytedance:seedance@2\.5 maps to old-model, which its plugin does not serve/);
@@ -162,6 +162,19 @@ test('setupProviderModelWarnings names a provider whose Runware models the selle
   const aliased = { plugin: 'runware-video', services: { seedance: { upstreamModel: 'bytedance:seedance@2.5' }, 'klingai:kling-video@3-pro': {} } };
   assert.deepEqual(setupProviderModelWarnings('runware', aliased, { ANTSEED_SERVICE_ALIAS_MAP_JSON: '{not json' }), []);
   assert.deepEqual(setupProviderModelWarnings('fal', { plugin: 'fal-video', services: { wan: {} } }, {}), []);
+});
+
+test('setupProviderModelWarnings tells the seller to keep the environment mapping a service it answered env for', () => {
+  const entry = { plugin: 'runware-video', services: { scene: {}, 'klingai:kling-video@3-pro': {} } };
+  const env = { ANTSEED_SERVICE_ALIAS_MAP_JSON: JSON.stringify({ scene: 'bytedance:seedance@2.5' }) };
+  assert.deepEqual(setupProviderModelWarnings('runware', entry, env, ['scene']), [
+    "The seller's ANTSEED_SERVICE_ALIAS_MAP_JSON must map runware/scene to the Runware model each serves, or the seller refuses to start",
+    "runware/klingai:kling-video@3-pro is named by its own model ID, so the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON, if set, maps it instead; keep it free of it",
+  ]);
+  // Never told to keep the map free of the service it needs.
+  assert.ok(setupProviderModelWarnings('runware', entry, env, ['scene']).every((line) => !/runware\/scene[^,]* keep it free/.test(line)));
+  // This shell's map not mapping it is named too.
+  assert.match(setupProviderModelWarnings('runware', entry, {}, ['scene']).join('\n'), /runware\/scene maps to scene, which its plugin does not serve/);
 });
 
 test('setupUnitBillingAnswer requires the pricing a unit-priced plugin needs to start, and keeps it optional for others', () => {

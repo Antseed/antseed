@@ -62,9 +62,9 @@ describe('classifyRunwarePoll', () => {
   });
 
   it('ends a job only on an error that names it with a code', () => {
-    expect(classifyRunwarePoll(400, { errors: [{ code: 'taskNotFound', status: 'error', taskUUID: TASK }] }, TASK)).toEqual({ state: 'failed', reason: 'Runware no longer has this job' });
+    expect(classifyRunwarePoll(400, { errors: [{ code: 'taskNotFound', status: 'error', taskUUID: TASK }] }, TASK)).toEqual({ state: 'failed', reason: 'Runware no longer has this job', lost: true });
     expect(classifyRunwarePoll(200, { data: [], errors: [{ code: 'timeoutProvider', status: 'error', message: 'The provider timed out.', taskUUID: TASK }] }, TASK))
-      .toEqual({ state: 'failed', reason: 'The provider timed out.' });
+      .toEqual({ state: 'failed', reason: 'The provider timed out.', lost: false });
     for (const code of ['', '   ', undefined, 42]) {
       expect(classifyRunwarePoll(200, { data: [], errors: [{ code, taskUUID: TASK }] }, TASK)).toEqual({ state: 'unavailable' });
     }

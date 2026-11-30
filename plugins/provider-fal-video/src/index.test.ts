@@ -266,6 +266,8 @@ it('keeps a job open when a result too large to read has a status that says noth
 it.each([
   ['a refused key', () => Response.json({ detail: 'Invalid key' }, { status: 401 })],
   ['an edge\'s 403', () => new Response('<html>forbidden</html>', { status: 403 })],
+  ['a 403 carrying a job-failure marker', () => Response.json({ detail: [{ msg: 'Downstream service error', type: 'downstream_service_error' }] }, { status: 403 })],
+  ['a 502 carrying a job-failure marker', () => Response.json({ detail: [{ msg: 'Downstream service error', type: 'downstream_service_error' }] }, { status: 502 })],
 ])('keeps a completed job open when its result answers %s, which is about the fetch, not the job', async (_name, answer) => {
   vi.stubGlobal('fetch', vi.fn()
     .mockResolvedValueOnce(Response.json({ status: 'COMPLETED' }))

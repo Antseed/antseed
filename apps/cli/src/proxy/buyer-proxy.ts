@@ -1,4 +1,4 @@
-import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { nativeVideoRoute, REFERENCE_VIDEO_FIELDS, VIDEO_SOURCE_FIELDS, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -4973,7 +4973,7 @@ export class BuyerProxy {
       // whose model takes the audio.
       if (nativeVideo?.action === 'create') {
         const fields = extractRequestBodyFields(serializedReq.headers, serializedReq.body)
-        for (const field of ['video_url', 'reference_video_urls', 'audio_url']) {
+        for (const field of [...VIDEO_SOURCE_FIELDS, ...REFERENCE_VIDEO_FIELDS[nativeVideo.protocol]]) {
           const value = fields?.[field]
           if ((typeof value === 'string' || Array.isArray(value)) && value.length > 0
             && !routeRequiredParameters.includes(field)) routeRequiredParameters.push(field)

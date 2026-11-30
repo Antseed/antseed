@@ -93,7 +93,7 @@ const SEEDANCE_REFERENCE_NAMES = Object.values(SEEDANCE_REFERENCE_FIELDS).flat()
 const MAX_SEED = 2_147_483_647;
 
 const COMMON_PARAMETERS = [
-  'aspect_ratio', 'audio', 'bitrate_mode', 'codec', 'duration', 'end_image_url', 'generate_audio', 'image_url', 'output_format', 'prompt', 'resolution', 'start_image_url',
+  'aspect_ratio', 'audio', 'bitrate_mode', 'codec', 'duration', 'generate_audio', 'output_format', 'prompt', 'resolution', ...VIDEO_FRAME_FIELDS,
 ];
 const SEEDANCE_PARAMETERS = [...COMMON_PARAMETERS, ...SEEDANCE_REFERENCE_NAMES];
 
@@ -237,7 +237,7 @@ export interface RunwareCreate {
   audio: boolean | undefined;
   /** Kling's shots, each with its prompt and whole seconds (unset when not a whole number). */
   shots: { prompt: unknown; duration: number | undefined }[];
-  /** The create itself, for the fields sent as they are (prompts, seed, shot type). */
+  /** The create itself: the fields sent as they are (prompts, seed, shot type), and the one source the checks read. */
   input: Record<string, unknown>;
 }
 
@@ -286,9 +286,9 @@ function klingElementProblem(elements: KlingElement[], hasFrame: boolean): strin
   return videos > 1 ? 'only one element can have a video' : null;
 }
 
-function klingShotProblem(input: Record<string, unknown>, create: RunwareCreate, duration: number): string | null {
+function klingShotProblem(create: RunwareCreate, duration: number): string | null {
+  const { input, shots } = create;
   if (!present(input.multi_prompt)) return null;
-  const { shots } = create;
   if (!Array.isArray(input.multi_prompt) || shots.length === 0 || shots.length > KLING_MAX_SHOTS) return `multi_prompt must list 1 to ${KLING_MAX_SHOTS} shots`;
   if (typeof input.prompt === 'string' && input.prompt.length > 0) return 'send either prompt or multi_prompt, not both';
   if (input.shot_type === 'intelligent') return 'shot_type intelligent cannot be combined with multi_prompt';
@@ -300,8 +300,8 @@ function klingShotProblem(input: Record<string, unknown>, create: RunwareCreate,
   return total === duration ? null : `multi_prompt durations must add up to duration (${duration})`;
 }
 
-function seedanceProblem(model: RunwareVideoModel, input: Record<string, unknown>, create: RunwareCreate): string | null {
-  const { references, resolution, aspectRatio, sourceTask } = create;
+function seedanceProblem(model: RunwareVideoModel, create: RunwareCreate): string | null {
+  const { input, references, resolution, aspectRatio, sourceTask } = create;
   if (create.frameImages.length > 0 && references.images.length + references.videos.length + references.audios.length > 0) {
     return 'a start or end image cannot be combined with reference images, videos or audio';
   }
@@ -335,11 +335,12 @@ function seedanceProblem(model: RunwareVideoModel, input: Record<string, unknown
  */
 export function checkRunwareCreate(model: RunwareVideoModel, input: Record<string, unknown>): { create: RunwareCreate } | { problem: string } {
   const create = readCreate(model, input);
-  const problem = createProblem(model, input, create);
+  const problem = createProblem(model, create);
   return problem ? { problem } : { create };
 }
 
-function createProblem(model: RunwareVideoModel, input: Record<string, unknown>, create: RunwareCreate): string | null {
+function createProblem(model: RunwareVideoModel, create: RunwareCreate): string | null {
+  const { input } = create;
   // A bare source video or audio would be billed by Runware on top of the output without a price; sources go in `video_urls`.
   const notTaken = [...VIDEO_SOURCE_FIELDS, ...(model.family === 'kling' ? SEEDANCE_ONLY_INPUTS : KLING_ONLY_INPUTS)]
     .find(field => present(input[field]));
@@ -379,8 +380,8 @@ function createProblem(model: RunwareVideoModel, input: Record<string, unknown>,
   }
   // Without a size beside a start image, the video keeps the image's ratio, so a requested ratio (which billing prices) would not hold.
   if (hasFrame && aspectRatio && !model.sizeWithFrames) return 'aspect_ratio must be auto with a start image: the video keeps the image\'s ratio';
-  if (model.family === 'seedance') return seedanceProblem(model, input, create);
-  return klingElementProblem(elements, hasFrame) ?? klingShotProblem(input, create, duration)
+  if (model.family === 'seedance') return seedanceProblem(model, create);
+  return klingElementProblem(elements, hasFrame) ?? klingShotProblem(create, duration)
     ?? (isOption(input.shot_type, ['customize', 'intelligent']) ? null : 'shot_type must be customize or intelligent');
 }
 

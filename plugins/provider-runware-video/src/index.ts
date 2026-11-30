@@ -6,7 +6,7 @@ import {
   buildServiceApiProtocols,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
-  serviceAliasCollisions,
+  serviceAliasGroups,
   serviceAliasKey,
   MAX_CONCURRENCY_CONFIG_FIELD,
   isSecureUpstreamUrl,
@@ -45,6 +45,7 @@ import {
   TASK_LOOKUP_DELAY_MS,
   TASK_LOOKUP_TIMEOUT_MS,
 } from './api.js';
+import { deliveryTracker } from './deliveries.js';
 import { failedJobStore } from './failed-jobs.js';
 import { createPriceProblem, createPricing, type CreatePricing } from './pricing.js';
 import { checkRunwareCreate, PROTOCOL, RUNWARE_VIDEO_MODELS, runwareTask, supportedParameters, type RunwareCreate, type RunwareVideoModel } from './translate.js';
@@ -60,11 +61,6 @@ const NOT_CONNECTED_CODES = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', '
 
 /** A create this large spends most of its time uploading. */
 const LARGE_CREATE_BYTES = 1024 * 1024;
-/**
- * The seller charges a delivered video after its retrieve returns. A job stays open this long after its video was
- * sent, so a retry past the deadline can't close the payment channel while that charge runs.
- */
-const DELIVERY_SETTLE_MS = 60_000;
 
 /** A service this provider serves: its Runware model (AIR), how to talk to it, and its pricing as the create checks read it. */
 interface ServiceTarget {
@@ -106,8 +102,8 @@ const plugin: AntseedProviderPlugin = {
     const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     // The alias map is keyed case-blind, so two services that differ only by case would share one model and lose the other.
-    const [collision] = serviceAliasCollisions(services);
-    if (collision) throw new Error(`Services ${collision[0]} and ${collision[1]} differ only by case: their Runware models would come from one alias entry`);
+    const [twins] = serviceAliasGroups(services);
+    if (twins) throw new Error(`Services ${twins.join(', ')} differ only by case: their Runware models would come from one alias entry`);
     const upstreams = services.map(service => {
       const air = aliases?.[serviceAliasKey(service)] ?? service;
       const model = Object.hasOwn(RUNWARE_VIDEO_MODELS, air) ? RUNWARE_VIDEO_MODELS[air] : undefined;
@@ -257,32 +253,7 @@ const plugin: AntseedProviderPlugin = {
     };
 
     const streamUpstream = createVideoResponseStreamer(maxDownloads);
-    /** Task UUID → retrieves of it past the deadline check and not yet done: polling, or streaming its video. */
-    const deliveries = new Map<string, number>();
-    /** One retrieve's hold on its job: whether other retrieves are delivering it, and the release once this one is done. */
-    const deliveryHold = () => {
-      let claimed: string | undefined;
-      return {
-        othersDelivering: (taskUUID: string) => (deliveries.get(taskUUID) ?? 0) > (claimed === taskUUID ? 1 : 0),
-        claim: (taskUUID: string) => {
-          claimed = taskUUID;
-          deliveries.set(taskUUID, (deliveries.get(taskUUID) ?? 0) + 1);
-        },
-        // Only a video sent in full is charged, after its retrieve returns, so its job stays held while that charge settles;
-        // a busy, refused or cut-off download lets go at once.
-        release: (delivered: boolean) => {
-          const taskUUID = claimed;
-          if (!taskUUID) return;
-          const drop = () => {
-            const left = (deliveries.get(taskUUID) ?? 1) - 1;
-            if (left > 0) deliveries.set(taskUUID, left);
-            else deliveries.delete(taskUUID);
-          };
-          if (delivered) setTimeout(drop, DELIVERY_SETTLE_MS).unref?.();
-          else drop();
-        },
-      };
-    };
+    const deliveries = deliveryTracker();
     const failedJobs = failedJobStore(dataDir);
     /**
      * Ends a job Runware reports failed, with Runware's `reason` for the buyer: FAILED, which lets the seller release the
@@ -351,7 +322,7 @@ const plugin: AntseedProviderPlugin = {
         if (!retrieve || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or request_id');
         const { service } = retrieve;
         const job = parseJobRequestId(videoRoute.resourceId);
-        const hold = deliveryHold();
+        const hold = deliveries.hold();
         let delivered = false;
         try {
           const response = await retrieveVideo(request, callbacks, streamUpstream, 'Runware', async (signal) => {
@@ -370,9 +341,10 @@ const plugin: AntseedProviderPlugin = {
               if (hold.othersDelivering(taskUUID)) return json(request, 200, { status: 'IN_PROGRESS' });
               const reason = `The job is past its ${JOB_DEADLINE_MS / 60_000}-minute deadline`;
               // Saved where it can be, so a seller clock set back afterwards can't put the job before its deadline again
-              // once FAILED closed its channel. The deadline follows from the request ID itself, so it ends the job even
-              // when nothing can be saved: a broken data directory must not hold every channel open.
-              failedJobs.record(taskUUID, { acceptedAt, reason });
+              // once FAILED closed its channel; kept in memory where it can't. The deadline follows from the request ID
+              // itself, so it ends the job even when nothing can be saved: a broken data directory must not hold every
+              // channel open.
+              failedJobs.record(taskUUID, { acceptedAt, reason }, { keepUnsaved: true });
               console.warn(`[runware-video] ${service} job ${taskUUID}: ${reason}`);
               return json(request, 200, { status: 'FAILED', error: reason });
             }
@@ -390,9 +362,10 @@ const plugin: AntseedProviderPlugin = {
             const poll = classifyRunwarePoll(response.status, await readJson(response), taskUUID);
             if (poll.state === 'unavailable') return unavailable();
             if (poll.state === 'failed') {
-              // Only the account that took the job can say it failed: another, after the seller switched providers or keys,
-              // may just not know the task, which stays open (its deadline still ends it).
-              if (job.accountTag !== account) return unavailable();
+              // A task Runware doesn't know is lost only to the account that took it: another, after the seller switched
+              // providers, may just not know it, so the job stays open (its deadline still ends it). A failure Runware reports
+              // for the task is final under any key that can see it, the same account's new one included.
+              if (poll.lost && job.accountTag !== account) return unavailable();
               return endJob(request, { service, taskUUID, acceptedAt, reason: poll.reason, othersDelivering: hold.othersDelivering(taskUUID) });
             }
             if (poll.state === 'queued') return json(request, 200, { status: 'IN_QUEUE' });

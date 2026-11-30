@@ -99,56 +99,52 @@ export function registerConfigCommand(program: Command): void {
       try {
         const globalOpts = getGlobalOptions(program);
         const config = await loadConfig(globalOpts.config);
-        const providers = config.seller.providers;
-        const before = structuredClone(providers);
-        const providerCfg = providers[providerName];
+        const providerCfg = config.seller.providers[providerName];
         if (!providerCfg) {
           console.error(chalk.red(`Provider "${providerName}" not found. Add it first with antseed config seller add-provider ${providerName} --plugin <plugin>.`));
           process.exitCode = 1;
           return;
         }
-        if (options.baseUrl) {
-          providerCfg.baseUrl = options.baseUrl as string;
-        }
-        const service = providerCfg.services[serviceId] ?? {};
-        if (options.upstream) {
-          service.upstreamModel = options.upstream as string;
-        } else if (!service.upstreamModel) {
-          service.upstreamModel = serviceId;
-        }
-        if (options.veniceEditModel) {
-          service.imageEditModel = options.veniceEditModel as string;
-        }
-        const hasInput = typeof options.input === 'number';
-        const hasOutput = typeof options.output === 'number';
-        const hasCached = typeof options.cached === 'number';
-        if (hasInput || hasOutput || hasCached) {
-          const existing = service.pricing ?? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
-          service.pricing = {
-            inputUsdPerMillion: hasInput ? (options.input as number) : existing.inputUsdPerMillion,
-            outputUsdPerMillion: hasOutput ? (options.output as number) : existing.outputUsdPerMillion,
-            ...(hasCached ? { cachedInputUsdPerMillion: options.cached as number } : (existing.cachedInputUsdPerMillion != null ? { cachedInputUsdPerMillion: existing.cachedInputUsdPerMillion } : {})),
-          };
-        }
-        if (typeof options.categories === 'string' && options.categories.trim().length > 0) {
-          service.categories = options.categories
-            .split(',')
-            .map((t: string) => t.trim().toLowerCase())
-            .filter((t: string) => t.length > 0);
-        }
-        if (typeof options.capabilities === 'string') {
-          service.capabilities = parseServiceCapabilitiesInput(options.capabilities, '--capabilities');
-        }
-        if (typeof options.unitBillingModels === 'string') {
-          service.unitBillingModels = parseServiceUnitBillingModelsInput(options.unitBillingModels, '--unit-billing-models');
-        }
-        providerCfg.services[serviceId] = service;
-        providers[providerName] = providerCfg;
-        assertValidConfig(config);
-        const pricingWarnings = assertNoNewSellerServiceProblems(before, providers);
-        await saveConfig(globalOpts.config, config);
+        const warnings = await saveSellerProvidersEdit(globalOpts.config, config, () => {
+          if (options.baseUrl) {
+            providerCfg.baseUrl = options.baseUrl as string;
+          }
+          const service = providerCfg.services[serviceId] ?? {};
+          if (options.upstream) {
+            service.upstreamModel = options.upstream as string;
+          } else if (!service.upstreamModel) {
+            service.upstreamModel = serviceId;
+          }
+          if (options.veniceEditModel) {
+            service.imageEditModel = options.veniceEditModel as string;
+          }
+          const hasInput = typeof options.input === 'number';
+          const hasOutput = typeof options.output === 'number';
+          const hasCached = typeof options.cached === 'number';
+          if (hasInput || hasOutput || hasCached) {
+            const existing = service.pricing ?? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+            service.pricing = {
+              inputUsdPerMillion: hasInput ? (options.input as number) : existing.inputUsdPerMillion,
+              outputUsdPerMillion: hasOutput ? (options.output as number) : existing.outputUsdPerMillion,
+              ...(hasCached ? { cachedInputUsdPerMillion: options.cached as number } : (existing.cachedInputUsdPerMillion != null ? { cachedInputUsdPerMillion: existing.cachedInputUsdPerMillion } : {})),
+            };
+          }
+          if (typeof options.categories === 'string' && options.categories.trim().length > 0) {
+            service.categories = options.categories
+              .split(',')
+              .map((t: string) => t.trim().toLowerCase())
+              .filter((t: string) => t.length > 0);
+          }
+          if (typeof options.capabilities === 'string') {
+            service.capabilities = parseServiceCapabilitiesInput(options.capabilities, '--capabilities');
+          }
+          if (typeof options.unitBillingModels === 'string') {
+            service.unitBillingModels = parseServiceUnitBillingModelsInput(options.unitBillingModels, '--unit-billing-models');
+          }
+          providerCfg.services[serviceId] = service;
+        });
         console.log(chalk.green(`Added service ${providerName}/${serviceId}`));
-        for (const warning of pricingWarnings) console.warn(chalk.yellow(warning));
+        for (const warning of warnings) console.warn(chalk.yellow(warning));
       } catch (err) {
         console.error(chalk.red(`Error: ${(err as Error).message}`));
         process.exitCode = 1;
@@ -167,12 +163,8 @@ export function registerConfigCommand(program: Command): void {
           console.log(chalk.yellow(`No service ${providerName}/${serviceId} found`));
           return;
         }
-        const before = structuredClone(config.seller.providers);
-        delete providerCfg.services[serviceId];
-        assertValidConfig(config);
         // The services left may lose the model alias or the unit prices the removed one supplied for their provider.
-        const warnings = assertNoNewSellerServiceProblems(before, config.seller.providers);
-        await saveConfig(globalOpts.config, config);
+        const warnings = await saveSellerProvidersEdit(globalOpts.config, config, (providers) => removeSellerService(providers, providerName, serviceId));
         console.log(chalk.green(`Removed service ${providerName}/${serviceId}`));
         for (const warning of warnings) console.warn(chalk.yellow(warning));
       } catch (err) {
@@ -231,13 +223,9 @@ export function registerConfigCommand(program: Command): void {
           };
         }
 
-        const before = structuredClone(config.seller.providers);
-        config.seller.providers[name] = providerEntry;
-        assertValidConfig(config);
-        const pricingWarnings = assertNoNewSellerServiceProblems(before, config.seller.providers);
-        await saveConfig(globalOpts.config, config);
+        const warnings = await saveSellerProvidersEdit(globalOpts.config, config, (providers) => { providers[name] = providerEntry; });
         console.log(chalk.green(`Added provider "${name}" (plugin: ${pluginName})`));
-        for (const warning of pricingWarnings) console.warn(chalk.yellow(warning));
+        for (const warning of warnings) console.warn(chalk.yellow(warning));
         const unitProtocol = requiredUnitBillingProtocol(pluginName);
         const knownModels = knownUpstreamModels(pluginName);
         const upstream = knownModels ? ` --upstream <${knownModels.join(' | ')}>` : '';
@@ -589,6 +577,31 @@ async function setRoleScopedValue(
     console.error(chalk.red(`Error: ${(err as Error).message}`));
     process.exitCode = 1;
   }
+}
+
+/**
+ * Applies `edit` to the config's seller providers, refuses it as `assertNoNewSellerServiceProblems` does (an invalid config
+ * too), and saves it. Returns the warnings about the edit, to print after reporting it.
+ */
+async function saveSellerProvidersEdit(configPath: string, config: AntseedConfig, edit: (providers: AntseedConfig['seller']['providers']) => void): Promise<string[]> {
+  const before = structuredClone(config.seller.providers);
+  edit(config.seller.providers);
+  assertValidConfig(config);
+  const warnings = assertNoNewSellerServiceProblems(before, config.seller.providers);
+  await saveConfig(configPath, config);
+  return warnings;
+}
+
+/**
+ * Removes a provider's service, unless it is the last one: the seller does not start a provider saved without services,
+ * and with it goes every other provider.
+ */
+export function removeSellerService(providers: AntseedConfig['seller']['providers'], providerName: string, serviceId: string): void {
+  const services = providers[providerName]?.services ?? {};
+  if (Object.keys(services).length === 1 && Object.hasOwn(services, serviceId)) {
+    throw new Error(`${serviceId} is the last service of ${providerName}, and the seller does not start with a provider that has none. Remove the provider (antseed config seller remove-provider ${providerName}), or turn the service off (antseed config seller set providers.${providerName}.services.${serviceId}.enabled false)`);
+  }
+  delete services[serviceId];
 }
 
 /** Saves one validated config value (only this key changes in the file) and reports it, with any warnings about it. */

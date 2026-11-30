@@ -96,7 +96,7 @@ export function isUnavailablePollStatus(status: number): boolean {
 /** Where a job stands by one `getResponse` answer. `unavailable` (temporary, account or unreadable) leaves it open. */
 export type RunwarePoll =
   | { state: 'unavailable' }
-  | { state: 'failed'; reason: string }
+  | { state: 'failed'; reason: string; lost: boolean }
   | { state: 'queued' }
   | { state: 'processing' }
   | { state: 'succeeded'; videoURL?: string };
@@ -116,8 +116,9 @@ export function classifyRunwarePoll(status: number, body: Record<string, unknown
   // A failed task is an error that names it with `status: "error"` and a code (Runware's documented failure).
   const failure = errors.find(entry => entry.taskUUID === taskUUID && entry.status === 'error' && typeof entry.code === 'string' && entry.code.trim() !== '');
   if (failure) {
-    const reason = /not.?found/i.test(failure.code as string) ? 'Runware no longer has this job' : runwareErrorReason(failure) ?? 'Runware reports the job failed';
-    return { state: 'failed', reason };
+    // A task Runware doesn't know may be one another account took; one it reports failed, its own.
+    const lost = /not.?found/i.test(failure.code as string);
+    return { state: 'failed', reason: lost ? 'Runware no longer has this job' : runwareErrorReason(failure) ?? 'Runware reports the job failed', lost };
   }
   // Any other error, or an answer that is not a list of entries, is unreadable.
   const rawData = body?.data;

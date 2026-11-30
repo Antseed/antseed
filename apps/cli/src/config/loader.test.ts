@@ -1634,6 +1634,22 @@ test('a padded upstream model that names the service itself is no alias, as the 
   }
 });
 
+test('an edit that takes a service out of an existing case-collision group adds nothing, and one that grows it is refused', async () => {
+  const { assertNoNewSellerServiceProblems } = await import('./validation.js');
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const service = () => ({ upstreamModel: 'bytedance:seedance@2.5', unitBillingModels: { 'fal-video': perSecond } });
+  const providers: Record<string, SellerProviderConfig> = { runware: { plugin: 'runware-video', services: { demo: service(), Demo: service(), DEMO: service() } } };
+  const removed = structuredClone(providers);
+  delete removed.runware!.services.Demo;
+  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, removed));
+  const disabled = structuredClone(providers);
+  disabled.runware!.services.Demo!.enabled = false;
+  assert.doesNotThrow(() => assertNoNewSellerServiceProblems(providers, disabled));
+  const grown = structuredClone(providers);
+  grown.runware!.services.dEmo = service();
+  assert.throws(() => assertNoNewSellerServiceProblems(providers, grown), /runware\/demo, runware\/Demo, runware\/DEMO and runware\/dEmo differ only by case/);
+});
+
 test('an edit is refused when it adds a service ID the plugin would trim to another', async () => {
   const { assertNoNewSellerServiceProblems } = await import('./validation.js');
   const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };

@@ -24,9 +24,11 @@ export interface FailedJobStore {
   lookup(taskUUID: string): FailedJob | undefined | 'unreadable';
   /**
    * Records a failure. A failure only counts once it is saved: forgotten after a restart, it would let a later retrieve
-   * deliver the video after FAILED closed its channel. False when it could not be saved, and then nothing is kept.
+   * deliver the video after FAILED closed its channel. False when it could not be saved, and then nothing is kept, unless
+   * `keepUnsaved` (a failure reported either way): then this provider remembers it, and saves it with the next failure
+   * it can save.
    */
-  record(taskUUID: string, job: FailedJob): boolean;
+  record(taskUUID: string, job: FailedJob, options?: { keepUnsaved?: boolean }): boolean;
 }
 
 export function failedJobStore(dataDir: string | undefined): FailedJobStore {
@@ -59,18 +61,29 @@ export function failedJobStore(dataDir: string | undefined): FailedJobStore {
     }
   };
   let jobs = load();
+  /** Failures reported though they could not be saved, until a save takes them. */
+  const unsaved = new Map<string, FailedJob>();
   return {
     lookup(taskUUID) {
+      const remembered = unsaved.get(taskUUID);
+      if (remembered) return remembered;
       jobs ??= load();
       return jobs ? jobs.get(taskUUID) : 'unreadable';
     },
-    record(taskUUID, job) {
+    record(taskUUID, job, options) {
+      for (const [id, saved] of unsaved) if (expired(saved)) unsaved.delete(id);
       jobs ??= load();
-      if (!jobs) return false;
-      for (const [id, saved] of jobs) if (expired(saved)) jobs.delete(id);
-      jobs.set(taskUUID, job);
-      if (save(jobs)) return true;
-      jobs.delete(taskUUID);
+      if (jobs) {
+        for (const [id, saved] of jobs) if (expired(saved)) jobs.delete(id);
+        const added = new Map([...unsaved, [taskUUID, job]]);
+        for (const [id, failed] of added) jobs.set(id, failed);
+        if (save(jobs)) {
+          unsaved.clear();
+          return true;
+        }
+        for (const id of added.keys()) jobs.delete(id);
+      }
+      if (options?.keepUnsaved) unsaved.set(taskUUID, job);
       return false;
     },
   };

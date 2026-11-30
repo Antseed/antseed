@@ -15,7 +15,7 @@ import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
 import { knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, videoProviderName } from '../plugins/registry.js';
-import { isSecureVideoBaseUrl, normalizeServiceModelMap, parseServiceAliasMap, serviceAliasCollisions, serviceAliasKey, parseServiceUnitBillingModelsJson, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
+import { isSecureVideoBaseUrl, normalizeServiceModelMap, parseServiceAliasMap, serviceAliasGroups, serviceAliasKey, parseServiceUnitBillingModelsJson, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
 
 const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
@@ -192,13 +192,19 @@ function startingAliasMap(enabled: Record<string, SellerServiceConfig>, env: Nod
 /**
  * Something `seller start` would refuse in a config. `unserved-model`: a service mapped to a model its plugin doesn't
  * serve, which the seller's own alias map may decide; `shared-video`: a video service several providers of one plugin
- * offer (`offer` names it and them), refused only when more than one starts (`--provider` may start one); `other`:
- * anything else.
+ * offer, refused only when more than one starts (`--provider` may start one); `other`: anything else. `group` names a
+ * problem shared by several members (the providers of a shared offer, a provider's services that differ only by case),
+ * so an edit that only takes members out of it adds nothing.
  */
 export interface SellerStartProblem {
   kind: 'unserved-model' | 'shared-video' | 'other';
   text: string;
-  offer?: { key: string; providers: readonly string[] };
+  group?: { key: string; members: readonly string[] };
+}
+
+/** `a`, `a and b`, or `a, b and c`. */
+function listed(items: readonly string[]): string {
+  return items.length < 3 ? items.join(' and ') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`;
 }
 
 /**
@@ -241,12 +247,10 @@ export function sellerStartProblems(providers: Record<string, SellerProviderConf
   }
   for (const [key, { service, videoName, providers: offering }] of videoOffers) {
     if (offering.length < 2) continue;
-    const named = offering.map((provider) => `${provider}/${service}`);
-    const list = named.length === 2 ? named.join(' and ') : `${named.slice(0, -1).join(', ')} and ${named.at(-1)}`;
     problems.push({
       kind: 'shared-video',
-      offer: { key, providers: offering },
-      text: `${list} ${named.length === 2 ? 'both' : 'all'} offer the video service ${service} through ${videoName}, and the seller refuses to start more than one of them, since a video job stays with the upstream that took it; start one of them (--provider) or offer it from one`,
+      group: { key: `offer\u0000${key}`, members: offering },
+      text: `${listed(offering.map((provider) => `${provider}/${service}`))} ${offering.length === 2 ? 'both' : 'all'} offer the video service ${service} through ${videoName}, and the seller refuses to start more than one of them, since a video job stays with the upstream that took it; start one of them (--provider) or offer it from one`,
     });
   }
   return problems;
@@ -265,8 +269,12 @@ export function videoOfferedBy(providers: Record<string, SellerProviderConfig>, 
 function upstreamModelProblems(provider: string, enabled: Record<string, SellerServiceConfig>, known: readonly string[], env: NodeJS.ProcessEnv | null): SellerStartProblem[] {
   const problems: SellerStartProblem[] = [];
   // The alias map is keyed case-blind: two such services would share one model, and the plugin refuses them.
-  for (const [twin, service] of serviceAliasCollisions(Object.keys(enabled))) {
-    problems.push({ kind: 'other', text: `${provider}/${twin} and ${provider}/${service} differ only by case, so they would share one model alias and the seller refuses to start; rename one` });
+  for (const twins of serviceAliasGroups(Object.keys(enabled))) {
+    problems.push({
+      kind: 'other',
+      group: { key: `case\u0000${provider}\u0000${serviceAliasKey(twins[0]!)}`, members: twins },
+      text: `${listed(twins.map((service) => `${provider}/${service}`))} differ only by case, so they would share one model alias and the seller refuses to start; rename ${twins.length === 2 ? 'one' : 'all but one'}`,
+    });
   }
   const aliases = startingAliasMap(enabled, env);
   if (aliases === 'unknown') return problems;
@@ -285,8 +293,8 @@ function upstreamModelProblems(provider: string, enabled: Record<string, SellerS
 }
 
 /**
- * The problems `sellerStartProblems` finds after a seller config edit that it did not find before. A shared video offer
- * counts only when the edit adds a provider to it: one that only takes providers out of it adds nothing.
+ * The problems `sellerStartProblems` finds after a seller config edit that it did not find before. A problem shared by a
+ * group counts only when the edit adds a member to the group: one that only takes members out of it adds nothing.
  */
 export function startProblemsAdded(
   before: Record<string, SellerProviderConfig>,
@@ -294,11 +302,13 @@ export function startProblemsAdded(
   env: NodeJS.ProcessEnv | null,
 ): SellerStartProblem[] {
   const earlier = sellerStartProblems(before, env);
-  const offeredBefore = new Map(earlier.flatMap((problem) => problem.offer ? [[problem.offer.key, problem.offer.providers] as const] : []));
+  const membersBefore = new Map(earlier.flatMap((problem) => problem.group ? [[problem.group.key, new Set(problem.group.members)] as const] : []));
   const texts = new Set(earlier.map((problem) => problem.text));
-  return sellerStartProblems(after, env).filter((problem) => problem.offer
-    ? problem.offer.providers.some((provider) => !offeredBefore.get(problem.offer!.key)?.includes(provider))
-    : !texts.has(problem.text));
+  return sellerStartProblems(after, env).filter((problem) => {
+    if (!problem.group) return !texts.has(problem.text);
+    const before = membersBefore.get(problem.group.key);
+    return !before || problem.group.members.some((member) => !before.has(member));
+  });
 }
 
 /**

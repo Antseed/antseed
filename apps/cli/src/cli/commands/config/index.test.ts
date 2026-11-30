@@ -5,6 +5,7 @@ import { resolvePluginPackage } from '../../../plugins/registry.js';
 import {
   isDynamicKey,
   redactConfig,
+  removeSellerService,
   resolveConfigKeyPath,
   setConfigValue,
   setValidatedConfigValue,
@@ -181,4 +182,16 @@ test('config seller set refuses a cached-input price above the input price, but 
   await patchValidatedConfig(path, (raw) => setValidatedConfigValue(raw, 'seller.providers.inference.services.kimi-k2.pricing.cachedInputUsdPerMillion', '0.01'));
   const services = JSON.parse(readFileSync(path, 'utf-8')).seller.providers.inference.services;
   assert.equal(services['kimi-k2'].pricing.cachedInputUsdPerMillion, 0.01);
+});
+
+test('remove-service refuses a provider\'s last service, which would leave the seller unable to start any provider', () => {
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const providers = {
+    runware: { plugin: 'runware-video', services: { seedance: { upstreamModel: 'bytedance:seedance@2.5', unitBillingModels: { 'fal-video': perSecond } } } },
+    openai: { plugin: 'openai', services: { chat: {}, embed: {} } },
+  };
+  assert.throws(() => removeSellerService(providers, 'runware', 'seedance'), /seedance is the last service of runware[^]*remove-provider runware[^]*providers\.runware\.services\.seedance\.enabled false/);
+  assert.deepEqual(Object.keys(providers.runware.services), ['seedance']);
+  removeSellerService(providers, 'openai', 'embed');
+  assert.deepEqual(Object.keys(providers.openai.services), ['chat']);
 });

@@ -47,16 +47,15 @@ export function serviceAliasKey(service: string): string {
 }
 
 /**
- * The pairs of services (an earlier one, then a later one) that share one alias map key: they differ only by case or
- * surrounding spaces, so an alias map gives both one model.
+ * The groups of services that share one alias map key, in order: they differ only by case or surrounding spaces, so an
+ * alias map gives each group one model.
  */
-export function serviceAliasCollisions(services: readonly string[]): Array<[string, string]> {
-  const byKey = new Map<string, string>();
-  const collisions: Array<[string, string]> = [];
+export function serviceAliasGroups(services: readonly string[]): string[][] {
+  const byKey = new Map<string, string[]>();
   for (const service of services) {
-    const earlier = byKey.get(serviceAliasKey(service));
-    if (earlier !== undefined) collisions.push([earlier, service]);
-    byKey.set(serviceAliasKey(service), service);
+    const group = byKey.get(serviceAliasKey(service)) ?? [];
+    group.push(service);
+    byKey.set(serviceAliasKey(service), group);
   }
-  return collisions;
+  return [...byKey.values()].filter(group => group.length > 1);
 }

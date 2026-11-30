@@ -11,7 +11,7 @@ import { assertValidConfig, inlineServiceAliases, sellerStartProblems, videoOffe
 import { TRUSTED_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, videoProviderName } from '../../../plugins/registry.js';
 import { installPlugin } from '../../../plugins/manager.js';
 import type { AntseedConfig, SellerProviderConfig, SellerServiceConfig } from '../../../config/types.js';
-import { isImageModelId, isSecureVideoBaseUrl } from '@antseed/provider-core';
+import { isImageModelId, isSecureVideoBaseUrl, serviceAliasKey } from '@antseed/provider-core';
 import { parseServiceUnitBillingModelsInput } from '../../../config/service-metadata.js';
 import { askUntil, promptServiceCapabilities, type ServiceKind } from './capability-prompts.js';
 import { createIdentityClient, createStakingClient, normalizeHttpRpcUrl } from '../../payment-utils.js';
@@ -64,7 +64,7 @@ export function setupCachedPriceProblem(cached: number, input: number): string |
 export function setupServiceIdProblem(pluginName: string, serviceId: string, earlier: readonly string[]): string | null {
   if (serviceId.length > MAX_SERVICE_NAME_LENGTH) return `A service ID is at most ${MAX_SERVICE_NAME_LENGTH} characters, the most a seller announces.`;
   if (serviceId.includes(',')) return 'A service ID can\'t contain a comma: the seller passes its plugin the service IDs as a comma-separated list.';
-  const twin = knownUpstreamModels(pluginName) && earlier.find((id) => id !== serviceId && id.toLowerCase() === serviceId.toLowerCase());
+  const twin = knownUpstreamModels(pluginName) && earlier.find((id) => id !== serviceId && serviceAliasKey(id) === serviceAliasKey(serviceId));
   return twin ? `${serviceId} differs from ${twin}, added already, only by case; the two would share one model alias.` : null;
 }
 
@@ -124,13 +124,21 @@ const MIXED_ALIASES = 'A provider\'s models are mapped all here or all in the se
 /**
  * Warnings for a provider the wizard is about to save whose plugin serves only the models it knows. When no service names
  * another upstream model, the plugin starts with the seller's own `ANTSEED_SERVICE_ALIAS_MAP_JSON`, which may map the
- * services elsewhere: this shell's map is checked, and the dependence is named.
+ * services elsewhere: this shell's map is checked, and the dependence is named. `fromEnv`: the services whose model the
+ * seller chose to leave to that map (answered `env`), which it must keep mapping; the others are named by their own model
+ * IDs, which it must leave alone.
  */
-export function setupProviderModelWarnings(providerName: string, entry: SellerProviderConfig, env: NodeJS.ProcessEnv): string[] {
+export function setupProviderModelWarnings(providerName: string, entry: SellerProviderConfig, env: NodeJS.ProcessEnv, fromEnv: readonly string[] = []): string[] {
   if (!knownUpstreamModels(entry.plugin?.trim() ?? '')) return [];
   const warnings = sellerStartProblems({ [providerName]: entry }, env).map((problem) => problem.text);
-  if (Object.keys(entry.services ?? {}).length > 0 && Object.keys(inlineServiceAliases(entry.services)).length === 0) {
-    warnings.push(`${providerName}'s services are named by their own model IDs, so the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON, if set, maps them instead; keep it free of them`);
+  if (Object.keys(inlineServiceAliases(entry.services)).length > 0) return warnings;
+  const mapped = Object.keys(entry.services ?? {}).filter((service) => fromEnv.includes(service));
+  const native = Object.keys(entry.services ?? {}).filter((service) => !fromEnv.includes(service));
+  if (mapped.length > 0) {
+    warnings.push(`The seller's ANTSEED_SERVICE_ALIAS_MAP_JSON must map ${mapped.map((service) => `${providerName}/${service}`).join(', ')} to the Runware model each serves, or the seller refuses to start`);
+  }
+  if (native.length > 0) {
+    warnings.push(`${native.map((service) => `${providerName}/${service}`).join(', ')} ${native.length === 1 ? 'is' : 'are'} named by ${native.length === 1 ? 'its' : 'their'} own model ID, so the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON, if set, maps ${native.length === 1 ? 'it' : 'them'} instead; keep it free of ${native.length === 1 ? 'it' : 'them'}`);
   }
   return warnings;
 }
@@ -352,6 +360,8 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
         const otherProviders = Object.fromEntries(Object.entries(config.seller.providers).filter(([name]) => name !== providerName));
         let pricingSource: 'env' | 'inline' | undefined;
         let aliasSource: 'env' | 'inline' | undefined;
+        /** The services whose model the seller's environment alias map is to supply. */
+        const mappedByEnv: string[] = [];
         let addMore = true;
         while (addMore) {
           const serviceIdInput = await rl.question('Service ID (e.g., claude-sonnet-4-6, gpt-4o): ');
@@ -373,8 +383,12 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
             const parsed = setupUpstreamModelAnswer(pluginName, serviceId, answer, aliasSource);
             return 'problem' in parsed ? parsed : { value: parsed };
           });
-          if (upstream.fromEnv) aliasSource = 'env';
-          else if (upstream.upstreamModel) aliasSource = 'inline';
+          if (upstream.fromEnv) {
+            aliasSource = 'env';
+            mappedByEnv.push(serviceId);
+          } else if (upstream.upstreamModel) {
+            aliasSource = 'inline';
+          }
           const svcInput = await askPrice(rl, 'Input price (USD/1M, or enter for provider default): ');
           const svcOutput = await askPrice(rl, 'Output price (USD/1M, or enter for provider default): ');
           // A model with its own prices doesn't take the provider's cached-input price, so ask for its own.
@@ -438,7 +452,7 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
         });
 
         config.seller.providers[providerName] = providerEntry;
-        for (const warning of setupProviderModelWarnings(providerName, providerEntry, process.env)) console.log(chalk.yellow(`  ${warning}`));
+        for (const warning of setupProviderModelWarnings(providerName, providerEntry, process.env, mappedByEnv)) console.log(chalk.yellow(`  ${warning}`));
 
         // Optional verifier SDK — advertised in metadata so buyers can attest this node.
         const verifiers = TRUSTED_PLUGINS.filter((plugin) => plugin.type === 'verifier');

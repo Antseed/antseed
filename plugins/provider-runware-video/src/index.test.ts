@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -536,6 +536,34 @@ describe('retrieve', () => {
       : new Response(Buffer.from('mp4-bytes'), { status: 200, headers: { 'content-type': 'video/mp4' } })));
     expect((await stream(other)).headers['content-type']).not.toBe('application/json');
     rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('ends a job on a failure Runware reports for it under a new key of the same account', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async () => runware({ data: [], errors: [{ code: 'contentModerated', status: 'error', message: 'Content moderated', taskUUID: TASK }] }, 400)));
+    expect(parse((await stream(provider({ RUNWARE_VIDEO_API_KEY: 'rotated-key' }))).body)).toEqual({ status: 'FAILED', error: 'Content moderated' });
+  });
+
+  it.runIf(process.platform !== 'win32' && process.getuid?.() !== 0)('remembers a deadline failure it could not save, so a seller clock set back can\'t reopen the job', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dataDir = mkdtempSync(join(tmpdir(), 'runware-video-'));
+    writeFileSync(join(dataDir, 'runware-video-failed-jobs.json'), '{}');
+    // The record reads but can't be written.
+    chmodSync(dataDir, 0o500);
+    try {
+      const fetchMock = vi.fn(async () => runware({ data: [{ taskType: 'videoInference', taskUUID: TASK, status: 'success', videoURL: 'https://vm.runware.ai/v.mp4' }] }));
+      vi.stubGlobal('fetch', fetchMock);
+      const late = retrieve(JOB_DEADLINE_MS + 1);
+      const p = provider({ ANTSEED_DATA_DIR: dataDir });
+      expect(parse((await stream(p, late)).body)).toMatchObject({ status: 'FAILED' });
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(Date.now() - 10 * 60_000);
+      expect(parse((await stream(p, late)).body)).toMatchObject({ status: 'FAILED', error: expect.stringContaining('deadline') });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      chmodSync(dataDir, 0o700);
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it.each([401, 429, 503])('answers a poll Runware answers %i without waiting for its body, which may never come', async (status) => {

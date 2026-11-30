@@ -51,6 +51,19 @@ describe('failedJobStore', () => {
     expect(store.lookup(A)).toMatchObject({ reason: 'refused' });
   });
 
+  it('remembers a failure it must report though it can\'t save it, and saves it with the next one it can', () => {
+    writeFileSync(join(dir, FAILED_JOBS_FILE), '{not json');
+    const store = failedJobStore(dir);
+    expect(store.record(A, { acceptedAt: Date.now(), reason: 'deadline' }, { keepUnsaved: true })).toBe(false);
+    expect(store.lookup(A)).toMatchObject({ reason: 'deadline' });
+    // Without keepUnsaved, nothing is kept.
+    expect(store.record(B, { acceptedAt: Date.now(), reason: 'refused' })).toBe(false);
+    expect(store.lookup(B)).toBe('unreadable');
+    writeFileSync(join(dir, FAILED_JOBS_FILE), '{}');
+    expect(store.record(B, { acceptedAt: Date.now(), reason: 'refused' })).toBe(true);
+    expect(Object.keys(saved()).sort()).toEqual([A, B].sort());
+  });
+
   it('keeps failures in memory without a data directory', () => {
     const store = failedJobStore(undefined);
     expect(store.record(A, { acceptedAt: Date.now(), reason: 'refused' })).toBe(true);
