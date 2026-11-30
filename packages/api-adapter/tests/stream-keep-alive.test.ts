@@ -101,3 +101,14 @@ describe('a keep-alive in a translated Chat Completions stream', () => {
     expect(keepAlive(adapter)).toBeNull();
   });
 });
+
+describe('a chat seller that opens with only the assistant role, then pauses', () => {
+  for (const to of ['openai-responses', 'anthropic-messages'] as ServiceApiProtocol[]) {
+    it(`starts the ${to} stream at once, so the pause gets keep-alives`, () => {
+      const adapter = adapterFor(to);
+      const opened = feed(adapter, frame({ role: 'assistant', content: '' }));
+      expect(events(opened).map((e) => e.event)[0]).toBe(to === 'openai-responses' ? 'response.created' : 'message_start');
+      expect(keepAlive(adapter)).not.toBeNull();
+    });
+  }
+});

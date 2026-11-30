@@ -812,6 +812,8 @@ export interface ChatStreamFinishInfo {
 }
 
 export interface ChatStreamCallbacks {
+  /** A frame of the answer arrived (one with a choice), even one with nothing in it yet, such as the opening role. */
+  onChoice?(): void;
   onText(delta: string): void;
   onReasoning?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
@@ -898,6 +900,7 @@ export function createChatStreamParser(
         const choices = Array.isArray(p.choices) ? p.choices : [];
         const firstChoice = choices[0] && typeof choices[0] === 'object'
           ? choices[0] as Record<string, unknown> : null;
+        if (firstChoice) callbacks.onChoice?.();
         const delta = firstChoice?.delta && typeof firstChoice.delta === 'object'
           ? firstChoice.delta as Record<string, unknown> : null;
 
