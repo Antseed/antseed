@@ -14,6 +14,8 @@
  * the RPC answers again. `probeNow()` runs a single re-check on demand.
  */
 
+import { withUrlCredentials } from './evm/base-evm-client.js';
+
 export type RpcHealthState = 'unknown' | 'ready' | 'unreachable';
 
 export interface RpcHealthStatus {
@@ -44,10 +46,12 @@ export async function probeRpcEndpoint(rpcUrl: string, timeoutMs = DEFAULT_PROBE
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(rpcUrl, {
+    const { url, headers } = withUrlCredentials(rpcUrl, { 'content-type': 'application/json' });
+    const response = await fetch(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }),
+      redirect: 'error',
       signal: controller.signal,
     });
     if (!response.ok) return false;
