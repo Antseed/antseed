@@ -413,6 +413,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       cwd: chatWorkspaceDir,
       agentDir: CHAT_AGENT_DIR,
       sessionManager,
+      // The session's own settings, so compaction keeps the reserve set above.
+      settingsManager,
       authStorage,
       modelRegistry,
       model: gatewayModel,

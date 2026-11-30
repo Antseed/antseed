@@ -51,7 +51,11 @@ export const CHAT_MAX_OUTPUT_TOKENS_CEILING = 32_000;
  * chat model accepts it; a higher fixed value is refused by models whose limit is lower.
  */
 export const CHAT_DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
-/** Auto never asks for less than this (what the chat always asked for before), so one seller's low announcement can't cut every chat on the model. */
+/**
+ * Auto asks for at least this (what the chat always asked for before), so one
+ * seller's low announcement can't cut every chat on the model; never more than
+ * the highest limit a seller announces.
+ */
 export const CHAT_MIN_AUTO_OUTPUT_TOKENS = 8_192;
 
 type OutputLimits = Pick<ChatModel, 'maxOutputTokens' | 'maxOutputTokensBySeller' | 'outputLimitUnannounced'>;
@@ -59,8 +63,9 @@ type OutputLimits = Pick<ChatModel, 'maxOutputTokens' | 'maxOutputTokensBySeller
 /**
  * `max_tokens` for a chat on `modelId`, capped at the ceiling. Pinned: that
  * seller's announced limit. Auto: the lowest limit any seller announces, a
- * seller that announces none counting as the default, never below the Auto
- * floor. Without a limit: the default.
+ * seller that announces none counting as the default, raised to the Auto
+ * floor but never above the highest limit a seller announces. Without a
+ * limit: the default.
  */
 export function chatMaxTokens(model: OutputLimits | null, modelId: string): number {
   const cap = (tokens: number): number => Math.min(tokens, CHAT_MAX_OUTPUT_TOKENS_CEILING);
@@ -68,8 +73,10 @@ export function chatMaxTokens(model: OutputLimits | null, modelId: string): numb
   if (peerId) return cap(model?.maxOutputTokensBySeller?.[normalizeSellerId(peerId)] ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS);
   const lowest = model?.maxOutputTokens;
   if (lowest === undefined) return CHAT_DEFAULT_MAX_OUTPUT_TOKENS;
-  const known = model?.outputLimitUnannounced ? Math.min(lowest, CHAT_DEFAULT_MAX_OUTPUT_TOKENS) : lowest;
-  return cap(Math.max(known, CHAT_MIN_AUTO_OUTPUT_TOKENS));
+  const quiet = model?.outputLimitUnannounced === true;
+  const known = quiet ? Math.min(lowest, CHAT_DEFAULT_MAX_OUTPUT_TOKENS) : lowest;
+  const highest = Math.max(lowest, ...Object.values(model?.maxOutputTokensBySeller ?? {}), quiet ? CHAT_DEFAULT_MAX_OUTPUT_TOKENS : 0);
+  return cap(Math.max(known, Math.min(CHAT_MIN_AUTO_OUTPUT_TOKENS, highest)));
 }
 
 /** The desktop chat's session header (the buyer's `x-<tool>-session-id` convention). */

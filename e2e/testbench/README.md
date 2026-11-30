@@ -268,7 +268,7 @@ export const topology = {
 
 // Buyer telemetry capture (cli mode only): the buyer sends its product telemetry (PostHog batches) to a local HTTPS stand-in that
 // `tb.telemetryEvents()` reads; nothing leaves the machine. An attached desktop writes its own choice (off) into the buyer's config at
-// launch, so a desktop scenario calls `tb.optInBuyerTelemetry()` after `tb.desktop()`. The buyer sends nothing when `CI` is set.
+// launch, so a desktop scenario calls `tb.optInBuyerTelemetry()` after `tb.desktop()`. `CI` and `DO_NOT_TRACK` are cleared for this buyer only.
 //   buyer: { telemetry: 'capture' }
 
 // Payment stress shapes (see "Payment stress" below) add, all optional:

@@ -43,8 +43,11 @@ export async function startTelemetrySink(dir) {
   return {
     url,
     events,
-    /** What a buyer needs to send its telemetry here. */
-    buyerEnv: { POSTHOG_HOST: url, POSTHOG_PROJECT_API_KEY: TELEMETRY_SINK_PROJECT_KEY, NODE_EXTRA_CA_CERTS: cert },
+    /**
+     * What a buyer needs to send its telemetry here. `CI` and `DO_NOT_TRACK` are cleared for this buyer only, since
+     * either turns its telemetry off; it can send to nothing but this sink.
+     */
+    buyerEnv: { POSTHOG_HOST: url, POSTHOG_PROJECT_API_KEY: TELEMETRY_SINK_PROJECT_KEY, NODE_EXTRA_CA_CERTS: cert, CI: '', DO_NOT_TRACK: '' },
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
 }
