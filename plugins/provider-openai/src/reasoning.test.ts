@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Provider } from '@antseed/node';
 import plugin from './index.js';
-import { modelEntryReasoning, modelsListingPath } from './reasoning.js';
+import { modelEntryReasoning, modelsListingPath, modelsListingUrl } from './reasoning.js';
+import { VeniceImageEditProvider } from './venice-image-edit.js';
+
+// The node's own start check, which refuses same-name providers that disagree on a shared service.
+// It is internal to @antseed/node, so the test loads it from the workspace build.
+const { assertSameNameUpstreamsAgree } = await import(
+  new URL('../../../packages/node/dist/seller-request-handler.js', import.meta.url).href
+) as { assertSameNameUpstreamsAgree: (providers: readonly Provider[]) => void };
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {
@@ -29,9 +37,11 @@ const effortListing = {
   data: [{ id: 'reasoner-c', object: 'model', owned_by: 'example', effort: { supported_levels: ['low', 'high', 'max'], default_level: 'high' } }],
 };
 
+/** Started as `antseed seller start` starts it: `init()`, then the capability fill. */
 async function startedProvider(config: Record<string, string>) {
   const provider = await plugin.createProvider({ OPENAI_API_KEY: 'sk-test-key', ...config });
   await provider.init?.();
+  await provider.fillCapabilities?.();
   return provider;
 }
 
@@ -86,14 +96,114 @@ describe('reasoning efforts from the upstream model listing', () => {
     expect(provider.serviceCapabilities?.['reasoner-c']?.reasoningEfforts).toEqual(['low', 'high', 'max']);
   });
 
-  it('sends the extra headers the relay sends', async () => {
+  it('sends the extra headers the relay sends, filtered as the relay filters them', async () => {
     const fetchMock = mockFetch(() => json(effortListing));
     await startedProvider({
       OPENAI_BASE_URL: 'https://upstream.example',
-      OPENAI_EXTRA_HEADERS_JSON: '{"x-example-org":"org-1"}',
+      OPENAI_EXTRA_HEADERS_JSON: '{"x-example-org":"org-1","x-internal-route":"r1","content-length":"12","host":"other.example"}',
+      OPENAI_STRIP_HEADER_PREFIXES: 'x-internal-',
       ANTSEED_ALLOWED_SERVICES: 'reasoner-c',
     });
     expect((fetchMock.mock.calls[0]![1] as RequestInit).headers).toEqual({ authorization: 'Bearer sk-test-key', 'x-example-org': 'org-1' });
+  });
+
+  it('sends nothing when the listing path would leave the base URL, and keeps the base path', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      for (const rewrite of ['@evil.example/v1/models', 'evil.example/v1/models', '//evil.example/v1/models', 'https://evil.example/v1/models', '/v1/models?x=1', '/v1\\models']) {
+        warn.mockClear();
+        const fetchMock = mockFetch(() => json(effortListing));
+        const provider = await startedProvider({
+          OPENAI_BASE_URL: 'https://upstream.example',
+          OPENAI_PATH_REWRITE_JSON: JSON.stringify({ '/v1/models': rewrite }),
+          ANTSEED_ALLOWED_SERVICES: 'reasoner-c',
+        });
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(provider.serviceCapabilities?.['reasoner-c']).toBeUndefined();
+        expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
+          'reasoning efforts: could not read the model listing (its path rewrite is not a path on the base URL) on upstream.example; announcing no list',
+        ]);
+      }
+    } finally {
+      warn.mockRestore();
+    }
+    expect(modelsListingUrl('https://upstream.example/api/', '/custom/models')).toBe('https://upstream.example/api/custom/models');
+    expect(modelsListingUrl('not a url', '/v1/models')).toBeNull();
+  });
+
+  it('logs the host only, never a key in the base path', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mockFetch(() => json({ error: 'unauthorized' }, 401));
+      await startedProvider({ OPENAI_BASE_URL: 'https://upstream.example/key-sk-path-secret', ANTSEED_ALLOWED_SERVICES: 'reasoner-c' });
+      const lines = warn.mock.calls.map((call) => String(call[0]));
+      expect(lines).toEqual(['reasoning efforts: could not read the model listing on upstream.example; announcing no list']);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('fills nothing for a service a fallback upstream may serve, or whose model the body injection replaces', async () => {
+    const fetchMock = mockFetch(() => json(effortListing));
+    const withFallback = await startedProvider({
+      OPENAI_BASE_URL: 'https://upstream.example',
+      ANTSEED_ALLOWED_SERVICES: 'reasoner-c,primary-only',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"primary-only":"reasoner-c"}',
+      ANTSEED_FALLBACK_UPSTREAMS_JSON: JSON.stringify([{ baseUrl: 'https://backup.example', services: ['Reasoner-C'] }]),
+    });
+    expect(withFallback.serviceCapabilities?.['reasoner-c']).toBeUndefined();
+    expect(withFallback.serviceCapabilities?.['primary-only']?.reasoningEfforts).toEqual(['low', 'high', 'max']);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    fetchMock.mockClear();
+    const everyService = await startedProvider({
+      OPENAI_BASE_URL: 'https://upstream.example',
+      ANTSEED_ALLOWED_SERVICES: 'reasoner-c',
+      ANTSEED_FALLBACK_UPSTREAMS_JSON: JSON.stringify([{ baseUrl: 'https://backup.example' }]),
+    });
+    expect(everyService.serviceCapabilities).toBeUndefined();
+    const injected = await startedProvider({
+      OPENAI_BASE_URL: 'https://upstream.example',
+      ANTSEED_ALLOWED_SERVICES: 'reasoner-c',
+      OPENAI_BODY_INJECT_JSON: '{"model":"other-model"}',
+    });
+    expect(injected.serviceCapabilities).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('reads nothing at init: an older host that never calls fillCapabilities announces the configured capabilities', async () => {
+    // Two same-name upstreams: one lists levels, the other fails.
+    const fetchMock = vi.fn().mockImplementation(async (url: string) =>
+      url.startsWith('https://lists.example') ? json(effortListing) : json({ error: 'unavailable' }, 503));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const configured = { ANTSEED_ALLOWED_SERVICES: 'reasoner-c', ANTSEED_SERVICE_CAPABILITIES_JSON: '{"reasoner-c":{"contextWindow":64000}}' };
+    const a = await plugin.createProvider({ OPENAI_API_KEY: 'sk-test-key', OPENAI_BASE_URL: 'https://lists.example', ...configured });
+    const b = await plugin.createProvider({ OPENAI_API_KEY: 'sk-test-key', OPENAI_BASE_URL: 'https://fails.example', ...configured });
+    await a.init?.();
+    await b.init?.();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(a.serviceCapabilities?.['reasoner-c']).toEqual({ contextWindow: 64000 });
+    expect(() => assertSameNameUpstreamsAgree([a, b])).not.toThrow();
+    // The fill is the host's step.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await a.fillCapabilities?.();
+      await b.fillCapabilities?.();
+    } finally {
+      warn.mockRestore();
+    }
+    expect(a.serviceCapabilities?.['reasoner-c']?.reasoningEfforts).toEqual(['low', 'high', 'max']);
+    expect(b.serviceCapabilities?.['reasoner-c']).toEqual({ contextWindow: 64000 });
+  });
+
+  it('keeps the fill on a provider the Venice image edit wrapper wraps', async () => {
+    const delegate = await plugin.createProvider({ OPENAI_API_KEY: 'sk-test-key', OPENAI_BASE_URL: 'https://upstream.example', ANTSEED_ALLOWED_SERVICES: 'reasoner-c' });
+    mockFetch(() => json(effortListing));
+    const wrapped = new VeniceImageEditProvider(delegate, {});
+    await wrapped.fillCapabilities?.();
+    expect(wrapped.serviceCapabilities?.['reasoner-c']?.reasoningEfforts).toEqual(['low', 'high', 'max']);
+    const unfilled = await plugin.createProvider({ OPENAI_API_KEY: 'sk-test-key', OPENAI_PROVIDER_FLAVOR: 'venice', ANTSEED_ALLOWED_SERVICES: 'reasoner-c' });
+    expect(unfilled.fillCapabilities).toBeUndefined();
   });
 
   it('keeps what the seller configured and never fills reasoning false', async () => {
@@ -144,9 +254,9 @@ describe('reasoning efforts from the upstream model listing', () => {
           ANTSEED_SERVICE_CAPABILITIES_JSON: '{"reasoner-c":{"contextWindow":64000}}',
         });
         expect(provider.serviceCapabilities?.['reasoner-c']).toEqual({ contextWindow: 64000 });
-        // A read that failed says so in one line, with host and path only; an answer without levels is not a failure.
+        // A read that failed says so in one line, with the host only; an answer without levels is not a failure.
         const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('reasoning efforts:'));
-        expect(lines).toEqual(index < 4 ? ['reasoning efforts: could not read upstream.example/v1/models; announcing no list'] : []);
+        expect(lines).toEqual(index < 4 ? ['reasoning efforts: could not read the model listing on upstream.example; announcing no list'] : []);
         expect(lines.join('\n')).not.toContain('sk-test-key');
       }
     } finally {

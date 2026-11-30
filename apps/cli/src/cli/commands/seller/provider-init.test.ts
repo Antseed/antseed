@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { Provider } from '@antseed/node'
-import { initializeProvider } from './provider-init.js'
+import { fillProviderCapabilities, initializeProvider } from './provider-init.js'
 
 function makeProvider(error?: Error): Provider {
   return {
@@ -40,5 +40,16 @@ describe('provider initialization isolation', () => {
 
   it('fails explicitly if recovery health checks have been disabled', async () => {
     await assert.rejects(initializeProvider(makeProvider(authFailure()), false), /OAuth refresh failed/)
+  })
+})
+
+describe('filling capabilities from the upstream', () => {
+  it('never stops the start: a throw becomes a warning line', async () => {
+    const throwing = { ...makeProvider(), async fillCapabilities() { throw new Error('listing exploded') } }
+    assert.match(await fillProviderCapabilities(throwing) ?? '', /listing exploded.*announcing the configured ones/)
+    const filled = { ...makeProvider(), serviceCapabilities: {}, async fillCapabilities() { this.serviceCapabilities = { 'test-model': { reasoningEfforts: ['low'] } } } }
+    assert.equal(await fillProviderCapabilities(filled), null)
+    assert.deepEqual(filled.serviceCapabilities, { 'test-model': { reasoningEfforts: ['low'] } })
+    assert.equal(await fillProviderCapabilities(makeProvider()), null)
   })
 })

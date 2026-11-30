@@ -1,7 +1,8 @@
 import type { AntseedProviderPlugin, Provider } from '@antseed/node';
 import {
-  AfterInitProvider,
+  BaseProvider,
   StaticTokenProvider,
+  fallbackServesService,
   isImageModelId,
   isSpeechModelId,
   normalizeServiceModelMap,
@@ -14,7 +15,9 @@ import {
   parseServiceAliasMap,
   parseServicePricingJson,
   OPENAI_LISTING_PROTOCOLS,
+  serviceAliasKey,
   servicesAwaitingReasoning,
+  stripRelayRequestHeaders,
 } from '@antseed/provider-core';
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
@@ -296,12 +299,6 @@ const plugin: AntseedProviderPlugin = {
       flavor,
       imageEditModelMap,
     ));
-    // OpenRouter lists levels per model but not per host, so its catalogue is not read. Venice lists them
-    // per model (`model_spec.capabilities.reasoningEffortOptions`), but that listing is not read yet.
-    const fillsReasoning = flavor === 'generic'
-      && servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0;
-    // Filled in place at init, so the provider holds the object even when the seller configured none.
-    const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
     const pathRewrite = parseJsonObject(config['OPENAI_PATH_REWRITE_JSON'], 'OPENAI_PATH_REWRITE_JSON') as Record<string, string> | undefined;
     const fallbackUpstreams = parseFallbackUpstreamsJson(config['ANTSEED_FALLBACK_UPSTREAMS_JSON'])?.map((fallback) => ({
       baseUrl: fallback.baseUrl,
@@ -310,23 +307,34 @@ const plugin: AntseedProviderPlugin = {
       ...(fallback.serviceAliasMap ? { serviceRewriteMap: fallback.serviceAliasMap } : {}),
       ...(fallback.pathRewrite ? { pathRewrite: fallback.pathRewrite } : {}),
     }));
+    // The listing describes the primary upstream's model only: a request whose model the body injection replaces,
+    // or that a fallback upstream may serve, can meet other levels.
+    const reasoningServices = Object.hasOwn(bodyInject, 'model')
+      ? []
+      : allowedServices.filter((service) => !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
+    // OpenRouter lists levels per model but not per host, so its catalogue is not read. Venice lists them
+    // per model (`model_spec.capabilities.reasoningEffortOptions`), but that listing is not read yet.
+    const fillsReasoning = flavor === 'generic'
+      && servicesAwaitingReasoning(reasoningServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0;
+    // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
+    const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
 
-    const upstreamModelOf = (service: string) => serviceRewriteMap?.[service.trim().toLowerCase()] ?? service;
+    const upstreamModelOf = (service: string) => serviceRewriteMap?.[serviceAliasKey(service)] ?? service;
     // Upstreams that list each model's reasoning levels (by response shape) fill the lists the seller left unset.
-    const announceReasoning = fillsReasoning && serviceCapabilities
+    const fillReasoning = fillsReasoning && serviceCapabilities
       ? () => announceUpstreamReasoning(
           baseUrl,
           pathRewrite,
-          // The headers a chat request carries, in the relay's order: extra headers after the key.
-          { authorization: `Bearer ${apiKey}`, ...extraHeaders },
-          allowedServices,
+          // The headers a chat request carries, in the relay's order (extra headers after the key), filtered as the relay filters them.
+          stripRelayRequestHeaders({ authorization: `Bearer ${apiKey}`, ...extraHeaders }, { stripHeaderPrefixes: effectiveStripHeaderPrefixes }),
+          reasoningServices,
           serviceApiProtocols,
           serviceCapabilities,
           upstreamModelOf,
         )
       : undefined;
 
-    const baseProvider = new AfterInitProvider({
+    const relayedProvider = new BaseProvider({
       name: 'openai',
       services: allowedServices,
       pricing,
@@ -347,7 +355,9 @@ const plugin: AntseedProviderPlugin = {
         ...(pathRewrite ? { pathRewrite } : {}),
         ...(fallbackUpstreams ? { fallbackUpstreams } : {}),
       },
-    }, announceReasoning);
+    });
+    // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
+    const baseProvider: Provider = fillReasoning ? Object.assign(relayedProvider, { fillCapabilities: fillReasoning }) : relayedProvider;
     if (flavor !== 'venice') return baseProvider;
     // Venice lists each speech model's voices; announce them unless the seller listed its own.
     const announceSpeechVoices = serviceCapabilities

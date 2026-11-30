@@ -1,5 +1,6 @@
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import {
+  asJsonObject,
   fetchUpstreamJson,
   fillReasoningCapabilities,
   namesReasoningLevel,
@@ -9,23 +10,19 @@ import {
   warnUnreadListing,
 } from '@antseed/provider-core';
 
-function objectOf(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
-}
-
 /**
  * Reasoning levels of one model entry from an OpenAI-compatible `/models`
  * listing, by the entry's shape: `capabilities.reasoning_effort` (xAI) or
  * `effort.supported_levels` (DeepSeek). Null for any other shape.
  */
 export function modelEntryReasoning(entry: unknown): UpstreamReasoning | null {
-  const model = objectOf(entry);
+  const model = asJsonObject(entry);
   if (!model) return null;
-  const capabilities = objectOf(model.capabilities);
+  const capabilities = asJsonObject(model.capabilities);
   if (capabilities && Array.isArray(capabilities.reasoning_effort)) {
     return { efforts: capabilities.reasoning_effort, reasons: namesReasoningLevel(capabilities.reasoning_effort) };
   }
-  const effort = objectOf(model.effort);
+  const effort = asJsonObject(model.effort);
   if (effort && Array.isArray(effort.supported_levels)) {
     return { efforts: effort.supported_levels, reasons: namesReasoningLevel(effort.supported_levels) };
   }
@@ -46,10 +43,31 @@ export function modelsListingPath(pathRewrite: Record<string, string> | undefine
 }
 
 /**
+ * The listing's URL, joined as the relay joins a request path to the base URL
+ * (the base path is kept), or null when `path` is not a plain path (`/...`, no
+ * query, fragment or backslash) or the result leaves the base URL's origin. The
+ * key is sent only to the origin the relay sends it to.
+ */
+export function modelsListingUrl(baseUrl: string, path: string): string | null {
+  if (!/^\/(?!\/)[^?#\\]*$/.test(path)) return null;
+  try {
+    const base = new URL(baseUrl);
+    const url = new URL(`${baseUrl.replace(/\/+$/, '')}${path}`);
+    return url.origin === base.origin ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The fixed label the log names for the listing, whatever path it was read from. */
+const LISTING_LABEL = 'the model listing';
+
+/**
  * Announce the reasoning efforts of chat services that the seller did not list
  * itself, from the upstream's own model listing, read once at start with the
  * relay's base URL, key and extra headers. Leaves capabilities unchanged when
- * the listing can't be read (and logs one line) or names no reasoning levels.
+ * the listing can't be read (and logs one line) or names no reasoning levels,
+ * and makes no request when the listing's path would leave the base URL's origin.
  */
 export async function announceUpstreamReasoning(
   baseUrl: string,
@@ -63,17 +81,25 @@ export async function announceUpstreamReasoning(
 ): Promise<void> {
   const pending = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
   if (pending.length === 0) return;
-  const url = `${baseUrl.replace(/\/+$/, '')}${modelsListingPath(pathRewrite)}`;
-  const listing = await fetchUpstreamJson(url, { headers }, fetchImpl);
-  if (listing === undefined) {
-    warnUnreadListing(url);
+  const url = modelsListingUrl(baseUrl, modelsListingPath(pathRewrite));
+  if (url === null) {
+    warnUnreadListing(baseUrl, `${LISTING_LABEL} (its path rewrite is not a path on the base URL)`);
     return;
   }
-  const entries = objectOf(listing)?.data;
+  const listing = await fetchUpstreamJson(url, { headers }, fetchImpl);
+  if (listing === undefined) {
+    warnUnreadListing(baseUrl, LISTING_LABEL);
+    return;
+  }
+  const entries = asJsonObject(listing)?.data;
   if (!Array.isArray(entries)) return;
+  // The first entry of an id wins, as a search of the list would find it.
+  const byId = new Map<string, unknown>();
+  for (const entry of entries) {
+    const id = asJsonObject(entry)?.id;
+    if (typeof id === 'string' && !byId.has(id)) byId.set(id, entry);
+  }
   for (const service of pending) {
-    const upstream = upstreamModelOf(service);
-    const entry = entries.find((candidate) => objectOf(candidate)?.id === upstream);
-    fillReasoningCapabilities(serviceCapabilities, service, modelEntryReasoning(entry));
+    fillReasoningCapabilities(serviceCapabilities, service, modelEntryReasoning(byId.get(upstreamModelOf(service))));
   }
 }

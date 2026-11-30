@@ -1,5 +1,6 @@
-import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
+import { MAX_REASONING_EFFORTS, type ServiceApiProtocol, type ServiceCapabilities } from '@antseed/node';
 import {
+  asJsonObject,
   fetchUpstreamJson,
   fillReasoningCapabilities,
   namesReasoningLevel,
@@ -9,17 +10,13 @@ import {
   warnUnreadListing,
 } from '@antseed/provider-core';
 
-function objectOf(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
-}
-
 /**
  * Reasoning levels of an Ollama `/api/show` answer: the named levels in
  * `thinking.values` (booleans are on/off, not levels). Null when the answer has
  * no `thinking` object or says the model cannot think.
  */
 export function ollamaReasoning(show: unknown): UpstreamReasoning | null {
-  const thinking = objectOf(objectOf(show)?.thinking);
+  const thinking = asJsonObject(asJsonObject(show)?.thinking);
   if (!thinking || !Array.isArray(thinking.values)) return null;
   const values: unknown[] = thinking.values;
   if (!values.some((value) => value === true || (typeof value === 'string' && value !== 'none'))) return null;
@@ -32,10 +29,16 @@ export function ollamaReasoning(show: unknown): UpstreamReasoning | null {
  * minus the ones it raises on (`reasoning_effort_rejected`). Null for any other shape.
  */
 export function llamaCppReasoning(props: unknown): UpstreamReasoning | null {
-  const caps = objectOf(objectOf(props)?.chat_template_caps);
+  const caps = asJsonObject(asJsonObject(props)?.chat_template_caps);
   if (!caps || !Array.isArray(caps.reasoning_effort_levels)) return null;
-  const rejected: unknown[] = Array.isArray(caps.reasoning_effort_rejected) ? caps.reasoning_effort_rejected : [];
-  const levels = (caps.reasoning_effort_levels as unknown[]).filter((level) => !rejected.includes(level));
+  const rejected = new Set<unknown>(Array.isArray(caps.reasoning_effort_rejected) ? caps.reasoning_effort_rejected : []);
+  // One pass, stopped past the label limit: a longer list fills nothing anyway.
+  const levels: unknown[] = [];
+  for (const level of caps.reasoning_effort_levels as unknown[]) {
+    if (rejected.has(level)) continue;
+    levels.push(level);
+    if (levels.length > MAX_REASONING_EFFORTS) break;
+  }
   return { efforts: levels, reasons: namesReasoningLevel(levels) };
 }
 
@@ -52,7 +55,7 @@ async function upstreamReasoning(
     { headers },
     fetchImpl,
   );
-  if (objectOf(objectOf(props)?.chat_template_caps)) return llamaCppReasoning(props);
+  if (asJsonObject(asJsonObject(props)?.chat_template_caps)) return llamaCppReasoning(props);
   const show = await fetchUpstreamJson(
     `${base}/api/show`,
     { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ model }) },
@@ -92,5 +95,5 @@ export async function announceLocalReasoning(
     else fillReasoningCapabilities(serviceCapabilities, service, reasoning);
   }
   // One line for the server, however many models it could not answer for.
-  if (unread) warnUnreadListing(`${base}/props`, `${base}/api/show`);
+  if (unread) warnUnreadListing(base, '/props or /api/show');
 }

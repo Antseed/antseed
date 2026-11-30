@@ -7,7 +7,7 @@ import {
   UPSTREAM_LISTING_MAX_BYTES,
   fetchUpstreamJson,
   fillReasoningCapabilities,
-  listingPlace,
+  listingHost,
   namesReasoningLevel,
   servicesAwaitingReasoning,
   warnUnreadListing,
@@ -118,18 +118,24 @@ describe('fetchUpstreamJson', () => {
       init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
     }));
     expect(await fetchUpstreamJson('u', {}, slow, 20)).toBeUndefined();
+    // A caller's own deadline ends the read too, well before the per-request timeout.
+    const started = Date.now();
+    expect(await fetchUpstreamJson('u', { signal: AbortSignal.timeout(20) }, slow)).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 });
 
 describe('warnUnreadListing', () => {
-  it('names host and path only, never the query or credentials', () => {
-    expect(listingPlace('https://user:secret@upstream.example:8443/v1/models?key=sk-1')).toBe('upstream.example:8443/v1/models');
-    expect(listingPlace('not a url')).toBe('the upstream');
+  it('names the host and a fixed endpoint, never the configured path, query or credentials', () => {
+    expect(listingHost('https://user:secret@upstream.example:8443/v1/models?key=sk-1')).toBe('upstream.example:8443');
+    expect(listingHost('not a url')).toBe('the upstream');
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
-      warnUnreadListing('http://127.0.0.1:8080/props?model=m', 'http://127.0.0.1:8080/api/show');
+      // An upstream that takes its key in the base path.
+      warnUnreadListing('http://localhost:8080/key-sk-secret/v1', '/props or /api/show');
       expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn.mock.calls[0]![0]).toBe('reasoning efforts: could not read 127.0.0.1:8080/props or 127.0.0.1:8080/api/show; announcing no list');
+      expect(warn.mock.calls[0]![0]).toBe('reasoning efforts: could not read /props or /api/show on localhost:8080; announcing no list');
+      expect(String(warn.mock.calls[0]![0])).not.toContain('sk-secret');
     } finally {
       warn.mockRestore();
     }

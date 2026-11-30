@@ -23,9 +23,11 @@ function mockServer(routes: { props?: (url: URL) => Response | Promise<Response>
   return fetchMock;
 }
 
+/** Started as `antseed seller start` starts it: `init()`, then the capability fill. */
 async function startedProvider(config: Record<string, string>) {
   const provider = await plugin.createProvider({ LOCAL_LLM_BASE_URL: 'http://localhost:11434', ...config });
   await provider.init?.();
+  await provider.fillCapabilities?.();
   return provider;
 }
 
@@ -128,14 +130,35 @@ describe('a local server that does not answer', () => {
           LOCAL_LLM_API_KEY: 'local-key',
         });
         expect(provider.serviceCapabilities?.example).toEqual({ contextWindow: 32000 });
-        // One line for the server however many models failed, with host and path only.
+        // One line for the server however many models failed, with the host only.
         const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('reasoning efforts:'));
-        expect(lines).toEqual(['reasoning efforts: could not read localhost:11434/props or localhost:11434/api/show; announcing no list']);
+        expect(lines).toEqual(['reasoning efforts: could not read /props or /api/show on localhost:11434; announcing no list']);
         expect(lines[0]).not.toContain('local-key');
       }
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it('never logs the configured base path, which can hold a key', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mockServer({});
+      await startedProvider({ LOCAL_LLM_BASE_URL: 'http://localhost:8080/key-sk-path-secret', ANTSEED_ALLOWED_SERVICES: 'example' });
+      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual(['reasoning efforts: could not read /props or /api/show on localhost:8080; announcing no list']);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('reads nothing at init: an older host that never calls fillCapabilities announces the configured capabilities', async () => {
+    const fetchMock = mockServer({ props: () => json(llamaProps) });
+    const provider = await plugin.createProvider({ LOCAL_LLM_BASE_URL: 'http://localhost:11434', ANTSEED_ALLOWED_SERVICES: 'example' });
+    await provider.init?.();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(provider.serviceCapabilities).toEqual({});
+    await provider.fillCapabilities?.();
+    expect(provider.serviceCapabilities?.example?.reasoningEfforts).toEqual(['none', 'low', 'medium', 'high']);
   });
 
   it('logs nothing when the server answers without levels', async () => {
@@ -147,6 +170,17 @@ describe('a local server that does not answer', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it('filters llama.cpp levels in one pass, and stops past the label limit', () => {
+    // Large arrays that never match: a scan of the rejected list per level would take seconds.
+    const levels = Array.from({ length: 50_000 }, (_, i) => `l${i}`);
+    const rejected = Array.from({ length: 50_000 }, (_, i) => `r${i}`);
+    const started = Date.now();
+    const result = llamaCppReasoning({ chat_template_caps: { reasoning_effort_levels: levels, reasoning_effort_rejected: rejected } });
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(result?.efforts).toEqual(levels.slice(0, 33));
+    expect(llamaCppReasoning({ chat_template_caps: { reasoning_effort_levels: ['a', 'b', 'c'], reasoning_effort_rejected: ['b'] } })?.efforts).toEqual(['a', 'c']);
   });
 
   it('parses only the documented shapes', () => {

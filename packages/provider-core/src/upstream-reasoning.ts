@@ -1,5 +1,6 @@
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { validateServiceCapabilityFields } from '@antseed/node';
+import { readBounded } from './bounded-read.js';
 
 /**
  * The API formats whose request carries a reasoning effort the list describes:
@@ -79,63 +80,46 @@ export function fillReasoningCapabilities(
 /**
  * GET or POST a free, read-only upstream listing and parse its JSON. Returns
  * undefined on any failure: a non-2xx answer, a redirect, a body over
- * {@link UPSTREAM_LISTING_MAX_BYTES}, a timeout or invalid JSON.
+ * {@link UPSTREAM_LISTING_MAX_BYTES}, a timeout, an abort of `init.signal` or
+ * invalid JSON.
  */
 export async function fetchUpstreamJson(
   url: string,
-  init: { method?: 'GET' | 'POST'; headers?: Record<string, string>; body?: string } = {},
+  init: { method?: 'GET' | 'POST'; headers?: Record<string, string>; body?: string; signal?: AbortSignal } = {},
   fetchImpl: typeof fetch = fetch,
   timeoutMs = UPSTREAM_LISTING_TIMEOUT_MS,
 ): Promise<unknown> {
   try {
-    const signal = AbortSignal.timeout(timeoutMs);
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const signal = init.signal ? AbortSignal.any([timeout, init.signal]) : timeout;
     const response = await fetchImpl(url, { ...init, redirect: 'error', signal });
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      return undefined;
-    }
+    // Unlike `readBounded`, a declared length over the limit refuses any body, encoded or not.
     const declared = Number(response.headers.get('content-length'));
-    if (Number.isFinite(declared) && declared > UPSTREAM_LISTING_MAX_BYTES) {
+    if (!response.ok || (Number.isFinite(declared) && declared > UPSTREAM_LISTING_MAX_BYTES)) {
       await response.body?.cancel().catch(() => undefined);
       return undefined;
     }
-    const reader = response.body?.getReader();
-    if (!reader) return undefined;
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > UPSTREAM_LISTING_MAX_BYTES) {
-        await reader.cancel().catch(() => undefined);
-        return undefined;
-      }
-      chunks.push(value);
-    }
-    const bytes = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    const bytes = await readBounded(response, UPSTREAM_LISTING_MAX_BYTES);
+    return bytes === null ? undefined : JSON.parse(new TextDecoder().decode(bytes)) as unknown;
   } catch {
     return undefined;
   }
 }
 
-/** Where a listing was read from, as host and path: never the query, a key or a body. */
-export function listingPlace(url: string): string {
+/** The host a listing was read from: never the path, query, user info or a key. */
+export function listingHost(url: string): string {
   try {
-    const parsed = new URL(url);
-    return `${parsed.host}${parsed.pathname}`;
+    return new URL(url).host || 'the upstream';
   } catch {
     return 'the upstream';
   }
 }
 
-/** One log line for a listing that could not be read at start, so a seller sees why no list is announced. */
-export function warnUnreadListing(...urls: string[]): void {
-  console.warn(`reasoning efforts: could not read ${urls.map(listingPlace).join(' or ')}; announcing no list`);
+/**
+ * One log line for an upstream that could not be read at start, so a seller sees
+ * why no list is announced. It names the host and a fixed `endpoint` label, never
+ * the configured path, which can hold a credential.
+ */
+export function warnUnreadListing(baseUrl: string, endpoint: string): void {
+  console.warn(`reasoning efforts: could not read ${endpoint} on ${listingHost(baseUrl)}; announcing no list`);
 }

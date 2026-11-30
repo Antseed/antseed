@@ -2,7 +2,7 @@ import type { AntseedProviderPlugin, Provider } from '@antseed/node';
 import {
   ANTHROPIC_DEFAULT_VERSION,
   ANTHROPIC_LISTING_PROTOCOLS,
-  AfterInitProvider,
+  BaseProvider,
   StaticTokenProvider,
   anthropicMessagesRelay,
   buildServiceApiProtocols,
@@ -10,6 +10,7 @@ import {
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
   parseServicePricingJson,
+  serviceAliasKey,
   servicesAwaitingReasoning,
 } from '@antseed/provider-core';
 import { announceAnthropicReasoning } from './reasoning.js';
@@ -64,10 +65,10 @@ const plugin: AntseedProviderPlugin = {
     const serviceRewriteMap = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const fillsReasoning = servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, ANTHROPIC_LISTING_PROTOCOLS).length > 0;
-    // Filled in place at init, so the provider holds the object even when the seller configured none.
+    // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
     const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
     // The Models API lists each model's effort levels; fill the lists the seller left unset.
-    const announceReasoning = fillsReasoning && serviceCapabilities
+    const fillReasoning = fillsReasoning && serviceCapabilities
       ? () => announceAnthropicReasoning(
           ANTHROPIC_BASE_URL,
           // The headers the relay sends with a Messages request that names no version.
@@ -75,11 +76,11 @@ const plugin: AntseedProviderPlugin = {
           allowedServices,
           serviceApiProtocols,
           serviceCapabilities,
-          (service) => serviceRewriteMap?.[service.trim().toLowerCase()] ?? service,
+          (service) => serviceRewriteMap?.[serviceAliasKey(service)] ?? service,
         )
       : undefined;
 
-    return new AfterInitProvider({
+    const provider = new BaseProvider({
       name: 'anthropic',
       services: allowedServices,
       pricing,
@@ -95,7 +96,9 @@ const plugin: AntseedProviderPlugin = {
         allowedServices,
         serviceRewriteMap,
       },
-    }, announceReasoning);
+    });
+    // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
+    return fillReasoning ? Object.assign(provider, { fillCapabilities: fillReasoning }) : provider;
   },
 };
 

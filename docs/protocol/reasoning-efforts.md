@@ -55,8 +55,8 @@ metadata is validated. No label has a special meaning such as "reasoning off".
 ## Filled from the upstream
 
 At seller start, these plugins read the upstream's own free, read-only model metadata,
-with the base URL, key and headers the relay already uses, and fill the list. They
-recognise the upstream by the shape of its answer:
+with the base URL, key and headers the relay already sends (after its header filters),
+and fill the list. They recognise the upstream by the shape of its answer:
 
 | Plugin | Call | Formats | Levels |
 | --- | --- | --- | --- |
@@ -67,23 +67,40 @@ recognise the upstream by the shape of its answer:
 
 A service is filled only when every format it offers is one its source describes, since
 one list covers them all: an `openai` service that also offers Messages is not filled from
-`/v1/models`. A list the seller configured always wins, and nothing is filled for a
-service with `reasoning: false`. `reasoning: true` is set only when the upstream lists a
-level other than `none` (on Ollama, when it says the model thinks; on Anthropic, when
-`capabilities.thinking.supported` is true). A list with any label that breaks the label
+`/v1/models`. The listing describes the main upstream's model only, so an `openai` service
+that a fallback upstream may serve is not filled, and no service is when
+`OPENAI_BODY_INJECT_JSON` sets `model`. A `/v1/models` path rewrite must be a path on the
+base URL; otherwise nothing is requested. A list the seller configured always wins, and
+nothing is filled for a service with `reasoning: false`. `reasoning: true` is set only
+when the upstream lists a level other than `none` (on Ollama, when it says the model
+thinks; on Anthropic, when `capabilities.thinking.supported` is true). A list with any label that breaks the label
 rule fills nothing. A filled list is exactly what the upstream publishes, so it may lack
 `none` even where the upstream can turn reasoning off with it.
 
 A failed or oversized (over 4 MiB) answer, or one slower than 10 seconds, leaves the
-capabilities unchanged, logs one line naming the host and path, and the seller starts
-normally. `provider-openai` makes one call per provider; `provider-anthropic` one per
-listing page (at most 5 pages of 1000 models), stopping once every model is found, then
-one lookup per model the listing does not name, all at once (none after a failed listing);
+capabilities of the services it would have filled unchanged, logs one line naming the host
+and endpoint (never the configured path, which can hold a key), and the seller starts
+normally; services that got a usable answer, for example from an Anthropic listing page
+read before a failed one, are still filled. `provider-openai` makes one call per provider;
+`provider-anthropic` one per listing page (at most 5 pages of 1000 models), stopping once
+every model is found, then one lookup per model the listing does not name, four at a time
+(none after a failed listing), and ends the whole read after 30 seconds;
 `provider-local-llm` tries `/props` and then `/api/show`, so a server that answers
 neither can hold its start for up to 20 seconds. When providers with the same name offer
 a service and their upstreams fill it differently, `antseed seller start` announces the
 configured capabilities for all of them and prints a warning, since buyers see one entry
-per provider name.
+per provider name. Lists that differ only in order count as the same.
+
+### When the plugins read it
+
+A plugin reads the upstream in `Provider.fillCapabilities()`, not in `init()`, so only a
+host that can reconcile same-name providers reads it: `antseed seller start` calls it once
+per provider, after a successful `init()` and before it announces anything, and a fill
+that throws only prints a warning. A seller built on the SDK calls
+`await provider.fillCapabilities?.()` after `init()` the same way, and, when providers
+share a name, makes sure they still announce a shared service the same way (the node
+refuses to start otherwise). A host that never calls it announces the configured
+capabilities.
 
 Not read: OpenRouter's catalogue (it lists levels per model in `reasoning.supported_efforts`,
 but not per host, and the host that serves a request may accept others), Venice's model

@@ -15,3 +15,18 @@ export async function initializeProvider(provider: Provider, healthChecksEnabled
     return false
   }
 }
+
+/**
+ * Let a provider fill the capabilities the seller left unset from its upstream
+ * (`Provider.fillCapabilities`), after a successful `init()`. A throw never stops
+ * the start: it returns the line to warn with, and the capabilities stay as the
+ * provider left them.
+ */
+export async function fillProviderCapabilities(provider: Provider): Promise<string | null> {
+  try {
+    await provider.fillCapabilities?.()
+    return null
+  } catch (err) {
+    return `could not read capabilities from the upstream (${err instanceof Error ? err.message : String(err)}); announcing the configured ones`
+  }
+}

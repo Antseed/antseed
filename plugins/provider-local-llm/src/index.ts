@@ -1,5 +1,5 @@
 import type { AntseedProviderPlugin, Provider, ServiceApiProtocol } from '@antseed/node';
-import { AfterInitProvider, OPENAI_LISTING_PROTOCOLS, StaticTokenProvider, parseServiceAliasMap, parseServiceCapabilitiesJson, parseServicePricingJson, servicesAwaitingReasoning } from '@antseed/provider-core';
+import { BaseProvider, OPENAI_LISTING_PROTOCOLS, StaticTokenProvider, parseServiceAliasMap, parseServiceCapabilitiesJson, parseServicePricingJson, serviceAliasKey, servicesAwaitingReasoning } from '@antseed/provider-core';
 import { announceLocalReasoning } from './reasoning.js';
 
 function parseNonNegativeNumber(raw: string | undefined, key: string, fallback: number): number {
@@ -63,24 +63,23 @@ const plugin: AntseedProviderPlugin = {
     const serviceRewriteMap = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const fillsReasoning = servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0;
-    // Filled in place at init, so the provider holds the object even when the seller configured none.
+    // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
     const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
 
     const tokenProvider = apiKey ? new StaticTokenProvider(apiKey) : undefined;
     // Ollama and llama.cpp list each model's reasoning levels; fill the ones the seller left unset.
-    const announceReasoning = fillsReasoning && serviceCapabilities
+    const fillReasoning = fillsReasoning && serviceCapabilities
       ? () => announceLocalReasoning(
           baseUrl,
           apiKey ? { authorization: `Bearer ${apiKey}` } : {},
           allowedServices,
           serviceApiProtocols,
           serviceCapabilities,
-          (service) => serviceRewriteMap?.[service.trim().toLowerCase()] ?? service,
+          (service) => serviceRewriteMap?.[serviceAliasKey(service)] ?? service,
         )
       : undefined;
 
-    // Reads the local server's model metadata once the token is ready.
-    return new AfterInitProvider({
+    const provider = new BaseProvider({
       name: 'local-llm',
       services: allowedServices,
       pricing,
@@ -95,7 +94,9 @@ const plugin: AntseedProviderPlugin = {
         allowedServices,
         serviceRewriteMap,
       },
-    }, announceReasoning);
+    });
+    // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
+    return fillReasoning ? Object.assign(provider, { fillCapabilities: fillReasoning }) : provider;
   },
 };
 

@@ -66,6 +66,7 @@ import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequest
 import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
+import type { ServiceCapabilities } from './discovery/peer-metadata.js';
 import { announcedProviderId } from './discovery/provider-id.js';
 import { isNativeVideoProtocol } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
@@ -124,7 +125,7 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
         pricing: provider.pricing.services?.[service] ?? provider.pricing.defaults,
         protocols: [...(provider.serviceApiProtocols?.[service] ?? [])].sort(),
         unitBilling: provider.serviceUnitBillingModels?.[service] ?? null,
-        capabilities: provider.serviceCapabilities?.[service] ?? null,
+        capabilities: comparableCapabilities(provider.serviceCapabilities?.[service]),
       });
       const key = `${provider.name.toLowerCase()}\u0000${service}`;
       const first = terms.get(key);
@@ -145,8 +146,22 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
   }
 }
 
-/** JSON with object keys sorted, so equal values compare equal (the same-name check's rule). */
-export function canonicalJson(value: unknown): string {
+/**
+ * How the same-name check compares one service's capabilities: JSON with object
+ * keys sorted, and `reasoningEfforts` as a set (signed metadata sorts it too).
+ * Absent and empty lists stay different, and every other array keeps its order.
+ */
+export function sameNameCapabilitiesKey(capabilities: ServiceCapabilities | undefined): string {
+  return canonicalJson(comparableCapabilities(capabilities));
+}
+
+function comparableCapabilities(capabilities: ServiceCapabilities | undefined): ServiceCapabilities | null {
+  const efforts = capabilities?.reasoningEfforts;
+  return efforts ? { ...capabilities, reasoningEfforts: [...efforts].sort() } : capabilities ?? null;
+}
+
+/** JSON with object keys sorted, so equal values compare equal. */
+function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (value && typeof value === 'object') {
     return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`).join(',')}}`;

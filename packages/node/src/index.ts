@@ -83,7 +83,7 @@ export {
   type RoutingWireProtocol,
 } from '@antseed/protocol/routing';
 export * from '@antseed/protocol/irp';
-export { isReasoningEffort } from '@antseed/protocol/reasoning';
+export { isReasoningEffort, MAX_REASONING_EFFORTS } from '@antseed/protocol/reasoning';
 
 // Types (re-export everything)
 export * from './types/index.js';
@@ -311,7 +311,7 @@ export {
   shouldEmitDebugLine,
 } from './utils/debug.js';
 export { exposedResponseHeaders, isExposedResponseHeader } from './utils/response-headers.js';
-export { canonicalJson } from './seller-request-handler.js';
+export { sameNameCapabilitiesKey } from './seller-request-handler.js';
 export { withFileLock, type FileLockOptions } from './utils/file-lock.js';
 export {
   signSpendingAuth,

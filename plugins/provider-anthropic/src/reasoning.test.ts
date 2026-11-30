@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import plugin from './index.js';
-import { anthropicModelReasoning } from './reasoning.js';
+import { anthropicModelReasoning, announceAnthropicReasoning } from './reasoning.js';
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {
@@ -39,9 +39,11 @@ const listing = (data: unknown[], more?: { has_more: boolean; last_id: string })
   last_id: more?.last_id ?? (data.at(-1) as { id?: string } | undefined)?.id ?? null,
 });
 
+/** Started as `antseed seller start` starts it: `init()`, then the capability fill. */
 async function startedProvider(config: Record<string, string>) {
   const provider = plugin.createProvider({ ANTHROPIC_API_KEY: 'sk-ant-test', ...config });
   await provider.init?.();
+  await provider.fillCapabilities?.();
   return provider;
 }
 
@@ -156,7 +158,7 @@ describe('reasoning efforts from the Models API', () => {
       expect(provider.serviceCapabilities?.['model-a']?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
       expect(provider.serviceCapabilities?.unknown).toBeUndefined();
       expect(warn.mock.calls.map((call) => String(call[0])))
-        .toEqual(['reasoning efforts: could not read api.anthropic.com/v1/models/unknown; announcing no list']);
+        .toEqual(['reasoning efforts: could not read /v1/models/{model_id} for 1 model on api.anthropic.com; announcing no list']);
 
       warn.mockClear();
       const fetchMock = mockFetch(() => json({ type: 'error', error: { type: 'api_error' } }, 500));
@@ -186,12 +188,68 @@ describe('reasoning efforts from the Models API', () => {
         });
         expect(provider.serviceCapabilities?.['model-a']).toEqual({ contextWindow: 200000 });
         const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('reasoning efforts:'));
-        expect(lines).toEqual(['reasoning efforts: could not read api.anthropic.com/v1/models; announcing no list']);
+        expect(lines).toEqual(['reasoning efforts: could not read /v1/models on api.anthropic.com; announcing no list']);
         expect(lines[0]).not.toContain('sk-ant-test');
       }
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it('looks up a few models at a time', async () => {
+    let inFlight = 0;
+    let most = 0;
+    const fetchMock = mockFetch(async (url) => {
+      if (url.pathname === '/v1/models') return json(listing([]));
+      inFlight += 1;
+      most = Math.max(most, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight -= 1;
+      return json(model(decodeURIComponent(url.pathname.split('/').at(-1)!), allLevels));
+    });
+    const services = Array.from({ length: 20 }, (_, i) => `alias-${i}`);
+    const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: services.join(',') });
+    expect(fetchMock).toHaveBeenCalledTimes(21);
+    expect(most).toBe(4);
+    for (const service of services) expect(provider.serviceCapabilities?.[service]?.reasoningEfforts).toHaveLength(5);
+  });
+
+  it('ends the whole read at one deadline, however many lookups are left', async () => {
+    // Every lookup hangs until the read is aborted.
+    const hang = vi.fn().mockImplementation(async (input: string, init: RequestInit) => {
+      if (new URL(input).pathname === '/v1/models') return json(listing([]));
+      return new Promise((_resolve, reject) => {
+        if (init.signal?.aborted) reject(init.signal.reason);
+        init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      });
+    });
+    const capabilities = {};
+    const services = Array.from({ length: 12 }, (_, i) => `alias-${i}`);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const started = Date.now();
+    try {
+      await announceAnthropicReasoning(
+        'https://api.anthropic.com', {}, services, Object.fromEntries(services.map((s) => [s, ['anthropic-messages' as const]])),
+        capabilities, (service) => service, hang as unknown as typeof fetch, 50,
+      );
+      expect(warn).toHaveBeenCalledTimes(1);
+      // The first four lookups were sent; the rest were not, once the deadline passed.
+      expect(hang).toHaveBeenCalledTimes(5);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(capabilities).toEqual({});
+  });
+
+  it('reads nothing at init: an older host that never calls fillCapabilities announces the configured capabilities', async () => {
+    const fetchMock = mockFetch(() => json(listing([model('model-a', allLevels)])));
+    const provider = plugin.createProvider({ ANTHROPIC_API_KEY: 'sk-ant-test', ANTSEED_ALLOWED_SERVICES: 'model-a' });
+    await provider.init?.();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(provider.serviceCapabilities).toEqual({});
+    await provider.fillCapabilities?.();
+    expect(provider.serviceCapabilities?.['model-a']?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
   });
 
   it('makes no call when every list is configured', async () => {

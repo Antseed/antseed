@@ -9,7 +9,7 @@ const { assertSameNameUpstreamsAgree } = await import(
   new URL('../../../../../../packages/node/dist/seller-request-handler.js', import.meta.url).href
 ) as { assertSameNameUpstreamsAgree: (providers: readonly Provider[]) => void }
 
-/** A provider whose `init()` fills capabilities in place, as a plugin does from its upstream. */
+/** A provider whose `fillCapabilities()` fills capabilities in place, as a plugin does from its upstream. */
 function makeProvider(
   name: string,
   configured: Record<string, ServiceCapabilities> | undefined,
@@ -22,7 +22,7 @@ function makeProvider(
     maxConcurrency: 1,
     pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } },
     serviceCapabilities,
-    async init() {
+    async fillCapabilities() {
       fill(serviceCapabilities)
     },
     getCapacity: () => ({ current: 0, max: 1 }),
@@ -34,7 +34,7 @@ function makeProvider(
 
 async function startProviders(providers: Provider[]): Promise<{ entries: InitializedProvider[]; warnings: string[] }> {
   const entries = providers.map((provider) => ({ provider, before: capabilitiesBeforeInit(provider) }))
-  for (const provider of providers) await provider.init?.()
+  for (const provider of providers) await provider.fillCapabilities?.()
   return { entries, warnings: restoreDivergedCapabilities(entries) }
 }
 
@@ -50,8 +50,8 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     const b = makeProvider('openai', structuredClone(configured), () => {})
 
     const entries = [a, b].map((provider) => ({ provider, before: capabilitiesBeforeInit(provider) }))
-    await a.init?.()
-    await b.init?.()
+    await a.fillCapabilities?.()
+    await b.fillCapabilities?.()
     // Without the restore, the node refuses this start.
     assert.throws(() => assertSameNameUpstreamsAgree([a, b]), /sharing the name "openai" offer "m"/)
 
@@ -84,6 +84,16 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     const { warnings } = await startProviders([...same, lone])
     assert.deepEqual(warnings, [])
     for (const provider of [...same, lone]) assert.deepEqual(provider.serviceCapabilities, { m: filled })
+  })
+
+  it('keeps lists that differ only in order, since buyers read them as the same set', async () => {
+    const a = makeProvider('openai', undefined, (caps) => { caps.m = { reasoning: true, reasoningEfforts: ['low', 'high'] } })
+    const b = makeProvider('openai', undefined, (caps) => { caps.m = { reasoning: true, reasoningEfforts: ['high', 'low'] } })
+    const { warnings } = await startProviders([a, b])
+    assert.deepEqual(warnings, [])
+    assert.deepEqual(a.serviceCapabilities?.m?.reasoningEfforts, ['low', 'high'])
+    assert.deepEqual(b.serviceCapabilities?.m?.reasoningEfforts, ['high', 'low'])
+    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([a, b]))
   })
 
   it('leaves capabilities that already disagreed before init for the node to refuse', async () => {

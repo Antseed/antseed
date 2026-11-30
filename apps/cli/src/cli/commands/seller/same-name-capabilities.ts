@@ -1,14 +1,14 @@
-import { canonicalJson, type Provider, type ServiceCapabilities } from '@antseed/node'
+import { sameNameCapabilitiesKey, type Provider, type ServiceCapabilities } from '@antseed/node'
 
 type CapabilityMap = Record<string, ServiceCapabilities>
 
 export interface InitializedProvider {
   provider: Provider
-  /** The provider's capabilities before `init()`, from {@link capabilitiesBeforeInit}. */
+  /** The provider's capabilities before `init()` and the fill, from {@link capabilitiesBeforeInit}. */
   before: CapabilityMap | undefined
 }
 
-/** A copy of a provider's capabilities, taken before `init()` can fill some from its upstream. */
+/** A copy of a provider's capabilities, taken before `init()` and `fillCapabilities()` can fill some from its upstream. */
 export function capabilitiesBeforeInit(provider: Provider): CapabilityMap | undefined {
   return provider.serviceCapabilities ? structuredClone(provider.serviceCapabilities) : undefined
 }
@@ -16,9 +16,9 @@ export function capabilitiesBeforeInit(provider: Provider): CapabilityMap | unde
 /**
  * Providers that share a name must announce a service they both offer with the
  * same capabilities, or the node refuses to start. A plugin can fill
- * capabilities from its upstream at `init()`, and two upstreams can answer
- * differently (one publishes a list, the other fails or publishes none). For each
- * shared service whose capabilities agreed before `init()` and differ after it,
+ * capabilities from its upstream at start (`fillCapabilities()`), and two upstreams
+ * can answer differently (one publishes a list, the other fails or publishes none).
+ * For each shared service whose capabilities agreed before start and differ after it,
  * this puts back what every provider involved had before, in place.
  *
  * Returns one warning line per provider name it changed.
@@ -37,8 +37,8 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
   const restored = new Map<string, { name: string; services: string[] }>()
   for (const { name, service, members } of shared.values()) {
     if (members.length < 2) continue
-    const before = new Set(members.map((member) => canonicalJson(member.before?.[service] ?? null)))
-    const after = new Set(members.map((member) => canonicalJson(member.provider.serviceCapabilities?.[service] ?? null)))
+    const before = new Set(members.map((member) => sameNameCapabilitiesKey(member.before?.[service])))
+    const after = new Set(members.map((member) => sameNameCapabilitiesKey(member.provider.serviceCapabilities?.[service])))
     if (before.size !== 1 || after.size === 1) continue
     for (const member of members) {
       const capabilities = member.provider.serviceCapabilities
