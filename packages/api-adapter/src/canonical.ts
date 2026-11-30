@@ -604,6 +604,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   }
   // Read first: a namespace call in the history goes to the seller under the flat name its tool has here.
   if (Array.isArray(body.tools)) request.tools = normalizeResponsesTools(body.tools);
+  const flatName = flatToolNamer(request.tools);
 
   const input = body.input;
   if (typeof input === 'string') {
@@ -640,7 +641,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
           id: typeof msg.call_id === 'string' && msg.call_id.length > 0
             ? msg.call_id : (typeof msg.id === 'string' ? msg.id : ''),
           name: typeof msg.namespace === 'string' && msg.namespace.length > 0
-            ? flatToolName(request.tools, msg.namespace, name)
+            ? flatName(msg.namespace, name)
             : name,
           arguments: typeof msg.arguments === 'string' ? msg.arguments : JSON.stringify(msg.arguments ?? {}),
           ...reasoning.take(),
@@ -674,7 +675,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
-  const toolChoice = normalizeResponsesToolChoice(body.tool_choice, request.tools);
+  const toolChoice = normalizeResponsesToolChoice(body.tool_choice, flatName);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   if (typeof body.parallel_tool_calls === 'boolean') request.parallelToolCalls = body.parallel_tool_calls;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
@@ -1323,10 +1324,29 @@ function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | un
   return out.length > 0 ? out : undefined;
 }
 
-/** The flat name a request gave the function `name` of `namespace`; one it no longer offers keeps a prefixed name. */
-function flatToolName(tools: CanonicalFunctionTool[] | undefined, namespace: string, name: string): string {
-  const tool = tools?.find((candidate) => candidate.origin?.namespace === namespace && candidate.origin.name === name);
-  return tool?.name ?? prefixedToolName(namespace, name);
+/** The flat name of the function `name` of `namespace` in one request. */
+type FlatToolNamer = (namespace: string, name: string) => string;
+
+/**
+ * Names namespace functions as a request's tools have them. One the request no longer offers (a call in its
+ * history) gets a prefixed name no offered tool has, the same each time, so the seller never reads an old call
+ * and its result as a call of an unrelated tool offered now.
+ */
+function flatToolNamer(tools: CanonicalFunctionTool[] | undefined): FlatToolNamer {
+  const taken = new Set((tools ?? []).map((tool) => tool.name));
+  const retired = new Map<string, string>();
+  return (namespace, name) => {
+    const tool = tools?.find((candidate) => candidate.origin?.namespace === namespace && candidate.origin.name === name);
+    if (tool) return tool.name;
+    const key = `${namespace}\u0000${name}`;
+    const known = retired.get(key);
+    if (known !== undefined) return known;
+    let flat = prefixedToolName(namespace, name);
+    for (let n = 2; taken.has(flat); n++) flat = prefixedToolName(namespace, name, `_${n}`);
+    taken.add(flat);
+    retired.set(key, flat);
+    return flat;
+  };
 }
 
 /** The longest function name Chat Completions and Messages accept. */
@@ -1400,7 +1420,7 @@ function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | und
   return undefined;
 }
 
-function normalizeResponsesToolChoice(toolChoice: unknown, tools: CanonicalFunctionTool[] | undefined): CanonicalToolChoice | undefined {
+function normalizeResponsesToolChoice(toolChoice: unknown, flatName: FlatToolNamer): CanonicalToolChoice | undefined {
   if (typeof toolChoice === 'string') {
     if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
     return undefined;
@@ -1410,7 +1430,7 @@ function normalizeResponsesToolChoice(toolChoice: unknown, tools: CanonicalFunct
   if (choice.type === 'function' && typeof choice.name === 'string') {
     // A namespace function goes by the flat name its tool has in this request.
     const name = typeof choice.namespace === 'string' && choice.namespace.length > 0
-      ? flatToolName(tools, choice.namespace, choice.name)
+      ? flatName(choice.namespace, choice.name)
       : choice.name;
     return { type: 'function', name };
   }

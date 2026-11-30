@@ -145,6 +145,21 @@ describe('Responses tools sent to a chat seller', () => {
     expect(forced({ type: 'function', name: 'spawn_agent' })).toEqual({ type: 'function', function: { name: 'spawn_agent' } });
   });
 
+  it('keeps an earlier call to a namespace no longer offered apart from a live tool of the same flat name', () => {
+    const { chat } = translate(request([fn('docs__lookup')], {
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Look it up.' }] },
+        { type: 'function_call', call_id: 'call_1', name: 'lookup', namespace: 'docs', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_1', output: 'old result' },
+        { type: 'function_call', call_id: 'call_2', name: 'lookup', namespace: 'docs', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_2', output: 'old result again' },
+      ],
+    }));
+    const calls = chat.messages.flatMap((message: Json) => message.tool_calls ?? []).map((call: Json) => call.function.name);
+    expect(calls).toEqual(['docs__lookup_2', 'docs__lookup_2']);
+    expect(toolNames(chat)).toEqual(['docs__lookup']);
+  });
+
   it('maps nothing for a request without namespaces', () => {
     expect(translate(request([fn('exec_command')])).namespacedTools).toEqual({});
   });
