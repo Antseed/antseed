@@ -107,6 +107,9 @@ const UNIT_PRICED_HEADER = 'x-antseed-unit-priced'
 const TOPUP_PATH = '/v1/key/topup'
 const KEY_REWARDS_PATH = '/v1/key/rewards'
 const KEY_SAVINGS_PATH = '/v1/key/savings'
+const MODELS_PATH = '/v1/models'
+/** `GET /v1/models/<id>`: one model of the catalog, logged and policed as `/v1/models`. */
+const MODEL_DETAIL_PREFIX = `${MODELS_PATH}/`
 
 /**
  * `paid` routes reach a seller; the others are answered by the buyer for
@@ -117,7 +120,7 @@ const ALLOWED_ROUTES: ReadonlyArray<{ method: string; prefix: string; paid: bool
   { method: 'POST', prefix: TOPUP_PATH, paid: false, local: true },
   { method: 'GET', prefix: KEY_REWARDS_PATH, paid: false, local: true },
   { method: 'GET', prefix: KEY_SAVINGS_PATH, paid: false, local: true },
-  { method: 'GET', prefix: '/v1/models', paid: false },
+  { method: 'GET', prefix: MODELS_PATH, paid: false },
   { method: 'POST', prefix: '/v1/messages', paid: true },
   { method: 'POST', prefix: '/v1/messages/count_tokens', paid: false },
   { method: 'POST', prefix: '/v1/chat/completions', paid: true },
@@ -161,8 +164,9 @@ interface ForwardedRequest {
   /** The routing policy and the secret that vouches for it; empty without a policy. */
   policyHeaders: Record<string, string>
   /**
-   * For `GET /v1/models` under a model allow list: the policy the listing is
-   * narrowed to here, since without a control secret the buyer never sees it.
+   * For `GET /v1/models` (or `/v1/models/<id>`) under a model allow list: the
+   * policy the answer is narrowed to here, since without a control secret the
+   * buyer never sees it.
    */
   modelListPolicy: RoutingPolicy | null
   /** A native video create or retrieve: only the retrieve that delivers the file is charged. */
@@ -252,6 +256,13 @@ export interface GatewayServerOptions {
    * its generation.
    */
   streamResume?: StreamResumeStore | null
+  /** Told when a cap refuses a request or the buyer runs out of credits, so workspace alerts go out at once. */
+  alerts?: GatewayRequestAlerts | null
+}
+
+export interface GatewayRequestAlerts {
+  limitRefused(key: ApiKeyRecord, breach: LimitBreach): void
+  outOfCredits(key: ApiKeyRecord): void
 }
 
 export interface GatewayTopupOptions {
@@ -272,6 +283,7 @@ export class GatewayServer {
   private _server: http.Server | null = null
   private _port = 0
   private _retentionTimer: ReturnType<typeof setInterval> | null = null
+  private _backfilling: Promise<void> | null = null
   private _pruning: Promise<number> | null = null
   private readonly _exporter: OtlpExporter
 
@@ -297,10 +309,46 @@ export class GatewayServer {
       this._server!.listen(this._options.listenPort ?? 0, this._options.listenHost ?? '127.0.0.1', () => resolve())
     })
     this._port = (this._server.address() as AddressInfo).port
+    this._maintain()
+    this._backfillUsageRollup()
     void this.pruneRequestLog()
-    this._retentionTimer = setInterval(() => { void this.pruneRequestLog() }, RETENTION_SWEEP_MS)
+    this._retentionTimer = setInterval(() => {
+      this._maintain()
+      void this.pruneRequestLog()
+    }, RETENTION_SWEEP_MS)
     this._retentionTimer.unref?.()
     return this._port
+  }
+
+  /** The store's housekeeping (the rollup's planner statistics and empty rows); never fatal. */
+  private _maintain(): void {
+    try {
+      this._options.store.runMaintenance()
+    } catch (error) {
+      this._log(`gateway could not maintain its database: ${errorMessage(error)}`)
+    }
+  }
+
+  /**
+   * Rolls up usage recorded before the hourly rollup existed, in the
+   * background, one chunk per event-loop turn; usage reads use the request log
+   * and the ledger until it is done. Stops with the gateway (the next start
+   * resumes it), then applies the retention it held back.
+   */
+  private _backfillUsageRollup(): void {
+    const store = this._options.store
+    if (this._backfilling || store.usageRollupReady()) return
+    const startedAt = Date.now()
+    this._log('gateway is rolling up the usage recorded so far; usage pages read the request log until it is done')
+    this._backfilling = store.backfillUsageRollup({ shouldStop: () => this._server === null })
+      .then((done) => {
+        if (!done) return
+        this._log(`gateway rolled up the usage recorded so far in ${Math.round((Date.now() - startedAt) / 1000)} s`)
+        void this.pruneRequestLog()
+      }, (error: unknown) => {
+        this._log(`gateway could not roll up usage: ${errorMessage(error)}`)
+      })
+      .finally(() => { this._backfilling = null })
   }
 
   /**
@@ -330,6 +378,8 @@ export class GatewayServer {
     this._port = 0
     if (this._retentionTimer) clearInterval(this._retentionTimer)
     this._retentionTimer = null
+    // The backfill sees the gateway stopping and ends after its current chunk.
+    await this._backfilling
     // No retry can reach a stopping gateway: cancel the streams waiting for one. Streams a client is
     // reading finish through the drain below, like any other request in flight.
     const streamResume = this._options.streamResume ?? null
@@ -468,7 +518,7 @@ export class GatewayServer {
       startedAt: Date.now(),
       body,
       policyHeaders: policy.headers,
-      modelListPolicy: route.prefix === '/v1/models' && policy.policy.allowedModels ? policy.policy : null,
+      modelListPolicy: route.prefix === MODELS_PATH && policy.policy.allowedModels ? policy.policy : null,
       video,
       remainingUsdc: admission.remainingUsdc,
       resumeKey,
@@ -618,6 +668,7 @@ export class GatewayServer {
     }
     this._log(`gateway spend limit reached: key=${key.id} level=${admission.breach.level ?? 'key'} period=${admission.breach.period}`)
     sendJson(res, 402, { error: spendLimitError(admission.breach) })
+    this._options.alerts?.limitRefused(key, admission.breach)
     return null
   }
 
@@ -710,6 +761,7 @@ export class GatewayServer {
     // Any other 402 (a seller's own, say) passes through without a store read or an address lookup.
     const parsed = parseBuyerOutOfCredits(body)
     if (!parsed) return null
+    this._options.alerts?.outOfCredits(key)
     try {
       const workspace = this._options.store.getWorkspace(key.workspaceId)
       if (!workspace) return null
@@ -810,8 +862,11 @@ export class GatewayServer {
         }
         try {
           const error = status >= 400 ? gatewayError ?? parseErrorBody(Buffer.concat(errorChunks), status) : null
-          store.finishRequest(tag, { status, buyerRequestId, error })
-          if (usage) store.recordResponseUsage(tag, usage)
+          // The outcome and its tokens in one commit.
+          store.transaction(() => {
+            store.finishRequest(tag, { status, buyerRequestId, error })
+            if (usage) store.recordResponseUsage(tag, usage)
+          })
           if (observability.logContent) store.recordRequestContent(tag, { requestBody: requestContent, responseBody: responseContent })
         } catch (error) {
           this._log(`gateway could not record request ${tag}: ${errorMessage(error)}`)
@@ -922,10 +977,10 @@ export class GatewayServer {
             const chunks: Buffer[] = []
             upstreamRes.on('data', (chunk: Buffer) => chunks.push(chunk))
             upstreamRes.once('end', () => {
-              const listing = filterModelList(Buffer.concat(chunks), modelListPolicy)
-              res.writeHead(status, { ...responseHeaders, 'content-length': String(listing.length) })
-              res.end(listing)
-              finish!(status, buyerRequestId)
+              const answer = filterModelAnswer(Buffer.concat(chunks), modelListPolicy)
+              res.writeHead(answer.status, { ...responseHeaders, 'content-length': String(answer.body.length) })
+              res.end(answer.body)
+              finish!(answer.status, buyerRequestId)
             })
             return
           }
@@ -1641,20 +1696,34 @@ function normalizeSource(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64)
 }
 
-/** A `/v1/models` listing without the models the policy does not allow (matched by id or alias). */
-function filterModelList(body: Buffer, policy: RoutingPolicy): Buffer {
-  let listing: { data?: unknown }
+function modelEntryAllowed(entry: { id?: unknown; aliases?: unknown } | null | undefined, policy: RoutingPolicy): boolean {
+  const names = [entry?.id, ...(Array.isArray(entry?.aliases) ? entry.aliases : [])]
+  return names.some((name) => typeof name === 'string' && policyAllowsModel(policy, name))
+}
+
+/**
+ * A `/v1/models` listing without the models the policy does not allow (matched
+ * by id or alias), or for `/v1/models/<id>` a 404 when that model is not allowed.
+ */
+function filterModelAnswer(body: Buffer, policy: RoutingPolicy): { status: number; body: Buffer } {
+  let answer: { data?: unknown; id?: unknown; aliases?: unknown }
   try {
-    listing = JSON.parse(body.toString('utf8')) as { data?: unknown }
+    answer = JSON.parse(body.toString('utf8')) as typeof answer
   } catch {
-    return body
+    return { status: 200, body }
   }
-  if (!listing || !Array.isArray(listing.data)) return body
-  listing.data = listing.data.filter((entry: { id?: unknown; aliases?: unknown }) => {
-    const names = [entry?.id, ...(Array.isArray(entry?.aliases) ? entry.aliases : [])]
-    return names.some((name) => typeof name === 'string' && policyAllowsModel(policy, name))
-  })
-  return Buffer.from(JSON.stringify(listing), 'utf8')
+  if (answer && Array.isArray(answer.data)) {
+    answer.data = answer.data.filter((entry: { id?: unknown; aliases?: unknown }) => modelEntryAllowed(entry, policy))
+    return { status: 200, body: Buffer.from(JSON.stringify(answer), 'utf8') }
+  }
+  if (answer && typeof answer.id === 'string' && !modelEntryAllowed(answer, policy)) {
+    // The same answer the buyer gives for a model it does not know, so the key learns nothing about it.
+    return {
+      status: 404,
+      body: Buffer.from(JSON.stringify({ error: { message: `Model "${answer.id}" was not found on the network.`, type: 'invalid_request_error', code: 'model_not_found' } }), 'utf8'),
+    }
+  }
+  return { status: 200, body }
 }
 
 function canonicalizeRoute(method: string, path: string): CanonicalRoute | null {
@@ -1669,5 +1738,16 @@ function canonicalizeRoute(method: string, path: string): CanonicalRoute | null 
   const route = ALLOWED_ROUTES.find((allowed) =>
     allowed.method === method && candidates.has(allowed.prefix),
   )
-  return route ? { path: `${route.prefix}${query}`, prefix: route.prefix, paid: route.paid, local: route.local ?? false } : null
+  if (route) return { path: `${route.prefix}${query}`, prefix: route.prefix, paid: route.paid, local: route.local ?? false }
+
+  if (method === 'GET') {
+    for (const candidate of candidates) {
+      if (!candidate.startsWith(MODEL_DETAIL_PREFIX) || candidate.length === MODEL_DETAIL_PREFIX.length) continue
+      // The id as the client sent it (ids are percent-encoded ASCII, so lowercasing kept its length); the buyer decodes and matches it.
+      const rawPathname = queryIndex === -1 ? path : path.slice(0, queryIndex)
+      const id = rawPathname.slice(rawPathname.length - (candidate.length - MODEL_DETAIL_PREFIX.length))
+      return { path: `${MODEL_DETAIL_PREFIX}${id}${query}`, prefix: MODELS_PATH, paid: false, local: false }
+    }
+  }
+  return null
 }

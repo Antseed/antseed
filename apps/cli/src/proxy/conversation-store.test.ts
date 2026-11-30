@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -7,6 +7,12 @@ import { ConversationStore, CONVERSATIONS_FILE, conversationId } from './convers
 
 async function makeDir(): Promise<string> {
   return mkdtemp(join(tmpdir(), 'antseed-conv-'))
+}
+
+/** Ids of the conversations saved in `dir`, read from the raw file. */
+async function savedConversationIds(dir: string): Promise<string[]> {
+  const raw = JSON.parse(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')) as { conversations: Array<{ id: string }> }
+  return raw.conversations.map((record) => record.id)
 }
 
 test('conversation router settings persist independently, clone inputs and clear back to inheritance', async (context) => {
@@ -35,6 +41,59 @@ test('conversation router settings persist independently, clone inputs and clear
   assert.equal(reloaded.get(first.id)?.pinnedModel, null)
   await reloaded.flush()
   assert.equal(new ConversationStore(dir).get(first.id)?.routingSelection, null)
+})
+
+test('a burst of requests is written once, when the batch timer fires, not once per change', async (context) => {
+  const dir = await makeDir()
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const store = new ConversationStore(dir)
+  context.after(async () => { await store.flush(); await rm(dir, { recursive: true, force: true }) })
+  for (let i = 0; i < 100; i += 1) {
+    const record = store.touch({ tool: 'vpr', sessionKey: `chat-${i % 5}`, lastModel: 'a'.repeat(40) + '@model' })
+    store.recordRoutedModel(record.id, 'a'.repeat(40) + '@model')
+    store.setLastRouter(record.id, i % 2 === 0 ? null : 'b'.repeat(40) + '@router')
+  }
+  context.mock.timers.tick(1_999)
+  await assert.rejects(readFile(join(dir, CONVERSATIONS_FILE), 'utf8'), { code: 'ENOENT' })
+
+  context.mock.timers.tick(1)
+  await store.flush()
+  const raw = JSON.parse(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')) as { conversations: unknown[] }
+  assert.equal(raw.conversations.length, 5)
+})
+
+test('a batch whose write failed is written by the next flush, with no new activity', async (context) => {
+  const dir = await makeDir()
+  const store = new ConversationStore(dir)
+  context.after(async () => { await store.flush(); await rm(dir, { recursive: true, force: true }) })
+  // A directory where the file belongs makes the write fail.
+  await mkdir(join(dir, CONVERSATIONS_FILE, 'blocker'), { recursive: true })
+  store.touch({ tool: 'vpr', sessionKey: 'kept' })
+  await store.flush()
+
+  await rm(join(dir, CONVERSATIONS_FILE), { recursive: true })
+  await store.flush()
+  assert.deepEqual(await savedConversationIds(dir), [conversationId('vpr', 'kept')])
+})
+
+test('a closed store never writes again after its last write failed', async (context) => {
+  const dir = await makeDir()
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  context.after(() => rm(dir, { recursive: true, force: true }))
+  const stopped = new ConversationStore(dir)
+  await mkdir(join(dir, CONVERSATIONS_FILE, 'blocker'), { recursive: true })
+  stopped.touch({ tool: 'vpr', sessionKey: 'old' })
+  await stopped.close()
+
+  // The next buyer takes the directory over and saves its own chats.
+  await rm(join(dir, CONVERSATIONS_FILE), { recursive: true })
+  const successor = new ConversationStore(dir)
+  successor.touch({ tool: 'vpr', sessionKey: 'new' })
+  await successor.flush()
+  context.mock.timers.tick(60_000)
+  await stopped.flush()
+
+  assert.deepEqual(await savedConversationIds(dir), [conversationId('vpr', 'new')])
 })
 
 test('explicit model pins replace router overrides but automatic affinity does not', async (context) => {
