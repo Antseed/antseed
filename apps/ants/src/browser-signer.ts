@@ -91,6 +91,25 @@ export class BrowserSigning {
     timer.unref();
     return timer;
   }
+  /** True when a switch may drop the pending request: nothing was submitted and no wallet prompt is open. */
+  get switchable(): boolean {
+    const request = this.pending?.request;
+    return !!request && !request.submittedHash && !request.approvalStarted;
+  }
+  /**
+   * Abandon a request the user can no longer finish (wallet prompt closed or lost, page reloaded).
+   * Once a transaction hash was reported it must still be reconciled, so it cannot be cancelled.
+   */
+  abandon(id: string): void {
+    const pending = this.pending;
+    if (!pending || pending.request.id !== id) throw new Error('This wallet request is no longer active.');
+    if (pending.request.submittedHash) throw new Error('This transaction was already submitted. Wait for its confirmation.');
+    clearTimeout(pending.timer);
+    this.pending = null;
+    pending.reject(new Error(pending.request.approvalStarted
+      ? 'You cancelled this wallet request. If your wallet still shows it, reject it there; nothing was automatically resubmitted.'
+      : 'You cancelled this wallet request. No transaction was submitted.'));
+  }
   begin(id: string): void {
     const pending = this.pending;
     const request = pending?.request;

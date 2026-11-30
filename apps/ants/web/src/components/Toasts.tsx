@@ -17,6 +17,7 @@ export function Toasts() {
             {toast.body ? <div className="toast-text">{toast.body}</div> : null}
             {toast.hash ? <TxLink hash={toast.hash} /> : null}
             {toast.link ? <a className="toast-link" href={toast.link.href}>{toast.link.label} →</a> : null}
+            {toast.action ? <button type="button" className="toast-action" onClick={toast.action.onClick}>{toast.action.label}</button> : null}
           </div>
           <IconButton label="Dismiss" className="toast-close" onClick={() => dismissToast(toast.id)}>
             <CloseIcon />

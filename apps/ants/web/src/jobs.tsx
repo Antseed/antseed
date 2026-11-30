@@ -33,6 +33,8 @@ export interface Toast {
   sticky: boolean;
   /** Optional follow-up link ("View my positions" after a stake). */
   link?: { href: string; label: string };
+  /** Optional inline action ("Cancel request" on a wallet approval that can no longer finish). */
+  action?: { label: string; onClick: () => void };
 }
 
 /** Jobs that create or grow a position; their completion toast links to the positions page. */

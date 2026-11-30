@@ -194,7 +194,9 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
           return { ok: true, data: { changed: false } };
         }
         // Check before cancelling: a refused switch must not poison the running job's signer.
-        if (jobs.busy && !(next === null && body.disconnect)) return reply.code(409).send({ ok: false, error: 'Waiting for the previous wallet action to finish. Submitted transactions are still tracked.' });
+        // An unopened approval is dropped on switch (the job fails); an open prompt or a submitted
+        // transaction keeps the session until it is approved, rejected or cancelled from its notice.
+        if (jobs.busy && !(next === null && body.disconnect) && !browserSigning.switchable) return reply.code(409).send({ ok: false, error: 'A wallet request is still open. Approve or reject it in your wallet, or cancel it from its notification.' });
         browserSigning.cancel();
         context.address = selectedAddress ?? next ?? context.address;
         if (!selectedAddress) context.buyerAddress = await buyerAccountFor(next);
@@ -212,6 +214,10 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
     });
     app.post<{ Body: { id: string } }>('/api/wallet/begin', async (request, reply) => {
       try { browserSigning.begin(request.body.id); return { ok: true, data: {} }; }
+      catch (error) { return reply.code(409).send({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+    });
+    app.post<{ Body: { id: string } }>('/api/wallet/cancel', async (request, reply) => {
+      try { browserSigning.abandon(request.body?.id); return { ok: true, data: {} }; }
       catch (error) { return reply.code(409).send({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
     app.get('/api/wallet/request', async () => {

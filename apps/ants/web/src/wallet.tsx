@@ -91,7 +91,8 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
           }
         } catch (e) {
           if (!stopped) {
-            setError(e instanceof Error ? e.message : String(e));
+            // 409: a wallet request is still open; its own notice offers the way out, so retry quietly.
+            if (!(e instanceof ApiError && e.status === 409)) setError(e instanceof Error ? e.message : String(e));
             if (config.selectedAddress && e instanceof ApiError && e.status === 400) invalidateAll();
             else timer = setTimeout(() => sync(refresh), 1500);
           }
@@ -127,11 +128,19 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
     if (!pending?.jobId) return;
     const job = jobs.find(item => item.id === pending.jobId);
     if (!job || job.status !== 'running') return;
-    const stage = pending.submittedHash ? 'Submitted' : 'Awaiting wallet approval';
+    const stage = pending.submittedHash ? 'Submitted' : pending.approvalStarted ? 'Confirm in your wallet' : 'Awaiting wallet approval';
     if (announced.current.get(pending.id) === stage) return;
     if (announced.current.get(pending.id) === 'Submitted') return;
     announced.current.set(pending.id, stage);
-    pushToast({ tone: 'info', jobId: pending.jobId, title: `${titleForJob(pending.jobId)} · ${stage}`, body: pending.submittedHash ? 'Waiting for on-chain confirmation.' : 'No transaction has been submitted yet.', hash: pending.submittedHash, sticky: true });
+    const body = pending.submittedHash ? 'Waiting for on-chain confirmation.'
+      : pending.approvalStarted ? 'If the wallet prompt closed or nothing happened, cancel this request and try again.'
+      : 'No transaction has been submitted yet.';
+    const id = pending.id;
+    // Until a hash is reported, the request can always be abandoned so a lost prompt never blocks the session.
+    const action = pending.submittedHash ? undefined : { label: 'Cancel request', onClick: () => {
+      request('/api/wallet/cancel', { method: 'POST', body: { id } }).catch(e => setError(e instanceof Error ? e.message : String(e)));
+    } };
+    pushToast({ tone: 'info', jobId: pending.jobId, title: `${titleForJob(pending.jobId)} · ${stage}`, body, hash: pending.submittedHash, sticky: true, ...(action ? { action } : {}) });
   }, [pending, jobs, pushToast, titleForJob]);
   const approve = useCallback(async () => {
     if (!pending || !wallet || processing.current || pending.submittedHash) return;

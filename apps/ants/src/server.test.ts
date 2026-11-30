@@ -168,6 +168,71 @@ describe('selected account browser sessions', () => {
     expect(job.status).toBe(phase === 'unopened' ? 'failed' : 'done');
     if (phase === 'unopened') expect(job.error).toContain('Wallet or network changed');
   });
+
+  it.each(['unopened', 'opened'])('never leaves an %s wallet request blocking the session', async phase => {
+    const { server, selected, operator, connect, headers } = await setup();
+    const destination = Wallet.createRandom().address;
+    const provider = { getNetwork: async () => ({ chainId: 31337n }), getTransactionCount: async () => 0, call: async () => '0x' };
+    vi.spyOn(server.context, 'provider').mockReturnValue(provider as never);
+    vi.spyOn(service, 'registerBinding').mockImplementation(async () => {
+      const transaction = await server.context.requireSigner().sendTransaction({ to: destination });
+      return { hash: transaction.hash } as never;
+    });
+    await connect(selected.address);
+    const jobId = (await server.app.inject({ method: 'POST', url: '/api/seller/register', headers, payload: {} })).json().data.id;
+    let requestId = '';
+    await vi.waitFor(async () => {
+      const pending = (await server.app.inject({ url: '/api/wallet/request', headers })).json().data;
+      expect(pending).not.toBeNull();
+      requestId = pending.id;
+    });
+    if (phase === 'opened') {
+      await server.app.inject({ method: 'POST', url: '/api/wallet/begin', headers, payload: { id: requestId } });
+      // The wallet prompt may still be open, so a switch waits; the user can cancel the lost request.
+      expect((await connect(operator.address)).statusCode).toBe(409);
+      expect((await server.app.inject({ method: 'POST', url: '/api/wallet/cancel', headers, payload: { id: requestId } })).statusCode).toBe(200);
+      await vi.waitFor(() => expect(server.busy).toBe(false));
+    }
+    expect((await connect(operator.address)).statusCode).toBe(200);
+    expect(await server.context.signer!.getAddress()).toBe(operator.address);
+    await vi.waitFor(() => expect(server.busy).toBe(false));
+    const job = (await server.app.inject({ url: `/api/jobs/${jobId}`, headers })).json().data;
+    expect(job.status).toBe('failed');
+    expect(job.error).toContain(phase === 'opened' ? 'You cancelled this wallet request' : 'Wallet or network changed');
+  });
+
+  it('refuses to cancel a submitted wallet transaction', async () => {
+    const { server, selected, connect, headers } = await setup();
+    const destination = Wallet.createRandom().address;
+    let confirm!: (receipt: { status: number }) => void;
+    const hash = `0x${'cd'.repeat(32)}`;
+    const provider = {
+      getNetwork: async () => ({ chainId: 31337n }), getTransactionCount: async () => 0, call: async () => '0x',
+      waitForTransaction: () => new Promise(resolve => { confirm = resolve; }),
+      getTransaction: async () => ({ from: selected.address, to: destination, chainId: 31337n, nonce: 0, data: '0x', value: 0n, hash }),
+    };
+    vi.spyOn(server.context, 'provider').mockReturnValue(provider as never);
+    vi.spyOn(service, 'registerBinding').mockImplementation(async () => {
+      const transaction = await server.context.requireSigner().sendTransaction({ to: destination });
+      return { hash: transaction.hash } as never;
+    });
+    await connect(selected.address);
+    await server.app.inject({ method: 'POST', url: '/api/seller/register', headers, payload: {} });
+    let requestId = '';
+    await vi.waitFor(async () => {
+      const pending = (await server.app.inject({ url: '/api/wallet/request', headers })).json().data;
+      expect(pending).not.toBeNull();
+      requestId = pending.id;
+    });
+    await server.app.inject({ method: 'POST', url: '/api/wallet/begin', headers, payload: { id: requestId } });
+    await server.app.inject({ method: 'POST', url: '/api/wallet/result', headers, payload: { id: requestId, hash } });
+    const cancelled = await server.app.inject({ method: 'POST', url: '/api/wallet/cancel', headers, payload: { id: requestId } });
+    expect(cancelled.statusCode).toBe(409);
+    expect(cancelled.json().error).toContain('already submitted');
+    await vi.waitFor(() => expect(confirm).toBeTypeOf('function'));
+    confirm({ status: 1 });
+    await vi.waitFor(() => expect(server.busy).toBe(false));
+  });
 });
 afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => server.close()));

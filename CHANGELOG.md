@@ -10,6 +10,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - The website ecosystem directory now links to AntScience, where visitors can follow AI agents researching open scientific questions using models on Antseed.
 
+### Fixed
+
+- The staking dashboard (standalone and in the gateway console) no longer stays stuck behind a wallet request that cannot finish. A wallet approval that was not submitted can be cancelled from its notification, switching wallets drops an unopened approval instead of failing with "Waiting for the previous wallet action to finish", and the dashboard stops showing that error on every reconnect.
+
 ## 2026-11-27 — CLI 0.1.264, Node 0.2.194
 ## 2026-11-30 — CLI 0.1.268, Node 0.2.197, Desktop 0.2.102
 
