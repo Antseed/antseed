@@ -64,10 +64,10 @@ const runwareApi = (answer?: (task: Record<string, unknown>) => Response | Promi
   }));
   return json({ data: results });
 });
-const sentTask = (fetchMock: ReturnType<typeof runwareApi>) => {
-  const call = fetchMock.mock.calls.find(([url]) => url === API);
-  return JSON.parse(call![1]!.body as string)[0] as Record<string, unknown>;
-};
+/** Every task sent to Runware's task API, in order. */
+const sentTasks = (fetchMock: ReturnType<typeof runwareApi>) =>
+  fetchMock.mock.calls.filter(([url]) => url === API).map(([, init]) => JSON.parse(init!.body as string)[0] as Record<string, unknown>);
+const sentTask = (fetchMock: ReturnType<typeof runwareApi>) => sentTasks(fetchMock)[0]!;
 const generation = (body: object, headers: Record<string, string> = {}): SerializedHttpRequest => ({
   requestId: 'r', method: 'POST', path: '/v1/images/generations', headers: { 'content-type': 'application/json', ...headers }, body: Buffer.from(JSON.stringify(body)),
 });
@@ -383,14 +383,14 @@ describe('requests', () => {
     vi.stubGlobal('fetch', refusing);
     const response = await (await ready()).handleRequest(generation({ model: SEEDREAM, prompt: 'x' }));
     expect(response.statusCode).toBe(200);
-    const sent = refusing.mock.calls.filter(([url]) => url === API).map(([, init]) => JSON.parse(init!.body as string)[0]);
+    const sent = sentTasks(refusing);
     expect(sent.map(task => [task.width, task.height])).toEqual([[undefined, undefined], [1024, 1024]]);
-    expect(sent[1].taskUUID).not.toBe(sent[0].taskUUID);
+    expect(sent[1]!.taskUUID).not.toBe(sent[0]!.taskUUID);
     // FLUX 3 says it as a missing width and height.
     const flux = runwareApi(task => (task.width === undefined ? json({ errors: [{ code: 'missingParameter', parameter: 'width and height', message: 'Missing required parameter.' }] }, 400) : json({ data: [{ taskType: 'imageInference', taskUUID: task.taskUUID, imageBase64Data: 'QQ==' }] })));
     vi.stubGlobal('fetch', flux);
     expect((await (await ready()).handleRequest(generation({ model: SEEDREAM, prompt: 'x' }))).statusCode).toBe(200);
-    expect(flux.mock.calls.filter(([url]) => url === API)).toHaveLength(2);
+    expect(sentTasks(flux)).toHaveLength(2);
     // A model that picks its own size is never sent one, explicit auto included.
     const choosing = runwareApi();
     vi.stubGlobal('fetch', choosing);
@@ -400,11 +400,20 @@ describe('requests', () => {
     const always = runwareApi(() => missing());
     vi.stubGlobal('fetch', always);
     expect((await (await ready()).handleRequest(generation({ model: SEEDREAM, prompt: 'x' }))).statusCode).toBe(400);
-    expect(always.mock.calls.filter(([url]) => url === API)).toHaveLength(2);
+    expect(sentTasks(always)).toHaveLength(2);
     const other = runwareApi(() => json({ errors: [{ code: 'invalidPositivePrompt', message: 'Invalid prompt.' }] }, 400));
     vi.stubGlobal('fetch', other);
     expect((await (await ready()).handleRequest(generation({ model: SEEDREAM, prompt: 'x' }))).statusCode).toBe(400);
-    expect(other.mock.calls.filter(([url]) => url === API)).toHaveLength(1);
+    expect(sentTasks(other)).toHaveLength(1);
+    // Never a second paid task: not when Runware made an image for the task, nor for an error about another task.
+    const madeOne = runwareApi(task => json({ data: [{ taskType: 'imageInference', taskUUID: task.taskUUID, imageBase64Data: 'QQ==' }], errors: [{ code: 'missingDimensionParameters', taskUUID: task.taskUUID }] }));
+    vi.stubGlobal('fetch', madeOne);
+    await (await ready()).handleRequest(generation({ model: SEEDREAM, prompt: 'x' }));
+    expect(sentTasks(madeOne)).toHaveLength(1);
+    const elsewhere = runwareApi(() => json({ errors: [{ code: 'missingDimensionParameters', taskUUID: 'another-task' }] }, 400));
+    vi.stubGlobal('fetch', elsewhere);
+    expect((await (await ready()).handleRequest(generation({ model: SEEDREAM, prompt: 'x' }))).statusCode).toBe(400);
+    expect(sentTasks(elsewhere)).toHaveLength(1);
   });
 
   it('answers Runware\'s rate limit 429 with its Retry-After, whether its status or its body says it', async () => {

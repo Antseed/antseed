@@ -210,11 +210,13 @@ const plugin: AntseedProviderPlugin = {
       const air = airOf.get(service)!;
       const schema = schemas.get(air) ?? null;
       const images = form ? { images: await Promise.all(form.images.map(imageDataUrl)), ...(form.mask ? { mask: await imageDataUrl(form.mask) } : {}) } : null;
-      let task = runwareImageTask(air, schema, fields, images, randomUUID());
+      const task = runwareImageTask(air, schema, fields, images, randomUUID());
       const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 
-      type Attempt = { unread: SerializedHttpResponse } | { upstream: Response; answer: Record<string, unknown> | null; verdict: RunwareCreateAnswer };
-      /** Sends a task and reads Runware's answer, or the response to give when it can't be read. */
+      type Attempt =
+        | { unread: SerializedHttpResponse }
+        | { sent: Record<string, unknown>; upstream: Response; answer: Record<string, unknown> | null; verdict: RunwareCreateAnswer };
+      /** Sends a task and reads Runware's answer, kept with the task sent, or the response to give when it can't be read. */
       const submit = async (sent: Record<string, unknown>): Promise<Attempt> => {
         const upstream = await runwareTasks(apiUrl, authorization, [sent], signal);
         // A rate limit or a refused key says all by its status; its body may never come.
@@ -226,22 +228,23 @@ const plugin: AntseedProviderPlugin = {
         }
         const answer = body ? parseJsonObject(body) : null;
         // Classified as the video plugin classifies a create: the seller's account, a rate limit, or the request refused.
-        return { upstream, answer, verdict: classifyRunwareCreate(upstream.status, answer, sent.taskUUID as string) };
+        return { sent, upstream, answer, verdict: classifyRunwareCreate(upstream.status, answer, sent.taskUUID as string) };
       };
 
       let attempt = await submit(task);
       // A generation without a size is sent as the buyer asked, so a model that picks its own size does. One that refuses
-      // it for having none (Seedream 5.0, FLUX 3) gets it again at OpenAI's default size, once.
-      const sized = !('unread' in attempt) && attempt.verdict.outcome === 'refused' && !images
-        && runwareErrors(attempt.answer).some(refusesMissingSize)
-        ? withDefaultSize(task, schema, randomUUID()) : null;
-      if (sized) {
-        task = sized;
-        attempt = await submit(sized);
+      // it for having none (Seedream 5.0, FLUX 3) gets it again at OpenAI's default size, once: only when Runware made
+      // nothing for the task and its error is about this task, so the seller never pays for two.
+      if (!('unread' in attempt) && attempt.verdict.outcome === 'refused' && !images) {
+        const uuid = attempt.sent.taskUUID;
+        const madeNothing = !runwareData(attempt.answer).some(entry => entry.taskUUID === uuid);
+        const refusedForSize = runwareErrors(attempt.answer).some(entry => refusesMissingSize(entry) && (entry.taskUUID === undefined || entry.taskUUID === uuid));
+        const sized = madeNothing && refusedForSize ? withDefaultSize(attempt.sent, schema, randomUUID()) : null;
+        if (sized) attempt = await submit(sized);
       }
       if ('unread' in attempt) return attempt.unread;
-      const { upstream, answer, verdict } = attempt;
-      const taskUUID = task.taskUUID as string;
+      const { sent, upstream, answer, verdict } = attempt;
+      const taskUUID = sent.taskUUID as string;
       switch (verdict.outcome) {
         case 'out_of_credit':
           return openAiError(request.requestId, 402, 'The seller\'s upstream account is out of credit');
@@ -254,7 +257,7 @@ const plugin: AntseedProviderPlugin = {
         case 'refused':
           return openAiError(request.requestId, verdict.status, verdict.reason);
         case 'accepted': {
-          const url = task.outputType === 'URL';
+          const url = sent.outputType === 'URL';
           const data = runwareData(answer).filter(entry => entry.taskUUID === taskUUID).flatMap((entry): Array<{ url: string } | { b64_json: string }> => {
             if (url) return typeof entry.imageURL === 'string' && entry.imageURL.startsWith('https://') ? [{ url: entry.imageURL }] : [];
             return typeof entry.imageBase64Data === 'string' && entry.imageBase64Data ? [{ b64_json: entry.imageBase64Data }] : [];
