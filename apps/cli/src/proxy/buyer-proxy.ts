@@ -141,7 +141,6 @@ import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import {
   extractConversationIdentity,
   requestClientTool,
-  extractFirstUserSnippet,
   isCompletionRequestPath,
   isTitleGenerationRequest,
   parseRequestBodyObject,
@@ -4740,7 +4739,6 @@ export class BuyerProxy {
     const { id } = this._conversations.touch({
       tool: conversationIdentity.tool,
       sessionKey: conversationIdentity.parentSessionKey ?? conversationIdentity.sessionKey,
-      snippet: storedConversation?.snippet ? null : extractFirstUserSnippet(conversationBody),
       lastModel: null,
     })
     // Inference attempts link to this ID so fallbacks count as one chat turn.
@@ -4798,7 +4796,7 @@ export class BuyerProxy {
     }
 
     // Track the conversation (subagent traffic rolls up into the parent
-    // chat). The snippet is only extracted the first time a chat is seen.
+    // chat). Only its identity, route and counters are kept, never its content.
     // A thread the tool opened for its own housekeeping is routed and paid
     // for normally, but is not a chat — Codex titles every new chat from one.
     if (conversationIdentity?.isUserThread) {
@@ -4815,7 +4813,6 @@ export class BuyerProxy {
       // outranks the default route for every later turn, which would strand
       // the whole session on a model the user never picked.
       const titleTurn = isTitleGenerationRequest(conversationBody)
-      const snippet = known?.snippet ? null : extractFirstUserSnippet(conversationBody)
       // Some tools (T3/Claude) fire title-only requests when a new chat opens.
       // Route them normally, but do not create a blank Antseed conversation row
       // until the first genuine user turn arrives.
@@ -4823,9 +4820,6 @@ export class BuyerProxy {
         const tracked = this._conversations.touch({
           tool: conversationIdentity.tool,
           sessionKey: trackedKey,
-          // Extract until a label sticks: a tool's title-generation request can
-          // race ahead of the first real turn and create the row snippet-less.
-          snippet,
           lastModel: titleTurn ? null : resolvedModel,
         })
         const explicitConversationPin = resolvedModel && (

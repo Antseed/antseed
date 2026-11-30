@@ -5878,7 +5878,6 @@ test('per-chat pin overrides the default routed model for the antseed alias', as
     }))
     const second = store.get('codex-exec:sess-2')
     assert.equal(second?.lastModel, defaultRoute)
-    assert.equal(second?.snippet, 'second chat')
     await store.flush()
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -5983,8 +5982,36 @@ test('a thread the tool opened for itself never becomes a chat', async () => {
     }))
 
     assert.deepEqual(store.list().map((c: any) => c.id), ['codex-desktop:thread-real'])
-    assert.equal(store.get('codex-desktop:thread-real')?.snippet, 'yo')
     await store.flush()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a tracked chat turn leaves none of its prompt in conversations.json', async () => {
+  const { proxy, dir } = await makeConversationProxy()
+  try {
+    ;(proxy as any)._defaultRoutedModel = `${'aa'.repeat(20)}@default-model`
+    const store = (proxy as any)._conversations
+    await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/messages',
+      headers: { 'user-agent': 'claude-cli/2.0 (external)', 'x-claude-code-session-id': 'cc_private' },
+      body: {
+        model: 'antseed',
+        messages: [{ role: 'user', content: 'summarize the acme merger memo' }],
+      },
+    }))
+    await store.flush()
+
+    // The chat is tracked for routing and spend, without any of its content.
+    assert.deepEqual(store.list().map((c: any) => c.id), ['claude-code:cc_private'])
+    const written = await readFile(join(dir, 'conversations.json'), 'utf8')
+    assert.equal(written.includes('acme'), false, 'conversations.json holds prompt text')
+    assert.equal(written.includes('snippet'), false, 'conversations.json holds a snippet field')
+
+    const list = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/conversations' }))
+    assert.equal(list.statusCode, 200)
+    assert.equal(list.body.includes('acme'), false, '/_antseed/conversations returns prompt text')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -5994,11 +6021,11 @@ test('conversation control endpoints list, rename, pin, reject bad pins, delete'
   const { proxy, dir } = await makeConversationProxy()
   try {
     const store = (proxy as any)._conversations
-    store.touch({ tool: 'opencode', sessionKey: 'ses_x', snippet: 'refactor the login flow' })
+    store.touch({ tool: 'opencode', sessionKey: 'ses_x' })
 
     const list = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/conversations' }))
     assert.equal(list.statusCode, 200)
-    const listed = JSON.parse(list.body) as { ok: boolean; conversations: Array<{ id: string; snippet: string }> }
+    const listed = JSON.parse(list.body) as { ok: boolean; conversations: Array<{ id: string }> }
     assert.equal(listed.ok, true)
     assert.equal(listed.conversations.length, 1)
     assert.equal(listed.conversations[0]?.id, 'opencode:ses_x')
@@ -6172,7 +6199,7 @@ Input: one user message from the start of a session.`,
         messages: [{ role: 'user', content: 'fix the login bug' }],
       },
     }))
-    assert.equal(store.get('claude-code:cc_race')?.snippet, 'fix the login bug')
+    assert.ok(store.get('claude-code:cc_race'))
     await store.flush()
   } finally {
     await rm(dir, { recursive: true, force: true })

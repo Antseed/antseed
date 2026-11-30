@@ -2,16 +2,21 @@ import { readFileSync } from 'node:fs'
 import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isRoutingSelection, type RoutingSelection, type RoutingServiceTarget } from '@antseed/node'
-import { isCursorEnvironmentSnippet, sanitizeStoredSnippet } from './conversation-identity.js'
+import { isCursorEnvironmentSnippet } from './conversation-identity.js'
 
 /**
  * File-backed store for tool conversations seen by the buyer proxy.
  *
  * Each record maps one tool chat session (identified on the wire — see
- * conversation-identity.ts) to a display label and an optional per-chat
- * routed-model affinity. Persists as `conversations.json` in the buyer data dir,
- * written atomically (tmp + rename) with writes serialized behind a queue,
- * mirroring how buyer.state.json is handled. No database involved.
+ * conversation-identity.ts) to an optional user-assigned label, a per-chat
+ * routed-model affinity and spend counters. Persists as `conversations.json`
+ * in the buyer data dir, written atomically (tmp + rename) with writes
+ * serialized behind a queue, mirroring how buyer.state.json is handled. No
+ * database involved.
+ *
+ * A record never holds request or response content. Older versions also
+ * stored a `snippet` (the start of the chat's first prompt); loading a file
+ * that still has one rewrites it without.
  */
 
 export type ConversationRouterSelection = Extract<RoutingSelection, { kind: 'router' }> & { service: RoutingServiceTarget }
@@ -22,9 +27,7 @@ export type StoredConversation = {
   id: string
   tool: string
   sessionKey: string
-  /** First genuine user prompt, captured when the conversation is first seen. */
-  snippet: string
-  /** User-assigned name; overrides the snippet for display when set. */
+  /** User-assigned name, for display. */
   label: string | null
   /** Per-chat route as `<peerId>@<service>`. Automatic routes are soft
       affinity; user-selected routes are hard pins. Null only until the
@@ -79,21 +82,27 @@ function sanitizeCounter(value: unknown): string {
   }
 }
 
-function sanitizeRecord(value: unknown): StoredConversation | null {
+/** True for a persisted row that still carries the removed `snippet` field. */
+function hasLegacySnippet(value: unknown): boolean {
+  return !!value && typeof value === 'object' && 'snippet' in value
+}
+
+/** A row as loaded, with the `snippet` an older version stored beside it. The
+    snippet is used once, to heal legacy rows, and is never kept or written. */
+type LoadedConversation = { record: StoredConversation; legacySnippet: string }
+
+function sanitizeRecord(value: unknown): LoadedConversation | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const record = value as Record<string, unknown>
   const tool = typeof record.tool === 'string' ? record.tool : ''
   const sessionKey = typeof record.sessionKey === 'string' ? record.sessionKey : ''
   if (!tool || !sessionKey) return null
-  const rawSnippet = typeof record.snippet === 'string' ? record.snippet : ''
-  const normalizedTool = tool === 'public-tunnel' && isCursorEnvironmentSnippet(rawSnippet) ? 'cursor' : tool
-  return {
+  const legacySnippet = typeof record.snippet === 'string' ? record.snippet.trim() : ''
+  const normalizedTool = tool === 'public-tunnel' && isCursorEnvironmentSnippet(legacySnippet) ? 'cursor' : tool
+  return { legacySnippet, record: {
     id: conversationId(normalizedTool, sessionKey),
     tool: normalizedTool,
     sessionKey,
-    // Persisted snippets are re-cleaned so rows written by older extraction
-    // rules (raw XML wrappers, title-request text) heal on reload.
-    snippet: sanitizeStoredSnippet(rawSnippet),
     label: typeof record.label === 'string' && record.label.length > 0 ? record.label : null,
     pinnedModel: typeof record.pinnedModel === 'string' && record.pinnedModel.length > 0 ? record.pinnedModel : null,
     peerSource: record.peerSource === 'user' ? 'user' : 'auto',
@@ -109,7 +118,7 @@ function sanitizeRecord(value: unknown): StoredConversation | null {
     requestCount: typeof record.requestCount === 'number' && record.requestCount > 0 ? record.requestCount : 0,
     createdAt: typeof record.createdAt === 'number' ? record.createdAt : Date.now(),
     lastActiveAt: typeof record.lastActiveAt === 'number' ? record.lastActiveAt : Date.now(),
-  }
+  } }
 }
 
 /** Droid used to send its title helper under a separate synthetic session,
@@ -118,22 +127,24 @@ function sanitizeRecord(value: unknown): StoredConversation | null {
     times even though both are reactivated together.
     New requests are filtered before storage; this only heals those legacy
     pairs, using the captured helper/full-prompt average token sizes to avoid merging
-    genuine chats that happen to start with the same text. */
-function removeLegacyDroidTitleDuplicates(records: StoredConversation[]): StoredConversation[] {
+    genuine chats that happen to start with the same text. The pairs can only
+    be told apart while the file still has their snippets, so this runs on the
+    load that removes them. */
+function removeLegacyDroidTitleDuplicates(loaded: LoadedConversation[]): StoredConversation[] {
   const duplicateIds = new Set<string>()
-  for (const candidate of records) {
-    if (candidate.tool !== 'droid' || !candidate.snippet || candidate.label) continue
+  for (const { record: candidate, legacySnippet } of loaded) {
+    if (candidate.tool !== 'droid' || !legacySnippet || candidate.label) continue
     const candidateRequests = BigInt(Math.max(candidate.requestCount, 1))
     if (BigInt(candidate.inputTokens) > LEGACY_DROID_TITLE_MAX_INPUT_TOKENS * candidateRequests) continue
-    const matchingChat = records.some((record) => (
+    const matchingChat = loaded.some(({ record, legacySnippet: other }) => (
       record.id !== candidate.id
       && record.tool === 'droid'
-      && record.snippet === candidate.snippet
+      && other === legacySnippet
       && BigInt(record.inputTokens) >= LEGACY_DROID_CHAT_MIN_INPUT_TOKENS * BigInt(Math.max(record.requestCount, 1))
     ))
     if (matchingChat) duplicateIds.add(candidate.id)
   }
-  return duplicateIds.size === 0 ? records : records.filter((record) => !duplicateIds.has(record.id))
+  return loaded.map(({ record }) => record).filter((record) => !duplicateIds.has(record.id))
 }
 
 export class ConversationStore {
@@ -155,17 +166,26 @@ export class ConversationStore {
     } catch {
       return // first run — no file yet
     }
+    // A file from a version that stored snippets is rewritten at once, so an
+    // idle buyer does not keep prompt text until its next request. So is a
+    // file that cannot be parsed, which may hold some too.
+    let rewrite = false
     try {
       const parsed = JSON.parse(raw) as { conversations?: unknown[] }
-      const records = removeLegacyDroidTitleDuplicates((parsed.conversations ?? [])
+      const rows = Array.isArray(parsed.conversations) ? parsed.conversations : []
+      rewrite = rows.some(hasLegacySnippet)
+      const records = removeLegacyDroidTitleDuplicates(rows
         .map(sanitizeRecord)
-        .filter((record): record is StoredConversation => record !== null)
-        .sort((a, b) => a.lastActiveAt - b.lastActiveAt)) // map order tracks recency
+        .filter((loaded): loaded is LoadedConversation => loaded !== null)
+        .sort((a, b) => a.record.lastActiveAt - b.record.lastActiveAt)) // map order tracks recency
       for (const record of records) {
         this._byId.set(record.id, record)
       }
-    } catch { /* corrupted file — start clean, next write repairs it */ }
+    } catch {
+      rewrite = true // corrupted file — start clean
+    }
     this._prune()
+    if (rewrite) void this._persist()
   }
 
   /* The map's insertion order tracks recency (touch() re-inserts), so ties
@@ -201,14 +221,13 @@ export class ConversationStore {
   }
 
   /**
-   * Record activity for a conversation, creating it on first sight. The
-   * snippet only sticks at creation — later turns keep the original label.
+   * Record activity for a conversation, creating it on first sight.
    *
    * The first model that actually serves the chat becomes its pin: the
    * session default only steers chats that haven't resolved a request yet,
    * so changing the default never re-routes an existing conversation.
    */
-  touch(input: { tool: string; sessionKey: string; snippet?: string | null; lastModel?: string | null }): StoredConversation {
+  touch(input: { tool: string; sessionKey: string; lastModel?: string | null }): StoredConversation {
     const id = conversationId(input.tool, input.sessionKey)
     const existing = this._byId.get(id)
     const now = Date.now()
@@ -219,14 +238,12 @@ export class ConversationStore {
         lastActiveAt: now,
         lastModel: input.lastModel ?? existing.lastModel,
         pinnedModel: existing.pinnedModel ?? input.lastModel ?? null,
-        snippet: existing.snippet || (input.snippet ?? ''),
       }
     } else {
       record = {
         id,
         tool: input.tool,
         sessionKey: input.sessionKey,
-        snippet: input.snippet ?? '',
         label: null,
         pinnedModel: input.lastModel ?? null,
         peerSource: 'auto',

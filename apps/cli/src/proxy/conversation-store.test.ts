@@ -65,17 +65,16 @@ test('legacy and malformed persisted conversation overrides load without breakin
   assert.throws(() => store.setRoutingSelection('vpr:chat-0', { kind: 'router' } as any), /exact routing-service target/)
 })
 
-test('touch creates a conversation and keeps the original snippet', async () => {
+test('touch creates a conversation and updates it on later turns', async () => {
   const dir = await makeDir()
   try {
     const store = new ConversationStore(dir)
-    const created = store.touch({ tool: 'codex', sessionKey: 's1', snippet: 'first prompt' })
+    const created = store.touch({ tool: 'codex', sessionKey: 's1' })
     assert.equal(created.id, 'codex:s1')
-    assert.equal(created.snippet, 'first prompt')
     assert.equal(created.pinnedModel, null)
 
-    const touched = store.touch({ tool: 'codex', sessionKey: 's1', snippet: 'second prompt', lastModel: 'a'.repeat(40) + '@gpt-5.4' })
-    assert.equal(touched.snippet, 'first prompt')
+    const touched = store.touch({ tool: 'codex', sessionKey: 's1', lastModel: 'a'.repeat(40) + '@gpt-5.4' })
+    assert.equal(touched.createdAt, created.createdAt)
     assert.equal(touched.lastModel, 'a'.repeat(40) + '@gpt-5.4')
     assert.ok(touched.lastActiveAt >= created.lastActiveAt)
     await store.flush()
@@ -118,7 +117,7 @@ test('persists to conversations.json and reloads across instances', async () => 
   const dir = await makeDir()
   try {
     const store = new ConversationStore(dir)
-    store.touch({ tool: 'opencode', sessionKey: 'ses_a', snippet: 'hello there' })
+    store.touch({ tool: 'opencode', sessionKey: 'ses_a' })
     store.setLabel(conversationId('opencode', 'ses_a'), '  My   renamed chat  ')
     store.setPinnedModel(conversationId('opencode', 'ses_a'), 'b'.repeat(40) + '@glm-5')
     await store.flush()
@@ -130,7 +129,6 @@ test('persists to conversations.json and reloads across instances', async () => 
     const record = reloaded.get('opencode:ses_a')
     assert.ok(record)
     assert.equal(record.label, 'My renamed chat')
-    assert.equal(record.snippet, 'hello there')
     assert.equal(reloaded.getPinnedModel('opencode', 'ses_a'), 'b'.repeat(40) + '@glm-5')
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -233,13 +231,13 @@ test('remove deletes the record; a later touch recreates it fresh', async () => 
   const dir = await makeDir()
   try {
     const store = new ConversationStore(dir)
-    store.touch({ tool: 'codex', sessionKey: 's1', snippet: 'old snippet' })
+    store.touch({ tool: 'codex', sessionKey: 's1', lastModel: 'a'.repeat(40) + '@gpt-5.4' })
     assert.equal(store.remove('codex:s1'), true)
     assert.equal(store.remove('codex:s1'), false)
     assert.equal(store.get('codex:s1'), null)
 
-    const recreated = store.touch({ tool: 'codex', sessionKey: 's1', snippet: 'new snippet' })
-    assert.equal(recreated.snippet, 'new snippet')
+    const recreated = store.touch({ tool: 'codex', sessionKey: 's1' })
+    assert.equal(recreated.pinnedModel, null)
     await store.flush()
   } finally {
     await rm(dir, { recursive: true, force: true })
@@ -294,7 +292,7 @@ test('survives a corrupted file by starting clean', async () => {
   }
 })
 
-test('reload re-cleans snippets persisted by older extraction rules', async () => {
+test('reload re-attributes legacy Cursor rows and drops every stored snippet', async () => {
   const dir = await makeDir()
   try {
     const { writeFile } = await import('node:fs/promises')
@@ -323,13 +321,17 @@ test('reload re-cleans snippets persisted by older extraction rules', async () =
       ],
     }), 'utf8')
     const store = new ConversationStore(dir)
-    assert.equal(store.get('claude-code:old1')?.snippet, 'try to understand who reviews are from and more text')
-    // Old title-request snippets are dropped so the next real turn names the chat.
-    assert.equal(store.get('opencode:old2')?.snippet, '')
+    // Rows from before Cursor had its own slug are recognized by the
+    // environment preamble their snippet held.
     assert.equal(store.get('public-tunnel:old3'), null)
-    assert.equal(store.get('cursor:old3')?.snippet, '')
-    assert.equal(store.get('codex-desktop:old4')?.snippet, '')
+    assert.ok(store.get('cursor:old3'))
+    for (const id of ['claude-code:old1', 'opencode:old2', 'cursor:old3', 'codex-desktop:old4']) {
+      assert.equal('snippet' in (store.get(id) ?? {}), false, `${id} kept its snippet`)
+    }
     await store.flush()
+    const written = await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')
+    assert.equal(written.includes('snippet'), false)
+    assert.equal(written.includes('"tool": "cursor"'), true)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -339,7 +341,7 @@ test('addSpend accumulates cost and counts requests only when told to', async ()
   const dir = await makeDir()
   try {
     const store = new ConversationStore(dir)
-    const created = store.touch({ tool: 'codex', sessionKey: 's1', snippet: 'hello' })
+    const created = store.touch({ tool: 'codex', sessionKey: 's1' })
     assert.equal(created.spentUsdc, '0')
     assert.equal(created.requestCount, 0)
 
@@ -480,4 +482,50 @@ test('records which router chose the latest turn, and clears it for a direct tur
   store.setLastRouter(id, null)
   assert.equal(store.get(id)?.lastRouter, null)
   await store.flush()
+})
+
+test('reload removes first-prompt snippets older versions wrote to conversations.json', async () => {
+  const dir = await makeDir()
+  try {
+    const file = join(dir, CONVERSATIONS_FILE)
+    const now = Date.now()
+    await writeFile(file, JSON.stringify({
+      conversations: [
+        { tool: 'claude-code', sessionKey: 'old1', snippet: 'summarize the acme merger memo', label: 'Kept name', pinnedModel: 'a'.repeat(40) + '@model-a', spentUsdc: '1200', createdAt: now, lastActiveAt: now },
+        { tool: 'codex', sessionKey: 'old2', snippet: 'draft the reply to the landlord', createdAt: now, lastActiveAt: now },
+        // A row too malformed to load is dropped, and its snippet must go with it.
+        { tool: 'codex', snippet: 'orphaned prompt text', createdAt: now, lastActiveAt: now },
+      ],
+    }), 'utf8')
+
+    // Loading alone rewrites the file: an idle buyer must not keep old snippets.
+    const store = new ConversationStore(dir)
+    await store.flush()
+
+    const written = await readFile(file, 'utf8')
+    for (const text of ['snippet', 'acme merger', 'landlord', 'orphaned prompt']) {
+      assert.equal(written.includes(text), false, `conversations.json still holds "${text}"`)
+    }
+    const kept = store.get('claude-code:old1')
+    assert.equal(kept?.label, 'Kept name')
+    assert.equal(kept?.pinnedModel, 'a'.repeat(40) + '@model-a')
+    assert.equal(kept?.spentUsdc, '1200')
+    assert.equal('snippet' in (kept ?? {}), false)
+    assert.ok(store.get('codex:old2'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a conversations.json that cannot be parsed is rewritten on load', async () => {
+  const dir = await makeDir()
+  try {
+    const file = join(dir, CONVERSATIONS_FILE)
+    await writeFile(file, '{"conversations":[{"tool":"codex","sessionKey":"s1","snippet":"half written prompt', 'utf8')
+    const store = new ConversationStore(dir)
+    await store.flush()
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { conversations: [] })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
