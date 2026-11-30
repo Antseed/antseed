@@ -21,7 +21,7 @@ const OUTPUT_FORMATS: Record<string, string> = { png: 'PNG', jpeg: 'JPG', webp: 
 /** OpenAI's own limit on `n`. */
 const MAX_IMAGES = 10;
 const SIZE = /^(\d{2,5})x(\d{2,5})$/;
-/** OpenAI's default size, sent when the request names none (see `runwareImageTask`). */
+/** OpenAI's default size, sent when a model needs a size and the request names none (see also `withDefaultSize`). */
 const DEFAULT_SIZE = 1024;
 
 export interface EditImages {
@@ -40,6 +40,19 @@ const withinLimits = (value: number, limits: Range | undefined): boolean =>
   (limits?.min === undefined || value >= limits.min) && (limits?.max === undefined || value <= limits.max)
   && (limits?.multipleOf === undefined || value % limits.multipleOf === 0)
   && (limits?.values === undefined || limits.values.includes(value));
+
+/** Whether a model's schema allows OpenAI's default size. */
+const fitsDefaultSize = (schema: RunwareImageSchema): boolean => withinLimits(DEFAULT_SIZE, schema.width) && withinLimits(DEFAULT_SIZE, schema.height);
+
+/**
+ * A generation's task again at OpenAI's default size, under a new task UUID, for a model that refused it for having no
+ * size even though its schema doesn't require one (Seedream 5.0, FLUX 3). Null when the task names a size or resolution,
+ * or the model takes no `WIDTHxHEIGHT` or not that one: the refusal then stands.
+ */
+export function withDefaultSize(task: Record<string, unknown>, schema: RunwareImageSchema | null, taskUUID: string): Record<string, unknown> | null {
+  if (task.width !== undefined || task.resolution !== undefined || !takesDimensions(schema) || (schema && !fitsDefaultSize(schema))) return null;
+  return { ...task, taskUUID, width: DEFAULT_SIZE, height: DEFAULT_SIZE };
+}
 
 /** A dimension's limits in words, for a refusal. */
 const describeLimits = (limits: Range | undefined): string => {
@@ -126,19 +139,11 @@ export function runwareImageTask(
     if (dimensions) throw new RequestError(400, 'Send size or resolution, not both.', 'resolution');
     task.resolution = resolution;
   }
-  if (!dimensions && !resolution && schema) {
-    // OpenAI clients often leave the size out. Runware refuses a task without one from a model whose schema requires it,
-    // and a generation without one from some models whose schema doesn't (Seedream 5.0 Pro), so a generation on any
-    // model that takes a width and height gets OpenAI's default. An edit without one keeps the model's own choice
-    // (usually its reference image's size), unless the model requires a size.
-    const eligible = schema.sizeRequired || (!edit && takesDimensions(schema));
-    const fitsDefault = withinLimits(DEFAULT_SIZE, schema.width) && withinLimits(DEFAULT_SIZE, schema.height);
-    if (eligible && fitsDefault) {
-      task.width = DEFAULT_SIZE;
-      task.height = DEFAULT_SIZE;
-    } else if (schema.sizeRequired) {
-      throw new RequestError(400, 'This model needs a size: send WIDTHxHEIGHT.', 'size');
-    }
+  if (!dimensions && !resolution && schema?.sizeRequired) {
+    // OpenAI clients often leave the size out, and Runware refuses such a model's task without one.
+    if (!fitsDefaultSize(schema)) throw new RequestError(400, 'This model needs a size: send WIDTHxHEIGHT.', 'size');
+    task.width = DEFAULT_SIZE;
+    task.height = DEFAULT_SIZE;
   }
 
   // `auto` is the model's own choice, so it is not sent; anything else must be a value the model takes.

@@ -110,15 +110,26 @@ const number = (value: unknown): number | undefined => typeof value === 'number'
 /** `{ [key]: value }`, or nothing when `value` is undefined. */
 const present = <K extends string, V>(key: K, value: V | undefined): Partial<Record<K, V>> =>
   value === undefined ? {} : { [key]: value } as Record<K, V>;
-const numbers = (value: unknown): number[] | undefined =>
-  Array.isArray(value) && value.length > 0 && value.every(item => number(item) !== undefined) ? value as number[] : undefined;
-const positive = (value: unknown): number | undefined => (number(value) ?? 0) > 0 ? value as number : undefined;
-const range = (node: Node | undefined): Range => ({
-  ...present('min', number(node?.minimum)),
-  ...present('max', number(node?.maximum)),
-  ...present('multipleOf', positive(node?.multipleOf)),
-  ...present('values', numbers(node?.enum)),
-});
+/** The numbers of a non-empty list, or undefined when anything in it is not one. */
+const numbers = (value: unknown): number[] | undefined => {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const parsed = value.map(number).filter((item): item is number => item !== undefined);
+  return parsed.length === value.length ? parsed : undefined;
+};
+const positive = (value: unknown): number | undefined => {
+  const parsed = number(value);
+  return parsed !== undefined && parsed > 0 ? parsed : undefined;
+};
+/** A dimension's limits: bounds, a step, and the only values it takes (an `enum`, or a `const`). */
+const range = (node: Node | undefined): Range => {
+  const fixed = number(node?.const);
+  return {
+    ...present('min', number(node?.minimum)),
+    ...present('max', number(node?.maximum)),
+    ...present('multipleOf', positive(node?.multipleOf)),
+    ...present('values', fixed !== undefined ? [fixed] : numbers(node?.enum)),
+  };
+};
 
 /** An image model's request fields from its Runware schema, or null when it has no image task. */
 export function runwareImageSchema(document: unknown): RunwareImageSchema | null {
