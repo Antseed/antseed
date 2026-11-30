@@ -156,12 +156,12 @@ export class RpcHealthMonitor {
   private async _probeOnce(): Promise<boolean> {
     let ok = false;
     let lastError: string | null = null;
-    for (const url of this._rpcUrls) {
+    for (const [index, url] of this._rpcUrls.entries()) {
       if (await probeRpcEndpoint(url, this._probeTimeoutMs)) {
         ok = true;
         break;
       }
-      lastError = `no eth_chainId response from ${url} within ${this._probeTimeoutMs}ms`;
+      lastError = `no eth_chainId response from RPC endpoint ${index + 1} within ${this._probeTimeoutMs}ms`;
     }
     this._attempts += 1;
     this._lastCheckedAt = Date.now();

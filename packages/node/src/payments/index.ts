@@ -254,3 +254,4 @@ export type { ReadinessCheck } from './readiness.js';
 // Chain RPC reachability (background monitor with retry)
 export { RpcHealthMonitor, probeRpcEndpoint } from './rpc-health.js';
 export type { RpcHealthState, RpcHealthStatus, RpcHealthMonitorOptions } from './rpc-health.js';
+export { replaceHttpUrls } from './rpc-error-log.js';

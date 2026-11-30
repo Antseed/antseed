@@ -227,12 +227,12 @@ export class SellerPaymentManager {
    *  `channelsContractAddress` is a seller facade (e.g. DiemStakingProxy),
    *  this resolves to the underlying channels contract via the facade's
    *  `channelsAddress()` view. Otherwise equals the configured address. */
-  private _resolvedAddresses: Promise<{
+  private readonly _resolvedAddresses: Promise<{
     /** Underlying AntseedChannels address — used for the EIP-712 domain. */
     channels: string;
     /** On-chain seller address: proxy when behind a facade, wallet otherwise. */
     seller: string;
-  }> | null = null;
+  }>;
   /**
    * In-memory cache of buyer peerIds with an active payment session. Hydrated
    * sessions are included for existing hasSession() semantics; `_hydratedChannelIds`
@@ -463,7 +463,7 @@ export class SellerPaymentManager {
     const activeChannels = this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER);
     if (activeChannels.length === 0) return;
 
-    const { seller: sellerEvmAddr } = await this._resolvedAddresses!;
+    const { seller: sellerEvmAddr } = await this._resolvedAddresses;
     let evicted = 0;
 
     for (const channel of activeChannels) {
@@ -511,7 +511,7 @@ export class SellerPaymentManager {
         }
         this._restorePendingTopUp(channel, onChainState.channel.deposit);
       } catch (err) {
-        debugWarn(`[SellerPayment] Failed to validate channel ${channel.sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
+        debugWarn(`[SellerPayment] Failed to validate channel ${channel.sessionId.slice(0, 18)}...: ${this._formatError(err)}`);
         // Keep channel hydrated on RPC failure — periodic check will retry
         if (channel.latestReserveAuthSig) this._topUpRestoreDeferred.add(channel.sessionId);
       }
@@ -840,7 +840,7 @@ export class SellerPaymentManager {
         return 'rejected';
       }
 
-      const { channels: channelsAddr } = await this._resolvedAddresses!;
+      const { channels: channelsAddr } = await this._resolvedAddresses;
       const channelsDomain = makeChannelsDomain(this._config.chainId, channelsAddr);
 
       if (existingCumulative === undefined) {
@@ -916,7 +916,7 @@ export class SellerPaymentManager {
 
         // Store new session (sessionId field stores channelId for backward compat)
         const now = Date.now();
-        const { seller: sellerEvmAddr } = await this._resolvedAddresses!;
+        const { seller: sellerEvmAddr } = await this._resolvedAddresses;
         const session: StoredChannel = {
           sessionId: channelId,
           peerId: buyerPeerId,
@@ -1109,7 +1109,7 @@ export class SellerPaymentManager {
         return 'accepted';
       }
     } catch (err) {
-      debugWarn(`[SellerPayment] Failed to process SpendingAuth: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[SellerPayment] Failed to process SpendingAuth: ${this._formatError(err)}`);
       return 'rejected';
     }
   }
@@ -1367,7 +1367,7 @@ export class SellerPaymentManager {
         debugWarn(`[SellerPayment] Rejecting one-off SpendingAuth: metadataHash mismatch channel=${payload.channelId.slice(0, 18)}...`);
         return 'rejected';
       }
-      const { channels: channelsAddr } = await this._resolvedAddresses!;
+      const { channels: channelsAddr } = await this._resolvedAddresses;
       const channelsDomain = makeChannelsDomain(this._config.chainId, channelsAddr);
       if (this._oneOffChannelIds.has(payload.channelId)) {
         return await this._acceptOneOffSpendingAuth(buyerPeerId, payload, channelsDomain);
@@ -1466,7 +1466,7 @@ export class SellerPaymentManager {
       payload.spendingAuthSig,
     ));
     const now = Date.now();
-    const { seller: sellerEvmAddr } = await this._resolvedAddresses!;
+    const { seller: sellerEvmAddr } = await this._resolvedAddresses;
     // Held before the row is written, so the startup recovery never takes this
     // channel for one whose held top-up a restart lost.
     if (batch) {
@@ -1823,7 +1823,7 @@ export class SellerPaymentManager {
     if (!this._canAcknowledgeRetainedChannel(buyerPeerId, channelId, disconnectMarker)) return false;
     try {
       const state = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
-      const { seller } = await this._resolvedAddresses!;
+      const { seller } = await this._resolvedAddresses;
       return state.exists && state.status === 'active'
         && matchesChannelParties(state.channel, peerIdToAddress(buyerPeerId), seller)
         && (state.channel.closeRequestedAt === 0n || this._serveWhileClosePending)
@@ -2005,8 +2005,7 @@ export class SellerPaymentManager {
 
   private _formatError(err: unknown): string {
     const text = this._flattenErrorText(err);
-    const formatted = text.length > 0 ? text : String(err);
-    return formatted.length > 500 ? `${formatted.slice(0, 500)}…` : formatted;
+    return formatRpcErrorForLog(text || String(err));
   }
 
   private _classifyTopUpFailure(err: unknown): TopUpFailureKind {
@@ -2083,7 +2082,7 @@ export class SellerPaymentManager {
         const onChain = await this._channelsClient.getSession(channelId);
         onChainSettled = onChain.settled;
       } catch (err) {
-        debugWarn(`[SellerPayment] getSession failed for ${channelId.slice(0, 18)}...: ${err instanceof Error ? err.message : err} — attempting settle anyway`);
+        debugWarn(`[SellerPayment] getSession failed for ${channelId.slice(0, 18)}...: ${this._formatError(err)} — attempting settle anyway`);
         onChainSettled = 0n;
       }
       delta = amount - onChainSettled;
@@ -2109,7 +2108,7 @@ export class SellerPaymentManager {
       this._lastSettledCumulative.set(channelId, amount);
       debugLog(`[SellerPayment] Settled channel ${channelId.slice(0, 18)}... — channel remains open`);
     } catch (err) {
-      debugWarn(`[SellerPayment] Failed to settle channel after ${reason}: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[SellerPayment] Failed to settle channel after ${reason}: ${this._formatError(err)}`);
     }
   }
 
@@ -2321,7 +2320,7 @@ export class SellerPaymentManager {
   ): Promise<boolean> {
     const channelId = payload.channelId;
     const onChainState = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
-    const { seller: sellerEvmAddr } = await this._resolvedAddresses!;
+    const { seller: sellerEvmAddr } = await this._resolvedAddresses;
 
     if (!onChainState.exists || onChainState.status !== 'active') return false;
     if (!matchesChannelParties(onChainState.channel, buyerEvmAddr, sellerEvmAddr)) return false;
@@ -2467,7 +2466,7 @@ export class SellerPaymentManager {
     if (channel.latestMetadata) return channel.latestMetadata;
     const sig = channel.latestSpendingAuthSig;
     if (sig) {
-      const { channels: channelsAddr } = await this._resolvedAddresses!;
+      const { channels: channelsAddr } = await this._resolvedAddresses;
       const domain = makeChannelsDomain(this._config.chainId, channelsAddr);
       for (const metadataHash of ZERO_METADATA_HASHES) {
         try {
@@ -2695,7 +2694,7 @@ export class SellerPaymentManager {
         // Fire and forget settlement. Permanent close failures clean up according
         // to cleanupOnFailure; transient tx backpressure keeps channel state for retry.
         this.settleSession(buyerPeerId, { cleanupOnFailure: true }).catch((err) => {
-          debugWarn(`[SellerPayment] Failed to close on disconnect: ${err instanceof Error ? err.message : err}`);
+          debugWarn(`[SellerPayment] Failed to close on disconnect: ${this._formatError(err)}`);
         });
         return;
       }
@@ -2776,7 +2775,7 @@ export class SellerPaymentManager {
           await this._closeWithoutAuth(channel.sessionId, channel.peerId, onChainState.channel.settled);
         }
       } catch (err) {
-        debugWarn(`[SellerPayment] Failed to process channel ${channel.sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
+        debugWarn(`[SellerPayment] Failed to process channel ${channel.sessionId.slice(0, 18)}...: ${this._formatError(err)}`);
       }
     }
 
@@ -2936,7 +2935,7 @@ export class SellerPaymentManager {
     } catch (err) {
       debugWarn(
         `[SellerPayment] Failed to close superseded channel ${channelId.slice(0, 18)}...: ` +
-        `${err instanceof Error ? err.message : err}`,
+        `${this._formatError(err)}`,
       );
       return false;
     }
@@ -3319,7 +3318,7 @@ export class SellerPaymentManager {
     try {
       onChainSettled = (await this._channelsClient.getSession(channelId)).settled;
     } catch (err) {
-      debugWarn(`[SellerPayment] Could not read on-chain channel state for close: ${formatRpcErrorForLog(err)}`);
+      debugWarn(`[SellerPayment] Could not read on-chain channel state for close: ${this._formatError(err)}`);
       return reject('close_failed', 'could not read on-chain channel state');
     }
 
@@ -3360,7 +3359,7 @@ export class SellerPaymentManager {
       () => this._channelsClient.close(this._signer, channelId, finalAmount, metadata, sig),
     );
     if (!closeResult.closed) {
-      debugWarn(`[SellerPayment] Buyer-requested close failed for ${channelId.slice(0, 18)}...: ${formatRpcErrorForLog(closeResult.error)}`);
+      debugWarn(`[SellerPayment] Buyer-requested close failed for ${channelId.slice(0, 18)}...: ${this._formatError(closeResult.error)}`);
       return reject('close_failed', 'could not submit on-chain close', {
         ...(this._isRetryableTxSubmissionFailure(closeResult.error) ? { retryAfterMs: CLOSE_RETRY_AFTER_MS } : {}),
       });
@@ -3408,12 +3407,11 @@ export class SellerPaymentManager {
       throw new Error('metadataHash does not match metadata');
     }
 
-    const addresses = await this._resolvedAddresses?.catch((err: unknown) => {
-      debugWarn(`[SellerPayment] Could not resolve contract addresses for close authorization: ${formatRpcErrorForLog(err)}`);
-      return null;
+    const { channels } = await this._resolvedAddresses.catch((err: unknown) => {
+      debugWarn(`[SellerPayment] Could not resolve contract addresses for close authorization: ${this._formatError(err)}`);
+      throw new Error('could not resolve contract addresses');
     });
-    if (!addresses) throw new Error('could not resolve contract addresses');
-    const channelsDomain = makeChannelsDomain(this._config.chainId, addresses.channels);
+    const channelsDomain = makeChannelsDomain(this._config.chainId, channels);
     const recovered = verifyTypedData(
       channelsDomain,
       SPENDING_AUTH_TYPES,
@@ -3527,7 +3525,7 @@ export class SellerPaymentManager {
 
       return latestBlock + 1;
     } catch (err) {
-      debugWarn(`[SellerPayment] Failed to poll CloseRequested events: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[SellerPayment] Failed to poll CloseRequested events: ${this._formatError(err)}`);
       return fromBlock; // Retry from same block on next poll
     }
   }

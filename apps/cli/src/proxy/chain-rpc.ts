@@ -18,7 +18,7 @@
  * - Requests are paced per endpoint so a burst never exceeds a few per second.
  */
 import { Interface, JsonRpcProvider, Network, type JsonRpcPayload, type JsonRpcResult } from 'ethers'
-import { withUrlCredentials } from '@antseed/node/payments'
+import { replaceHttpUrls, withUrlCredentials } from '@antseed/node/payments'
 import { recordRpcCall } from './rpc-sources.js'
 
 export interface RpcTransportResponse {
@@ -461,7 +461,7 @@ export function redact(url: string): string {
  * an RPC URL, such as ethers' `info.requestUrl`. A URL runs to the next space, quote or angle bracket.
  */
 export function redactUrlsIn(text: string): string {
-  return text.replace(/\bhttps?:\/\/[^\s"'<>`]+/gi, (url) => redact(url))
+  return replaceHttpUrls(text, redact)
 }
 
 function retryAfter(value: string | null | undefined): number | null {

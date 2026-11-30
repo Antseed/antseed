@@ -94,7 +94,20 @@ describe('RpcHealthMonitor', () => {
     expect(await monitor.probeNow()).toBe(false);
     expect(monitor.status().state).toBe('unreachable');
     expect(monitor.reachable).toBe(false);
-    expect(monitor.status().lastError).toContain('127.0.0.1:1');
+    expect(monitor.status().lastError).toContain('RPC endpoint 1');
+  });
+
+  it('keeps a failed fallback URL out of RPC health status', async () => {
+    const primary = await startRpcStub(false);
+    const backup = await startRpcStub(false);
+    const endpoint = new URL('/example-key?key=example-query', backup.url);
+    endpoint.username = 'example-user';
+    const monitor = track(new RpcHealthMonitor({
+      rpcUrls: [primary.url, endpoint.href], probeTimeoutMs: 500,
+    }));
+
+    expect(await monitor.probeNow()).toBe(false);
+    expect(monitor.status().lastError).toBe('no eth_chainId response from RPC endpoint 2 within 500ms');
   });
 
   it('falls back to a secondary URL when the primary fails', async () => {
