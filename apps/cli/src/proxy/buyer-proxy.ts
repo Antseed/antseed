@@ -2536,6 +2536,8 @@ export class BuyerProxy {
 
   async start(): Promise<void> {
     this._startedAtMs = Date.now()
+    // A previous stop() closed state writes; this lifecycle saves its own.
+    this._peerStatePersistClosed = false
     // Read behind the start, so the first model list already has reference prices.
     this._referencePrices.current()
     this._initialDiscoveryPending = true

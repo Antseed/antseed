@@ -55,6 +55,12 @@ import {
   SYSTEM_ROUTED_MODEL_HEADER,
 } from './request-utils.js'
 
+/** Peer ids in the discovered peer list a buyer saved to `dir`. */
+async function persistedPeerIds(dir: string): Promise<string[]> {
+  const state = JSON.parse(await readFile(join(dir, 'buyer.state.json'), 'utf8')) as { discoveredPeers?: Array<{ peerId: string }> }
+  return state.discoveredPeers?.map((peer) => peer.peerId) ?? []
+}
+
 function makePeer(seed: string, providers: string[]): PeerInfo {
   const repeated = (seed.repeat(40) + 'a'.repeat(40)).slice(0, 40)
   return {
@@ -2121,8 +2127,7 @@ test('the complete startup sweep is written when it ends, not after the batch in
   })
   ;(proxy as any)._refreshPeersNow = async () => []
   t.after(() => proxy.stop())
-  const onDisk = async () => (JSON.parse(await readFile(join(dir, 'buyer.state.json'), 'utf8')) as { discoveredPeers?: Array<{ peerId: string }> })
-    .discoveredPeers?.map((peer) => peer.peerId) ?? []
+  const onDisk = () => persistedPeerIds(dir)
   await proxy.start()
 
   const first = makePeer('a', ['anthropic'])
@@ -2145,12 +2150,13 @@ test('BuyerProxy starts incremental discovery on startup', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-proxy-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   let sweepCalls = 0
+  const discovered = new EventEmitter()
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
     dataDir: dir,
     node: {
       router: null,
-      on: () => undefined,
+      on: discovered.on.bind(discovered),
       startBackgroundPeerDiscoverySweep: () => { sweepCalls += 1 },
     } as any,
     backgroundRefreshIntervalMs: 60 * 60_000,
@@ -2162,8 +2168,12 @@ test('BuyerProxy starts incremental discovery on startup', async (t) => {
 
   assert.equal(sweepCalls, 1)
   await proxy.start()
+  // Peers found after a restart of the same instance still reach the state file.
+  const peer = makePeer('a', ['anthropic'])
+  discovered.emit('peers:discovered', [peer])
   await proxy.stop()
   assert.equal(sweepCalls, 2)
+  assert.deepEqual(await persistedPeerIds(dir), [peer.peerId])
 })
 
 test('selectCandidatePeersForRouting enforces explicit provider overrides even without request protocol', () => {
@@ -2313,8 +2323,7 @@ test('peer refresh control endpoint answers once the refreshed peers are on disk
     dataDir: dir,
     node: { discoverPeers: async () => discovered.shift() ?? [] } as any,
   })
-  const onDisk = async () => (JSON.parse(await readFile(join(dir, 'buyer.state.json'), 'utf8')) as { discoveredPeers: Array<{ peerId: string }> })
-    .discoveredPeers.map((peer) => peer.peerId)
+  const onDisk = () => persistedPeerIds(dir)
 
   // The first refresh fills an empty file; the second replaces a list already on disk.
   for (const expected of [makePeer('a', []).peerId, makePeer('b', []).peerId]) {
