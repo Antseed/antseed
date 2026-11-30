@@ -8,6 +8,7 @@ import {
   falErrorReason,
   falUpstreamAccountStatus,
   getHeader,
+  imageAnswer,
   ImageRequestError as RequestError,
   imageDataUrl as dataUrl,
   imageRequestService,
@@ -325,12 +326,7 @@ const plugin: AntseedProviderPlugin = {
       if (!upstream.ok || images.length === 0) return openAiError(request.requestId, 502, 'fal returned no image');
       const responseFormat = fields.response_format === 'url' ? 'url' : 'b64_json';
       const data = await Promise.all(images.map(image => openAiImage(image, responseFormat, signal)));
-      return {
-        requestId: request.requestId,
-        statusCode: 200,
-        headers: { 'content-type': 'application/json' },
-        body: Buffer.from(JSON.stringify({ created: Math.floor(Date.now() / 1000), data })),
-      };
+      return imageAnswer(request.requestId, data);
     };
 
     const handleRequest: Provider['handleRequest'] = async (request) => {

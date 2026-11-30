@@ -348,3 +348,36 @@ export function parseFallbackUpstreamsJson(raw: string | undefined, key = 'ANTSE
   });
   return out.length > 0 ? out : undefined;
 }
+
+/**
+ * A provider's upstream base URL: the configured one (or `fallback`), without a trailing slash.
+ * `key` names the setting in the error for anything but an HTTP(S) URL without credentials, query or fragment.
+ */
+export function providerBaseUrl(value: string | undefined, fallback: string, key: string): string {
+  const baseUrl = (value?.trim() || fallback).replace(/\/+$/, '');
+  const url = new URL(baseUrl);
+  // A bare `?` or `#` leaves `search` and `hash` empty, but a path appended to the URL would land after it.
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /[?#]/.test(baseUrl)) {
+    throw new Error(`${key} must be an HTTP(S) URL without credentials, query, or fragment`);
+  }
+  return baseUrl;
+}
+
+/** Whether an upstream URL is safe to send a seller key and buyer media to: https, or plain http only to this machine. */
+export function isSecureUpstreamUrl(url: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(url);
+    return protocol === 'https:' || (protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(hostname));
+  } catch {
+    return false;
+  }
+}
+
+/** A provider's services (`ANTSEED_ALLOWED_SERVICES`): at least one, each at most `MAX_SERVICE_NAME_LENGTH` characters. */
+export function providerServices(value: string | undefined): string[] {
+  const services = parseCsv(value);
+  if (services.length === 0) throw new Error('ANTSEED_ALLOWED_SERVICES is required');
+  const tooLong = services.find(service => service.length > MAX_SERVICE_NAME_LENGTH);
+  if (tooLong) throw new Error(`Service ID is longer than ${MAX_SERVICE_NAME_LENGTH} characters: ${tooLong}`);
+  return services;
+}

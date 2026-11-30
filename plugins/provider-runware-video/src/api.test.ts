@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { keyTag, classifyRunwareCreate, classifyRunwarePoll, isUnavailablePollStatus, jobRequestId, parseJobRequestId, serviceTag } from './api.js';
+import { keyTag, classifyRunwarePoll, isUnavailablePollStatus, jobRequestId, parseJobRequestId, serviceTag } from './api.js';
 
 const TASK = '0b8f9c3e-6a52-4c1f-9d55-2f0f6c1b7a10';
 
@@ -57,27 +57,7 @@ describe('classifyRunwarePoll', () => {
   });
 });
 
-describe('classifyRunwareCreate', () => {
-  const ack = { data: [{ taskType: 'videoInference', taskUUID: TASK }] };
-  it.each([
-    [200, ack, { outcome: 'accepted' }],
-    [401, null, { outcome: 'key_refused' }],
-    [429, null, { outcome: 'rate_limited' }],
-    [200, { errors: [{ code: 'invalidDuration' }, { code: 'invalidApiKey' }] }, { outcome: 'key_refused' }],
-    [400, { errors: [{ code: 'insufficientCredits' }] }, { outcome: 'out_of_credit' }],
-    [200, { errors: [{ code: 'tooManyRequests' }] }, { outcome: 'rate_limited' }],
-    [400, { errors: [{ code: 'invalidDuration', message: 'Invalid value for duration.' }] }, { outcome: 'refused', status: 400, reason: 'Invalid value for duration.' }],
-    [200, { errors: [{ code: 'invalidDuration' }] }, { outcome: 'refused', status: 400, reason: 'invalidDuration' }],
-    [422, null, { outcome: 'refused', status: 422, reason: 'Runware answered HTTP 422' }],
-    [408, null, { outcome: 'unclear' }],
-    [400, { errors: [{ code: 'serviceUnavailable' }] }, { outcome: 'unclear' }],
-    [502, null, { outcome: 'unclear' }],
-    [200, { data: [] }, { outcome: 'unclear' }],
-    [403, null, { outcome: 'not_taken' }],
-  ] as const)('reads HTTP %i %j', (status, body, outcome) => {
-    expect(classifyRunwareCreate(status, body as Record<string, unknown> | null, TASK)).toEqual(outcome);
-  });
-
+describe('isUnavailablePollStatus', () => {
   it('reads a poll status that says nothing about the job without its body', () => {
     for (const status of [401, 403, 408, 429, 500, 503]) expect(isUnavailablePollStatus(status)).toBe(true);
     for (const status of [200, 400, 404]) expect(isUnavailablePollStatus(status)).toBe(false);

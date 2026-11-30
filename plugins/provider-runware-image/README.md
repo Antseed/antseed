@@ -36,7 +36,7 @@ export RUNWARE_IMAGE_API_KEY=<seller-runware-key>
 }
 ```
 
-Any Runware image model can be sold. At startup the seller reads each model's request schema from Runware's docs (`https://runware.ai/docs/models/index.json` and the schema it links) and announces the OpenAI fields the model takes as `supportedParameters`, and `inputs: ["text", "image"]` when it edits images. When a schema can't be read, every mapped field is sent and Runware refuses what the model does not take.
+Any Runware image model can be sold. At startup the seller reads each model's request schema from Runware's docs (`https://runware.ai/docs/models/index.json` and the schema it links) and announces the OpenAI fields the model takes as `supportedParameters`, and `inputs: ["text", "image"]` when it edits images. When a schema can't be read, every mapped field is sent and Runware refuses what the model does not take; each health sweep tries the schema again, and the service announces its fields once it is read. Until then buyers' automatic routing sends the service no edits, which need `image` in its `supportedParameters`. For a model without a public schema, set `supportedParameters` in `ANTSEED_SERVICE_CAPABILITIES_JSON` (with `image`, and `mask` where it takes one, for edits).
 
 Each health sweep reads the model's status from the same list, a free call: a model Runware lists as anything but `live` or `deprecated` stops being advertised, and one it does not list publicly is reported unknown. The sweep also reads the account balance with Runware's free `accountManagement` task.
 
@@ -51,19 +51,21 @@ OpenAI fields are mapped to Runware's:
 
 - `prompt` → `positivePrompt`
 - `n` → `numberResults` (1 to 10, or fewer when the model takes fewer)
-- `size` → `width` and `height` (`WIDTHxHEIGHT`, within the model's limits). No size, or `auto`, sends none to a model with a default size of its own, and OpenAI's default `1024x1024` to a model whose schema requires one (Qwen-Image, FLUX.2).
+- `size` → `width` and `height` (`WIDTHxHEIGHT` without leading zeros, as billing reads it, within the model's limits). No size, or `auto`, sends none to a model with a default size of its own, and OpenAI's default `1024x1024` to a model whose schema requires one (Qwen-Image, FLUX.2).
 - `resolution` → `resolution`, one of the model's tiers (`1K`, `2K`, `4K`, …), instead of a size
 - `quality` → `settings.quality`, one of the model's values (GPT Image: `low`, `medium`, `high`, …)
 - `background` → `settings.background`; `moderation: "low"` → `settings.moderation` when the model takes it
 - `output_format` → `outputFormat` (`png`, the default as in OpenAI's API, `jpeg` or `webp`); `output_compression` → `outputQuality`, within Runware's 20 to 99
-- `response_format`: `b64_json` (default; Runware answers with the images inline) or `url` (Runware's public image URL, which it keeps for 7 days)
+- `response_format`: `b64_json` (default; Runware answers with the images inline) or `url` (Runware's public image URL, which it keeps for 7 days). An inline answer reaches the buyer in one frame, so it is capped at about 15.9 MiB: a larger one is answered `400`, asking for fewer or smaller images or `url`, though Runware has made (and billed the seller for) the images.
 
 `seed` and `negative_prompt` go to Runware (as `seed` and `negativePrompt`) when the model takes them. Every other field is refused, Runware's own included, so a request can't get a larger, dearer or extra image than the one it is billed for. A priced option the model does not take (`quality` on Seedream, `resolution` on GPT Image) or a value it does not list is refused rather than ignored, and so is `size` together with `resolution`.
 
 ## Pricing
 
-Price each service at Runware's price for its dearest output for each billed option. Runware's image prices depend on the model: by pixels for many (Seedream, FLUX), by `quality` and size for GPT Image, by `resolution` tier for Nano Banana. A request that leaves out `size` or `quality` is billed as `auto`: price `auto` at what the model makes by default (`1024x1024` where it needs a size), or at its dearest choice when the model chooses (`quality: "auto"` on GPT Image).
+Price each service at Runware's price for its dearest output for each billed option. Runware's image prices depend on the model: by pixels for many (Seedream, FLUX), by `quality` and size for GPT Image, by `resolution` tier for Nano Banana. A request that leaves out `size` or `quality` is billed as `auto`, and `auto` is not sent to Runware, so the model chooses: price `auto` at what the model makes by default (`1024x1024` where it needs a size), or at its dearest choice when the model chooses (`quality: "auto"` on GPT Image).
 
 Runware bills the images an edit sends as input for some models (GPT Image among them). Price those with `input_images` components, the number of image files the edit sends, on top of the output price, as the `provider-fal-image` README describes.
+
+Runware's refusal of a request is passed on with its reason (its own 4xx status, or `400` for a refusal in a successful answer), and a rate limit `429` with Runware's `Retry-After`; neither counts against the service's health. An exhausted account is answered `402`, and a refused key or an unclear answer `502`.
 
 Runware makes the images while the request waits, for up to 5 minutes. A generation that takes longer is answered `504` and not charged, though Runware may still bill the seller for it.

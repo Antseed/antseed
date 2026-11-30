@@ -30,3 +30,22 @@ export async function readBounded(response: Response, maxBytes: number): Promise
     reader.releaseLock();
   }
 }
+
+/**
+ * A response's JSON object, or null when its body passes `maxBytes`, is not JSON, or is not an object. A body that fails
+ * to arrive throws.
+ */
+export async function readJsonObject(response: Response, maxBytes: number): Promise<Record<string, unknown> | null> {
+  const body = await readBounded(response, maxBytes);
+  return body ? jsonObject(body) : null;
+}
+
+/** The JSON object in `body`, or null when it is not JSON or not an object. */
+export function jsonObject(body: Buffer): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(body.toString('utf8')) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}

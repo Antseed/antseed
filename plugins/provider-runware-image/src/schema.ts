@@ -55,10 +55,13 @@ type Node = Record<string, unknown>;
 
 const isNode = (value: unknown): value is Node => typeof value === 'object' && value !== null && !Array.isArray(value);
 
+/** How deep `$ref`s and `allOf` parts nest before a schema is read as having nothing more. */
+const MAX_DEPTH = 20;
+
 /** Follows local `$ref`s (`#/components/schemas/...`), and merges `allOf` parts' properties. */
 function resolver(document: Node) {
   const resolve = (value: unknown, depth = 0): Node | undefined => {
-    if (!isNode(value) || depth > 20) return undefined;
+    if (!isNode(value) || depth > MAX_DEPTH) return undefined;
     const ref = value.$ref;
     if (typeof ref !== 'string') return value;
     if (!ref.startsWith('#/')) return undefined;
@@ -66,34 +69,45 @@ function resolver(document: Node) {
     for (const part of ref.slice(2).split('/')) target = isNode(target) ? target[part.replace(/~1/g, '/').replace(/~0/g, '~')] : undefined;
     return resolve(target, depth + 1);
   };
+  /**
+   * A node and its `allOf` parts, parts first, each node once: a part already read (a cycle, or one shared by two
+   * parts) or nested deeper than `MAX_DEPTH` adds nothing, so a remote schema can't make the read endless.
+   */
+  const composed = (value: unknown): Node[] => {
+    const nodes: Node[] = [];
+    const seen = new Set<Node>();
+    const visit = (part: unknown, depth: number) => {
+      const node = resolve(part);
+      if (!node || seen.has(node) || depth > MAX_DEPTH) return;
+      seen.add(node);
+      for (const child of Array.isArray(node.allOf) ? node.allOf : []) visit(child, depth + 1);
+      nodes.push(node);
+    };
+    visit(value, 0);
+    return nodes;
+  };
   const properties = (value: unknown): Record<string, Node> => {
-    const node = resolve(value);
-    if (!node) return {};
     const merged: Record<string, Node> = {};
-    for (const part of Array.isArray(node.allOf) ? node.allOf : []) Object.assign(merged, properties(part));
-    for (const [name, property] of Object.entries(isNode(node.properties) ? node.properties : {})) {
-      const resolved = resolve(property);
-      if (resolved) merged[name] = resolved;
+    for (const node of composed(value)) {
+      for (const [name, property] of Object.entries(isNode(node.properties) ? node.properties : {})) {
+        const resolved = resolve(property);
+        if (resolved) merged[name] = resolved;
+      }
     }
     return merged;
   };
   /** The fields a node requires, with its `allOf` parts'. */
-  const required = (value: unknown): Set<string> => {
-    const node = resolve(value);
-    const names = new Set<string>(strings(node?.required) ?? []);
-    for (const part of node && Array.isArray(node.allOf) ? node.allOf : []) for (const name of required(part)) names.add(name);
-    return names;
-  };
+  const required = (value: unknown): Set<string> => new Set(composed(value).flatMap(node => strings(node.required) ?? []));
   return { resolve, properties, required };
 }
 
 const strings = (value: unknown): string[] | undefined =>
   Array.isArray(value) && value.length > 0 && value.every(item => typeof item === 'string') ? value as string[] : undefined;
 const number = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-const range = (node: Node | undefined): Range => ({
-  ...(number(node?.minimum) !== undefined ? { min: number(node?.minimum) } : {}),
-  ...(number(node?.maximum) !== undefined ? { max: number(node?.maximum) } : {}),
-});
+/** `{ [key]: value }`, or nothing when `value` is undefined. */
+const present = <K extends string, V>(key: K, value: V | undefined): Partial<Record<K, V>> =>
+  value === undefined ? {} : { [key]: value } as Record<K, V>;
+const range = (node: Node | undefined): Range => ({ ...present('min', number(node?.minimum)), ...present('max', number(node?.maximum)) });
 
 /** An image model's request fields from its Runware schema, or null when it has no image task. */
 export function runwareImageSchema(document: unknown): RunwareImageSchema | null {
@@ -113,14 +127,14 @@ export function runwareImageSchema(document: unknown): RunwareImageSchema | null
     fields: new Set(Object.keys(task)),
     settings: new Set(Object.keys(settings)),
     inputs: new Set(Object.keys(inputs)),
-    ...(strings(settings.quality?.enum) ? { qualities: strings(settings.quality?.enum) } : {}),
-    ...(strings(task.resolution?.enum) ? { resolutions: strings(task.resolution?.enum) } : {}),
-    ...(strings(settings.background?.enum) ? { backgrounds: strings(settings.background?.enum) } : {}),
-    ...(strings(task.outputFormat?.enum) ? { outputFormats: strings(task.outputFormat?.enum) } : {}),
+    ...present('qualities', strings(settings.quality?.enum)),
+    ...present('resolutions', strings(task.resolution?.enum)),
+    ...present('backgrounds', strings(settings.background?.enum)),
+    ...present('outputFormats', strings(task.outputFormat?.enum)),
     width: range(task.width),
     height: range(task.height),
     sizeRequired: requiredFields.has('width') || requiredFields.has('height'),
-    ...(number(task.numberResults?.maximum) !== undefined ? { maxResults: number(task.numberResults?.maximum) } : {}),
-    ...(number(referenceImages?.maxItems) !== undefined ? { maxReferenceImages: number(referenceImages?.maxItems) } : {}),
+    ...present('maxResults', number(task.numberResults?.maximum)),
+    ...present('maxReferenceImages', number(referenceImages?.maxItems)),
   };
 }

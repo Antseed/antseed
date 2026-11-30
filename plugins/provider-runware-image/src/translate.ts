@@ -84,6 +84,8 @@ export function runwareImageTask(
   if (dimensions) {
     if (!takes('width') || !takes('height')) throw new RequestError(400, 'This model does not take a size; use resolution.', 'size');
     const [width, height] = [Number(dimensions[1]), Number(dimensions[2])];
+    // Billing prices the size as written: `01536x01024` would make a 1536x1024 image without matching its price.
+    if (`${width}x${height}` !== size) throw new RequestError(400, `Unsupported size "${size}": send WIDTHxHEIGHT without leading zeros.`, 'size');
     for (const [value, limits, name] of [[width, schema?.width, 'width'], [height, schema?.height, 'height']] as const) {
       if ((limits?.min !== undefined && value < limits.min) || (limits?.max !== undefined && value > limits.max)) {
         throw new RequestError(400, `This model takes a ${name} from ${limits.min ?? 1} to ${limits.max ?? 'any'} pixels.`, 'size');
@@ -113,18 +115,13 @@ export function runwareImageTask(
     task.height = DEFAULT_SIZE;
   }
 
-  const quality = text(fields.quality);
-  if (quality && quality !== 'auto') {
-    if (!takesSetting('quality')) throw new RequestError(400, 'This model does not take "quality".', 'quality');
-    if (schema?.qualities && !schema.qualities.includes(quality)) throw new RequestError(400, `quality must be one of ${schema.qualities.join(', ')}.`, 'quality');
-    settings.quality = quality;
-  }
-
-  const background = text(fields.background);
-  if (background && background !== 'auto') {
-    if (!takesSetting('background')) throw new RequestError(400, 'This model does not take "background".', 'background');
-    if (schema?.backgrounds && !schema.backgrounds.includes(background)) throw new RequestError(400, `background must be one of ${schema.backgrounds.join(', ')}.`, 'background');
-    settings.background = background;
+  // `auto` is the model's own choice, so it is not sent; anything else must be a value the model takes.
+  for (const [field, allowed] of [['quality', schema?.qualities], ['background', schema?.backgrounds]] as const) {
+    const value = text(fields[field]);
+    if (!value || value === 'auto') continue;
+    if (!takesSetting(field)) throw new RequestError(400, `This model does not take "${field}".`, field);
+    if (allowed && !allowed.includes(value)) throw new RequestError(400, `${field} must be one of ${allowed.join(', ')}.`, field);
+    settings[field] = value;
   }
 
   const moderation = text(fields.moderation);

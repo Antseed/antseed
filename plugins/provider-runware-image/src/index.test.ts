@@ -52,7 +52,7 @@ const seedream = runwareImageSchema(SEEDREAM_SCHEMA)!;
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 /** Runware's docs and task API: images are echoed back for the task UUID sent. */
-const runwareApi = (answer?: (task: Record<string, unknown>) => Response) => vi.fn(async (url: string, init?: RequestInit) => {
+const runwareApi = (answer?: (task: Record<string, unknown>) => Response | Promise<Response>) => vi.fn(async (url: string, init?: RequestInit) => {
   if (url === RUNWARE_MODEL_INDEX_URL) return json(INDEX);
   if (url.endsWith('openai-gpt-image-2/schema.json')) return json(GPT_SCHEMA);
   if (url.endsWith('bytedance-seedream-5-0-pro/schema.json')) return json(SEEDREAM_SCHEMA);
@@ -109,12 +109,30 @@ describe('configuration', () => {
     expect(p.serviceCapabilities?.[SEEDREAM]?.supportedParameters).not.toContain('quality');
   });
 
-  it('runs without a schema it could not read, leaving the checks to Runware', async () => {
+  it('runs without a schema it could not read, leaving the checks to Runware, and reads it at a later health check', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.stubGlobal('fetch', vi.fn(async () => new Response('down', { status: 503 })));
     const p = await ready();
     expect(p.serviceCapabilities?.[GPT]?.supportedParameters).toBeUndefined();
     expect(p.serviceCapabilities?.[GPT]?.inputs).toEqual(['text', 'image']);
+    // Once the docs answer, the service announces its fields, edits included, without a restart.
+    vi.stubGlobal('fetch', runwareApi());
+    await p.checkServiceHealth!([GPT, SEEDREAM]);
+    expect(p.serviceCapabilities?.[GPT]?.supportedParameters).toEqual(expect.arrayContaining(['image', 'mask', 'quality']));
+    expect(p.serviceCapabilities?.[SEEDREAM]?.supportedParameters).toEqual(expect.arrayContaining(['image', 'resolution']));
+  });
+
+  it('reads a schema whose allOf parts lead back to themselves, and starts on it', async () => {
+    const doc = schemaDocument({ width: { type: 'integer' }, inputs: { type: 'object', properties: { referenceImages: { type: 'array' } } } });
+    const schemas = { ...doc.components.schemas, Task: { ...doc.components.schemas.Task, allOf: [{ $ref: '#/components/schemas/Loop' }] }, Loop: { allOf: [{ $ref: '#/components/schemas/Task' }, { $ref: '#/components/schemas/Loop' }], required: ['width'] } };
+    const cyclic = { ...doc, components: { schemas } };
+    const parsed = runwareImageSchema(cyclic);
+    expect(parsed?.fields.has('width')).toBe(true);
+    expect(parsed?.sizeRequired).toBe(true);
+    const fetchMock = runwareApi();
+    fetchMock.mockImplementation(async (url: string) => url === RUNWARE_MODEL_INDEX_URL ? json(INDEX) : json(cyclic));
+    vi.stubGlobal('fetch', fetchMock);
+    expect((await ready()).serviceCapabilities?.[GPT]?.supportedParameters).toEqual(expect.arrayContaining(['image', 'size']));
   });
 
   it('reads Runware\'s docs without the seller key, which goes only to its task API', async () => {
@@ -168,6 +186,8 @@ describe('runwareImageTask', () => {
     expect(() => task({ prompt: 'x', size: '1024x1024', resolution: '1K' }, seedream)).toThrow(/size or resolution, not both/);
     expect(() => task({ prompt: 'x', size: '128x128' }, seedream)).toThrow(/width from 256 to 16383/);
     expect(() => task({ prompt: 'x', size: 'square_hd' })).toThrow(/Unsupported size/);
+    // Billing prices the size as written, so a padded one would make a priced size without its price.
+    expect(() => task({ prompt: 'x', size: '01536x01024' })).toThrow(/without leading zeros/);
     expect(() => task({ prompt: 'x', n: 11 })).toThrow(/n must be an integer from 1 to 10/);
     expect(() => task({ prompt: 'x', n: 1.5 })).toThrow(/n must be an integer/);
   });
@@ -279,16 +299,53 @@ describe('requests', () => {
     expect(credit.statusCode).toBe(402);
     expect(Buffer.from(credit.body).toString()).not.toContain('runware.ai');
     expect((await send(json({ errors: [{ code: 'invalidApiKey' }] }, 401))).statusCode).toBe(502);
-    expect((await send(json({ errors: [{ code: 'tooManyRequests' }] }, 429))).statusCode).toBe(502);
+    expect((await send(json({ errors: [{ code: 'invalidApiKey' }] }, 200))).statusCode).toBe(502);
     expect((await send(json({ data: [] }))).statusCode).toBe(502);
     expect((await send(json({ data: [{ taskUUID: 'another', imageBase64Data: 'QQ==' }] }))).statusCode).toBe(502);
+    // A refusal Runware answers in a successful envelope is the request's, not a failing service.
+    const envelope = await send(json({ errors: [{ code: 'contentModeration', message: 'The prompt was flagged.' }] }));
+    expect([envelope.statusCode, parse(envelope).error.message]).toEqual([400, 'The prompt was flagged.']);
+  });
+
+  it('answers Runware\'s rate limit 429 with its Retry-After, whether its status or its body says it', async () => {
+    const send = async (response: Response) => {
+      vi.stubGlobal('fetch', runwareApi(() => response));
+      return (await ready()).handleRequest(generation({ model: GPT, prompt: 'x', size: '1024x1024' }));
+    };
+    const byStatus = await send(new Response(new ReadableStream({ start() {} }), { status: 429, headers: { 'retry-after': '7' } }));
+    expect([byStatus.statusCode, byStatus.headers['retry-after']]).toEqual([429, '7']);
+    const byBody = await send(json({ errors: [{ code: 'tooManyRequests' }] }));
+    expect([byBody.statusCode, byBody.headers['retry-after']]).toEqual([429, undefined]);
+  });
+
+  it('refuses inline images too large to reach the buyer in one frame', async () => {
+    const big = Buffer.alloc(9 * 1024 * 1024, 1).toString('base64');
+    vi.stubGlobal('fetch', runwareApi(task => json({ data: [0, 1].map(index => ({ taskUUID: task.taskUUID, imageUUID: `i${index}`, imageBase64Data: big })) })));
+    const response = await (await ready()).handleRequest(generation({ model: GPT, prompt: 'x', n: 2, size: '1024x1024' }));
+    expect([response.statusCode, parse(response).error.message]).toEqual([400, expect.stringMatching(/too large to send inline/)]);
+  });
+
+  it('keeps Runware\'s error text out of the log in content-free mode', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubEnv('ANTSEED_CONTENT_FREE_LOGS', '1');
+    try {
+      vi.stubGlobal('fetch', runwareApi(() => json({ errors: [{ code: 'providerError', message: 'failed on "a secret prompt"' }] }, 500)));
+      expect((await (await ready()).handleRequest(generation({ model: GPT, prompt: 'a secret prompt', size: '1024x1024' }))).statusCode).toBe(502);
+      vi.stubGlobal('fetch', runwareApi(() => { throw new Error('socket closed after "a secret prompt"'); }));
+      expect((await (await ready()).handleRequest(generation({ model: GPT, prompt: 'a secret prompt', size: '1024x1024' }))).statusCode).toBe(502);
+      const logged = warn.mock.calls.map(call => call.join(' ')).join('\n');
+      expect(logged).toContain('providerError');
+      expect(logged).not.toContain('secret');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('answers 504 when Runware takes too long, and 429 past its concurrency', async () => {
     vi.stubGlobal('fetch', runwareApi(() => { throw Object.assign(new Error('timed out'), { name: 'TimeoutError' }); }));
     expect((await (await ready()).handleRequest(generation({ model: GPT, prompt: 'x' }))).statusCode).toBe(504);
     let release!: () => void;
-    vi.stubGlobal('fetch', runwareApi(() => new Promise<Response>(resolve => { release = () => resolve(json({ data: [] })); }) as unknown as Response));
+    vi.stubGlobal('fetch', runwareApi(() => new Promise<Response>(resolve => { release = () => resolve(json({ data: [] })); })));
     const p = provider({ ANTSEED_MAX_CONCURRENCY: '1' });
     const first = p.handleRequest(generation({ model: GPT, prompt: 'x' }));
     await vi.waitFor(() => expect(release).toBeDefined());

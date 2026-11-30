@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { readRunwareAccountStatus, runwareData, runwareErrorReason, runwareErrors } from './runware.js';
+import { classifyRunwareCreate, isRunwareModelId, readRunwareAccountStatus, runwareData, runwareErrorReason, runwareErrors } from './runware.js';
 
 const API = 'https://api.runware.example/v1';
 const runware = (body: object, status = 200) => new Response(JSON.stringify(body), { status });
@@ -70,5 +70,35 @@ describe('readRunwareAccountStatus', () => {
     expect((await readRunwareAccountStatus(API, 'Bearer k', 0)).status).toBe('unknown');
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('down'); }));
     expect((await readRunwareAccountStatus(API, 'Bearer k', 0)).status).toBe('unknown');
+  });
+});
+
+describe('classifyRunwareCreate', () => {
+  const TASK = 'task-1';
+  const ack = { data: [{ taskType: 'videoInference', taskUUID: TASK }] };
+  it.each([
+    [200, ack, { outcome: 'accepted' }],
+    [401, null, { outcome: 'key_refused' }],
+    [429, null, { outcome: 'rate_limited' }],
+    [200, { errors: [{ code: 'invalidDuration' }, { code: 'invalidApiKey' }] }, { outcome: 'key_refused' }],
+    [400, { errors: [{ code: 'insufficientCredits' }] }, { outcome: 'out_of_credit' }],
+    [200, { errors: [{ code: 'tooManyRequests' }] }, { outcome: 'rate_limited' }],
+    [400, { errors: [{ code: 'invalidDuration', message: 'Invalid value for duration.' }] }, { outcome: 'refused', status: 400, reason: 'Invalid value for duration.' }],
+    [200, { errors: [{ code: 'invalidDuration' }] }, { outcome: 'refused', status: 400, reason: 'invalidDuration' }],
+    [422, null, { outcome: 'refused', status: 422, reason: 'Runware answered HTTP 422' }],
+    [408, null, { outcome: 'unclear' }],
+    [400, { errors: [{ code: 'serviceUnavailable' }] }, { outcome: 'unclear' }],
+    [502, null, { outcome: 'unclear' }],
+    [200, { data: [] }, { outcome: 'unclear' }],
+    [403, null, { outcome: 'not_taken' }],
+  ] as const)('reads HTTP %i %j', (status, body, outcome) => {
+    expect(classifyRunwareCreate(status, body as Record<string, unknown> | null, TASK)).toEqual(outcome);
+  });
+});
+
+describe('isRunwareModelId', () => {
+  it('takes creator:family@version only', () => {
+    for (const id of ['runware:108@1', 'bytedance:seedream@5.0-pro', 'bfl:5@1']) expect(isRunwareModelId(id)).toBe(true);
+    for (const id of ['qwen-image', 'runware:108', 'runware@1', ':108@1', 'runware:108@1 ']) expect(isRunwareModelId(id)).toBe(false);
   });
 });

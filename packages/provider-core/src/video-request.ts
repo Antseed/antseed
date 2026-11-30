@@ -1,50 +1,19 @@
 /** Helpers for the video provider plugins: their shared config checks and reading a buyer's video create (fal-style fields). */
-import { MAX_SERVICE_NAME_LENGTH } from '@antseed/node';
-import { parseCsv } from './config-utils.js';
+import { isSecureUpstreamUrl, providerBaseUrl } from './config-utils.js';
+
+/** The names the video plugins import (`providerBaseUrl`, `providerServices`). */
+export { providerBaseUrl as videoProviderBaseUrl, providerServices as videoProviderServices } from './config-utils.js';
 
 /**
- * A video provider's upstream base URL: the configured one (or `fallback`), without a trailing slash.
- * `key` names the setting in the error for anything but an HTTP(S) URL without credentials, query or fragment.
- */
-export function videoProviderBaseUrl(value: string | undefined, fallback: string, key: string): string {
-  const baseUrl = (value?.trim() || fallback).replace(/\/+$/, '');
-  const url = new URL(baseUrl);
-  // A bare `?` or `#` leaves `search` and `hash` empty, but a path appended to the URL would land after it.
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /[?#]/.test(baseUrl)) {
-    throw new Error(`${key} must be an HTTP(S) URL without credentials, query, or fragment`);
-  }
-  return baseUrl;
-}
-
-/** Whether an upstream URL is safe to send a seller key and buyer media to: https, or plain http only to this machine. */
-export function isSecureUpstreamUrl(url: string): boolean {
-  try {
-    const { protocol, hostname } = new URL(url);
-    return protocol === 'https:' || (protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(hostname));
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Whether `value` is a base URL a video provider can start on (`videoProviderBaseUrl`) and safely send its key and buyer
+ * Whether `value` is a base URL a video provider can start on (`providerBaseUrl`) and safely send its key and buyer
  * media to (`isSecureUpstreamUrl`).
  */
 export function isSecureVideoBaseUrl(value: string): boolean {
   try {
-    return isSecureUpstreamUrl(videoProviderBaseUrl(value, '', 'base URL'));
+    return isSecureUpstreamUrl(providerBaseUrl(value, '', 'base URL'));
   } catch {
     return false;
   }
-}
-
-/** A video provider's services (`ANTSEED_ALLOWED_SERVICES`): at least one, each at most `MAX_SERVICE_NAME_LENGTH` characters. */
-export function videoProviderServices(value: string | undefined): string[] {
-  const services = parseCsv(value);
-  if (services.length === 0) throw new Error('ANTSEED_ALLOWED_SERVICES is required');
-  const tooLong = services.find(service => service.length > MAX_SERVICE_NAME_LENGTH);
-  if (tooLong) throw new Error(`Service ID is longer than ${MAX_SERVICE_NAME_LENGTH} characters: ${tooLong}`);
-  return services;
 }
 
 /** The first of `fields` that holds a non-empty string, such as a frame image sent under one of several names. */

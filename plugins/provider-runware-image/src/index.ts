@@ -1,21 +1,28 @@
 import { randomUUID } from 'node:crypto';
 import type { AntseedProviderPlugin, Provider, SerializedHttpRequest, SerializedHttpResponse, ServiceCapabilities, ServiceHealthStatus } from '@antseed/node';
-import { validateServiceCapabilityFields } from '@antseed/node';
-import { parseJsonObject, parseMultipartForm } from '@antseed/api-adapter';
+import { isContentFreeLogging, validateServiceCapabilityFields } from '@antseed/node';
+import { isImageEditPath, parseJsonObject, parseMultipartForm } from '@antseed/api-adapter';
 import {
   buildServiceApiProtocols,
+  classifyRunwareCreate,
   getHeader,
+  imageAnswer,
+  imageAnswerTooLarge,
   ImageRequestError as RequestError,
   imageDataUrl,
   imageRequestService,
+  isRunwareModelId,
   isSecureUpstreamUrl,
   MAX_CONCURRENCY_CONFIG_FIELD,
+  MAX_IMAGE_ANSWER_BYTES,
   openAiError,
   parseMaxConcurrency,
   parseMinBalanceUsd,
   parseRequiredUnitPricing,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
+  providerBaseUrl,
+  providerServices,
   serviceAliasGroups,
   serviceAliasKey,
   UNIT_BILLING_MODELS_CONFIG_FIELD,
@@ -24,28 +31,27 @@ import {
   readRunwareAccountStatus,
   RUNWARE_DEFAULT_BASE_URL,
   runwareApiUrl,
+  runwareCreateStatus,
   runwareData,
   runwareErrorReason,
   runwareErrors,
   runwareTasks,
-  videoProviderBaseUrl as providerBaseUrl,
-  videoProviderServices as providerServices,
+  type RunwareError,
 } from '@antseed/provider-core';
-import { isServedStatus, RUNWARE_MODEL_INDEX_URL, runwareImageSchema, runwareModelEntries, type RunwareImageSchema } from './schema.js';
+import { isServedStatus, RUNWARE_MODEL_INDEX_URL, runwareImageSchema, runwareModelEntries, type RunwareImageSchema, type RunwareModelEntry } from './schema.js';
 import { PROTOCOL, runwareImageTask, supportedParameters, takesEditImages } from './translate.js';
 
 export { RUNWARE_DEFAULT_BASE_URL };
 
 const GENERATIONS_PATH = '/v1/images/generations';
-const EDITS_PATH = '/v1/images/edits';
 /** Runware makes the images while the request waits. */
 const REQUEST_TIMEOUT_MS = 5 * 60_000;
 const DOCS_TIMEOUT_MS = 15_000;
-/** The answer carries every image inline. */
-const MAX_RESULT_BYTES = 64 * 1024 * 1024;
+/** Runware's answer carries every image inline, beside a few fields per image; a larger one can't reach the buyer. */
+const MAX_RESULT_BYTES = MAX_IMAGE_ANSWER_BYTES + 1024 * 1024;
 const MAX_DOCS_BYTES = 4 * 1024 * 1024;
-/** A Runware model ID (AIR): `creator:family@version`, such as `bytedance:seedream@5.0-pro` or `bfl:5@1`. */
-const AIR = /^[a-z0-9][a-z0-9_-]*:[a-z0-9._-]+@[a-z0-9._-]+$/i;
+/** An upstream error code worth logging in content-free mode: an identifier, never free text. */
+const ERROR_CODE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 
 /** A JSON document from Runware's docs, or null. */
 async function readDocsJson(url: string): Promise<unknown> {
@@ -56,6 +62,23 @@ async function readDocsJson(url: string): Promise<unknown> {
   } catch {
     return null;
   }
+}
+
+/** A model's schema from Runware's docs, or null when it can't be read (a remote schema is trusted to be nothing). */
+async function readSchema(entry: RunwareModelEntry | undefined): Promise<RunwareImageSchema | null> {
+  if (!entry?.schemaUrl) return null;
+  const document = await readDocsJson(entry.schemaUrl);
+  try {
+    return runwareImageSchema(document);
+  } catch {
+    return null;
+  }
+}
+
+/** What the seller logs of a Runware error: its reason, or in content-free mode only an identifier-shaped code. */
+function loggedReason(error: RunwareError | undefined, status: number): string {
+  if (!isContentFreeLogging()) return runwareErrorReason(error) ?? `HTTP ${status}`;
+  return typeof error?.code === 'string' && ERROR_CODE.test(error.code) ? `${error.code} (HTTP ${status})` : `HTTP ${status}`;
 }
 
 const plugin: AntseedProviderPlugin = {
@@ -93,9 +116,11 @@ const plugin: AntseedProviderPlugin = {
     // The alias map is keyed case-blind, so two services that differ only by case would share one model.
     const [twins] = serviceAliasGroups(services);
     if (twins) throw new Error(`Services ${twins.join(', ')} differ only by case: their Runware models would come from one alias entry`);
-    const airOf = new Map(services.map(service => [service, aliases?.[serviceAliasKey(service)] ?? service]));
-    const invalid = services.find(service => !AIR.test(airOf.get(service)!));
-    if (invalid) throw new Error(`Invalid Runware model (AIR) for ${invalid}: ${airOf.get(invalid)} (expected creator:family@version, such as bytedance:seedream@5.0-pro)`);
+    const airOf = new Map(services.map(service => {
+      const air = aliases?.[serviceAliasKey(service)] ?? service;
+      if (!isRunwareModelId(air)) throw new Error(`Invalid Runware model (AIR) for ${service}: ${air} (expected creator:family@version, such as bytedance:seedream@5.0-pro)`);
+      return [service, air];
+    }));
     const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
     const maxConcurrency = parseMaxConcurrency(config);
     const minBalanceUsd = parseMinBalanceUsd(config, 'RUNWARE_IMAGE_MIN_BALANCE_USD');
@@ -107,37 +132,44 @@ const plugin: AntseedProviderPlugin = {
       outputs: ['image'],
       ...configuredCapabilities?.[service],
     }]));
-    // AIR → its schema; models whose schema could not be read are missing.
+    const airs = [...new Set(airOf.values())];
+    // AIR → its schema; models whose schema could not be read yet are missing.
     const schemas = new Map<string, RunwareImageSchema>();
 
-    // Announces the OpenAI fields each service takes, from its Runware schema.
-    const init = async () => {
-      const airs = [...new Set(airOf.values())];
-      const entries = runwareModelEntries(await readDocsJson(RUNWARE_MODEL_INDEX_URL), airs);
-      await Promise.all(airs.map(async air => {
-        const schemaUrl = entries.get(air)?.schemaUrl;
-        const schema = schemaUrl ? runwareImageSchema(await readDocsJson(schemaUrl)) : null;
+    /**
+     * Reads the schemas still missing, and announces the OpenAI fields each service takes from its schema. Startup reads
+     * them all; each health check retries the ones Runware's docs did not answer, so a service that could not announce
+     * its fields (and, without them, gets no automatic edits) does once the docs are back.
+     */
+    const learnSchemas = async (entries: Map<string, RunwareModelEntry>): Promise<string[]> => {
+      const missing = airs.filter(air => !schemas.has(air));
+      await Promise.all(missing.map(async air => {
+        const schema = await readSchema(entries.get(air));
         if (schema) schemas.set(air, schema);
-        // Unknown fields: every mapped field is sent, and Runware refuses what the model does not take.
-        else console.warn(`[runware-image] could not read the Runware schema of ${air}; its requests are checked by Runware only`);
       }));
       for (const service of services) {
         const schema = schemas.get(airOf.get(service)!);
         const capabilities = serviceCapabilities[service]!;
-        if (!schema) continue;
+        if (!schema || !missing.includes(airOf.get(service)!)) continue;
         if (!configuredCapabilities?.[service]?.inputs && !takesEditImages(schema)) capabilities.inputs = ['text'];
         if (capabilities.supportedParameters) continue;
         const parameters = supportedParameters(schema);
         if (validateServiceCapabilityFields({ supportedParameters: parameters }).length === 0) capabilities.supportedParameters = parameters;
       }
+      return missing.filter(air => !schemas.has(air));
+    };
+
+    const init = async () => {
+      const unread = await learnSchemas(runwareModelEntries(await readDocsJson(RUNWARE_MODEL_INDEX_URL), airs));
+      // Unknown fields: every mapped field is sent, and Runware refuses what the model does not take.
+      for (const air of unread) console.warn(`[runware-image] could not read the Runware schema of ${air}; its requests are checked by Runware only until it can`);
     };
 
     let active = 0;
 
     const run = async (request: SerializedHttpRequest): Promise<SerializedHttpResponse> => {
-      const path = request.path.split('?', 1)[0]?.toLowerCase();
-      const edit = path === EDITS_PATH;
-      if (request.method.toUpperCase() !== 'POST' || (!edit && path !== GENERATIONS_PATH)) {
+      const edit = isImageEditPath(request.path);
+      if (request.method.toUpperCase() !== 'POST' || (!edit && request.path.split('?', 1)[0]?.toLowerCase() !== GENERATIONS_PATH)) {
         throw new RequestError(404, `Unsupported image endpoint ${request.method} ${request.path}`);
       }
       const form = edit ? await readImageEditForm(request, parseMultipartForm(request.body, getHeader(request.headers, 'content-type'))) : null;
@@ -150,29 +182,40 @@ const plugin: AntseedProviderPlugin = {
       const task = runwareImageTask(air, schemas.get(air) ?? null, fields, images, taskUUID);
 
       const upstream = await runwareTasks(apiUrl, authorization, [task], AbortSignal.timeout(REQUEST_TIMEOUT_MS));
-      const body = await readBounded(upstream, MAX_RESULT_BYTES);
+      // A rate limit or a refused key says all by its status; its body may never come.
+      const byStatus = runwareCreateStatus(upstream.status) !== undefined;
+      if (byStatus) await upstream.body?.cancel().catch(() => {});
+      const body = byStatus ? null : await readBounded(upstream, MAX_RESULT_BYTES);
+      if (!byStatus && !body) return upstream.ok ? imageAnswerTooLarge(request.requestId) : openAiError(request.requestId, 502, 'Could not read Runware\'s answer');
       const answer = body ? parseJsonObject(body) : null;
-      const rejection = runwareErrors(answer)[0];
-      if (rejection?.code === 'insufficientCredits') return openAiError(request.requestId, 402, 'The seller\'s upstream account is out of credit');
-      // A refused key or a rate limit is the seller's account, not the buyer's request.
-      if (upstream.status >= 400 && upstream.status < 500 && upstream.status !== 401 && upstream.status !== 403 && upstream.status !== 429) {
-        return openAiError(request.requestId, upstream.status, runwareErrorReason(rejection) ?? `Runware answered HTTP ${upstream.status}`);
+      // Classified as the video plugin classifies a create: the seller's account, a rate limit, or the request refused.
+      const verdict = classifyRunwareCreate(upstream.status, answer, taskUUID);
+      switch (verdict.outcome) {
+        case 'out_of_credit':
+          return openAiError(request.requestId, 402, 'The seller\'s upstream account is out of credit');
+        case 'rate_limited': {
+          // Busy, not broken: the buyer may try again.
+          const retryAfter = upstream.headers.get('retry-after');
+          const limited = openAiError(request.requestId, 429, 'Runware is limiting this seller\'s requests; try again later');
+          return retryAfter && /^\d{1,6}$/.test(retryAfter.trim()) ? { ...limited, headers: { ...limited.headers, 'retry-after': retryAfter.trim() } } : limited;
+        }
+        case 'refused':
+          return openAiError(request.requestId, verdict.status, verdict.reason);
+        case 'accepted': {
+          const url = task.outputType === 'URL';
+          const data = runwareData(answer).filter(entry => entry.taskUUID === taskUUID).flatMap((entry): Array<{ url: string } | { b64_json: string }> => {
+            if (url) return typeof entry.imageURL === 'string' && entry.imageURL.startsWith('https://') ? [{ url: entry.imageURL }] : [];
+            return typeof entry.imageBase64Data === 'string' && entry.imageBase64Data ? [{ b64_json: entry.imageBase64Data }] : [];
+          });
+          if (data.length > 0) return imageAnswer(request.requestId, data);
+          break;
+        }
+        default:
+          // The seller's key refused, or no clear answer: the seller's problem, not the buyer's request.
+          break;
       }
-      const url = task.outputType === 'URL';
-      const data = runwareData(answer).filter(entry => entry.taskUUID === taskUUID).flatMap((entry): Array<{ url: string } | { b64_json: string }> => {
-        if (url) return typeof entry.imageURL === 'string' && entry.imageURL.startsWith('https://') ? [{ url: entry.imageURL }] : [];
-        return typeof entry.imageBase64Data === 'string' && entry.imageBase64Data ? [{ b64_json: entry.imageBase64Data }] : [];
-      });
-      if (!upstream.ok || data.length === 0) {
-        if (rejection) console.warn(`[runware-image] ${service} failed: ${runwareErrorReason(rejection) ?? 'no reason'}`);
-        return openAiError(request.requestId, 502, body ? 'Runware returned no image' : 'Runware\'s answer was too large');
-      }
-      return {
-        requestId: request.requestId,
-        statusCode: 200,
-        headers: { 'content-type': 'application/json' },
-        body: Buffer.from(JSON.stringify({ created: Math.floor(Date.now() / 1000), data })),
-      };
+      console.warn(`[runware-image] ${service} got no image: ${verdict.outcome === 'key_refused' ? 'Runware refused the API key' : loggedReason(runwareErrors(answer)[0], upstream.status)}`);
+      return openAiError(request.requestId, 502, 'Runware returned no image');
     };
 
     const handleRequest: Provider['handleRequest'] = async (request) => {
@@ -183,7 +226,8 @@ const plugin: AntseedProviderPlugin = {
       } catch (cause) {
         if (cause instanceof RequestError) return openAiError(request.requestId, cause.statusCode, cause.message, cause.param);
         if (cause instanceof Error && cause.name === 'TimeoutError') return openAiError(request.requestId, 504, 'Runware did not finish the image in time');
-        console.warn(`[runware-image] request failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+        // An exception can quote the upstream's answer; content-free mode keeps only its kind.
+        console.warn(`[runware-image] request failed: ${isContentFreeLogging() ? (cause instanceof Error ? cause.name : 'error') : cause instanceof Error ? cause.message : String(cause)}`);
         return openAiError(request.requestId, 502, 'Could not get the image from Runware');
       } finally {
         active -= 1;
@@ -201,9 +245,10 @@ const plugin: AntseedProviderPlugin = {
       getCapacity: () => ({ current: active, max: maxConcurrency }),
       init,
       handleRequest,
-      // Free: Runware's public model list says whether each model is still served.
+      // Free: Runware's public model list says whether each model is still served, and where the schemas still unread are.
       async checkServiceHealth(checked) {
         const index = await readDocsJson(RUNWARE_MODEL_INDEX_URL);
+        if (schemas.size < airs.length && Array.isArray(index)) await learnSchemas(runwareModelEntries(index, airs));
         const entries = runwareModelEntries(index, checked.map(service => airOf.get(service) ?? service));
         return Object.fromEntries(checked.map((service): [string, ServiceHealthStatus] => {
           if (!Array.isArray(index)) return [service, { status: 'unknown', reason: 'Runware model list unavailable' }];

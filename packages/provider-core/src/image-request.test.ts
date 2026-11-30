@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { SerializedHttpRequest } from '@antseed/node';
-import { ImageRequestError, imageDataUrl, imageRequestService, readImageEditForm } from './image-request.js';
+import { encodeHttpResponse, type SerializedHttpRequest } from '@antseed/node';
+import { imageAnswer, ImageRequestError, imageDataUrl, imageRequestService, MAX_IMAGE_ANSWER_BYTES, readImageEditForm } from './image-request.js';
 
 const multipart = (parts: Array<{ name: string; value: string; filename?: string; type?: string }>): SerializedHttpRequest => {
   const boundary = 'b0undary';
@@ -55,3 +55,23 @@ describe('imageRequestService', () => {
   });
 });
 
+describe('imageAnswer', () => {
+  /** What an encrypted TCP frame holds (`MAX_FRAME_PLAINTEXT_BYTES`), and the protocol frame header inside it. */
+  const FRAME_PLAINTEXT_BYTES = 16 * 1024 * 1024;
+  const PROTOCOL_FRAME_HEADER_BYTES = 9;
+  const requestId = '0b8f9c3e-6a52-4c1f-9d55-2f0f6c1b7a10';
+  const answerOf = (base64Length: number) => imageAnswer(requestId, [{ b64_json: 'A'.repeat(base64Length) }]);
+
+  it('sends the largest answer it allows in one frame, and refuses a larger one', () => {
+    const overhead = answerOf(0).body.length;
+    const largest = answerOf(MAX_IMAGE_ANSWER_BYTES - overhead);
+    expect(largest.statusCode).toBe(200);
+    expect(largest.body.length).toBe(MAX_IMAGE_ANSWER_BYTES);
+    // As the seller sends it, with the headers a seller may add.
+    const sent = encodeHttpResponse({ ...largest, headers: { ...largest.headers, 'x-antseed-example-header': 'x'.repeat(256) } });
+    expect(sent.length + PROTOCOL_FRAME_HEADER_BYTES).toBeLessThanOrEqual(FRAME_PLAINTEXT_BYTES);
+    const tooLarge = answerOf(MAX_IMAGE_ANSWER_BYTES - overhead + 1);
+    expect(tooLarge.statusCode).toBe(400);
+    expect(JSON.parse(Buffer.from(tooLarge.body).toString()).error.message).toMatch(/too large to send inline/);
+  });
+});

@@ -1,5 +1,6 @@
-import type { SerializedHttpRequest } from '@antseed/node';
+import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/node';
 import { getHeader } from './http-relay.js';
+import { openAiError } from './openai-error.js';
 
 /* Reading OpenAI Images API requests (`/v1/images/generations` and `/v1/images/edits`) the way they were billed. */
 
@@ -79,4 +80,27 @@ export function imageRequestService(request: SerializedHttpRequest, fields: Reco
     throw new ImageRequestError(400, `x-antseed-service "${headerService}" does not match the requested model "${service}".`, 'model');
   }
   return service;
+}
+
+/**
+ * The largest image answer a seller sends. It reaches the buyer in one frame, and an encrypted TCP frame holds 16 MiB
+ * (`MAX_FRAME_PLAINTEXT_BYTES` in node's `p2p/secure-channel.ts`); the rest leaves room for the frame and its headers.
+ * A larger frame fails and closes the connection.
+ */
+export const MAX_IMAGE_ANSWER_BYTES = 16 * 1024 * 1024 - 64 * 1024;
+
+/**
+ * The OpenAI Images answer carrying `data`, or a 400 when it would pass `MAX_IMAGE_ANSWER_BYTES`: inline images that
+ * large can't reach the buyer, who can ask for fewer, smaller or linked ones.
+ */
+export function imageAnswer(requestId: string, data: ReadonlyArray<{ url: string } | { b64_json: string }>): SerializedHttpResponse {
+  const body = Buffer.from(JSON.stringify({ created: Math.floor(Date.now() / 1000), data }));
+  if (body.length > MAX_IMAGE_ANSWER_BYTES) return imageAnswerTooLarge(requestId);
+  return { requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body };
+}
+
+/** The answer to a request whose images are too large to send inline. */
+export function imageAnswerTooLarge(requestId: string): SerializedHttpResponse {
+  const limitMiB = (MAX_IMAGE_ANSWER_BYTES / (1024 * 1024)).toFixed(1);
+  return openAiError(requestId, 400, `The images are too large to send inline (over ${limitMiB} MiB): ask for fewer or smaller images, or response_format=url.`, 'response_format');
 }

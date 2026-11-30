@@ -1,18 +1,27 @@
 import { randomUUID } from 'node:crypto';
 import type { UpstreamAccountStatus } from '@antseed/node';
-import { readVideoJson } from './video-download.js';
+import { readJsonObject } from './bounded-read.js';
 
 /* Runware's task API (`POST {base}/v1` with a list of tasks), shared by the Runware plugins. */
 
 export const RUNWARE_DEFAULT_BASE_URL = 'https://api.runware.ai';
 const RUNWARE_API_PATH = '/v1';
 const ACCOUNT_CHECK_TIMEOUT_MS = 15_000;
+/** Runware's account answer is a few fields. */
+const MAX_ACCOUNT_ANSWER_BYTES = 1024 * 1024;
+/** A Runware model ID (AIR): `creator:family@version`, such as `bytedance:seedream@5.0-pro` or `runware:108@1`. */
+const AIR = /^[a-z0-9][a-z0-9_-]*:[a-z0-9._-]+@[a-z0-9._-]+$/i;
 
 export interface RunwareError {
   code?: unknown;
   message?: unknown;
   status?: unknown;
   taskUUID?: unknown;
+}
+
+/** Whether `id` is a Runware model ID (AIR), such as `runware:108@1`. */
+export function isRunwareModelId(id: string): boolean {
+  return AIR.test(id);
 }
 
 /** The task API URL of a Runware base URL (`https://api.runware.ai` → `https://api.runware.ai/v1`). */
@@ -67,7 +76,7 @@ export async function readRunwareAccountStatus(apiUrl: string, authorization: st
       await response.body?.cancel().catch(() => {});
       return keyRefused;
     }
-    const body = await readVideoJson(response);
+    const body = await readJsonObject(response, MAX_ACCOUNT_ANSWER_BYTES);
     const codes = new Set(runwareErrors(body).map(entry => entry.code));
     // A 403 alone may come from an edge in front of Runware, not from Runware refusing the key.
     if (codes.has('invalidApiKey')) return keyRefused;
@@ -83,4 +92,58 @@ export async function readRunwareAccountStatus(apiUrl: string, authorization: st
   } catch (cause) {
     return { status: 'unknown', reason: `Runware account check failed: ${cause instanceof Error ? cause.message : String(cause)}` };
   }
+}
+
+/** Codes that describe the seller's account, not the job: a job may still finish once the seller fixes them. */
+export const RUNWARE_ACCOUNT_ERROR_CODES = new Set(['insufficientCredits', 'invalidApiKey']);
+/** Codes of a temporary problem, which never end a job whatever else the answer says. */
+const RATE_LIMIT_ERROR_CODES = new Set(['tooManyRequests', 'rateLimitExceeded']);
+const RETRYABLE_ERROR_CODES = new Set([...RATE_LIMIT_ERROR_CODES, 'timeoutRequest', 'serviceUnavailable']);
+
+/** A temporary Runware error code's kind: a rate limit, or another temporary problem; undefined for any other code. */
+export function runwareErrorKind(code: unknown): 'rate_limited' | 'temporary' | undefined {
+  if (typeof code !== 'string') return undefined;
+  if (RATE_LIMIT_ERROR_CODES.has(code)) return 'rate_limited';
+  return RETRYABLE_ERROR_CODES.has(code) ? 'temporary' : undefined;
+}
+
+/**
+ * What the answer to a task sent (a create) says. `unclear`: Runware may have taken the task without saying so (the video
+ * plugin looks it up; an image task's answer is lost).
+ */
+export type RunwareCreateAnswer =
+  | { outcome: 'accepted' | 'key_refused' | 'out_of_credit' | 'rate_limited' | 'unclear' | 'not_taken' }
+  | { outcome: 'refused'; status: number; reason: string };
+
+/** What a create's HTTP status alone says, before its body is read: a rate limit, or the seller's key refused. */
+export function runwareCreateStatus(status: number): 'rate_limited' | 'key_refused' | undefined {
+  if (status === 429) return 'rate_limited';
+  return status === 401 ? 'key_refused' : undefined;
+}
+
+/** What a create's answer says about its task (`taskUUID`). */
+export function classifyRunwareCreate(status: number, body: Record<string, unknown> | null, taskUUID: string): RunwareCreateAnswer {
+  const byStatus = runwareCreateStatus(status);
+  if (byStatus) return { outcome: byStatus };
+  const errors = runwareErrors(body);
+  // The account's codes, at any status (Runware may answer a refused key 400 or even 200) and in any entry.
+  if (errors.some(entry => entry.code === 'invalidApiKey')) return { outcome: 'key_refused' };
+  if (errors.some(entry => entry.code === 'insufficientCredits')) return { outcome: 'out_of_credit' };
+  // A rate limit in the answer's body, whatever its status, is one too.
+  const kinds = errors.map(entry => runwareErrorKind(entry.code));
+  if (kinds.includes('rate_limited')) return { outcome: 'rate_limited' };
+  // A refusal of the request (a 4xx other than the seller's own key), also one Runware answers 2xx, passes on with its
+  // reason. A timeout (HTTP 408, which a proxy between may answer after passing the create on, or a temporary code such
+  // as Runware unavailable) is no refusal: Runware may have taken the job.
+  const rejection = errors[0];
+  const timedOut = status === 408 || kinds.includes('temporary');
+  const ok = status >= 200 && status < 300;
+  const refused = !timedOut && status >= 400 && status < 500 && status !== 403;
+  if (refused || (ok && rejection && !timedOut)) {
+    return { outcome: 'refused', status: refused ? status : 400, reason: runwareErrorReason(rejection) ?? `Runware answered HTTP ${status}` };
+  }
+  if (ok && !rejection && runwareData(body).some(entry => entry.taskUUID === taskUUID)) return { outcome: 'accepted' };
+  // A task Runware runs is billed to the seller, so one it may have taken without saying so is unclear. An edge's bare
+  // 403 or any other answer is a clear no.
+  return status >= 500 || timedOut || (ok && !rejection) ? { outcome: 'unclear' } : { outcome: 'not_taken' };
 }

@@ -9,7 +9,7 @@ import { loadConfig, saveConfig } from '../../../config/loader.js';
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js';
 import { assertValidConfig } from '../../../config/validation.js';
 import { inlineServiceAliases, sellerStartProblems, sellerUnitPricingProblems, videoOfferedBy } from '../../../config/seller-start.js';
-import { TRUSTED_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, videoProviderName } from '../../../plugins/registry.js';
+import { TRUSTED_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, upstreamModelFormat, videoProviderName } from '../../../plugins/registry.js';
 import { installPlugin } from '../../../plugins/manager.js';
 import type { AntseedConfig, SellerProviderConfig, SellerServiceConfig } from '../../../config/types.js';
 import { isImageModelId, isSecureVideoBaseUrl, serviceAliasKey } from '@antseed/provider-core';
@@ -59,22 +59,32 @@ export function setupCachedPriceProblem(cached: number, input: number): string |
 
 /**
  * Why the wizard can't take a service ID, or null: longer than a seller announces; with a comma, which splits it in the
- * list its plugin gets; for a plugin that serves only the models it knows, differing from one added earlier only by case
+ * list its plugin gets; for a plugin that checks its upstream models, differing from one added earlier only by case
  * (it reads aliases case-blind, so the two would share one model).
  */
 export function setupServiceIdProblem(pluginName: string, serviceId: string, earlier: readonly string[]): string | null {
   if (serviceId.length > MAX_SERVICE_NAME_LENGTH) return `A service ID is at most ${MAX_SERVICE_NAME_LENGTH} characters, the most a seller announces.`;
   if (serviceId.includes(',')) return 'A service ID can\'t contain a comma: the seller passes its plugin the service IDs as a comma-separated list.';
-  const twin = knownUpstreamModels(pluginName) && earlier.find((id) => id !== serviceId && serviceAliasKey(id) === serviceAliasKey(serviceId));
+  const twin = checksUpstreamModels(pluginName) && earlier.find((id) => id !== serviceId && serviceAliasKey(id) === serviceAliasKey(serviceId));
   return twin ? `${serviceId} differs from ${twin}, added already, only by case; the two would share one model alias.` : null;
 }
 
 /**
+ * Whether a plugin refuses to start on an upstream model it does not take (one outside its known models, or of another
+ * form): it reads its aliases case-blind, and its services are mapped all in the config or all in the environment.
+ */
+function checksUpstreamModels(pluginName: string): boolean {
+  return knownUpstreamModels(pluginName) !== undefined || upstreamModelFormat(pluginName) !== undefined;
+}
+
+/**
  * The capability questions a service gets: a video plugin announces its own outputs and request parameters, so its
- * services get only the questions that don't replace them.
+ * services get only the questions that don't replace them. A plugin unit-priced for images serves only images, whatever
+ * its model IDs look like (a Runware AIR such as `runware:108@1`).
  */
 export function setupServiceKind(pluginName: string, upstreamModel: string): ServiceKind {
   if (videoProviderName(pluginName)) return 'video';
+  if (requiredUnitBillingProtocol(pluginName) === 'openai-images') return 'image';
   return isImageModelId(upstreamModel) ? 'image' : 'text';
 }
 
@@ -96,8 +106,8 @@ const ENVIRONMENT_ALIAS_ANSWER = 'env';
 /**
  * The wizard's upstream model answer: the model to save (none when it is the service id), `fromEnv` when the seller's
  * environment alias map is to map the service, or why the answer can't be used. A blank answer maps the service to its own
- * id. A plugin that serves only the models it knows refuses to start on another, so the answer (or that id) must be one
- * of them, or `env`. `earlier` is where the provider's earlier services took their models from: one saved here replaces
+ * id. A plugin that serves only the models it knows, or only models of one form, refuses to start on another, so the
+ * answer (or that id) must be one of them, or `env`. `earlier` is where the provider's earlier services took their models from: one saved here replaces
  * the environment's whole map at start, so a provider's services can't mix the two.
  */
 export function setupUpstreamModelAnswer(
@@ -107,13 +117,17 @@ export function setupUpstreamModelAnswer(
   earlier?: 'env' | 'inline',
 ): { upstreamModel?: string; fromEnv?: true } | { problem: string } {
   const known = knownUpstreamModels(pluginName);
+  const format = upstreamModelFormat(pluginName);
   const text = answer.trim();
-  if (known && text.toLowerCase() === ENVIRONMENT_ALIAS_ANSWER) {
+  if (checksUpstreamModels(pluginName) && text.toLowerCase() === ENVIRONMENT_ALIAS_ANSWER) {
     return earlier === 'inline' ? { problem: MIXED_ALIASES } : { fromEnv: true };
   }
   const upstream = text || serviceId;
   if (known && !known.includes(upstream)) {
     return { problem: `${pluginName} serves only ${known.join(', ')}; ${upstream} would stop the seller at start. Enter one of them, or ${ENVIRONMENT_ALIAS_ANSWER} if the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON maps ${serviceId} to one.` };
+  }
+  if (format && !format.matches(upstream)) {
+    return { problem: `${pluginName} serves ${format.name}, such as ${format.example}; ${upstream} would stop the seller at start. Enter one, or ${ENVIRONMENT_ALIAS_ANSWER} if the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON maps ${serviceId} to one.` };
   }
   if (upstream === serviceId) return {};
   return earlier === 'env' ? { problem: MIXED_ALIASES } : { upstreamModel: upstream };
@@ -123,14 +137,14 @@ export function setupUpstreamModelAnswer(
 const MIXED_ALIASES = 'A provider\'s models are mapped all here or all in the seller\'s environment: one model named here replaces the environment\'s whole ANTSEED_SERVICE_ALIAS_MAP_JSON, leaving the others unmapped';
 
 /**
- * Warnings for a provider the wizard is about to save whose plugin serves only the models it knows. When no service names
+ * Warnings for a provider the wizard is about to save whose plugin checks its upstream models. When no service names
  * another upstream model, the plugin starts with the seller's own `ANTSEED_SERVICE_ALIAS_MAP_JSON`, which may map the
  * services elsewhere: this shell's map is checked, and the dependence is named. `fromEnv`: the services whose model the
  * seller chose to leave to that map (answered `env`), which it must keep mapping; the others are named by their own model
  * IDs, which it must leave alone.
  */
 export function setupProviderModelWarnings(providerName: string, entry: SellerProviderConfig, env: NodeJS.ProcessEnv, fromEnv: readonly string[] = []): string[] {
-  if (!knownUpstreamModels(entry.plugin?.trim() ?? '')) return [];
+  if (!checksUpstreamModels(entry.plugin?.trim() ?? '')) return [];
   const warnings = sellerStartProblems({ [providerName]: entry }, env).map((problem) => problem.text);
   if (Object.keys(inlineServiceAliases(entry.services)).length > 0) return warnings;
   const mapped = Object.keys(entry.services ?? {}).filter((service) => fromEnv.includes(service));
@@ -222,8 +236,10 @@ async function interviewService(
   sources: SetupSources,
 ): Promise<SellerServiceConfig> {
   const knownModels = knownUpstreamModels(pluginName);
+  const format = upstreamModelFormat(pluginName);
   if (knownModels) console.log(chalk.dim(`  ${pluginName} serves: ${knownModels.join(', ')}`));
-  const upstream = await askUntil(rl, knownModels
+  if (format) console.log(chalk.dim(`  ${pluginName} serves ${format.name}, such as ${format.example}`));
+  const upstream = await askUntil(rl, checksUpstreamModels(pluginName)
     ? `Upstream model [${serviceId}], or ${ENVIRONMENT_ALIAS_ANSWER} if the seller's ANTSEED_SERVICE_ALIAS_MAP_JSON maps it: `
     : `Upstream model [${serviceId}]: `, (answer) => {
     const parsed = setupUpstreamModelAnswer(pluginName, serviceId, answer, sources.aliases);

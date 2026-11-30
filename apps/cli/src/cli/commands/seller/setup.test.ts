@@ -91,6 +91,17 @@ test('setupUpstreamModelAnswer keeps a Runware service off a model the plugin wo
   assert.deepEqual(setupUpstreamModelAnswer('fal-video', 'seedance', 'env'), { upstreamModel: 'env' });
 });
 
+test('setupUpstreamModelAnswer keeps a Runware image service off a model ID that is no Runware AIR', () => {
+  const problem = (answer: { problem?: string } | object) => ('problem' in answer ? answer.problem : '') ?? '';
+  // The documented service alias, with the upstream answer left blank, would stop the seller at start.
+  assert.match(problem(setupUpstreamModelAnswer('runware-image', 'qwen-image', '')), /runware-image serves a Runware model ID \(AIR\), such as runware:108@1; qwen-image would stop the seller[^]*or env if/);
+  assert.deepEqual(setupUpstreamModelAnswer('runware-image', 'qwen-image', ' runware:108@1 '), { upstreamModel: 'runware:108@1' });
+  assert.deepEqual(setupUpstreamModelAnswer('runware-image', 'runware:108@1', ''), {});
+  assert.deepEqual(setupUpstreamModelAnswer('runware-image', 'qwen-image', 'env'), { fromEnv: true });
+  assert.match(problem(setupUpstreamModelAnswer('runware-image', 'qwen-image', 'runware:108@1', 'env')), /mapped all here or all in the seller's environment/);
+  assert.equal(setupServiceIdProblem('runware-image', 'Qwen-Image', ['qwen-image'])?.includes('only by case'), true);
+});
+
 test('setupUpstreamModelAnswer leaves a custom Runware service to the seller\'s environment alias map, never mixed with config aliases', () => {
   assert.deepEqual(setupUpstreamModelAnswer('runware-video', 'scene', 'env'), { fromEnv: true });
   assert.deepEqual(setupUpstreamModelAnswer('runware-video', 'scene', ' ENV ', 'env'), { fromEnv: true });
@@ -140,6 +151,9 @@ test('setupServiceKind asks a video plugin\'s services only what its plugin does
   assert.equal(setupServiceKind('@antseed/provider-fal-video', 'fal-ai/kling-video'), 'video');
   assert.equal(setupServiceKind('openai', 'gpt-image-1'), 'image');
   assert.equal(setupServiceKind('openai', 'gpt-4o'), 'text');
+  // An image plugin's services make images, whatever their model IDs look like.
+  assert.equal(setupServiceKind('runware-image', 'runware:108@1'), 'image');
+  assert.equal(setupServiceKind('@antseed/provider-runware-image', 'bfl:5@1'), 'image');
 });
 
 test('setupBaseUrlProblem refuses a base URL a plugin that sends its key there would not start on', () => {
