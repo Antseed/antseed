@@ -13,7 +13,7 @@ The split is simple: a host reports only its own UI (the desktop's screens,
 the gateway's setup steps), and all usage and reliability data comes from the
 buyer, the same way for every host. Other CLI commands send nothing. A
 gateway's requests are reported by the buyer it runs, tagged
-`buyer_host: gateway`.
+`buyer_host: gateway`; a gateway the desktop runs keeps `buyer_host: desktop`.
 
 It tells us how people get started (first open → setup → deposit → first
 chat) and whether the network serves requests reliably. Events are associated with the buyer's public on-chain
