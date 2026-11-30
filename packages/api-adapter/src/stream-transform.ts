@@ -104,13 +104,15 @@ export function createStreamingAdapter(
   };
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
-  const thinkMarkup = createLeadingThinkMarkupFilter();
+  // Only a Chat Completions server leaks think markup into the answer; other sellers' text is the answer.
+  const thinkMarkup = options.from === 'openai-chat-completions' ? createLeadingThinkMarkupFilter() : null;
   const namespacedTools = options.to === 'openai-responses' ? options.namespacedTools ?? {} : {};
 
   return {
     adaptStart: makeStreamingStartResponse,
     adaptChunk(chunk) {
-      const events = withNamespacedCalls(withoutLeadingThinkMarkup(normalizer.feed(chunk), thinkMarkup), namespacedTools);
+      const fed = normalizer.feed(chunk);
+      const events = withNamespacedCalls(thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed, namespacedTools);
       return renderer.render(events, chunk);
     },
     keepAlive: () => renderer.keepAlive?.() ?? null,

@@ -254,41 +254,54 @@ describe('think markup on a passthrough answer', () => {
   });
 });
 
-describe('think markup split across the text blocks of a buffered Messages answer', () => {
-  const messagesAnswer = (texts: string[], withToolCall = false): Json => ({
-    id: 'msg_1',
-    type: 'message',
-    role: 'assistant',
-    model: 'example-model',
-    content: [
-      ...texts.map((text) => ({ type: 'text', text })),
-      ...(withToolCall ? [{ type: 'tool_use', id: 'toolu_1', name: 'exec_command', input: { cmd: 'ls' } }] : []),
-    ],
-    stop_reason: withToolCall ? 'tool_use' : 'end_turn',
+describe('think markup from a Messages or Responses seller', () => {
+  // Only Chat Completions servers leak think markup into the answer: Messages and Responses carry thoughts in
+  // their own blocks and items, so text they label as the answer is the answer, think tags and all.
+  const LITERAL = '<think>example</think> is how some models mark their reasoning.';
+  const messagesAnswer = (texts: string[]): Json => ({
+    id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model',
+    content: texts.map((text) => ({ type: 'text', text })),
+    stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 5 },
+  });
+  const responsesAnswer = (text: string): Json => ({
+    id: 'resp_1', object: 'response', model: 'example-model', status: 'completed',
+    output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] }],
     usage: { input_tokens: 5, output_tokens: 5 },
   });
-  const translate = (body: Json, streamRequested: boolean): Uint8Array => transformResponse(
+  const translate = (from: ServiceApiProtocol, to: ServiceApiProtocol, body: Json): Json => JSON.parse(decoder.decode(transformResponse(
     { requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(body)) },
-    { from: 'anthropic-messages', to: 'openai-responses', streamRequested, fallbackModel: 'example-model', includeReasoning: true },
-  )!.body;
+    { from, to, fallbackModel: 'example-model', includeReasoning: true },
+  )!.body)) as Json;
+  const stream = (from: ServiceApiProtocol, to: ServiceApiProtocol, sse: string): string => {
+    const adapter = createStreamingAdapter({ from, to, fallbackModel: 'example-model', includeReasoning: true })!;
+    return adapter.adaptChunk({ requestId: 'r', data: encoder.encode(sse), done: true }).map((out) => decoder.decode(out.data)).join('');
+  };
 
-  it('is stripped as one text, as the stream strips it, sent as JSON or as a stream', () => {
-    const answer = JSON.parse(decoder.decode(translate(messagesAnswer(['<think>Plan', ' it.</think>', 'Answer.']), false))) as Json;
-    expect(answer.output_text).toBe('Answer.');
-    expect(answer.output_text).not.toContain('think>');
-
-    const sse = decoder.decode(translate(messagesAnswer(['<think>Plan', ' it.</think>', 'Answer.']), true));
-    expect(sse).not.toContain('think>');
-    expect(sse).toContain('Answer.');
+  it('is the answer\'s own text in a buffered Messages answer, split over blocks or not', () => {
+    expect(translate('anthropic-messages', 'openai-responses', messagesAnswer([LITERAL])).output_text).toBe(LITERAL);
+    expect(translate('anthropic-messages', 'openai-responses', messagesAnswer(['<think>Plan', ' it.</think>', 'Answer.'])).output_text).toBe('<think>Plan it.</think>Answer.');
+    expect(translate('anthropic-messages', 'openai-chat-completions', messagesAnswer([LITERAL])).choices[0].message.content).toBe(LITERAL);
   });
 
-  it('keeps a lone closing tag in a later block when the first block is real text', () => {
-    const answer = JSON.parse(decoder.decode(translate(messagesAnswer(['Hello. ', '</think>']), false))) as Json;
-    expect(answer.output_text).toBe('Hello. </think>');
+  it('is the answer\'s own text in a buffered Responses answer', () => {
+    expect(translate('openai-responses', 'openai-chat-completions', responsesAnswer(LITERAL)).choices[0].message.content).toBe(LITERAL);
+    expect(translate('openai-responses', 'anthropic-messages', responsesAnswer(LITERAL)).content).toEqual([{ type: 'text', text: LITERAL }]);
   });
 
-  it('strips a closing tag that follows leading whitespace in another block, as the stream does', () => {
-    const answer = JSON.parse(decoder.decode(translate(messagesAnswer(['\n', '</mm:think>'], true), false))) as Json;
-    expect(answer.output.map((item: Json) => item.type)).toEqual(['function_call']);
+  it('is the answer\'s own text in a streamed Messages or Responses answer', () => {
+    const messagesSse = [
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', model: 'm', usage: { input_tokens: 1, output_tokens: 0 } } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: LITERAL } })}\n\n`,
+      `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+    ].join('');
+    expect(stream('anthropic-messages', 'openai-chat-completions', messagesSse)).toContain(JSON.stringify(LITERAL).slice(1, -1));
+    const responsesSse = [
+      `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_1', model: 'm', usage: null } })}\n\n`,
+      `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: LITERAL })}\n\n`,
+      `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { ...responsesAnswer(LITERAL) } })}\n\n`,
+    ].join('');
+    expect(stream('openai-responses', 'anthropic-messages', responsesSse)).toContain(JSON.stringify(LITERAL).slice(1, -1));
   });
 });

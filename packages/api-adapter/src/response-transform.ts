@@ -59,11 +59,13 @@ export function transformResponse(
     return transformErrorResponse(response, parsed, options);
   }
 
-  const normalized = withoutLeadingThinkMarkup(normalize(parsed, {
+  const read = normalize(parsed, {
     id: fallbackResponseId(response.requestId, options.to),
     model: options.fallbackModel ?? 'unknown',
     requestedModel: options.fallbackModel ?? null,
-  }), options.fallbackModel ?? null);
+  });
+  // Only a Chat Completions server leaks think markup into the answer; other sellers' text is the answer.
+  const normalized = options.from === 'openai-chat-completions' ? withoutLeadingThinkMarkup(read, options.fallbackModel ?? null) : read;
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = withNamespacedCalls(
     options.includeReasoning === true ? normalized : withoutReasoning,
