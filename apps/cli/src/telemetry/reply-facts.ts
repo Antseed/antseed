@@ -53,7 +53,8 @@ class ReplyReader {
 
   private anthropicBlock(block: Json, index: unknown): void {
     const type = block['type']
-    if (type === 'tool_use' || type === 'server_tool_use') this.calls.add(`block:${typeof index === 'number' ? index : this.calls.size}`)
+    // Client tools only: a `server_tool_use` (web search and the like) is the seller's own.
+    if (type === 'tool_use') this.calls.add(`block:${typeof index === 'number' ? index : this.calls.size}`)
     if ((type === 'text' || type === 'text_delta') && hasText(block['text'])) this.text = true
   }
 
@@ -189,6 +190,15 @@ export function reasoningReplayed(texts: readonly string[], body: Uint8Array): n
       }).length
     }
   }
-  const matched = texts.filter((text) => text.length > 0 && carried.some((sent) => sent.includes(text))).length
+  // Each match uses up the text it matched, so one copy the seller got counts
+  // once, however many items (kept or dropped) had that text.
+  let matched = 0
+  for (const text of texts) {
+    if (text.length === 0) continue
+    const at = carried.findIndex((sent) => sent.includes(text))
+    if (at === -1) continue
+    carried[at] = carried[at]!.replace(text, '')
+    matched += 1
+  }
   return Math.min(texts.length, matched + thinkingBlocks)
 }

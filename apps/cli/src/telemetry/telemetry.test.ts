@@ -10,7 +10,7 @@ import type { PostHogEvent } from '@antseed/telemetry'
 import { BuyerProxy } from '../proxy/buyer-proxy.js'
 import { BuyerTelemetry, ConversationMemory, MAX_ATTEMPT_EVENTS, RequestTrace, RetryMemory, attemptEventProperties, publicModelId, telemetryClientTool } from './buyer.js'
 import { finishReasonFromBody } from './finish-reason.js'
-import { replyFacts } from './reply-facts.js'
+import { reasoningReplayed, replyFacts } from './reply-facts.js'
 import { CLIENT_TOOLS, CLI_EVENT_CATALOG } from './catalog.js'
 import { sanitizeEventProperties } from '@antseed/telemetry'
 import { DEFAULT_APP_PROFILES } from '@antseed/connected-apps/defaults'
@@ -376,8 +376,28 @@ test('reply facts: tool calls, text and reasoning tokens from each protocol, str
     object: 'response',
     output: [{ type: 'web_search_call', id: 'ws_1' }, { type: 'message', content: [{ type: 'output_text', text: 'Found it.' }] }],
   })), 'openai-responses'), { toolCalls: 0, hasText: true, reasoningTokens: null })
+  // The same for Messages: a server-side search with text is no client tool call.
+  assert.deepEqual(replyFacts('application/json', Buffer.from(JSON.stringify({
+    type: 'message',
+    content: [{ type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: {} }, { type: 'text', text: 'Found it.' }],
+  })), 'anthropic-messages'), { toolCalls: 0, hasText: true, reasoningTokens: null })
+  // Event lines may end in a lone CR, as SSE allows.
+  assert.deepEqual(replyFacts('text/event-stream', Buffer.from(
+    'data: {"choices":[{"index":0,"delta":{"content":"Hi"}}]}\r\rdata: [DONE]\r\r',
+  ), 'openai-chat-completions'), { toolCalls: 0, hasText: true, reasoningTokens: null })
   // An image, speech or decision answer is no reply.
   assert.equal(replyFacts('application/json', Buffer.from('{"created":1,"data":[{"b64_json":"aGk="}]}'), 'openai-images'), null)
+})
+
+test('reasoning replay: an item whose text the seller got once counts once', () => {
+  const sent = Buffer.from(JSON.stringify({ messages: [
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: 'ok', reasoning_content: 'Think it through.' },
+  ] }))
+  // Two items with the same text, one of them dropped (another model wrote it): one went on.
+  assert.equal(reasoningReplayed(['Think it through.', 'Think it through.'], sent), 1)
+  // An item whose text is part of another's is matched only against what is left.
+  assert.equal(reasoningReplayed(['Think it through.', 'Think'], sent), 1)
 })
 
 test('translation and seller protocol: passed through, or translated to the seller\'s API', async (t) => {
@@ -470,10 +490,19 @@ test('the longest silence between stream writes to the client, as a bucket', () 
   const late = new RequestTrace(0, true)
   late.noteAttempt('a'.repeat(40), 0)
   late.noteFirstByte(1_000)
+  late.noteStreamWrite(1_000)
   late.noteStreamWrite(200_000)
   const success = late.finish(200, false, 200_050)!
   assert.equal(success['outcome'], 'success')
   assert.equal(success['max_stream_gap_bucket'], '120s_plus')
+
+  // A start frame with no body is not a write: the wait for the first token is no stall.
+  const slowStart = new RequestTrace(0, true)
+  slowStart.noteAttempt('a'.repeat(40), 0)
+  slowStart.noteFirstByte(1_000)
+  slowStart.noteStreamWrite(9_000)
+  slowStart.noteStreamWrite(9_100)
+  assert.equal(slowStart.finish(200, false, 9_150)!['max_stream_gap_bucket'], '0_1s')
 })
 
 test('test traffic: tagged by a request header or the buyer\'s environment, and never forwarded', async (t) => {
@@ -600,6 +629,33 @@ test('a streamed answer: the cache counts in its first frame are read', async (t
   assert.equal(props['cached_input_tokens'], 60_000)
   assert.equal(props['usage_reported'], true)
   assert.equal(props['max_stream_gap_bucket'], '0_1s', 'the stream went out without a pause')
+})
+
+test('a streamed answer without a content type is still read as a stream for its reply facts', async (t) => {
+  const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200)
+  const frames = [
+    { type: 'message_start', message: { usage: { input_tokens: 5, output_tokens: 1 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'run', input: {} } },
+    { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 9 } },
+  ].map((frame) => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join('')
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, req: { requestId: string }, callbacks: {
+    onResponseStart: (response: object, metadata: { streaming: boolean }) => void
+    onResponseChunk: (chunk: object) => void
+  }) => {
+    // Some upstreams send no content type; the stream itself says what it is.
+    callbacks.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: {}, body: Buffer.alloc(0) }, { streaming: true })
+    callbacks.onResponseChunk({ requestId: req.requestId, data: Buffer.from(frames), done: true })
+    return { requestId: req.requestId, statusCode: 200, headers: {}, body: Buffer.from(frames) }
+  }
+  const req = request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] })
+  ;(req as unknown as Record<string, unknown>)['url'] = '/v1/messages'
+  const res = await send(proxy, req)
+  await telemetry.close()
+  assert.equal(res.headers['content-type'], 'text/event-stream')
+  const props = events.find((event) => event.event === 'buyer_request_finished')!.properties
+  assert.equal(props['outcome'], 'success')
+  assert.equal(props['tool_calls_bucket'], '1')
+  assert.equal(props['text_only_reply'], false)
 })
 
 test('a request with only a prompt cache key is grouped by it', async (t) => {

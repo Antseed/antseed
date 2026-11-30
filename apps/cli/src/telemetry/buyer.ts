@@ -408,7 +408,6 @@ export class RequestTrace {
 
   noteFirstByte(atMs: number): void {
     if (this.firstByteAtMs === null) this.firstByteAtMs = atMs
-    if (this.lastStreamWriteAtMs === null) this.lastStreamWriteAtMs = atMs
     this.streamed = true
   }
 

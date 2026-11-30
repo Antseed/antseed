@@ -327,7 +327,7 @@ Every event, from every product, includes this envelope:
   - For a successful answer, read on device from the seller's answer:
     `tool_calls_bucket` (`0`, `1`, `2_3`, `4_plus`): its calls of the
     client's tools (function and custom tool calls; a seller's built-in tool,
-    such as a web search, does not count); `text_only_reply`: it had text and
+    such as a web search, or an Anthropic `server_tool_use`, does not count); `text_only_reply`: it had text and
     no such call; and
     `reasoning_tokens_bucket` (`0`, `1_99`, `100_999`, `1000_9999`,
     `10000_plus`): the reasoning tokens its usage itemised, omitted when the
@@ -335,10 +335,12 @@ Every event, from every product, includes this envelope:
     These three are sent only for Anthropic Messages, Chat Completions and
     Responses answers.
   - `max_stream_gap_bucket` (`0_1s`, `1_5s`, `5_30s`, `30_120s`,
-    `120s_plus`), for any streamed answer, whatever its outcome: the longest
-    silence between two writes of the answer to the client after its first
-    byte, or between the last write and the end of the request (a stream that
-    stalls until the client gives up has its longest silence there).
+    `120s_plus`), for any streamed answer that wrote data, whatever its
+    outcome: the longest silence between two writes of the answer to the
+    client, from its first write that carries data (the wait before it is the
+    time to first byte, not a stall), or between the last write and the end of
+    the request (a stream that stalls until the client gives up has its
+    longest silence there).
   - `traffic`: `test` when the request was tagged as test traffic, with the
     request header `x-antseed-telemetry-traffic: test` or the buyer's
     environment variable `ANTSEED_TELEMETRY_TRAFFIC=test`. Any other value is

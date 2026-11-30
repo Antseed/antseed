@@ -5942,6 +5942,7 @@ export class BuyerProxy {
             res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
             if (adaptedStartResponse.body.length > 0) {
               res.write(Buffer.from(adaptedStartResponse.body))
+              traceFor(res)?.noteStreamWrite(Date.now())
             }
           },
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
@@ -6015,9 +6016,11 @@ export class BuyerProxy {
             ? telemetry
             : computeResponseTelemetry(requestForPeer, { ...response, body: fullBody }, selectedPeer)
           usageTrace.noteUsage(fullTelemetry.usage)
-          usageTrace.noteReplyBody(response.headers['content-type'], fullBody, peerResponseProtocol)
+          // A stream without a content type was sent to the client as an event stream: read it as one.
+          const replyContentType = response.headers['content-type'] ?? (streamed ? 'text/event-stream' : undefined)
+          usageTrace.noteReplyBody(replyContentType, fullBody, peerResponseProtocol)
           usageTrace.noteAnswerDetails({
-            finishReason: finishReasonFromBody(response.headers['content-type'], fullBody),
+            finishReason: finishReasonFromBody(replyContentType, fullBody),
             estimatedCostUsd: fullTelemetry.estimatedCostUsd,
           })
         }

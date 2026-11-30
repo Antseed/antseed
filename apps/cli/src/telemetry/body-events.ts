@@ -38,7 +38,8 @@ export function visitBodyEvents(contentType: string | undefined, body: Uint8Arra
     read(text)
     return
   }
-  for (const line of text.split('\n')) {
+  // Lines end in LF, CRLF or a lone CR, as SSE allows.
+  for (const line of text.split(/\r\n?|\n/)) {
     const trimmed = line.trim()
     if (!trimmed.startsWith('data:')) continue
     const payload = trimmed.slice(5).trim()
