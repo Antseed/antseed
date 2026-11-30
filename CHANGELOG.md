@@ -6,6 +6,33 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-11-30 — CLI 0.1.268, Node 0.2.197
+
+### Packages
+
+- `@antseed/cli@0.1.268`
+- `@antseed/node@0.2.197`
+- `@antseed/api-adapter@0.1.70`
+- `@antseed/buyer-core@0.1.59`
+- `@antseed/provider-core@0.2.72`
+- `@antseed/web-sdk@0.1.53`
+- `@antseed/payments@0.1.124`
+- `@antseed/ants@0.1.82`
+- `@antseed/relay@0.1.2`
+- `@antseed/provider-alibaba-video@0.1.19`
+- `@antseed/provider-anthropic@0.1.66`
+- `@antseed/provider-claude-code@0.1.66`
+- `@antseed/provider-claude-oauth@0.1.72`
+- `@antseed/provider-fal-image@0.1.15`
+- `@antseed/provider-fal-video@0.1.31`
+- `@antseed/provider-local-llm@0.1.66`
+- `@antseed/provider-openai@0.2.65`
+- `@antseed/provider-openai-responses@0.1.59`
+- `@antseed/provider-runware-image@0.1.0`
+- `@antseed/provider-runware-video@0.1.0`
+- `@antseed/provider-typesafe@0.1.18`
+- `@antseed/provider-venice-video@0.1.32`
+
 ### Changed
 
 - Video sellers (`@antseed/provider-fal-video`, `@antseed/provider-alibaba-video`): a finished video's link is followed only through https redirects (at most 20, as before), never to plain HTTP or a URL with credentials. A finished video is fetched only once one of the seller's download slots is free, so a busy seller answers `video_download_busy` without opening the file; the same holds for a Venice private model's signed file (`@antseed/provider-venice-video`), while a Venice video the retrieve itself returns comes as before.
