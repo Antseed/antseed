@@ -431,17 +431,16 @@ test('request_id is the x-antseed-request-id the client received', async (t) => 
   assert.equal(props['request_id'], res.headers['x-antseed-request-id'])
 })
 
-test('a request id a local client supplies is used when it is a random v4 UUID, and never otherwise', async (t) => {
-  const v4 = 'DEADBEEF-DEAD-4EEF-8EAD-DEADBEEFDEAD'
-  const supplied = await finishedProps(t, request({ model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] }, { 'x-antseed-request-id': v4 }))
-  assert.equal(supplied.res.headers['x-antseed-request-id'], v4)
-  assert.equal(supplied.props['request_id'], v4, 'the id the client sees, as it sent it')
-  // A v1 id carries a MAC address and a time: it may name the request, but it is never sent.
-  const v1 = 'c232ab00-9414-11ec-b3c8-9e6bdeced846'
-  const timeBased = await finishedProps(t, request({ model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] }, { 'x-antseed-request-id': v1 }))
-  assert.equal(timeBased.res.headers['x-antseed-request-id'], v1)
-  assert.notEqual(timeBased.props['request_id'], v1)
-  assert.match(String(timeBased.props['request_id']), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+test('a request id a local client supplies names its request but is never sent as request_id', async (t) => {
+  const randomV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+  // A v4 id the client chose may be one it reuses (a session or an account id): never a join key.
+  // A v1 id also carries a MAC address and a time.
+  for (const supplied of ['DEADBEEF-DEAD-4EEF-8EAD-DEADBEEFDEAD', 'c232ab00-9414-11ec-b3c8-9e6bdeced846']) {
+    const { res, props } = await finishedProps(t, request({ model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] }, { 'x-antseed-request-id': supplied }))
+    assert.equal(res.headers['x-antseed-request-id'], supplied, 'the HTTP contract keeps the client\'s id')
+    assert.notEqual(String(props['request_id']).toLowerCase(), supplied.toLowerCase())
+    assert.match(String(props['request_id']), randomV4)
+  }
 })
 
 test('the longest silence between stream writes to the client, as a bucket', () => {

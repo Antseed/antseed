@@ -257,12 +257,15 @@ Every event, from every product, includes this envelope:
     compared per seller. Every other seller the request was sent to is on
     its own `buyer_seller_attempt` event.
   - `request_id`: the `x-antseed-request-id` the client received with the
-    answer (a random UUID the buyer makes; a local client such as the model
-    verifier may send its own, and the gateway never passes one on), so a
-    captured response can be joined to its event. Also on the
-    request's `buyer_seller_attempt` events. A routing service's purchase
-    answers under its own id, and that id is the one sent. An id that is not
-    a random (version 4) UUID is never sent; a random one is used instead.
+    answer, when the buyer made that id (a random UUID; the gateway never
+    passes a client's own on), so a captured response can be joined to its
+    event. Also on the request's `buyer_seller_attempt` events. A routing
+    service's purchase answers under its own id, and that id is the one sent.
+    An id a local client sent with its request (the model verifier does) is
+    never sent, since a client may reuse a stable value there; nor is any id
+    that is not a random (version 4) UUID. A random one is used instead. A
+    failure the buyer answers itself (such as a `404 model_not_found`)
+    carries no `x-antseed-request-id`, so its event joins no response.
     The same id goes to the seller with the request, and a gateway keeps it
     in its request log, so whoever holds both the telemetry events and a
     seller's or a gateway's log can join one event to one request.

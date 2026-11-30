@@ -170,6 +170,8 @@ export class RequestTrace {
   requestId: string = randomUUID()
   /** An allowlisted test-traffic tag, or null. */
   traffic: string | null = null
+  /** In-memory only, never sent: the request id the caller chose, if any. */
+  private callerRequestId: string | null = null
   /** Every seller attempt, in order, with its own result. */
   private readonly attemptLog: AttemptRecord[] = []
   sellerTier: SellerTier = 'unknown'
@@ -284,11 +286,20 @@ export class RequestTrace {
 
   /**
    * Report under the id the client sees in `x-antseed-request-id`, so a
-   * captured response joins its event. Only a random (v4) UUID is taken, the
-   * kind the proxy makes; anything else keeps the random id.
+   * captured response joins its event. Only an id the buyer made is taken: a
+   * random (v4) UUID that the caller did not send (see `noteCallerRequestId`);
+   * anything else keeps the random id.
    */
   useRequestId(id: string): void {
-    if (RANDOM_REQUEST_ID_PATTERN.test(id)) this.requestId = id
+    if (RANDOM_REQUEST_ID_PATTERN.test(id) && id.toLowerCase() !== this.callerRequestId) this.requestId = id
+  }
+
+  /**
+   * The caller named its request with its own id. Telemetry never takes it,
+   * since a caller may reuse a stable value (a session or an account id) there.
+   */
+  noteCallerRequestId(id: string): void {
+    this.callerRequestId = id.toLowerCase()
   }
 
   /**

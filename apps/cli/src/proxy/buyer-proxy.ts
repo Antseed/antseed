@@ -4471,6 +4471,7 @@ export class BuyerProxy {
     if (isConversationRequest || nativeVideo || isImageOrDecisionRequest(method, serializedReq)) {
       const trace = this._telemetry?.beginRequest(res, this._cachedPeers.length > 0)
       if (trace) {
+        if (serializedReq.requestId === requestedRequestId) trace.noteCallerRequestId(requestedRequestId)
         trace.useRequestId(serializedReq.requestId)
         if (requestTrafficTag) trace.traffic = requestTrafficTag
         trace.clientTool = telemetryClientTool(conversationIdentity?.tool ?? requestClientTool(serializedReq.headers))
