@@ -27,9 +27,12 @@ export function isServedStatus(status: string): boolean {
   return status === 'live' || status === 'deprecated';
 }
 
+/** What a schema allows for a number: its bounds, a step it must be a multiple of, or the only values it takes. */
 export interface Range {
   min?: number;
   max?: number;
+  multipleOf?: number;
+  values?: number[];
 }
 
 export interface RunwareImageSchema {
@@ -107,7 +110,31 @@ const number = (value: unknown): number | undefined => typeof value === 'number'
 /** `{ [key]: value }`, or nothing when `value` is undefined. */
 const present = <K extends string, V>(key: K, value: V | undefined): Partial<Record<K, V>> =>
   value === undefined ? {} : { [key]: value } as Record<K, V>;
-const range = (node: Node | undefined): Range => ({ ...present('min', number(node?.minimum)), ...present('max', number(node?.maximum)) });
+/** The numbers of a non-empty list, or undefined when anything in it is not one. */
+const numbers = (value: unknown): number[] | undefined => {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const parsed: number[] = [];
+  for (const item of value) {
+    const parsedItem = number(item);
+    if (parsedItem === undefined) return undefined;
+    parsed.push(parsedItem);
+  }
+  return parsed;
+};
+const positive = (value: unknown): number | undefined => {
+  const parsed = number(value);
+  return parsed !== undefined && parsed > 0 ? parsed : undefined;
+};
+/** A dimension's limits: bounds, a step, and the only values it takes (an `enum`, or a `const`). */
+const range = (node: Node | undefined): Range => {
+  const fixed = number(node?.const);
+  return {
+    ...present('min', number(node?.minimum)),
+    ...present('max', number(node?.maximum)),
+    ...present('multipleOf', positive(node?.multipleOf)),
+    ...present('values', fixed !== undefined ? [fixed] : numbers(node?.enum)),
+  };
+};
 
 /** An image model's request fields from its Runware schema, or null when it has no image task. */
 export function runwareImageSchema(document: unknown): RunwareImageSchema | null {
