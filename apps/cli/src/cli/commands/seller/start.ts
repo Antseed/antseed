@@ -39,8 +39,8 @@ import {
   ANTSEED_BASE_RPC_URL_ENV,
   createIdentityClient,
   createStakingClient,
-  normalizeHttpRpcUrl,
   requireCryptoConfig,
+  resolveBaseFallbackRpcUrls,
   resolveBaseRpcUrlOverride,
   type CryptoConfigOverrides,
 } from '../../payment-utils.js'
@@ -131,21 +131,6 @@ export function isPublicRpcUrl(rpcUrl: string): boolean {
   } catch {
     return false
   }
-}
-
-export function resolveBaseFallbackRpcUrls(
-  chain: { rpcUrl: string; fallbackRpcUrls?: string[] },
-  env: NodeJS.ProcessEnv = process.env,
-): string[] | undefined {
-  const name = 'ANTSEED_BASE_FALLBACK_RPC_URLS'
-  const runtimeUrls = env[name]?.split(',')
-    .map((url) => normalizeHttpRpcUrl(url, name))
-    .filter((url) => url !== undefined)
-  if (!runtimeUrls?.length) return chain.fallbackRpcUrls
-
-  const urls = new Set([...runtimeUrls, ...(chain.fallbackRpcUrls ?? [])])
-  urls.delete(chain.rpcUrl)
-  return [...urls]
 }
 
 /**

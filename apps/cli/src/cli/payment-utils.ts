@@ -11,6 +11,7 @@ import {
   resolveChainConfig,
   resolveContractStack,
   resolveLegacyContractAddresses,
+  type ChainConfig,
   type ContractStackResolution,
   type LivePaymentSessions,
 } from '@antseed/node';
@@ -82,6 +83,21 @@ export function resolveBaseRpcUrlOverride(input: RpcUrlOverrideInput = {}): stri
   return normalizeRpcUrl(
     input.flagValue ?? (input.env ?? process.env)[ANTSEED_BASE_RPC_URL_ENV],
   );
+}
+
+export function resolveBaseFallbackRpcUrls(
+  chain: Pick<ChainConfig, 'rpcUrl' | 'fallbackRpcUrls'>,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] | undefined {
+  const name = 'ANTSEED_BASE_FALLBACK_RPC_URLS';
+  const runtimeUrls = env[name]?.split(',')
+    .map((url) => normalizeHttpRpcUrl(url, name))
+    .filter((url) => url !== undefined);
+  if (!runtimeUrls?.length) return chain.fallbackRpcUrls;
+
+  const urls = new Set([...runtimeUrls, ...(chain.fallbackRpcUrls ?? [])]);
+  urls.delete(chain.rpcUrl);
+  return [...urls];
 }
 
 /** Format ANTS token amounts (18 decimals) to human-readable string. */

@@ -24,14 +24,13 @@ test('native video runtime configuration maps each video seller endpoint to its 
 });
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolveEffectiveSellerConfig } from '../../../config/effective.js';
-import { requireCryptoConfig, resolveBaseRpcUrlOverride } from '../../payment-utils.js';
+import { requireCryptoConfig, resolveBaseFallbackRpcUrls, resolveBaseRpcUrlOverride } from '../../payment-utils.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   announcedPricedServices,
   assertSellerPrerequisites,
   probeRpcUrls,
-  resolveBaseFallbackRpcUrls,
   resolveSellerPaymentsAfterRpcProbe,
   buildSellerRuntimeOverridesFromFlags,
   buildSellerPluginRuntimeEnv,
