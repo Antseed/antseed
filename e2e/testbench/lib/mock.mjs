@@ -19,6 +19,14 @@ export const PARALLEL_TOOLS_MARKER = '[parallel-tools]';
  * tool result gets the usual text reply.
  */
 export const SHELL_WRITE_MARKER = '[shell-write]';
+/**
+ * `[long-write:N]` in a streamed prompt that offers `write`: the user turn is answered with one `write` call whose
+ * file content is N output tokens (4 characters each), like an agent writing a big file. As an upstream does, the call
+ * stops at the request's `max_tokens` (or `max_completion_tokens`): a cut call ends with `finish_reason: "length"`,
+ * its arguments unfinished, and reports `max_tokens` output tokens. The turn after the tool result gets the usual
+ * text reply.
+ */
+export const LONG_WRITE_MARKER = /\[long-write:(\d+)\]/;
 const FIXED_IMAGE_INPUT_TOKENS = 10;
 const WORDS = 'the quick brown fox jumps over lazy dogs while seven agents argue about payment channels'.split(' ');
 const TAG = /\[req:([a-z0-9-]+)\]/i;
@@ -36,6 +44,12 @@ function makeText(tokens) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The output limit a Chat Completions request asks for, or null when it sets none. */
+function requestedMaxTokens(body) {
+  const value = body.max_tokens ?? body.max_completion_tokens;
+  return Number.isInteger(value) && value > 0 ? value : null;
+}
 
 /**
  * Micro-USDC for `usage` at a model's price: USD per million tokens is micro-USDC per token, rounded once
@@ -78,7 +92,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     return entry;
   };
 
-  async function chat(request, response, body, gone) {
+  async function chat(request, response, body, gone, requestRecord = {}) {
     const content = JSON.stringify(body.messages ?? '');
     const tagged = content.match(TAG);
     const tag = tagged ? tagged[1] : `untagged-${state.requests.length}`;
@@ -133,6 +147,35 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       response.write(chunk([{ index: 0, delta: { role: 'assistant', content: null, tool_calls: [call] }, finish_reason: null }]));
       response.write(chunk([{ index: 0, delta: {}, finish_reason: 'tool_calls' }]));
       if (reportsUsage && body.stream_options?.include_usage === true) response.write(chunk([], usageBody));
+      response.end('data: [DONE]\n\n');
+      entry.status = 'ok';
+      return;
+    }
+    const longWrite = content.match(LONG_WRITE_MARKER);
+    if (stream && longWrite && toolNames.includes('write') && body.messages?.at(-1)?.role === 'user') {
+      const wanted = Number(longWrite[1]);
+      const maxTokens = requestedMaxTokens(body);
+      const cut = maxTokens !== null && maxTokens < wanted;
+      const outTokens = cut ? maxTokens : wanted;
+      const args = JSON.stringify({ path: 'testbench-long-write.txt', content: makeText(wanted) });
+      const sent = cut ? args.slice(0, outTokens * 4) : args;
+      const finishReason = cut ? 'length' : 'tool_calls';
+      Object.assign(entry, { completion: outTokens, cost: String(usageCost(pricing[body.model], { prompt, completion: outTokens })), toolCalls: 1 });
+      // On the request, not only the ledger: the next turn resends the conversation, so it carries the same tag.
+      requestRecord.longWrite = { tokens: wanted, maxTokens, finishReason, outTokens };
+      await sleep(totalMs);
+      if (gone()) { entry.status = 'client-gone'; return; }
+      entry.started = true;
+      response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      const callId = `call_${tag}_write`;
+      response.write(chunk([{ index: 0, delta: { role: 'assistant', content: null, tool_calls: [{ index: 0, id: callId, type: 'function', function: { name: 'write', arguments: '' } }] }, finish_reason: null }]));
+      const step = 4096;
+      for (let offset = 0; offset < sent.length; offset += step) {
+        if (gone()) { entry.status = 'client-gone'; return; }
+        response.write(chunk([{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: sent.slice(offset, offset + step) } }] }, finish_reason: null }]));
+      }
+      response.write(chunk([{ index: 0, delta: {}, finish_reason: finishReason }]));
+      if (reportsUsage && body.stream_options?.include_usage === true) response.write(chunk([], { prompt_tokens: prompt, completion_tokens: outTokens, total_tokens: prompt + outTokens }));
       response.end('data: [DONE]\n\n');
       entry.status = 'ok';
       return;
@@ -239,7 +282,13 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       const text = Buffer.concat(chunks).toString('utf8');
       const body = text ? JSON.parse(text) : {};
       const path = (request.url ?? '/').split('?')[0];
-      state.requests.push({ method: request.method, path, model: body.model ?? null, stream: Boolean(body.stream), includeUsage: body.stream_options?.include_usage ?? null, at: Date.now() });
+      const last = Array.isArray(body.messages) ? body.messages.at(-1) : null;
+      const requestRecord = {
+        method: request.method, path, model: body.model ?? null, stream: Boolean(body.stream), includeUsage: body.stream_options?.include_usage ?? null, maxTokens: requestedMaxTokens(body), at: Date.now(),
+        // What a client's tool reported back (the start of the last tool message), e.g. how much a write wrote.
+        ...(last?.role === 'tool' ? { toolResult: (typeof last.content === 'string' ? last.content : JSON.stringify(last.content)).slice(0, 200) } : {}),
+      };
+      state.requests.push(requestRecord);
       if (request.method === 'GET' && path === '/v1/models') {
         if (state.latencyMs > 0) await sleep(state.latencyMs);
         return json(200, { object: 'list', data: models.map((id) => ({ id, object: 'model', owned_by: 'antseed-testbench' })) });
@@ -248,7 +297,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       if (body.model !== undefined && !known.has(body.model)) {
         return json(404, { error: { message: `The model ${body.model} does not exist`, type: 'invalid_request_error', code: 'model_not_found' } });
       }
-      if (path === '/v1/chat/completions') return await chat(request, response, body, () => gone);
+      if (path === '/v1/chat/completions') return await chat(request, response, body, () => gone, requestRecord);
       if (path === '/v1/images/generations') {
         if (usage !== 'load' && state.latencyMs > 0) await sleep(state.latencyMs);
         return await image(response, body);

@@ -21,6 +21,7 @@ import { anvilExitMessage, assertLocalUrl, freePort, isAddressInUse, isolatedEnv
 import { acquireLock, isOwnedProcessAlive, ownProcessEntry, processStartTime, releaseLock } from './lib/lock.mjs';
 import { readJson, saveJson, validateManifest, MANIFEST_VERSION, TESTBENCH_CHAIN_IDS } from './lib/manifest.mjs';
 import { startMock } from './lib/mock.mjs';
+import { startTelemetrySink } from './lib/telemetry-sink.mjs';
 import { assertCliConfig, cliBuyerConfig, cliSellerConfig, paymentsConfig, TESTBENCH_PEER_REFRESH_INTERVAL_MS, testbenchNodeOptions } from './lib/node-options.mjs';
 import { resetRunState, testbenchPaths } from './lib/paths.mjs';
 import { logOffsets, peerLogs } from './lib/stress.mjs';
@@ -64,6 +65,8 @@ const untilAborted = (signal) => new Promise((_, reject) => {
 
 const state = {
   anvil: null, rpcRelay: null, bootstrap: null, mocks: new Map(), workers: new Map(), buyer: null, proxy: null, control: null, reader: null,
+  // The local PostHog stand-in, when the topology captures the buyer's telemetry (`buyer.telemetry: 'capture'`).
+  telemetrySink: null,
   // forge processes of the local deploy that are still running.
   tools: new Set(),
   needAuthLoss: { remaining: 0, lost: [] },
@@ -371,12 +374,15 @@ function injectNeedAuthLoss(bpm) {
 async function startBuyerProcess(port) {
   const { peerId, bootstrapNodes, payments, chain, routingPreferences } = buyerRuntime;
   const launch = async (candidatePort) => {
-    await saveJson(manifest.buyerConfig, assertCliConfig(cliBuyerConfig({ proxyPort: candidatePort, routingPreferences, maxPricing: plan.topology.buyer.maxPricing, chain, bootstrapNodes, payments, peerRefreshIntervalMs: plan.topology.buyer.peerRefreshIntervalMs }), 'buyer'));
+    const buyerConfig = cliBuyerConfig({ proxyPort: candidatePort, routingPreferences, maxPricing: plan.topology.buyer.maxPricing, chain, bootstrapNodes, payments, peerRefreshIntervalMs: plan.topology.buyer.peerRefreshIntervalMs });
+    // Captured telemetry: the buyer opts in, as a user does, and sends to the local sink only.
+    if (state.telemetrySink) buyerConfig.telemetry = { enabled: true };
+    await saveJson(manifest.buyerConfig, assertCliConfig(buyerConfig, 'buyer'));
     const url = `http://127.0.0.1:${candidatePort}`;
     const { node } = await launchCliNode({
       who: 'buyer',
       args: cliArgs(plan.trees.buyer.path, paths.buyer, ['buyer', 'start', '--port', String(candidatePort), '--no-verifier']),
-      env: cliNodeEnv(baseEnv, paths.home, plan.topology.buyer.env, plan.trees.buyer.path),
+      env: cliNodeEnv(baseEnv, paths.home, { ...plan.topology.buyer.env, ...state.telemetrySink?.buyerEnv }, plan.trees.buyer.path),
       logPath: join(paths.logs, 'buyer.log'),
     }, async (candidate) => {
       if (!buyerProxyListening(candidate.output(), candidatePort)) return false;
@@ -608,6 +614,7 @@ async function shutdown(reason) {
     await stopStep('bootstrap', async () => state.bootstrap?.stop());
     for (const [who, link] of state.rpcLinks) await stopStep(`rpc link ${who}`, () => link.close());
     for (const [id, mock] of state.mocks) await stopStep(`mock ${id}`, () => mock.stop());
+    if (state.telemetrySink) await stopStep('telemetry sink', () => state.telemetrySink.close());
     state.reader?.close();
     if (state.anvil?.child && state.anvil.child.exitCode === null) {
       await stopStep('anvil', async () => {
@@ -758,6 +765,10 @@ async function main() {
   }
 
   step('starting the buyer');
+  if (plan.topology.buyer.telemetry === 'capture') {
+    state.telemetrySink = await startTelemetrySink(paths.buyer);
+    log(`Buyer telemetry goes to the local sink at ${state.telemetrySink.url}`);
+  }
   const routingPreferences = buyerRoutingPreferences(plan.topology, sellers.map((seller) => seller.peerId));
   const buyerCaps = { ...(plan.topology.buyer.maxReserveMicros ? { maxReserveAmountUsdc: plan.topology.buyer.maxReserveMicros } : {}), ...(plan.topology.buyer.maxPerRequestMicros ? { maxPerRequestUsdc: plan.topology.buyer.maxPerRequestMicros } : {}) };
   const buyerPayments = { ...paymentsConfig(chainState.chain, await chainLink('buyer'), paymentOptions), ...buyerCaps };
@@ -923,6 +934,18 @@ async function main() {
         return mock.deliveries();
       },
       'GET /health': () => ({ ...state.health, rpc: rpcStats() }),
+      // The user's opt-in, as Preferences writes it: an attached desktop writes its own choice (off in a testbench, whose
+      // desktop cannot run telemetry) into the buyer's config at launch, and the buyer re-reads it within a second.
+      'POST /telemetry/opt-in': async () => {
+        if (!state.telemetrySink) throw Object.assign(new Error("This testbench does not capture telemetry (topology buyer.telemetry: 'capture')"), { statusCode: 404 });
+        const config = await readJson(manifest.buyerConfig);
+        await saveJson(manifest.buyerConfig, { ...config, telemetry: { ...config.telemetry, enabled: true } });
+        return { enabled: true };
+      },
+      'GET /telemetry': () => {
+        if (!state.telemetrySink) throw Object.assign(new Error("This testbench does not capture telemetry (topology buyer.telemetry: 'capture')"), { statusCode: 404 });
+        return { events: state.telemetrySink.events };
+      },
       'GET /sellers/:id/mock': ({ params }) => {
         const mock = state.mocks.get(params.id);
         if (!mock) throw Object.assign(new Error(`No mock for seller ${params.id}`), { statusCode: 404 });

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { makeGatewayModel } from './gateway-model.js';
 import type { AnthropicGatewayModel } from './anthropic-thinking.js';
 import { recommendAppModels, resolveEntryProtocol, toChatModel, toChatModels } from '../gateway/catalog.js';
+import { modelMaxOutputTokens } from '../../shared/pinned-model.js';
 
 const ENDPOINT = { mode: 'local' as const, origin: 'http://127.0.0.1:8379', apiKey: 'antseed_key' };
 
@@ -73,6 +74,42 @@ test('Antseed entries carry name, type, vision and context window', () => {
   assert.equal(model.label, 'Qwen VL');
   assert.equal(model.supportsImages, true);
   assert.equal(model.contextWindow, 131072);
+});
+
+test('a chat reply may be as long as the seller announces, up to 32,768 tokens, and 16,384 when none announces', () => {
+  const maxTokens = (entry: Parameters<typeof toChatModel>[0], serviceId = entry.id): number => {
+    const chatModel = toChatModel(entry);
+    return makeGatewayModel({
+      modelId: serviceId,
+      endpoint: ENDPOINT,
+      protocol: 'openai-chat-completions',
+      supportsImages: false,
+      maxOutputTokens: modelMaxOutputTokens(chatModel, serviceId),
+    }).maxTokens;
+  };
+  const [roomy, tight, quiet] = ['a', 'b', 'c'].map((digit) => digit.repeat(40));
+  // Auto: the lowest limit any of the model's sellers announces, so whichever one answers accepts it.
+  const mixed = {
+    id: 'qwen3-coder',
+    max_output_tokens: 20_000,
+    peers: [
+      { peerId: `0x${roomy!.toUpperCase()}`, capabilities: { maxOutputTokens: 65_536 } },
+      { peerId: tight!, capabilities: { maxOutputTokens: 20_000 } },
+      { peerId: quiet! },
+    ],
+  };
+  assert.equal(maxTokens(mixed), 20_000);
+  // Pinned: that seller's own limit, capped at 32,768; a seller that announces none gets the model's lowest.
+  assert.equal(maxTokens(mixed, `${roomy!}@qwen3-coder`), 32_768);
+  assert.equal(maxTokens(mixed, `${quiet!}@qwen3-coder`), 20_000);
+  // Above the ceiling: capped.
+  assert.equal(maxTokens({ id: 'big', max_output_tokens: 128_000, peers: [{ peerId: 'dd', capabilities: { maxOutputTokens: 128_000 } }] }), 32_768);
+  // The gateway's own guaranteed limit counts when the peers carry none.
+  assert.equal(maxTokens({ id: 'listed', max_output_tokens: 4_096 }), 4_096);
+  // None announced: the fallback, for a plain OpenAI-compatible gateway too.
+  assert.equal(maxTokens({ id: 'quiet', peers: [{ peerId: 'ee' }] }), 16_384);
+  assert.equal(maxTokens({ id: 'gpt-x' }), 16_384);
+  assert.equal(makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'anthropic-messages', supportsImages: false }).maxTokens, 16_384);
 });
 
 test('vision needs every peer to accept images unless the gateway guarantees it', () => {
