@@ -27,9 +27,12 @@ export function isServedStatus(status: string): boolean {
   return status === 'live' || status === 'deprecated';
 }
 
+/** What a schema allows for a number: its bounds, a step it must be a multiple of, or the only values it takes. */
 export interface Range {
   min?: number;
   max?: number;
+  multipleOf?: number;
+  values?: number[];
 }
 
 export interface RunwareImageSchema {
@@ -107,7 +110,15 @@ const number = (value: unknown): number | undefined => typeof value === 'number'
 /** `{ [key]: value }`, or nothing when `value` is undefined. */
 const present = <K extends string, V>(key: K, value: V | undefined): Partial<Record<K, V>> =>
   value === undefined ? {} : { [key]: value } as Record<K, V>;
-const range = (node: Node | undefined): Range => ({ ...present('min', number(node?.minimum)), ...present('max', number(node?.maximum)) });
+const numbers = (value: unknown): number[] | undefined =>
+  Array.isArray(value) && value.length > 0 && value.every(item => number(item) !== undefined) ? value as number[] : undefined;
+const positive = (value: unknown): number | undefined => (number(value) ?? 0) > 0 ? value as number : undefined;
+const range = (node: Node | undefined): Range => ({
+  ...present('min', number(node?.minimum)),
+  ...present('max', number(node?.maximum)),
+  ...present('multipleOf', positive(node?.multipleOf)),
+  ...present('values', numbers(node?.enum)),
+});
 
 /** An image model's request fields from its Runware schema, or null when it has no image task. */
 export function runwareImageSchema(document: unknown): RunwareImageSchema | null {

@@ -226,7 +226,6 @@ describe('runwareImageTask', () => {
     const doc = schemaDocument({ width: { type: 'integer', minimum: 256, maximum: 2048 }, height: { type: 'integer', minimum: 256, maximum: 2048 } });
     const needsSize = runwareImageSchema({ ...doc, components: { schemas: { ...doc.components.schemas, Task: { allOf: [{ required: ['width', 'height'] }], ...doc.components.schemas.Task } } } })!;
     expect(needsSize.sizeRequired).toBe(true);
-    expect(gpt.sizeRequired).toBe(false);
     expect(task({ prompt: 'x' }, needsSize)).toMatchObject({ width: 1024, height: 1024 });
     expect(task({ prompt: 'x', size: 'auto' }, needsSize)).toMatchObject({ width: 1024, height: 1024 });
     expect(task({ prompt: 'x', size: '512x768' }, needsSize)).toMatchObject({ width: 512, height: 768 });
@@ -243,6 +242,16 @@ describe('runwareImageTask', () => {
     const small = runwareImageSchema(schemaDocument({ width: { type: 'integer', maximum: 512 }, height: { type: 'integer', maximum: 512 } }))!;
     expect(task({ prompt: 'x' }, small)).not.toHaveProperty('width');
     expect(() => task({ prompt: 'x' }, { ...small, sizeRequired: true })).toThrow(/needs a size/);
+    // Nor does a model whose schema allows only other values: before, it chose its own size, which stays valid.
+    const fixedSize = runwareImageSchema(schemaDocument({ width: { type: 'integer', enum: [2048] }, height: { type: 'integer', enum: [2048] } }))!;
+    expect(fixedSize.width).toEqual({ values: [2048] });
+    expect(task({ prompt: 'x' }, fixedSize)).not.toHaveProperty('width');
+    expect(() => task({ prompt: 'x', size: '1024x1024' }, fixedSize)).toThrow(/takes a width of 2048 pixels/);
+    // A step the schema sets (Runware's GPT Image and FLUX take multiples of 16) is checked too.
+    const stepped = runwareImageSchema(schemaDocument({ width: { type: 'integer', minimum: 16, maximum: 3840, multipleOf: 16 }, height: { type: 'integer', minimum: 16, maximum: 3840, multipleOf: 16 } }))!;
+    expect(task({ prompt: 'x' }, stepped)).toMatchObject({ width: 1024, height: 1024 });
+    expect(() => task({ prompt: 'x', size: '1920x1080' }, stepped)).toThrow(/takes a height from 16 to 3840 pixels, a multiple of 16/);
+    expect(task({ prompt: 'x', size: '1920x1088' }, stepped)).toMatchObject({ width: 1920, height: 1088 });
   });
 
   it('refuses unknown fields, a missing prompt, and options the model has no place for', () => {

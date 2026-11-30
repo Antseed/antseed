@@ -35,9 +35,18 @@ const text = (value: unknown): string => typeof value === 'string' ? value.trim(
 /** Whether a model takes `WIDTHxHEIGHT`: its schema has both fields, or the schema is unknown and Runware decides. */
 const takesDimensions = (schema: RunwareImageSchema | null): boolean => !schema || (schema.fields.has('width') && schema.fields.has('height'));
 
-/** Whether `value` is within a schema's limits for a dimension (none set: any). */
+/** Whether `value` is one a schema allows for a dimension: within its bounds, on its step, among its values (none set: any). */
 const withinLimits = (value: number, limits: Range | undefined): boolean =>
-  (limits?.min === undefined || value >= limits.min) && (limits?.max === undefined || value <= limits.max);
+  (limits?.min === undefined || value >= limits.min) && (limits?.max === undefined || value <= limits.max)
+  && (limits?.multipleOf === undefined || value % limits.multipleOf === 0)
+  && (limits?.values === undefined || limits.values.includes(value));
+
+/** A dimension's limits in words, for a refusal. */
+const describeLimits = (limits: Range | undefined): string => {
+  if (limits?.values) return `of ${limits.values.join(', ')} pixels`;
+  const bounds = `from ${limits?.min ?? 1} to ${limits?.max ?? 'any'} pixels`;
+  return limits?.multipleOf ? `${bounds}, a multiple of ${limits.multipleOf}` : bounds;
+};
 
 /** The OpenAI fields a model takes, from its schema, announced as the service's supported parameters. */
 export function supportedParameters(schema: RunwareImageSchema): string[] {
@@ -98,7 +107,7 @@ export function runwareImageTask(
     if (`${width}x${height}` !== size) throw new RequestError(400, `Unsupported size "${size}": send WIDTHxHEIGHT without leading zeros.`, 'size');
     for (const [value, limits, name] of [[width, schema?.width, 'width'], [height, schema?.height, 'height']] as const) {
       if (!withinLimits(value, limits)) {
-        throw new RequestError(400, `This model takes a ${name} from ${limits?.min ?? 1} to ${limits?.max ?? 'any'} pixels.`, 'size');
+        throw new RequestError(400, `This model takes a ${name} ${describeLimits(limits)}.`, 'size');
       }
     }
     task.width = width;
@@ -122,11 +131,13 @@ export function runwareImageTask(
     // and a generation without one from some models whose schema doesn't (Seedream 5.0 Pro), so a generation on any
     // model that takes a width and height gets OpenAI's default. An edit without one keeps the model's own choice
     // (usually its reference image's size), unless the model requires a size.
+    const eligible = schema.sizeRequired || (!edit && takesDimensions(schema));
     const fitsDefault = withinLimits(DEFAULT_SIZE, schema.width) && withinLimits(DEFAULT_SIZE, schema.height);
-    if (schema.sizeRequired && !fitsDefault) throw new RequestError(400, 'This model needs a size: send WIDTHxHEIGHT.', 'size');
-    if (schema.sizeRequired || (!edit && takesDimensions(schema) && fitsDefault)) {
+    if (eligible && fitsDefault) {
       task.width = DEFAULT_SIZE;
       task.height = DEFAULT_SIZE;
+    } else if (schema.sizeRequired) {
+      throw new RequestError(400, 'This model needs a size: send WIDTHxHEIGHT.', 'size');
     }
   }
 
