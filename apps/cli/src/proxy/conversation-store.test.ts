@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -54,6 +54,21 @@ test('a burst of requests is written once, when the batch timer fires, not once 
   await store.flush()
   const raw = JSON.parse(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')) as { conversations: unknown[] }
   assert.equal(raw.conversations.length, 5)
+})
+
+test('a batch whose write failed is written by the next flush, with no new activity', async (context) => {
+  const dir = await makeDir()
+  const store = new ConversationStore(dir)
+  context.after(async () => { await store.flush(); await rm(dir, { recursive: true, force: true }) })
+  // A directory where the file belongs makes the write fail.
+  await mkdir(join(dir, CONVERSATIONS_FILE, 'blocker'), { recursive: true })
+  store.touch({ tool: 'vpr', sessionKey: 'kept' })
+  await store.flush()
+
+  await rm(join(dir, CONVERSATIONS_FILE), { recursive: true })
+  await store.flush()
+  const raw = JSON.parse(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')) as { conversations: Array<{ id: string }> }
+  assert.deepEqual(raw.conversations.map((record) => record.id), [conversationId('vpr', 'kept')])
 })
 
 test('explicit model pins replace router overrides but automatic affinity does not', async (context) => {

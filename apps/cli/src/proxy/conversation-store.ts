@@ -146,6 +146,8 @@ export class ConversationStore {
   private readonly _byId = new Map<string, StoredConversation>()
   private _writeQueue: Promise<void> = Promise.resolve()
   private _persistTimer: ReturnType<typeof setTimeout> | null = null
+  /** Records changed since the last write started; set again when that write fails. */
+  private _dirty = false
 
   constructor(dataDir: string) {
     this._dir = dataDir
@@ -190,6 +192,7 @@ export class ConversationStore {
 
   /** Start the batch timer; the change is written when it fires or on flush(). */
   private _schedulePersist(): void {
+    this._dirty = true
     if (this._persistTimer) return
     this._persistTimer = setTimeout(() => { void this.flush() }, PERSIST_DELAY_MS)
     this._persistTimer.unref?.()
@@ -197,24 +200,28 @@ export class ConversationStore {
 
   /** Queue one serialized atomic write of the current records; returns the queued write promise. */
   private _enqueueWrite(): Promise<void> {
+    this._dirty = false
     this._writeQueue = this._writeQueue.then(async () => {
       const payload = JSON.stringify({ conversations: [...this._byId.values()] }, null, 2)
       await mkdir(this._dir, { recursive: true })
       const tmp = `${this._file}.tmp`
       await writeFile(tmp, payload, 'utf8')
       await rename(tmp, this._file)
-    }).catch(() => { /* keep the queue alive after a failed write */ })
+    }).catch(() => {
+      // Keep the queue alive, and the batch pending: the next timer or flush() writes it again.
+      this._schedulePersist()
+    })
     return this._writeQueue
   }
 
   /** Write any pending change now and wait for it (tests / shutdown). */
-  flush(): Promise<void> {
+  async flush(): Promise<void> {
     if (this._persistTimer) {
       clearTimeout(this._persistTimer)
       this._persistTimer = null
-      return this._enqueueWrite()
     }
-    return this._writeQueue
+    if (this._dirty) this._enqueueWrite()
+    await this._writeQueue
   }
 
   /**

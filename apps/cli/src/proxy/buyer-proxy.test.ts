@@ -2156,12 +2156,13 @@ test('BuyerProxy starts incremental discovery on startup', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-proxy-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   let sweepCalls = 0
+  const discovered = new EventEmitter()
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
     dataDir: dir,
     node: {
       router: null,
-      on: () => undefined,
+      on: discovered.on.bind(discovered),
       startBackgroundPeerDiscoverySweep: () => { sweepCalls += 1 },
     } as any,
     backgroundRefreshIntervalMs: 60 * 60_000,
@@ -2173,8 +2174,13 @@ test('BuyerProxy starts incremental discovery on startup', async (t) => {
 
   assert.equal(sweepCalls, 1)
   await proxy.start()
+  // Peers found after a restart of the same instance still reach the state file.
+  const peer = makePeer('a', ['anthropic'])
+  discovered.emit('peers:discovered', [peer])
   await proxy.stop()
   assert.equal(sweepCalls, 2)
+  const state = JSON.parse(await readFile(join(dir, 'buyer.state.json'), 'utf8')) as { discoveredPeers?: Array<{ peerId: string }> }
+  assert.deepEqual(state.discoveredPeers?.map((entry) => entry.peerId), [peer.peerId])
 })
 
 test('selectCandidatePeersForRouting enforces explicit provider overrides even without request protocol', () => {
