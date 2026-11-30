@@ -205,17 +205,15 @@ function syntheticSessionKeyFromBody(body: Record<string, unknown> | null): stri
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue
       const record = item as Record<string, unknown>
       if (record['role'] !== 'user') continue
-      const texts = textFromContent(record['content'] ?? record['text'])
-        .map(normalizeConversationText)
-        .filter((text) => text.length > 0)
-      const genuineText = texts.find((text) => {
+      const isGenuineTurn = textFromContent(record['content'] ?? record['text']).some((raw) => {
+        const text = normalizeConversationText(raw)
         const normalized = stripMarkup(text)
         return normalized.length > 0
           && !looksLikeMachineContext(text)
           && !looksLikeTitleRequest(text)
           && !INSTRUCTION_DOC_PATTERN.test(normalized)
       })
-      if (!genuineText) continue
+      if (!isGenuineTurn) continue
       const stablePrefix = JSON.stringify(candidate.slice(0, index + 1))
       return `synthetic-${createHash('sha256').update(stablePrefix).digest('hex').slice(0, 32)}`
     }
@@ -303,6 +301,20 @@ function looksLikeCursorEnvironment(text: string): boolean {
     preamble; the store uses it to re-attribute those legacy rows on load. */
 export function isCursorEnvironmentSnippet(text: string): boolean {
   return looksLikeCursorEnvironment(text)
+}
+
+const LEGACY_SNIPPET_MAX_CHARS = 80
+
+/** A `snippet` an older version stored, in the form that version gave it on
+    load: '' for a title instruction, machine context or an instruction doc,
+    otherwise the text without markup, cut to the old length. The store
+    compares legacy Droid rows by it on load; nothing keeps the result. */
+export function normalizeLegacySnippet(text: string): string {
+  if (!text || looksLikeTitleRequest(text) || isDiscardedConversationContext(text)) return ''
+  const stripped = stripMarkup(text)
+  if (INSTRUCTION_DOC_PATTERN.test(stripped)) return ''
+  if (stripped.length <= LEGACY_SNIPPET_MAX_CHARS) return stripped
+  return `${stripped.slice(0, LEGACY_SNIPPET_MAX_CHARS - 1).trimEnd()}…`
 }
 
 function normalizeConversationText(text: string): string {

@@ -1,8 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { mkdir, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isRoutingSelection, type RoutingSelection, type RoutingServiceTarget } from '@antseed/node'
-import { isCursorEnvironmentSnippet } from './conversation-identity.js'
+import { isCursorEnvironmentSnippet, normalizeLegacySnippet } from './conversation-identity.js'
 
 /**
  * File-backed store for tool conversations seen by the buyer proxy.
@@ -15,8 +16,9 @@ import { isCursorEnvironmentSnippet } from './conversation-identity.js'
  * database involved.
  *
  * A record never holds request or response content. Older versions also
- * stored a `snippet` (the start of the chat's first prompt); loading a file
- * that still has one rewrites it without.
+ * stored a `snippet` (the start of the chat's first prompt). Loading a file
+ * never writes; the buyer that owns the data dir rewrites it without the
+ * snippets when it starts (see `takeOwnership`).
  */
 
 export type ConversationRouterSelection = Extract<RoutingSelection, { kind: 'router' }> & { service: RoutingServiceTarget }
@@ -59,6 +61,8 @@ export type StoredConversation = {
 }
 
 export const CONVERSATIONS_FILE = 'conversations.json'
+/** Temp files of atomic writes: one per write now, a single fixed name before. */
+const TMP_FILE_PATTERN = /^conversations\.json(\.[0-9a-f-]+)?\.tmp$/
 /** LRU cap — oldest by lastActiveAt beyond this are pruned. */
 const MAX_CONVERSATIONS = 50
 /** Conversations idle longer than this are pruned. */
@@ -87,8 +91,9 @@ function hasLegacySnippet(value: unknown): boolean {
   return !!value && typeof value === 'object' && 'snippet' in value
 }
 
-/** A row as loaded, with the `snippet` an older version stored beside it. The
-    snippet is used once, to heal legacy rows, and is never kept or written. */
+/** A row as loaded, with the `snippet` an older version stored beside it in
+    the form that version compared ('' when the row takes no part in the Droid
+    cleanup). It is used once, to heal legacy rows, and is never kept or written. */
 type LoadedConversation = { record: StoredConversation; legacySnippet: string }
 
 function sanitizeRecord(value: unknown): LoadedConversation | null {
@@ -97,9 +102,14 @@ function sanitizeRecord(value: unknown): LoadedConversation | null {
   const tool = typeof record.tool === 'string' ? record.tool : ''
   const sessionKey = typeof record.sessionKey === 'string' ? record.sessionKey : ''
   if (!tool || !sessionKey) return null
-  const legacySnippet = typeof record.snippet === 'string' ? record.snippet.trim() : ''
-  const normalizedTool = tool === 'public-tunnel' && isCursorEnvironmentSnippet(legacySnippet) ? 'cursor' : tool
-  return { legacySnippet, record: {
+  const rawSnippet = typeof record.snippet === 'string' ? record.snippet : ''
+  const normalizedTool = tool === 'public-tunnel' && isCursorEnvironmentSnippet(rawSnippet) ? 'cursor' : tool
+  const count = record.requestCount
+  const requestCount = typeof count === 'number' && Number.isSafeInteger(count) && count > 0 ? count : 0
+  // A count no version could have written (a fraction, say) heals to 0, and
+  // its row is left out of the Droid cleanup, which reasons from that count.
+  const malformedCount = typeof count === 'number' && count > 0 && requestCount === 0
+  return { legacySnippet: malformedCount ? '' : normalizeLegacySnippet(rawSnippet), record: {
     id: conversationId(normalizedTool, sessionKey),
     tool: normalizedTool,
     sessionKey,
@@ -115,7 +125,7 @@ function sanitizeRecord(value: unknown): LoadedConversation | null {
     inputTokens: sanitizeCounter(record.inputTokens),
     cachedInputTokens: sanitizeCounter(record.cachedInputTokens),
     outputTokens: sanitizeCounter(record.outputTokens),
-    requestCount: typeof record.requestCount === 'number' && record.requestCount > 0 ? record.requestCount : 0,
+    requestCount,
     createdAt: typeof record.createdAt === 'number' ? record.createdAt : Date.now(),
     lastActiveAt: typeof record.lastActiveAt === 'number' ? record.lastActiveAt : Date.now(),
   } }
@@ -128,9 +138,8 @@ function sanitizeRecord(value: unknown): LoadedConversation | null {
     New requests are filtered before storage; this only heals those legacy
     pairs, using the captured helper/full-prompt average token sizes to avoid merging
     genuine chats that happen to start with the same text. The pairs can only
-    be told apart while the file still has their snippets, so this runs on the
-    load that removes them. */
-function removeLegacyDroidTitleDuplicates(loaded: LoadedConversation[]): StoredConversation[] {
+    be told apart while the file still has their snippets. */
+function legacyDroidTitleDuplicateIds(loaded: LoadedConversation[]): Set<string> {
   const duplicateIds = new Set<string>()
   for (const { record: candidate, legacySnippet } of loaded) {
     if (candidate.tool !== 'droid' || !legacySnippet || candidate.label) continue
@@ -144,7 +153,7 @@ function removeLegacyDroidTitleDuplicates(loaded: LoadedConversation[]): StoredC
     ))
     if (matchingChat) duplicateIds.add(candidate.id)
   }
-  return loaded.map(({ record }) => record).filter((record) => !duplicateIds.has(record.id))
+  return duplicateIds
 }
 
 export class ConversationStore {
@@ -152,6 +161,10 @@ export class ConversationStore {
   private readonly _file: string
   private readonly _byId = new Map<string, StoredConversation>()
   private _writeQueue: Promise<void> = Promise.resolve()
+  /** The file as last loaded holds what a rewrite removes: stored snippets, or text that does not parse. */
+  private _needsRewrite = false
+  /** This process has changed the store since it loaded the file. */
+  private _changed = false
 
   constructor(dataDir: string) {
     this._dir = dataDir
@@ -159,33 +172,66 @@ export class ConversationStore {
     this._loadSync()
   }
 
+  /** Reads the file into memory. Never writes: see `takeOwnership`. */
   private _loadSync(): void {
+    this._byId.clear()
+    this._needsRewrite = false
     let raw: string
     try {
       raw = readFileSync(this._file, 'utf8')
     } catch {
       return // first run — no file yet
     }
-    // A file from a version that stored snippets is rewritten at once, so an
-    // idle buyer does not keep prompt text until its next request. So is a
-    // file that cannot be parsed, which may hold some too.
-    let rewrite = false
+    let parsed: { conversations?: unknown } | null
     try {
-      const parsed = JSON.parse(raw) as { conversations?: unknown[] }
-      const rows = Array.isArray(parsed.conversations) ? parsed.conversations : []
-      rewrite = rows.some(hasLegacySnippet)
-      const records = removeLegacyDroidTitleDuplicates(rows
-        .map(sanitizeRecord)
-        .filter((loaded): loaded is LoadedConversation => loaded !== null)
-        .sort((a, b) => a.record.lastActiveAt - b.record.lastActiveAt)) // map order tracks recency
-      for (const record of records) {
-        this._byId.set(record.id, record)
-      }
+      parsed = JSON.parse(raw) as { conversations?: unknown } | null
     } catch {
-      rewrite = true // corrupted file — start clean
+      this._needsRewrite = true // corrupted file, which may hold a snippet — start clean
+      return
+    }
+    try {
+      const rows = Array.isArray(parsed?.conversations) ? parsed.conversations : []
+      const legacy = rows.some(hasLegacySnippet)
+      const loaded = rows
+        .map(sanitizeRecord)
+        .filter((row): row is LoadedConversation => row !== null)
+        .sort((a, b) => a.record.lastActiveAt - b.record.lastActiveAt) // map order tracks recency
+      const duplicates = legacy ? legacyDroidTitleDuplicateIds(loaded) : null
+      for (const { record } of loaded) {
+        if (!duplicates?.has(record.id)) this._byId.set(record.id, record)
+      }
+      this._needsRewrite = legacy
+    } catch {
+      // Rows that cannot be read are no reason to replace a file that parses.
+      this._byId.clear()
     }
     this._prune()
-    if (rewrite) void this._persist()
+  }
+
+  /**
+   * For the buyer whose proxy holds the listener, once, before it serves a
+   * request. Until then the file may belong to a buyer that is already running
+   * on the same data dir (`buyer start` hands over to it when the port is
+   * taken), so loading never writes. That buyer may also have saved since this
+   * one loaded, so the file is read again. Then what older versions left is
+   * removed: stored snippets, and the temp file of an interrupted write.
+   */
+  takeOwnership(): void {
+    if (!this._changed) this._loadSync()
+    const rewrite = this._needsRewrite
+    void this._enqueue(async () => {
+      await this._removeTempFiles()
+      if (rewrite) await this._write()
+    })
+  }
+
+  /* Each write has finished or failed before the next task runs, so every
+     temp file found here was left behind. */
+  private async _removeTempFiles(): Promise<void> {
+    const names = await readdir(this._dir).catch(() => [])
+    await Promise.all(names
+      .filter((name) => TMP_FILE_PATTERN.test(name))
+      .map((name) => rm(join(this._dir, name), { force: true })))
   }
 
   /* The map's insertion order tracks recency (touch() re-inserts), so ties
@@ -203,16 +249,29 @@ export class ConversationStore {
     }
   }
 
-  /** Serialized atomic write; returns the queued write promise. */
-  private _persist(): Promise<void> {
-    this._writeQueue = this._writeQueue.then(async () => {
-      const payload = JSON.stringify({ conversations: [...this._byId.values()] }, null, 2)
-      await mkdir(this._dir, { recursive: true })
-      const tmp = `${this._file}.tmp`
+  private _enqueue(task: () => Promise<void>): Promise<void> {
+    this._writeQueue = this._writeQueue.then(task).catch(() => { /* keep the queue alive after a failed write */ })
+    return this._writeQueue
+  }
+
+  /** Atomic write. The temp file is this write's own, so two buyers on one data dir never share one. */
+  private async _write(): Promise<void> {
+    const payload = JSON.stringify({ conversations: [...this._byId.values()] }, null, 2)
+    await mkdir(this._dir, { recursive: true })
+    const tmp = `${this._file}.${randomUUID()}.tmp`
+    try {
       await writeFile(tmp, payload, 'utf8')
       await rename(tmp, this._file)
-    }).catch(() => { /* keep the queue alive after a failed write */ })
-    return this._writeQueue
+    } catch (err) {
+      await rm(tmp, { force: true }).catch(() => { /* nothing to clean */ })
+      throw err
+    }
+  }
+
+  /** Serialized atomic write; returns the queued write promise. */
+  private _persist(): Promise<void> {
+    this._changed = true
+    return this._enqueue(() => this._write())
   }
 
   /** Wait for pending writes (tests / shutdown). */

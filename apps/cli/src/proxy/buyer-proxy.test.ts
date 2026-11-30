@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { invokeProxy, makeProxyRequest, makeProxyResponse } from './proxy-test-support.js'
@@ -29,7 +31,7 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
-import { ConversationStore } from './conversation-store.js'
+import { ConversationStore, CONVERSATIONS_FILE } from './conversation-store.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
@@ -6005,7 +6007,7 @@ test('a tracked chat turn leaves none of its prompt in conversations.json', asyn
 
     // The chat is tracked for routing and spend, without any of its content.
     assert.deepEqual(store.list().map((c: any) => c.id), ['claude-code:cc_private'])
-    const written = await readFile(join(dir, 'conversations.json'), 'utf8')
+    const written = await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')
     assert.equal(written.includes('acme'), false, 'conversations.json holds prompt text')
     assert.equal(written.includes('snippet'), false, 'conversations.json holds a snippet field')
 
@@ -6015,6 +6017,59 @@ test('a tracked chat turn leaves none of its prompt in conversations.json', asyn
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+async function writeLegacyConversations(dir: string): Promise<string> {
+  const now = Date.now()
+  const legacy = JSON.stringify({
+    conversations: [{ tool: 'codex', sessionKey: 's1', snippet: 'summarize the acme merger memo', label: 'Kept name', createdAt: now, lastActiveAt: now }],
+  })
+  await writeFile(join(dir, CONVERSATIONS_FILE), legacy, 'utf8')
+  await writeFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), legacy, 'utf8')
+  return legacy
+}
+
+function makeStartableProxy(dir: string, port: number): BuyerProxy {
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+    port,
+    dataDir: dir,
+    node: { router: null, on: () => undefined, startBackgroundPeerDiscoverySweep: () => undefined } as any,
+    backgroundRefreshIntervalMs: 60 * 60_000,
+  })
+  ;(proxy as any)._refreshPeersNow = async () => []
+  return proxy
+}
+
+test('a starting buyer rewrites a conversations.json from an older version without its snippets', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-conv-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeLegacyConversations(dir)
+  const proxy = makeStartableProxy(dir, 0)
+
+  await proxy.start()
+  await proxy.stop()
+
+  const written = await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')
+  assert.equal(written.includes('acme'), false, 'conversations.json holds prompt text')
+  assert.equal(written.includes('snippet'), false, 'conversations.json holds a snippet field')
+  assert.equal(written.includes('Kept name'), true)
+  assert.equal((await readdir(dir)).includes(`${CONVERSATIONS_FILE}.tmp`), false, 'the interrupted write is still on disk')
+})
+
+test('a buyer that finds its port taken leaves conversations.json to the buyer that holds it', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-conv-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const legacy = await writeLegacyConversations(dir)
+  const running = createServer()
+  await new Promise<void>((resolve) => running.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => running.close(resolve)))
+  const proxy = makeStartableProxy(dir, (running.address() as AddressInfo).port)
+
+  await assert.rejects(proxy.start(), { code: 'EADDRINUSE' })
+  await (proxy as any)._conversations.flush()
+
+  assert.equal(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8'), legacy)
+  assert.equal(await readFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), 'utf8'), legacy)
 })
 
 test('conversation control endpoints list, rename, pin, reject bad pins, delete', async () => {

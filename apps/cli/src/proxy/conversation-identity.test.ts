@@ -4,6 +4,7 @@ import {
   extractConversationIdentity,
   isCompletionRequestPath,
   isTitleGenerationRequest,
+  normalizeLegacySnippet,
   withUpstreamSessionHeader,
 } from './conversation-identity.js'
 
@@ -324,4 +325,19 @@ test('upstream session header: a client session_id is kept as sent', () => {
   const identity = extractConversationIdentity(headers, null)
   assert.ok(identity)
   assert.equal(withUpstreamSessionHeader(headers, identity), headers)
+})
+
+test('a legacy stored snippet is read the way older versions read it', () => {
+  // Title instructions, machine context and instruction docs count as no snippet.
+  assert.equal(normalizeLegacySnippet('Generate a title for this conversation:'), '')
+  assert.equal(normalizeLegacySnippet('OS Version: darwin 25.2.0 Shell: zsh Workspace Path: unknown Is directory a git…'), '')
+  assert.equal(normalizeLegacySnippet('Here is a list of plugins that are available but not installed. - Airtable…'), '')
+  assert.equal(normalizeLegacySnippet('# AGENTS.md instructions for /srv/project # CLAUDE.md --…'), '')
+  assert.equal(normalizeLegacySnippet(''), '')
+  // Anything else loses its markup and extra whitespace, at the old length.
+  assert.equal(normalizeLegacySnippet('fix the login bug'), 'fix the login bug')
+  assert.equal(normalizeLegacySnippet('<session>  fix the\nlogin bug </session>'), 'fix the login bug')
+  const long = normalizeLegacySnippet('word '.repeat(40))
+  assert.equal(long.length <= 80, true)
+  assert.equal(long.endsWith('…'), true)
 })

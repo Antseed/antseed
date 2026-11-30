@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -328,6 +328,7 @@ test('reload re-attributes legacy Cursor rows and drops every stored snippet', a
     for (const id of ['claude-code:old1', 'opencode:old2', 'cursor:old3', 'codex-desktop:old4']) {
       assert.equal('snippet' in (store.get(id) ?? {}), false, `${id} kept its snippet`)
     }
+    store.takeOwnership()
     await store.flush()
     const written = await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')
     assert.equal(written.includes('snippet'), false)
@@ -484,7 +485,7 @@ test('records which router chose the latest turn, and clears it for a direct tur
   await store.flush()
 })
 
-test('reload removes first-prompt snippets older versions wrote to conversations.json', async () => {
+test('the owning buyer removes first-prompt snippets older versions wrote to conversations.json', async () => {
   const dir = await makeDir()
   try {
     const file = join(dir, CONVERSATIONS_FILE)
@@ -498,8 +499,9 @@ test('reload removes first-prompt snippets older versions wrote to conversations
       ],
     }), 'utf8')
 
-    // Loading alone rewrites the file: an idle buyer must not keep old snippets.
+    // No request is needed: an idle buyer must not keep old snippets.
     const store = new ConversationStore(dir)
+    store.takeOwnership()
     await store.flush()
 
     const written = await readFile(file, 'utf8')
@@ -517,14 +519,156 @@ test('reload removes first-prompt snippets older versions wrote to conversations
   }
 })
 
-test('a conversations.json that cannot be parsed is rewritten on load', async () => {
+test('the owning buyer rewrites a conversations.json that cannot be parsed', async () => {
   const dir = await makeDir()
   try {
     const file = join(dir, CONVERSATIONS_FILE)
     await writeFile(file, '{"conversations":[{"tool":"codex","sessionKey":"s1","snippet":"half written prompt', 'utf8')
     const store = new ConversationStore(dir)
+    store.takeOwnership()
     await store.flush()
     assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { conversations: [] })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('loading a conversations.json from an older version writes nothing', async () => {
+  const dir = await makeDir()
+  try {
+    const file = join(dir, CONVERSATIONS_FILE)
+    const now = Date.now()
+    const legacy = JSON.stringify({
+      conversations: [{ tool: 'codex', sessionKey: 's1', snippet: 'draft the reply to the landlord', createdAt: now, lastActiveAt: now }],
+    })
+    await writeFile(file, legacy, 'utf8')
+    await writeFile(`${file}.tmp`, legacy, 'utf8')
+
+    // A buyer that has not taken the data dir may be sharing it with one that is running.
+    const store = new ConversationStore(dir)
+    await store.flush()
+
+    assert.ok(store.get('codex:s1'))
+    assert.equal(await readFile(file, 'utf8'), legacy)
+    assert.deepEqual((await readdir(dir)).sort(), [CONVERSATIONS_FILE, `${CONVERSATIONS_FILE}.tmp`])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('the owning buyer keeps what another buyer saved after it loaded', async () => {
+  const dir = await makeDir()
+  try {
+    const file = join(dir, CONVERSATIONS_FILE)
+    const now = Date.now()
+    const row = { tool: 'codex', sessionKey: 's1', snippet: 'draft the reply to the landlord', createdAt: now, lastActiveAt: now }
+    await writeFile(file, JSON.stringify({ conversations: [row] }), 'utf8')
+    const store = new ConversationStore(dir)
+
+    // The buyer that was still running names the chat, then stops.
+    await writeFile(file, JSON.stringify({ conversations: [{ ...row, label: 'Named meanwhile' }] }), 'utf8')
+    store.takeOwnership()
+    await store.flush()
+
+    assert.equal(store.get('codex:s1')?.label, 'Named meanwhile')
+    const written = await readFile(file, 'utf8')
+    assert.equal(written.includes('Named meanwhile'), true)
+    assert.equal(written.includes('snippet'), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('the owning buyer keeps its own changes instead of reading the file again', async () => {
+  const dir = await makeDir()
+  try {
+    const store = new ConversationStore(dir)
+    const { id } = store.touch({ tool: 'codex', sessionKey: 's1' })
+    store.takeOwnership()
+    assert.ok(store.get(id))
+    await store.flush()
+    assert.ok(new ConversationStore(dir).get(id))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('the owning buyer removes the temp file of an interrupted write, with no conversations.json', async () => {
+  const dir = await makeDir()
+  try {
+    // Older versions wrote the whole snapshot, snippets included, here before renaming it.
+    await writeFile(join(dir, `${CONVERSATIONS_FILE}.tmp`), '{"conversations":[{"tool":"codex","sessionKey":"s1","snippet":"half written prompt"}]}', 'utf8')
+    await writeFile(join(dir, `${CONVERSATIONS_FILE}.6f1c7d0e-0b1f-4f7e-9a59-2f0d3a1c4b5e.tmp`), '{"conversations":[]}', 'utf8')
+    await writeFile(join(dir, 'buyer.state.json'), '{}', 'utf8')
+    const store = new ConversationStore(dir)
+    store.takeOwnership()
+    await store.flush()
+    assert.deepEqual(await readdir(dir), ['buyer.state.json'])
+
+    // Its own writes leave no temp file either.
+    store.touch({ tool: 'codex', sessionKey: 's1' })
+    store.setLabel('codex:s1', 'Named')
+    await store.flush()
+    assert.deepEqual((await readdir(dir)).sort(), ['buyer.state.json', CONVERSATIONS_FILE])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a malformed request count in one row does not cost the other rows', async () => {
+  const dir = await makeDir()
+  try {
+    const file = join(dir, CONVERSATIONS_FILE)
+    const now = Date.now()
+    const pin = 'a'.repeat(40) + '@model-a'
+    await writeFile(file, JSON.stringify({
+      conversations: [
+        { tool: 'droid', sessionKey: 'odd', snippet: 'same first prompt', inputTokens: '301', requestCount: 1.5, createdAt: now, lastActiveAt: now },
+        { tool: 'droid', sessionKey: 'chat', snippet: 'same first prompt', inputTokens: '14802', requestCount: 1, createdAt: now, lastActiveAt: now },
+        { tool: 'codex', sessionKey: 'healthy', snippet: 'another prompt', label: 'Kept name', pinnedModel: pin, peerSource: 'user', spentUsdc: '1200', createdAt: now, lastActiveAt: now },
+      ],
+    }), 'utf8')
+
+    const store = new ConversationStore(dir)
+    store.takeOwnership()
+    await store.flush()
+
+    // The odd row is kept, out of the Droid cleanup, with its count healed.
+    assert.equal(store.get('droid:odd')?.requestCount, 0)
+    assert.ok(store.get('droid:chat'))
+    const reloaded = new ConversationStore(dir).get('codex:healthy')
+    assert.equal(reloaded?.label, 'Kept name')
+    assert.equal(reloaded?.pinnedModel, pin)
+    assert.equal(reloaded?.peerSource, 'user')
+    assert.equal(reloaded?.spentUsdc, '1200')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('legacy Droid rows are compared the way older versions compared their snippets', async () => {
+  const dir = await makeDir()
+  try {
+    const now = Date.now()
+    const row = (sessionKey: string, inputTokens: string, snippet: string) => ({
+      tool: 'droid', sessionKey, snippet, inputTokens, createdAt: now, lastActiveAt: now,
+    })
+    await writeFile(join(dir, CONVERSATIONS_FILE), JSON.stringify({
+      conversations: [
+        // Both stored the same title instruction, which older versions read as no snippet at all: not a pair.
+        row('instruction-small', '301', 'Generate a title for this conversation:'),
+        row('instruction-large', '14802', 'Generate a title for this conversation:'),
+        // The same prompt, stored once with its wrapper and once without: a pair.
+        row('wrapped-title', '301', '<session>  fix the flaky\nupload test </session>'),
+        row('plain-chat', '14802', 'fix the flaky upload test'),
+      ],
+    }), 'utf8')
+
+    const store = new ConversationStore(dir)
+    assert.ok(store.get('droid:instruction-small'))
+    assert.ok(store.get('droid:instruction-large'))
+    assert.equal(store.get('droid:wrapped-title'), null)
+    assert.ok(store.get('droid:plain-chat'))
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
