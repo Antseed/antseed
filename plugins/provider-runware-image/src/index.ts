@@ -31,6 +31,7 @@ import {
   readRunwareAccountStatus,
   RUNWARE_DEFAULT_BASE_URL,
   runwareApiUrl,
+  type RunwareCreateAnswer,
   runwareCreateStatus,
   runwareData,
   runwareErrorReason,
@@ -39,7 +40,7 @@ import {
   type RunwareError,
 } from '@antseed/provider-core';
 import { isServedStatus, RUNWARE_MODEL_INDEX_URL, runwareImageSchema, runwareModelEntries, type RunwareImageSchema, type RunwareModelEntry } from './schema.js';
-import { PROTOCOL, runwareImageTask, supportedParameters, takesEditImages } from './translate.js';
+import { PROTOCOL, runwareImageTask, type RunwareImageTask, supportedParameters, takesEditImages, withDefaultSize } from './translate.js';
 
 export { RUNWARE_DEFAULT_BASE_URL };
 
@@ -55,6 +56,14 @@ const DOCS_TIMEOUT_MS = 15_000;
 /** Runware's answer carries every image inline, beside a few fields per image; a larger one can't reach the buyer. */
 const MAX_RESULT_BYTES = MAX_IMAGE_ANSWER_BYTES + 1024 * 1024;
 const MAX_DOCS_BYTES = 4 * 1024 * 1024;
+/**
+ * Whether a Runware error refuses a task for naming no size, from a model that needs one though its schema doesn't say so:
+ * `missingDimensionParameters` (Seedream 5.0) or `missingParameter` about the width or height (FLUX 3).
+ */
+function refusesMissingSize(entry: RunwareError & { parameter?: unknown }): boolean {
+  if (entry.code === 'missingDimensionParameters') return true;
+  return entry.code === 'missingParameter' && typeof entry.parameter === 'string' && /\b(width|height)\b/i.test(entry.parameter);
+}
 /** An upstream error code worth logging in content-free mode: an identifier, never free text. */
 const ERROR_CODE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 
@@ -199,19 +208,43 @@ const plugin: AntseedProviderPlugin = {
       if (!fields) throw new RequestError(400, 'Image request must be a JSON object.');
       const service = imageRequestService(request, fields, services);
       const air = airOf.get(service)!;
-      const taskUUID = randomUUID();
+      const schema = schemas.get(air) ?? null;
       const images = form ? { images: await Promise.all(form.images.map(imageDataUrl)), ...(form.mask ? { mask: await imageDataUrl(form.mask) } : {}) } : null;
-      const task = runwareImageTask(air, schemas.get(air) ?? null, fields, images, taskUUID);
+      const task = runwareImageTask(air, schema, fields, images, randomUUID());
+      const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 
-      const upstream = await runwareTasks(apiUrl, authorization, [task], AbortSignal.timeout(REQUEST_TIMEOUT_MS));
-      // A rate limit or a refused key says all by its status; its body may never come.
-      const byStatus = runwareCreateStatus(upstream.status) !== undefined;
-      if (byStatus) await upstream.body?.cancel().catch(() => {});
-      const body = byStatus ? null : await readBounded(upstream, MAX_RESULT_BYTES);
-      if (!byStatus && !body) return upstream.ok ? imageAnswerTooLarge(request.requestId) : openAiError(request.requestId, 502, 'Could not read Runware\'s answer');
-      const answer = body ? parseJsonObject(body) : null;
-      // Classified as the video plugin classifies a create: the seller's account, a rate limit, or the request refused.
-      const verdict = classifyRunwareCreate(upstream.status, answer, taskUUID);
+      type Attempt =
+        | { unread: SerializedHttpResponse }
+        | { sent: RunwareImageTask; upstream: Response; answer: Record<string, unknown> | null; verdict: RunwareCreateAnswer };
+      /** Sends a task and reads Runware's answer, kept with the task sent, or the response to give when it can't be read. */
+      const submit = async (sent: RunwareImageTask): Promise<Attempt> => {
+        const upstream = await runwareTasks(apiUrl, authorization, [sent], signal);
+        // A rate limit or a refused key says all by its status; its body may never come.
+        const byStatus = runwareCreateStatus(upstream.status) !== undefined;
+        if (byStatus) await upstream.body?.cancel().catch(() => {});
+        const body = byStatus ? null : await readBounded(upstream, MAX_RESULT_BYTES);
+        if (!byStatus && !body) {
+          return { unread: upstream.ok ? imageAnswerTooLarge(request.requestId) : openAiError(request.requestId, 502, 'Could not read Runware\'s answer') };
+        }
+        const answer = body ? parseJsonObject(body) : null;
+        // Classified as the video plugin classifies a create: the seller's account, a rate limit, or the request refused.
+        return { sent, upstream, answer, verdict: classifyRunwareCreate(upstream.status, answer, sent.taskUUID) };
+      };
+
+      let attempt = await submit(task);
+      // A generation without a size is sent as the buyer asked, so a model that picks its own size does. One that refuses
+      // it for having none (Seedream 5.0, FLUX 3) gets it again at OpenAI's default size, once: only when Runware made
+      // nothing for the task and its error is about this task, so the seller never pays for two.
+      if (!('unread' in attempt) && attempt.verdict.outcome === 'refused' && !images) {
+        const uuid = attempt.sent.taskUUID;
+        const madeNothing = !runwareData(attempt.answer).some(entry => entry.taskUUID === uuid);
+        const refusedForSize = runwareErrors(attempt.answer).some(entry => refusesMissingSize(entry) && (entry.taskUUID === undefined || entry.taskUUID === uuid));
+        const sized = madeNothing && refusedForSize ? withDefaultSize(attempt.sent, schema, randomUUID()) : null;
+        if (sized) attempt = await submit(sized);
+      }
+      if ('unread' in attempt) return attempt.unread;
+      const { sent, upstream, answer, verdict } = attempt;
+      const { taskUUID } = sent;
       switch (verdict.outcome) {
         case 'out_of_credit':
           return openAiError(request.requestId, 402, 'The seller\'s upstream account is out of credit');
@@ -224,7 +257,7 @@ const plugin: AntseedProviderPlugin = {
         case 'refused':
           return openAiError(request.requestId, verdict.status, verdict.reason);
         case 'accepted': {
-          const url = task.outputType === 'URL';
+          const url = sent.outputType === 'URL';
           const data = runwareData(answer).filter(entry => entry.taskUUID === taskUUID).flatMap((entry): Array<{ url: string } | { b64_json: string }> => {
             if (url) return typeof entry.imageURL === 'string' && entry.imageURL.startsWith('https://') ? [{ url: entry.imageURL }] : [];
             return typeof entry.imageBase64Data === 'string' && entry.imageBase64Data ? [{ b64_json: entry.imageBase64Data }] : [];

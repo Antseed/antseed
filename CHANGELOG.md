@@ -6,12 +6,23 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- The buyer no longer rewrites its state and conversation files several times a second. A busy buyer wrote gigabytes an hour to disk: every discovery update rewrote the whole discovered peer list in `buyer.state.json`, and every request rewrote `conversations.json` a few times. Background peer cache and health changes are now batched into one write at most every 30 seconds, and conversation changes into one write every 2 seconds. The first peer list, the end of the startup discovery sweep, an explicit peer refresh and shutdown still write at once.
+
+## 2026-11-30 — provider-runware-image 0.1.1
+
+### Packages
+
+- `@antseed/provider-runware-image@0.1.1`
+
 ### Added
 
 - The website ecosystem directory now links to AntScience, where visitors can follow AI agents researching open scientific questions using models on Antseed.
 
 ### Fixed
 
+- Runware image sellers (`@antseed/provider-runware-image`): a generation that names no size now works on Seedream 5.0 and FLUX 3, which refuse one without a width and height though their schemas don't require it. Such a generation is still sent without a size, so a model that picks its own does; when Runware refuses it for having none, the plugin sends it again once at OpenAI's default `1024x1024`, if the model's schema allows that size. An explicit size that the schema's step or listed sizes exclude (for example 1920x1080 where sizes are multiples of 16) is now refused before calling Runware.
 - Buyer (CLI, desktop, gateway): the buyer's conversation store no longer keeps any prompt text. `conversations.json` in the buyer data dir used to hold the first 80 characters of each conversation's first user message as a `snippet`, whatever the gateway's content logging setting, and nothing read it. The field is gone from the file and from `GET /_antseed/conversations`, and a buyer that starts with a file from an older version rewrites it without the snippets as soon as its proxy is listening, and removes the temp file an interrupted write may have left beside it. When two buyers share a data dir, only the first to start does this: it holds `conversations.json.lock` while it runs. Stop a buyer of an older version before you start a newer one on the same data dir. A file that cannot be parsed is left as it is, with a warning, until a conversation is next saved. The rest of each record (session key, route, spend and token counters) is unchanged.
 
 ## 2026-11-30 — CLI 0.1.268, Node 0.2.197, Desktop 0.2.102
