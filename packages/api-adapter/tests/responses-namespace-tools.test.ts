@@ -113,6 +113,22 @@ describe('Responses tools sent to a chat seller', () => {
     ]);
   });
 
+  it('gives two long names that only differ in the part cut off a numbered suffix, and maps each back', () => {
+    const tools = [
+      fn('search'),
+      { type: 'namespace', name: `a${'x'.repeat(70)}`, description: 'One.', tools: [fn('search')] },
+      { type: 'namespace', name: `b${'x'.repeat(70)}`, description: 'Two.', tools: [fn('search')] },
+    ];
+    const { chat, namespacedTools } = translate(request(tools));
+    const [, first, second] = toolNames(chat);
+    expect(first!.length).toBeLessThanOrEqual(64);
+    expect(second!.length).toBeLessThanOrEqual(64);
+    expect(first!.endsWith('__search')).toBe(true);
+    expect(second!.endsWith('__search_2')).toBe(true);
+    expect(namespacedTools[first!]).toEqual({ namespace: `a${'x'.repeat(70)}`, name: 'search' });
+    expect(namespacedTools[second!]).toEqual({ namespace: `b${'x'.repeat(70)}`, name: 'search' });
+  });
+
   it('maps back a namespace function named like an Object.prototype member', () => {
     const { namespacedTools } = translate(request([{ type: 'namespace', name: 'ns', description: 'Odd.', tools: [fn('__proto__'), fn('constructor')] }]));
     expect(Object.keys(namespacedTools)).toEqual(['__proto__', 'constructor']);

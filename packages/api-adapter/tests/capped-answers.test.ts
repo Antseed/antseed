@@ -195,3 +195,33 @@ describe('a tool call the cap cut, which the seller calls finished', () => {
     expect(streamedWithCap(frames('{"path":', 200), 600)).toMatchObject({ event: 'response.completed' });
   });
 });
+
+describe('a cap that cuts an answer with parallel tool calls', () => {
+  // call_1 is whole, call_2 stopped mid-value before the last call started, call_3 was being written at the cut.
+  const calls = [
+    { id: 'call_1', args: '{"path":"a.txt"}' },
+    { id: 'call_2', args: '{"path":' },
+    { id: 'call_3', args: '{"path":"c.txt"}' },
+  ];
+  const expected = { call_1: 'completed', call_2: 'incomplete', call_3: 'incomplete' };
+  const statusesById = (items: Json[]) => Object.fromEntries(items.filter((item) => item.type === 'function_call').map((item) => [item.call_id, item.status]));
+
+  it('marks each call by itself: a whole earlier call completed, a cut earlier call and the last one incomplete', () => {
+    const frames = [
+      frame({ role: 'assistant' }),
+      ...calls.map((call, index) => frame({ tool_calls: [{ index, id: call.id, type: 'function', function: { name: 'write', arguments: call.args } }] })),
+      frame({}, 'length'),
+    ];
+    const events = translateChatStream(RESPONSES, frames);
+    const final = events.find((e) => e.event === 'response.incomplete')!.data.response;
+    expect(statusesById(final.output)).toEqual(expected);
+    expect(statusesById(events.filter((e) => e.event === 'response.output_item.done').map((e) => e.data.item))).toEqual(expected);
+
+    const body: Json = {
+      id: 'chatcmpl-c', object: 'chat.completion', model: 'example-model',
+      choices: [{ index: 0, message: { role: 'assistant', content: null, tool_calls: calls.map((call) => ({ id: call.id, type: 'function', function: { name: 'write', arguments: call.args } })) }, finish_reason: 'length' }],
+      usage: USAGE,
+    };
+    expect(statusesById(JSON.parse(decoder.decode(translateChatBody(RESPONSES, body))).output)).toEqual(expected);
+  });
+});
