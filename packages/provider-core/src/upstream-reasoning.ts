@@ -1,8 +1,18 @@
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { validateServiceCapabilityFields } from '@antseed/node';
 
-/** Services in these API formats announce reasoning efforts. */
-export const REASONING_EFFORT_PROTOCOLS: readonly ServiceApiProtocol[] = ['openai-chat-completions', 'openai-responses'];
+/**
+ * The API formats whose request carries a reasoning effort the list describes:
+ * `reasoning_effort` (Chat Completions), `reasoning.effort` (Responses) and
+ * `output_config.effort` (Anthropic Messages).
+ */
+export const REASONING_EFFORT_PROTOCOLS: readonly ServiceApiProtocol[] = ['openai-chat-completions', 'openai-responses', 'anthropic-messages'];
+
+/** The formats an OpenAI-style model listing's levels are for. */
+export const OPENAI_LISTING_PROTOCOLS: readonly ServiceApiProtocol[] = ['openai-chat-completions', 'openai-responses'];
+
+/** The format Anthropic's Models API levels are for. */
+export const ANTHROPIC_LISTING_PROTOCOLS: readonly ServiceApiProtocol[] = ['anthropic-messages'];
 
 export const UPSTREAM_LISTING_MAX_BYTES = 4 * 1024 * 1024;
 export const UPSTREAM_LISTING_TIMEOUT_MS = 10_000;
@@ -24,16 +34,20 @@ export function namesReasoningLevel(levels: unknown): boolean {
 }
 
 /**
- * Services whose effort list an upstream listing may fill: a Chat Completions
- * or Responses service that announces no list and not `reasoning: false`.
+ * Services whose effort list an upstream listing may fill: a service that
+ * announces no list and not `reasoning: false`, and whose every API format is
+ * one the listing describes (`described`). A service has one list for all the
+ * formats it offers, so a listing that describes only some of them fills nothing.
  */
 export function servicesAwaitingReasoning(
   services: readonly string[],
   serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined,
   serviceCapabilities: Record<string, ServiceCapabilities> | undefined,
+  described: readonly ServiceApiProtocol[],
 ): string[] {
   return services.filter((service) => {
-    if (!serviceApiProtocols?.[service]?.some((protocol) => REASONING_EFFORT_PROTOCOLS.includes(protocol))) return false;
+    const protocols = serviceApiProtocols?.[service];
+    if (!protocols?.length || !protocols.every((protocol) => described.includes(protocol))) return false;
     const caps = serviceCapabilities?.[service];
     return caps?.reasoning !== false && caps?.reasoningEfforts === undefined;
   });

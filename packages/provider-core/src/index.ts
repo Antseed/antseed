@@ -44,6 +44,8 @@ export { imageAnswer, imageAnswerTooLarge, ImageRequestError, imageDataUrl, imag
 export { classifyRunwareCreate, isRunwareModelId, RUNWARE_ACCOUNT_ERROR_CODES, RUNWARE_DEFAULT_BASE_URL, readRunwareAccountStatus, runwareApiUrl, runwareCreateStatus, runwareData, runwareErrorKind, runwareErrorReason, runwareErrors, runwareTasks, type RunwareCreateAnswer, type RunwareError } from './runware.js';
 export { ANTHROPIC_DEFAULT_VERSION, anthropicMessagesRelay, anthropicRejectedSamplingFields } from './anthropic-messages.js';
 export {
+  ANTHROPIC_LISTING_PROTOCOLS,
+  OPENAI_LISTING_PROTOCOLS,
   REASONING_EFFORT_PROTOCOLS,
   UPSTREAM_LISTING_MAX_BYTES,
   UPSTREAM_LISTING_TIMEOUT_MS,

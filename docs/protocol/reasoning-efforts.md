@@ -25,10 +25,23 @@ upstream by themselves (see [Filled from the upstream](#filled-from-the-upstream
 ## What the list means
 
 A label is a value the service accepts as a request's reasoning effort: `reasoning_effort`
-on Chat Completions, `reasoning.effort` on Responses. List only the levels your upstream
-documents as its own distinct levels and that you pass on unchanged in its documented
-reasoning-effort field. Do not list words the upstream maps to another level. List `none`
-if your upstream turns reasoning off with it. A service that takes no such value lists none.
+on Chat Completions, `reasoning.effort` on Responses, `output_config.effort` on Anthropic
+Messages. List only the levels your upstream documents as its own distinct levels and that
+you pass on unchanged in its documented reasoning-effort field. Do not list words the
+upstream maps to another level. On Chat Completions and Responses, list `none` if your
+upstream turns reasoning off with it. On Messages, thinking is switched on and off with
+`thinking.type`, not with an effort, so only `output_config.effort` values belong in the
+list there (for example `low`, `medium`, `high`, `xhigh`, `max`), and `none` is not one.
+A service that takes no such value lists none.
+
+A service has one list for every API format it offers. When it offers more than one
+natively, list only the labels that work in each of them: an upstream whose
+OpenAI-compatible endpoint ignores `reasoning_effort` while its Messages endpoint takes
+`output_config.effort` lists nothing for a service that offers both. A format the
+seller does not speak itself reaches the upstream through Antseed's translation, which
+copies the effort word into the upstream's own field unchanged, with three exceptions:
+toward Messages, `none` becomes `thinking: {"type": "disabled"}` and `minimal` becomes
+`low`; from Messages, an effort sent beside `thinking: {"type": "disabled"}` is dropped.
 
 - **Absent:** unknown. The seller has not said which efforts the service takes.
 - **Empty:** the service takes none.
@@ -42,34 +55,40 @@ metadata is validated. No label has a special meaning such as "reasoning off".
 ## Filled from the upstream
 
 At seller start, these plugins read the upstream's own free, read-only model metadata,
-with the base URL, key and headers the relay already uses, and fill the list for Chat
-Completions and Responses services. They recognise the upstream by the shape of its answer:
+with the base URL, key and headers the relay already uses, and fill the list. They
+recognise the upstream by the shape of its answer:
 
-| Plugin | Call | Levels |
-| --- | --- | --- |
-| `provider-openai` | `GET {base}/v1/models` (next to a rewritten chat path, for example `/v3/models`) | `capabilities.reasoning_effort`, or `effort.supported_levels` |
-| `provider-local-llm` (llama.cpp server) | `GET {base}/props?model=<model>&autoload=false` | `chat_template_caps.reasoning_effort_levels` minus `reasoning_effort_rejected` |
-| `provider-local-llm` (Ollama) | `POST {base}/api/show` | the named levels in `thinking.values` |
+| Plugin | Call | Formats | Levels |
+| --- | --- | --- | --- |
+| `provider-openai` | `GET {base}/v1/models` (next to a rewritten chat path, for example `/v3/models`) | Chat Completions, Responses | `capabilities.reasoning_effort`, or `effort.supported_levels` |
+| `provider-local-llm` (llama.cpp server) | `GET {base}/props?model=<model>&autoload=false` | Chat Completions | `chat_template_caps.reasoning_effort_levels` minus `reasoning_effort_rejected` |
+| `provider-local-llm` (Ollama) | `POST {base}/api/show` | Chat Completions | the named levels in `thinking.values` |
+| `provider-anthropic` | `GET https://api.anthropic.com/v1/models`, every page, then `GET /v1/models/{model}` for a model the listing does not name (an alias) | Messages | the levels under `capabilities.effort` whose `supported` is true, when `effort.supported` is true |
 
-A list the seller configured always wins, and nothing is filled for a service with
-`reasoning: false`. `reasoning: true` is set only when the upstream lists a level other
-than `none` (or, on Ollama, says the model thinks). A list with any label that breaks the
-label rule fills nothing. A filled list is exactly what the upstream publishes, so it may
-lack `none` even where the upstream can turn reasoning off with it.
+A service is filled only when every format it offers is one its source describes, since
+one list covers them all: an `openai` service that also offers Messages is not filled from
+`/v1/models`. A list the seller configured always wins, and nothing is filled for a
+service with `reasoning: false`. `reasoning: true` is set only when the upstream lists a
+level other than `none` (on Ollama, when it says the model thinks; on Anthropic, when
+`capabilities.thinking.supported` is true). A list with any label that breaks the label
+rule fills nothing. A filled list is exactly what the upstream publishes, so it may lack
+`none` even where the upstream can turn reasoning off with it.
 
 A failed or oversized (over 4 MiB) answer, or one slower than 10 seconds, leaves the
 capabilities unchanged, logs one line naming the host and path, and the seller starts
-normally. `provider-openai` makes one call per provider; `provider-local-llm` tries
-`/props` and then `/api/show`, so a server that answers neither can hold its start for
-up to 20 seconds. When providers with the same name offer a service and their upstreams
-fill it differently, `antseed seller start` announces the configured capabilities for
-all of them and prints a warning, since buyers see one entry per provider name.
+normally. `provider-openai` makes one call per provider; `provider-anthropic` one per
+listing page (at most 5 pages of 1000 models), stopping once every model is found, then
+one lookup per model the listing does not name, all at once (none after a failed listing);
+`provider-local-llm` tries `/props` and then `/api/show`, so a server that answers
+neither can hold its start for up to 20 seconds. When providers with the same name offer
+a service and their upstreams fill it differently, `antseed seller start` announces the
+configured capabilities for all of them and prints a warning, since buyers see one entry
+per provider name.
 
 Not read: OpenRouter's catalogue (it lists levels per model in `reasoning.supported_efforts`,
 but not per host, and the host that serves a request may accept others), Venice's model
 listing (it lists levels per model in `model_spec.capabilities.reasoningEffortOptions`;
-the plugin doesn't read it yet), Anthropic's Models API (Messages is out of scope for the
-list), and vLLM or SGLang (they publish no levels).
+the plugin doesn't read it yet), and vLLM or SGLang (they publish no levels).
 
 ## Wire format
 

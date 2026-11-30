@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ServiceCapabilities } from '@antseed/node';
 import {
+  ANTHROPIC_LISTING_PROTOCOLS,
+  OPENAI_LISTING_PROTOCOLS,
+  REASONING_EFFORT_PROTOCOLS,
   UPSTREAM_LISTING_MAX_BYTES,
   fetchUpstreamJson,
   fillReasoningCapabilities,
@@ -13,12 +16,14 @@ import {
 const chat = ['openai-chat-completions'] as const;
 
 describe('servicesAwaitingReasoning', () => {
-  it('picks Chat Completions and Responses services that announce no list', () => {
+  it('picks services that announce no list and offer only formats the listing describes', () => {
     const protocols = {
       a: [...chat],
       b: ['openai-responses' as const],
+      both: [...chat, 'openai-responses' as const],
       images: ['openai-images' as const],
       messages: ['anthropic-messages' as const],
+      mixed: [...chat, 'anthropic-messages' as const],
       off: [...chat],
       listed: [...chat],
     };
@@ -26,8 +31,14 @@ describe('servicesAwaitingReasoning', () => {
       off: { reasoning: false },
       listed: { reasoningEfforts: ['low'] },
     };
-    expect(servicesAwaitingReasoning(Object.keys(protocols), protocols, caps)).toEqual(['a', 'b']);
-    expect(servicesAwaitingReasoning(['a'], undefined, undefined)).toEqual([]);
+    const services = Object.keys(protocols);
+    expect(servicesAwaitingReasoning(services, protocols, caps, OPENAI_LISTING_PROTOCOLS)).toEqual(['a', 'b', 'both']);
+    expect(servicesAwaitingReasoning(services, protocols, caps, ANTHROPIC_LISTING_PROTOCOLS)).toEqual(['messages']);
+    // One list covers every format a service offers: a source that describes only some of them
+    // skips the service (above), one that describes all of them fills it.
+    expect(servicesAwaitingReasoning(['mixed'], protocols, caps, REASONING_EFFORT_PROTOCOLS)).toEqual(['mixed']);
+    expect(servicesAwaitingReasoning(['a'], undefined, undefined, OPENAI_LISTING_PROTOCOLS)).toEqual([]);
+    expect(servicesAwaitingReasoning(['a'], { a: [] }, undefined, OPENAI_LISTING_PROTOCOLS)).toEqual([]);
   });
 });
 

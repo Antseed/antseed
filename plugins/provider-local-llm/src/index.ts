@@ -1,5 +1,5 @@
 import type { AntseedProviderPlugin, Provider, ServiceApiProtocol } from '@antseed/node';
-import { AfterInitProvider, StaticTokenProvider, parseServiceAliasMap, parseServiceCapabilitiesJson, parseServicePricingJson, servicesAwaitingReasoning } from '@antseed/provider-core';
+import { AfterInitProvider, OPENAI_LISTING_PROTOCOLS, StaticTokenProvider, parseServiceAliasMap, parseServiceCapabilitiesJson, parseServicePricingJson, servicesAwaitingReasoning } from '@antseed/provider-core';
 import { announceLocalReasoning } from './reasoning.js';
 
 function parseNonNegativeNumber(raw: string | undefined, key: string, fallback: number): number {
@@ -62,7 +62,7 @@ const plugin: AntseedProviderPlugin = {
     const serviceApiProtocols = buildServiceApiProtocols(allowedServices, 'openai-chat-completions');
     const serviceRewriteMap = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
-    const fillsReasoning = servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities).length > 0;
+    const fillsReasoning = servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0;
     // Filled in place at init, so the provider holds the object even when the seller configured none.
     const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
 

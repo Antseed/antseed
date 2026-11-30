@@ -3,6 +3,7 @@ import {
   fetchUpstreamJson,
   fillReasoningCapabilities,
   namesReasoningLevel,
+  OPENAI_LISTING_PROTOCOLS,
   servicesAwaitingReasoning,
   type UpstreamReasoning,
   warnUnreadListing,
@@ -76,7 +77,7 @@ export async function announceLocalReasoning(
   upstreamModelOf: (service: string) => string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
-  const pending = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities);
+  const pending = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
   if (pending.length === 0) return;
   const base = baseUrl.replace(/\/+$/, '');
   const byModel = new Map<string, Promise<UpstreamReasoning | null | 'unread'>>();

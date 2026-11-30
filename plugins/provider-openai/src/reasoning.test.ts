@@ -165,6 +165,20 @@ describe('reasoning efforts from the upstream model listing', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('fills nothing for a service that also offers a format the listing does not describe', async () => {
+    mockFetch(() => json(effortListing));
+    const provider = await startedProvider({
+      OPENAI_BASE_URL: 'https://upstream.example',
+      ANTSEED_ALLOWED_SERVICES: 'reasoner-c,both,with-responses',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"both":"reasoner-c","with-responses":"reasoner-c"}',
+      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"both":["anthropic-messages"],"with-responses":["openai-responses"]}',
+    });
+    // `/v1/models` describes Chat Completions and Responses, not `output_config.effort` on Messages.
+    expect(provider.serviceCapabilities?.both).toBeUndefined();
+    expect(provider.serviceCapabilities?.['with-responses']?.reasoningEfforts).toEqual(['low', 'high', 'max']);
+    expect(provider.serviceCapabilities?.['reasoner-c']?.reasoningEfforts).toEqual(['low', 'high', 'max']);
+  });
+
   it('recognises only the documented entry shapes', () => {
     expect(modelEntryReasoning(null)).toBeNull();
     expect(modelEntryReasoning({ id: 'x' })).toBeNull();

@@ -13,6 +13,7 @@ import {
   parseServiceUnitBillingModelsJson,
   parseServiceAliasMap,
   parseServicePricingJson,
+  OPENAI_LISTING_PROTOCOLS,
   servicesAwaitingReasoning,
 } from '@antseed/provider-core';
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
@@ -298,7 +299,7 @@ const plugin: AntseedProviderPlugin = {
     // OpenRouter lists levels per model but not per host, so its catalogue is not read. Venice lists them
     // per model (`model_spec.capabilities.reasoningEffortOptions`), but that listing is not read yet.
     const fillsReasoning = flavor === 'generic'
-      && servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities).length > 0;
+      && servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0;
     // Filled in place at init, so the provider holds the object even when the seller configured none.
     const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
     const pathRewrite = parseJsonObject(config['OPENAI_PATH_REWRITE_JSON'], 'OPENAI_PATH_REWRITE_JSON') as Record<string, string> | undefined;
