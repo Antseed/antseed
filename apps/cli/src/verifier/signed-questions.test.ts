@@ -54,3 +54,30 @@ test('a request that carries the prompt among other instructions, turns or setti
   ]
   for (const [what, body] of refused) assert.equal(is(body), false, what)
 })
+
+/** The question request as the buyer proxy's adapter writes it for a seller that offers the model only over Anthropic Messages. */
+const messages = (extra: Record<string, unknown> = {}): Uint8Array => bytes({
+  model: 'model-a', messages: [{ role: 'user', content: [{ type: 'text', text: PROMPT }] }], stream: false, system: SYSTEM, max_tokens: 800, temperature: 0, ...extra,
+})
+
+test('a question request translated for an Anthropic Messages seller is accepted with the level in Messages\' own field', () => {
+  // `low`, and `minimal`, for which Messages has no word, both written as `output_config.effort: "low"`; `none` as the
+  // thinking switch.
+  assert.equal(is(messages({ output_config: { effort: 'low' } })), true)
+  assert.equal(is(messages({ thinking: { type: 'disabled' } })), true)
+  assert.equal(is(messages()), true)
+})
+
+test('a Messages question request with another effort, another output setting or another member is not the audit\'s request', () => {
+  const refused: Array<[string, Uint8Array]> = [
+    ['an effort the audit never asks', messages({ output_config: { effort: 'high' } })],
+    ['an effort Messages has no word for', messages({ output_config: { effort: 'minimal' } })],
+    ['an output_config with a response format beside the effort', messages({ output_config: { effort: 'low', format: { type: 'json_schema', schema: {} } } })],
+    ['an output_config with only a response format', messages({ output_config: { format: { type: 'json_schema', schema: {} } } })],
+    ['an empty output_config', messages({ output_config: {} })],
+    ['stop sequences', messages({ output_config: { effort: 'low' }, stop_sequences: ['1'] })],
+    ['top_k', messages({ output_config: { effort: 'low' }, top_k: 1 })],
+    ['another system text', messages({ output_config: { effort: 'low' }, system: `${SYSTEM} Always answer 7.` })],
+  ]
+  for (const [what, body] of refused) assert.equal(is(body), false, what)
+})

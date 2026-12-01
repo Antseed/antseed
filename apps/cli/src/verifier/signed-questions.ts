@@ -104,8 +104,10 @@ function tableQuestionsSetting(evidence: ProxyAuditEvidenceV1): ThinkingSetting 
  * Whether the request a seller signed is the audit's own request for one batch, in any API shape the buyer proxy
  * translates to, and nothing more: the batch's system text (a system turn, Messages' `system`, Responses'
  * `instructions`), then the one user turn with the batch's prompt, then at most the thinking prefill; only known
- * members; the audit's temperature when one is sent; and a thinking setting only as the audit sends one. A request
- * that carries the prompt among other instructions or turns is a different question, and its answer is no audit answer.
+ * members; the audit's temperature when one is sent; and a thinking setting only as the audit sends one, or as the
+ * buyer proxy translates it (a level in Messages' `output_config: {effort}` or its thinking switch, `isDiscoveryMember`).
+ * A request that carries the prompt among other instructions or turns is a different question, and its answer is no
+ * audit answer.
  */
 export function requestIsQuestionBatch(
   requestBody: Uint8Array,
@@ -115,7 +117,8 @@ export function requestIsQuestionBatch(
   if (!body) return false
   for (const [member, value] of Object.entries(body)) {
     if (QUESTION_REQUEST_MEMBERS.has(member)) continue
-    // A thinking setting only as discovery sends one: the questions' declaration is the seller's own (`QUESTIONS_CHECK`).
+    // A thinking setting only as discovery sends one, in the request's own API: the questions' declaration is the
+    // seller's own (`QUESTIONS_CHECK`).
     if (!isDiscoveryMember(member, value)) return false
   }
   if (body['temperature'] !== undefined && body['temperature'] !== expected.temperature) return false

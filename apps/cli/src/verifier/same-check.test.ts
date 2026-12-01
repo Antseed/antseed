@@ -7,6 +7,7 @@ import test from 'node:test'
 import type { AuditCheckId } from './audit-checks.js'
 import { Wallet, keccak256 } from 'ethers'
 import { canonicalHashBytes32, canonicalJsonStringify } from '@antseed/fingerprints'
+import { transformRequest } from '@antseed/api-adapter'
 import { bytesToHex, decodeHttpRequest, encodeHttpRequest, encodeResponseAuthSigningPayload, signData } from '@antseed/node'
 import { VERIFIER_VERDICT, serviceHash, type ModelAuditedEvent, type ServiceAuditedEvent, type VerifierVerdict } from '@antseed/node/payments'
 import { flaggingChecks, passedChecks } from './audit-checks.js'
@@ -439,6 +440,60 @@ test('first evidence that is not published, altered, about another seller or not
     assert.match(reason, /gateway timeout/)
     assert.doesNotMatch(reason, /secret-token/)
     assert.ok(reason.length < 450)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('a waiting DIFF on a seller that offers the model only over Anthropic Messages is confirmed: its signed questions carry the table\'s level in Messages\' own field', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-same-check-'))
+  try {
+    const { audit, files } = await firstAuditor(directory)
+    const index = JSON.parse(files.get('publication.json')!) as { evidencePath: string }
+    const evidence = JSON.parse(files.get(index.evidencePath)!) as { results: Array<{ agentId: string; audit: { evidencePath: string; evidenceHash: string } }> }
+    const sellerPath = [...index.evidencePath.split('/').slice(0, -1), evidence.results.find((result) => result.agentId === '2')!.audit.evidencePath]
+      .join('/').split('/').reduce<string[]>((parts, part) => (part === '..' ? parts.slice(0, -1) : part === '.' || part === '' ? parts : [...parts, part]), []).join('/')
+    type SignedAuth = StoredSignedAnswer & { record: NonNullable<StoredSignedAnswer['record']> }
+    /**
+     * The first auditor's evidence for agent 2 under the thinking table at `strategy`, each batch asked with `effort` in
+     * Chat Completions' field and signed by the seller as the buyer proxy's adapter translated it for a Messages seller.
+     */
+    const decideMessages = async (strategy: string, effort: string): Promise<string> => {
+      const file = JSON.parse(files.get(sellerPath)!) as { sellerThinking?: unknown; exchanges: Array<{ responseAuth: SignedAuth & { status: string } }> }
+      file.sellerThinking = { method: 'kbf-reference-code-2026-09-30', rule: 'audit-thinking-table-v1', strategy, maxTokens: 800, attempts: [] }
+      for (const { responseAuth: auth } of file.exchanges) {
+        if (auth.status !== 'verified' || !auth.signedPreimages) continue
+        const sent = decodeHttpRequest(Buffer.from(auth.signedPreimages.requestBase64, 'base64'))
+        const asked = JSON.parse(new TextDecoder().decode(sent.body)) as Record<string, unknown>
+        const translated = transformRequest({ ...sent, body: new TextEncoder().encode(JSON.stringify({ ...asked, reasoning_effort: effort })) }, { from: 'openai-chat-completions', to: 'anthropic-messages' })
+        assert.ok(translated, 'the adapter translates the question request for a Messages seller')
+        const signed = encodeHttpRequest({ ...translated.request, requestId: sent.requestId })
+        auth.signedPreimages.requestBase64 = Buffer.from(signed).toString('base64')
+        auth.signedPreimages.requestHash = keccak256(signed)
+        auth.record.requestHash = keccak256(signed)
+        const { signature: _signature, receivedAt: _receivedAt, verified: _verified, verificationError: _verificationError, ...unsigned } = auth.record
+        auth.record.signature = bytesToHex(signData(sellers[1]!, encodeResponseAuthSigningPayload(unsigned)))
+        auth.signedPreimages.responseAuthSigningBase64 = Buffer.from(encodeResponseAuthSigningPayload(unsigned)).toString('base64')
+      }
+      const published = structuredClone(evidence)
+      published.results.find((result) => result.agentId === '2')!.audit.evidenceHash = canonicalHashBytes32(file)
+      const publishedFiles = new Map(files)
+      publishedFiles.set(sellerPath, canonicalJsonStringify(file))
+      publishedFiles.set(index.evidencePath, canonicalJsonStringify(published))
+      const [decision] = await sameCheckFilter({ events: [report(2n, VERIFIER_VERDICT.DIFF)], auditor: second.address, reader: reader(publishedFiles, canonicalHashBytes32(published)) })(
+        audit.modelHash, [candidate(2n, VERIFIER_VERDICT.DIFF, ['tokens'])],
+      )
+      return decision?.kind === 'hold' ? decision.reason : decision?.kind ?? 'none'
+    }
+    // `low` is written as `output_config.effort: "low"`, and `minimal`, for which Messages has no word, as `"low"` too.
+    assert.equal(await decideMessages('chat-reasoning-effort-low', 'low'), 'send')
+    assert.equal(await decideMessages('chat-reasoning-effort-minimal', 'minimal'), 'send')
+    // `none` is Messages' thinking switch, which a question batch could always carry.
+    assert.equal(await decideMessages('chat-reasoning-effort-none', 'none'), 'send')
+    // Still only the seller's own level: a batch signed at another level is not the audit's.
+    assert.match(await decideMessages('chat-reasoning-effort-none', 'low'), /the questions: a batch's signed request does not carry the seller's thinking setting/)
+    assert.match(await decideMessages('chat-reasoning-effort-low', 'none'), /the questions: a batch's signed request does not carry the seller's thinking setting/)
+    assert.match(await decideMessages('chat-reasoning-effort-low', 'high'), /the questions: a batch's signed request is not the audit's request for the questions the batch names/)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

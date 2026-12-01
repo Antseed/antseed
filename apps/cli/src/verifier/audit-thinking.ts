@@ -1,3 +1,4 @@
+import { anthropicReasoningEffortFields } from '@antseed/api-adapter'
 import {
   CHAT_THINKING_STRATEGIES,
   THINKING_LEVELS,
@@ -267,6 +268,18 @@ export function asSuppression(setting: ThinkingSetting): KbfThinkingSuppression 
 /** The request members a thinking setting can set: what a recheck looks at (`KBF_THINKING_SUPPRESSION_FIELDS`). */
 export const THINKING_MEMBERS: readonly string[] = KBF_THINKING_SUPPRESSION_FIELDS
 
+/**
+ * The members a signed request may carry a thinking setting in: the setting's own, and the fields the buyer proxy
+ * translates a level into for a seller that offers the model only over Anthropic Messages
+ * (`anthropicReasoningEffortFields`: `output_config: {effort}`, with `minimal` as Messages' lowest `low`, and `none` as
+ * `thinking: {type: "disabled"}`). Read from the adapter itself, so a recheck accepts exactly what it writes, and holds
+ * each of these members to the setting.
+ */
+const SIGNED_THINKING_MEMBERS: readonly string[] = [...new Set([
+  ...THINKING_MEMBERS,
+  ...THINKING_LEVELS.flatMap((level) => Object.keys(anthropicReasoningEffortFields(level))),
+])]
+
 /** Every strategy a seller's discovery may keep: the order, the reference's nearest equivalents, and `bare-expanded`. */
 const DISCOVERY_STRATEGIES: readonly ThinkingDiscoveryStrategy[] = [
   ...THINKING_DISCOVERY_STRATEGIES,
@@ -277,13 +290,19 @@ const DISCOVERY_STRATEGIES: readonly ThinkingDiscoveryStrategy[] = [
   'bare-expanded',
 ]
 
-/** The settings discovery may choose, by member and value, and its prefills: what a question batch may carry. */
+/**
+ * The settings discovery may choose, by member and value, and its prefills: what a question batch may carry. A level is
+ * also known in the fields Messages writes it in (`anthropicReasoningEffortFields`), as the buyer proxy translates it.
+ */
 const DISCOVERY_SETTINGS = DISCOVERY_STRATEGIES.map((strategy) => thinkingStrategyRequest(strategy))
 const KNOWN_MEMBERS: ReadonlyMap<string, ReadonlySet<string>> = (() => {
   const byMember = new Map<string, Set<string>>()
   for (const setting of DISCOVERY_SETTINGS) {
-    for (const [member, value] of Object.entries(setting.overrides)) {
-      byMember.set(member, (byMember.get(member) ?? new Set()).add(canonicalJsonStringify(value)))
+    const level = settingLevel({ source: 'discovery', strategy: null, ...setting })
+    for (const overrides of [setting.overrides, ...(level !== null ? [anthropicReasoningEffortFields(level)] : [])]) {
+      for (const [member, value] of Object.entries(overrides)) {
+        byMember.set(member, (byMember.get(member) ?? new Set()).add(canonicalJsonStringify(value)))
+      }
     }
   }
   return byMember
@@ -343,25 +362,23 @@ function turnText(turn: unknown): string | null {
 }
 
 /**
- * Whether a request carries exactly this setting: each thinking member it sets with its value, no other thinking member,
- * and its prefill as the last turn (and no prefill when it has none). Reads a parsed body.
+ * Whether a request carries exactly this setting: each thinking member it sets with its value, no other thinking member
+ * (Messages' `output_config` included), and its prefill as the last turn (and no prefill when it has none). Reads a
+ * parsed body.
  */
 export function requestCarries(body: unknown, setting: ThinkingSetting): boolean {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return false
   const request = body as Record<string, unknown>
   const level = settingLevel(setting)
   if (level !== null) {
-    // A level is carried in whichever field the request's API has for it: Chat Completions' `reasoning_effort`, or
-    // `reasoning: {effort}` (OpenRouter, and OpenAI Responses, to which the buyer proxy translates it), and no other
-    // thinking member.
-    const set = THINKING_MEMBERS.filter((member) => request[member] !== undefined)
-    if (set.length !== 1) return false
-    const asked = set[0] === 'reasoning_effort' ? request['reasoning_effort']
-      : set[0] === 'reasoning' && canonicalJsonStringify(request['reasoning']) === canonicalJsonStringify({ effort: level }) ? level
-        : undefined
-    if (asked !== level) return false
+    // A level is carried in whichever field the request's API has for it, and no other thinking member: Chat
+    // Completions' `reasoning_effort`; `reasoning: {effort}` (OpenRouter, and OpenAI Responses, to which the buyer proxy
+    // translates it); or Anthropic Messages' own, as the buyer proxy translates it (`anthropicReasoningEffortFields`).
+    const carried = canonicalJsonStringify(Object.fromEntries(SIGNED_THINKING_MEMBERS.filter((member) => request[member] !== undefined).map((member) => [member, request[member]])))
+    const forms = [{ reasoning_effort: level }, { reasoning: { effort: level } }, anthropicReasoningEffortFields(level)]
+    if (!forms.some((form) => canonicalJsonStringify(form) === carried)) return false
   } else {
-    const members = new Set([...THINKING_MEMBERS, ...Object.keys(setting.overrides)])
+    const members = new Set([...SIGNED_THINKING_MEMBERS, ...Object.keys(setting.overrides)])
     for (const member of members) {
       const expected = setting.overrides[member]
       const actual = request[member]

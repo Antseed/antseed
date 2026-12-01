@@ -111,6 +111,41 @@ test('a request carries a setting only with exactly its fields and its prefill',
   assert.throws(() => assertRequestCarries('not json', none, 'a request'), /does not carry/)
 })
 
+test('a level is carried in Anthropic Messages\' own field exactly as the buyer proxy writes it for a Messages seller, and in no other way', () => {
+  const low = strategySetting('chat-reasoning-effort-low')
+  const minimal = strategySetting('chat-reasoning-effort-minimal')
+  const none = strategySetting('chat-reasoning-effort-none')
+  const messages = { model: 'm', system: 's', messages: [{ role: 'user', content: [{ type: 'text', text: 'q' }] }], max_tokens: 9, temperature: 0 }
+  // `low`, `minimal` (for which Messages has no word: its lowest, `low`), the OpenRouter field's levels too, and `none`
+  // as the thinking switch.
+  assert.equal(requestCarries({ ...messages, output_config: { effort: 'low' } }, low), true)
+  assert.equal(requestCarries({ ...messages, output_config: { effort: 'low' } }, minimal), true)
+  assert.equal(requestCarries({ ...messages, output_config: { effort: 'low' } }, strategySetting('reasoning-effort-minimal')), true)
+  assert.equal(requestCarries({ ...messages, thinking: { type: 'disabled' } }, none), true)
+  assert.equal(requestCarries({ ...messages, thinking: { type: 'disabled' } }, strategySetting('reasoning-effort-none')), true)
+  assert.doesNotThrow(() => assertRequestCarries(bytes({ ...messages, output_config: { effort: 'low' } }), low, 'a request'))
+  // Another level, a word the adapter never writes, other output settings, or two thinking fields at once.
+  const refused: Array<[string, Record<string, unknown>, ThinkingSetting]> = [
+    ['low for none', { ...messages, output_config: { effort: 'low' } }, none],
+    ['the thinking switch for low', { ...messages, thinking: { type: 'disabled' } }, low],
+    ['another effort', { ...messages, output_config: { effort: 'medium' } }, low],
+    ['minimal, which Messages has no word for', { ...messages, output_config: { effort: 'minimal' } }, minimal],
+    ['none as an effort', { ...messages, output_config: { effort: 'none' } }, none],
+    ['a response format beside the effort', { ...messages, output_config: { effort: 'low', format: { type: 'json_schema' } } }, low],
+    ['output_config and reasoning_effort', { ...messages, output_config: { effort: 'low' }, reasoning_effort: 'low' }, low],
+    ['output_config and reasoning', { ...messages, output_config: { effort: 'low' }, reasoning: { effort: 'low' } }, low],
+    ['output_config and the thinking switch', { ...messages, output_config: { effort: 'low' }, thinking: { type: 'disabled' } }, none],
+    ['an effort where the setting is none at all', { ...messages, output_config: { effort: 'low' } }, NO_THINKING_SETTING],
+    ['an effort beside a prefill setting', { ...messages, output_config: { effort: 'low' }, messages: [...messages.messages, { role: 'assistant', content: '<think></think>' }] }, strategySetting('prefill')],
+  ]
+  for (const [what, body, setting] of refused) assert.equal(requestCarries(body, setting), false, what)
+  // A question batch may carry what discovery's levels become in Messages, and nothing else in that field.
+  assert.equal(isDiscoveryMember('output_config', { effort: 'low' }), true)
+  assert.equal(isDiscoveryMember('output_config', { effort: 'minimal' }), false)
+  assert.equal(isDiscoveryMember('output_config', { effort: 'medium' }), false)
+  assert.equal(isDiscoveryMember('output_config', { effort: 'low', format: { type: 'json_schema' } }), false)
+})
+
 test('a stored setting is one its side may name, and nothing else', () => {
   const all = { discovery: true, bank: true, none: true, fixed: FIXED }
   for (const strategy of THINKING_DISCOVERY_STRATEGIES) assert.equal(isAllowedSetting(strategySetting(strategy), all), true, strategy)
