@@ -78,7 +78,7 @@ export type AttemptFailureReason = FailureReason | 'empty_answer'
 
 /** What `_dispatchToPeer` returned for one attempt (the proxy's own result type, structurally). */
 export type AttemptResultInput =
-  | { done: true; emptyAnswer?: boolean; interrupted?: 'seller' | 'buyer' | 'cancelled' }
+  | { done: true; emptyAnswer?: boolean; interrupted?: 'seller' | 'buyer' | 'cancelled'; clientAnswer?: 'empty' | 'unfinished' }
   | { done: false; statusCode: number; responseBody: Buffer; errorMessage: string | null; emptyAnswer?: boolean; timedOut?: boolean }
 
 type AttemptRecord = {
@@ -88,7 +88,8 @@ type AttemptRecord = {
   endedAtMs: number | null
   firstByteAtMs: number | null
   streamed: boolean
-  result: { outcome: RequestOutcome; failureReason: AttemptFailureReason; httpStatus?: number; emptyAnswer: boolean } | null
+  /** `unfinished`: a streamed answer that ended without its protocol's end signal (not sent; it only keeps the seller from counting as the one that answered). */
+  result: { outcome: RequestOutcome; failureReason: AttemptFailureReason; httpStatus?: number; emptyAnswer: boolean; unfinished?: boolean } | null
 }
 
 /**
@@ -230,7 +231,9 @@ export class RequestTrace {
     let outcome: RequestOutcome = 'failed'
     let failureReason: AttemptFailureReason = 'none'
     let httpStatus: number | undefined
-    const emptyAnswer = result.emptyAnswer === true
+    // An answer the client got empty is empty, whatever made it so.
+    const emptyAnswer = result.emptyAnswer === true || (result.done && result.clientAnswer === 'empty')
+    const unfinished = result.done && result.clientAnswer === 'unfinished'
     if (result.done) {
       // A video download marks the trace itself instead of returning this.
       const interrupted = result.interrupted ?? this.interrupted
@@ -257,7 +260,7 @@ export class RequestTrace {
       failureReason = classifyFailureReason(signal, failureText, context)
       httpStatus = failureHttpStatus(signal, failureText)
     }
-    this._closeOpenAttempt(atMs, { outcome, failureReason, ...(httpStatus !== undefined ? { httpStatus } : {}), emptyAnswer })
+    this._closeOpenAttempt(atMs, { outcome, failureReason, ...(httpStatus !== undefined ? { httpStatus } : {}), emptyAnswer, ...(unfinished ? { unfinished } : {}) })
   }
 
   /** Ends the running attempt; with no result given, it failed in a way the proxy did not report. */
@@ -290,8 +293,8 @@ export class RequestTrace {
   /** Why this turn's seller differs from the previous one; null when it does not. */
   private _sellerChoice(outcome: RequestOutcome): { choice: SellerChoice; reason: SwitchReason | null } {
     if (this.conversationKey === null) return { choice: 'no_conversation', reason: null }
-    // An empty answer is no answer: there is no seller to have kept or switched to.
-    if (outcome !== 'success' || this.lastSeller === null || !this.lastAttemptWasNonEmptySuccess) return { choice: 'no_answer', reason: null }
+    // An empty or unfinished answer is no answer: there is no seller to have kept or switched to.
+    if (this.answeringSeller(outcome) === null) return { choice: 'no_answer', reason: null }
     // A conversation older than this buyer: the seller of its last turn is not known.
     if (this.previousSeller === null) return { choice: this.turn === null ? 'unknown_previous' : 'first_turn', reason: null }
     if (this.previousSeller === this.lastSeller) return { choice: 'kept_previous', reason: null }
@@ -299,10 +302,11 @@ export class RequestTrace {
     return { choice: 'switched', reason }
   }
 
-  /** The last attempt succeeded with an answer that was not empty. Whether the request as a whole succeeded is its outcome's to say. */
-  get lastAttemptWasNonEmptySuccess(): boolean {
+  /** The seller that answered the request: it and its last attempt succeeded, with an answer neither empty nor unfinished. Null otherwise. */
+  answeringSeller(outcome: RequestOutcome): string | null {
     const result = this.attemptLog.at(-1)?.result
-    return result?.outcome === 'success' && !result.emptyAnswer
+    const answered = outcome === 'success' && result?.outcome === 'success' && !result.emptyAnswer && !result.unfinished
+    return answered ? this.lastSeller : null
   }
 
   /** The attempts so far, in order (read-only copies). */
@@ -338,7 +342,7 @@ export class RequestTrace {
   }
 
   /** Once per request; later calls return null. */
-  finish(statusCode: number, clientAborted: boolean, nowMs: number): Record<string, unknown> | null {
+  finish(statusCode: number, clientAborted: boolean, nowMs: number): (Record<string, unknown> & { outcome: RequestOutcome }) | null {
     if (this.finished) return null
     this.finished = true
     // The client hung up before the answer finished: cancelled, whether or
@@ -578,8 +582,8 @@ export type BuyerTelemetryOptions = {
 
 /** The buyer's telemetry. Every method is safe to call when telemetry is off. */
 /** What telemetry remembers of recent requests. It starts over when consent changes: what happened while telemetry was off was not counted. */
-function createRequestMemory(): { conversations: ConversationMemory; retries: RetryMemory } {
-  return { conversations: new ConversationMemory(), retries: new RetryMemory() }
+function createRequestMemory(): { epoch: symbol; conversations: ConversationMemory; retries: RetryMemory } {
+  return { epoch: Symbol('consent period'), conversations: new ConversationMemory(), retries: new RetryMemory() }
 }
 
 export class BuyerTelemetry {
@@ -667,21 +671,21 @@ export class BuyerTelemetry {
     if (!this._enabled) return null
     const trace = new RequestTrace(this._now(), peersKnown)
     traces.set(res, trace)
-    const memory = this._requestMemory
+    const epoch = this._requestMemory.epoch
     let clientAborted = false
     res.once('close', () => {
       // A request that ends after a consent change belongs to a period whose
       // counts the change set aside: it is neither sent nor counted.
-      if (memory !== this._requestMemory) return
+      const memory = this._requestMemory
+      if (memory.epoch !== epoch) return
       // Telemetry never throws into the proxy, whatever the trace holds.
       try {
         if (!res.writableFinished) clientAborted = true
         const props = trace.finish(res.statusCode, clientAborted, this._now())
         if (!props) return
-        if (props['outcome'] === 'success' && trace.lastAttemptWasNonEmptySuccess && trace.conversationKey && trace.lastSeller) {
-          memory.conversations.answered(trace.conversationKey, trace.lastSeller)
-        }
-        if (trace.requestFingerprint) memory.retries.finished(trace.requestFingerprint, props['outcome'] === 'success', this._now())
+        const answeringSeller = trace.answeringSeller(props.outcome)
+        if (answeringSeller && trace.conversationKey) memory.conversations.answered(trace.conversationKey, answeringSeller)
+        if (trace.requestFingerprint) memory.retries.finished(trace.requestFingerprint, props.outcome === 'success', this._now())
         if (this._enabled) {
           for (const attempt of attemptEventProperties(trace)) this._client.capture('buyer_seller_attempt', attempt)
         }

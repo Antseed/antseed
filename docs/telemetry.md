@@ -330,7 +330,9 @@ Every event, from every product, includes this envelope:
     attempt alone, plus `empty_answer` (the seller answered with no text or
     tool call and another seller was asked). `none` on success.
   - `http_status`: this attempt's status (100–599) when it failed with one.
-  - `empty_answer`: the answer had no text or tool call, or no body at all.
+  - `empty_answer`: the answer the client got had no text or tool call: none
+    in it, no body or stream event at all, or nothing left once translated to
+    the client's protocol.
   - `streamed`, `duration_ms` (this attempt, from sending it until it
     ended) and `seller_ttft_ms` (this seller's time to first byte, omitted
     when it sent no answer).
@@ -343,9 +345,10 @@ only (at most 5,000 conversations, the least recent dropped first), so the
 counts start over when the buyer restarts, and when telemetry is turned off or
 on: turns it did not see are never counted, and a request still running across
 that change is not reported. The seller a turn is compared with is the one
-whose whole answer the client last got in that conversation, whether or not
-telemetry was on then; an answer that failed, was empty, was cut off or never
-fully reached the client does not count.
+whose whole answer the buyer last finished writing to the client in that
+conversation, whether or not telemetry was on then. An answer that failed, was
+empty, was cut off, ended without its protocol's end signal, or that the buyer
+never finished writing does not count, and its own turn reports `no_answer`.
 
 A gateway's buyer sends the same events, never with a key, member, workspace
 or end-user id, name or label.

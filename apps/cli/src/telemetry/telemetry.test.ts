@@ -586,6 +586,68 @@ test('a traced request that ends after telemetry was turned off and on again is 
   assert.deepEqual(events.filter((event) => event.event === 'buyer_request_finished' || event.event === 'buyer_seller_attempt'), [])
 })
 
+/** A seller that streams `body` as its whole answer, with `headers`. */
+function streamingSeller(proxy: BuyerProxy, body: string, headers: Record<string, string> = { 'content-type': 'text/event-stream' }): void {
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, sent: { requestId: string }, callbacks: RequestStreamCallbacks) => {
+    const start = { requestId: sent.requestId, statusCode: 200, headers, body: new Uint8Array() }
+    callbacks.onResponseStart!(start, { streaming: true })
+    await callbacks.onResponseChunk!({ requestId: sent.requestId, data: Buffer.from(body), done: true })
+    return { ...start, body: Buffer.from(body) }
+  }
+}
+
+/** Seller A answers, pinned seller B streams `stream` (on `path`), then A answers again: B's turn and the next. */
+async function streamedTurnBetweenAnswers(t: TestContext, stream: string, path = '/v1/chat/completions') {
+  const A = 'a'.repeat(40)
+  const B = 'b'.repeat(40)
+  const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, { [A]: 200, [B]: 200 })
+  streamingSeller(proxy, stream)
+  const session = { 'x-claude-code-session-id': '2e7c9a14-5b38-4f60-9d21-c4a8b0e6f357' }
+  const turn = pinnedTurns(proxy, session)
+  await turn(A, 'first')
+  const streamed = request({ model: 'gpt-5', stream: true, max_tokens: 100, messages: [{ role: 'user', content: 'second' }] }, { ...session, 'x-antseed-pin-peer': B })
+  ;(streamed as unknown as Record<string, unknown>)['url'] = path
+  await send(proxy, streamed, new FakeResponse('flushed'))
+  await turn(A, 'third')
+  await telemetry.close()
+  const finished = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
+  const bAttempt = events.filter((event) => event.event === 'buyer_seller_attempt' && event.properties['seller_id'] === B).at(-1)!.properties
+  return { streamedTurn: finished[1]!, next: finished[2]!, bAttempt }
+}
+
+const chatEvent = (delta: object, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ delta, finish_reason: finish }] })}\n\n`
+
+test('a stream with nothing but its terminator is no answer', async (t) => {
+  const { streamedTurn, next, bAttempt } = await streamedTurnBetweenAnswers(t, 'data: [DONE]\n\n')
+  assert.equal(bAttempt['empty_answer'], true)
+  assert.equal(streamedTurn['seller_choice'], 'no_answer')
+  assert.equal(next['seller_choice'], 'kept_previous')
+})
+
+test('a stream that stops after some text, with no end signal, is no answer', async (t) => {
+  const { streamedTurn, next, bAttempt } = await streamedTurnBetweenAnswers(t, chatEvent({ content: 'The first half of' }))
+  assert.equal(bAttempt['empty_answer'], false, 'it had text: not empty, only unfinished')
+  assert.equal(streamedTurn['seller_choice'], 'no_answer')
+  assert.equal(next['seller_choice'], 'kept_previous')
+})
+
+test('a refusal the protocol adapter leaves out is no answer for the client that asked', async (t) => {
+  // An Anthropic client, an OpenAI chat seller: the adapter carries text, not a refusal delta.
+  const refusal = chatEvent({ refusal: 'I cannot help with that.' }) + chatEvent({}, 'stop') + 'data: [DONE]\n\n'
+  const { streamedTurn, next, bAttempt } = await streamedTurnBetweenAnswers(t, refusal, '/v1/messages')
+  assert.equal(bAttempt['empty_answer'], true)
+  assert.equal(streamedTurn['seller_choice'], 'no_answer')
+  assert.equal(next['seller_choice'], 'kept_previous')
+})
+
+test('a whole streamed answer is the one before the next turn', async (t) => {
+  const answer = chatEvent({ content: 'Here it is.' }) + chatEvent({}, 'stop') + 'data: [DONE]\n\n'
+  const { streamedTurn, next, bAttempt } = await streamedTurnBetweenAnswers(t, answer)
+  assert.equal(bAttempt['empty_answer'], false)
+  assert.equal(streamedTurn['seller_choice'], 'switched')
+  assert.equal(next['seller_choice'], 'switched', 'A answers after B did')
+})
+
 test('a first turn with a prefilled answer is still a first turn', async (t) => {
   const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200, OK_BODY)
   const headers = { 'x-claude-code-session-id': '9c41e2d7-5b80-4f13-a6e2-0d7b3f9a8c54' }

@@ -221,7 +221,7 @@ export class ConversationStore {
     return record
   }
 
-  /** Remembers the route whose whole answer the client got last. No-ops for unknown ids. */
+  /** Remembers the route whose whole answer the buyer last finished writing to the client. No-ops for unknown ids. */
   recordAnswer(id: string, route: string): void {
     if (this._byId.has(id)) this._answeredBy.set(id, route)
   }

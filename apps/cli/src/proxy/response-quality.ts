@@ -9,6 +9,9 @@
 
 type Json = Record<string, unknown>
 
+/** Bodies longer than this are not read: they count as answers. */
+export const MAX_INSPECTED_ANSWER_BYTES = 4 * 1024 * 1024
+
 function asObject(value: unknown): Json | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Json : null
 }
@@ -111,13 +114,63 @@ class AnswerContent {
   }
 }
 
+/** True for an event that ends its protocol's stream: a finish or stop reason, Anthropic's `message_stop`, or the Responses API's last event. */
+function endsStream(event: Json): boolean {
+  if (Array.isArray(event['choices'])) {
+    return event['choices'].some((choice) => typeof asObject(choice)?.['finish_reason'] === 'string')
+  }
+  const type = event['type']
+  if (type === 'message_stop') return true
+  if (type === 'message_delta') return typeof asObject(event['delta'])?.['stop_reason'] === 'string'
+  return type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed'
+}
+
+/**
+ * What a client got from an SSE stream, to tell a whole answer from one that is
+ * not. For answer attribution only, never for routing or seller health:
+ * `empty` (recognised, with no text, refusal or tool call), `no_events` (no
+ * event with a JSON payload at all), `unfinished` (content, but the stream
+ * ended without its protocol's end signal, `[DONE]` included) or `answered`.
+ * A stream too long to read, or in a format this does not recognise, counts
+ * as `answered`.
+ */
+export function streamAnswerState(contentType: string | undefined, body: Uint8Array): 'answered' | 'empty' | 'no_events' | 'unfinished' {
+  if (body.length > MAX_INSPECTED_ANSWER_BYTES || !(contentType ?? '').toLowerCase().includes('text/event-stream')) return 'answered'
+  const content = new AnswerContent()
+  let events = 0
+  let ended = false
+  for (const line of Buffer.from(body).toString('utf8').split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('data:')) continue
+    const payload = trimmed.slice(5).trim()
+    if (payload === '[DONE]') ended = true
+    if (!payload || payload === '[DONE]') continue
+    try {
+      const event = asObject(JSON.parse(payload))
+      if (!event) continue
+      events += 1
+      // An Anthropic stream opens with its (empty) message, so even one that never
+      // sends a content block is recognised as an answer that had none.
+      const opened = event['type'] === 'message_start' ? asObject(event['message']) : null
+      content.feed(opened ?? event)
+      if (endsStream(event)) ended = true
+    } catch {
+      // A partial or non-JSON event: judge on the rest.
+    }
+  }
+  if (events === 0) return 'no_events'
+  if (!content.recognised || content.truncated) return 'answered'
+  if (!content.answered) return 'empty'
+  return ended ? 'answered' : 'unfinished'
+}
+
 /**
  * True when a 2xx inference response carried no text, no refusal and no tool call. A
  * response cut off at the output cap is not judged: the request's own
  * max_tokens may have caused it.
  */
 export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array): boolean {
-  if (body.length > 4 * 1024 * 1024) return false
+  if (body.length > MAX_INSPECTED_ANSWER_BYTES) return false
   const content = new AnswerContent()
   const text = Buffer.from(body).toString('utf8')
   if ((contentType ?? '').toLowerCase().includes('text/event-stream')) {
