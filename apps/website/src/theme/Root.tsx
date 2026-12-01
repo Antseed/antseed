@@ -99,10 +99,11 @@ function useClickTracking() {
       };
 
       if (isDownloadUrl(absolute)) {
-        // On phones (including "Desktop site" mode) Antseed Desktop CTAs keep their
-        // download href but reroute to /get-started on tap
+        // A CTA that still holds a download href (the first render, or a plain
+        // download link) reroutes phones to /get-started on tap
         // (useMobileGetStarted, which runs after this capture listener) —
         // count those as funnel entries, not download conversions. A `direct` button downloads in a narrow desktop window too.
+        // Once a CTA links to /get-started itself, isGetStartedUrl below counts it.
         if (shouldRouteToGetStarted(anchor.hasAttribute(DIRECT_DOWNLOAD_ATTR))) {
           track('get_started', common);
           return;

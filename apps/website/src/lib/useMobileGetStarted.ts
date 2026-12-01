@@ -1,6 +1,7 @@
 import {useEffect, useState} from 'react';
 import {useHistory} from '@docusaurus/router';
 import {GET_STARTED} from './getStarted';
+import {observeMediaQuery} from './useMediaQuery';
 import {isMobileDevice} from './mobileDevice';
 
 /* Narrow screens get the /get-started flow. */
@@ -33,12 +34,8 @@ export function useMobileGetStarted(direct = false): (e: {preventDefault: () => 
 /** shouldRouteToGetStarted, kept current as the window crosses the narrow-screen width; null until mounted. */
 export function useRoutesToGetStarted(direct = false): boolean | null {
   const [routes, setRoutes] = useState<boolean | null>(null);
-  useEffect(() => {
-    const narrow = window.matchMedia(MOBILE_GET_STARTED_QUERY);
-    const update = () => setRoutes(shouldRouteToGetStarted(direct));
-    update();
-    narrow.addEventListener('change', update);
-    return () => narrow.removeEventListener('change', update);
-  }, [direct]);
+  useEffect(() => observeMediaQuery(MOBILE_GET_STARTED_QUERY, () => {
+    setRoutes(shouldRouteToGetStarted(direct));
+  }), [direct]);
   return routes;
 }

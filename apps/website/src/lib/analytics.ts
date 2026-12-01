@@ -12,6 +12,7 @@
  */
 
 import {DOWNLOAD_BASE_URL} from './useLatestDesktopDownload';
+import {GET_STARTED} from './getStarted';
 
 type DataLayerEvent = Record<string, unknown> & {event: string};
 
@@ -123,7 +124,7 @@ export function isGetStartedUrl(href: string): boolean {
   try {
     const url = new URL(href);
     if (typeof window !== 'undefined' && url.hostname !== window.location.hostname) return false;
-    return /^\/get-started\/?$/.test(url.pathname);
+    return url.pathname === GET_STARTED.href || url.pathname === GET_STARTED.href.slice(0, -1);
   } catch {
     return false;
   }
