@@ -132,8 +132,3 @@ it('adds no line in the main chat, which keeps its walking ant', () => {
   expect(markup).not.toContain(`class="${chatViewStyles.chatCoveredWorkLine}"`);
   expect(markup).toContain(`class="${walkingAntStyles.container}"`);
 });
-
-it('keeps the walking ant in the main chat', () => {
-  const markup = renderToStaticMarkup(<ChatView />);
-  expect(markup).toContain(`class="${walkingAntStyles.container}"`);
-});

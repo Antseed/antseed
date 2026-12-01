@@ -630,7 +630,8 @@ export function initChatModule({
 
   function syncActiveConversationSendingState(): void {
     const activeConvId = uiState.chatActiveConversation;
-    const conversationSending = isConversationSending(activeConvId);
+    const turn = activeConvId ? turnsByConversation.get(activeConvId) : undefined;
+    const conversationSending = turn !== undefined;
     // A first message on the new-chat screen, still waiting for a model or
     // its chat, keeps its Sending and Stop while other chats finish.
     const draftSending = !activeConvId && shownDraft !== 0 && !stoppedDrafts.has(shownDraft);
@@ -638,7 +639,6 @@ export function initChatModule({
     uiState.chatSendingConversationIds = turnsByConversation.size === 0 ? [] : Array.from(turnsByConversation.keys());
     uiState.chatSending = sending;
     uiState.chatSendingConversationId = conversationSending ? activeConvId : null;
-    const turn = conversationSending ? turnsByConversation.get(activeConvId!) : undefined;
     uiState.chatThinkingStartedAt = turn?.startedAt ?? null;
     uiState.chatProviderWaitStartedAt = turn?.providerWaitStartedAt ?? null;
     uiState.chatInputDisabled = sending;
@@ -661,6 +661,19 @@ export function initChatModule({
     }
     syncActiveConversationSendingState();
     notifyUiStateChangedSync();
+  }
+
+  /**
+   * Ends a turn's wait on its provider at the turn's first output: words,
+   * reasoning or a tool call. Clears the open chat's copy too, and says whether
+   * a wait ended so the caller can notify.
+   */
+  function endProviderWait(convId: string): boolean {
+    const turn = turnsByConversation.get(convId);
+    if (!turn || turn.providerWaitStartedAt === null) return false;
+    turn.providerWaitStartedAt = null;
+    if (convId === uiState.chatActiveConversation) uiState.chatProviderWaitStartedAt = null;
+    return true;
   }
 
   /** Sending flag for the new-chat screen, before a conversation exists. */
@@ -1969,19 +1982,16 @@ export function initChatModule({
     bridge.onChatAiStreamBlockStart?.((data) => {
       if (isStaleReplyEvent(data)) return;
       if (!hasConversationStreamingMessage(data.conversationId)) return;
-      const turn = turnsByConversation.get(data.conversationId);
-      if (turn && turn.providerWaitStartedAt !== null) {
-        turn.providerWaitStartedAt = null;
-        if (data.conversationId === uiState.chatActiveConversation) {
-          uiState.chatProviderWaitStartedAt = null;
-          notifyUiStateChanged();
+      // A text or reasoning block opens empty, so its wait ends at its first words (see the delta).
+      const endedProviderWait = data.blockType === 'tool_use' && endProviderWait(data.conversationId);
+      if (data.conversationId === uiState.chatActiveConversation) {
+        const wasWaitingForStream = uiState.chatWaitingForStream;
+        if (wasWaitingForStream) {
+          uiState.chatWaitingForStream = false;
+          uiState.chatThinkingPhase = null;
+          clearThinkingPhaseExpiry();
         }
-      }
-      if (data.conversationId === uiState.chatActiveConversation && uiState.chatWaitingForStream) {
-        uiState.chatWaitingForStream = false;
-        uiState.chatThinkingPhase = null;
-        clearThinkingPhaseExpiry();
-        notifyUiStateChanged();
+        if (endedProviderWait || wasWaitingForStream) notifyUiStateChanged();
       }
       if (data.blockType === 'text') {
         updateStreamingMessage(data.conversationId, (message) => {
@@ -2021,6 +2031,9 @@ export function initChatModule({
     bridge.onChatAiStreamDelta?.((data) => {
       if (isStaleReplyEvent(data)) return;
       if (!hasConversationStreamingMessage(data.conversationId)) return;
+      if (String(data.text ?? '').trim() && endProviderWait(data.conversationId) && data.conversationId === uiState.chatActiveConversation) {
+        notifyUiStateChanged();
+      }
       if (data.blockType === 'text') {
         updateStreamingMessage(data.conversationId, (message) => {
           const blocks = message.content as ContentBlock[];
@@ -2151,8 +2164,8 @@ export function initChatModule({
 
     bridge.onChatAiStreamDone?.((data) => {
       if (isStaleStreamEvent(data)) return;
-      const shouldClearSending = isConversationSending(data.conversationId);
       const turn = turnsByConversation.get(data.conversationId);
+      const shouldClearSending = turn !== undefined;
       const startedAt = turn?.startedAt ?? 0;
       const elapsedMs = startedAt > 0 && shouldClearSending ? Date.now() - startedAt : 0;
       const finalized = materializeStreamingMessage(getConversationStreamingMessage(data.conversationId));

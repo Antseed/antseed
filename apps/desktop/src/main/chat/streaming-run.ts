@@ -7,7 +7,7 @@
  * "Add funds" notice in the renderer). The context object below is the
  * complete set of engine state this run touches.
  */
-import { isReplyCutOff, REPLY_CUT_OFF_MESSAGE, unfinishedReply } from './stream-stop.js';
+import { REPLY_CUT_OFF_MESSAGE, unfinishedReply } from './stream-stop.js';
 import { trackChatRun } from './served-peer.js';
 import { lastServingSeller } from './auto-seller.js';
 import { PendingRuns, registerActiveRun } from './pending-runs.js';
@@ -740,7 +740,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
 
           const assistantMessage = message as AssistantMessage & { meta?: AiMessageMeta };
           finalAssistantCreatedAt = assistantMessage.timestamp;
-          replyEnd.unfinished = unfinishedReply(isReplyCutOff(assistantMessage), assistantMessage.stopReason);
+          replyEnd.unfinished = unfinishedReply(assistantMessage);
           assistantMessage.meta = { ...parseAssistantMetaFromSessionEvent(message, undefined), ...routeMeta() };
           pendingAssistantMessage = mergeAssistantMessagesForUi(
             pendingAssistantMessage,

@@ -19,8 +19,9 @@ test('a counted reply, or one with nothing shown, is not flagged', () => {
 });
 
 test('a kept reply is unfinished when the connection dropped or the model reached its output limit', () => {
-  assert.equal(unfinishedReply(true, 'stop'), 'cut_off');
-  assert.equal(unfinishedReply(false, 'length'), 'length');
-  assert.equal(unfinishedReply(false, 'stop'), undefined);
-  assert.equal(unfinishedReply(false, null), undefined);
+  assert.equal(unfinishedReply(message('stop', 0)), 'cut_off');
+  assert.equal(unfinishedReply(message('length', 0)), 'length');
+  assert.equal(unfinishedReply(message('length', 12)), 'length');
+  assert.equal(unfinishedReply(message('stop', 12)), undefined);
+  assert.equal(unfinishedReply(message('stop', 0, '  ')), undefined);
 });

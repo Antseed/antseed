@@ -3,6 +3,7 @@ import { createInitialUiState } from '../../core/state';
 import type { DesktopBridge } from '../../types/bridge';
 import type { ChatAiStreamDonePayload } from '../../../shared/chat-gateway-types.js';
 import { initChatModule } from './controller';
+import { isProviderSlow, SLOW_AFTER_MS } from '../../ui/components/chat/thinking-status';
 
 type Handler = (data: never) => void;
 type SendStream = NonNullable<DesktopBridge['chatAiSendStream']>;
@@ -548,16 +549,44 @@ describe('chat controller', () => {
     emitReplyStart('conv-a', 'I will run the tests.');
     expect(uiState.chatProviderWaitStartedAt).toBeNull();
     emit('blockStart', { conversationId: 'conv-a', index: 1, blockType: 'tool_use', toolId: 'tool-1', toolName: 'bash' });
-    // The next turn waits on the provider again.
+    // The next turn waits on the provider again, until its first tool call.
     emit('start', { conversationId: 'conv-a', turn: 1 });
     expect(uiState.chatProviderWaitStartedAt).toEqual(expect.any(Number));
-    emit('blockStart', { conversationId: 'conv-a', index: 0, blockType: 'text' });
+    emit('blockStart', { conversationId: 'conv-a', index: 0, blockType: 'tool_use', toolId: 'tool-2', toolName: 'bash' });
     expect(uiState.chatProviderWaitStartedAt).toBeNull();
     emit('start', { conversationId: 'conv-a', turn: 2 });
     emit('done', { conversationId: 'conv-a', sendId });
     answer.resolve({ ok: true });
     await waitFor(() => !uiState.chatSending);
     expect(uiState.chatProviderWaitStartedAt).toBeNull();
+  });
+
+  it.each<[string, 'text' | 'thinking']>([
+    ['an empty text block', 'text'],
+    ['an empty reasoning block', 'thinking'],
+  ])('%s keeps the open chat waiting on its provider until its first words', async (_label, blockType) => {
+    const answer = deferred<{ ok: boolean }>();
+    const chatAiSendStream = vi.fn<SendStream>(() => answer.promise);
+    const { api, uiState, emit } = setup(undefined, { chatAiSendStream });
+    await api.refreshChatConversations();
+    await api.openConversation('conv-a');
+    api.sendMessage('hello');
+    await waitFor(() => chatAiSendStream.mock.calls.length === 1);
+    const sendId = chatAiSendStream.mock.calls[0]?.[5]?.sendId;
+    emit('start', { conversationId: 'conv-a', turn: 0 });
+    const waitStartedAt = uiState.chatProviderWaitStartedAt;
+    expect(waitStartedAt).toEqual(expect.any(Number));
+    // The provider opens a block, then sends only blank space for over 30 seconds.
+    emit('blockStart', { conversationId: 'conv-a', index: 0, blockType });
+    emit('delta', { conversationId: 'conv-a', index: 0, blockType, text: '\n' });
+    expect(uiState.chatProviderWaitStartedAt).toBe(waitStartedAt);
+    expect(isProviderSlow(uiState.chatProviderWaitStartedAt, (waitStartedAt ?? 0) + SLOW_AFTER_MS)).toBe(true);
+    // Its first words end the wait.
+    emit('delta', { conversationId: 'conv-a', index: 0, blockType, text: 'Checking the tests' });
+    expect(uiState.chatProviderWaitStartedAt).toBeNull();
+    emit('done', { conversationId: 'conv-a', sendId });
+    answer.resolve({ ok: true });
+    await waitFor(() => !uiState.chatSending);
   });
 
   it('counts a finished image in the open chat as a reply, and not a stopped or failed one', async () => {

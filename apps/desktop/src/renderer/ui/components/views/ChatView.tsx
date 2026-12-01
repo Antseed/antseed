@@ -59,6 +59,8 @@ const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const MAX_VIDEO_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 const MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 const NEAR_BOTTOM_PX = 40;
+/** The funding strip above the chat box leaves out in-flight info. */
+const FUNDING_STRIP_INCLUDES_INFO = false;
 const PERMISSION_MODES: Array<{
   value: ChatPermissionMode;
   label: string;
@@ -952,7 +954,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   const studioPhase = embedded && !imageRequestInProgress ? snap.chatThinkingPhase : null;
   const antStatus = formatThinkingStatus(providerSlow, studioPhase);
   // This device's wallet doesn't pay for a remote gateway.
-  const fundingStripShown = gatewayMode !== 'remote' && dismissedFundingKey !== fundingKey && fundingNoticeShows(funding, false);
+  const fundingStripShown = gatewayMode !== 'remote' && dismissedFundingKey !== fundingKey && fundingNoticeShows(funding, FUNDING_STRIP_INCLUDES_INFO);
   // The draft's attachments, or the funding note, sit where that status shows beside the ant.
   const antStatusCovered = attachedFiles.length > 0 || fundingStripShown;
   // While the draft's warning or a menu covers Studio's ant, one line under
@@ -1256,7 +1258,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
               <FundingStatusNotice
                 variant="strip"
                 status={funding}
-                includeInfo={false}
+                includeInfo={FUNDING_STRIP_INCLUDES_INFO}
                 onAddFunds={() => onSelectView?.('deposit')}
                 onDismiss={() => setDismissedFundingKey(fundingKey)}
               />
