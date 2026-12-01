@@ -1,4 +1,5 @@
 import {useState} from 'react';
+import {shareLink} from './shareLink';
 import {useCopy} from './useCopy';
 
 type Share = {
@@ -9,26 +10,14 @@ type Share = {
   manual: string | null;
 };
 
-/** Shares a page of the site (`path`) through the system sheet. Where there is no sheet, or it fails, the link is copied; where
- *  copying is blocked too, `manual` holds the link to show (LinkField). When the sheet closes without sharing (dismissed, or no
- *  share targets: both reject as AbortError) the link is shown rather than copied, so nothing is written to the clipboard unasked. */
+/** Shares a page of the site (`path`) through the system sheet, copies its link, or shows it to copy by hand (shareLink). */
 export function useShare(title: string, path: string): Share {
   const {copied, copy} = useCopy();
   const [manual, setManual] = useState<string | null>(null);
   const share = async () => {
     const url = `${window.location.origin}${path}`;
-    if (navigator.share) {
-      try {
-        await navigator.share({title, url});
-        return;
-      } catch (e) {
-        if (e instanceof DOMException && e.name === 'AbortError') {
-          setManual(url);
-          return;
-        }
-      }
-    }
-    if (!(await copy(url))) setManual(url);
+    const outcome = await shareLink(url, title, navigator.share ? (data) => navigator.share(data) : undefined, copy);
+    if (outcome === 'manual') setManual(url);
   };
   return {share, copied, manual};
 }

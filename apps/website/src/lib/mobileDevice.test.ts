@@ -12,7 +12,9 @@ test('a touch-only Windows computer can run the app', () => {
   assert.equal(classifyMobileDevice({uaMobile: false, userAgent: WINDOWS, touchOnly: true}), false);
 });
 
-test('an Android phone in desktop-site mode is still a phone', () => {
+// the window's width plays no part: a phone in desktop-site mode often lays out 980px wide, above the 760px phone layout, and still
+// gets the phone's ways in (html[data-mobile-device], Root.tsx)
+test('an Android phone in desktop-site mode is still a phone, however wide it lays out', () => {
   assert.equal(classifyMobileDevice({uaMobile: false, userAgent: LINUX_DESKTOP_SITE, touchOnly: true}), true);
 });
 

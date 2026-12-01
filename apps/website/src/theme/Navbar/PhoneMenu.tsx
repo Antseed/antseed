@@ -3,7 +3,8 @@ import clsx from 'clsx';
 import {Button} from '@site/src/components/Button';
 import {GET_STARTED, GET_STARTED_LABEL} from '@site/src/lib/useMobileGetStarted';
 import NavLink from './NavLink';
-import {GATEWAY, MENU_TAIL, NETWORK, PROVIDERS, PROVIDERS_PAGE} from './links';
+import {GATEWAY} from '@site/src/lib/gateway';
+import {MENU_TAIL, NETWORK, PROVIDERS, PROVIDERS_PAGE} from './links';
 import type {SheetPhase} from './usePhoneMenu';
 import styles from './PhoneMenu.module.css';
 

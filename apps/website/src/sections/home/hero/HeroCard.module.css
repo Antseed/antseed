@@ -64,6 +64,8 @@
 /* a phone: the card (nav included) a portrait, the title in the sky, the meadow under it, and under the title room for the mascot
    at 60% of the card's width (73% of it tall above the bottom edge, MascotScene) */
 @media (max-width: 760px) {
+  /* the mascot's height above the card's bottom (mascot/fit.ts and rig.ts), rounded: min(420px, 0.6 x the card's width) x (1 - 0.22)
+     x 813 / 520, the card being 100vw less 32px of side margins. Update it if the rig's bounds, crop or width tuning change */
   .card { --hero-phone-mascot-height: min(73vw - 23px, 512px); height: auto;
     min-height: max(calc(clamp(520px, 150vw, 640px) - var(--site-nav-height)), calc(280px + var(--hero-phone-mascot-height))); }
 }

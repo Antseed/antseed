@@ -1,21 +1,8 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 
-const COPIED_MS = 1500;
+import {writeClipboard} from './clipboard';
 
-/** Writes `text` to the clipboard: the Clipboard API, or a selected textarea where it is missing (http, no permission). */
-async function writeClipboard(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const area = Object.assign(document.createElement('textarea'), {value: text});
-    document.body.append(area);
-    area.select();
-    const ok = document.execCommand('copy');
-    area.remove();
-    return ok;
-  }
-}
+const COPIED_MS = 1500;
 
 /** `copy(text)` writes it to the clipboard and resolves to whether it could; `copied` stays true for a moment after a copy succeeds. */
 export function useCopy(): {copied: boolean; copy: (text: string) => Promise<boolean>} {

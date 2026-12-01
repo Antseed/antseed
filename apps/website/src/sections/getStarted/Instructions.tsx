@@ -9,11 +9,12 @@ import {DownloadButton} from '../../parts/DownloadButton/DownloadButton';
 import {LinkField} from '../../parts/LinkField';
 import styles from './GetStarted.module.css';
 
-type Step = {image: string; alt: string; width: number; height: number; text: string; flush?: boolean; telegram?: boolean; install?: boolean};
+/** `action`: the step's one button, if it has one: open Telegram, or install Antseed Desktop. */
+type Step = {image: string; alt: string; width: number; height: number; text: string; flush?: boolean; action?: 'telegram' | 'install'};
 
 const STEPS: readonly Step[] = [
   {
-    image: '/img/get-started/step-botfather.webp', width: 1930, height: 730, telegram: true,
+    image: '/img/get-started/step-botfather.webp', width: 1930, height: 730, action: 'telegram',
     alt: 'Telegram chat with @BotFather showing the /newbot command',
     text: 'In Telegram, message @BotFather, send /newbot, and pick any name.',
   },
@@ -23,7 +24,7 @@ const STEPS: readonly Step[] = [
     text: "You'll get a token back, keep it, you'll paste it into Antseed Desktop after installing.",
   },
   {
-    image: '/img/get-started/step-vpr.webp', width: 684, height: 400, flush: true, install: true,
+    image: '/img/get-started/step-vpr.webp', width: 684, height: 400, flush: true, action: 'install',
     alt: "Antseed Desktop's Telegram Bot settings with the token field",
     text: 'When you get to your computer, install Antseed Desktop and paste the token into it.',
   },
@@ -51,8 +52,8 @@ export function Instructions({onBack}: {onBack: () => void}): JSX.Element {
               <span className={styles.number}>{i + 1}</span>
               <p>{s.text}</p>
             </div>
-            {s.telegram && <Button href="https://t.me/BotFather" variant="ghost" className={styles.wide}>Open Telegram&nbsp;↗</Button>}
-            {s.install && (computer
+            {s.action === 'telegram' && <Button href="https://t.me/BotFather" variant="ghost" className={styles.wide}>Open Telegram&nbsp;↗</Button>}
+            {s.action === 'install' && (computer
               ? <DownloadButton label="os" className={styles.wide} direct />
               // a phone or tablet, or a computer the device check takes for one (a touch-only Linux laptop): every installer, a plain link
               : <a className={styles.installers} href={ALL_VERSIONS_URL} target="_blank" rel="noopener noreferrer">View desktop installers&nbsp;↗</a>)}

@@ -26,6 +26,12 @@ export function classifyMobileDevice({uaMobile, userAgent, touchOnly}: DeviceSig
   return touchOnly;
 }
 
+/**
+ * Set on <html> once the page knows it runs on a phone or tablet (Root.tsx), so CSS can show the phone's ways in at any width: a
+ * phone in "Desktop site" mode can lay out wider than 760px. Each module that reads it names it literally, `html[data-mobile-device]`.
+ */
+export const MOBILE_DEVICE_ATTR = 'data-mobile-device';
+
 /** True on a phone or tablet whatever the window size (classifyMobileDevice); a computer is never counted, however narrow its window. */
 export function isMobileDevice(): boolean {
   if (typeof window === 'undefined') return false;

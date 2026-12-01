@@ -1,7 +1,7 @@
 import type {JSX} from 'react';
 import clsx from 'clsx';
 import NavLink from './NavLink';
-import {GATEWAY} from './links';
+import {GATEWAY} from '@site/src/lib/gateway';
 import styles from './NavCta.module.css';
 
 export function GatewayCta({className, onClick}: {className?: string; onClick?: () => void}): JSX.Element {

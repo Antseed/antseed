@@ -4,15 +4,6 @@ import {isMobileDevice} from './mobileDevice';
 /* Narrow screens get the /get-started flow. */
 const MOBILE_GET_STARTED_QUERY = '(max-width: 640px)';
 
-/**
- * True when the visitor should get the /get-started flow instead of a desktop installer: a narrow screen or a phone or tablet
- * (isMobileDevice).
- */
-export function isMobileGetStartedVisitor(): boolean {
-  if (typeof window === 'undefined') return false;
-  return window.matchMedia(MOBILE_GET_STARTED_QUERY).matches || isMobileDevice();
-}
-
 /** Marks a download link that downloads on any computer, a narrow window too (DownloadButton `direct`); click tracking reads it. */
 export const DIRECT_DOWNLOAD_ATTR = 'data-direct-download';
 
@@ -21,7 +12,8 @@ export const DIRECT_DOWNLOAD_ATTR = 'data-direct-download';
  * window too. Used by the download buttons and by click tracking (Root.tsx), so a tap is counted as what it does.
  */
 export function shouldRouteToGetStarted(direct = false): boolean {
-  return direct ? isMobileDevice() : isMobileGetStartedVisitor();
+  if (typeof window === 'undefined') return false;
+  return (!direct && window.matchMedia(MOBILE_GET_STARTED_QUERY).matches) || isMobileDevice();
 }
 
 /** The phone's way in: the flow that creates a Telegram bot now and pastes its token into Antseed Desktop later. */
