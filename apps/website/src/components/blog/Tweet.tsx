@@ -19,12 +19,10 @@ function loadXWidgets(): void {
   document.body.appendChild(script);
 }
 
-type TweetProps = {
-  url?: string;
-  label?: string;
-  style?: CSSProperties;
-  children?: ReactNode;
-};
+type TweetProps = {style?: CSSProperties} & (
+  | {url: string; label: string; children?: never}
+  | {children: ReactNode; url?: never; label?: never}
+);
 
 /**
  * A post on X. X's script swaps the blockquote for the live post. Until then, or where the script is

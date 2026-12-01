@@ -11,6 +11,8 @@ date: 2026-12-01
 
 import {Tweet} from '@site/src/components/blog/Tweet';
 
+export const mediaStyle = {display: 'block', width: '100%', height: 'auto', borderRadius: '12px', margin: '0 0 1.5rem'};
+
 export function XVideoPost({url, label, lines, date, video, poster}) {
   // X's script swaps this card for the live post. Until then, or where X's script is blocked,
   // readers see the same post with its video, linked to X.
@@ -26,7 +28,7 @@ export function XVideoPost({url, label, lines, date, video, poster}) {
       {lines.map((line) => (
         <p key={line} style={{margin: '0 0 6px', color: '#0f1419'}}>{line}</p>
       ))}
-      <video controls playsInline preload="none" poster={poster} width="1280" height="720" style={{display: 'block', width: '100%', height: 'auto', borderRadius: '12px', margin: '10px 0'}}>
+      <video controls playsInline preload="none" poster={poster} width="1280" height="720" style={{...mediaStyle, margin: '10px 0'}}>
         <source src={video} type="video/mp4" />
       </video>
       <a href={url} style={{color: '#536471', fontSize: '14px', textDecoration: 'none'}}>{date} · {label}</a>
@@ -36,7 +38,7 @@ export function XVideoPost({url, label, lines, date, video, poster}) {
 
 export function FeatureImage({src, alt}) {
   return (
-    <img src={src} alt={alt} width="1600" height="900" loading="lazy" style={{display: 'block', width: '100%', height: 'auto', margin: '0 0 1.5rem', borderRadius: '12px'}} />
+    <img src={src} alt={alt} width="1600" height="900" loading="lazy" style={mediaStyle} />
   );
 }
 
@@ -48,7 +50,7 @@ Today we're announcing that we've raised $5.7M in total, with $3.3M in fresh fun
 
 Thank you to all our backers, including [Collider Ventures](https://x.com/ColliderVC), [DCG](https://x.com/DCGco), [North Island Ventures](https://x.com/NorthIslandVC), [Reciprocal Ventures](https://x.com/recvcx), [Relayer Capital](https://x.com/RelayerCapital), [Venice](https://x.com/VeniceAI) and [The Rollup](https://x.com/therollupco), and our angels [Austin Barack](https://x.com/AustinBarack), [Albert Castellana](https://x.com/kstellana), [Andy](https://x.com/andyyy), [Yan Liberman](https://x.com/YanLiberman), [Tommy](https://x.com/Shaughnessy119) and [Drew Austin](https://x.com/DrewAustin).
 
-<video controls playsInline preload="none" poster="/img/blog/biggest-ai-provider/film-poster.webp" width="1600" height="900" style={{width: '100%', height: 'auto', borderRadius: '12px', display: 'block', margin: '0 0 1.5rem'}}>
+<video controls playsInline preload="none" poster="/img/blog/biggest-ai-provider/film-poster.webp" width="1600" height="900" style={mediaStyle}>
   <source src="/img/blog/biggest-ai-provider/film.mp4" type="video/mp4" />
 </video>
 
