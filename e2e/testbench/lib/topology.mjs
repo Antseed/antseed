@@ -87,11 +87,6 @@ export function normalizeTopology(topology = {}, source, overrides = {}) {
   // How often the buyer rediscovers sellers (the CLI default is 5 minutes; the testbench uses 1 minute unless set).
   const peerRefreshIntervalMs = buyerIn.peerRefreshIntervalMs;
   if (peerRefreshIntervalMs !== undefined && !(Number.isInteger(peerRefreshIntervalMs) && peerRefreshIntervalMs >= 1000 && peerRefreshIntervalMs <= 3_600_000)) throw new Error('buyer.peerRefreshIntervalMs must be 1000-3600000');
-  // `capture`: the buyer sends its product telemetry to a local sink (lib/telemetry-sink.mjs) that `tb.telemetryEvents()`
-  // reads. Only the CLI buyer has telemetry.
-  const telemetry = buyerIn.telemetry;
-  if (telemetry !== undefined && telemetry !== 'capture') throw new Error("buyer.telemetry must be 'capture'");
-  if (telemetry && mode !== 'cli') throw new Error("buyer.telemetry 'capture' needs mode cli: only `antseed buyer start` sends telemetry");
   const caps = {};
   for (const key of ['maxReserveUsdc', 'maxPerRequestUsdc']) {
     if (buyerIn[key] !== undefined) caps[key.replace('Usdc', 'Micros')] = String(microsFromUsdc(buyerIn[key], `buyer.${key}`));
@@ -107,7 +102,6 @@ export function normalizeTopology(topology = {}, source, overrides = {}) {
       ...caps,
       ...(peerRefreshIntervalMs !== undefined ? { peerRefreshIntervalMs } : {}),
       ...(buyerIn.env ? { env: normalizeEnv(buyerIn.env, 'buyer') } : {}),
-      ...(telemetry ? { telemetry } : {}),
     },
     chain: {
       ...(block !== undefined ? { block: Number(block) } : {}),

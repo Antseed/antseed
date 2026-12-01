@@ -89,8 +89,6 @@ export function controlClient({ url, token }) {
     dropHeldTopUp: (id) => call('POST', `/sellers/${id}/top-up-hold`, { action: 'drop' }),
     health: () => call('GET', '/health', undefined, 30_000),
     mockRequests: (id) => call('GET', `/sellers/${id}/mock`),
-    telemetryEvents: () => call('GET', '/telemetry'),
-    optInBuyerTelemetry: () => call('POST', '/telemetry/opt-in'),
     loseNeedAuths: (count) => call('POST', '/faults/buyer/need-auth-loss', { count }),
     needAuthLoss: () => call('GET', '/faults/buyer/need-auth-loss'),
     shutdown: () => call('POST', '/shutdown', {}, 10_000),

@@ -4,9 +4,9 @@
  * so a write would save a truncated file and report success. The guard
  * remembers how the latest assistant reply ended and blocks the tool calls of
  * one that was cut, telling the model why so it can redo the work in smaller
- * steps. `outputLimit` gives the run's output limit, named in the reason.
+ * steps.
  */
-export function cutReplyGuard(outputLimit: () => number) {
+export function cutReplyGuard(maxTokens: number) {
   let cut = false;
   return {
     /** Every `message_end`; only an assistant reply changes the guard. */
@@ -18,9 +18,8 @@ export function cutReplyGuard(outputLimit: () => number) {
       if (!cut) return undefined;
       return {
         block: true,
-        reason: 'Not run: the reply ended before this tool call was complete, so its arguments are cut off '
-          + `(a reply stops at its output limit of ${outputLimit()} tokens, or when its stream breaks off). `
-          + 'Do the work in smaller steps, for example write a large file in several parts.',
+        reason: `Not run: the reply reached its output limit (${maxTokens} tokens) before this tool call was complete, `
+          + 'so its arguments are cut off. Do the work in smaller steps, for example write a large file in several parts.',
       };
     },
   };

@@ -11,8 +11,6 @@ import {
   parseJsonSafe,
   reasoningUsageFields,
   responsesEndTurn,
-  responsesFinishReason,
-  responsesIncompleteReason,
   responsesReasoningTextFor,
   toStringContent,
   type ReportedUsage,
@@ -730,8 +728,24 @@ export function normalizeOpenAIResponsesResponseBody(
   }
 
   const usage = extractReportedUsage(body, 'openai-responses');
-  const stopReason = responsesFinishReason(body, output.some((item) => item.type === 'function_call'));
+  const stopReason = openAIResponsesStopReason(body, output);
   return { id, model, output, stopReason, usage };
+}
+
+function openAIResponsesStopReason(
+  body: Record<string, unknown>,
+  output: CanonicalOutputItem[],
+): string | null {
+  if (body.status === 'incomplete') {
+    const details = body.incomplete_details && typeof body.incomplete_details === 'object'
+      ? body.incomplete_details as Record<string, unknown>
+      : {};
+    if (details.reason === 'max_output_tokens') return 'length';
+    if (details.reason === 'content_filter') return 'content_filter';
+    return null;
+  }
+
+  return output.some((item) => item.type === 'function_call') ? 'tool_calls' : 'stop';
 }
 
 export function normalizeAnthropicMessagesResponseBody(
@@ -821,9 +835,6 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'text' }> => item.type === 'text');
   const text = textItems.map((item) => item.text).join('');
   const phase = textItems.find((item) => item.phase)?.phase;
-  // A reply cut at its output limit, or by a content filter, is incomplete, as a Responses seller reports it.
-  const incompleteReason = responsesIncompleteReason(response.stopReason);
-  const status = incompleteReason ? 'incomplete' : 'completed';
 
   if (response.reasoning) {
     output.push(openAIResponsesReasoningItem(response.id, response.reasoning, response.reasoningModel ?? response.model));
@@ -834,7 +845,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       type: 'message',
       id: openAIResponsesMessageId(response.id),
       role: 'assistant',
-      status,
+      status: 'completed',
       content: [{ type: 'output_text', text, annotations: [] }],
       ...(phase ? { phase } : {}),
     });
@@ -848,7 +859,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       call_id: item.id,
       name: item.name,
       arguments: stringifyToolArguments(item.arguments),
-      status,
+      status: 'completed',
     });
   }
 
@@ -856,8 +867,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     id: response.id,
     object: 'response',
     model: response.model,
-    status,
-    ...(incompleteReason ? { incomplete_details: { reason: incompleteReason } } : {}),
+    status: 'completed',
     created_at: Math.floor(Date.now() / 1000),
     output,
     output_text: text,

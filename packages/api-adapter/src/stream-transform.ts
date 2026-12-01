@@ -15,8 +15,6 @@ import {
   type StreamingResponseAdapter,
   reasoningUsageFields,
   responsesEndTurn,
-  responsesFinishReason,
-  responsesIncompleteReason,
   type ReportedUsage,
 } from './utils.js';
 
@@ -402,8 +400,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           continue;
         }
 
-        // A Responses seller ends a reply cut at its output limit with `response.incomplete` instead.
-        if (type === 'response.completed' || type === 'response.incomplete') {
+        if (type === 'response.completed') {
           const response = objectValue(data.response);
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
@@ -414,7 +411,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             type: 'response_done',
             id: responseId,
             model: responseModel,
-            finishReason: responsesFinishReason(response, toolCalls.size > 0),
+            finishReason: openAIResponsesStreamFinishReason(response, toolCalls),
             usage,
             toolCalls: sortedToolCalls(toolCalls),
           });
@@ -807,24 +804,23 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     pushEvent(emitted, 'response.output_item.done', { output_index: 0, item: getReasoningItem() });
   };
   // The finished message and tool calls, in output_index order.
-  type ItemStatus = 'completed' | 'incomplete';
   type AnswerItem =
-    | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
-    | { type: 'function_call'; outputIndex: number; id: string; call_id: string; name: string; arguments: string; status: ItemStatus };
-  const answerItems = (status: ItemStatus): Array<{ index: number; item: AnswerItem }> => {
+    | { type: 'message'; id: string; role: 'assistant'; status: 'completed'; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
+    | { type: 'function_call'; outputIndex: number; id: string; call_id: string; name: string; arguments: string; status: 'completed' };
+  const answerItems = (): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
     if (outputStarted) {
       items.push({
         index: getMessageOutputIndex(),
-        item: { type: 'message', id: getMessageId(), role: 'assistant', status, content: [{ type: 'output_text', text: textBuffer, annotations: [] }], ...phase },
+        item: { type: 'message', id: getMessageId(), role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: textBuffer, annotations: [] }], ...phase },
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
       const outputIndex = getToolOutputIndex(toolCall.index);
       items.push({
         index: outputIndex,
-        item: { type: 'function_call', outputIndex, id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, arguments: toolCall.arguments, status },
+        item: { type: 'function_call', outputIndex, id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, arguments: toolCall.arguments, status: 'completed' },
       });
     }
     return items.sort((a, b) => a.index - b.index);
@@ -967,15 +963,11 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 
         if (event.type === 'response_done') {
           ensureResponseCreated(emitted, null);
-          // A reply cut at its output limit, or by a content filter, ends as a Responses seller ends one:
-          // `response.incomplete` with the reason, its items incomplete, never as a completed answer.
-          const incompleteReason = responsesIncompleteReason(event.finishReason);
-          const items = answerItems(incompleteReason ? 'incomplete' : 'completed');
           if (!outputDone) {
             outputDone = true;
             const msgId = getMessageId();
             closeReasoning(emitted);
-            for (const { item } of items) {
+            for (const { item } of answerItems()) {
               if (item.type === 'message') {
                 pushEvent(emitted, 'response.output_text.done', {
                   output_index: getMessageOutputIndex(),
@@ -1005,17 +997,16 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             }
           }
 
-          pushEvent(emitted, incompleteReason ? 'response.incomplete' : 'response.completed', {
+          pushEvent(emitted, 'response.completed', {
             response: {
               id: getResponseId(),
               object: 'response',
               model: responseModel,
-              status: incompleteReason ? 'incomplete' : 'completed',
-              ...(incompleteReason ? { incomplete_details: { reason: incompleteReason } } : {}),
+              status: 'completed',
               created_at: createdAt,
               output: [
                 ...(reasoning === 'none' ? [] : [getReasoningItem()]),
-                ...items.map(({ item }) => {
+                ...answerItems().map(({ item }) => {
                   if (item.type === 'message') return item;
                   const { outputIndex: _outputIndex, ...functionCall } = item;
                   return functionCall;
@@ -1068,6 +1059,19 @@ function toolIndexForCompletedOutput(outputIndex: number, toolOutputIndexes: Map
   const next = toolOutputIndexes.size;
   toolOutputIndexes.set(outputIndex, next);
   return next;
+}
+
+function openAIResponsesStreamFinishReason(
+  response: Record<string, unknown>,
+  toolCalls: Map<number, CanonicalStreamToolCall>,
+): string | null {
+  if (response.status === 'incomplete') {
+    const details = objectValue(response.incomplete_details);
+    if (details.reason === 'max_output_tokens') return 'length';
+    if (details.reason === 'content_filter') return 'content_filter';
+    return null;
+  }
+  return toolCalls.size > 0 ? 'tool_calls' : 'stop';
 }
 
 function responseToolCallId(value: unknown, index: number): string {

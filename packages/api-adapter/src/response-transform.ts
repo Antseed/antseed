@@ -339,8 +339,7 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
     }
   }
 
-  // An incomplete reply (cut at its output limit, or by a content filter) ends as a Responses seller ends one.
-  pushEvent(body.status === 'incomplete' ? 'response.incomplete' : 'response.completed', { response: body });
+  pushEvent('response.completed', { response: body });
   sseEvents.push('data: [DONE]\n\n');
 
   return encodeText(sseEvents.join(''));

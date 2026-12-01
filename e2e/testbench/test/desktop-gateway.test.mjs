@@ -7,8 +7,7 @@ import { spawn } from 'node:child_process';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { cliEntry } from '../lib/cli-node.mjs';
-import { gatewayEnv, gatewayStartArgs, startTestbenchGateway } from '../lib/desktop.mjs';
-import { isolatedEnv } from '../lib/env.mjs';
+import { gatewayStartArgs, startTestbenchGateway } from '../lib/desktop.mjs';
 
 const repo = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
 
@@ -16,14 +15,6 @@ describe('startTestbenchGateway', () => {
   it('passes the gateway options to `gateway start`, where they belong', () => {
     const args = gatewayStartArgs({ entry: 'cli.js', manifest: { buyerDir: '/tb/buyer', buyerConfig: '/tb/config.json' }, buyerPort: 8401, port: 9001 });
     assert.deepEqual(args.slice(args.indexOf('gateway'), args.indexOf('gateway') + 4), ['gateway', 'start', '--no-buyer', '--no-console']);
-  });
-
-  it('sends no telemetry: no inherited PostHog settings, and telemetry off although the buyer config may turn it on', () => {
-    const env = gatewayEnv(isolatedEnv({ PATH: '/bin', POSTHOG_HOST: 'https://posthog.example', POSTHOG_PROJECT_API_KEY: 'phc_x' }, '/tb/home'), 42);
-    assert.equal(env.POSTHOG_HOST, undefined);
-    assert.equal(env.POSTHOG_PROJECT_API_KEY, undefined);
-    assert.equal(env.ANTSEED_TELEMETRY, '0');
-    assert.equal(env.ANTSEED_GATEWAY_PARENT_PID, '42');
   });
 
   it('starts on a fresh buyer data dir with no gateway keys', { skip: !existsSync(cliEntry(repo)) && 'the CLI is not built', timeout: 120_000 }, async () => {

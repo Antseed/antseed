@@ -281,28 +281,6 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
     async mockRequests(sellerId) {
       return (await control.mockRequests(sellerId)).requests;
     },
-    /**
-     * Turns the buyer's telemetry on in its config, as a user's opt-in in Preferences does. Call it after `tb.desktop()`:
-     * the desktop writes its own choice (off here) into the buyer's config when it launches. Waits for the buyer to
-     * re-read the file.
-     */
-    async optInBuyerTelemetry() {
-      await control.optInBuyerTelemetry();
-      await event('buyer-telemetry-opt-in', {});
-      await sleep(2500);
-    },
-    /**
-     * The buyer's product telemetry events as PostHog received them, oldest first (topology `buyer.telemetry: 'capture'`).
-     * The buyer sends in batches about every 2 seconds: `event` waits up to `timeoutMs` until one matching `match` arrives.
-     */
-    async telemetryEvents({ event: name, match = () => true, timeoutMs = 0 } = {}) {
-      const deadline = Date.now() + timeoutMs;
-      for (;;) {
-        const events = (await control.telemetryEvents()).events.filter((entry) => (!name || entry.event === name) && match(entry));
-        if (events.length > 0 || Date.now() >= deadline) return events;
-        await sleep(500);
-      }
-    },
     /** Closes every channel; metrics.closeAllMs is how long the last call took. */
     async closeAll() {
       const started = Date.now();

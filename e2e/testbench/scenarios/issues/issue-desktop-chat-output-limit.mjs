@@ -1,14 +1,12 @@
 // The desktop chat asked every seller for at most 8,192 output tokens. In a long agent run the model wrote a big file
 // in one tool call, hit 8,192 halfway through the call's arguments and stopped with `finish_reason: "length"`. The
-// buyer's telemetry showed it as `buyer_request_finished` with `finish_reason: "length"` and `output_tokens: 8192`.
-// The agent parses the cut call's unfinished arguments and runs it: the file is written truncated and the model is
+// agent parses the cut call's unfinished arguments and runs it: the file is written truncated and the model is
 // told the write succeeded.
 //
 // Two sellers of one model announce different output limits (65,536 and 20,000 tokens). The desktop chat, in Auto,
 // asks the mock upstream for a `write` call of 12,000 tokens, more than 8,192 and less than either limit. The chat
 // must ask for the lowest announced limit (20,000), so the call is not cut, the write runs and the reply after it
-// arrives. The buyer's own telemetry, captured by a local PostHog stand-in, must report that request finished by a
-// tool call with all 12,000 output tokens, and no request finished at the output limit.
+// arrives.
 //
 // A reply can still be longer than the limit: the same chat then asks for a 24,000-token `write`, which the seller cuts
 // at 20,000. The desktop must not run a tool call from a reply that ended at the output limit: the write is refused
@@ -23,7 +21,7 @@ const OLD_FIXED_LIMIT = 8_192;
 const CUT_WRITE_TOKENS = 24_000;
 
 export const meta = {
-  description: 'A desktop chat tool call longer than 8,192 tokens: the chat asks for the sellers\' announced output limit, the call is not cut, the run replies, and buyer telemetry reports no finish at the length limit. A call longer than that limit is cut and not run.',
+  description: 'A desktop chat tool call longer than 8,192 tokens: the chat asks for the sellers\' announced output limit, the call is not cut and the run replies. A call longer than that limit is cut and not run.',
   targets: ['local', 'fork'],
   requires: ['desktop', 'mockControl'],
 };
@@ -37,9 +35,6 @@ const provider = (maxOutputTokens) => ({
 });
 
 export const topology = {
-  // Only the CLI buyer sends telemetry.
-  mode: 'cli',
-  buyer: { telemetry: 'capture' },
   sellers: [
     { id: 'roomy', providers: provider(65_536) },
     { id: 'tight', providers: provider(LOWEST_LIMIT) },
@@ -55,8 +50,6 @@ export async function run(tb) {
   tb.check('the listing\'s guaranteed output limit is the lowest announced', entry?.max_output_tokens === LOWEST_LIMIT, entry?.max_output_tokens ?? 'none');
 
   const ui = await tb.desktop();
-  // The user's telemetry opt-in, after the desktop wrote its own choice (off in a testbench) at launch.
-  await tb.optInBuyerTelemetry();
   await ui.openChat();
   // Full access, so the write runs without an approval card, as in a user's long agent run.
   await ui.setAccess('Full access');
@@ -98,29 +91,18 @@ export async function run(tb) {
   await ui.screenshot(`after-long-write-${outcome.replace(/\W+/g, '-')}`);
 
   // Everything is observed before any check, so the first failing check shows the whole run: what the upstream was
-  // asked for and answered, how the desktop run ended, and the buyer's own `buyer_request_finished` events as PostHog
-  // would have received them.
+  // asked for and answered, and how the desktop run ended.
   const { writes: allWrites, toolResults } = await observeWrites();
   const writes = allWrites.filter((write) => write.tokens === WRITE_TOKENS);
-  await tb.telemetryEvents({ event: 'buyer_request_finished', match: (event) => event.properties?.output_tokens >= OLD_FIXED_LIMIT, timeoutMs: 15_000 });
-  const telemetry = (await tb.telemetryEvents({ event: 'buyer_request_finished' })).map((event) => ({
-    outcome: event.properties?.outcome,
-    finish_reason: event.properties?.finish_reason ?? null,
-    output_tokens: event.properties?.output_tokens ?? null,
-  }));
   const write = writes[0] ?? {};
   const files = writtenFiles();
-  const observed = { upstreamWrite: write, writeResult: toolResults, files, desktop: outcome, buyerRequestFinished: telemetry };
-  tb.metric('bufferedTelemetryEvents', telemetry.length);
+  const observed = { upstreamWrite: write, writeResult: toolResults, files, desktop: outcome };
 
   tb.check('the long write reached a seller upstream once', writes.length === 1, { ...observed, upstreamWrites: writes });
   tb.check(`the desktop chat asked for the lowest announced output limit (${LOWEST_LIMIT}), not ${OLD_FIXED_LIMIT}`, write.maxTokens === LOWEST_LIMIT, observed);
   tb.check('the upstream finished the write call instead of cutting it at max_tokens', write.finishReason === 'tool_calls', observed);
   tb.check(`the agent wrote the whole file (${WRITE_TOKENS * 4} bytes), not a truncated one`, toolResults.some((result) => result.includes(`wrote ${WRITE_TOKENS * 4} bytes`)) && files[`testbench-long-write-${WRITE_TOKENS}.txt`] === WRITE_TOKENS * 4, observed);
   tb.check('the desktop ran the write and showed the reply after it', outcome === 'reply', observed);
-  tb.check('buyer telemetry reports the long write finished by its tool call with every output token',
-    telemetry.some((event) => event.finish_reason === 'tool_call' && event.output_tokens === WRITE_TOKENS), observed);
-  tb.check('buyer telemetry reports no request finished at the output limit', telemetry.length > 0 && telemetry.every((event) => event.finish_reason !== 'length'), observed);
 
   // A write longer than every seller's limit: the upstream cuts it, and the desktop must not run what is left of it.
   const cutOutcome = await send(`[long-write:${CUT_WRITE_TOKENS}] [req:long-write-cut] write the even bigger file`);

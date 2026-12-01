@@ -74,9 +74,8 @@ import {
   type ChatModel,
 } from './gateway-model.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
-import { ANTSEED_MODEL_MAX_OUTPUT_TOKENS } from '@antseed/node/types';
 import { cutReplyGuard } from './cut-reply-guard.js';
-import { outputLimit, registerGatewayProvider } from './gateway-provider.js';
+import { registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
 import { grantShellGateway } from './gateway-shell-relay.js';
 import { resolveSystemPrompt } from './system-prompt.js';
@@ -318,7 +317,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       );
     }
     const effectiveAttachmentImages = supportsImages ? attachmentImages : [];
-    const { outputLimitGuessed, ...tokenLimits } = chatTokenLimits(chatModel, serviceId);
+    const tokenLimits = chatTokenLimits(chatModel, serviceId);
     const gatewayModel = makeGatewayModel({
       modelId: serviceId,
       endpoint,
@@ -328,8 +327,6 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       conversationId,
       preferredPeerId,
       ...tokenLimits,
-      // A guessed limit a seller refuses is asked again at the chat's former fixed limit, which sellers accepted.
-      ...(outputLimitGuessed ? { fallbackMaxTokens: ANTSEED_MODEL_MAX_OUTPUT_TOKENS } : {}),
     });
 
     const authStorage = AuthStorage.inMemory();
@@ -358,7 +355,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         keepRecentTokens: settingsManager.getCompactionKeepRecentTokens(),
       }),
     });
-    const cutReplies = cutReplyGuard(() => outputLimit(gatewayModel));
+    const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
     const toolApprovalExtension = (pi: ExtensionAPI) => {
       pi.on('message_end', (event) => {
         cutReplies.messageEnded(event.message as { role?: string; stopReason?: string });

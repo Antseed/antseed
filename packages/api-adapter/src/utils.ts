@@ -656,29 +656,7 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
   if (value === 'stop') return 'end_turn';
   if (value === 'length') return 'max_tokens';
   if (value === 'tool_calls' || value === 'function_call') return 'tool_use';
-  // Anthropic's name for a reply its safety filter stopped.
-  if (value === 'content_filter') return 'refusal';
   return value;
-}
-
-/** The `incomplete_details.reason` of a Responses reply that ended with the canonical `finishReason`, or null for a finished reply. */
-export function responsesIncompleteReason(finishReason: unknown): 'max_output_tokens' | 'content_filter' | null {
-  if (finishReason === 'length') return 'max_output_tokens';
-  if (finishReason === 'content_filter') return 'content_filter';
-  return null;
-}
-
-/** The canonical finish reason of a Responses reply (a body, or a stream's terminal `response`), or null when unknown. */
-export function responsesFinishReason(response: Record<string, unknown>, hasToolCalls: boolean): string | null {
-  if (response.status === 'incomplete') {
-    const details = response.incomplete_details && typeof response.incomplete_details === 'object'
-      ? response.incomplete_details as Record<string, unknown>
-      : {};
-    if (details.reason === 'max_output_tokens') return 'length';
-    if (details.reason === 'content_filter') return 'content_filter';
-    return null;
-  }
-  return hasToolCalls ? 'tool_calls' : 'stop';
 }
 
 export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; remainder: string } {

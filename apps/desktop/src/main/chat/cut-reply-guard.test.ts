@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { cutReplyGuard } from './cut-reply-guard.js';
 
 test('a tool call from a reply cut at the output limit is not run, and the model is told why', () => {
-  const guard = cutReplyGuard(() => 20_000);
+  const guard = cutReplyGuard(20_000);
   guard.messageEnded({ role: 'user' });
   guard.messageEnded({ role: 'assistant', stopReason: 'toolUse' });
   assert.equal(guard.toolCall(), undefined);
@@ -11,7 +11,7 @@ test('a tool call from a reply cut at the output limit is not run, and the model
   guard.messageEnded({ role: 'assistant', stopReason: 'length' });
   const blocked = guard.toolCall();
   assert.equal(blocked?.block, true);
-  assert.match(blocked?.reason ?? '', /ended before this tool call was complete.*output limit of 20000 tokens/);
+  assert.match(blocked?.reason ?? '', /output limit \(20000 tokens\) before this tool call was complete/);
   // Every call of that reply, and the tool results that follow, don't clear it.
   assert.equal(guard.toolCall()?.block, true);
   guard.messageEnded({ role: 'toolResult' });

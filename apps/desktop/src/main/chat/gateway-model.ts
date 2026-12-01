@@ -37,18 +37,7 @@ export type GatewayModelOptions = {
   conversationId?: string;
   /** In Auto, the seller to prefer: a soft hint the buyer applies only among sellers the key allows. */
   preferredPeerId?: string | null;
-  /** For a guessed `maxTokens` (`chatTokenLimits`): the limit to ask for once a seller refuses it. */
-  fallbackMaxTokens?: number;
 };
-
-/**
- * A guessed output limit's fallback, one object for a chat run: once a seller
- * refuses the guessed limit, `taken` is set and every later request of the run
- * asks for at most `maxTokens` (`retryRefusedOutputLimit`). It lives on the
- * run's model because pi keeps one provider per API for the whole process, so
- * chats running side by side each keep their own.
- */
-export type OutputLimitFallback = { maxTokens: number; taken: boolean };
 
 /**
  * The most the chat asks for in one reply: pi-ai's own cap on an agent turn.
@@ -76,20 +65,17 @@ type TokenLimits = Pick<ChatModel, 'contextWindow' | 'contextWindowBySeller' | '
  * Auto: the lowest limit any seller announces, a seller that announces none
  * counting as the default, so whichever seller answers accepts it. Without a
  * limit: the default.
- *
- * `outputLimitGuessed`: a seller that may answer announces no limit, so it
- * can refuse `maxTokens` (`makeGatewayModel`'s `fallbackMaxTokens`).
  */
-export function chatTokenLimits(model: TokenLimits | null, modelId: string): { contextWindow?: number; maxTokens: number; outputLimitGuessed: boolean } {
+export function chatTokenLimits(model: TokenLimits | null, modelId: string): { contextWindow?: number; maxTokens: number } {
   const { peerId } = splitPinnedModel(modelId);
   const seller = peerId ? normalizeSellerId(peerId) : undefined;
   const contextWindow = (seller ? model?.contextWindowBySeller?.[seller] : undefined) ?? model?.contextWindow;
   // The limit that applies to the route: the pinned seller's, or in Auto the lowest any seller announces.
   const announced = seller ? model?.maxOutputTokensBySeller?.[seller] : model?.maxOutputTokens;
   // In Auto, a seller that announces none counts as the default; none known at all is the default too.
-  const outputLimitGuessed = announced === undefined || (!seller && model?.outputLimitUnannounced === true);
-  const maxTokens = Math.min(announced ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS, outputLimitGuessed ? CHAT_DEFAULT_MAX_OUTPUT_TOKENS : CHAT_MAX_OUTPUT_TOKENS_CEILING);
-  return contextWindow === undefined ? { maxTokens, outputLimitGuessed } : { contextWindow, maxTokens, outputLimitGuessed };
+  const unannounced = announced === undefined || (!seller && model?.outputLimitUnannounced === true);
+  const maxTokens = Math.min(announced ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS, unannounced ? CHAT_DEFAULT_MAX_OUTPUT_TOKENS : CHAT_MAX_OUTPUT_TOKENS_CEILING);
+  return contextWindow === undefined ? { maxTokens } : { contextWindow, maxTokens };
 }
 
 /**
@@ -113,11 +99,10 @@ export function chatCompaction(
 /** The desktop chat's session header (the buyer's `x-<tool>-session-id` convention). */
 export const DESKTOP_SESSION_HEADER = 'x-vpr-session-id';
 
-export type GatewayChatModel = (
+export type GatewayChatModel =
   | Model<'openai-completions'>
   | Model<'openai-responses'>
-  | AnthropicGatewayModel
-) & { outputLimitFallback?: OutputLimitFallback };
+  | AnthropicGatewayModel;
 
 /**
  * pi-ai model definition aimed at the gateway. The key goes in as the runtime
@@ -125,7 +110,7 @@ export type GatewayChatModel = (
  * explicit bearer header: the Anthropic SDK otherwise only sends `x-api-key`,
  * which the gateway does not accept.
  */
-export function makeGatewayModel({ modelId, endpoint, protocol, supportsImages, contextWindow, maxTokens, reasoning = false, conversationId, preferredPeerId, fallbackMaxTokens }: GatewayModelOptions): GatewayChatModel {
+export function makeGatewayModel({ modelId, endpoint, protocol, supportsImages, contextWindow, maxTokens, reasoning = false, conversationId, preferredPeerId }: GatewayModelOptions): GatewayChatModel {
   // The OpenAI SDK appends /responses or /chat/completions to the base URL;
   // the Anthropic SDK appends /v1/messages itself.
   const baseUrl = protocol === 'anthropic-messages' ? endpoint.origin : `${endpoint.origin}/v1`;
@@ -147,7 +132,6 @@ export function makeGatewayModel({ modelId, endpoint, protocol, supportsImages, 
       ...(conversationId ? { [DESKTOP_SESSION_HEADER]: conversationId } : {}),
       ...(preferredPeerId ? { [PREFER_PEER_HEADER]: preferredPeerId } : {}),
     },
-    ...(fallbackMaxTokens === undefined ? {} : { outputLimitFallback: { maxTokens: fallbackMaxTokens, taken: false } }),
   };
 
   if (protocol === 'openai-chat-completions') {
