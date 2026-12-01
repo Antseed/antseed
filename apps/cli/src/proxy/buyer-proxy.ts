@@ -1288,6 +1288,11 @@ export function makeVerifierReach(
 const STATE_TMP_PATTERN = /^\.buyer\.state\..+\.json\.tmp$/
 const STATE_TMP_SWEEP_MIN_AGE_MS = 60_000
 const STATE_RENAME_RETRY_DELAYS_MS = [25, 50, 100, 200]
+/**
+ * Video job routes, kept out of buyer.state.json: that file's peer cache is
+ * written every 30 s, and it would rewrite megabytes of routes each time.
+ */
+const VIDEO_ROUTES_FILE = 'buyer.video-routes.json'
 
 /**
  * Rename with a short bounded retry. On Windows, renaming over a file a
@@ -2551,16 +2556,7 @@ export class BuyerProxy {
     // startup route from the warm cache without blocking on DHT discovery.
     // The background refresh still runs to pick up fresh peers and IP changes.
     await this._hydratePeersFromStateFile()
-    try {
-      const state = JSON.parse(await readFile(this._stateFile, 'utf8'))
-      this._resourceRoutes.hydrate(state.resourceRoutes)
-    } catch (error) {
-      // Routes that could not be read may come back on a later start: until then no job is said to be retired.
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        this._resourceRoutesUnread = true
-        console.warn(`[buyer-proxy] Could not read saved video routes: ${error instanceof Error ? error.message : String(error)}`)
-      }
-    }
+    await this._loadResourceRoutes()
     // Adopt persisted session overrides (peer pin, default routed model) so
     // they survive daemon restart. A --peer CLI flag beats the persisted pin
     // at startup; runtime `connection set` writes still take over via the
@@ -2873,8 +2869,48 @@ export class BuyerProxy {
     }
   }
 
+  private get _videoRoutesFile(): string {
+    return join(this._stateDir, VIDEO_ROUTES_FILE)
+  }
+
+  /**
+   * Reads the saved video routes. Earlier versions kept them in
+   * buyer.state.json: they move to their own file, then leave the state file.
+   */
+  private async _loadResourceRoutes(): Promise<void> {
+    let movedFromStateFile = false
+    try {
+      this._resourceRoutes.hydrate(JSON.parse(await readFile(this._videoRoutesFile, 'utf8')).resourceRoutes)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return this._markResourceRoutesUnread(error)
+      try {
+        const state = JSON.parse(await readFile(this._stateFile, 'utf8'))
+        if (state.resourceRoutes === undefined) return
+        this._resourceRoutes.hydrate(state.resourceRoutes)
+        movedFromStateFile = true
+      } catch (stateError) {
+        if ((stateError as NodeJS.ErrnoException).code !== 'ENOENT') this._markResourceRoutesUnread(stateError)
+        return
+      }
+    }
+    // A move cut short between its two writes leaves the old copy behind: it is dropped on a later start.
+    if (!movedFromStateFile && !('resourceRoutes' in (await readJsonStateFileKeys(this._stateFile, ['resourceRoutes']) ?? {}))) return
+    try {
+      if (movedFromStateFile) await this._persistResourceRoutes()
+      await this._mergeStateFile({ resourceRoutes: undefined })
+    } catch (error) {
+      console.warn(`[buyer-proxy] Could not move saved video routes to ${VIDEO_ROUTES_FILE}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  /** Routes that could not be read may come back on a later start: until then no job is said to be retired. */
+  private _markResourceRoutesUnread(error: unknown): void {
+    this._resourceRoutesUnread = true
+    console.warn(`[buyer-proxy] Could not read saved video routes: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
   private async _persistResourceRoutes(): Promise<void> {
-    const write = this._stateWriteChain.then(() => mergeJsonStateFile(this._stateDir, this._stateFile, {
+    const write = this._stateWriteChain.then(() => mergeJsonStateFile(this._stateDir, this._videoRoutesFile, {
       resourceRoutes: this._resourceRoutes.snapshot().filter((route) => !this._retiringVideoJobs.has(`${route.protocol}\n${route.resourceId}`)),
     }))
     this._stateWriteChain = write.catch(() => {})
