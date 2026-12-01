@@ -9,6 +9,12 @@ const decoder = new TextDecoder();
 export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
+  /**
+   * An event to send while the seller is silent, so the client's stream reader sees activity: one the client's
+   * protocol defines and that changes nothing in the answer. Null before the answer started, after it ended,
+   * and for a protocol that defines none (Chat Completions).
+   */
+  keepAlive?(): Uint8Array | null;
 }
 
 export interface ParsedSseEvent {
@@ -200,9 +206,10 @@ export function reasoningUsageFields(
 /**
  * `end_turn` for a chat answer translated to Responses: the turn ends exactly when the answer
  * makes no tool call. Whether text is a finished answer is the model's to say, not the adapter's.
+ * An answer cut off by the output cap or a content filter did not end its turn.
  */
-export function responsesEndTurn(toolCallCount: number): boolean {
-  return toolCallCount === 0;
+export function responsesEndTurn(toolCallCount: number, finishReason: string | null): boolean {
+  return toolCallCount === 0 && openAIResponsesEnding(finishReason).status === 'completed';
 }
 
 /** Plain API-shape facts parsed from image generation requests. */
@@ -629,8 +636,13 @@ export function isEncryptedReasoning(message: Record<string, unknown>, field: un
 
 /** How many characters at the end of `text` could be the start of the encrypted-reasoning marker. */
 function possibleMarkerStartLength(text: string): number {
-  for (let length = Math.min(text.length, ENCRYPTED_REASONING_PREFIX.length - 1); length > 0; length--) {
-    if (ENCRYPTED_REASONING_PREFIX.startsWith(text.slice(text.length - length))) return length;
+  return partialSuffixLength(text, ENCRYPTED_REASONING_PREFIX);
+}
+
+/** How many characters at the end of `text` could be the start of `marker`: what a stream holds back. */
+export function partialSuffixLength(text: string, marker: string): number {
+  for (let length = Math.min(text.length, marker.length - 1); length > 0; length--) {
+    if (marker.startsWith(text.slice(text.length - length))) return length;
   }
   return 0;
 }
@@ -649,6 +661,57 @@ export function toStringContent(value: unknown): string {
     return toStringContentBlock(value as Record<string, unknown>);
   }
   return String(value);
+}
+
+/** How a Responses answer reports a canonical finish reason: one cut at a limit is `incomplete`, with the reason. */
+export function openAIResponsesEnding(finishReason: string | null): {
+  status: 'completed' | 'incomplete';
+  incomplete_details?: { reason: string };
+} {
+  if (finishReason === 'length') return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
+  if (finishReason === 'content_filter') return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
+  return { status: 'completed' };
+}
+
+/**
+ * The status of one item of a Responses answer, streamed or not. An answer cut at a limit was cut in the item it
+ * was writing (`writtenLast`), and in any tool call whose arguments stop mid-value; the other items are whole.
+ */
+export function openAIResponsesItemStatus(
+  ending: { status: 'completed' | 'incomplete' },
+  writtenLast: boolean,
+  toolArguments?: unknown,
+): 'completed' | 'incomplete' {
+  if (ending.status === 'completed') return 'completed';
+  return writtenLast || !toolArgumentsWhole(toolArguments) ? 'incomplete' : 'completed';
+}
+
+/**
+ * The finish reason of an answer, corrected for a seller that calls an answer its output cap cut inside a tool
+ * call finished (`tool_calls` or `stop`): when the answer used the whole cap the request set and its last
+ * call's arguments stop mid-value, the cap cut it (`length`). Without a known cap nothing is guessed.
+ */
+export function finishReasonWithCutToolCall(
+  finishReason: string | null,
+  lastToolArguments: unknown,
+  outputTokens: number,
+  maxOutputTokens: number | null | undefined,
+): string | null {
+  if (finishReason !== 'tool_calls' && finishReason !== 'stop') return finishReason;
+  if (typeof maxOutputTokens !== 'number' || maxOutputTokens <= 0 || outputTokens < maxOutputTokens) return finishReason;
+  if (typeof lastToolArguments !== 'string' || toolArgumentsWhole(lastToolArguments)) return finishReason;
+  return 'length';
+}
+
+/** Whether a tool call's arguments end where they should: none at all, or one whole JSON value. */
+function toolArgumentsWhole(args: unknown): boolean {
+  if (typeof args !== 'string' || args.trim() === '') return true;
+  try {
+    JSON.parse(args);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function mapFinishReasonToAnthropicStopReason(value: unknown): string | null {
@@ -763,9 +826,13 @@ export interface ChatStreamFinishInfo {
   usage: ReportedUsage;
   finishReason: string | null;
   toolCalls: Array<{ index: number; id: string; name: string; arguments: string }>;
+  /** The slot of the tool call written last, which an answer cut at its cap was cut in; null without calls. */
+  lastToolCallIndex: number | null;
 }
 
 export interface ChatStreamCallbacks {
+  /** A frame of the answer arrived (one with a choice), even one with nothing in it yet, such as the opening role. */
+  onChoice?(): void;
   onText(delta: string): void;
   onReasoning?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
@@ -797,6 +864,8 @@ export function createChatStreamParser(
   const slotByIndex = new Map<number, number>();
   const slotById = new Map<string, number>();
   let lastSlot: number | null = null;
+  // The call that last started or got arguments: an empty delta naming a call that is already whole is not it.
+  let lastWritten: number | null = null;
   // Once any reasoning is encrypted, the rest of this answer's reasoning is dropped: an encrypted
   // item continues in later deltas without its marker. Text that may be the start of the marker
   // (`__ENCRYPTED_` with `REASONING__…` in the next delta) is held back until the next delta decides.
@@ -852,6 +921,7 @@ export function createChatStreamParser(
         const choices = Array.isArray(p.choices) ? p.choices : [];
         const firstChoice = choices[0] && typeof choices[0] === 'object'
           ? choices[0] as Record<string, unknown> : null;
+        if (firstChoice) callbacks.onChoice?.();
         const delta = firstChoice?.delta && typeof firstChoice.delta === 'object'
           ? firstChoice.delta as Record<string, unknown> : null;
 
@@ -909,6 +979,7 @@ export function createChatStreamParser(
           if (argsDelta.length > 0) {
             callbacks.onToolCallDelta(idx, tcId, argsDelta);
           }
+          if (!existing || argsDelta.length > 0) lastWritten = idx;
         }
       }
 
@@ -917,7 +988,7 @@ export function createChatStreamParser(
         const sorted = [...toolCalls.entries()]
           .sort((a, b) => a[0] - b[0])
           .map(([index, tc]) => ({ index, ...tc }));
-        callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted });
+        callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted, lastToolCallIndex: lastWritten });
       }
     },
   };

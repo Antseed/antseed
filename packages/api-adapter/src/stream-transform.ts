@@ -1,3 +1,5 @@
+import { namespacedToolFor, type NamespacedToolNames } from './canonical.js';
+import { createLeadingThinkMarkupFilter, type LeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
@@ -8,12 +10,15 @@ import {
   openAIResponsesReasoningItem,
   makeStreamingStartResponse,
   mapFinishReasonToAnthropicStopReason,
+  openAIResponsesEnding,
   openAIResponsesFunctionCallId,
+  openAIResponsesItemStatus,
   openAIResponsesMessageId,
   parseJsonSafe,
   parseSseBuffer,
   type StreamingResponseAdapter,
   reasoningUsageFields,
+  finishReasonWithCutToolCall,
   responsesEndTurn,
   type ReportedUsage,
 } from './utils.js';
@@ -24,6 +29,10 @@ export interface ServiceApiStreamTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
+  /** The request's flattened namespace functions (see `namespacedTools` on transformRequest). */
+  namespacedTools?: NamespacedToolNames;
+  /** The request's output cap (see `maxOutputTokens` on transformRequest). */
+  maxOutputTokens?: number | null;
 }
 
 interface CanonicalStreamToolCall {
@@ -31,6 +40,8 @@ interface CanonicalStreamToolCall {
   id: string;
   name: string;
   arguments: string;
+  /** The Responses namespace of the client's tool, whose own name `name` then is. */
+  namespace?: string;
 }
 
 type CanonicalStreamEvent =
@@ -47,6 +58,8 @@ type CanonicalStreamEvent =
     endTurn?: boolean;
     usage: ReportedUsage;
     toolCalls: CanonicalStreamToolCall[];
+    /** The tool call written last, when the source says (parallel calls can interleave); else the last one. */
+    lastToolIndex?: number;
   };
 
 type CanonicalStreamNormalizer = (options: StreamTransformInternals) => ProtocolStreamNormalizer;
@@ -55,6 +68,8 @@ type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolSt
 interface StreamTransformInternals {
   fallbackModel: string | null;
   includeReasoning: boolean;
+  /** The request's flattened namespace functions: a Responses client gets a call to one under its own name and namespace. */
+  namespacedTools: NamespacedToolNames;
 }
 
 interface ProtocolStreamNormalizer {
@@ -63,6 +78,8 @@ interface ProtocolStreamNormalizer {
 
 interface ProtocolStreamRenderer {
   render(events: CanonicalStreamEvent[], chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
+  /** See `StreamingResponseAdapter.keepAlive`. */
+  keepAlive?(): Uint8Array | null;
 }
 
 const ZERO_USAGE: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
@@ -91,17 +108,60 @@ export function createStreamingAdapter(
   const internals = {
     fallbackModel: options.fallbackModel ?? null,
     includeReasoning: options.includeReasoning === true,
+    namespacedTools: options.namespacedTools ?? {},
   };
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
+  // Only a Chat Completions server leaks think markup into the answer; other sellers' text is the answer.
+  const thinkMarkup = options.from === 'openai-chat-completions' ? createLeadingThinkMarkupFilter() : null;
 
   return {
     adaptStart: makeStreamingStartResponse,
     adaptChunk(chunk) {
-      const events = normalizer.feed(chunk);
+      const fed = normalizer.feed(chunk);
+      const events = withCutToolCall(thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed, options.maxOutputTokens);
       return renderer.render(events, chunk);
     },
+    keepAlive: () => renderer.keepAlive?.() ?? null,
   };
+}
+
+/** The end of an answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `finishReasonWithCutToolCall`). */
+function withCutToolCall(events: CanonicalStreamEvent[], maxOutputTokens: number | null | undefined): CanonicalStreamEvent[] {
+  return events.map((event) => {
+    if (event.type !== 'response_done') return event;
+    // The call written last is the one a cap cut, which parallel calls that interleave make other than the last slot.
+    const lastWritten = event.toolCalls.find((call) => call.index === event.lastToolIndex) ?? event.toolCalls.at(-1);
+    const finishReason = finishReasonWithCutToolCall(event.finishReason, lastWritten?.arguments, event.usage.outputTokens, maxOutputTokens);
+    if (finishReason === event.finishReason) return event;
+    return { ...event, finishReason, ...(event.endTurn !== undefined ? { endTurn: responsesEndTurn(event.toolCalls.length, finishReason) } : {}) };
+  });
+}
+
+/**
+ * The answer's text events with any think markup a seller leaked at its start taken out: a leading block's
+ * text becomes reasoning. Text held back while its start could still be a tag is released before a tool call
+ * or the end, whichever comes first, so it keeps its place in the answer.
+ */
+function withoutLeadingThinkMarkup(events: CanonicalStreamEvent[], filter: LeadingThinkMarkupFilter): CanonicalStreamEvent[] {
+  const out: CanonicalStreamEvent[] = [];
+  const pushPieces = (pieces: ThinkMarkupPiece[]): void => {
+    for (const piece of pieces) {
+      out.push(piece.kind === 'text' ? { type: 'text_delta', delta: piece.text } : { type: 'reasoning_delta', delta: piece.text });
+    }
+  };
+  for (const event of events) {
+    if (event.type === 'text_delta') {
+      pushPieces(filter.push(event.delta));
+      continue;
+    }
+    // Held text goes out before a tool call, where the seller sent it: after the call, a Messages client would
+    // get a second block at index 0 and a Responses client the items out of order.
+    if (event.type === 'tool_call_start') pushPieces(filter.release());
+    if (event.type === 'response_done') pushPieces(filter.end(responsesEndTurn(event.toolCalls.length, event.finishReason)));
+    out.push(event);
+  }
+  return out;
 }
 
 function createChatStreamNormalizer(options: StreamTransformInternals): ProtocolStreamNormalizer {
@@ -120,6 +180,11 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
   };
 
   const parser = createChatStreamParser({
+    // The answer has started once its first frame arrives, even one that only names the assistant role:
+    // a seller may pause after it, and the client's stream must be open for keep-alives to reach it.
+    onChoice() {
+      emitStart(parser.getId(), parser.getModel());
+    },
     onText(delta) {
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'text_delta', delta });
@@ -142,9 +207,10 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
         id: info.id,
         model: info.model,
         finishReason: info.finishReason,
-        endTurn: responsesEndTurn(info.toolCalls.length),
+        endTurn: responsesEndTurn(info.toolCalls.length, info.finishReason),
         usage: info.usage,
         toolCalls: info.toolCalls,
+        ...(info.lastToolCallIndex !== null ? { lastToolIndex: info.lastToolCallIndex } : {}),
       });
     },
   }, {
@@ -506,6 +572,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
 
 function createAnthropicStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   let messageStarted = false;
+  let messageStopped = false;
   // Each block takes the next index when it first appears, whatever the order: thinking, text, each
   // tool call, and text again after a call.
   let nextBlockIndex = 0;
@@ -738,6 +805,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
             },
           });
           emitted.push({ event: 'message_stop', data: { type: 'message_stop' } });
+          messageStopped = true;
         }
       }
 
@@ -748,6 +816,11 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
         return [{ requestId: chunk.requestId, data: new Uint8Array(0), done: true }];
       }
       return [];
+    },
+    // Anthropic's own keep-alive, which its API sends during a stream and its SDKs skip.
+    keepAlive() {
+      if (!messageStarted || messageStopped) return null;
+      return encodeSseEvents([{ event: 'ping', data: { type: 'ping' } }]);
     },
   };
 }
@@ -773,6 +846,8 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   let nextOutputIndex = 0;
   let messageOutputIndex: number | null = null;
   const toolOutputIndexes = new Map<number, number>();
+  // The item the answer wrote last, the text or a tool call's index: an answer cut at a limit was cut there.
+  let lastWritten: 'text' | number | null = null;
 
   const pushEvent = (
     emitted: Array<{ event?: string; data: unknown | string }>,
@@ -805,22 +880,22 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   };
   // The finished message and tool calls, in output_index order.
   type AnswerItem =
-    | { type: 'message'; id: string; role: 'assistant'; status: 'completed'; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
-    | { type: 'function_call'; outputIndex: number; id: string; call_id: string; name: string; arguments: string; status: 'completed' };
-  const answerItems = (): Array<{ index: number; item: AnswerItem }> => {
+    | { type: 'message'; id: string; role: 'assistant'; status: 'completed' | 'incomplete'; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
+    | { type: 'function_call'; id: string; call_id: string; name: string; namespace?: string; arguments: string; status: 'completed' | 'incomplete' };
+  const answerItems = (ending: ReturnType<typeof openAIResponsesEnding>): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
     if (outputStarted) {
       items.push({
         index: getMessageOutputIndex(),
-        item: { type: 'message', id: getMessageId(), role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: textBuffer, annotations: [] }], ...phase },
+        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(ending, lastWritten === 'text'), content: [{ type: 'output_text', text: textBuffer, annotations: [] }], ...phase },
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
       const outputIndex = getToolOutputIndex(toolCall.index);
       items.push({
         index: outputIndex,
-        item: { type: 'function_call', outputIndex, id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, arguments: toolCall.arguments, status: 'completed' },
+        item: { type: 'function_call', id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, ...namespaceOf(toolCall), arguments: toolCall.arguments, status: openAIResponsesItemStatus(ending, lastWritten === toolCall.index, toolCall.arguments) },
       });
     }
     return items.sort((a, b) => a.index - b.index);
@@ -887,6 +962,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           closeReasoning(emitted);
           ensureTextOutputStarted(emitted);
           textBuffer += event.delta;
+          lastWritten = 'text';
           pushEvent(emitted, 'response.output_text.delta', {
             output_index: getMessageOutputIndex(),
             item_id: getMessageId(),
@@ -921,13 +997,17 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         if (event.type === 'tool_call_start') {
           closeReasoning(emitted);
           ensureResponseCreated(emitted, null);
-          const toolCall = {
+          // A call to a flattened namespace function goes back under the tool's own name and its namespace.
+          const origin = namespacedToolFor(options.namespacedTools, event.name);
+          const toolCall: CanonicalStreamToolCall = {
             index: event.index,
             id: event.id || `call_${event.index + 1}`,
-            name: event.name || 'tool',
+            name: origin?.name ?? (event.name || 'tool'),
             arguments: '',
+            ...(origin ? { namespace: origin.namespace } : {}),
           };
           toolCalls.set(event.index, toolCall);
+          lastWritten = event.index;
           const itemId = openAIResponsesFunctionCallId(toolCall.id);
           pushEvent(emitted, 'response.output_item.added', {
             output_index: getToolOutputIndex(event.index),
@@ -936,6 +1016,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               id: itemId,
               call_id: toolCall.id,
               name: toolCall.name,
+              ...namespaceOf(toolCall),
               arguments: '',
               status: 'in_progress',
             },
@@ -952,6 +1033,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           };
           const toolCall = { ...existing, arguments: existing.arguments + event.argumentsDelta };
           toolCalls.set(event.index, toolCall);
+          lastWritten = event.index;
           pushEvent(emitted, 'response.function_call_arguments.delta', {
             output_index: getToolOutputIndex(event.index),
             item_id: openAIResponsesFunctionCallId(toolCall.id),
@@ -963,11 +1045,14 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 
         if (event.type === 'response_done') {
           ensureResponseCreated(emitted, null);
+          const ending = openAIResponsesEnding(event.finishReason);
+          // The finished message and tool calls, built once for their `.done` events and the final response.
+          const finished = answerItems(ending);
           if (!outputDone) {
             outputDone = true;
             const msgId = getMessageId();
             closeReasoning(emitted);
-            for (const { item } of answerItems()) {
+            for (const { index, item } of finished) {
               if (item.type === 'message') {
                 pushEvent(emitted, 'response.output_text.done', {
                   output_index: getMessageOutputIndex(),
@@ -986,31 +1071,26 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
                 continue;
               }
               pushEvent(emitted, 'response.function_call_arguments.done', {
-                output_index: item.outputIndex,
+                output_index: index,
                 item_id: item.id,
                 call_id: item.call_id,
                 name: item.name,
                 arguments: item.arguments,
               });
-              const { outputIndex, ...functionCall } = item;
-              pushEvent(emitted, 'response.output_item.done', { output_index: outputIndex, item: functionCall });
+              pushEvent(emitted, 'response.output_item.done', { output_index: index, item });
             }
           }
 
-          pushEvent(emitted, 'response.completed', {
+          pushEvent(emitted, `response.${ending.status}`, {
             response: {
               id: getResponseId(),
               object: 'response',
               model: responseModel,
-              status: 'completed',
+              ...ending,
               created_at: createdAt,
               output: [
                 ...(reasoning === 'none' ? [] : [getReasoningItem()]),
-                ...answerItems().map(({ item }) => {
-                  if (item.type === 'message') return item;
-                  const { outputIndex: _outputIndex, ...functionCall } = item;
-                  return functionCall;
-                }),
+                ...finished.map(({ item }) => item),
               ],
               output_text: textBuffer,
               ...(event.endTurn !== undefined ? { end_turn: event.endTurn } : {}),
@@ -1028,6 +1108,25 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         return [{ requestId: chunk.requestId, data: new Uint8Array(0), done: true }];
       }
       return [];
+    },
+    // `response.in_progress`: a Responses event that carries no output, which the openai SDK, Codex and pi-ai
+    // read without changing the answer. A comment line would not do: SSE parsers drop comments, so a client's
+    // idle timer never sees them.
+    keepAlive() {
+      if (!responseCreated || outputDone) return null;
+      const emitted: Array<{ event?: string; data: unknown | string }> = [];
+      pushEvent(emitted, 'response.in_progress', {
+        response: {
+          id: getResponseId(),
+          object: 'response',
+          model: responseModel,
+          status: 'in_progress',
+          created_at: createdAt,
+          output: [],
+          output_text: '',
+        },
+      });
+      return encodeSseEvents(emitted);
     },
   };
 }
@@ -1072,6 +1171,10 @@ function openAIResponsesStreamFinishReason(
     return null;
   }
   return toolCalls.size > 0 ? 'tool_calls' : 'stop';
+}
+
+function namespaceOf(call: { namespace?: string }): { namespace?: string } {
+  return call.namespace ? { namespace: call.namespace } : {};
 }
 
 function responseToolCallId(value: unknown, index: number): string {
