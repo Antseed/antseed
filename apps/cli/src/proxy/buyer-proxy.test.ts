@@ -2,10 +2,12 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { invokeProxy, makeProxyRequest, makeProxyResponse } from './proxy-test-support.js'
-import test, { type TestContext } from 'node:test'
+import test from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
@@ -52,6 +54,17 @@ import {
   overrideRoutedModelInBody,
   SYSTEM_ROUTED_MODEL_HEADER,
 } from './request-utils.js'
+
+/** The proxy's conversation store, typed, without widening the proxy's API. */
+function conversationStoreForTest(proxy: BuyerProxy): ConversationStore {
+  return proxy['_conversations']
+}
+
+/** Peer ids in the discovered peer list a buyer saved to `dir`. */
+async function persistedPeerIds(dir: string): Promise<string[]> {
+  const state = JSON.parse(await readFile(join(dir, 'buyer.state.json'), 'utf8')) as { discoveredPeers?: Array<{ peerId: string }> }
+  return state.discoveredPeers?.map((peer) => peer.peerId) ?? []
+}
 
 function makePeer(seed: string, providers: string[]): PeerInfo {
   const repeated = (seed.repeat(40) + 'a'.repeat(40)).slice(0, 40)
@@ -198,7 +211,7 @@ test('restored router peers without signed announcements return a discovery erro
   assert.doesNotMatch(response.body, /filter|TypeError/)
 })
 
-test('the buyer and chat router selections pass their cost/quality tradeoff to the routing client', async (testContext) => {
+test('the buyer and chat router selections pass their cost/quality tradeoff to the routing client', async () => {
   const inferencePeer = makeRankedRoutingFixture().peers[0]!
   const routingPeer = makePeer('d', ['alternative'])
   routingPeer.metadata = { peerId: routingPeer.peerId, version: 12, region: 'test', timestamp: Date.now(), signature: '',
@@ -219,10 +232,7 @@ test('the buyer and chat router selections pass their cost/quality tradeoff to t
   const router = localPlugin.createRouter({})
   const peers = [inferencePeer, routingPeer]
   const proxy = makeBuyerProxyWithPeers(peers, peers, router, undefined, undefined, client)
-  const directory = await mkdtemp(join(tmpdir(), 'antseed-client-selection-'))
-  const store = new ConversationStore(directory)
-  testContext.after(async () => { await store.flush(); await rm(directory, { recursive: true, force: true }) })
-  ;(proxy as any)._conversations = store
+  const store = conversationStoreForTest(proxy)
   ;(proxy as any)._mergeStateFile = async () => {}
   let inferenceCalls = 0
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
@@ -373,12 +383,9 @@ function chatRouterSelection(peer: string, costQualityTradeoff: number) {
   return { kind: 'router' as const, service: { peerId: peer.repeat(40), provider: 'alpha', serviceId: 'alpha-route' }, options: { cost_quality_tradeoff: costQualityTradeoff } }
 }
 
-async function makeConversationRoutingFixture(context: TestContext) {
+function makeConversationRoutingFixture() {
   const fixture = makeRankedRoutingFixture([])
-  const directory = await mkdtemp(join(tmpdir(), 'antseed-chat-routing-'))
-  const store = new ConversationStore(directory)
-  context.after(async () => { await store.flush(); await rm(directory, { recursive: true, force: true }) })
-  ;(fixture.proxy as any)._conversations = store
+  const store = conversationStoreForTest(fixture.proxy)
   ;(fixture.proxy as any)._mergeStateFile = async () => {}
   const client = (fixture.proxy as any)._modelRoutingClient as ModelRoutingClientApi
   setRouter(fixture.proxy, chatRouterSelection('c', 5))
@@ -393,11 +400,11 @@ async function makeConversationRoutingFixture(context: TestContext) {
     headers: { 'x-vpr-session-id': session, ...(parent ? { 'x-parent-session-id': parent } : {}) },
     body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] },
   }))
-  return { ...fixture, directory, store, client, captured, update, request }
+  return { ...fixture, store, client, captured, update, request }
 }
 
-test('chats keep independent routing-service targets and tradeoffs while unconfigured chats inherit defaults', async (context) => {
-  const { proxy, store, captured, update, request } = await makeConversationRoutingFixture(context)
+test('chats keep independent routing-service targets and tradeoffs while unconfigured chats inherit defaults', async () => {
+  const { proxy, store, captured, update, request } = makeConversationRoutingFixture()
   const first = chatRouterSelection('d', 9)
   const second = chatRouterSelection('e', 1)
   assert.equal((await update('chat-a', first)).statusCode, 200)
@@ -416,8 +423,8 @@ test('chats keep independent routing-service targets and tradeoffs while unconfi
   assert.equal(captured.at(-1)!.options?.cost_quality_tradeoff, 3)
 })
 
-test('chat routing overrides beat the buyer model default, inherit into children, and yield to explicit model pins', async (context) => {
-  const { proxy, peers, calls, captured, update, request, store } = await makeConversationRoutingFixture(context)
+test('chat routing overrides beat the buyer model default, inherit into children, and yield to explicit model pins', async () => {
+  const { proxy, peers, calls, captured, update, request, store } = makeConversationRoutingFixture()
   ;setDefaultModel(proxy, 'model-b')
     store.setPinnedModel('vpr:chat-a', 'model-b', 'user')
   const selection = chatRouterSelection('d', 9)
@@ -440,8 +447,8 @@ test('chat routing overrides beat the buyer model default, inherit into children
   assert.equal(JSON.parse(Buffer.from(calls.requests.at(-1)!.request.body).toString()).model, 'model-b')
 })
 
-test('chat routing updates reject malformed selections without partially changing the chat', async (context) => {
-  const { proxy, store, update } = await makeConversationRoutingFixture(context)
+test('chat routing updates reject malformed selections without partially changing the chat', async () => {
+  const { proxy, store, update } = makeConversationRoutingFixture()
   const selection = chatRouterSelection('d', 9)
   assert.equal((await update('chat-a', selection)).statusCode, 200)
   for (const invalid of [[], { kind: 'model', model: 'model-a' }, { kind: 'router' },
@@ -460,23 +467,20 @@ test('chat routing updates reject malformed selections without partially changin
   assert.equal(body.statusCode, 400)
 })
 
-test('persisted chat overrides route after reload and fail closed when the router stops listing the models', async (context) => {
-  const { proxy, directory, store, client, captured, update, request } = await makeConversationRoutingFixture(context)
+test('a chat\'s router override routes its requests, and fails closed when the router stops listing the models', async () => {
+  const { proxy, client, captured, update, request } = makeConversationRoutingFixture()
   const selection = chatRouterSelection('d', 9)
   await update('chat-a', selection)
-  await store.flush()
-  ;(proxy as any)._conversations = new ConversationStore(directory)
   assert.equal((await request('chat-a')).statusCode, 200)
   assert.equal(captured[0]!.options?.cost_quality_tradeoff, selection.options?.cost_quality_tradeoff)
   client.listModels = listModelsWith(['model-z'])
   ;(proxy as any)._routingModels.invalidate(selection.service)
   assert.equal((await request('chat-a')).statusCode, 422)
   assert.equal(captured.length, 1)
-  await (proxy as any)._conversations.flush()
 })
 
-test('chat and buyer selection changes leave in-flight requests using their original selection', { timeout: 5_000 }, async (context) => {
-  const { proxy, peers, client, update, request } = await makeConversationRoutingFixture(context)
+test('chat and buyer selection changes leave in-flight requests using their original selection', { timeout: 5_000 }, async () => {
+  const { proxy, peers, client, update, request } = makeConversationRoutingFixture()
   await update('chat-a', chatRouterSelection('d', 9))
   await update('chat-b', chatRouterSelection('e', 1))
   const waiting = new Map<string, { signal: AbortSignal; finish: () => void }>()
@@ -613,13 +617,10 @@ test('a router pinned as the default route serves the antseed alias through that
   assert.equal(JSON.parse(Buffer.from(calls.requests[0]!.request.body).toString()).model, 'model-a')
 })
 
-test('a chat pinned to a router is ranked on every turn, through the alias and the system proxy', async (context) => {
+test('a chat pinned to a router is ranked on every turn, through the alias and the system proxy', async () => {
   const fixture = makePinnedRouterFixture()
   const { proxy, calls, captured, target, model } = fixture
-  const directory = await mkdtemp(join(tmpdir(), 'antseed-router-pin-'))
-  const store = new ConversationStore(directory)
-  context.after(async () => { await store.flush(); await rm(directory, { recursive: true, force: true }) })
-  ;(proxy as any)._conversations = store
+  const store = conversationStoreForTest(proxy)
   ;(proxy as any)._mergeStateFile = async () => {}
   setDefaultModel(proxy, 'model-b')
   store.touch({ tool: 'vpr', sessionKey: 'chat-r' })
@@ -639,15 +640,12 @@ test('a chat pinned to a router is ranked on every turn, through the alias and t
   assert.equal(store.get('vpr:chat-r')?.pinnedModel, model)
 })
 
-test('a chat\'s own router wins over a router pinned as the default route', async (context) => {
+test('a chat\'s own router wins over a router pinned as the default route', async () => {
   const { proxy, peers, routingPeer, calls, captured, model } = makePinnedRouterFixture()
   const chatRouter = makeRoutingPeer('e')
   const allPeers = [...peers, routingPeer, chatRouter]
   ;(proxy as any)._getPeers = async () => allPeers
-  const directory = await mkdtemp(join(tmpdir(), 'antseed-router-chat-'))
-  const store = new ConversationStore(directory)
-  context.after(async () => { await store.flush(); await rm(directory, { recursive: true, force: true }) })
-  ;(proxy as any)._conversations = store
+  const store = conversationStoreForTest(proxy)
   ;(proxy as any)._mergeStateFile = async () => {}
   setDefaultModel(proxy, model)
   store.touch({ tool: 'vpr', sessionKey: 'chat-b' })
@@ -668,12 +666,8 @@ test('a chat\'s own router wins over a router pinned as the default route', asyn
   assert.equal(calls.routing, 2)
 })
 
-test('an automatic chat route never turns a seller into a router pin', async (context) => {
+test('an automatic chat route never turns a seller into a router pin', async () => {
   const { proxy, calls } = makePinnedRouterFixture()
-  const directory = await mkdtemp(join(tmpdir(), 'antseed-router-auto-'))
-  const store = new ConversationStore(directory)
-  context.after(async () => { await store.flush(); await rm(directory, { recursive: true, force: true }) })
-  ;(proxy as any)._conversations = store
   setDefaultModel(proxy, 'model-b')
   const response = await invokeProxy(proxy, makeProxyRequest({
     headers: { 'x-vpr-session-id': 'chat-plain' },
@@ -2113,16 +2107,55 @@ test('BuyerProxy reloads model routing preferences from config', async (t) => {
   })
 })
 
-test('BuyerProxy starts incremental discovery on startup', async (t) => {
+test('the complete startup sweep is written when it ends, not after the batch interval', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-proxy-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  let sweepCalls = 0
+  let finishSweep!: () => void
+  const sweep = new Promise<PeerInfo[]>((resolve) => { finishSweep = () => resolve([]) })
+  const discovered = new EventEmitter()
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
     dataDir: dir,
     node: {
       router: null,
-      on: () => undefined,
+      on: discovered.on.bind(discovered),
+      startBackgroundPeerDiscoverySweep: () => {},
+      get peerDiscoverySweep() { return sweep },
+    } as any,
+    backgroundRefreshIntervalMs: 60 * 60_000,
+  })
+  ;(proxy as any)._refreshPeersNow = async () => []
+  t.after(() => proxy.stop())
+  const onDisk = () => persistedPeerIds(dir)
+  await proxy.start()
+
+  const first = makePeer('a', ['anthropic'])
+  const later = makePeer('b', ['openai'])
+  discovered.emit('peers:discovered', [first])
+  await (proxy as any)._stateWriteChain
+  assert.deepEqual(await onDisk(), [first.peerId], 'the first partial list is written at once')
+  discovered.emit('peers:discovered', [first, later])
+  await (proxy as any)._stateWriteChain
+  assert.deepEqual(await onDisk(), [first.peerId], 'later partial lists wait for the batch')
+
+  finishSweep()
+  await sweep
+  await new Promise((resolve) => setImmediate(resolve))
+  await (proxy as any)._stateWriteChain
+  assert.deepEqual((await onDisk()).sort(), [first.peerId, later.peerId].sort())
+})
+
+test('BuyerProxy starts incremental discovery on startup', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-proxy-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  let sweepCalls = 0
+  const discovered = new EventEmitter()
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+    port: 0,
+    dataDir: dir,
+    node: {
+      router: null,
+      on: discovered.on.bind(discovered),
       startBackgroundPeerDiscoverySweep: () => { sweepCalls += 1 },
     } as any,
     backgroundRefreshIntervalMs: 60 * 60_000,
@@ -2134,8 +2167,12 @@ test('BuyerProxy starts incremental discovery on startup', async (t) => {
 
   assert.equal(sweepCalls, 1)
   await proxy.start()
+  // Peers found after a restart of the same instance still reach the state file.
+  const peer = makePeer('a', ['anthropic'])
+  discovered.emit('peers:discovered', [peer])
   await proxy.stop()
   assert.equal(sweepCalls, 2)
+  assert.deepEqual(await persistedPeerIds(dir), [peer.peerId])
 })
 
 test('selectCandidatePeersForRouting enforces explicit provider overrides even without request protocol', () => {
@@ -2273,6 +2310,27 @@ test('peer refresh control endpoint triggers immediate refresh', async () => {
   assert.equal(refreshCalled, true)
   assert.equal(res.statusCode, 200)
   assert.deepEqual(body, { ok: true, total: 1 })
+})
+
+test('peer refresh control endpoint answers once the refreshed peers are on disk', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-refresh-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const discovered = [[makePeer('a', ['anthropic'])], [makePeer('b', ['anthropic'])]]
+  const proxy = new BuyerProxy({
+    adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+    port: 0,
+    dataDir: dir,
+    node: { discoverPeers: async () => discovered.shift() ?? [] } as any,
+  })
+  const onDisk = () => persistedPeerIds(dir)
+
+  // The first refresh fills an empty file; the second replaces a list already on disk.
+  for (const expected of [makePeer('a', []).peerId, makePeer('b', []).peerId]) {
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: '/_antseed/peers/refresh' }))
+    assert.equal(res.statusCode, 200)
+    assert.ok((await onDisk()).includes(expected))
+  }
+  await proxy.stop()
 })
 
 test('peers control endpoint exposes relay capability metadata', async () => {
@@ -4527,6 +4585,171 @@ test('POST /_antseed/peer-health/clear rejects a malformed peer id', async () =>
   assert.equal(res.statusCode, 400)
 })
 
+// A reasoning item as the adapter makes it from a chat answer of `model-a`.
+const REASONING_ITEM = {
+  type: 'reasoning',
+  id: 'rs_chatcmpl-1_0',
+  summary: [],
+  content: [{ type: 'reasoning_text', text: 'Check the disk first.' }],
+  encrypted_content: 'antseed.reasoning.v1:model-a',
+}
+const REASONING_TURN = [
+  { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'How full is the disk?' }] },
+  REASONING_ITEM,
+  { type: 'function_call', call_id: 'call_1', name: 'run', arguments: '{}' },
+  { type: 'function_call_output', call_id: 'call_1', output: '40%' },
+]
+
+/** The raw body a pinned peer receives for a non-streamed `POST` to `path` (default `/v1/responses`) with `rawBody`. */
+async function bytesSentToPeer(peer: PeerInfo, rawBody: string, path = '/v1/responses'): Promise<string> {
+  let captured: string | null = null
+  const proxy = makeBuyerProxyWithPeers([peer], [peer])
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string; body: Uint8Array }) => {
+    captured = new TextDecoder().decode(request.body)
+    return { requestId: request.requestId, statusCode: 500, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"error":{"message":"stop"}}') }
+  }
+  ;(proxy as any)._node.sendRequestStream = async () => { throw new Error('not streamed') }
+  await invokeProxy(proxy, makeProxyRequest({ path, headers: { 'x-antseed-pin-peer': peer.peerId }, rawBody }))
+  assert.ok(captured !== null, 'the peer got the request')
+  return captured
+}
+
+/** The body a pinned peer receives for a non-streamed Responses request for `model`. */
+async function bodySentToPeer(peer: PeerInfo, model: string, input: unknown[]): Promise<Record<string, unknown>> {
+  const raw = await bytesSentToPeer(peer, JSON.stringify({ model, input, tools: [{ type: 'function', name: 'run', parameters: { type: 'object' } }] }))
+  return JSON.parse(raw) as Record<string, unknown>
+}
+
+test('a Responses request to a chat seller returns reasoning only to the model that wrote it', async () => {
+  const peer = makePeer('a', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'], 'model-b': ['openai-chat-completions'] } } }
+  const reasoningOf = (body: Record<string, unknown>) =>
+    (body.messages as Array<Record<string, unknown>>).map((m) => m.reasoning_content).filter((r) => r !== undefined)
+
+  assert.deepEqual(reasoningOf(await bodySentToPeer(peer, 'model-a', REASONING_TURN)), ['Check the disk first.'])
+  assert.deepEqual(reasoningOf(await bodySentToPeer(peer, 'model-b', REASONING_TURN)), [])
+})
+
+test('a chat model\'s reasoning reaches a Responses client only when it asks for reasoning state', async () => {
+  const peer = makePeer('a', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+  const outputTypes = async (include?: string[]) => {
+    const proxy = makeBuyerProxyWithPeers([peer], [peer])
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+      requestId: request.requestId,
+      statusCode: 200,
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({
+        id: 'chatcmpl-1',
+        model: 'model-a',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'Hello.', reasoning_content: 'Think first.' } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1 },
+      })),
+    })
+    ;(proxy as any)._node.sendRequestStream = async () => { throw new Error('not streamed') }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses',
+      headers: { 'x-antseed-pin-peer': peer.peerId },
+      body: { model: 'model-a', input: 'hi', ...(include ? { include } : {}) },
+    }))
+    assert.equal(res.statusCode, 200)
+    return (JSON.parse(res.body) as { output: Array<{ type: string }> }).output.map((item) => item.type)
+  }
+
+  assert.deepEqual(await outputTypes(['reasoning.encrypted_content']), ['reasoning', 'message'])
+  assert.deepEqual(await outputTypes(), ['message'])
+})
+
+test('a chat model\'s reasoning reaches a streaming Responses client only when it asks for reasoning state', async () => {
+  const peer = makePeer('a', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+  const streamed = async (include?: string[]) => {
+    const proxy = makeBuyerProxyWithPeers([peer], [peer])
+    let sentBody: Record<string, unknown> | null = null
+    ;(proxy as any)._node.sendRequest = async () => { throw new Error('not buffered') }
+    ;(proxy as any)._node.sendRequestStream = async (
+      _peer: PeerInfo,
+      request: { requestId: string; body: Uint8Array },
+      callbacks: { onResponseStart: (...args: unknown[]) => void; onResponseChunk: (chunk: unknown) => void },
+    ) => {
+      sentBody = JSON.parse(new TextDecoder().decode(request.body)) as Record<string, unknown>
+      const frame = (delta: Record<string, unknown>, finish: string | null = null) => Buffer.from(`data: ${JSON.stringify({
+        id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'seller/label', choices: [{ index: 0, delta, finish_reason: finish }],
+      })}\n\n`)
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      for (const data of [frame({ role: 'assistant', content: '', reasoning: 'Think ' }), frame({ reasoning: 'first.' }), frame({ content: 'Hello.' }), frame({}, 'stop')]) {
+        callbacks.onResponseChunk({ requestId: request.requestId, data, done: false })
+      }
+      callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from('data: [DONE]\n\n'), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses',
+      headers: { 'x-antseed-pin-peer': peer.peerId },
+      body: { model: 'model-a', stream: true, input: 'hi', ...(include ? { include } : {}) },
+    }))
+    assert.equal(res.statusCode, 200)
+    assert.equal((sentBody as Record<string, unknown> | null)?.stream, true)
+    return res.body
+  }
+
+  const withInclude = await streamed(['reasoning.encrypted_content'])
+  assert.match(withInclude, /response\.reasoning_text\.delta/)
+  assert.match(withInclude, /antseed\.reasoning\.v1:model-a/)
+  const completedLine = withInclude.split('\n').find((line) => line.startsWith('data: {"type":"response.completed"'))
+  const completed = JSON.parse(completedLine!.slice('data: '.length)) as { response: { output: Array<{ type: string }>; end_turn: boolean } }
+  assert.deepEqual(completed.response.output.map((item) => item.type), ['reasoning', 'message'])
+  assert.equal(completed.response.end_turn, true)
+
+  assert.doesNotMatch(await streamed(), /reasoning_text|antseed\.reasoning/)
+})
+
+test('a Responses request to a Responses seller loses only the reasoning items the adapter made', async () => {
+  const peer = makePeer('a', ['openai-responses'])
+  peer.providerServiceApiProtocols = { 'openai-responses': { services: { 'example-model': ['openai-responses'] } } }
+  const native = { type: 'reasoning', id: 'rs_abc', summary: [], encrypted_content: 'opaque' }
+  const plain = { type: 'reasoning', id: 'rs_plain', summary: [], content: [{ type: 'reasoning_text', text: 'Open-weight thought.' }] }
+  const call = { type: 'function_call', id: 'call_abc', call_id: 'call_abc', name: 'run', arguments: '{}' }
+  const user = REASONING_TURN[0]
+
+  const body = await bodySentToPeer(peer, 'example-model', [user, REASONING_ITEM, native, plain, call])
+  assert.deepEqual((body.input as Array<{ type: string; id?: string }>).map((item) => item.id ?? item.type), [
+    'message', 'rs_abc', 'rs_plain', 'call_abc',
+  ])
+
+  // With nothing to drop, the seller gets the client's bytes as sent.
+  const raw = `{"model": "example-model",  "input": ${JSON.stringify([user, native, plain, call])}, "store": false}`
+  assert.equal(await bytesSentToPeer(peer, raw), raw)
+})
+
+test('a Messages request to a Messages seller loses only the thinking blocks the adapter made', async () => {
+  const peer = makePeer('a', ['anthropic'])
+  peer.providerServiceApiProtocols = { anthropic: { services: { 'example-model': ['anthropic-messages'] } } }
+  const ours = { type: 'thinking', thinking: 'Translated thoughts.', signature: 'antseed.reasoning.v1:example-model#chatcmpl-1' }
+  const unsigned = { type: 'thinking', thinking: 'Unsigned thoughts.' }
+  const signed = { type: 'thinking', thinking: 'Real thoughts.', signature: 'EqQBCkYIBxgCKkA2b3Vy' }
+  const messages = (thinking: unknown[]) => [
+    { role: 'user', content: 'How full is the disk?' },
+    { role: 'assistant', content: [...thinking, { type: 'text', text: '40%.' }] },
+    { role: 'user', content: 'And now?' },
+  ]
+
+  const sent = JSON.parse(await bytesSentToPeer(peer, JSON.stringify({
+    model: 'example-model', max_tokens: 1024, messages: messages([ours, unsigned, signed]),
+  }), '/v1/messages')) as { messages: Array<{ content: unknown }> }
+  assert.deepEqual(sent.messages[1]!.content, [unsigned, signed, { type: 'text', text: '40%.' }])
+
+  // With nothing to drop, the seller gets the client's bytes as sent.
+  const raw = `{"model": "example-model",  "max_tokens": 1024, "messages": ${JSON.stringify(messages([unsigned, signed]))}}`
+  assert.equal(await bytesSentToPeer(peer, raw, '/v1/messages'), raw)
+
+  // The tag in a text block is not one of ours to drop: the bytes still pass as sent.
+  const quoted = { type: 'text', text: `The signature was ${ours.signature}.` }
+  const rawWithTag = `{"model": "example-model",  "max_tokens": 1024, "messages": ${JSON.stringify(messages([unsigned, quoted]))}}`
+  assert.equal(await bytesSentToPeer(peer, rawWithTag, '/v1/messages'), rawWithTag)
+})
+
 test('non-stream transformed responses requests force upstream stream without streaming to client', async () => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = {
@@ -4675,6 +4898,73 @@ test('accept-sse transformed responses requests stream adapted client events wit
   assert.match(res.body, /event: content_block_delta/)
   assert.match(res.body, /"text":"hi"/)
   assert.doesNotMatch(res.body, /event: response\.completed/)
+})
+
+/** A Messages stream request through the buyer proxy to a Chat Completions seller that writes its own reasoning. */
+async function messagesStreamThroughChatSeller(thinking: Record<string, unknown> | undefined) {
+  const peer = makePeer('a', ['openai'])
+  peer.providerServiceApiProtocols = {
+    openai: { services: { 'example-model': ['openai-chat-completions'] } },
+  }
+  let capturedRequestBody: Record<string, unknown> | null = null
+  const proxy = makeBuyerProxyWithPeers([peer], [peer])
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: { requestId: string; body: Uint8Array },
+    callbacks: {
+      onResponseStart: (response: { requestId: string; statusCode: number; headers: Record<string, string>; body: Uint8Array }, metadata: { streaming: boolean }) => void
+      onResponseChunk: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void
+    },
+  ) => {
+    capturedRequestBody = parseJsonBody(request.body)
+    callbacks.onResponseStart({
+      requestId: request.requestId,
+      statusCode: 200,
+      headers: { 'content-type': 'text/event-stream' },
+      body: new Uint8Array(),
+    }, { streaming: true })
+    const frame = (delta: Record<string, unknown>, finish: string | null = null) =>
+      `data: ${JSON.stringify({ id: 'chatcmpl-1', model: 'example-model', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
+    callbacks.onResponseChunk({
+      requestId: request.requestId,
+      data: Buffer.from(
+        frame({ reasoning_content: 'Own thoughts.' }) + frame({ content: 'hi' }) + frame({}, 'stop') + 'data: [DONE]\n\n',
+      ),
+      done: false,
+    })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from('') }
+  }
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'accept': 'text/event-stream', 'x-antseed-pin-peer': peer.peerId },
+    body: {
+      model: 'example-model',
+      max_tokens: 4096,
+      messages: [{ role: 'user', content: 'hello' }],
+      ...(thinking ? { thinking } : {}),
+    },
+  }))
+  return { res, capturedRequestBody: capturedRequestBody as Record<string, unknown> | null }
+}
+
+test('a Messages client that asked for thinking gets the thoughts of a Chat Completions seller as a thinking block', async () => {
+  const { res, capturedRequestBody } = await messagesStreamThroughChatSeller({ type: 'enabled', budget_tokens: 2000 })
+  assert.equal(res.statusCode, 200)
+  assert.equal(capturedRequestBody?.['reasoning_effort'], undefined)
+  assert.match(res.body, /"content_block":\{"type":"thinking"/)
+  assert.match(res.body, /"thinking_delta","thinking":"Own thoughts\."/)
+  assert.match(res.body, /"index":1,"content_block":\{"type":"text"/)
+})
+
+test('a Messages client that did not ask for thinking gets no thinking block, whatever the seller writes', async () => {
+  for (const thinking of [undefined, { type: 'disabled' }]) {
+    const { res, capturedRequestBody } = await messagesStreamThroughChatSeller(thinking)
+    assert.equal(res.statusCode, 200)
+    assert.equal(capturedRequestBody?.['reasoning_effort'], undefined)
+    assert.doesNotMatch(res.body, /thinking/)
+    assert.match(res.body, /"index":0,"content_block":\{"type":"text"/)
+    assert.match(res.body, /"text":"hi"/)
+  }
 })
 
 test('transformed pre-stream seller errors preserve peer guidance', async () => {
@@ -5646,8 +5936,6 @@ test('per-chat pin overrides the default routed model for the antseed alias', as
     }))
     const second = store.get('codex-exec:sess-2')
     assert.equal(second?.lastModel, defaultRoute)
-    assert.equal(second?.snippet, 'second chat')
-    await store.flush()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -5688,7 +5976,6 @@ test('chat pin overrides a system-proxy-routed model on intercepted requests', a
       body: { model: proxyRoute, messages: [{ role: 'user', content: 'explicit' }] },
     }))
     assert.equal(store.get('claude-code:cc-1')?.lastModel, proxyRoute)
-    await store.flush()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -5716,7 +6003,6 @@ test('count_tokens is answered locally and never reaches a seller', async () => 
     assert.equal(routed, 0, 'count_tokens must not route to a peer')
     // It is a probe about a chat, not a turn in one.
     assert.deepEqual((proxy as any)._conversations.list(), [])
-    await (proxy as any)._conversations.flush()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -5751,22 +6037,101 @@ test('a thread the tool opened for itself never becomes a chat', async () => {
     }))
 
     assert.deepEqual(store.list().map((c: any) => c.id), ['codex-desktop:thread-real'])
-    assert.equal(store.get('codex-desktop:thread-real')?.snippet, 'yo')
-    await store.flush()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('a tracked chat turn keeps none of its prompt, and writes no conversation file, up to and after stop', async (t) => {
+  const { proxy, dir } = await makeConversationProxy()
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  setDefaultModel(proxy, `${'aa'.repeat(20)}@default-model`)
+  const store = conversationStoreForTest(proxy)
+  await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'user-agent': 'claude-cli/2.0 (external)', 'x-claude-code-session-id': 'cc_private' },
+    body: {
+      model: 'antseed',
+      messages: [{ role: 'user', content: 'summarize the acme merger memo' }],
+    },
+  }))
+
+  // The chat is tracked for routing and spend, in memory and without any of its content.
+  assert.deepEqual(store.list().map((c) => c.id), ['claude-code:cc_private'])
+  assert.equal(JSON.stringify(store.list()).includes('acme'), false, 'the conversation record holds prompt text')
+  const list = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/conversations' }))
+  assert.equal(list.statusCode, 200)
+  assert.equal(list.body.includes('acme'), false, '/_antseed/conversations returns prompt text')
+  assert.equal(list.body.includes('snippet'), false, '/_antseed/conversations returns a snippet field')
+
+  // Past the 2 seconds after which older versions saved a batch, and through the save at stop.
+  t.mock.timers.tick(5_000)
+  t.mock.timers.reset()
+  await proxy.stop()
+  assert.equal((await readdir(dir)).some((name) => name.startsWith('conversations.json')), false, 'a conversation file was written')
+})
+
+/** What an older version left: its conversation store, with the start of a prompt, and the temp file of an interrupted write. */
+async function writeLegacyConversations(dir: string): Promise<string> {
+  const legacy = JSON.stringify({
+    conversations: [{ tool: 'codex', sessionKey: 's1', snippet: 'summarize the acme merger memo', createdAt: Date.now(), lastActiveAt: Date.now() }],
+  })
+  await writeFile(join(dir, 'conversations.json'), legacy, 'utf8')
+  await writeFile(join(dir, 'conversations.json.tmp'), legacy, 'utf8')
+  return legacy
+}
+
+function makeStartableProxy(dir: string, port: number): BuyerProxy {
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+    port,
+    dataDir: dir,
+    node: { router: null, on: () => undefined, startBackgroundPeerDiscoverySweep: () => undefined } as any,
+    backgroundRefreshIntervalMs: 60 * 60_000,
+  })
+  ;(proxy as any)._refreshPeersNow = async () => []
+  return proxy
+}
+
+test('a starting buyer removes the conversation store an older version left, snippets and all', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-conv-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeLegacyConversations(dir)
+  const proxy = makeStartableProxy(dir, 0)
+
+  await proxy.start()
+  const names = await readdir(dir)
+  await proxy.stop()
+
+  assert.equal(names.includes('conversations.json'), false, 'conversations.json is still on disk')
+  assert.equal(names.includes('conversations.json.tmp'), false, 'the interrupted write is still on disk')
+  assert.equal((await readdir(dir)).some((name) => name.startsWith('conversations.json')), false)
+})
+
+test('a buyer that finds its port taken leaves the conversation store to the buyer that holds it', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-buyer-conv-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const legacy = await writeLegacyConversations(dir)
+  const running = createServer()
+  await new Promise<void>((resolve) => running.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => running.close(resolve)))
+  const proxy = makeStartableProxy(dir, (running.address() as AddressInfo).port)
+
+  await assert.rejects(proxy.start(), { code: 'EADDRINUSE' })
+
+  assert.equal(await readFile(join(dir, 'conversations.json'), 'utf8'), legacy)
+  assert.equal(await readFile(join(dir, 'conversations.json.tmp'), 'utf8'), legacy)
 })
 
 test('conversation control endpoints list, rename, pin, reject bad pins, delete', async () => {
   const { proxy, dir } = await makeConversationProxy()
   try {
     const store = (proxy as any)._conversations
-    store.touch({ tool: 'opencode', sessionKey: 'ses_x', snippet: 'refactor the login flow' })
+    store.touch({ tool: 'opencode', sessionKey: 'ses_x' })
 
     const list = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/conversations' }))
     assert.equal(list.statusCode, 200)
-    const listed = JSON.parse(list.body) as { ok: boolean; conversations: Array<{ id: string; snippet: string }> }
+    const listed = JSON.parse(list.body) as { ok: boolean; conversations: Array<{ id: string }> }
     assert.equal(listed.ok, true)
     assert.equal(listed.conversations.length, 1)
     assert.equal(listed.conversations[0]?.id, 'opencode:ses_x')
@@ -5817,7 +6182,6 @@ test('conversation control endpoints list, rename, pin, reject bad pins, delete'
     }))
     assert.equal(removed.statusCode, 200)
     assert.equal(store.get('opencode:ses_x'), null)
-    await store.flush()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -5837,7 +6201,6 @@ test('subagent requests roll up into the parent conversation', async () => {
 
     assert.equal(store.get('opencode:ses_child'), null)
     assert.notEqual(store.get('opencode:ses_parent'), null)
-    await store.flush()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -5940,8 +6303,7 @@ Input: one user message from the start of a session.`,
         messages: [{ role: 'user', content: 'fix the login bug' }],
       },
     }))
-    assert.equal(store.get('claude-code:cc_race')?.snippet, 'fix the login bug')
-    await store.flush()
+    assert.ok(store.get('claude-code:cc_race'))
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -6481,7 +6843,6 @@ test('switching a chat route while a request is in flight is not reverted when t
     assert.deepEqual(attempts, [newPeer.peerId])
     assert.equal(store.get(chatId)?.pinnedModel, `${newPeer.peerId}@claude-sonnet`)
 
-    await store.flush()
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   }

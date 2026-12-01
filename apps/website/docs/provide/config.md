@@ -52,7 +52,7 @@ Everything a seller announces lives under `seller.providers`. Each key is a labe
 | Field | Description |
 |---|---|
 | `plugin` | Plugin name (`openai`, `anthropic`, `local-llm`, …) or an npm package name. Required. |
-| `baseUrl` | Upstream API base URL, without the `/v1` suffix. Passed to the `openai`, `openai-responses`, `local-llm`, `typesafe`, `venice-video`, `fal-video`, `fal-image`, `alibaba-video` and `irp-router` plugins as their `*_BASE_URL` setting, so you don't need to export it separately. |
+| `baseUrl` | Upstream API base URL, without the `/v1` suffix. Passed to the `openai`, `openai-responses`, `local-llm`, `typesafe`, `venice-video`, `fal-video`, `fal-image`, `alibaba-video`, `runware-video`, `runware-image` and `irp-router` plugins as their `*_BASE_URL` setting, so you don't need to export it separately. |
 | `apiKeyEnv` | Name of the environment variable that holds this provider's API key, so two providers on one seller can use different keys. Applies to the `anthropic` plugin and to the same plugins as `baseUrl`, except `openai-responses`, which signs in with the Codex auth file. |
 | `pathRewrite` | Exact request paths to rewrite before forwarding upstream, for example `{ "/v1/chat/completions": "/v4/chat/completions" }`. `openai` plugin only. |
 | `fallbackUpstreams` | Backup upstreams for the same models, tried in order when the main upstream fails. `openai` plugin only. See [Backup upstreams](#backup-upstreams). |
@@ -201,6 +201,8 @@ Credentials always come from environment variables, never from `config.json`.
 | `fal-video` | fal.ai video models | `FAL_VIDEO_API_KEY` |
 | `fal-image` | fal.ai image models through the OpenAI Images API | `FAL_IMAGE_API_KEY` |
 | `alibaba-video` | Alibaba Cloud Model Studio video models (Wan, HappyHorse) | `ALIBABA_VIDEO_API_KEY` |
+| `runware-video` | Runware video models (Seedance 2.0 and 2.5, Kling 3.0) | `RUNWARE_VIDEO_API_KEY` |
+| `runware-image` | Runware image models through the OpenAI Images API | `RUNWARE_IMAGE_API_KEY` |
 | `irp-router` | Any Inference Routing Protocol router, as an `irp-suggest` routing service (`--base-url`) | `IRP_ROUTER_API_KEY`, optional |
 | `free-model-router` | An `irp-suggest` routing service that ranks free models among a buyer's candidates | None |
 | `claude-code`, `claude-oauth`, `openai-responses` | Subscription credentials, for testing only | Local keychain, OAuth token or Codex auth file |
