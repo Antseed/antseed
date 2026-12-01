@@ -1,5 +1,5 @@
 import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
-import { ResourceRoutes } from './resource-routes.js'
+import { ResourceRoutes, routeKey } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -1484,8 +1484,13 @@ export class BuyerProxy {
   private readonly _videoJobQueues = new Map<string, Promise<void>>()
   /** The saved video routes existed but could not be read at start (see `start`). */
   private _resourceRoutesUnread = false
-  /** Routes were found in buyer.state.json, where earlier versions saved them, and are not yet moved out. */
-  private _legacyResourceRoutesFound = false
+  /** Keys of the routes found in buyer.state.json, where earlier versions saved them, until they are moved out. */
+  private _legacyResourceRouteKeys: string[] | null = null
+  /**
+   * The routes file could not be read at start, and may still hold routes:
+   * it is never overwritten, so no video job is started (see `start`).
+   */
+  private _videoRoutesUnwritable = false
   /** Jobs whose retirement is being saved: left out of the saved routes, still routable in memory until the save succeeds. */
   private readonly _retiringVideoJobs = new Set<string>()
 
@@ -2882,14 +2887,22 @@ export class BuyerProxy {
    * buyer owns the listener (`_moveLegacyResourceRoutes`).
    */
   private async _loadResourceRoutes(): Promise<void> {
-    // When the routes file was last written; null while there is none yet.
-    let savedAt: number | null = null
+    this._videoRoutesUnwritable = false
+    this._legacyResourceRouteKeys = null
+    // Routes already moved out of buyer.state.json by a move not yet finished; null while there is no routes file.
+    let moved: Set<unknown> | null = null
     try {
-      const saved = JSON.parse(await readFile(this._videoRoutesFile, 'utf8'))
+      const saved = JSON.parse(await readFile(this._videoRoutesFile, 'utf8')) as { resourceRoutes?: unknown; movedFromStateFile?: unknown }
       this._resourceRoutes.hydrate(saved.resourceRoutes)
-      savedAt = Number.isFinite(saved.savedAt) ? saved.savedAt : Infinity
+      moved = new Set(Array.isArray(saved.movedFromStateFile) ? saved.movedFromStateFile : [])
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return this._markResourceRoutesUnread(error)
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this._markResourceRoutesUnread(error)
+        // A file that is not JSON is set aside and a new one started. One that could not be read is never overwritten.
+        const setAside = error instanceof SyntaxError
+          && await rename(this._videoRoutesFile, `${this._videoRoutesFile}.unreadable`).then(() => true, () => false)
+        this._videoRoutesUnwritable = !setAside
+      }
     }
     let legacy: unknown
     try {
@@ -2899,22 +2912,30 @@ export class BuyerProxy {
       return
     }
     if (legacy === undefined) return
-    // Routes created before the routes file was last written were moved
-    // already, and a job retired since must stay retired. Later ones come from
-    // an older buyer run after this one (a rollback) and are kept.
-    const movedBefore = savedAt
-    this._resourceRoutes.hydrate(Array.isArray(legacy) && movedBefore !== null
-      ? legacy.filter((route) => route?.createdAt > movedBefore)
-      : legacy)
-    this._legacyResourceRoutesFound = true
+    const entries: unknown[] = Array.isArray(legacy) ? legacy : []
+    const keyOf = (route: unknown): string => {
+      const { protocol, resourceId } = (route ?? {}) as { protocol?: unknown; resourceId?: unknown }
+      return routeKey(String(protocol), String(resourceId))
+    }
+    // A route moved already keeps what happened to it since (a retired job stays retired). The others were
+    // saved by an older buyer run after the move (a rollback), and are taken over.
+    this._resourceRoutes.hydrate(entries.filter((route) => !moved?.has(keyOf(route))))
+    if (!this._videoRoutesUnwritable) this._legacyResourceRouteKeys = entries.map(keyOf)
   }
 
-  /** Writes the routes found in buyer.state.json to their own file, then removes them from the state file. */
+  /**
+   * Writes the routes found in buyer.state.json to their own file, then
+   * removes them from the state file. The routes file names them as moved
+   * until then, so a move cut short never brings back a job retired since.
+   */
   private async _moveLegacyResourceRoutes(): Promise<void> {
-    if (!this._legacyResourceRoutesFound) return
+    const moved = this._legacyResourceRouteKeys
+    if (!moved) return
     try {
-      await this._persistResourceRoutes()
-      if (await this._mergeStateFile({ resourceRoutes: undefined })) this._legacyResourceRoutesFound = false
+      await this._persistResourceRoutes({ movedFromStateFile: moved })
+      if (!await this._mergeStateFile({ resourceRoutes: undefined })) return
+      this._legacyResourceRouteKeys = null
+      await this._persistResourceRoutes({ movedFromStateFile: undefined })
     } catch (error) {
       console.warn(`[buyer-proxy] Could not move saved video routes to ${VIDEO_ROUTES_FILE}: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -2926,9 +2947,10 @@ export class BuyerProxy {
     console.warn(`[buyer-proxy] Could not read saved video routes: ${error instanceof Error ? error.message : String(error)}`)
   }
 
-  private async _persistResourceRoutes(): Promise<void> {
+  private async _persistResourceRoutes(patch: Record<string, unknown> = {}): Promise<void> {
+    if (this._videoRoutesUnwritable) throw new Error(`${VIDEO_ROUTES_FILE} could not be read at start`)
     const write = this._stateWriteChain.then(() => mergeJsonStateFile(this._stateDir, this._videoRoutesFile, {
-      savedAt: Date.now(),
+      ...patch,
       resourceRoutes: this._resourceRoutes.snapshot().filter((route) => !this._retiringVideoJobs.has(`${route.protocol}\n${route.resourceId}`)),
     }))
     this._stateWriteChain = write.catch(() => {})
@@ -4533,7 +4555,13 @@ export class BuyerProxy {
 
     if (nativeVideo) {
       // Re-classify with the body: some APIs (Venice) carry the job ID in it.
-      const prepared = prepareVideoRequest(nativeVideoRoute(serializedReq) ?? nativeVideo, serializedReq.headers, this._resourceRoutes)
+      const video = nativeVideoRoute(serializedReq) ?? nativeVideo
+      if (video.action === 'create' && this._videoRoutesUnwritable) {
+        // Its route could not be saved, so a restart would lose a job already paid for.
+        sendJson(res, 503, { error: { code: 'video_routes_unavailable', message: `Video jobs are paused: ${VIDEO_ROUTES_FILE} could not be read when the buyer started. Restart the buyer once it can be read.` } })
+        return
+      }
+      const prepared = prepareVideoRequest(video, serializedReq.headers, this._resourceRoutes)
       if ('error' in prepared) {
         // No route for the job: this buyer can never deliver or charge it. Unless its saved routes could not be
         // read at start, when the job may still be there on the next one.

@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- The buyer's state file no longer carries its video job routes. They were saved in `buyer.state.json` next to the peer cache, so each peer cache write (up to every 30 seconds) also rewrote up to 10,000 routes, megabytes on a busy buyer. Routes now live in `buyer.video-routes.json` in the buyer data dir, written only when a job starts or is retired. On its first start the buyer moves the routes an older version saved and removes them from `buyer.state.json`; an older version started on that data dir afterwards no longer sees them, so a video job started before that downgrade can no longer be retrieved through it.
+- The buyer's state file no longer carries its video job routes. They were saved in `buyer.state.json` next to the peer cache, so each peer cache write (up to every 30 seconds) also rewrote up to 10,000 routes, megabytes on a busy buyer. Routes now live in `buyer.video-routes.json` in the buyer data dir, written only when a job starts or is retired. Once it is the buyer running, it moves the routes an older version saved and removes them from `buyer.state.json`; an older version started on that data dir afterwards no longer sees them, so a video job started before that downgrade can no longer be retrieved through it (jobs that older version starts are taken over on the next upgrade). A routes file that is not JSON is renamed `buyer.video-routes.json.unreadable` and a new one started; one that cannot be read is never overwritten, and new video jobs are refused with `video_routes_unavailable` (503) until the buyer restarts and can read it.
 
 ## 2026-12-01 — CLI 0.1.269, Desktop 0.2.103
 

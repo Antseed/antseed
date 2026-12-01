@@ -61,6 +61,6 @@ export class ResourceRoutes {
   }
 }
 
-function routeKey(protocol: NativeVideoProtocol, resourceId: string): string {
+export function routeKey(protocol: string, resourceId: string): string {
   return `${protocol}\n${resourceId}`
 }
