@@ -341,10 +341,11 @@ Every event, from every product, includes this envelope:
 The buyer remembers each conversation's turn count and last seller in memory
 only (at most 5,000 conversations, the least recent dropped first), so the
 counts start over when the buyer restarts, and when telemetry is turned off or
-on: turns it did not see are never counted. The seller a turn is compared with
-is the one whose whole answer the buyer last passed on in that conversation,
-whether or not telemetry was on then; an answer that failed, was empty or was
-cut off does not count.
+on: turns it did not see are never counted, and a request still running across
+that change is not reported. The seller a turn is compared with is the one
+whose whole answer the client last got in that conversation, whether or not
+telemetry was on then; an answer that failed, was empty, was cut off or never
+fully reached the client does not count.
 
 A gateway's buyer sends the same events, never with a key, member, workspace
 or end-user id, name or label.

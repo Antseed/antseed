@@ -4910,6 +4910,12 @@ export class BuyerProxy {
     return { request: serializedReq, conversationId: trackedConversationId }
   }
 
+  /** Makes `route` the chat's last answer once the client has the whole reply: one cut off on its way is not an answer. */
+  private _recordAnswerOnDelivery(res: ServerResponse, conversationId: string, route: string): void {
+    if (res.writableFinished) this._conversations.recordAnswer(conversationId, route)
+    else res.once('finish', () => this._conversations.recordAnswer(conversationId, route))
+  }
+
   /** Send a fixed-model or pinned-seller request without buying a model recommendation. */
   private async _dispatchDirectModelRequest(res: ServerResponse, context: BuyerDispatchContext): Promise<void> {
     const prepared = this._prepareInferenceRequest(res, context)
@@ -5295,10 +5301,9 @@ export class BuyerProxy {
             // Only a seller that answered becomes the chat's route: an error
             // must not pin later turns to it.
             if (trackedConversationId && answered) {
-              this._conversations.recordRoutedModel(trackedConversationId, `${selected.peer.peerId}@${selected.serviceId}`, {
-                pinAtRouting: conversationPinAtRouting,
-                answered: true,
-              })
+              const route = `${selected.peer.peerId}@${selected.serviceId}`
+              this._conversations.recordRoutedModel(trackedConversationId, route, conversationPinAtRouting)
+              this._recordAnswerOnDelivery(res, trackedConversationId, route)
             }
             return result
           }
@@ -5564,12 +5569,11 @@ export class BuyerProxy {
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     if (trace && result.done && result.interrupted) trace.interrupted = result.interrupted
     if (result.done && trackedConversationId && pinnedServiceId) {
+      const route = `${selectedPeer.peerId}@${pinnedServiceId}`
+      this._conversations.recordRoutedModel(trackedConversationId, route, conversationPinAtRouting)
       // A cancelled, broken, empty or failed answer still leaves the chat on its
       // pinned seller, but only a whole answer makes it the one that answered last.
-      this._conversations.recordRoutedModel(trackedConversationId, `${selectedPeer.peerId}@${pinnedServiceId}`, {
-        pinAtRouting: conversationPinAtRouting,
-        answered: isAnswer(result, res.statusCode),
-      })
+      if (isAnswer(result, res.statusCode)) this._recordAnswerOnDelivery(res, trackedConversationId, route)
     }
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it.
@@ -5790,6 +5794,40 @@ export class BuyerProxy {
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => SerializedHttpResponse) | null = null
     let streamResponseAdapter: StreamingResponseAdapter | null = null
+    // The end of a reply that was not streamed, on either path: whether to ask
+    // another seller, the seller's health, and the reply itself.
+    const finishBufferedResponse = (
+      response: SerializedHttpResponse,
+      { responseHeaders, latencyMs, outputTokens, modelNotFound, responseFault, isVideo }: {
+        responseHeaders: Record<string, string>
+        latencyMs: number
+        outputTokens: number
+        modelNotFound: boolean
+        responseFault: ReturnType<typeof responseFaultAttribution>
+        isVideo: boolean
+      },
+    ): PeerDispatchResult => {
+      const answeredEmpty = response.statusCode < 300 && !isVideo
+        && isEmptyAnswer(response.headers['content-type'], response.body)
+      // Only an automatically chosen seller's empty answer is retried or counted against it.
+      const emptyFromChosenSeller = answeredEmpty && !pinned
+      const emptyAnswer = extraAttempt && emptyFromChosenSeller
+      if (emptyAnswer || shouldTryNextPeer(response.statusCode, {
+        modelNotFound,
+        pinned,
+        gatewayAutoRoute,
+        extraAttempt: extraAttempt && responseFault !== 'buyer',
+        buyerFault: responseFault === 'buyer',
+      })) {
+        return { done: false, statusCode: response.statusCode, responseBody: Buffer.from(response.body), responseHeaders, errorMessage: null, modelNotFound, emptyAnswer }
+      }
+      if (response.statusCode < 300 && !emptyFromChosenSeller && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
+        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: latencyMs, outputTokens, streamed: false })
+      }
+      res.writeHead(response.statusCode, responseHeaders)
+      res.end(Buffer.from(response.body))
+      return { done: true, emptyAnswer: answeredEmpty }
+    }
 
     if (selectedRoutePlan.selection?.requiresTransform) {
       const transformKey = `${requestProtocol}→${selectedRoutePlan.selection.targetProtocol}`
@@ -5992,6 +6030,10 @@ export class BuyerProxy {
         }
 
         const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
+        // Read as the client got it: a stream without a content type is sent as SSE.
+        const servedContentType = streamed
+          ? response.headers['content-type'] || 'text/event-stream'
+          : response.headers['content-type']
         const usageTrace = responseForClient.statusCode < 400 ? traceFor(res) : undefined
         if (usageTrace) {
           // A stream's first frame (Anthropic's message_start) can carry the
@@ -6004,7 +6046,7 @@ export class BuyerProxy {
             : computeResponseTelemetry(requestForPeer, { ...response, body: fullBody }, selectedPeer)
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
-            finishReason: finishReasonFromBody(response.headers['content-type'], fullBody),
+            finishReason: finishReasonFromBody(servedContentType, fullBody),
             estimatedCostUsd: fullTelemetry.estimatedCostUsd,
           })
         }
@@ -6041,9 +6083,9 @@ export class BuyerProxy {
           // The seller's provider failed after the stream started: the wire
           // ends normally, but the answer never completed.
           const streamFailed = responseForClient.statusCode < 300
-            && hasStreamError(response.headers['content-type'], streamedBody)
+            && hasStreamError(servedContentType, streamedBody)
           const streamedEmpty = !streamFailed && responseForClient.statusCode < 300
-            && isEmptyAnswer(response.headers['content-type'], streamedBody)
+            && isEmptyAnswer(servedContentType, streamedBody)
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
           if (streamedEmpty && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
@@ -6069,35 +6111,9 @@ export class BuyerProxy {
           requestForPeer.requestId,
           latencyMs,
         )
-        const answeredEmpty = responseForClient.statusCode < 300
-          && isEmptyAnswer(responseForClient.headers['content-type'], responseForClient.body)
-        // Only an automatically chosen seller's empty answer is retried or counted against it.
-        const emptyFromChosenSeller = answeredEmpty && !pinned
-        const emptyAnswer = extraAttempt && emptyFromChosenSeller
-        if (emptyAnswer || shouldTryNextPeer(responseForClient.statusCode, {
-          modelNotFound,
-          pinned,
-          gatewayAutoRoute,
-          extraAttempt: extraAttempt && responseFault !== 'buyer',
-          buyerFault: responseFault === 'buyer',
-        })) {
-          return {
-            done: false,
-            statusCode: responseForClient.statusCode,
-            responseBody: Buffer.from(responseForClient.body),
-            responseHeaders,
-            errorMessage: null,
-            modelNotFound,
-            emptyAnswer,
-          }
-        }
-
-        if (responseForClient.statusCode < 300 && !emptyFromChosenSeller && !isControlPlaneServicesPath(requestForPeer.path)) {
-          this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: latencyMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
-        }
-        res.writeHead(responseForClient.statusCode, responseHeaders)
-        res.end(Buffer.from(responseForClient.body))
-        return { done: true, emptyAnswer: answeredEmpty }
+        return finishBufferedResponse(responseForClient, {
+          responseHeaders, latencyMs, outputTokens: telemetry.usage.outputTokens, modelNotFound, responseFault, isVideo: false,
+        })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
         const upstreamResponse = await this._node.sendRequest(selectedPeer, requestForPeer, {
@@ -6192,29 +6208,9 @@ export class BuyerProxy {
           this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
         }
 
-        // Check if retryable
-        const answeredEmpty = response.statusCode < 300 && !videoRoute
-          && isEmptyAnswer(response.headers['content-type'], response.body)
-        // Only an automatically chosen seller's empty answer is retried or counted against it.
-        const emptyFromChosenSeller = answeredEmpty && !pinned
-        const emptyAnswer = extraAttempt && emptyFromChosenSeller
-        if (emptyAnswer || shouldTryNextPeer(response.statusCode, {
-          modelNotFound,
-          pinned,
-          gatewayAutoRoute,
-          extraAttempt: extraAttempt && responseFault !== 'buyer',
-          buyerFault: responseFault === 'buyer',
-        })) {
-          return { done: false, statusCode: response.statusCode, responseBody: Buffer.from(response.body), responseHeaders, errorMessage: null, modelNotFound, emptyAnswer }
-        }
-
-        if (response.statusCode < 300 && !emptyFromChosenSeller && !videoRoute && !isControlPlaneServicesPath(requestForPeer.path)) {
-          this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: latencyMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
-        }
-        // Forward response headers and body to the HTTP client
-        res.writeHead(response.statusCode, responseHeaders)
-        res.end(Buffer.from(response.body))
-        return { done: true, emptyAnswer: answeredEmpty }
+        return finishBufferedResponse(response, {
+          responseHeaders, latencyMs, outputTokens: telemetry.usage.outputTokens, modelNotFound, responseFault, isVideo: Boolean(videoRoute),
+        })
       }
     } catch (err) {
       const latencyMs = Date.now() - startTime
