@@ -15,7 +15,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Node: sellers report buyer-requested channel close failures with a short reason and keep RPC diagnostics in local logs.
 - Node: RPC reachability probes send credentials embedded in an RPC URL (`https://user:pass@host`) as Basic auth, as payment calls do, so such an endpoint is no longer reported unreachable.
-- CLI: chain reads (balances, gas checks, auto-refuel) move on to the next Base RPC when one answers with an HTTP error such as 404, instead of failing. Errors name a fallback RPC by its position, never its URL.
+- CLI: chain reads (balances, gas checks, auto-refuel) move on to the next Base RPC when one answers with an HTTP error such as 404, instead of failing, and use a fallback RPC only once its chain id matches. Errors name a fallback RPC by its position, never its URL, and gas auto-refuel failures in `seller status`, logs and alerts carry no RPC URL.
 
 ## 2026-11-27 — CLI 0.1.264, Node 0.2.194
 ## 2026-11-30 — CLI 0.1.268, Node 0.2.197, Desktop 0.2.102

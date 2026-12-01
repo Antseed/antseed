@@ -38,7 +38,11 @@ const RPC_ENVS = ['ANTSEED_BASE_RPC_URL', 'ANTSEED_BASE_FALLBACK_RPC_URLS']
  * which cannot change where a request goes) and the Base RPC URLs (they never see a request;
  * URLs holding API keys belong in secrets, since buyers read open settings).
  */
-export const LITERAL_ENV = new RegExp(`^(?:ANTSEED_TEE_PEER_ID|${RPC_ENVS.join('|')}|OPENAI_BODY_INJECT_JSON|ANTSEED_VERIFIER_PROVIDER_[A-Z0-9_]+)$`)
+const LITERAL_ENV_NAMES = new Set(['ANTSEED_TEE_PEER_ID', ...RPC_ENVS, 'OPENAI_BODY_INJECT_JSON'])
+const VERIFIER_PROVIDER_ENV = /^ANTSEED_VERIFIER_PROVIDER_[A-Z0-9_]+$/
+export function isLiteralEnvName(name: string): boolean {
+  return LITERAL_ENV_NAMES.has(name) || VERIFIER_PROVIDER_ENV.test(name)
+}
 /**
  * The only variable a TEE seller's alerts may read their Telegram bot token from: the CLI's
  * default (DEFAULT_TELEGRAM_TOKEN_ENV in apps/cli/src/seller-alerts/settings.ts). The alerts send

@@ -19,6 +19,9 @@
  * - Requests are paced per endpoint so a burst never exceeds a few per second.
  * - Errors name the primary by its redacted origin and a fallback by its
  *   position: a fallback can be a secret, and its origin alone gives it away.
+ * - With a chain id given, a fallback answers only after its `eth_chainId`
+ *   matches; one on another chain backs off for the longest delay. A wrong
+ *   chain's zero balance would otherwise read as the real one.
  */
 import { Interface, JsonRpcProvider, Network, type JsonRpcPayload, type JsonRpcResult } from 'ethers'
 import { replaceHttpUrls, withUrlCredentials } from '@antseed/node/payments'
@@ -142,6 +145,9 @@ interface Endpoint {
   url: string
   /** How errors name the endpoint (see the header). */
   label: string
+  /** Set once the endpoint's `eth_chainId` matched; the primary needs no check. */
+  chainVerified: boolean
+  chainCheck: Promise<boolean | null> | null
   failures: number
   openUntil: number
   tokens: number
@@ -168,6 +174,7 @@ export class ChainRpcProvider extends JsonRpcProvider {
   private readonly backoffMaxMs: number
   private readonly rps: number
   private readonly multicallAddress: string
+  private readonly expectedChainId: bigint | null
   private readonly inflight = new Map<string, Promise<JsonRpcResult>>()
   private readonly constants = new Map<string, { result: unknown; until: number }>()
   private queue: QueuedCall[] = []
@@ -181,7 +188,7 @@ export class ChainRpcProvider extends JsonRpcProvider {
     super(unique[0], evmChainId ? Network.from(evmChainId) : undefined, { staticNetwork: !!evmChainId, batchMaxCount: 1 })
     this.now = options.now ?? Date.now
     this.rps = options.requestsPerSecond ?? 8
-    this.endpoints = unique.map((url, index) => ({ url, label: index === 0 ? redact(url) : `RPC fallback ${index}`, failures: 0, openUntil: 0, tokens: this.rps, refilledAt: this.now() }))
+    this.endpoints = unique.map((url, index) => ({ url, label: index === 0 ? redact(url) : `RPC fallback ${index}`, chainVerified: index === 0, chainCheck: null, failures: 0, openUntil: 0, tokens: this.rps, refilledAt: this.now() }))
     this.transport = options.transport ?? fetchTransport
     this.random = options.random ?? Math.random
     this.batchWindowMs = options.batchWindowMs === undefined ? 5 : options.batchWindowMs
@@ -191,6 +198,7 @@ export class ChainRpcProvider extends JsonRpcProvider {
     // and a sweep confirmation (two minutes) must outlive it.
     this.backoffMaxMs = options.backoffMaxMs ?? 60_000
     this.multicallAddress = options.multicallAddress ?? MULTICALL3_ADDRESS
+    this.expectedChainId = evmChainId ? BigInt(evmChainId) : null
   }
 
   get urls(): string[] {
@@ -374,6 +382,12 @@ export class ChainRpcProvider extends JsonRpcProvider {
       if (endpoint.openUntil > this.now()) continue
       attempted = true
       await this.pace(endpoint)
+      const onChain = await this.onExpectedChain(endpoint)
+      if (onChain !== true) {
+        this.trip(endpoint, onChain === false ? this.backoffMaxMs : null)
+        lastError = new RpcUnavailableError(onChain === false ? `${endpoint.label} is on another chain` : `${endpoint.label} did not answer eth_chainId`, endpoint.openUntil)
+        continue
+      }
       this.counters.requests++
       let response: RpcTransportResponse
       try {
@@ -384,23 +398,21 @@ export class ChainRpcProvider extends JsonRpcProvider {
         this.trip(endpoint, null)
         continue
       }
-      if (response.status === 429 || isRateLimited(response.body)) {
-        this.counters.rateLimited++
-        this.trip(endpoint, response.retryAfterMs ?? null)
-        lastError = new RpcUnavailableError(`${endpoint.label} is rate limiting requests`, endpoint.openUntil)
+      const { status, body: responseBody, retryAfterMs } = response
+      const rateLimited = status === 429 || isRateLimited(responseBody)
+      if (rateLimited || status >= 500 || status === 401 || status === 403 || status === 404) {
+        if (rateLimited) this.counters.rateLimited++
+        this.trip(endpoint, retryAfterMs ?? null)
+        const detail = rateLimited ? 'is rate limiting requests' : `responded with HTTP ${status}`
+        lastError = new RpcUnavailableError(`${endpoint.label} ${detail}`, endpoint.openUntil)
         continue
       }
-      if (response.status >= 500 || response.status === 401 || response.status === 403 || response.status === 404) {
-        this.trip(endpoint, response.retryAfterMs ?? null)
-        lastError = new RpcUnavailableError(`${endpoint.label} responded with HTTP ${response.status}`, endpoint.openUntil)
-        continue
-      }
-      if (response.status < 200 || response.status >= 300) {
-        refused = new Error(`${endpoint.label} responded with HTTP ${response.status}`)
+      if (status < 200 || status >= 300) {
+        refused = new Error(`${endpoint.label} responded with HTTP ${status}`)
         continue
       }
       endpoint.failures = 0
-      return response.body
+      return responseBody
     }
     if (!attempted) {
       this.counters.shortCircuited++
@@ -411,6 +423,26 @@ export class ChainRpcProvider extends JsonRpcProvider {
     if (refused) throw refused
     if (lastError instanceof RpcUnavailableError) throw lastError
     throw new RpcUnavailableError(lastError?.message ?? 'The RPC endpoints did not answer.', this.unavailableUntil || this.now())
+  }
+
+  /** True once the endpoint's chain id matched, false on another chain, null when it did not answer. Concurrent calls share one check. */
+  private async onExpectedChain(endpoint: Endpoint): Promise<boolean | null> {
+    if (endpoint.chainVerified || this.expectedChainId === null) return true
+    const check = endpoint.chainCheck ??= (async () => {
+      this.counters.requests++
+      try {
+        const response = await this.transport(endpoint.url, JSON.stringify({ jsonrpc: '2.0', id: nextInternalId++, method: 'eth_chainId', params: [] }))
+        const result = (response.body as { result?: unknown } | null)?.result
+        if (response.status < 200 || response.status >= 300 || typeof result !== 'string') return null
+        return BigInt(result) === this.expectedChainId
+      } catch {
+        return null
+      }
+    })()
+    const verified = await check
+    if (endpoint.chainCheck === check) endpoint.chainCheck = null
+    if (verified) endpoint.chainVerified = true
+    return verified
   }
 
   /** Exponential back-off with "equal jitter": half the delay fixed, half random. */

@@ -58,10 +58,14 @@ export interface CryptoConfigOverrides {
 export function normalizeHttpRpcUrl(value: string | undefined, label = ANTSEED_BASE_RPC_URL_ENV): string | undefined {
   const trimmed = value?.trim();
   if (!trimmed) return undefined;
+  parseHttpRpcUrl(trimmed, label);
+  return trimmed;
+}
 
+function parseHttpRpcUrl(value: string, label: string): URL {
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(value);
   } catch {
     throw new Error(`${label} must be a valid http(s) URL`);
   }
@@ -69,8 +73,7 @@ export function normalizeHttpRpcUrl(value: string | undefined, label = ANTSEED_B
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`${label} must use http:// or https://`);
   }
-
-  return trimmed;
+  return parsed;
 }
 
 function normalizeRpcUrl(value: string | undefined): string | undefined {
@@ -95,10 +98,10 @@ export function resolveBaseFallbackRpcUrls(
   const runtimeUrls = parseCsv(env[name]);
   if (runtimeUrls.length === 0) return chain.fallbackRpcUrls;
 
-  for (const url of runtimeUrls) normalizeHttpRpcUrl(url, name);
-  for (const url of runtimeUrls) {
+  const parsedUrls = runtimeUrls.map((url) => parseHttpRpcUrl(url, name));
+  for (const url of parsedUrls) {
     if (isSecureUpstreamUrl(url)) continue;
-    const { hostname } = new URL(url);
+    const { hostname } = url;
     if (!isIPv4(hostname) || !hostname.startsWith('127.')) {
       throw new Error(`${name} must use HTTPS except on loopback`);
     }

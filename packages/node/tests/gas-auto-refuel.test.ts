@@ -131,6 +131,14 @@ describe('GasAutoRefueler', () => {
     expect(events).toHaveLength(3);
   });
 
+  it('keeps an RPC URL in a JSON-RPC error out of the failure event and the snapshot', async () => {
+    const endpoint = 'https://private-fallback.example.test/v2/example-key';
+    const { refueler, events } = setup({ swapError: new Error(`upstream error from ${endpoint} (code=SERVER_ERROR)`) });
+    await refueler.onBalance(LOW);
+    expect(events).toEqual([expect.objectContaining({ status: 'failed', error: 'upstream error from [redacted RPC URL] (code=SERVER_ERROR)' })]);
+    expect(JSON.stringify(refueler.getSnapshot(), (_key, value) => typeof value === 'bigint' ? value.toString() : value)).not.toContain('private-fallback');
+  });
+
   it('saves a refuel that completes after stop(), and stop() waits for it', async () => {
     let finishSwap!: (hash: string) => void;
     const saved: GasRefuelRecord[][] = [];

@@ -34,7 +34,7 @@ import {
   loadOrCreateIdentity,
 } from '@antseed/node'
 import type { PaymentConfig } from '@antseed/node/payments'
-import { checkSellerReadiness, DEFAULT_MIN_SETTLE_DELTA_STR, probeRpcEndpoint, replaceHttpUrls } from '@antseed/node/payments'
+import { checkSellerReadiness, DEFAULT_MIN_SETTLE_DELTA_STR, probeRpcEndpoint } from '@antseed/node/payments'
 import {
   ANTSEED_BASE_RPC_URL_ENV,
   createIdentityClient,
@@ -1399,7 +1399,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         try {
           // Balance reads go through the process's shared provider (coalescing, back-off), tagged for the RPC counters.
           const gasCrypto = requireCryptoConfig(config, rpcOverrides)
-          const gasProvider = sharedChainProvider({ rpcUrl: gasCrypto.rpcUrl, evmChainId: gasCrypto.evmChainId, ...(gasCrypto.fallbackRpcUrls ? { fallbackRpcUrls: gasCrypto.fallbackRpcUrls } : {}) })
+          const gasProvider = sharedChainProvider(gasCrypto)
           // Auto-refuel: swap some of the wallet's USDC earnings for ETH before it runs dry (Base mainnet only).
           const usdcAddress = gasCrypto.usdcContractAddress
           const swapDeployment = usdcEthSwapDeployment(resolveChainConfig({ chainId: gasCrypto.chainId }), { evmChainId: gasCrypto.evmChainId, usdcAddress })
@@ -1430,10 +1430,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
                   void alerts.record({ kind: 'gas_refueled', severity: 'info', title: `Gas refueled: swapped ${usdc} USDC for ETH`, detail: `tx ${event.record.txHash}` })
                   void gasMonitor?.checkNow()
                 } else if (event.status === 'failed') {
-                  // The gas provider names its endpoints without URLs; this keeps any other URL (a secret fallback) out of stdout and alerts too.
-                  const error = replaceHttpUrls(event.error, () => '<RPC URL>')
-                  console.log(chalk.yellow(`Gas auto-refuel failed: ${error}. Retrying at ${new Date(event.retryAt).toISOString()}.`))
-                  void alerts.record({ kind: 'gas_refuel_failed', severity: 'warning', title: 'Gas auto-refuel failed', detail: `${error}. Send ETH to ${event.address} if this persists.` })
+                  console.log(chalk.yellow(`Gas auto-refuel failed: ${event.error}. Retrying at ${new Date(event.retryAt).toISOString()}.`))
+                  void alerts.record({ kind: 'gas_refuel_failed', severity: 'warning', title: 'Gas auto-refuel failed', detail: `${event.error}. Send ETH to ${event.address} if this persists.` })
                 } else {
                   console.log(chalk.yellow(`Gas auto-refuel skipped (${event.reason}): ${event.detail}.`))
                   void alerts.record({ kind: 'gas_refuel_failed', severity: 'warning', title: 'Gas auto-refuel skipped', detail: `${event.detail}. Send ETH to ${event.address} to keep selling.` })

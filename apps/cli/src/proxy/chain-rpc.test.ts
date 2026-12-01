@@ -139,10 +139,10 @@ test('a rate-limited endpoint is skipped for a jittered, growing back-off; then 
   primary.rateLimit(Number.POSITIVE_INFINITY)
   assert.equal(await provider.getBalance(addresses[0]!), 0n, 'the fallback answers')
   assert.equal(primary.requests, 1)
-  assert.equal(fallback.requests, 1)
+  assert.equal(fallback.requests, 2, 'its eth_chainId, then the read')
   await provider.getBalance(addresses[1]!)
   assert.equal(primary.requests, 1, 'the throttling endpoint is not retried while it backs off')
-  assert.equal(fallback.requests, 2)
+  assert.equal(fallback.requests, 3)
 
   fallback.rateLimitStyle = 'jsonrpc'
   fallback.rateLimit(Number.POSITIVE_INFINITY)
@@ -287,26 +287,36 @@ test('never follows a redirect: the endpoint is skipped and the RPC body is not 
 test('a fallback answering HTTP 404 is skipped for the next one', async (t) => {
   const asked: string[] = []
   const transport: RpcTransport = async (url, body) => {
-    asked.push(url)
-    const request = JSON.parse(body) as { id: number }
+    const request = JSON.parse(body) as { id: number; method: string }
+    asked.push(`${request.method} ${url}`)
     if (url.includes('primary')) return { status: 503, body: null }
     if (url.includes('runtime')) return { status: 404, body: null }
-    return { status: 200, body: { jsonrpc: '2.0', id: request.id, result: '0x2a' } }
+    return { status: 200, body: { jsonrpc: '2.0', id: request.id, result: request.method === 'eth_chainId' ? '0x2105' : '0x2a' } }
   }
   const provider = new ChainRpcProvider(['https://primary.example.test', 'https://runtime.example.test/v2/example-key', 'https://configured.example.test'], 8453, { transport })
   t.after(() => provider.destroy())
 
   assert.equal(await provider.getBalance(addresses[0]!), 42n)
-  assert.deepEqual(asked, ['https://primary.example.test', 'https://runtime.example.test/v2/example-key', 'https://configured.example.test'])
+  assert.deepEqual(asked, [
+    'eth_getBalance https://primary.example.test',
+    'eth_chainId https://runtime.example.test/v2/example-key',
+    'eth_chainId https://configured.example.test',
+    'eth_getBalance https://configured.example.test',
+  ])
   asked.length = 0
   assert.equal(await provider.getBalance(addresses[1]!), 42n)
-  assert.deepEqual(asked, ['https://configured.example.test'], 'the 404 fallback backs off like a failing one')
+  assert.deepEqual(asked, ['eth_getBalance https://configured.example.test'], 'the 404 fallback backs off like a failing one')
 })
 
 test('errors name a fallback by its position, never by its URL', async (t) => {
   const statuses = [404, 400, 503]
   for (const status of statuses) {
-    const transport: RpcTransport = async (url) => (url.includes('primary') ? { status: 503, body: null } : { status, body: null })
+    const transport: RpcTransport = async (url, body) => {
+      const request = JSON.parse(body) as { id: number; method: string }
+      if (url.includes('primary')) return { status: 503, body: null }
+      if (request.method === 'eth_chainId') return { status: 200, body: { jsonrpc: '2.0', id: request.id, result: '0x2105' } }
+      return { status, body: null }
+    }
     const provider = new ChainRpcProvider(['https://primary.example.test/v2/primary-key', 'https://private-fallback.example.test/v2/example-key'], 8453, { transport })
     t.after(() => provider.destroy())
     await assert.rejects(provider.getBalance(addresses[0]!), (error: unknown) => {
@@ -350,4 +360,32 @@ test('a refuel failure on a secret fallback reaches the event without the fallba
   const event = events[0]!
   assert.equal(event.status, 'failed')
   assert.ok(event.status === 'failed' && !event.error.includes('private-fallback'), JSON.stringify(event))
+})
+
+test('a fallback on another chain is skipped for a later one on the configured chain', async (t) => {
+  const asked: string[] = []
+  const transport: RpcTransport = async (url, body) => {
+    const request = JSON.parse(body) as { id: number; method: string }
+    asked.push(`${request.method} ${url}`)
+    if (url.includes('primary')) return { status: 503, body: null }
+    const chainId = url.includes('other-chain') ? '0x1' : '0x2105'
+    return { status: 200, body: { jsonrpc: '2.0', id: request.id, result: request.method === 'eth_chainId' ? chainId : url.includes('other-chain') ? '0x0' : '0x2a' } }
+  }
+  const provider = new ChainRpcProvider(['https://primary.example.test', 'https://other-chain.example.test/v2/example-key', 'https://base.example.test'], 8453, { transport })
+  t.after(() => provider.destroy())
+
+  assert.equal(await provider.getBalance(addresses[0]!), 42n)
+  assert.ok(!asked.includes('eth_getBalance https://other-chain.example.test/v2/example-key'), 'never read from the wrong chain')
+  asked.length = 0
+  assert.equal(await provider.getBalance(addresses[1]!), 42n)
+  assert.deepEqual(asked, ['eth_getBalance https://base.example.test'], 'each fallback is checked once')
+
+  const alone = new ChainRpcProvider(['https://primary.example.test', 'https://other-chain.example.test/v2/example-key'], 8453, { transport })
+  t.after(() => alone.destroy())
+  await assert.rejects(alone.getBalance(addresses[0]!), (error: unknown) => {
+    const message = String((error as Error).message)
+    assert.match(message, /RPC fallback 1 is on another chain/)
+    assert.ok(!message.includes('other-chain'), message)
+    return true
+  })
 })
