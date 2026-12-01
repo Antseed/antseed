@@ -32,7 +32,7 @@ import {
   type PostHogSender,
   type TelemetryClient,
 } from '@antseed/telemetry'
-import { CLI_EVENT_CATALOG, CLIENT_TOOLS, CONNECTED_APP_TOOLS, REQUEST_PROTOCOLS, ROUTING_VERSION, SELLER_ID_PATTERN } from './catalog.js'
+import { CLI_EVENT_CATALOG, CLIENT_TOOLS, CONNECTED_APP_TOOLS, REQUEST_PROTOCOLS, ROUTING_VERSION, SELLER_ID_PATTERN, type SellerChoice } from './catalog.js'
 import { posthogConfig, resolveCliConsent } from './settings.js'
 import { detectInstallMethod } from '../update/install-method.js'
 import pkg from '../../package.json' with { type: 'json' }
@@ -43,7 +43,7 @@ export type RequestOutcome = 'success' | 'failed' | 'cancelled'
 /** How the proxy could tell which conversation a request belongs to. */
 export type ConversationKeySource = 'tool_session' | 'prompt_cache_key' | 'prompt_prefix' | 'none'
 /** Whether the request stayed on its conversation's previous seller. */
-export type SellerChoice = 'first_turn' | 'kept_previous' | 'switched' | 'unknown_previous' | 'no_conversation' | 'no_answer'
+export type { SellerChoice }
 /**
  * Why a conversation's previous seller did not answer this turn. The proxy
  * sets it while routing; `previous_failed` (it was tried and failed) is found
@@ -459,6 +459,14 @@ function turnBucket(turn: number): string {
   return '21_plus'
 }
 
+/** What is known of a conversation's turns before the first request telemetry sees of it. */
+export interface TurnsBefore {
+  /** The request carries earlier turns (`hasEarlierTurns`). */
+  earlierTurns: boolean
+  /** The seller that last answered it in this buyer, while telemetry was off. */
+  lastSeller: string | null
+}
+
 /**
  * Each conversation's turn count and last answering seller, so a request can
  * say whether it kept its seller. In memory only and bounded: nothing here is
@@ -472,27 +480,28 @@ export class ConversationMemory {
 
   /**
    * Counts a new turn and returns the seller that answered the last one.
-   * `resumed`: the request carries earlier turns. For a conversation with no
-   * entry here, that means its turn number is unknown, for as long as the entry
-   * lasts, and so is the seller before, until a turn here is answered.
+   * `before` is what the request and the buyer know of a conversation with no
+   * entry here: whether the request carries earlier turns, and the seller that
+   * last answered it while telemetry was off. Either one makes its turn number
+   * unknown, for as long as the entry lasts.
    */
-  nextTurn(key: string, resumed: boolean): { turn: number | null; previousSeller: string | null } {
+  nextTurn(key: string, before: TurnsBefore): { turn: number | null; previousSeller: string | null } {
     let entry = this._entries.get(key)
     if (entry) {
       this._entries.delete(key)
       if (entry.turns !== null) entry.turns += 1
     } else {
       if (this._entries.size >= this._max) this._entries.delete(this._entries.keys().next().value!)
-      entry = { turns: resumed ? null : 1, seller: null }
+      entry = { turns: before.earlierTurns || before.lastSeller ? null : 1, seller: before.lastSeller }
     }
     this._entries.set(key, entry)
     return { turn: entry.turns, previousSeller: entry.seller }
   }
 
   /** The current turn again (a client retry), counting nothing new. */
-  sameTurn(key: string, resumed: boolean): { turn: number | null; previousSeller: string | null } {
+  sameTurn(key: string, before: TurnsBefore): { turn: number | null; previousSeller: string | null } {
     const entry = this._entries.get(key)
-    if (!entry) return this.nextTurn(key, resumed)
+    if (!entry) return this.nextTurn(key, before)
     return { turn: entry.turns, previousSeller: entry.seller }
   }
 
@@ -690,16 +699,15 @@ export class BuyerTelemetry {
   /**
    * Links a request to its conversation: how it was grouped, which turn it is
    * and the seller that answered the turn before. The key never leaves the process.
-   * `resumed`: the request carries earlier turns (see `ConversationMemory.nextTurn`).
+   * `before`: see `ConversationMemory.nextTurn`.
    */
-  noteConversation(trace: RequestTrace, key: { value: string; source: ConversationKeySource } | null, resumed: boolean): void {
-    if (!key) return
+  noteConversation(trace: RequestTrace, key: { value: string; source: ConversationKeySource }, before: TurnsBefore): void {
     trace.conversationKey = key.value
     trace.conversationKeySource = key.source
     // A retry is the same turn again: it keeps its turn number and the seller before it.
     const { turn, previousSeller } = trace.clientRetry
-      ? this._conversations.sameTurn(key.value, resumed)
-      : this._conversations.nextTurn(key.value, resumed)
+      ? this._conversations.sameTurn(key.value, before)
+      : this._conversations.nextTurn(key.value, before)
     trace.turn = turn
     trace.previousSeller = previousSeller
   }

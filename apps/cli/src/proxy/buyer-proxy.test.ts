@@ -6046,7 +6046,7 @@ test('a tracked chat turn keeps none of its prompt, and writes no conversation f
   const { proxy, dir } = await makeConversationProxy()
   t.after(() => rm(dir, { recursive: true, force: true }))
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  ;(proxy as any)._defaultRoutedModel = `${'aa'.repeat(20)}@default-model`
+  setDefaultModel(proxy, `${'aa'.repeat(20)}@default-model`)
   const store = conversationStoreForTest(proxy)
   await invokeProxy(proxy, makeProxyRequest({
     path: '/v1/messages',

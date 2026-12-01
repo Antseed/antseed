@@ -142,6 +142,7 @@ import {
   extractConversationIdentity,
   requestClientTool,
   hasEarlierTurns,
+  trackedSessionKey,
   isCompletionRequestPath,
   isTitleGenerationRequest,
   parseRequestBodyObject,
@@ -4522,11 +4523,8 @@ export class BuyerProxy {
     // Internal marker from the system proxy: source profile used only for
     // local conversation attribution. Stripped here so it never reaches a seller.
     delete serializedReq.headers[SYSTEM_PROXY_SOURCE_HEADER]
-    const trackedConversationKey = conversationIdentity
-      ? conversationIdentity.parentSessionKey ?? conversationIdentity.sessionKey
-      : null
-    const trackedConversationId = conversationIdentity && trackedConversationKey
-      ? conversationId(conversationIdentity.tool, trackedConversationKey)
+    const trackedConversationId = conversationIdentity
+      ? conversationId(conversationIdentity.tool, trackedSessionKey(conversationIdentity))
       : null
     const storedConversation = trackedConversationId ? this._conversations.get(trackedConversationId) : null
     // Use this chat's router override when present; otherwise follow the buyer's default choice.
@@ -4544,12 +4542,20 @@ export class BuyerProxy {
     const requestTrace = traceFor(res)
     if (requestTrace) {
       // The key that groups a conversation's requests (it never leaves the
-      // process), and whether the request carries turns from before.
+      // process), and what is known of the turns before this one.
       const cacheKey = conversationIdentity ? null : promptCacheKey(serializedReq)
       const telemetryKey = conversationIdentity && trackedConversationId
         ? { value: trackedConversationId, source: conversationKeySource(conversationIdentity, serializedReq.headers, conversationBody) }
         : cacheKey ? { value: cacheKey, source: 'prompt_cache_key' as const } : null
-      this._telemetry?.noteConversation(requestTrace, telemetryKey, hasEarlierTurns(conversationBody))
+      if (telemetryKey) {
+        // A seller that answered this chat while telemetry was off still counts as the one before.
+        const answeredBy = trackedConversationId ? this._conversations.lastAnsweredBy(trackedConversationId) : null
+        const lastSeller = answeredBy ? parsePeerPinnedService(answeredBy)?.peerId ?? null : null
+        this._telemetry?.noteConversation(requestTrace, telemetryKey, {
+          earlierTurns: hasEarlierTurns(conversationBody),
+          lastSeller: lastSeller ? normalizePeerId(lastSeller) : null,
+        })
+      }
     }
     const effectiveRoutedModel = chatPinnedModel ?? this._defaultRoutedModel
     // Where a router pin can come from besides the request's own model: the
@@ -4797,7 +4803,7 @@ export class BuyerProxy {
     if (!storedConversation && isTitleGenerationRequest(conversationBody)) return null
     const { id } = this._conversations.touch({
       tool: conversationIdentity.tool,
-      sessionKey: conversationIdentity.parentSessionKey ?? conversationIdentity.sessionKey,
+      sessionKey: trackedSessionKey(conversationIdentity),
       lastModel: null,
     })
     // Inference attempts link to this ID so fallbacks count as one chat turn.
@@ -4865,8 +4871,8 @@ export class BuyerProxy {
         : chatPinOverrideApplied
           ? chatPinnedModel
           : (parsePeerPinnedService(rawModel) ? rawModel : null)
-      const trackedKey = conversationIdentity.parentSessionKey ?? conversationIdentity.sessionKey
-      const known = this._conversations.get(`${conversationIdentity.tool}:${trackedKey}`)
+      const trackedKey = trackedSessionKey(conversationIdentity)
+      const known = this._conversations.get(conversationId(conversationIdentity.tool, trackedKey))
       // A title turn runs on the tool's own small model and races ahead of the
       // first real turn, so it must not become the chat's model: that pin
       // outranks the default route for every later turn, which would strand

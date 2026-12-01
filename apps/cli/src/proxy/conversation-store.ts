@@ -78,6 +78,8 @@ export async function removeLegacyConversationFiles(dataDir: string): Promise<vo
 
 export class ConversationStore {
   private readonly _byId = new Map<string, StoredConversation>()
+  /** The route (`<peerId>@<service>`) that last answered each chat. `lastModel` is set before an answer too. */
+  private readonly _answeredBy = new Map<string, string>()
 
   /* The map's insertion order tracks recency (touch() re-inserts), so ties
      on lastActiveAt — e.g. many chats touched in the same millisecond —
@@ -85,12 +87,12 @@ export class ConversationStore {
   private _prune(): void {
     const cutoff = Date.now() - MAX_IDLE_MS
     for (const [id, record] of this._byId) {
-      if (record.lastActiveAt < cutoff) this._byId.delete(id)
+      if (record.lastActiveAt < cutoff) this.remove(id)
     }
     while (this._byId.size > MAX_CONVERSATIONS) {
       const oldest = this._byId.keys().next().value
       if (oldest === undefined) break
-      this._byId.delete(oldest)
+      this.remove(oldest)
     }
   }
 
@@ -216,7 +218,13 @@ export class ConversationStore {
       lastActiveAt: Date.now(),
     }
     this._byId.set(id, record)
+    this._answeredBy.set(id, routedModel)
     return record
+  }
+
+  /** The route that last answered the chat while this buyer ran, or null. */
+  lastAnsweredBy(id: string): string | null {
+    return this._answeredBy.get(id) ?? null
   }
 
   setLabel(id: string, label: string | null): StoredConversation | null {
@@ -256,6 +264,7 @@ export class ConversationStore {
   }
 
   remove(id: string): boolean {
+    this._answeredBy.delete(id)
     return this._byId.delete(id)
   }
 }

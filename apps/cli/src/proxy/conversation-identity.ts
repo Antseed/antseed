@@ -405,6 +405,11 @@ export function isTitleGenerationRequest(
   return first !== undefined && looksLikeTitleRequest(first)
 }
 
+/** The session a request's chat is tracked under: a subagent's requests roll up into the parent chat. */
+export function trackedSessionKey(identity: ConversationIdentity): string {
+  return identity.parentSessionKey ?? identity.sessionKey
+}
+
 /**
  * True when the request carries earlier turns of its conversation: a
  * `previous_response_id`, or an assistant message or tool call in Anthropic or
