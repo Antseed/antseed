@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { Provider } from '@antseed/node'
-import { fillProviderCapabilities, initializeProvider } from './provider-init.js'
+import { initializeProvider, startProvider } from './provider-init.js'
 
 function makeProvider(error?: Error): Provider {
   return {
@@ -43,13 +43,21 @@ describe('provider initialization isolation', () => {
   })
 })
 
-describe('filling capabilities from the upstream', () => {
-  it('never stops the start: a throw becomes a warning line', async () => {
+describe('starting a provider and filling its capabilities', () => {
+  it('never stops the start: a fill that throws becomes a warning line', async () => {
     const throwing = { ...makeProvider(), async fillCapabilities() { throw new Error('listing exploded') } }
-    assert.match(await fillProviderCapabilities(throwing) ?? '', /listing exploded.*announcing the configured ones/)
+    const started = await startProvider(throwing, true)
+    assert.equal(started.ready, true)
+    assert.match(started.fillFailure ?? '', /listing exploded.*announcing the configured ones/)
     const filled = { ...makeProvider(), serviceCapabilities: {}, async fillCapabilities() { this.serviceCapabilities = { 'test-model': { reasoningEfforts: ['low'] } } } }
-    assert.equal(await fillProviderCapabilities(filled), null)
+    assert.deepEqual(await startProvider(filled, true), { ready: true, before: {}, fillFailure: null })
     assert.deepEqual(filled.serviceCapabilities, { 'test-model': { reasoningEfforts: ['low'] } })
-    assert.equal(await fillProviderCapabilities(makeProvider()), null)
+  })
+
+  it('does not fill a provider whose init failed', async () => {
+    let filled = false
+    const failed = { ...makeProvider(authFailure()), async fillCapabilities() { filled = true } }
+    assert.equal((await startProvider(failed, true)).ready, false)
+    assert.equal(filled, false)
   })
 })

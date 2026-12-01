@@ -59,6 +59,31 @@ export function modelsListingUrl(baseUrl: string, path: string): string | null {
   }
 }
 
+/**
+ * The formats the listing describes as the relay serves them. None when the body
+ * injection sets `model`, since the listing's entry is for another model; not a
+ * format whose effort the injection sets (`reasoning_effort`, or `reasoning.effort`
+ * or a whole non-object `reasoning`, since it is deep-merged), since the buyer's
+ * effort never reaches the upstream; and Responses only when its
+ * path keeps the chat path's prefix (`/v3/chat/completions` with `/v3/responses`),
+ * next to which the listing is read.
+ */
+export function describedProtocols(pathRewrite: Record<string, string> | undefined, bodyInject: Record<string, unknown>): ServiceApiProtocol[] {
+  if (Object.hasOwn(bodyInject, 'model')) return [];
+  const target = (path: string): string => {
+    const rewritten: unknown = pathRewrite?.[path];
+    return typeof rewritten === 'string' ? rewritten : path;
+  };
+  const reasoning = asJsonObject(bodyInject.reasoning);
+  const injectsResponsesEffort = Object.hasOwn(bodyInject, 'reasoning') && (!reasoning || Object.hasOwn(reasoning, 'effort'));
+  const chat = target('/v1/chat/completions');
+  const responsesNextToChat = chat.endsWith('/chat/completions')
+    && target('/v1/responses') === `${chat.slice(0, -'/chat/completions'.length)}/responses`;
+  return OPENAI_LISTING_PROTOCOLS.filter((protocol) => (protocol === 'openai-responses'
+    ? responsesNextToChat && !injectsResponsesEffort
+    : !Object.hasOwn(bodyInject, 'reasoning_effort')));
+}
+
 /** The fixed label the log names for the listing, whatever path it was read from. */
 const LISTING_LABEL = 'the model listing';
 

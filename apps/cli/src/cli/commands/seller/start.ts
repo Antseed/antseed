@@ -56,8 +56,8 @@ import { UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core'
 import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antseed/ant-agent'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
-import { fillProviderCapabilities, initializeProvider } from './provider-init.js'
-import { capabilitiesBeforeInit, restoreDivergedCapabilities, type InitializedProvider } from './same-name-capabilities.js'
+import { startProvider } from './provider-init.js'
+import { restoreDivergedCapabilities, type InitializedProvider } from './same-name-capabilities.js'
 import { redact, redactUrlsIn, sharedChainProvider } from '../../../proxy/chain-rpc.js'
 import { rpcUsage, withRpcSource } from '../../../proxy/rpc-sources.js'
 import { DEFAULT_LOW_BALANCE_USD, SellerAlerts } from '../../../seller-alerts/alerts.js'
@@ -685,22 +685,14 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
             ANTSEED_DATA_DIR: globalOpts.dataDir,
           }
           const provider = await plugin.createProvider(pluginConfig)
-          const before = capabilitiesBeforeInit(provider)
-          let ready = true
-          if (provider.init) {
-            spinner.text = `Validating credentials for "${providerName}"...`
-            ready = await initializeProvider(provider, effectiveSellerConfig.healthCheck?.enabled !== false)
-            if (!ready) {
-              spinner.warn(chalk.yellow(`Provider "${providerName}" OAuth unavailable; services hidden until health checks recover`))
-            }
+          if (provider.init) spinner.text = `Validating credentials for "${providerName}"...`
+          const { ready, before, fillFailure } = await startProvider(provider, effectiveSellerConfig.healthCheck?.enabled !== false)
+          if (!ready) {
+            spinner.warn(chalk.yellow(`Provider "${providerName}" OAuth unavailable; services hidden until health checks recover`))
           }
-          if (ready && provider.fillCapabilities) {
-            spinner.text = `Reading upstream capabilities for "${providerName}"...`
-            const failure = await fillProviderCapabilities(provider)
-            if (failure) {
-              spinner.warn(chalk.yellow(`Provider "${providerName}": ${failure}`))
-              spinner.start(`Loading provider plugin "${packageName}" for "${providerName}"...`)
-            }
+          if (fillFailure) {
+            spinner.warn(chalk.yellow(`Provider "${providerName}": ${fillFailure}`))
+            spinner.start(`Loading provider plugin "${packageName}" for "${providerName}"...`)
           }
           initialized.push({ provider, before })
           spinner.succeed(chalk.green(`Provider "${providerName}" loaded via ${packageName}`))

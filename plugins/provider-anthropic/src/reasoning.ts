@@ -66,15 +66,13 @@ export async function announceAnthropicReasoning(
   let listed = true;
   for (let page = 0; page < MAX_MODELS_PAGES; page++) {
     const query = new URLSearchParams({ limit: String(MODELS_PAGE_LIMIT), ...(afterId ? { after_id: afterId } : {}) });
-    const answer = await fetchUpstreamJson(`${listing}?${query}`, { headers, signal }, fetchImpl);
-    if (answer === undefined) {
+    const body = asJsonObject(await fetchUpstreamJson(`${listing}?${query}`, { headers, signal }, fetchImpl));
+    if (!body || !Array.isArray(body.data)) {
       // Earlier pages still fill their models; the models on the unread pages stay unknown.
       warnUnreadListing(baseUrl, '/v1/models');
       listed = false;
       break;
     }
-    const body = asJsonObject(answer);
-    if (!body || !Array.isArray(body.data)) break;
     for (const entry of body.data) {
       const id = asJsonObject(entry)?.id;
       if (typeof id === 'string' && wanted.has(id)) models.set(id, anthropicModelReasoning(entry));

@@ -15,8 +15,8 @@ async function start({ id, dataDir, configPath, bootstrapNodes, payments, ports 
   const { loadConfig } = await import(join(repo, 'apps/cli/dist/config/loader.js'));
   const { buildSellerPluginRuntimeEnv } = await import(join(repo, 'apps/cli/dist/cli/commands/seller/start.js'));
   const { buildPluginConfig } = await import(join(repo, 'apps/cli/dist/plugins/loader.js'));
-  const { capabilitiesBeforeInit, restoreDivergedCapabilities } = await import(join(repo, 'apps/cli/dist/cli/commands/seller/same-name-capabilities.js'));
-  const { fillProviderCapabilities } = await import(join(repo, 'apps/cli/dist/cli/commands/seller/provider-init.js'));
+  const { restoreDivergedCapabilities } = await import(join(repo, 'apps/cli/dist/cli/commands/seller/same-name-capabilities.js'));
+  const { startProvider } = await import(join(repo, 'apps/cli/dist/cli/commands/seller/provider-init.js'));
   const config = await loadConfig(configPath);
   seller = new sdk.AntseedNode({ ...testbenchNodeOptions({ role: 'seller', dataDir, bootstrapNodes, payments }), ...(ports ?? {}), displayName: `testbench-${id}` });
   const initialized = [];
@@ -26,11 +26,9 @@ async function start({ id, dataDir, configPath, bootstrapNodes, payments, ports 
     const plugin = (await import(join(repo, 'plugins', pluginDir, 'dist/index.js'))).default;
     const runtimeEnv = buildSellerPluginRuntimeEnv(config.seller, name);
     const provider = await plugin.createProvider(buildPluginConfig(plugin.configSchema ?? plugin.configKeys ?? [], runtimeEnv));
-    const before = capabilitiesBeforeInit(provider);
-    if (provider.init) await provider.init();
-    // As `antseed seller start`: fill what the config left unset from the upstream, then reconcile below.
-    const failure = await fillProviderCapabilities(provider);
-    if (failure) log(`${name}: ${failure}`);
+    // As `antseed seller start`: init, then fill what the config left unset from the upstream; reconciled below.
+    const { before, fillFailure } = await startProvider(provider, false);
+    if (fillFailure) log(`${name}: ${fillFailure}`);
     initialized.push({ provider, before });
     const categories = Object.fromEntries(Object.entries(providerConfig.services).filter(([, service]) => service.categories?.length).map(([serviceId, service]) => [serviceId, service.categories]));
     if (Object.keys(categories).length) provider.serviceCategories = categories;

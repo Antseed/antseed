@@ -1,6 +1,7 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import plugin from './index.js';
-import { llamaCppReasoning, ollamaReasoning } from './reasoning.js';
+import { announceLocalReasoning, llamaCppReasoning, ollamaReasoning } from './reasoning.js';
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {
@@ -172,15 +173,68 @@ describe('a local server that does not answer', () => {
     }
   });
 
-  it('filters llama.cpp levels in one pass, and stops past the label limit', () => {
+  it('filters llama.cpp levels in one pass', () => {
     // Large arrays that never match: a scan of the rejected list per level would take seconds.
     const levels = Array.from({ length: 50_000 }, (_, i) => `l${i}`);
     const rejected = Array.from({ length: 50_000 }, (_, i) => `r${i}`);
     const started = Date.now();
     const result = llamaCppReasoning({ chat_template_caps: { reasoning_effort_levels: levels, reasoning_effort_rejected: rejected } });
     expect(Date.now() - started).toBeLessThan(1_000);
-    expect(result?.efforts).toEqual(levels.slice(0, 33));
+    expect(result?.efforts).toEqual(levels);
     expect(llamaCppReasoning({ chat_template_caps: { reasoning_effort_levels: ['a', 'b', 'c'], reasoning_effort_rejected: ['b'] } })?.efforts).toEqual(['a', 'c']);
+  });
+
+  it('asks about a few models at a time, and ends the whole read at one deadline', async () => {
+    let inFlight = 0;
+    let most = 0;
+    const fetchMock = mockServer({
+      show: async (model) => {
+        inFlight += 1;
+        most = Math.max(most, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        inFlight -= 1;
+        return json({ thinking: { values: ['low', model === 'm-0' ? 'high' : 'medium'] } });
+      },
+    });
+    const services = Array.from({ length: 12 }, (_, i) => `m-${i}`);
+    const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: services.join(',') });
+    expect(most).toBe(4);
+    expect(fetchMock).toHaveBeenCalledTimes(24);
+    expect(provider.serviceCapabilities?.['m-0']?.reasoningEfforts).toEqual(['low', 'high']);
+
+    // Model a answers; every other model hangs until the read is aborted.
+    const hang = vi.fn().mockImplementation(async (input: string, init: RequestInit) => {
+      if (new URL(input).pathname === '/api/show' && String(init.body).includes('"a"')) return json(ollamaShow);
+      if (new URL(input).searchParams.get('model') === 'a') return notFound();
+      return new Promise((_resolve, reject) => {
+        if (init.signal?.aborted) reject(init.signal.reason);
+        init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      });
+    });
+    const capabilities: Record<string, { reasoningEfforts?: string[] }> = {};
+    const many = ['a', ...services];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const started = Date.now();
+    try {
+      await announceLocalReasoning('http://localhost:11434', {}, many, Object.fromEntries(many.map((m) => [m, ['openai-chat-completions' as const]])),
+        capabilities, (service) => service, hang as unknown as typeof fetch, 50);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(Date.now() - started).toBeLessThan(2_000);
+    // The answer that came in is kept; the models that did not answer stay unfilled.
+    expect(Object.keys(capabilities)).toEqual(['a']);
+  });
+
+  it('imports only types from @antseed/node, so it links against older node releases', () => {
+    for (const file of ['index.ts', 'reasoning.ts']) {
+      const source = readFileSync(new URL(`./${file}`, import.meta.url), 'utf8');
+      for (const [, names] of source.matchAll(/import \{([^}]*)\} from '@antseed\/node'/g)) {
+        const values = names!.split(',').map((name) => name.trim()).filter((name) => name && !name.startsWith('type '));
+        expect(values, file).toEqual([]);
+      }
+    }
   });
 
   it('parses only the documented shapes', () => {

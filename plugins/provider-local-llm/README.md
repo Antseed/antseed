@@ -46,7 +46,7 @@ When `antseed seller start` starts the provider, it asks the local server which 
 - **llama.cpp server:** `GET /props?model=<model>&autoload=false` (it never loads a model to answer). The levels are `chat_template_caps.reasoning_effort_levels` minus `reasoning_effort_rejected`.
 - **Ollama:** `POST /api/show` with the model. The levels are the named levels in `thinking.values`. A model with only on/off values (`true`, `false`) gets nothing.
 
-`reasoning: true` is set when the server says the model reasons. Nothing is filled for a service with `reasoning: false`, and a list with any label that breaks the label rule fills nothing. A filled list is exactly what the server publishes, so it may lack `none`. Each call waits at most 10 seconds, so a server that answers neither call can hold the start for up to 20 seconds. If the server answers with an error or more than 4 MiB, or not at all, the capabilities stay as configured, the provider logs one line naming the host, and the seller starts normally.
+`reasoning: true` is set when the server says the model reasons. Nothing is filled for a service with `reasoning: false`, and a list with any label that breaks the label rule fills nothing. A filled list is exactly what the server publishes, so it may lack `none`. It asks about four models at a time, each call waits at most 10 seconds, and the whole read ends after 30 seconds, so a server that does not answer holds the start for at most 30 seconds. If the server answers with an error or more than 4 MiB, or not at all, the services without an answer keep their configured capabilities, the provider logs one line naming the host, and the seller starts normally.
 
 ## How It Works
 

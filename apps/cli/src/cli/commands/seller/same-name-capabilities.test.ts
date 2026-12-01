@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { Provider, ServiceCapabilities } from '@antseed/node'
-import { capabilitiesBeforeInit, restoreDivergedCapabilities, type InitializedProvider } from './same-name-capabilities.js'
+import { startProvider } from './provider-init.js'
+import { capabilitiesBeforeFill, restoreDivergedCapabilities, type InitializedProvider } from './same-name-capabilities.js'
 
 // The node's own start check, which refuses same-name providers that disagree on a shared service.
 // It is internal to @antseed/node, so the test loads it from the workspace build.
@@ -33,7 +34,7 @@ function makeProvider(
 }
 
 async function startProviders(providers: Provider[]): Promise<{ entries: InitializedProvider[]; warnings: string[] }> {
-  const entries = providers.map((provider) => ({ provider, before: capabilitiesBeforeInit(provider) }))
+  const entries = providers.map((provider) => ({ provider, before: capabilitiesBeforeFill(provider) }))
   for (const provider of providers) await provider.fillCapabilities?.()
   return { entries, warnings: restoreDivergedCapabilities(entries) }
 }
@@ -49,7 +50,7 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     })
     const b = makeProvider('openai', structuredClone(configured), () => {})
 
-    const entries = [a, b].map((provider) => ({ provider, before: capabilitiesBeforeInit(provider) }))
+    const entries = [a, b].map((provider) => ({ provider, before: capabilitiesBeforeFill(provider) }))
     await a.fillCapabilities?.()
     await b.fillCapabilities?.()
     // Without the restore, the node refuses this start.
@@ -94,6 +95,22 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     assert.deepEqual(a.serviceCapabilities?.m?.reasoningEfforts, ['low', 'high'])
     assert.deepEqual(b.serviceCapabilities?.m?.reasoningEfforts, ['high', 'low'])
     assert.doesNotThrow(() => assertSameNameUpstreamsAgree([a, b]))
+  })
+
+  it('restores only what the fill changed: a disagreement init() made still reaches the node', async () => {
+    // Each upstream sets something of its own at init (as Venice does with speech voices), then one fills a list.
+    const make = (contextWindow: number, fill: (caps: Record<string, ServiceCapabilities>) => void): Provider => {
+      const provider = makeProvider('openai', { m: { toolUse: true } }, fill)
+      provider.init = async () => { provider.serviceCapabilities!.m = { ...provider.serviceCapabilities!.m, contextWindow } }
+      return provider
+    }
+    const a = make(64000, (caps) => { caps.m = { ...caps.m, ...filled } })
+    const b = make(32000, () => {})
+    const entries: InitializedProvider[] = []
+    for (const provider of [a, b]) entries.push({ provider, before: (await startProvider(provider, true)).before })
+    assert.deepEqual(restoreDivergedCapabilities(entries), [])
+    assert.deepEqual(a.serviceCapabilities?.m, { toolUse: true, contextWindow: 64000, ...filled })
+    assert.throws(() => assertSameNameUpstreamsAgree([a, b]), /sharing the name "openai" offer "m"/)
   })
 
   it('leaves capabilities that already disagreed before init for the node to refuse', async () => {

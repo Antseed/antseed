@@ -22,7 +22,7 @@ import {
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
 import { announceVeniceSpeechVoices, withSpeechServiceCapabilityDefaults } from './speech.js';
-import { announceUpstreamReasoning } from './reasoning.js';
+import { announceUpstreamReasoning, describedProtocols } from './reasoning.js';
 
 const SPECIAL_OPENAI_COMPAT_PROVIDERS = ['openrouter', 'venice'] as const;
 type OpenAiCompatFlavor = 'generic' | (typeof SPECIAL_OPENAI_COMPAT_PROVIDERS)[number];
@@ -307,11 +307,11 @@ const plugin: AntseedProviderPlugin = {
       ...(fallback.serviceAliasMap ? { serviceRewriteMap: fallback.serviceAliasMap } : {}),
       ...(fallback.pathRewrite ? { pathRewrite: fallback.pathRewrite } : {}),
     }));
-    // The listing describes the primary upstream's model only: a request whose model the body injection replaces,
-    // or that a fallback upstream may serve, can meet other levels.
-    const reasoningServices = Object.hasOwn(bodyInject, 'model')
-      ? []
-      : allowedServices.filter((service) => !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
+    // The listing describes the primary upstream's model, and only the formats `describedProtocols` names:
+    // a service with another format, or that a fallback upstream may serve, can meet other levels.
+    const described = describedProtocols(pathRewrite, bodyInject);
+    const reasoningServices = allowedServices.filter((service) => (serviceApiProtocols?.[service] ?? []).every((protocol) => described.includes(protocol))
+      && !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
     // OpenRouter lists levels per model but not per host, so its catalogue is not read. Venice lists them
     // per model (`model_spec.capabilities.reasoningEffortOptions`), but that listing is not read yet.
     const fillsReasoning = flavor === 'generic'

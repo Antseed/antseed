@@ -196,6 +196,22 @@ describe('reasoning efforts from the Models API', () => {
     }
   });
 
+  it('treats a page without a data array as a failed read: earlier pages kept, nothing looked up', async () => {
+    const fetchMock = mockFetch((url) => (url.searchParams.get('after_id')
+      ? json({ type: 'error' })
+      : json(listing([model('model-a', allLevels)], { has_more: true, last_id: 'model-a' }))));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'model-a,model-b' });
+      expect(provider.serviceCapabilities?.['model-a']?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+      expect(provider.serviceCapabilities?.['model-b']).toBeUndefined();
+      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual(['reasoning efforts: could not read /v1/models on api.anthropic.com; announcing no list']);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('looks up a few models at a time', async () => {
     let inFlight = 0;
     let most = 0;

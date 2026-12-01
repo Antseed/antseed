@@ -171,6 +171,27 @@ describe('reasoning efforts from the upstream model listing', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('fills nothing for a format whose effort field the body injection sets, or whose path leaves the listing\'s prefix', async () => {
+    mockFetch(() => json(effortListing));
+    const services = {
+      ANTSEED_ALLOWED_SERVICES: 'reasoner-c,with-responses',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"with-responses":"reasoner-c"}',
+      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"with-responses":["openai-responses"]}',
+    };
+    const filled = (provider: Provider) => Object.keys(provider.serviceCapabilities ?? {}).sort();
+    const start = (config: Record<string, string>) => startedProvider({ OPENAI_BASE_URL: 'https://upstream.example', ...services, ...config });
+    expect(filled(await start({}))).toEqual(['reasoner-c', 'with-responses']);
+    expect(filled(await start({ OPENAI_BODY_INJECT_JSON: '{"reasoning_effort":"high"}' }))).toEqual([]);
+    expect(filled(await start({ OPENAI_BODY_INJECT_JSON: '{"reasoning":{"effort":"high"}}' }))).toEqual(['reasoner-c']);
+    // Deep-merged: a summary setting keeps the buyer's effort.
+    expect(filled(await start({ OPENAI_BODY_INJECT_JSON: '{"reasoning":{"summary":"auto"}}' }))).toEqual(['reasoner-c', 'with-responses']);
+    // Responses elsewhere than next to the chat path the listing is read beside.
+    expect(filled(await start({ OPENAI_PATH_REWRITE_JSON: '{"/v1/chat/completions":"/v3/chat/completions"}' }))).toEqual(['reasoner-c']);
+    expect(filled(await start({ OPENAI_PATH_REWRITE_JSON: '{"/v1/responses":"/beta/responses"}' }))).toEqual(['reasoner-c']);
+    expect(filled(await start({ OPENAI_PATH_REWRITE_JSON: '{"/v1/chat/completions":"/v3/chat/completions","/v1/responses":"/v3/responses"}' })))
+      .toEqual(['reasoner-c', 'with-responses']);
+  });
+
   it('reads nothing at init: an older host that never calls fillCapabilities announces the configured capabilities', async () => {
     // Two same-name upstreams: one lists levels, the other fails.
     const fetchMock = vi.fn().mockImplementation(async (url: string) =>

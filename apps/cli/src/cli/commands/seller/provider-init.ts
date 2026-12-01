@@ -1,4 +1,5 @@
 import type { Provider } from '@antseed/node'
+import { capabilitiesBeforeFill, type InitializedProvider } from './same-name-capabilities.js'
 
 /** Defer only known OAuth renewal failures to model health probes. */
 export async function initializeProvider(provider: Provider, healthChecksEnabled: boolean): Promise<boolean> {
@@ -17,16 +18,24 @@ export async function initializeProvider(provider: Provider, healthChecksEnabled
 }
 
 /**
- * Let a provider fill the capabilities the seller left unset from its upstream
- * (`Provider.fillCapabilities`), after a successful `init()`. A throw never stops
- * the start: it returns the line to warn with, and the capabilities stay as the
- * provider left them.
+ * Start one provider: `init()` (see {@link initializeProvider}), then, when it is
+ * ready, the fill of capabilities the seller left unset (`Provider.fillCapabilities`).
+ * `before` is taken between the two, so the same-name step restores only what the
+ * fill changed, and a disagreement `init()` made still reaches the node's check. A
+ * fill that throws never stops the start: it comes back as `fillFailure`.
  */
-export async function fillProviderCapabilities(provider: Provider): Promise<string | null> {
+export async function startProvider(
+  provider: Provider,
+  healthChecksEnabled: boolean,
+): Promise<{ ready: boolean; before: InitializedProvider['before']; fillFailure: string | null }> {
+  const ready = await initializeProvider(provider, healthChecksEnabled)
+  const before = capabilitiesBeforeFill(provider)
+  if (!ready) return { ready, before, fillFailure: null }
   try {
     await provider.fillCapabilities?.()
-    return null
+    return { ready, before, fillFailure: null }
   } catch (err) {
-    return `could not read capabilities from the upstream (${err instanceof Error ? err.message : String(err)}); announcing the configured ones`
+    const fillFailure = `could not read capabilities from the upstream (${err instanceof Error ? err.message : String(err)}); announcing the configured ones`
+    return { ready, before, fillFailure }
   }
 }

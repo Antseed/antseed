@@ -69,11 +69,14 @@ A service is filled only when every format it offers is one its source describes
 one list covers them all: an `openai` service that also offers Messages is not filled from
 `/v1/models`. The listing describes the main upstream's model only, so an `openai` service
 that a fallback upstream may serve is not filled, and no service is when
-`OPENAI_BODY_INJECT_JSON` sets `model`. A `/v1/models` path rewrite must be a path on the
-base URL; otherwise nothing is requested. A list the seller configured always wins, and
-nothing is filled for a service with `reasoning: false`. `reasoning: true` is set only
-when the upstream lists a level other than `none` (on Ollama, when it says the model
-thinks; on Anthropic, when `capabilities.thinking.supported` is true). A list with any label that breaks the label
+`OPENAI_BODY_INJECT_JSON` sets `model`. Nor is a service that offers a format whose effort
+field the injection sets (`reasoning_effort`, `reasoning.effort`), or Responses on a path
+other than the one next to the chat path (`/v3/chat/completions` with `/v3/responses`). A
+`/v1/models` path rewrite must be a path on the base URL; otherwise nothing is requested.
+A list the seller configured always wins, and nothing is filled for a service with
+`reasoning: false`. `reasoning: true` is set only when the upstream lists a level other
+than `none` (on Ollama, when it says the model thinks; on Anthropic, when
+`capabilities.thinking.supported` is true). A list with any label that breaks the label
 rule fills nothing. A filled list is exactly what the upstream publishes, so it may lack
 `none` even where the upstream can turn reasoning off with it.
 
@@ -85,8 +88,8 @@ read before a failed one, are still filled. `provider-openai` makes one call per
 `provider-anthropic` one per listing page (at most 5 pages of 1000 models), stopping once
 every model is found, then one lookup per model the listing does not name, four at a time
 (none after a failed listing), and ends the whole read after 30 seconds;
-`provider-local-llm` tries `/props` and then `/api/show`, so a server that answers
-neither can hold its start for up to 20 seconds. When providers with the same name offer
+`provider-local-llm` tries `/props` and then `/api/show` for each model, four models at a
+time, and ends the whole read after 30 seconds. When providers with the same name offer
 a service and their upstreams fill it differently, `antseed seller start` announces the
 configured capabilities for all of them and prints a warning, since buyers see one entry
 per provider name. Lists that differ only in order count as the same.

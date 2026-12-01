@@ -4,12 +4,12 @@ type CapabilityMap = Record<string, ServiceCapabilities>
 
 export interface InitializedProvider {
   provider: Provider
-  /** The provider's capabilities before `init()` and the fill, from {@link capabilitiesBeforeInit}. */
+  /** The provider's capabilities after `init()`, before the fill, from {@link capabilitiesBeforeFill}. */
   before: CapabilityMap | undefined
 }
 
-/** A copy of a provider's capabilities, taken before `init()` and `fillCapabilities()` can fill some from its upstream. */
-export function capabilitiesBeforeInit(provider: Provider): CapabilityMap | undefined {
+/** A copy of a provider's capabilities, taken before `fillCapabilities()` can fill some from its upstream. */
+export function capabilitiesBeforeFill(provider: Provider): CapabilityMap | undefined {
   return provider.serviceCapabilities ? structuredClone(provider.serviceCapabilities) : undefined
 }
 
@@ -18,7 +18,7 @@ export function capabilitiesBeforeInit(provider: Provider): CapabilityMap | unde
  * same capabilities, or the node refuses to start. A plugin can fill
  * capabilities from its upstream at start (`fillCapabilities()`), and two upstreams
  * can answer differently (one publishes a list, the other fails or publishes none).
- * For each shared service whose capabilities agreed before start and differ after it,
+ * For each shared service whose capabilities agreed before the fill and differ after it,
  * this puts back what every provider involved had before, in place.
  *
  * Returns one warning line per provider name it changed.
