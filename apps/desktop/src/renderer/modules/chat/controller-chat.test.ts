@@ -85,6 +85,18 @@ function emitToolTurn(emit: Setup['emit'], emitReplyStart: Setup['emitReplyStart
   emit('delta', { conversationId: 'conv-a', index: 1, blockType: 'text', text: words });
 }
 
+/** conv-a open with a message sent and its run still going: a test streams the reply, then resolves `answer`. */
+async function startPendingReply() {
+  const answer = deferred<{ ok: boolean }>();
+  const chatAiSendStream = vi.fn<SendStream>(() => answer.promise);
+  const fixture = setup(undefined, { chatAiSendStream });
+  await fixture.api.refreshChatConversations();
+  await fixture.api.openConversation('conv-a');
+  fixture.api.sendMessage('hello');
+  await waitFor(() => chatAiSendStream.mock.calls.length === 1);
+  return { ...fixture, answer, sendId: chatAiSendStream.mock.calls[0]?.[5]?.sendId };
+}
+
 describe('chat controller', () => {
   beforeEach(() => {
     vi.stubGlobal('window', { localStorage: { getItem: () => null, setItem: () => undefined }, setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval });
@@ -491,14 +503,7 @@ describe('chat controller', () => {
     // The same with the words after the tool call, in the same earlier turn.
     ['whose words came after an earlier turn\'s tool', { kept: 'Weighing the options', blockType: 'thinking', earlierTurn: { words: 'Running the tests now.', wordsAfterTool: true } }],
   ])('keeps a reply %s, without counting it as a finished answer', async (_label, { kept, blockType = 'text', unfinished, earlierTurn }) => {
-    const answer = deferred<{ ok: boolean }>();
-    const chatAiSendStream = vi.fn<SendStream>(() => answer.promise);
-    const { api, uiState, emit, emitReplyStart } = setup(undefined, { chatAiSendStream });
-    await api.refreshChatConversations();
-    await api.openConversation('conv-a');
-    api.sendMessage('hello');
-    await waitFor(() => chatAiSendStream.mock.calls.length === 1);
-    const sendId = chatAiSendStream.mock.calls[0]?.[5]?.sendId;
+    const { uiState, emit, emitReplyStart, answer, sendId } = await startPendingReply();
     if (earlierTurn) emitToolTurn(emit, emitReplyStart, earlierTurn);
     emitReplyStart('conv-a', kept, blockType, earlierTurn ? 1 : 0);
     emit('done', { conversationId: 'conv-a', sendId, ...(unfinished ? { unfinished } : {}) });
@@ -514,14 +519,7 @@ describe('chat controller', () => {
   });
 
   it('counts the words of a last turn that follows a tool as the answer', async () => {
-    const answer = deferred<{ ok: boolean }>();
-    const chatAiSendStream = vi.fn<SendStream>(() => answer.promise);
-    const { api, uiState, emit, emitReplyStart } = setup(undefined, { chatAiSendStream });
-    await api.refreshChatConversations();
-    await api.openConversation('conv-a');
-    api.sendMessage('hello');
-    await waitFor(() => chatAiSendStream.mock.calls.length === 1);
-    const sendId = chatAiSendStream.mock.calls[0]?.[5]?.sendId;
+    const { uiState, emit, emitReplyStart, answer, sendId } = await startPendingReply();
     emitToolTurn(emit, emitReplyStart, { words: 'Running the tests now.', wordsAfterTool: true });
     emitReplyStart('conv-a', 'All tests pass.', 'text', 1);
     emit('done', { conversationId: 'conv-a', sendId });
@@ -531,19 +529,11 @@ describe('chat controller', () => {
   });
 
   it('tracks how long the open chat waits on its provider in each agent turn, from its start until it shows output', async () => {
-    const answer = deferred<{ ok: boolean }>();
-    const chatAiSendStream = vi.fn<SendStream>(() => answer.promise);
-    const { api, uiState, emit, emitReplyStart } = setup(undefined, { chatAiSendStream });
-    await api.refreshChatConversations();
-    await api.openConversation('conv-a');
-    expect(uiState.chatProviderWaitStartedAt).toBeNull();
-    api.sendMessage('hello');
-    await waitFor(() => chatAiSendStream.mock.calls.length === 1);
-    const sendId = chatAiSendStream.mock.calls[0]?.[5]?.sendId;
+    const { uiState, emit, emitReplyStart, answer, sendId } = await startPendingReply();
     // The send's own steps (a privacy switch, paying) have not reached the provider, however long they take.
     expect(uiState.chatSending).toBe(true);
     expect(uiState.chatProviderWaitStartedAt).toBeNull();
-    // The first turn starts, then its first block arrives.
+    // The first turn starts, then its first words arrive.
     emit('start', { conversationId: 'conv-a', turn: 0 });
     expect(uiState.chatProviderWaitStartedAt).toEqual(expect.any(Number));
     emitReplyStart('conv-a', 'I will run the tests.');
@@ -565,14 +555,7 @@ describe('chat controller', () => {
     ['an empty text block', 'text'],
     ['an empty reasoning block', 'thinking'],
   ])('%s keeps the open chat waiting on its provider until its first words', async (_label, blockType) => {
-    const answer = deferred<{ ok: boolean }>();
-    const chatAiSendStream = vi.fn<SendStream>(() => answer.promise);
-    const { api, uiState, emit } = setup(undefined, { chatAiSendStream });
-    await api.refreshChatConversations();
-    await api.openConversation('conv-a');
-    api.sendMessage('hello');
-    await waitFor(() => chatAiSendStream.mock.calls.length === 1);
-    const sendId = chatAiSendStream.mock.calls[0]?.[5]?.sendId;
+    const { uiState, emit, answer, sendId } = await startPendingReply();
     emit('start', { conversationId: 'conv-a', turn: 0 });
     const waitStartedAt = uiState.chatProviderWaitStartedAt;
     expect(waitStartedAt).toEqual(expect.any(Number));

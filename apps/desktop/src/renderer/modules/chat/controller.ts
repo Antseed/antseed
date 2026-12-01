@@ -187,7 +187,8 @@ export function initChatModule({
    * Each sending chat and its current turn, from the send and then from each
    * agent turn's start: when it started, since when it has waited on its
    * provider for output (from the turn's start, which comes after the send's
-   * own steps like a privacy switch, until its first block), and how many text
+   * own steps like a privacy switch, until its first non-blank text or
+   * reasoning delta, or the start of a tool call), and how many text
    * blocks earlier turns wrote (their words narrate the work, not the answer).
    */
   const turnsByConversation = new Map<string, { startedAt: number; providerWaitStartedAt: number | null; earlierTextBlocks: number }>();
@@ -664,13 +665,14 @@ export function initChatModule({
   }
 
   /**
-   * Ends a turn's wait on its provider at the turn's first output: words,
-   * reasoning or a tool call. Clears the open chat's copy too, and says whether
-   * a wait ended so the caller can notify.
+   * Ends a turn's wait on its provider at the turn's first output: a tool call,
+   * or a text or reasoning `delta` that is not blank. Clears the open chat's
+   * copy too, and says whether a wait ended so the caller can notify.
    */
-  function endProviderWait(convId: string): boolean {
+  function endProviderWait(convId: string, delta?: { text?: string }): boolean {
     const turn = turnsByConversation.get(convId);
     if (!turn || turn.providerWaitStartedAt === null) return false;
+    if (delta && !String(delta.text ?? '').trim()) return false;
     turn.providerWaitStartedAt = null;
     if (convId === uiState.chatActiveConversation) uiState.chatProviderWaitStartedAt = null;
     return true;
@@ -1963,8 +1965,9 @@ export function initChatModule({
       }
       if (isConversationSending(data.conversationId)) {
         const startedAt = Date.now();
-        // Each agent turn waits on the provider again until its first block,
-        // and the words the reply already has came from earlier turns.
+        // Each agent turn waits on the provider again until its first non-blank
+        // text or reasoning delta, or the start of a tool call, and the words
+        // the reply already has came from earlier turns.
         const earlier = streamingMessagesByConversation.get(data.conversationId);
         const earlierTextBlocks = earlier ? getStreamingBlocks(earlier).filter((block) => block.type === 'text').length : 0;
         turnsByConversation.set(data.conversationId, { startedAt, providerWaitStartedAt: startedAt, earlierTextBlocks });
@@ -2031,7 +2034,7 @@ export function initChatModule({
     bridge.onChatAiStreamDelta?.((data) => {
       if (isStaleReplyEvent(data)) return;
       if (!hasConversationStreamingMessage(data.conversationId)) return;
-      if (String(data.text ?? '').trim() && endProviderWait(data.conversationId) && data.conversationId === uiState.chatActiveConversation) {
+      if (endProviderWait(data.conversationId, data) && data.conversationId === uiState.chatActiveConversation) {
         notifyUiStateChanged();
       }
       if (data.blockType === 'text') {

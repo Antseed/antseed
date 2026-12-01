@@ -1,5 +1,4 @@
-$ant-right: 30px;
-$ant-width: 91px;
+@use 'box-ant' as *;
 
 /* Peeks over the top right of the chat box. Every face shares one 400x480
    canvas, so swapping them never makes the ant jump. */
@@ -21,9 +20,9 @@ $ant-width: 91px;
 /* A real step of the request, or the slow-provider note, to the ant's left while it thinks. */
 .phase {
   position: absolute;
-  right: $ant-right + $ant-width + 8px;
+  right: $ant-status-right;
   bottom: calc(100% + 8px);
-  max-width: calc(100% - #{$ant-right + $ant-width + 24px});
+  max-width: calc(100% - #{$ant-status-right + 16px});
   font-size: 11px;
   line-height: 1.35;
   color: var(--text-muted);

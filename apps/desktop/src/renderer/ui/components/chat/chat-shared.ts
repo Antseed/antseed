@@ -367,8 +367,14 @@ export function toolMediaAttachmentBlock(block: ContentBlock): ContentBlock | nu
 export function hasAnswerContent(message: ChatMessage, earlierTextBlocks = 0): boolean {
   if (typeof message.content === 'string') return message.content.trim().length > 0;
   if (!Array.isArray(message.content)) return false;
-  const blocks = message.content as ContentBlock[];
-  const lastTurnWords = blocks.filter((block) => block.type === 'text').slice(earlierTextBlocks);
-  if (lastTurnWords.some((block) => Boolean(block.text?.trim()))) return true;
-  return blocks.some((block) => block.type === 'image' || block.type === 'file' || block.type === 'video' || toolMediaAttachmentBlock(block) !== null);
+  let textBlocksSeen = 0;
+  for (const block of message.content as ContentBlock[]) {
+    if (block.type === 'text') {
+      textBlocksSeen += 1;
+      if (textBlocksSeen > earlierTextBlocks && block.text?.trim()) return true;
+      continue;
+    }
+    if (block.type === 'image' || block.type === 'file' || block.type === 'video' || toolMediaAttachmentBlock(block) !== null) return true;
+  }
+  return false;
 }

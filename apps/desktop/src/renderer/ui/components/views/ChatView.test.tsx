@@ -86,6 +86,24 @@ it('moves the status to that line while the draft\'s attachments sit where it sh
   expect(renderToStaticMarkup(<ChatView embedded />)).not.toContain(`class="${chatViewStyles.chatCoveredWorkLine}"`);
 });
 
+it('puts that line just above the box, outside the messages, so it shows while the user reads back', () => {
+  getUiStateRef().chatProviderWaitStartedAt = Date.now() - SLOW_AFTER_MS - 1_000;
+  draft.attachedFiles = [{ id: 'file-1', name: 'notes.txt', mimeType: 'text/plain', size: 12, base64: 'aGVsbG8=' }];
+  const markup = renderToStaticMarkup(<ChatView embedded />);
+  const line = markup.indexOf(`<p class="${chatViewStyles.chatCoveredWorkLine}"`);
+  expect(markup.indexOf(`class="${chatViewStyles.chatMessages}"`)).toBeGreaterThan(-1);
+  expect(line).toBeGreaterThan(markup.indexOf(`class="${chatViewStyles.chatInputArea}"`));
+  expect(line).toBeGreaterThan(markup.indexOf(`class="${chatViewStyles.chatAttachmentTray}"`));
+  expect(line).toBeLessThan(markup.indexOf('data-composer'));
+});
+
+it('adds no line while an image request\'s placeholder says what it does', () => {
+  draft.attachmentWarning = 'This model cannot read images.';
+  getUiStateRef().chatThinkingPhase = 'Generating image';
+  const markup = renderToStaticMarkup(<ChatView embedded />);
+  expect(markup).not.toContain(`class="${chatViewStyles.chatCoveredWorkLine}"`);
+});
+
 it('moves the status to that line while the funding note sits where it shows', () => {
   getUiStateRef().chatThinkingPhase = 'Switching to Private';
   funding.tone = 'warning';

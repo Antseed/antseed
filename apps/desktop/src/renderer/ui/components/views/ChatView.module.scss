@@ -1,5 +1,7 @@
 /* ChatView.module.scss — module-scoped styles for ChatView */
 
+@use '../chat/box-ant';
+
 /* ===================================================================
    Page header
    =================================================================== */
@@ -243,13 +245,17 @@
   }
 }
 
-/* Studio's sign of work while something covers the ant on the chat box:
-   one muted line where the walking ant sits in the main chat. */
+/* Studio's sign of work while something covers the ant on the chat box, or
+   only its status: one muted line just above the box, where the status shows
+   beside the ant. */
 .chat-covered-work-line {
   margin: 0;
-  padding: 4px 16px 8px;
+  padding: 0 box-ant.$ant-status-right 8px 16px;
   font-size: 11px;
+  line-height: 1.35;
   color: var(--text-muted);
+  text-align: right;
+  text-wrap: balance;
 }
 
 .scroll-to-latest-button {

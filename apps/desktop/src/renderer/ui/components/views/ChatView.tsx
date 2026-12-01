@@ -957,11 +957,11 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   const fundingStripShown = gatewayMode !== 'remote' && dismissedFundingKey !== fundingKey && fundingNoticeShows(funding, FUNDING_STRIP_INCLUDES_INFO);
   // The draft's attachments, or the funding note, sit where that status shows beside the ant.
   const antStatusCovered = attachedFiles.length > 0 || fundingStripShown;
-  // While the draft's warning or a menu covers Studio's ant, one line under
-  // the messages says the work goes on; while something covers only its
+  // While the draft's warning or a menu covers Studio's ant, one line just
+  // above the box says the work goes on; while something covers only its
   // status, the line carries the status. An approval card already says what
-  // the agent waits on.
-  const showCoveredWorkLine = embedded && showThinkingIndicator && !activeToolApprovalRequest
+  // the agent waits on, and an image request's placeholder what it does.
+  const showCoveredWorkLine = embedded && showThinkingIndicator && !activeToolApprovalRequest && !imageRequestInProgress
     && (obscuredByComposer || antStatusCovered);
   const coveredWorkLine = showCoveredWorkLine
     ? antStatus ?? (obscuredByComposer ? formatThinkingStatus(false, 'Thinking') : null)
@@ -1172,9 +1172,6 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
             ) : showThinkingIndicator && !embedded ? (
               // Studio's chat shows the work on the ant above the box instead (thinksUntilDone below).
               <WalkingAnt phaseLabel={snap.chatThinkingPhase} startedAt={snap.chatThinkingStartedAt} />
-            ) : coveredWorkLine ? (
-              // The covered ant still tells screen readers, so this line stays silent.
-              <p className={styles.chatCoveredWorkLine} aria-hidden="true">{coveredWorkLine}</p>
             ) : null}
             {snap.chatError && <ChatNote>{snap.chatError}</ChatNote>}
             {/* The welcome screen's privacy note shows a failed switch; an open chat shows it here. */}
@@ -1319,6 +1316,12 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                 })}
               </div>
             )}
+
+            {coveredWorkLine ? (
+              // Above the box, not in the messages, so it shows while the user reads back.
+              // The covered ant still tells screen readers, so this line stays silent.
+              <p className={styles.chatCoveredWorkLine} aria-hidden="true">{coveredWorkLine}</p>
+            ) : null}
 
             <div className={styles.chatInputRow} data-composer>
               <ChatBoxAnt
