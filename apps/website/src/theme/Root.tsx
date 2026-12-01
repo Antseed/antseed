@@ -15,7 +15,7 @@ import {
   withGaAttribution,
 } from '@site/src/lib/analytics';
 import {useDocumentReveal} from '@site/src/lib/useDocumentReveal';
-import {isMobileDevice, MOBILE_DEVICE_ATTR} from '@site/src/lib/mobileDevice';
+import {deviceKind, MOBILE_DEVICE_ATTR, observeDevice, TOUCH_ONLY_ATTR} from '@site/src/lib/mobileDevice';
 import {DIRECT_DOWNLOAD_ATTR, shouldRouteToGetStarted} from '@site/src/lib/useMobileGetStarted';
 import {
   RELEASES_URL,
@@ -227,11 +227,14 @@ function useHashLanding() {
   }, [pathname, hash]);
 }
 
-/** Marks a phone or tablet on <html> (MOBILE_DEVICE_ATTR), for the phone's ways in that CSS shows at any width. */
+/** Marks a phone or tablet on <html> (MOBILE_DEVICE_ATTR, TOUCH_ONLY_ATTR), for the phone's ways in that CSS shows at any width;
+ *  kept current as the primary input changes. */
 function useMobileDeviceMark() {
-  useEffect(() => {
-    document.documentElement.toggleAttribute(MOBILE_DEVICE_ATTR, isMobileDevice());
-  }, []);
+  useEffect(() => observeDevice(() => {
+    const kind = deviceKind();
+    document.documentElement.toggleAttribute(MOBILE_DEVICE_ATTR, kind !== 'computer');
+    document.documentElement.toggleAttribute(TOUCH_ONLY_ATTR, kind === 'touch-only');
+  }), []);
 }
 
 export default function Root({children}: {children: React.ReactNode}) {

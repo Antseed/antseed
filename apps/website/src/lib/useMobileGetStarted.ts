@@ -2,7 +2,7 @@ import {useEffect, useState} from 'react';
 import {useHistory} from '@docusaurus/router';
 import {GET_STARTED} from './getStarted';
 import {observeMediaQuery} from './useMediaQuery';
-import {isMobileDevice} from './mobileDevice';
+import {isMobileDevice, observeDevice} from './mobileDevice';
 
 /* Narrow screens get the /get-started flow. */
 const MOBILE_GET_STARTED_QUERY = '(max-width: 640px)';
@@ -16,7 +16,12 @@ export const DIRECT_DOWNLOAD_ATTR = 'data-direct-download';
  */
 export function shouldRouteToGetStarted(direct = false): boolean {
   if (typeof window === 'undefined') return false;
-  return (!direct && window.matchMedia(MOBILE_GET_STARTED_QUERY).matches) || isMobileDevice();
+  return routeFor(!direct && window.matchMedia(MOBILE_GET_STARTED_QUERY).matches);
+}
+
+/** The routing rule, given whether the narrow-screen width counts: a narrow window, or a phone or tablet. */
+function routeFor(narrow: boolean): boolean {
+  return narrow || isMobileDevice();
 }
 
 /* On phones, download links route to the /get-started flow instead of downloading an installer the device can't run. Desktop keeps
@@ -31,11 +36,16 @@ export function useMobileGetStarted(direct = false): (e: {preventDefault: () => 
   };
 }
 
-/** shouldRouteToGetStarted, kept current as the window crosses the narrow-screen width; null until mounted. */
+/** shouldRouteToGetStarted, kept current as the window crosses the narrow-screen width and as the primary input changes; null until
+ *  mounted. */
 export function useRoutesToGetStarted(direct = false): boolean | null {
   const [routes, setRoutes] = useState<boolean | null>(null);
-  useEffect(() => observeMediaQuery(MOBILE_GET_STARTED_QUERY, () => {
-    setRoutes(shouldRouteToGetStarted(direct));
-  }), [direct]);
+  useEffect(() => {
+    let narrow = false;
+    const update = () => setRoutes(routeFor(!direct && narrow));
+    const stopWidth = observeMediaQuery(MOBILE_GET_STARTED_QUERY, (matches) => { narrow = matches; update(); });
+    const stopInput = observeDevice(update);
+    return () => { stopWidth(); stopInput(); };
+  }, [direct]);
   return routes;
 }

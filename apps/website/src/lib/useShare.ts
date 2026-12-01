@@ -10,13 +10,16 @@ type Share = {
   manual: string | null;
 };
 
-/** Shares a page of the site (`path`) through the system sheet, copies its link, or shows it to copy by hand (shareLink). */
-export function useShare(title: string, path: string): Share {
+/** A page of the site to share: its path and the title the share sheet shows (GET_STARTED, GATEWAY). */
+export type ShareDestination = {href: string; shareTitle: string};
+
+/** Shares a page of the site through the system sheet, copies its link, or shows it to copy by hand (shareLink). */
+export function useShare({href, shareTitle}: ShareDestination): Share {
   const {copied, copy} = useCopy();
   const [manual, setManual] = useState<string | null>(null);
   const share = async () => {
-    const url = `${window.location.origin}${path}`;
-    const outcome = await shareLink(url, title, navigator.share ? (data) => navigator.share(data) : undefined, copy);
+    const url = `${window.location.origin}${href}`;
+    const outcome = await shareLink(url, shareTitle, navigator.share ? (data) => navigator.share(data) : undefined, copy);
     if (outcome === 'manual') setManual(url);
   };
   return {share, copied, manual};

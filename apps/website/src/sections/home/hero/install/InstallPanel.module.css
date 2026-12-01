@@ -111,6 +111,9 @@
 .phone .foot { text-align: center; }
 /* the line's button in a 44px tall touch area, up to the touch area of the button above it */
 .phone .foot button::after { inset: -8px -8px -16px; }
+/* the computer's own setup under it, only where touch-only hardware is the only sign of a phone (a touch-only Linux computer too) */
+.computer { display: none; }
+:global(html[data-touch-only]) .computer { display: block; }
 @media (max-width: 760px) {
   .install { width: 420px; }
   .tabs { width: auto; }

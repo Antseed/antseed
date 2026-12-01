@@ -45,7 +45,7 @@ const STEPS: readonly Step[] = [
 
 /** Screen 2: create the bot now, paste its token into Antseed Desktop later. */
 export function Instructions({onBack}: {onBack: () => void}): JSX.Element {
-  const {share, copied, manual} = useShare(GET_STARTED.shareTitle, GET_STARTED.href);
+  const {share, copied, manual} = useShare(GET_STARTED);
   return (
     <div className={styles.screen}>
       <header className={styles.bar}>

@@ -1,6 +1,6 @@
 import {useEffect, useState} from 'react';
 import ExecutionEnvironment from '@docusaurus/ExecutionEnvironment';
-import {isMobileDevice} from './mobileDevice';
+import {isMobileDevice, observeDevice} from './mobileDevice';
 
 /**
  * Resolves the Antseed Desktop download URL for the visitor's OS + arch.
@@ -140,14 +140,17 @@ export function useLatestDesktopDownload(): DesktopDownload {
 
   useEffect(() => {
     if (!ExecutionEnvironment.canUseDOM) return;
-    const p = detectPlatform();
-    setPlatform(p);
-    setArch(defaultArchFor(p));
     let cancelled = false;
-    detectArch(p).then(a => {
-      if (!cancelled) setArch(a);
+    // detected again when the primary input changes: a convertible that loaded as a tablet resolves its installer as a laptop
+    const stop = observeDevice(() => {
+      const p = detectPlatform();
+      setPlatform(p);
+      setArch(defaultArchFor(p));
+      detectArch(p).then(a => {
+        if (!cancelled) setArch(a);
+      });
     });
-    return () => { cancelled = true; };
+    return () => { cancelled = true; stop(); };
   }, []);
 
   const url = downloadUrlFor(platform, arch);

@@ -1,4 +1,4 @@
-import {useRef, useState, type JSX, type KeyboardEvent, type RefObject} from 'react';
+import {useRef, useState, type JSX, type KeyboardEvent, type ReactNode, type RefObject} from 'react';
 import clsx from 'clsx';
 import Link from '@docusaurus/Link';
 import {OS_NAMES, useDesktopDownload, type Os} from '../../../../parts/DownloadButton/useDesktopDownload';
@@ -9,7 +9,7 @@ import {VersionsDialog} from './VersionsDialog';
 import {GATEWAY} from '../../../../lib/gateway';
 import {useCopy} from '../../../../lib/useCopy';
 import {GET_STARTED} from '../../../../lib/getStarted';
-import {useShare} from '../../../../lib/useShare';
+import {useShare, type ShareDestination} from '../../../../lib/useShare';
 import {LinkField} from '../../../../parts/LinkField';
 import {useTabThumb} from './useTabThumb';
 import styles from './InstallPanel.module.css';
@@ -28,36 +28,55 @@ const others = (os: Os) => (Object.keys(OS_NAMES) as Os[]).filter((o) => o !== o
 
 /**
  * A panel's face on a phone, which can run neither the app nor the gateway: one full-width button into the way to start there, and a
- * line that sends that button's link on to the computer that will.
+ * line that sends that button's link on to the computer that will. `computer`: a way to the computer's own setup, shown only where
+ * touch-only hardware is the only sign of a phone (html[data-touch-only], Root.tsx), since that can be a touch-only Linux computer.
  */
-function PhoneFace({label, to, runsOn, shareTitle}: {label: string; to: string; runsOn: string; shareTitle: string}): JSX.Element {
-  const {share, copied, manual} = useShare(shareTitle, to);
+function PhoneFace({destination, labelSuffix = '', runsOn, computer}: {
+  destination: ShareDestination & {label: string}; labelSuffix?: string; runsOn: string; computer: ReactNode;
+}): JSX.Element {
+  const {share, copied, manual} = useShare(destination);
   return (
     <div className={styles.phone}>
-      <Link className={styles.get} to={to}>{label}</Link>
+      <Link className={styles.get} to={destination.href}>{destination.label}{labelSuffix}</Link>
       <p className={styles.foot}>
         <span>{runsOn}</span>{' '}
         <button type="button" onClick={share}>{copied ? 'Copied' : 'Send me the link →'}</button>
       </p>
       {manual && <LinkField url={manual} />}
+      <div className={styles.computer}>{computer}</div>
+    </div>
+  );
+}
+
+/** The gateway's install command with its copy button. */
+function CommandRow(): JSX.Element {
+  const {copied, copy} = useCopy();
+  return (
+    <div className={styles.row}>
+      <em className={styles.prompt}>$</em><code className={styles.command}>{GATEWAY_COMMAND}</code>
+      <button className={styles.copy} type="button" aria-label={copied ? 'Copied' : 'Copy'} onClick={() => copy(GATEWAY_COMMAND)}>
+        <img src={copied ? CHECK_ICON : ASSETS.copy} width={14} height={14} alt="" />
+      </button>
     </div>
   );
 }
 
 function GatewayPanel(): JSX.Element {
-  const {copied, copy} = useCopy();
+  const [command, setCommand] = useState(false);
   return (
     <>
       <div className={styles.wide}>
-      <div className={styles.row}>
-        <em className={styles.prompt}>$</em><code className={styles.command}>{GATEWAY_COMMAND}</code>
-        <button className={styles.copy} type="button" aria-label={copied ? 'Copied' : 'Copy'} onClick={() => copy(GATEWAY_COMMAND)}>
-          <img src={copied ? CHECK_ICON : ASSETS.copy} width={14} height={14} alt="" />
-        </button>
+        <CommandRow />
+        <p className={styles.foot}>Paste it into a terminal or your agent. <Link to={GATEWAY.href}>Gateway docs →</Link></p>
       </div>
-      <p className={styles.foot}>Paste it into a terminal or your agent. <Link to={GATEWAY.href}>Gateway docs →</Link></p>
-      </div>
-      <PhoneFace label={`${GATEWAY.label} →`} to={GATEWAY.href} runsOn="Runs on your computer or a server." shareTitle="Set up the Antseed gateway" />
+      <PhoneFace
+        destination={GATEWAY}
+        labelSuffix=" →"
+        runsOn="Runs on your computer or a server."
+        computer={command
+          ? <CommandRow />
+          : <p className={styles.foot}>On a computer?{' '}<button type="button" onClick={() => setCommand(true)}>Show the command →</button></p>}
+      />
     </>
   );
 }
@@ -82,7 +101,11 @@ function AppPanel(): JSX.Element {
       </p>
       </div>
       <VersionsDialog dialogRef={dialog} detected={target.detected} />
-      <PhoneFace label={GET_STARTED.label} to={GET_STARTED.href} runsOn="Runs on your computer." shareTitle={GET_STARTED.shareTitle} />
+      <PhoneFace
+        destination={GET_STARTED}
+        runsOn="Runs on your computer."
+        computer={<p className={styles.foot}>On a computer?{' '}<button type="button" onClick={() => dialog.current?.showModal()}>All versions →</button></p>}
+      />
     </>
   );
 }

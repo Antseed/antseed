@@ -15,30 +15,57 @@ export type DeviceSignals = {
 };
 
 /**
- * True for a phone or tablet. Explicit mobile signals come first: the UA-CH mobile bit, then mobile UA tokens. A Windows browser is a
- * computer that can run Antseed Desktop, touch-only or not. Touch-only hardware settles the rest: phones and tablets in "Desktop site"
- * mode, which fake a desktop UA (Samsung Internet reports X11/Linux, iPadOS Safari a Mac) but not the hardware.
+ * `mobile`: a phone or tablet by an explicit signal: the UA-CH mobile bit, mobile UA tokens, or a Mac UA on touch-only hardware (no Mac
+ * has a touchscreen: an iPad in desktop mode). `touch-only`: touch-only hardware is the only sign, as for a phone in "Desktop site"
+ * mode that reports a desktop Linux UA (Samsung Internet), but also for a touch-only Linux computer, so the page keeps a way to the
+ * computer's setup there. `computer`: anything else, a touch-only Windows device included, since it can run Antseed Desktop.
  */
-export function classifyMobileDevice({uaMobile, userAgent, touchOnly}: DeviceSignals): boolean {
-  if (uaMobile) return true;
-  if (/Android|iPhone|iPad|Mobi|Windows Phone/i.test(userAgent)) return true;
-  if (/Windows NT/.test(userAgent)) return false;
-  return touchOnly;
+export type DeviceKind = 'mobile' | 'touch-only' | 'computer';
+
+export function classifyDevice({uaMobile, userAgent, touchOnly}: DeviceSignals): DeviceKind {
+  if (uaMobile) return 'mobile';
+  if (/Android|iPhone|iPad|Mobi|Windows Phone/i.test(userAgent)) return 'mobile';
+  if (/Windows NT/.test(userAgent) || !touchOnly) return 'computer';
+  return /Macintosh/.test(userAgent) ? 'mobile' : 'touch-only';
+}
+
+/** True for a phone or tablet, by an explicit signal or by touch-only hardware alone (classifyDevice). */
+export function classifyMobileDevice(signals: DeviceSignals): boolean {
+  return classifyDevice(signals) !== 'computer';
 }
 
 /**
- * Set on <html> once the page knows it runs on a phone or tablet (Root.tsx), so CSS can show the phone's ways in at any width: a
- * phone in "Desktop site" mode can lay out wider than 760px. Each module that reads it names it literally, `html[data-mobile-device]`.
+ * Set on <html> while the page runs on a phone or tablet (Root.tsx), so CSS can show the phone's ways in at any width: a phone in
+ * "Desktop site" mode can lay out wider than 760px. Each module that reads it names it literally, `html[data-mobile-device]`.
  */
 export const MOBILE_DEVICE_ATTR = 'data-mobile-device';
+/** Set on <html> beside MOBILE_DEVICE_ATTR when touch-only hardware is the only sign (classifyDevice): CSS keeps a way to the
+ *  computer's setup then, `html[data-touch-only]`. */
+export const TOUCH_ONLY_ATTR = 'data-touch-only';
 
-/** True on a phone or tablet whatever the window size (classifyMobileDevice); a computer is never counted, however narrow its window. */
-export function isMobileDevice(): boolean {
-  if (typeof window === 'undefined') return false;
+/** This browser's DeviceKind; `computer` on the server. */
+export function deviceKind(): DeviceKind {
+  if (typeof window === 'undefined') return 'computer';
   const nav = navigator as Navigator & {userAgentData?: {mobile?: boolean}};
-  return classifyMobileDevice({
+  return classifyDevice({
     uaMobile: nav.userAgentData?.mobile === true,
     userAgent: navigator.userAgent,
     touchOnly: window.matchMedia(TOUCH_ONLY_QUERY).matches,
   });
+}
+
+/** True on a phone or tablet whatever the window size (classifyDevice); a computer is never counted, however narrow its window. */
+export function isMobileDevice(): boolean {
+  return deviceKind() !== 'computer';
+}
+
+/**
+ * Calls `onChange` now and whenever the primary input changes (a convertible switching between tablet and laptop), when the device
+ * check can change its answer; returns the unsubscribe, for an effect's cleanup.
+ */
+export function observeDevice(onChange: () => void): () => void {
+  const input = window.matchMedia(TOUCH_ONLY_QUERY);
+  onChange();
+  input.addEventListener('change', onChange);
+  return () => input.removeEventListener('change', onChange);
 }
