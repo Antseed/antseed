@@ -199,6 +199,20 @@ describe('a tool call the cap cut, which the seller calls finished', () => {
     expect(Object.fromEntries(final.output.map((item: Json) => [item.call_id, item.status]))).toEqual({ call_1: 'incomplete', call_2: 'completed' });
   });
 
+  it('ignores an empty delta for a whole call when it picks the call written last', () => {
+    // The finish frame names call_2 again with no arguments: call_1 is still the one the cap cut.
+    const withEmptyDelta = [
+      frame({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'write', arguments: '{"path":"a' } }] }),
+      frame({ tool_calls: [{ index: 1, id: 'call_2', type: 'function', function: { name: 'write', arguments: '{"path":"b"}' } }] }),
+      frame({ tool_calls: [{ index: 0, function: { arguments: '.txt","text":' } }] }),
+      frame({ tool_calls: [{ index: 1, function: { arguments: '' } }] }, 'tool_calls'),
+      `data: ${JSON.stringify({ id: 'chatcmpl-c', model: 'example-model', choices: [], usage: { prompt_tokens: 9, completion_tokens: 600 } })}\n\n`,
+    ];
+    const final = streamedWithCap(withEmptyDelta, 600);
+    expect(final).toMatchObject({ event: 'response.incomplete', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } });
+    expect(Object.fromEntries(final.output.map((item: Json) => [item.call_id, item.status]))).toEqual({ call_1: 'incomplete', call_2: 'completed' });
+  });
+
   it('stays finished when its arguments are whole, when it stayed under the cap, or when no cap was set', () => {
     expect(bufferedWithCap(answer('{"path":"a"}', 600), 600)).toMatchObject({ status: 'completed' });
     expect(bufferedWithCap(answer('{"path":', 200), 600)).toMatchObject({ status: 'completed' });

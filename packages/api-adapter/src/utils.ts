@@ -864,6 +864,8 @@ export function createChatStreamParser(
   const slotByIndex = new Map<number, number>();
   const slotById = new Map<string, number>();
   let lastSlot: number | null = null;
+  // The call that last started or got arguments: an empty delta naming a call that is already whole is not it.
+  let lastWritten: number | null = null;
   // Once any reasoning is encrypted, the rest of this answer's reasoning is dropped: an encrypted
   // item continues in later deltas without its marker. Text that may be the start of the marker
   // (`__ENCRYPTED_` with `REASONING__…` in the next delta) is held back until the next delta decides.
@@ -977,6 +979,7 @@ export function createChatStreamParser(
           if (argsDelta.length > 0) {
             callbacks.onToolCallDelta(idx, tcId, argsDelta);
           }
+          if (!existing || argsDelta.length > 0) lastWritten = idx;
         }
       }
 
@@ -985,7 +988,7 @@ export function createChatStreamParser(
         const sorted = [...toolCalls.entries()]
           .sort((a, b) => a[0] - b[0])
           .map(([index, tc]) => ({ index, ...tc }));
-        callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted, lastToolCallIndex: lastSlot });
+        callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted, lastToolCallIndex: lastWritten });
       }
     },
   };
