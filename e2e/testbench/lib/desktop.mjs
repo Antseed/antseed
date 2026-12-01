@@ -330,9 +330,11 @@ async function launchElectron({ desktopDir, env, reportDir, event, trace, instan
     },
     /**
      * Types a prompt into the composer, sends it, and waits for a reply matching `expect` after it. An error banner for
-     * this chat throws at once with its text as `error.banner`, instead of waiting out the timeout.
+     * this chat throws at once with its text as `error.banner`, instead of waiting out the timeout. With `idleMs`, a run
+     * that ends without such a reply (the prompt shown and the Stop button gone that long) returns `{ prompt, ended:
+     * true }` instead of waiting out the timeout.
      */
-    async sendChat(prompt, { expect = MOCK_REPLY, acceptLowReputation = true, timeoutMs = 60_000 } = {}) {
+    async sendChat(prompt, { expect = MOCK_REPLY, acceptLowReputation = true, timeoutMs = 60_000, idleMs = null } = {}) {
       await ui.openChat();
       const started = Date.now();
       // A banner already up belongs to an earlier chat; sending clears it, as soon as the prompt shows.
@@ -342,6 +344,7 @@ async function launchElectron({ desktopDir, env, reportDir, event, trace, instan
       await page.locator('textarea').first().fill(prompt);
       await page.getByRole('button', { name: 'Send message' }).click();
       const proceed = page.getByRole('button', { name: 'Continue anyway' });
+      let idleSince = null;
       while (Date.now() < started + timeoutMs) {
         if (acceptLowReputation && await proceed.isVisible().catch(() => false)) {
           await proceed.click().catch(() => {});
@@ -355,6 +358,15 @@ async function launchElectron({ desktopDir, env, reportDir, event, trace, instan
           const result = { prompt, reply: after.slice(match.index).split('\n')[0].trim(), latencyMs: Date.now() - started };
           await event('desktop-chat', result);
           return result;
+        }
+        if (idleMs !== null) {
+          const running = await page.getByRole('button', { name: 'Stop', exact: true }).isVisible().catch(() => false);
+          if (running || at < 0) idleSince = null;
+          else if (idleSince === null) idleSince = Date.now();
+          else if (Date.now() - idleSince >= idleMs) {
+            await event('desktop-chat-ended', { prompt });
+            return { prompt, ended: true };
+          }
         }
         // Held for a second, so a banner the app replaces while it retries is not taken for the outcome.
         const current = await chatBanner();

@@ -201,18 +201,22 @@ function sellerTokenLimits(listed: unknown[], peers: Array<Record<string, unknow
   bySeller: Record<string, number>;
   unannounced: boolean;
 } {
-  const gateway = listed.map(positiveTokens).filter((tokens): tokens is number => tokens !== undefined);
+  let lowest: number | undefined;
+  const take = (tokens: number): void => { lowest = lowest === undefined ? tokens : Math.min(lowest, tokens); };
+  let gatewayLists = false;
+  for (const value of listed) {
+    const tokens = positiveTokens(value);
+    if (tokens !== undefined) { gatewayLists = true; take(tokens); }
+  }
   const bySeller: Record<string, number> = {};
-  const announced: number[] = [];
   let quiet = false;
   for (const peer of peers) {
     const tokens = positiveTokens(record(peer['capabilities'])[limit]);
     if (tokens === undefined) { quiet = true; continue; }
-    announced.push(tokens);
+    take(tokens);
     if (typeof peer['peerId'] === 'string') bySeller[normalizeSellerId(peer['peerId'])] = tokens;
   }
-  const all = [...gateway, ...announced];
-  return { ...(all.length > 0 ? { lowest: Math.min(...all) } : {}), bySeller, unannounced: gateway.length === 0 && quiet };
+  return { ...(lowest !== undefined ? { lowest } : {}), bySeller, unannounced: !gatewayLists && quiet };
 }
 
 /** The offer summary the picker shows, worked out like the gateway console's chat. */

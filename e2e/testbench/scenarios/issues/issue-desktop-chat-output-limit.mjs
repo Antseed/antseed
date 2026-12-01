@@ -68,23 +68,12 @@ export async function run(tb) {
   // Sends `prompt` and waits for the reply after its tool call, or the run ending without one (the Stop button gone
   // for 3 s).
   const send = async (prompt) => {
-    await page.locator('textarea').first().fill(prompt);
-    await page.getByRole('button', { name: 'Send message' }).click();
-    const deadline = Date.now() + 180_000;
-    let idleSince = null;
-    while (Date.now() < deadline) {
-      const proceed = page.getByRole('button', { name: 'Continue anyway' });
-      if (await proceed.isVisible().catch(() => false)) await proceed.click().catch(() => {});
-      const body = await ui.text();
-      const at = body.lastIndexOf(prompt);
-      if (at >= 0 && /Hello from testbench seller/.test(body.slice(at + prompt.length))) return 'reply';
-      const running = await page.getByRole('button', { name: 'Stop', exact: true }).isVisible().catch(() => false);
-      if (running || at < 0) idleSince = null;
-      else if (idleSince === null) idleSince = Date.now();
-      else if (Date.now() - idleSince >= 3000) return 'ended without a reply';
-      await page.waitForTimeout(250);
+    try {
+      const outcome = await ui.sendChat(prompt, { timeoutMs: 180_000, idleMs: 3000 });
+      return outcome.ended ? 'ended without a reply' : 'reply';
+    } catch (error) {
+      return error.banner ? `error: ${error.banner}` : 'timeout';
     }
-    return 'timeout';
   };
   // What the sellers' upstreams were asked for and what the desktop's tools reported back, by write size.
   const observeWrites = async () => {
@@ -109,7 +98,7 @@ export async function run(tb) {
   };
 
   const outcome = await send(`[long-write:${WRITE_TOKENS}] [req:long-write] write the whole file`);
-  await ui.screenshot(`after-long-write-${outcome.replace(/\s+/g, '-')}`);
+  await ui.screenshot(`after-long-write-${outcome.replace(/\W+/g, '-')}`);
 
   // Everything is observed before any check, so the first failing check shows the whole run: what the upstream was
   // asked for and answered, how the desktop run ended, and the buyer's own `buyer_request_finished` events as PostHog
@@ -138,7 +127,7 @@ export async function run(tb) {
 
   // A write longer than every seller's limit: the upstream cuts it, and the desktop must not run what is left of it.
   const cutOutcome = await send(`[long-write:${CUT_WRITE_TOKENS}] [req:long-write-cut] write the even bigger file`);
-  await ui.screenshot(`after-cut-write-${cutOutcome.replace(/\s+/g, '-')}`);
+  await ui.screenshot(`after-cut-write-${cutOutcome.replace(/\W+/g, '-')}`);
   const after = await observeWrites();
   const cutWrite = after.writes.find((entry) => entry.tokens === CUT_WRITE_TOKENS) ?? {};
   const cutResults = after.toolResults.filter((result) => !toolResults.includes(result));

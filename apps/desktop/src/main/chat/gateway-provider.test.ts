@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { streamSimple } from '@mariozechner/pi-ai';
 import { AuthStorage, compact, ModelRegistry } from '@mariozechner/pi-coding-agent';
+import { cutReplyGuard } from './cut-reply-guard.js';
 import { GATEWAY_PROVIDER_ID, makeGatewayModel } from './gateway-model.js';
 import { registerGatewayProvider } from './gateway-provider.js';
 
@@ -63,4 +65,49 @@ test('a compaction summary asks the seller for at most its output limit, on ever
     settings: { enabled: true, reserveTokens: 32_000, keepRecentTokens: 20_000 },
   }, roomy, ENDPOINT.apiKey));
   assert.equal(body?.['max_tokens'], 25_600);
+});
+
+/** A Responses stream that opens a write call and then sends `ending`. */
+function responsesStream(ending: Array<Record<string, unknown>>): Response {
+  const item = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'write', arguments: '' };
+  const events = [
+    { type: 'response.created', response: { id: 'resp_1', status: 'in_progress' } },
+    { type: 'response.output_item.added', output_index: 0, item },
+    { type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_1', delta: '{"path":"big.txt","content":"the first part' },
+    ...ending,
+  ];
+  const body = events.map((event) => `event: ${String(event['type'])}\ndata: ${JSON.stringify(event)}\n\n`).join('');
+  return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
+
+async function streamedReplyStopReason(response: Response): Promise<string> {
+  const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-responses', supportsImages: false, maxTokens: 4_096 });
+  registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), GATEWAY_PROVIDER_ID, model.api);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => response) as typeof fetch;
+  try {
+    const reply = await streamSimple(model, { messages: HISTORY }, { apiKey: ENDPOINT.apiKey }).result();
+    assert.equal(reply.content[0]?.type, 'toolCall');
+    return reply.stopReason;
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+test('a Responses reply cut in the middle of a tool call ends as cut, so the tool is not run', async () => {
+  const cut = await streamedReplyStopReason(responsesStream([
+    { type: 'response.incomplete', response: { id: 'resp_1', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } },
+  ]));
+  assert.equal(cut, 'length');
+  const guard = cutReplyGuard(4_096);
+  guard.messageEnded({ role: 'assistant', stopReason: cut });
+  assert.equal(guard.toolCall()?.block, true);
+
+  // A reply whose call is complete still runs it.
+  const whole = await streamedReplyStopReason(responsesStream([
+    { type: 'response.function_call_arguments.done', output_index: 0, item_id: 'fc_1', arguments: '{"path":"big.txt","content":"all of it"}' },
+    { type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'write', arguments: '{"path":"big.txt","content":"all of it"}', status: 'completed' } },
+    { type: 'response.completed', response: { id: 'resp_1', status: 'completed', usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 } } },
+  ]));
+  assert.equal(whole, 'toolUse');
 });

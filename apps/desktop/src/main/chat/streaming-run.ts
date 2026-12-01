@@ -68,8 +68,7 @@ import { normalizeServiceId } from './normalize.js';
 import { asErrorMessage } from '../utils.js';
 import {
   GATEWAY_PROVIDER_ID,
-  chatContextWindow,
-  chatMaxTokens,
+  chatTokenLimits,
   makeGatewayModel,
   type ChatModel,
 } from './gateway-model.js';
@@ -325,8 +324,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       reasoning,
       conversationId,
       preferredPeerId,
-      contextWindow: chatContextWindow(chatModel, serviceId),
-      maxTokens: chatMaxTokens(chatModel, serviceId),
+      ...chatTokenLimits(chatModel, serviceId),
     });
 
     const authStorage = AuthStorage.inMemory();

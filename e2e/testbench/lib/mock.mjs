@@ -25,9 +25,10 @@ export const SHELL_WRITE_MARKER = '[shell-write]';
  * writing a big file. As an upstream does, the call
  * stops at the request's `max_tokens` (or `max_completion_tokens`): a cut call ends with `finish_reason: "length"`,
  * its arguments unfinished, and reports `max_tokens` output tokens. The turn after the tool result gets the usual
- * text reply.
+ * text reply. N is at most `MAX_LONG_WRITE_TOKENS`; a larger N is not a marker.
  */
 export const LONG_WRITE_MARKER = /\[long-write:(\d+)\]/;
+export const MAX_LONG_WRITE_TOKENS = 200_000;
 const FIXED_IMAGE_INPUT_TOKENS = 10;
 const WORDS = 'the quick brown fox jumps over lazy dogs while seven agents argue about payment channels'.split(' ');
 const TAG = /\[req:([a-z0-9-]+)\]/i;
@@ -154,12 +155,13 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     }
     const lastMessage = body.messages?.at(-1);
     const longWrite = lastMessage?.role === 'user' ? JSON.stringify(lastMessage.content ?? '').match(LONG_WRITE_MARKER) : null;
-    if (stream && longWrite && toolNames.includes('write')) {
-      const wanted = Number(longWrite[1]);
+    const wanted = longWrite ? Number(longWrite[1]) : 0;
+    if (stream && longWrite && wanted <= MAX_LONG_WRITE_TOKENS && toolNames.includes('write')) {
       const maxTokens = requestRecord.maxTokens ?? null;
       const cut = maxTokens !== null && maxTokens < wanted;
       const outTokens = cut ? maxTokens : wanted;
-      const args = JSON.stringify({ path: `testbench-long-write-${wanted}.txt`, content: makeText(wanted) });
+      // A cut call sends only its first outTokens × 4 characters, so only that much content is made.
+      const args = JSON.stringify({ path: `testbench-long-write-${wanted}.txt`, content: makeText(outTokens) });
       const sent = cut ? args.slice(0, outTokens * 4) : args;
       const finishReason = cut ? 'length' : 'tool_calls';
       Object.assign(entry, { completion: outTokens, cost: String(usageCost(pricing[body.model], { prompt, completion: outTokens })), toolCalls: 1 });

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { chatContextWindow, chatMaxTokens, makeGatewayModel } from './gateway-model.js';
+import { chatTokenLimits, makeGatewayModel } from './gateway-model.js';
 import type { AnthropicGatewayModel } from './anthropic-thinking.js';
 import { recommendAppModels, resolveEntryProtocol, toChatModel, toChatModels } from '../gateway/catalog.js';
 
@@ -84,8 +84,7 @@ test('a chat reply may be as long as the seller announces, up to 32,000 tokens a
       endpoint: ENDPOINT,
       protocol: 'openai-chat-completions',
       supportsImages: false,
-      contextWindow: chatContextWindow(model, serviceId),
-      maxTokens: chatMaxTokens(model, serviceId),
+      ...chatTokenLimits(model, serviceId),
     }).maxTokens;
   };
   const [roomy, tight, quiet] = ['a', 'b', 'c'].map((digit) => digit.repeat(40));
@@ -110,7 +109,7 @@ test('a chat reply may be as long as the seller announces, up to 32,000 tokens a
   // None announced: the fallback, for a plain OpenAI-compatible gateway too.
   assert.equal(maxTokens({ id: 'quiet', peers: [{ peerId: 'gg' }] }), 16_384);
   assert.equal(maxTokens({ id: 'gpt-x' }), 16_384);
-  assert.equal(chatMaxTokens(null, 'unlisted'), 16_384);
+  assert.deepEqual(chatTokenLimits(null, 'unlisted'), { maxTokens: 16_384 });
   assert.equal(makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'anthropic-messages', supportsImages: false }).maxTokens, 16_384);
   // At most half the context window, so the prompt keeps the other half: a small model announcing its whole window.
   assert.equal(maxTokens({ id: 'small-window', context_length: 32_768, max_output_tokens: 32_000, peers: [{ peerId: 'jj', capabilities: { maxOutputTokens: 32_000 } }] }), 16_384);

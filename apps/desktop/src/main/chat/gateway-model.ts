@@ -29,7 +29,7 @@ export type GatewayModelOptions = {
   protocol: ChatServiceProtocol;
   supportsImages: boolean;
   contextWindow?: number;
-  /** `max_tokens` for each reply (`chatMaxTokens`), at most half the context window; the fallback when unset. */
+  /** `max_tokens` for each reply (`chatTokenLimits`), at most half the context window; the fallback when unset. */
   maxTokens?: number;
   /** The sellers that can serve the request declare reasoning (`modelReasons`). */
   reasoning?: boolean;
@@ -52,31 +52,30 @@ export const CHAT_MAX_OUTPUT_TOKENS_CEILING = 32_000;
  */
 export const CHAT_DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
 
-type OutputLimits = Pick<ChatModel, 'maxOutputTokens' | 'maxOutputTokensBySeller' | 'outputLimitUnannounced'>;
+type TokenLimits = Pick<ChatModel, 'contextWindow' | 'contextWindowBySeller' | 'maxOutputTokens' | 'maxOutputTokensBySeller' | 'outputLimitUnannounced'>;
 
 /**
- * The context window of a chat on `modelId`: pinned, that seller's own when it
- * announces one; otherwise the lowest any seller announces. Undefined when
- * none is known (the model then gets the default).
+ * The token limits of a chat on `modelId`.
+ *
+ * `contextWindow`: pinned, that seller's own when it announces one; otherwise
+ * the lowest any seller announces. Undefined when none is known (the model
+ * then gets the default).
+ *
+ * `maxTokens`, capped at the ceiling: pinned, that seller's announced limit.
+ * Auto: the lowest limit any seller announces, a seller that announces none
+ * counting as the default, so whichever seller answers accepts it. Without a
+ * limit: the default.
  */
-export function chatContextWindow(model: Pick<ChatModel, 'contextWindow' | 'contextWindowBySeller'> | null, modelId: string): number | undefined {
-  const { peerId } = splitPinnedModel(modelId);
-  return (peerId ? model?.contextWindowBySeller?.[normalizeSellerId(peerId)] : undefined) ?? model?.contextWindow;
-}
-
-/**
- * `max_tokens` for a chat on `modelId`, capped at the ceiling. Pinned: that
- * seller's announced limit. Auto: the lowest limit any seller announces, a
- * seller that announces none counting as the default, so whichever seller
- * answers accepts it. Without a limit: the default.
- */
-export function chatMaxTokens(model: OutputLimits | null, modelId: string): number {
+export function chatTokenLimits(model: TokenLimits | null, modelId: string): { contextWindow?: number; maxTokens: number } {
   const cap = (tokens: number): number => Math.min(tokens, CHAT_MAX_OUTPUT_TOKENS_CEILING);
   const { peerId } = splitPinnedModel(modelId);
-  if (peerId) return cap(model?.maxOutputTokensBySeller?.[normalizeSellerId(peerId)] ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS);
+  const seller = peerId ? normalizeSellerId(peerId) : undefined;
+  const contextWindow = (seller ? model?.contextWindowBySeller?.[seller] : undefined) ?? model?.contextWindow;
+  const window = contextWindow === undefined ? {} : { contextWindow };
+  if (seller) return { ...window, maxTokens: cap(model?.maxOutputTokensBySeller?.[seller] ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS) };
   const lowest = model?.maxOutputTokens;
-  if (lowest === undefined) return CHAT_DEFAULT_MAX_OUTPUT_TOKENS;
-  return cap(model?.outputLimitUnannounced ? Math.min(lowest, CHAT_DEFAULT_MAX_OUTPUT_TOKENS) : lowest);
+  if (lowest === undefined) return { ...window, maxTokens: CHAT_DEFAULT_MAX_OUTPUT_TOKENS };
+  return { ...window, maxTokens: cap(model?.outputLimitUnannounced ? Math.min(lowest, CHAT_DEFAULT_MAX_OUTPUT_TOKENS) : lowest) };
 }
 
 /** The desktop chat's session header (the buyer's `x-<tool>-session-id` convention). */
