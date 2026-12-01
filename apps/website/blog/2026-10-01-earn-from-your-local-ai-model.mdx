@@ -11,25 +11,7 @@ last_update:
   date: 2026-11-06
 ---
 
-import {useEffect} from 'react';
-
-export function Tweet({url, label}) {
-  useEffect(() => {
-    if (window.twttr?.widgets) {
-      window.twttr.widgets.load();
-      return;
-    }
-    const script = document.createElement('script');
-    script.src = 'https://platform.twitter.com/widgets.js';
-    script.async = true;
-    document.body.appendChild(script);
-  }, []);
-  return (
-    <blockquote className="twitter-tweet" data-dnt="true">
-      <a href={url}>{label}</a>
-    </blockquote>
-  );
-}
+import {Tweet} from '@site/src/components/blog/Tweet';
 
 ![Earn from your local AI model with Antseed](/img/blog/earn-from-your-local-ai-model/header.webp)
 
