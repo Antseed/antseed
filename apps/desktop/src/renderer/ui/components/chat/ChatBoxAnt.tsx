@@ -89,7 +89,6 @@ export function ChatBoxAnt({
   hidden = false,
   thinksUntilDone = false,
   thinkingStatus = null,
-  statusCovered = false,
   replyCompletionVersion = 0,
 }: {
   typing: boolean;
@@ -109,12 +108,10 @@ export function ChatBoxAnt({
   thinksUntilDone?: boolean;
   /**
    * The request's status (`formatThinkingStatus`): a real step (paying,
-   * switching mode) or the slow-provider note. Shown beside the ant and
-   * announced while it thinks.
+   * switching mode) or the slow-provider note, announced while the ant thinks.
+   * The chat shows it on its own line above the box.
    */
   thinkingStatus?: string | null;
-  /** Something sits where the status shows, like the draft's attachments: it is hidden but still announced. */
-  statusCovered?: boolean;
   /** Advances when a request in the open chat finishes with a reply; with `thinksUntilDone` the ant looks happy when it does. */
   replyCompletionVersion?: number;
 }) {
@@ -180,7 +177,6 @@ export function ChatBoxAnt({
           </div>
         </div>
       </div>
-      {status ? <span className={`${styles.phase}${hidden || statusCovered ? ` ${styles.antHidden}` : ''}`} aria-hidden="true">{status}</span> : null}
       <span className={styles.spoken} aria-live="polite">{status ?? SPOKEN[face] ?? ''}</span>
     </>
   );

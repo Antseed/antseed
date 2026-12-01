@@ -245,10 +245,10 @@
   }
 }
 
-/* Studio's sign of work while something covers the ant on the chat box, or
-   only its status: one muted line just above the box, where the status shows
-   beside the ant. */
-.chat-covered-work-line {
+/* Studio's request status (a real step, the slow-provider note, or "Thinking..."
+   while something covers the ant): one muted line just above the chat box, to
+   the ant's left. In the flow, so it never draws over the messages. */
+.chat-status-line {
   margin: 0;
   padding: 0 box-ant.$ant-status-right 8px 16px;
   font-size: 11px;

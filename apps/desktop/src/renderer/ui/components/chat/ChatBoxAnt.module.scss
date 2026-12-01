@@ -17,22 +17,6 @@
   opacity: 0;
 }
 
-/* A real step of the request, or the slow-provider note, to the ant's left while it thinks. */
-.phase {
-  position: absolute;
-  right: $ant-status-right;
-  bottom: calc(100% + 8px);
-  max-width: calc(100% - #{$ant-status-right + 16px});
-  font-size: 11px;
-  line-height: 1.35;
-  color: var(--text-muted);
-  // A long note, like the slow-provider one, wraps upward instead of being cut.
-  text-align: right;
-  text-wrap: balance;
-  pointer-events: none;
-  transition: opacity 0.2s ease;
-}
-
 .rise {
   position: absolute;
   inset: 0;

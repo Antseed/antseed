@@ -27,7 +27,7 @@ import { WalkingAnt } from '../chat/WalkingAnt';
 import { formatThinkingStatus, useProviderSlow } from '../chat/thinking-status';
 import { ImageGenerationPlaceholder } from '../chat/ImageGenerationPlaceholder';
 import { ToolApprovalCard } from '../chat/ToolApprovalCard';
-import { fundingNoticeShows, FundingStatusNotice } from './FundingStatusNotice';
+import { FundingStatusNotice } from './FundingStatusNotice';
 import { useFundingStatus } from '../../hooks/useFundingStatus';
 import { ChatBoxAnt } from '../chat/ChatBoxAnt';
 import { ChatNote } from '../chat/ChatNote';
@@ -59,8 +59,6 @@ const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const MAX_VIDEO_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 const MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 const NEAR_BOTTOM_PX = 40;
-/** The funding strip above the chat box leaves out in-flight info. */
-const FUNDING_STRIP_INCLUDES_INFO = false;
 const PERMISSION_MODES: Array<{
   value: ChatPermissionMode;
   label: string;
@@ -947,23 +945,19 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   const imageRequestInProgress = showThinkingIndicator && isImageRequestPhase(snap.chatThinkingPhase);
   const obscuredByComposer = Boolean(attachmentWarning) || modelMenuOpen || sellerMenuOpen;
   const boxAntHidden = Boolean(activeToolApprovalRequest) || obscuredByComposer;
-  // Studio has no walking ant, so its box ant shows the request's status: a
-  // real step, or the slow-provider note. An image request's placeholder
+  // Studio has no walking ant, so its box ant announces the request's status:
+  // a real step, or the slow-provider note. An image request's placeholder
   // already says what it is doing.
   const providerSlow = useProviderSlow(embedded && !imageRequestInProgress ? snap.chatProviderWaitStartedAt : null);
   const studioPhase = embedded && !imageRequestInProgress ? snap.chatThinkingPhase : null;
   const antStatus = formatThinkingStatus(providerSlow, studioPhase);
-  // This device's wallet doesn't pay for a remote gateway.
-  const fundingStripShown = gatewayMode !== 'remote' && dismissedFundingKey !== fundingKey && fundingNoticeShows(funding, FUNDING_STRIP_INCLUDES_INFO);
-  // The draft's attachments, or the funding note, sit where that status shows beside the ant.
-  const antStatusCovered = attachedFiles.length > 0 || fundingStripShown;
-  // While the draft's warning or a menu covers Studio's ant, one line just
-  // above the box says the work goes on; while something covers only its
-  // status, the line carries the status. An approval card already says what
-  // the agent waits on, and an image request's placeholder what it does.
-  const showCoveredWorkLine = embedded && showThinkingIndicator && !activeToolApprovalRequest && !imageRequestInProgress
-    && (obscuredByComposer || antStatusCovered);
-  const coveredWorkLine = showCoveredWorkLine
+  // On screen, that status is one line just above the box, beside the ant and
+  // outside the messages, so it never covers them and stays in view while the
+  // user reads back. While the draft's warning or a menu covers the ant, the
+  // line still says the work goes on. An approval card already says what the
+  // agent waits on, so it gets no line.
+  const showStatusLine = embedded && showThinkingIndicator && !activeToolApprovalRequest && !imageRequestInProgress;
+  const statusLine = showStatusLine
     ? antStatus ?? (obscuredByComposer ? formatThinkingStatus(false, 'Thinking') : null)
     : null;
   const chatComposerDisabled = noModelAvailable;
@@ -1251,11 +1245,12 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
 
           <div className={styles.chatInputArea}>
             {attachmentWarning && <div className={styles.chatWarning}>{attachmentWarning}</div>}
-            {fundingStripShown ? (
+            {/* This device's wallet doesn't pay for a remote gateway. */}
+            {gatewayMode !== 'remote' && dismissedFundingKey !== fundingKey ? (
               <FundingStatusNotice
                 variant="strip"
                 status={funding}
-                includeInfo={FUNDING_STRIP_INCLUDES_INFO}
+                includeInfo={false}
                 onAddFunds={() => onSelectView?.('deposit')}
                 onDismiss={() => setDismissedFundingKey(fundingKey)}
               />
@@ -1317,10 +1312,9 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
               </div>
             )}
 
-            {coveredWorkLine ? (
-              // Above the box, not in the messages, so it shows while the user reads back.
-              // The covered ant still tells screen readers, so this line stays silent.
-              <p className={styles.chatCoveredWorkLine} aria-hidden="true">{coveredWorkLine}</p>
+            {statusLine ? (
+              // The ant tells screen readers, even while covered, so this line stays silent.
+              <p className={styles.chatStatusLine} aria-hidden="true">{statusLine}</p>
             ) : null}
 
             <div className={styles.chatInputRow} data-composer>
@@ -1333,7 +1327,6 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                 hidden={boxAntHidden}
                 thinksUntilDone={embedded}
                 thinkingStatus={antStatus}
-                statusCovered={antStatusCovered}
                 replyCompletionVersion={snap.chatReplyCompletionVersion}
               />
               <input

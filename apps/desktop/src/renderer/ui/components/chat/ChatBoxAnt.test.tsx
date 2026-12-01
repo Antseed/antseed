@@ -55,7 +55,7 @@ test('in Studio a queued message sent as a reply finishes ends the happy face, a
   const next = { oops: false, happy: true, sending: true, answering: false, typing: false, thinksUntilDone: true };
   assert.equal(pickFace({ ...next, routing: false }), 'think');
   assert.equal(pickFace({ ...next, routing: true }), 'route');
-  // The step shows beside the ant from the start, since it is thinking.
+  // The step is announced from the start, since the ant is thinking.
   const markup = renderToStaticMarkup(<ChatBoxAnt {...replying} answering={false} thinksUntilDone thinkingStatus="Co-signing request cost..." />);
   assert.match(markup, /aria-live="polite">Co-signing request cost\.\.\.</);
 });
@@ -77,13 +77,13 @@ test('in Studio a warning that does not stop the request leaves the ant thinking
   assert.equal(pickFace({ ...warned, sending: false }), 'oops');
 });
 
-test('a real step of the request shows beside the ant and is announced while it thinks', () => {
+test('a real step of the request is announced while the ant thinks, and only the chat\'s line shows it', () => {
   const markup = renderToStaticMarkup(<ChatBoxAnt {...replying} thinksUntilDone thinkingStatus="Switching to Private..." />);
-  assert.match(markup, new RegExp(`class="${styles.phase}" aria-hidden="true">Switching to Private\\.\\.\\.<`));
   assert.match(markup, /aria-live="polite">Switching to Private\.\.\.</);
+  assert.equal(markup.match(/Switching to Private/g)?.length, 1);
 });
 
-test('a step is neither shown nor announced once the ant has stopped thinking', () => {
+test('a step is not announced once the ant has stopped thinking', () => {
   const markup = renderToStaticMarkup(
     <ChatBoxAnt {...replying} sending={false} answering={false} thinksUntilDone thinkingStatus="Switching to Private..." />,
   );
@@ -91,22 +91,15 @@ test('a step is neither shown nor announced once the ant has stopped thinking', 
   assert.match(markup, /aria-live="polite"><\/span>/);
 });
 
-test('the step hides with the ant when something sits where it peeks', () => {
+test('a step is still announced while something sits where the ant peeks', () => {
   const markup = renderToStaticMarkup(<ChatBoxAnt {...replying} thinksUntilDone thinkingStatus="Switching to Private..." hidden />);
-  assert.match(markup, new RegExp(`class="${styles.phase} ${styles.antHidden}"`));
+  assert.match(markup, new RegExp(`class="${styles.ant} ${styles.antHidden}"`));
+  assert.match(markup, /aria-live="polite">Switching to Private\.\.\.</);
 });
 
-test('the slow-provider note is shown and announced beside the thinking ant, and not once it rests', () => {
+test('the slow-provider note is announced while the ant thinks, and not once it rests', () => {
   const markup = renderToStaticMarkup(<ChatBoxAnt {...replying} thinksUntilDone thinkingStatus={SLOW_MESSAGE} />);
-  assert.match(markup, new RegExp(`class="${styles.phase}" aria-hidden="true">${SLOW_MESSAGE.replace(/\./g, '\\.')}<`));
   assert.match(markup, new RegExp(`aria-live="polite">${SLOW_MESSAGE.replace(/\./g, '\\.')}<`));
   const done = renderToStaticMarkup(<ChatBoxAnt {...replying} sending={false} answering={false} thinksUntilDone thinkingStatus={SLOW_MESSAGE} />);
   assert.doesNotMatch(done, /Still waiting/);
-});
-
-test('a status covered by the draft\'s attachments hides, while the ant stays and still announces it', () => {
-  const markup = renderToStaticMarkup(<ChatBoxAnt {...replying} thinksUntilDone thinkingStatus={SLOW_MESSAGE} statusCovered />);
-  assert.match(markup, new RegExp(`class="${styles.phase} ${styles.antHidden}"`));
-  assert.match(markup, new RegExp(`class="${styles.ant}" role="img"`));
-  assert.match(markup, new RegExp(`aria-live="polite">${SLOW_MESSAGE.replace(/\./g, '\\.')}<`));
 });

@@ -47,72 +47,52 @@ it('shows the Studio agent at work on the ant above the box, without the walking
   const markup = renderToStaticMarkup(<ChatView embedded />);
   expect(markup).not.toContain(`class="${walkingAntStyles.container}"`);
   expect(markup).toContain('aria-label="The Antseed ant is thinking"');
-  expect(markup).not.toContain(`class="${chatViewStyles.chatCoveredWorkLine}"`);
+  expect(markup).not.toContain(`class="${chatViewStyles.chatStatusLine}"`);
 });
 
-it('says the Studio agent is still at work in one quiet line when a warning covers the ant', () => {
-  draft.attachmentWarning = 'This model cannot read images.';
+it('shows the request\'s step on one line just above the box, outside the messages, and the ant announces it', () => {
+  getUiStateRef().chatThinkingPhase = 'Switching to Private';
   const markup = renderToStaticMarkup(<ChatView embedded />);
-  expect(markup).toContain(`<p class="${chatViewStyles.chatCoveredWorkLine}" aria-hidden="true">Thinking...</p>`);
-  expect(markup).not.toContain(`class="${walkingAntStyles.container}"`);
-});
-
-it('names the real step in that line', () => {
-  draft.attachmentWarning = 'This model cannot read images.';
-  getUiStateRef().chatThinkingPhase = 'Co-signing request cost';
-  const markup = renderToStaticMarkup(<ChatView embedded />);
-  expect(markup).toContain(`<p class="${chatViewStyles.chatCoveredWorkLine}" aria-hidden="true">Co-signing request cost...</p>`);
-});
-
-it('says on the ant when the provider has sent nothing for a while, and in the line when the ant is covered', () => {
-  getUiStateRef().chatProviderWaitStartedAt = Date.now() - SLOW_AFTER_MS - 1_000;
-  const markup = renderToStaticMarkup(<ChatView embedded />);
-  expect(markup).toContain(`aria-hidden="true">${SLOW_MESSAGE}</span>`);
-  expect(markup).toContain(`aria-live="polite">${SLOW_MESSAGE}</span>`);
-
-  draft.attachmentWarning = 'This model cannot read images.';
-  const covered = renderToStaticMarkup(<ChatView embedded />);
-  expect(covered).toContain(`<p class="${chatViewStyles.chatCoveredWorkLine}" aria-hidden="true">${SLOW_MESSAGE}</p>`);
-});
-
-it('moves the status to that line while the draft\'s attachments sit where it shows', () => {
-  getUiStateRef().chatProviderWaitStartedAt = Date.now() - SLOW_AFTER_MS - 1_000;
-  draft.attachedFiles = [{ id: 'file-1', name: 'notes.txt', mimeType: 'text/plain', size: 12, base64: 'aGVsbG8=' }];
-  const markup = renderToStaticMarkup(<ChatView embedded />);
-  expect(markup).toContain(`<p class="${chatViewStyles.chatCoveredWorkLine}" aria-hidden="true">${SLOW_MESSAGE}</p>`);
-  // The ant itself still thinks above the box, with nothing to carry when there is no status.
-  expect(markup).toContain('aria-label="The Antseed ant is thinking"');
-  getUiStateRef().chatProviderWaitStartedAt = null;
-  expect(renderToStaticMarkup(<ChatView embedded />)).not.toContain(`class="${chatViewStyles.chatCoveredWorkLine}"`);
-});
-
-it('puts that line just above the box, outside the messages, so it shows while the user reads back', () => {
-  getUiStateRef().chatProviderWaitStartedAt = Date.now() - SLOW_AFTER_MS - 1_000;
-  draft.attachedFiles = [{ id: 'file-1', name: 'notes.txt', mimeType: 'text/plain', size: 12, base64: 'aGVsbG8=' }];
-  const markup = renderToStaticMarkup(<ChatView embedded />);
-  const line = markup.indexOf(`<p class="${chatViewStyles.chatCoveredWorkLine}"`);
+  const line = markup.indexOf(`<p class="${chatViewStyles.chatStatusLine}" aria-hidden="true">Switching to Private...</p>`);
+  expect(line).toBeGreaterThan(-1);
   expect(markup.indexOf(`class="${chatViewStyles.chatMessages}"`)).toBeGreaterThan(-1);
   expect(line).toBeGreaterThan(markup.indexOf(`class="${chatViewStyles.chatInputArea}"`));
+  expect(line).toBeLessThan(markup.indexOf('data-composer'));
+  expect(markup).toContain('aria-live="polite">Switching to Private...</span>');
+});
+
+it('shows the slow-provider note on that line once the provider has sent nothing for a while', () => {
+  getUiStateRef().chatProviderWaitStartedAt = Date.now() - SLOW_AFTER_MS - 1_000;
+  const markup = renderToStaticMarkup(<ChatView embedded />);
+  expect(markup).toContain(`<p class="${chatViewStyles.chatStatusLine}" aria-hidden="true">${SLOW_MESSAGE}</p>`);
+  expect(markup).toContain(`aria-live="polite">${SLOW_MESSAGE}</span>`);
+});
+
+it('keeps that line between the box and the draft\'s attachments or the funding note', () => {
+  getUiStateRef().chatProviderWaitStartedAt = Date.now() - SLOW_AFTER_MS - 1_000;
+  draft.attachedFiles = [{ id: 'file-1', name: 'notes.txt', mimeType: 'text/plain', size: 12, base64: 'aGVsbG8=' }];
+  funding.tone = 'warning';
+  const markup = renderToStaticMarkup(<ChatView embedded />);
+  const line = markup.indexOf(`<p class="${chatViewStyles.chatStatusLine}" aria-hidden="true">${SLOW_MESSAGE}</p>`);
+  expect(line).toBeGreaterThan(markup.indexOf('Every session is reserved'));
   expect(line).toBeGreaterThan(markup.indexOf(`class="${chatViewStyles.chatAttachmentTray}"`));
   expect(line).toBeLessThan(markup.indexOf('data-composer'));
+});
+
+it('says the Studio agent is still at work on that line when a warning covers the ant', () => {
+  draft.attachmentWarning = 'This model cannot read images.';
+  const markup = renderToStaticMarkup(<ChatView embedded />);
+  expect(markup).toContain(`<p class="${chatViewStyles.chatStatusLine}" aria-hidden="true">Thinking...</p>`);
+  expect(markup).not.toContain(`class="${walkingAntStyles.container}"`);
+  getUiStateRef().chatThinkingPhase = 'Co-signing request cost';
+  expect(renderToStaticMarkup(<ChatView embedded />)).toContain(`<p class="${chatViewStyles.chatStatusLine}" aria-hidden="true">Co-signing request cost...</p>`);
 });
 
 it('adds no line while an image request\'s placeholder says what it does', () => {
   draft.attachmentWarning = 'This model cannot read images.';
   getUiStateRef().chatThinkingPhase = 'Generating image';
   const markup = renderToStaticMarkup(<ChatView embedded />);
-  expect(markup).not.toContain(`class="${chatViewStyles.chatCoveredWorkLine}"`);
-});
-
-it('moves the status to that line while the funding note sits where it shows', () => {
-  getUiStateRef().chatThinkingPhase = 'Switching to Private';
-  funding.tone = 'warning';
-  const markup = renderToStaticMarkup(<ChatView embedded />);
-  expect(markup).toContain('Every session is reserved');
-  expect(markup).toContain(`<p class="${chatViewStyles.chatCoveredWorkLine}" aria-hidden="true">Switching to Private...</p>`);
-  // In-flight info is not shown in the chat, so it covers nothing.
-  funding.tone = 'info';
-  expect(renderToStaticMarkup(<ChatView embedded />)).not.toContain(`class="${chatViewStyles.chatCoveredWorkLine}"`);
+  expect(markup).not.toContain(`class="${chatViewStyles.chatStatusLine}"`);
 });
 
 it('says nothing of a slow provider once output has arrived', () => {
@@ -141,12 +121,12 @@ it('adds no line while an approval card says what the agent waits on', () => {
     canAlwaysAllow: false,
   }];
   const markup = renderToStaticMarkup(<ChatView embedded />);
-  expect(markup).not.toContain(`class="${chatViewStyles.chatCoveredWorkLine}"`);
+  expect(markup).not.toContain(`class="${chatViewStyles.chatStatusLine}"`);
 });
 
 it('adds no line in the main chat, which keeps its walking ant', () => {
   draft.attachmentWarning = 'This model cannot read images.';
   const markup = renderToStaticMarkup(<ChatView />);
-  expect(markup).not.toContain(`class="${chatViewStyles.chatCoveredWorkLine}"`);
+  expect(markup).not.toContain(`class="${chatViewStyles.chatStatusLine}"`);
   expect(markup).toContain(`class="${walkingAntStyles.container}"`);
 });

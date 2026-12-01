@@ -60,13 +60,17 @@ function setup(conversations: Conv[] = [conv('conv-a', 'model-a'), conv('conv-b'
   };
   const api = initChatModule({ bridge: bridge as never, uiState, appendSystemLog: () => undefined });
   const emit = (name: string, data: unknown) => { for (const handler of handlers[name] ?? []) handler(data as never); };
-  /** An agent turn's stream opening with its first words (or reasoning); each test sends its own ending. */
-  const emitReplyStart = (conversationId: string, text: string, blockType: 'text' | 'thinking' = 'text', turn = 0) => {
-    emit('start', { conversationId, turn });
+  /** The first block of a turn already started, with its words (or reasoning). */
+  const emitReplyBlock = (conversationId: string, text: string, blockType: 'text' | 'thinking' = 'text') => {
     emit('blockStart', { conversationId, index: 0, blockType });
     emit('delta', { conversationId, index: 0, blockType, text });
   };
-  return { api, uiState, sends, emit, emitReplyStart };
+  /** An agent turn's stream opening with its first words (or reasoning); each test sends its own ending. */
+  const emitReplyStart = (conversationId: string, text: string, blockType: 'text' | 'thinking' = 'text', turn = 0) => {
+    emit('start', { conversationId, turn });
+    emitReplyBlock(conversationId, text, blockType);
+  };
+  return { api, uiState, sends, emit, emitReplyBlock, emitReplyStart };
 }
 
 type Setup = ReturnType<typeof setup>;
@@ -529,14 +533,14 @@ describe('chat controller', () => {
   });
 
   it('tracks how long the open chat waits on its provider in each agent turn, from its start until it shows output', async () => {
-    const { uiState, emit, emitReplyStart, answer, sendId } = await startPendingReply();
+    const { uiState, emit, emitReplyBlock, answer, sendId } = await startPendingReply();
     // The send's own steps (a privacy switch, paying) have not reached the provider, however long they take.
     expect(uiState.chatSending).toBe(true);
     expect(uiState.chatProviderWaitStartedAt).toBeNull();
     // The first turn starts, then its first words arrive.
     emit('start', { conversationId: 'conv-a', turn: 0 });
     expect(uiState.chatProviderWaitStartedAt).toEqual(expect.any(Number));
-    emitReplyStart('conv-a', 'I will run the tests.');
+    emitReplyBlock('conv-a', 'I will run the tests.');
     expect(uiState.chatProviderWaitStartedAt).toBeNull();
     emit('blockStart', { conversationId: 'conv-a', index: 1, blockType: 'tool_use', toolId: 'tool-1', toolName: 'bash' });
     // The next turn waits on the provider again, until its first tool call.

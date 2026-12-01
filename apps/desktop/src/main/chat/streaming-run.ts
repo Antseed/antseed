@@ -7,7 +7,7 @@
  * "Add funds" notice in the renderer). The context object below is the
  * complete set of engine state this run touches.
  */
-import { REPLY_CUT_OFF_MESSAGE, unfinishedReply } from './stream-stop.js';
+import { classifyReplyEndCandidate, REPLY_CUT_OFF_MESSAGE } from './stream-stop.js';
 import { trackChatRun } from './served-peer.js';
 import { lastServingSeller } from './auto-seller.js';
 import { PendingRuns, registerActiveRun } from './pending-runs.js';
@@ -444,8 +444,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     );
 
     let finalAssistantCreatedAt: number | undefined;
-    // Why the last reply, which is kept, may not have finished (see `unfinishedReply`). Set when it
-    // ends; a cut-off is only a candidate until the stream is checked after the run.
+    // Why the last reply, which is kept, may not have finished (see `classifyReplyEndCandidate`). Set
+    // when it ends; a cut-off is only a candidate until the stream is checked after the run.
     const replyEnd: { candidate?: ChatAiStreamDonePayload['unfinished'] } = {};
     let servedPeer: { peerId: string; peerName?: string; servedModel?: string } | null = null;
     const sentUnder = protect ? 'private' : modeAtSend;
@@ -740,7 +740,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
 
           const assistantMessage = message as AssistantMessage & { meta?: AiMessageMeta };
           finalAssistantCreatedAt = assistantMessage.timestamp;
-          replyEnd.candidate = unfinishedReply(assistantMessage);
+          replyEnd.candidate = classifyReplyEndCandidate(assistantMessage);
           assistantMessage.meta = { ...parseAssistantMetaFromSessionEvent(message, undefined), ...routeMeta() };
           pendingAssistantMessage = mergeAssistantMessagesForUi(
             pendingAssistantMessage,

@@ -549,23 +549,16 @@ export type ReplyEndMessage = {
 };
 
 /**
- * Why a reply that is kept did not finish, or undefined when it did: the
- * connection dropped (`cut_off`, see `isReplyCutOff`), or the model reached
- * its output limit (`length`).
+ * Why a reply that is kept may not have finished, or undefined when it did:
+ * the model reached its output limit (`length`), or text came with no output
+ * tokens counted (`cut_off`), as when the stream's last chunk, which carries
+ * the usage, never came. Some sellers report no usage at all, so a cut-off is
+ * only a candidate: the caller checks whether the stream reached its end.
  */
-export function unfinishedReply(message: ReplyEndMessage): ChatAiStreamDonePayload['unfinished'] {
-  if (isReplyCutOff(message)) return 'cut_off';
-  return message.stopReason === 'length' ? 'length' : undefined;
+export function classifyReplyEndCandidate(message: ReplyEndMessage): ChatAiStreamDonePayload['unfinished'] {
+  if (message.stopReason === 'length') return 'length';
+  if (message.stopReason !== 'stop' || message.usage.output > 0) return undefined;
+  return message.content.some((block) => block.type === 'text' && (block.text ?? '').trim().length > 0) ? 'cut_off' : undefined;
 }
 
 export const REPLY_CUT_OFF_MESSAGE = 'The connection dropped, so this reply may be incomplete. You can ask to continue.';
-
-/**
- * Text with no output tokens counted: a stream's last chunk, which carries the
- * usage, may never have come. Only a hint, since some sellers report no usage
- * at all; the caller checks whether the stream reached its end.
- */
-export function isReplyCutOff(message: ReplyEndMessage): boolean {
-  if (message.stopReason !== 'stop' || message.usage.output > 0) return false;
-  return message.content.some((block) => block.type === 'text' && (block.text ?? '').trim().length > 0);
-}

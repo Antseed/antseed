@@ -185,13 +185,14 @@ export function initChatModule({
   let firstModelShownRecorded = false;
   /**
    * Each sending chat and its current turn, from the send and then from each
-   * agent turn's start: when it started, since when it has waited on its
+   * agent turn's start: when it started, whether it still waits on its
    * provider for output (from the turn's start, which comes after the send's
    * own steps like a privacy switch, until its first non-blank text or
-   * reasoning delta, or the start of a tool call), and how many text
-   * blocks earlier turns wrote (their words narrate the work, not the answer).
+   * reasoning delta, or the start of a tool call; never during those steps),
+   * and how many text blocks earlier turns wrote (their words narrate the
+   * work, not the answer).
    */
-  const turnsByConversation = new Map<string, { startedAt: number; providerWaitStartedAt: number | null; earlierTextBlocks: number }>();
+  const turnsByConversation = new Map<string, { startedAt: number; waitingForProvider: boolean; earlierTextBlocks: number }>();
   const streamCompletedAtByConversation = new Map<string, number>();
   const streamFailedAtByConversation = new Map<string, number>();
   const localConversationMessages = new Map<string, ChatMessage[]>();
@@ -641,7 +642,7 @@ export function initChatModule({
     uiState.chatSending = sending;
     uiState.chatSendingConversationId = conversationSending ? activeConvId : null;
     uiState.chatThinkingStartedAt = turn?.startedAt ?? null;
-    uiState.chatProviderWaitStartedAt = turn?.providerWaitStartedAt ?? null;
+    uiState.chatProviderWaitStartedAt = turn?.waitingForProvider ? turn.startedAt : null;
     uiState.chatInputDisabled = sending;
     uiState.chatSendDisabled = sending;
     uiState.chatAbortVisible = sending;
@@ -656,7 +657,7 @@ export function initChatModule({
   function setConversationSending(convId: string, sending: boolean): void {
     if (sending) {
       // Nothing has reached the provider yet: its wait starts with the first turn.
-      if (!turnsByConversation.has(convId)) turnsByConversation.set(convId, { startedAt: Date.now(), providerWaitStartedAt: null, earlierTextBlocks: 0 });
+      if (!turnsByConversation.has(convId)) turnsByConversation.set(convId, { startedAt: Date.now(), waitingForProvider: false, earlierTextBlocks: 0 });
     } else {
       turnsByConversation.delete(convId);
     }
@@ -671,9 +672,9 @@ export function initChatModule({
    */
   function endProviderWait(convId: string, delta?: { text?: string }): boolean {
     const turn = turnsByConversation.get(convId);
-    if (!turn || turn.providerWaitStartedAt === null) return false;
+    if (!turn?.waitingForProvider) return false;
     if (delta && !String(delta.text ?? '').trim()) return false;
-    turn.providerWaitStartedAt = null;
+    turn.waitingForProvider = false;
     if (convId === uiState.chatActiveConversation) uiState.chatProviderWaitStartedAt = null;
     return true;
   }
@@ -1970,7 +1971,7 @@ export function initChatModule({
         // the reply already has came from earlier turns.
         const earlier = streamingMessagesByConversation.get(data.conversationId);
         const earlierTextBlocks = earlier ? getStreamingBlocks(earlier).filter((block) => block.type === 'text').length : 0;
-        turnsByConversation.set(data.conversationId, { startedAt, providerWaitStartedAt: startedAt, earlierTextBlocks });
+        turnsByConversation.set(data.conversationId, { startedAt, waitingForProvider: true, earlierTextBlocks });
         if (data.conversationId === uiState.chatActiveConversation) {
           uiState.chatThinkingStartedAt = startedAt;
           uiState.chatProviderWaitStartedAt = startedAt;
