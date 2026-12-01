@@ -6,6 +6,14 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-01 — CLI 0.1.269
+
+### Packages
+
+- `@antseed/cli@0.1.269`
+- `@antseed/ants@0.1.83`
+- `@antseed/gateway-console@0.1.39`
+
 ### Fixed
 
 - The staking dashboard (standalone and in the gateway console) no longer stays stuck behind a wallet request that cannot finish. A wallet approval that was not submitted can be cancelled from its notification or next to the wallet button, switching wallets drops an unopened approval instead of failing with "Waiting for the previous wallet action to finish", and a transaction the wallet sends after its request was cancelled is still recorded in Activity once it confirms.
