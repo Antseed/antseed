@@ -68,9 +68,9 @@ import { normalizeServiceId } from './normalize.js';
 import { asErrorMessage } from '../utils.js';
 import {
   GATEWAY_PROVIDER_ID,
-  chatCompaction,
   chatTokenLimits,
   makeGatewayModel,
+  setChatModel,
   type ChatModel,
 } from './gateway-model.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
@@ -349,12 +349,6 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       );
     }
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
-    settingsManager.applyOverrides({
-      compaction: chatCompaction(gatewayModel, {
-        reserveTokens: settingsManager.getCompactionReserveTokens(),
-        keepRecentTokens: settingsManager.getCompactionKeepRecentTokens(),
-      }),
-    });
     const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
     const toolApprovalExtension = (pi: ExtensionAPI) => {
       pi.on('message_end', (event) => {
@@ -426,7 +420,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       cwd: chatWorkspaceDir,
       agentDir: CHAT_AGENT_DIR,
       sessionManager,
-      // The session's own settings, so compaction keeps the reserve set above.
+      // The session's own settings, where `setChatModel` sets the compaction reserve.
       settingsManager,
       authStorage,
       modelRegistry,
@@ -453,7 +447,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       SHOW_MEDIA_TOOL_NAME, GET_CHAT_IMAGE_PATH_TOOL_NAME, GET_CHAT_VIDEO_PATH_TOOL_NAME,
     ]);
 
-    await session.setModel(gatewayModel);
+    await setChatModel(session, gatewayModel);
     session.agent.sessionId = conversationId;
 
     const firstUserMessageText = getMessageText(session.messages.find((message) => message.role === 'user')) || trimmedMessage;

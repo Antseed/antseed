@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AuthStorage, createAgentSession, ModelRegistry, SessionManager, SettingsManager } from '@mariozechner/pi-coding-agent';
 
-import { chatCompaction, chatTokenLimits, makeGatewayModel } from './gateway-model.js';
+import { chatCompaction, chatTokenLimits, GATEWAY_PROVIDER_ID, makeGatewayModel, setChatModel } from './gateway-model.js';
+import { registerGatewayProvider } from './gateway-provider.js';
 import type { AnthropicGatewayModel } from './anthropic-thinking.js';
 import { recommendAppModels, resolveEntryProtocol, toChatModel, toChatModels } from '../gateway/catalog.js';
 
@@ -317,6 +322,33 @@ test('an Auto chat asks the gateway to prefer its expected seller; a chat withou
   assert.equal(preferring.headers?.['x-antseed-prefer-peer'], 'ab12');
   const plain = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-chat-completions', supportsImages: false, preferredPeerId: null });
   assert.equal(plain.headers?.['x-antseed-prefer-peer'], undefined);
+});
+
+test('a chat session compacts early enough for a full reply, after its model is set', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'chat-compaction-'));
+  try {
+    // A seller announcing 32,000 output tokens on a 131,072 window: pi must compact at 131,072 - 32,000, not - 16,384.
+    const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-chat-completions', supportsImages: false, contextWindow: 131_072, maxTokens: 32_000 });
+    // As the chat builds its session.
+    const session = async () => {
+      const authStorage = AuthStorage.inMemory();
+      authStorage.setRuntimeApiKey(GATEWAY_PROVIDER_ID, ENDPOINT.apiKey);
+      const modelRegistry = ModelRegistry.inMemory(authStorage);
+      registerGatewayProvider(modelRegistry, model.api);
+      const settingsManager = SettingsManager.inMemory();
+      return (await createAgentSession({ cwd: dir, agentDir: dir, sessionManager: SessionManager.inMemory(), settingsManager, authStorage, modelRegistry, model })).session;
+    };
+    const chat = await session();
+    await setChatModel(chat, model);
+    assert.deepEqual(chat.settingsManager.getCompactionSettings(), { enabled: true, reserveTokens: 32_000, keepRecentTokens: 20_000 });
+    // Why the order matters: pi's setModel saves, and a save drops settings applied before it.
+    const early = await session();
+    early.settingsManager.applyOverrides({ compaction: { reserveTokens: 32_000 } });
+    await early.setModel(model);
+    assert.equal(early.settingsManager.getCompactionSettings().reserveTokens, 16_384);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('after compaction, the kept history leaves room for the summary, the next message and a full reply', () => {

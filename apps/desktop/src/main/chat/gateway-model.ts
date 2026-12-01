@@ -7,6 +7,7 @@
 
 import type { ChatModel, ChatServiceProtocol } from '../../shared/chat-gateway-types.js';
 import type { Model } from '@mariozechner/pi-ai';
+import type { AgentSession } from '@mariozechner/pi-coding-agent';
 import { ANTSEED_MODEL_CONTEXT_WINDOW } from '@antseed/node/types';
 import type { GatewayEndpoint } from '../gateway/service.js';
 import { gatewayRequestHeaders } from '../gateway/request-headers.js';
@@ -94,6 +95,22 @@ export function chatCompaction(
   const reserveTokens = Math.max(Math.min(defaults.reserveTokens, Math.floor(model.contextWindow / 2)), model.maxTokens);
   const promptTokens = Math.max(model.contextWindow - reserveTokens, 0);
   return { reserveTokens, keepRecentTokens: Math.min(defaults.keepRecentTokens, Math.floor(promptTokens / 2)) };
+}
+
+/**
+ * Sets the chat session's model, then pi's compaction settings for it
+ * (`chatCompaction`). After, not before: pi's `setModel` saves the default
+ * model, and a save rebuilds pi's settings from its files, dropping overrides.
+ */
+export async function setChatModel(session: AgentSession, model: GatewayChatModel): Promise<void> {
+  await session.setModel(model);
+  const settings = session.settingsManager;
+  settings.applyOverrides({
+    compaction: chatCompaction(model, {
+      reserveTokens: settings.getCompactionReserveTokens(),
+      keepRecentTokens: settings.getCompactionKeepRecentTokens(),
+    }),
+  });
 }
 
 /** The desktop chat's session header (the buyer's `x-<tool>-session-id` convention). */
