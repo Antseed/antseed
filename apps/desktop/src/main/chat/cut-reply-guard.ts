@@ -18,7 +18,8 @@ export function cutReplyGuard(maxTokens: number) {
       if (!cut) return undefined;
       return {
         block: true,
-        reason: `Not run: the reply reached its output limit (${maxTokens} tokens) before this tool call was complete, so its arguments are cut off. `
+        reason: 'Not run: the reply ended before this tool call was complete, so its arguments are cut off '
+          + `(a reply stops at its output limit of ${maxTokens} tokens, or when its stream breaks off). `
           + 'Do the work in smaller steps, for example write a large file in several parts.',
       };
     },

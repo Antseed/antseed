@@ -131,7 +131,7 @@ function summarizeToolItems(items: ToolRenderItem[]): string {
   if (counts.bash > 0)   parts.push(`Executed ${phrase(counts.bash, 'command', 'commands')}`);
   if (counts.browse > 0) parts.push(`Opened ${phrase(counts.browse, 'page',    'pages')}`);
   if (counts.other > 0)  parts.push(`Used ${phrase(counts.other,    'tool',    'tools')}`);
-  if (failed > 0)        parts.push(parts.length > 0 ? `${failed} failed` : `${phrase(failed, 'tool', 'tools')} failed`);
+  if (failed > 0)        parts.push(`${phrase(failed, 'tool', 'tools')} failed`);
 
   if (parts.length === 0) return '';
   if (parts.length === 1) return parts[0];

@@ -94,7 +94,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     return entry;
   };
 
-  async function chat(request, response, body, gone, requestRecord = {}) {
+  async function chat(request, response, body, gone, requestRecord) {
     const content = JSON.stringify(body.messages ?? '');
     const tagged = content.match(TAG);
     const tag = tagged ? tagged[1] : `untagged-${state.requests.length}`;
@@ -113,6 +113,14 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     const created = Math.floor(Date.now() / 1000);
     // One Chat Completions stream chunk, for every streamed answer below.
     const chunk = (choices, usageChunk = null) => `data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: body.model, choices, usage: usageChunk })}\n\n`;
+    // Ends every streamed answer below: its finish frame, usage only when the request asks for it (as the OpenAI spec
+    // says), and the end marker.
+    const finishStream = (finishReason, usage = usageBody) => {
+      response.write(chunk([{ index: 0, delta: {}, finish_reason: finishReason }]));
+      if (reportsUsage && body.stream_options?.include_usage === true) response.write(chunk([], usage));
+      response.end('data: [DONE]\n\n');
+      entry.status = 'ok';
+    };
 
     if (tagged && draw() < state.faults.fault500Rate) {
       await sleep(totalMs / 3);
@@ -133,10 +141,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       const call = (callId, path) => ({ index: 0, id: callId, type: 'function', function: { name, arguments: JSON.stringify({ path }) } });
       response.write(chunk([{ index: 0, delta: { role: 'assistant', content: null, tool_calls: [call(`call_${tag}_a`, 'testbench-missing-a.txt')] }, finish_reason: null }]));
       response.write(chunk([{ index: 0, delta: { tool_calls: [call(`call_${tag}_b`, 'testbench-missing-b.txt')] }, finish_reason: null }]));
-      response.write(chunk([{ index: 0, delta: {}, finish_reason: 'tool_calls' }]));
-      if (reportsUsage && body.stream_options?.include_usage === true) response.write(chunk([], usageBody));
-      response.end('data: [DONE]\n\n');
-      entry.status = 'ok';
+      finishStream('tool_calls');
       return;
     }
     if (stream && content.includes(SHELL_WRITE_MARKER) && toolNames.includes('bash') && body.messages?.at(-1)?.role === 'user') {
@@ -147,10 +152,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       const call = { index: 0, id: `call_${tag}_shell`, type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'touch testbench-shell-write.txt' }) } };
       response.write(chunk([{ index: 0, delta: { role: 'assistant', content: null, tool_calls: [call] }, finish_reason: null }]));
-      response.write(chunk([{ index: 0, delta: {}, finish_reason: 'tool_calls' }]));
-      if (reportsUsage && body.stream_options?.include_usage === true) response.write(chunk([], usageBody));
-      response.end('data: [DONE]\n\n');
-      entry.status = 'ok';
+      finishStream('tool_calls');
       return;
     }
     const lastMessage = body.messages?.at(-1);
@@ -178,10 +180,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
         if (gone()) { entry.status = 'client-gone'; return; }
         response.write(chunk([{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: sent.slice(offset, offset + step) } }] }, finish_reason: null }]));
       }
-      response.write(chunk([{ index: 0, delta: {}, finish_reason: finishReason }]));
-      if (reportsUsage && body.stream_options?.include_usage === true) response.write(chunk([], { prompt_tokens: prompt, completion_tokens: outTokens, total_tokens: prompt + outTokens }));
-      response.end('data: [DONE]\n\n');
-      entry.status = 'ok';
+      finishStream(finishReason, { prompt_tokens: prompt, completion_tokens: outTokens, total_tokens: prompt + outTokens });
       return;
     }
     const disconnect = tagged && draw() < state.faults.disconnectRate;
@@ -212,11 +211,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       if (load) await sleep((totalMs * 0.8) / pieces);
     }
     if (gone()) { entry.status = 'client-gone'; return; }
-    response.write(chunk([{ index: 0, delta: {}, finish_reason: 'stop' }]));
-    // As the OpenAI spec says: a stream carries usage only when the request asks for it.
-    if (reportsUsage && body.stream_options?.include_usage === true) response.write(chunk([], usageBody));
-    response.end('data: [DONE]\n\n');
-    entry.status = 'ok';
+    finishStream('stop');
   }
 
   // Speech as OpenAI answers `/v1/audio/speech`: MP3 audio (silent 417-byte MPEG-1 layer III frames, 128 kbps,

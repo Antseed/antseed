@@ -21,7 +21,13 @@ export async function startTelemetrySink(dir) {
   const events = [];
   const server = createServer({ key: await readFile(key), cert: await readFile(cert) }, async (request, response) => {
     const chunks = [];
-    for await (const chunk of request) chunks.push(chunk);
+    // A buyer stopped in the middle of an upload drops that batch; the sink keeps serving the next one.
+    try {
+      for await (const chunk of request) chunks.push(chunk);
+    } catch {
+      response.destroy();
+      return;
+    }
     const path = (request.url ?? '/').split('?')[0];
     let body = null;
     try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* not a batch */ }

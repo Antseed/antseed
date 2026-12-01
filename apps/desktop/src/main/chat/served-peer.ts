@@ -9,8 +9,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 const SERVED_PEER_HEADER = 'x-antseed-peer-id';
 /** The model the seller served: under a router, the one the router picked. */
 const SERVED_MODEL_HEADER = 'x-antseed-service';
-/** The event names that end a Responses or Anthropic Messages stream. */
-const END_EVENTS: ReadonlySet<string> = new Set(['response.completed', 'message_stop']);
+/** The event names that end a Responses or Anthropic Messages stream; a Responses reply cut at its output limit ends with `response.incomplete`. */
+const END_EVENTS: ReadonlySet<string> = new Set(['response.completed', 'response.incomplete', 'message_stop']);
 
 /**
  * Whether one SSE line is a stream's end record: `[DONE]`, a choice with a

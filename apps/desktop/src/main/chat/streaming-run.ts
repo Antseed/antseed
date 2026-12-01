@@ -74,6 +74,7 @@ import {
   type ChatModel,
 } from './gateway-model.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
+import { ANTSEED_MODEL_MAX_OUTPUT_TOKENS } from '@antseed/node/types';
 import { cutReplyGuard } from './cut-reply-guard.js';
 import { registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
@@ -317,6 +318,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       );
     }
     const effectiveAttachmentImages = supportsImages ? attachmentImages : [];
+    const { outputLimitGuessed, ...tokenLimits } = chatTokenLimits(chatModel, serviceId);
     const gatewayModel = makeGatewayModel({
       modelId: serviceId,
       endpoint,
@@ -325,13 +327,14 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       reasoning,
       conversationId,
       preferredPeerId,
-      ...chatTokenLimits(chatModel, serviceId),
+      ...tokenLimits,
     });
 
     const authStorage = AuthStorage.inMemory();
     authStorage.setRuntimeApiKey(GATEWAY_PROVIDER_ID, endpoint.apiKey);
     const modelRegistry = ModelRegistry.inMemory(authStorage);
-    registerGatewayProvider(modelRegistry, gatewayModel.api);
+    // A guessed limit a seller refuses is asked again at the chat's former fixed limit, which sellers accepted.
+    registerGatewayProvider(modelRegistry, gatewayModel.api, outputLimitGuessed ? { retryLimit: ANTSEED_MODEL_MAX_OUTPUT_TOKENS } : {});
 
     // Pass the system prompt via resourceLoader so it is applied on every turn.
     // (agent-session rebuilds _baseSystemPrompt from the loader each turn, so a

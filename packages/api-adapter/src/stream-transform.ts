@@ -400,7 +400,8 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           continue;
         }
 
-        if (type === 'response.completed') {
+        // A Responses seller ends a reply cut at its output limit with `response.incomplete` instead.
+        if (type === 'response.completed' || type === 'response.incomplete') {
           const response = objectValue(data.response);
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
@@ -804,23 +805,24 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     pushEvent(emitted, 'response.output_item.done', { output_index: 0, item: getReasoningItem() });
   };
   // The finished message and tool calls, in output_index order.
+  type ItemStatus = 'completed' | 'incomplete';
   type AnswerItem =
-    | { type: 'message'; id: string; role: 'assistant'; status: 'completed'; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
-    | { type: 'function_call'; outputIndex: number; id: string; call_id: string; name: string; arguments: string; status: 'completed' };
-  const answerItems = (): Array<{ index: number; item: AnswerItem }> => {
+    | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
+    | { type: 'function_call'; outputIndex: number; id: string; call_id: string; name: string; arguments: string; status: ItemStatus };
+  const answerItems = (status: ItemStatus = 'completed'): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
     if (outputStarted) {
       items.push({
         index: getMessageOutputIndex(),
-        item: { type: 'message', id: getMessageId(), role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: textBuffer, annotations: [] }], ...phase },
+        item: { type: 'message', id: getMessageId(), role: 'assistant', status, content: [{ type: 'output_text', text: textBuffer, annotations: [] }], ...phase },
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
       const outputIndex = getToolOutputIndex(toolCall.index);
       items.push({
         index: outputIndex,
-        item: { type: 'function_call', outputIndex, id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, arguments: toolCall.arguments, status: 'completed' },
+        item: { type: 'function_call', outputIndex, id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, arguments: toolCall.arguments, status },
       });
     }
     return items.sort((a, b) => a.index - b.index);
@@ -963,11 +965,16 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 
         if (event.type === 'response_done') {
           ensureResponseCreated(emitted, null);
+          // A reply cut at its output limit, or by a content filter, ends as a Responses seller ends one:
+          // `response.incomplete` with the reason, its items incomplete, never as a completed answer.
+          const incompleteReason = event.finishReason === 'length' ? 'max_output_tokens'
+            : event.finishReason === 'content_filter' ? 'content_filter' : null;
+          const itemStatus: ItemStatus = incompleteReason ? 'incomplete' : 'completed';
           if (!outputDone) {
             outputDone = true;
             const msgId = getMessageId();
             closeReasoning(emitted);
-            for (const { item } of answerItems()) {
+            for (const { item } of answerItems(itemStatus)) {
               if (item.type === 'message') {
                 pushEvent(emitted, 'response.output_text.done', {
                   output_index: getMessageOutputIndex(),
@@ -997,16 +1004,17 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             }
           }
 
-          pushEvent(emitted, 'response.completed', {
+          pushEvent(emitted, incompleteReason ? 'response.incomplete' : 'response.completed', {
             response: {
               id: getResponseId(),
               object: 'response',
               model: responseModel,
-              status: 'completed',
+              status: incompleteReason ? 'incomplete' : 'completed',
+              ...(incompleteReason ? { incomplete_details: { reason: incompleteReason } } : {}),
               created_at: createdAt,
               output: [
                 ...(reasoning === 'none' ? [] : [getReasoningItem()]),
-                ...answerItems().map(({ item }) => {
+                ...answerItems(itemStatus).map(({ item }) => {
                   if (item.type === 'message') return item;
                   const { outputIndex: _outputIndex, ...functionCall } = item;
                   return functionCall;

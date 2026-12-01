@@ -109,7 +109,14 @@ test('a chat reply may be as long as the seller announces, up to 32,000 tokens a
   // None announced: the fallback, for a plain OpenAI-compatible gateway too.
   assert.equal(maxTokens({ id: 'quiet', peers: [{ peerId: 'gg' }] }), 16_384);
   assert.equal(maxTokens({ id: 'gpt-x' }), 16_384);
-  assert.deepEqual(chatTokenLimits(null, 'unlisted'), { maxTokens: 16_384 });
+  assert.deepEqual(chatTokenLimits(null, 'unlisted'), { maxTokens: 16_384, outputLimitGuessed: true });
+  // Guessed only where a seller that may answer announced nothing and the default is what goes out.
+  const guessed = (entry: Parameters<typeof toChatModel>[0], serviceId = entry.id): boolean => chatTokenLimits(toChatModel(entry), serviceId).outputLimitGuessed;
+  assert.equal(guessed(mixed), true);
+  assert.equal(guessed(mixed, `${quiet!}@qwen3-coder`), true);
+  assert.equal(guessed(mixed, `${tight!}@qwen3-coder`), false);
+  assert.equal(guessed({ id: 'qwen3-coder', max_output_tokens: 20_000, peers: announcing }), false);
+  assert.equal(guessed({ id: 'small-and-quiet', peers: [{ peerId: 'hh', capabilities: { maxOutputTokens: 4_096 } }, { peerId: 'ii' }] }), false);
   assert.equal(makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'anthropic-messages', supportsImages: false }).maxTokens, 16_384);
   // At most half the context window, so the prompt keeps the other half: a small model announcing its whole window.
   assert.equal(maxTokens({ id: 'small-window', context_length: 32_768, max_output_tokens: 32_000, peers: [{ peerId: 'jj', capabilities: { maxOutputTokens: 32_000 } }] }), 16_384);
@@ -326,6 +333,8 @@ test('after compaction, the kept history leaves room for the summary, the next m
   // A large window keeps pi's own settings; a reply above pi's reserve raises it.
   assert.deepEqual(chatCompaction({ contextWindow: 280_000, maxTokens: 16_384 }, PI_DEFAULTS), PI_DEFAULTS);
   assert.deepEqual(chatCompaction({ contextWindow: 200_000, maxTokens: 32_000 }, PI_DEFAULTS), { reserveTokens: 32_000, keepRecentTokens: 20_000 });
-  // A window smaller than the reserve keeps no history rather than a negative amount.
-  assert.equal(chatCompaction({ contextWindow: 8_192, maxTokens: 4_096 }, PI_DEFAULTS).keepRecentTokens, 0);
+  // A small window: the reserve is at most half of it, so the prompt keeps the other half and compaction keeps history,
+  // rather than summarising everything after every run.
+  assert.deepEqual(chatCompaction({ contextWindow: 16_384, maxTokens: 8_192 }, PI_DEFAULTS), { reserveTokens: 8_192, keepRecentTokens: 4_096 });
+  assert.deepEqual(chatCompaction({ contextWindow: 8_192, maxTokens: 4_096 }, PI_DEFAULTS), { reserveTokens: 4_096, keepRecentTokens: 2_048 });
 });

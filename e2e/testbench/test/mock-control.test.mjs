@@ -48,12 +48,10 @@ describe('mock upstream', () => {
           messages: [{ role: 'user', content: `[long-write:${tokens}] write it` }],
         }),
       });
-      const chunks = (text) => text.split('\n').filter((line) => line.startsWith('data: {')).map((line) => JSON.parse(line.slice(6)));
-      const cut = chunks(await (await write(MAX_LONG_WRITE_TOKENS)).text());
-      const args = cut.map((chunk) => chunk.choices?.[0]?.delta?.tool_calls?.[0]?.function?.arguments ?? '').join('');
-      assert.equal(args.length, 400);
-      assert.match(args, new RegExp(`^\\{"path":"testbench-long-write-${MAX_LONG_WRITE_TOKENS}\\.txt","content":"`));
-      assert.equal(cut.at(-1).choices[0].finish_reason, 'length');
+      const cut = parseSse(await (await write(MAX_LONG_WRITE_TOKENS)).text());
+      assert.equal(cut.toolArguments.length, 400);
+      assert.match(cut.toolArguments, new RegExp(`^\\{"path":"testbench-long-write-${MAX_LONG_WRITE_TOKENS}\\.txt","content":"`));
+      assert.equal(cut.finishReason, 'length');
 
       const over = parseSse(await (await write(MAX_LONG_WRITE_TOKENS + 1)).text());
       assert.equal(over.done, true);
@@ -171,6 +169,6 @@ describe('scenario api', () => {
 
   it('parses SSE text', () => {
     const text = 'data: {"choices":[{"delta":{"content":"he"}}]}\n\ndata: {"choices":[{"delta":{"content":"llo"}}]}\n\ndata: {"choices":[],"usage":{"total_tokens":3}}\n\ndata: [DONE]\n\n';
-    assert.deepEqual(parseSse(text), { content: 'hello', usage: { total_tokens: 3 }, done: true });
+    assert.deepEqual(parseSse(text), { content: 'hello', toolArguments: '', finishReason: null, usage: { total_tokens: 3 }, done: true });
   });
 });

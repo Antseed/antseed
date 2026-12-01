@@ -65,32 +65,39 @@ type TokenLimits = Pick<ChatModel, 'contextWindow' | 'contextWindowBySeller' | '
  * Auto: the lowest limit any seller announces, a seller that announces none
  * counting as the default, so whichever seller answers accepts it. Without a
  * limit: the default.
+ *
+ * `outputLimitGuessed`: `maxTokens` is the default because a seller that may
+ * answer announces no limit, so the seller can refuse it.
  */
-export function chatTokenLimits(model: TokenLimits | null, modelId: string): { contextWindow?: number; maxTokens: number } {
+export function chatTokenLimits(model: TokenLimits | null, modelId: string): { contextWindow?: number; maxTokens: number; outputLimitGuessed: boolean } {
   const { peerId } = splitPinnedModel(modelId);
   const seller = peerId ? normalizeSellerId(peerId) : undefined;
   const contextWindow = (seller ? model?.contextWindowBySeller?.[seller] : undefined) ?? model?.contextWindow;
-  const lowest = model?.maxOutputTokens;
-  const announced = seller
-    ? model?.maxOutputTokensBySeller?.[seller]
-    : lowest !== undefined && model?.outputLimitUnannounced ? Math.min(lowest, CHAT_DEFAULT_MAX_OUTPUT_TOKENS) : lowest;
-  const maxTokens = Math.min(announced ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS, CHAT_MAX_OUTPUT_TOKENS_CEILING);
-  return contextWindow === undefined ? { maxTokens } : { contextWindow, maxTokens };
+  // The limit that applies to the route: the pinned seller's, or in Auto the lowest any seller announces.
+  const announced = seller ? model?.maxOutputTokensBySeller?.[seller] : model?.maxOutputTokens;
+  // In Auto, a seller that announces none counts as the default; none known at all is the default too.
+  const unannouncedInAuto = !seller && model?.outputLimitUnannounced === true;
+  const limit = announced === undefined ? CHAT_DEFAULT_MAX_OUTPUT_TOKENS
+    : unannouncedInAuto ? Math.min(announced, CHAT_DEFAULT_MAX_OUTPUT_TOKENS) : announced;
+  const maxTokens = Math.min(limit, CHAT_MAX_OUTPUT_TOKENS_CEILING);
+  const outputLimitGuessed = announced === undefined || (unannouncedInAuto && announced >= CHAT_DEFAULT_MAX_OUTPUT_TOKENS);
+  return contextWindow === undefined ? { maxTokens, outputLimitGuessed } : { contextWindow, maxTokens, outputLimitGuessed };
 }
 
 /**
  * pi's compaction settings for a chat on `model`, from pi's own (`defaults`).
  * The reserve is at least a full reply, so pi compacts while one still fits
- * the window. After compaction the prompt holds the kept history plus the
- * summary, the system prompt and the next message, so the kept history takes
- * at most half of what the window leaves the prompt: on a medium window, pi's
- * default (20,000) alone could fill it.
+ * the window, and at most half the window (a reply is never more), so a small
+ * window still leaves the prompt the other half. After compaction the prompt
+ * holds the kept history plus the summary, the system prompt and the next
+ * message, so the kept history takes at most half of what the window leaves
+ * the prompt: on a medium window, pi's default (20,000) alone could fill it.
  */
 export function chatCompaction(
   model: { contextWindow: number; maxTokens: number },
   defaults: { reserveTokens: number; keepRecentTokens: number },
 ): { reserveTokens: number; keepRecentTokens: number } {
-  const reserveTokens = Math.max(defaults.reserveTokens, model.maxTokens);
+  const reserveTokens = Math.max(Math.min(defaults.reserveTokens, Math.floor(model.contextWindow / 2)), model.maxTokens);
   const promptTokens = Math.max(model.contextWindow - reserveTokens, 0);
   return { reserveTokens, keepRecentTokens: Math.min(defaults.keepRecentTokens, Math.floor(promptTokens / 2)) };
 }

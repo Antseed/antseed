@@ -43,5 +43,5 @@ test('a write that failed is shown as failed, never as a file written', () => {
   assert.ok(!failed.includes('Wrote'), 'no file was written');
   assert.ok(!/\+1</.test(failed), 'its input is not shown as an added line');
   const mixed = renderToStaticMarkup(<ChatBubble message={{ role: 'assistant', content: [write('a', 'success'), write('b', 'error')] } as never} />);
-  assert.match(mixed, /Wrote 1 file, 1 failed/);
+  assert.match(mixed, /Wrote 1 file, 1 tool failed/);
 });

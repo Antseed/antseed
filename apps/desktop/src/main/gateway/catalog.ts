@@ -201,22 +201,23 @@ function sellerTokenLimits(listed: unknown[], peers: Array<Record<string, unknow
   bySeller: Record<string, number>;
   unannounced: boolean;
 } {
-  let lowest: number | undefined;
-  const take = (tokens: number): void => { lowest = lowest === undefined ? tokens : Math.min(lowest, tokens); };
-  let gatewayLists = false;
+  const lower = (a: number | undefined, b: number): number => (a === undefined ? b : Math.min(a, b));
+  // The gateway lists a limit only when every seller announces one, so a listed limit means none is unannounced.
+  let gatewayLowest: number | undefined;
   for (const value of listed) {
     const tokens = positiveTokens(value);
-    if (tokens !== undefined) { gatewayLists = true; take(tokens); }
+    if (tokens !== undefined) gatewayLowest = lower(gatewayLowest, tokens);
   }
+  let lowest = gatewayLowest;
   const bySeller: Record<string, number> = {};
   let quiet = false;
   for (const peer of peers) {
     const tokens = positiveTokens(record(peer['capabilities'])[limit]);
     if (tokens === undefined) { quiet = true; continue; }
-    take(tokens);
+    lowest = lower(lowest, tokens);
     if (typeof peer['peerId'] === 'string') bySeller[normalizeSellerId(peer['peerId'])] = tokens;
   }
-  return { ...(lowest !== undefined ? { lowest } : {}), bySeller, unannounced: !gatewayLists && quiet };
+  return { ...(lowest !== undefined ? { lowest } : {}), bySeller, unannounced: gatewayLowest === undefined && quiet };
 }
 
 /** The offer summary the picker shows, worked out like the gateway console's chat. */
