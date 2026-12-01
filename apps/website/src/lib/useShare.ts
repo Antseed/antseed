@@ -1,6 +1,7 @@
-import {useCopy} from '../../lib/useCopy';
+import {useCopy} from './useCopy';
 
-/** Shares the page through the system sheet, or copies its link where there is none; `copied` is true for a moment after a copy. */
+/** Shares a page of the site (`path`) through the system sheet, or copies its link where there is none; `copied` is true for a moment
+ *  after a copy. */
 export function useShare(title: string, path: string): {share: () => Promise<void>; copied: boolean} {
   const {copied, copy} = useCopy();
   const share = async () => {

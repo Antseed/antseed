@@ -1,10 +1,12 @@
-import type {JSX} from 'react';
+import {useState, type JSX} from 'react';
 import clsx from 'clsx';
 import {Button, Heading} from '../../components';
-import {useShare} from './useShare';
+import {isMobileGetStartedVisitor} from '../../lib/useMobileGetStarted';
+import {useShare} from '../../lib/useShare';
+import {DownloadButton} from '../../parts/DownloadButton/DownloadButton';
 import styles from './GetStarted.module.css';
 
-type Step = {image: string; alt: string; width: number; height: number; text: string; flush?: boolean; telegram?: boolean};
+type Step = {image: string; alt: string; width: number; height: number; text: string; flush?: boolean; telegram?: boolean; install?: boolean};
 
 const STEPS: readonly Step[] = [
   {
@@ -18,7 +20,7 @@ const STEPS: readonly Step[] = [
     text: "You'll get a token back, keep it, you'll paste it into Antseed Desktop after installing.",
   },
   {
-    image: '/img/get-started/step-vpr.webp', width: 684, height: 400, flush: true,
+    image: '/img/get-started/step-vpr.webp', width: 684, height: 400, flush: true, install: true,
     alt: "Antseed Desktop's Telegram Bot settings with the token field",
     text: 'When you get to your computer, install Antseed Desktop and paste the token into it.',
   },
@@ -27,6 +29,9 @@ const STEPS: readonly Step[] = [
 /** Screen 2: create the bot now, paste its token into Antseed Desktop later. */
 export function Instructions({onBack}: {onBack: () => void}): JSX.Element {
   const {share, copied} = useShare('Get started with Antseed', '/get-started/');
+  // a computer opened the shared link: the last step offers the download. This screen only mounts in the browser (useStep opens on
+  // screen 1), so the device is known on its first render.
+  const [computer] = useState(() => !isMobileGetStartedVisitor());
   return (
     <div className={styles.screen}>
       <header className={styles.bar}>
@@ -43,6 +48,7 @@ export function Instructions({onBack}: {onBack: () => void}): JSX.Element {
               <p>{s.text}</p>
             </div>
             {s.telegram && <Button href="https://t.me/BotFather" variant="ghost" className={styles.wide}>Open Telegram&nbsp;↗</Button>}
+            {s.install && computer && <DownloadButton label="os" className={styles.wide} />}
           </li>
         ))}
       </ol>

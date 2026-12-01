@@ -1,8 +1,10 @@
 import type {CSSProperties, JSX, Ref} from 'react';
 import clsx from 'clsx';
-import {GatewayCta} from './NavCta';
+import {Button} from '@site/src/components/Button';
+import {GET_STARTED} from '@site/src/lib/useMobileGetStarted';
+import {PHONE_LABEL} from '@site/src/parts/DownloadButton/DownloadButton';
 import NavLink from './NavLink';
-import {MENU_TAIL, NETWORK, PROVIDERS, PROVIDERS_PAGE} from './links';
+import {GATEWAY, MENU_TAIL, NETWORK, PROVIDERS, PROVIDERS_PAGE} from './links';
 import type {SheetPhase} from './usePhoneMenu';
 import styles from './PhoneMenu.module.css';
 
@@ -19,7 +21,8 @@ type Props = {
 
 /**
  * The sheet under the nav where the bar's links don't fit: the links at one size, Providers' two pages under it, and on a phone
- * (760px and under, where the bar hides it) the Gateway button at its foot.
+ * (760px and under, where the bar has no button) two buttons at its foot: the /get-started flow, a phone's way to Antseed Desktop,
+ * and the Gateway.
  */
 export default function PhoneMenu({phase, sheetRef, onNavigate}: Props): JSX.Element {
   return (
@@ -47,7 +50,10 @@ export function PhoneMenuLinks({onNavigate, className}: {onNavigate: () => void;
       {MENU_TAIL.map((item, i) => (
         <NavLink key={item.href} item={item} arrow {...row(2 + PROVIDERS.length + i)} />
       ))}
-      <div className={styles.actions}><GatewayCta className={styles.action} onClick={onNavigate} /></div>
+      <div className={styles.actions}>
+        <Button href={GET_STARTED} size="large" onClick={onNavigate}>{PHONE_LABEL}</Button>
+        <Button href={GATEWAY.href} variant="ghost" size="large" onClick={onNavigate}>{GATEWAY.label}</Button>
+      </div>
     </div>
   );
 }

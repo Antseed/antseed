@@ -1,12 +1,15 @@
 import {useRef, useState, type JSX, type KeyboardEvent, type RefObject} from 'react';
 import clsx from 'clsx';
 import Link from '@docusaurus/Link';
+import {PHONE_LABEL} from '../../../../parts/DownloadButton/DownloadButton';
 import {OS_NAMES, useDesktopDownload, type Os} from '../../../../parts/DownloadButton/useDesktopDownload';
 import {ASSETS, GATEWAY_COMMAND, GATEWAY_DOCS} from '../data';
 import {UI_ATTR} from '../seed/hand';
 import {OsIcon} from './OsIcon';
 import {VersionsDialog} from './VersionsDialog';
 import {useCopy} from '../../../../lib/useCopy';
+import {GET_STARTED} from '../../../../lib/useMobileGetStarted';
+import {useShare} from '../../../../lib/useShare';
 import {useTabThumb} from './useTabThumb';
 import styles from './InstallPanel.module.css';
 
@@ -61,7 +64,24 @@ function AppPanel(): JSX.Element {
 
 const PANELS: Record<TabId, () => JSX.Element> = {app: AppPanel, gateway: GatewayPanel};
 
-/** How to start: the Desktop app's download, or the AI gateway's install command. */
+/**
+ * The block on a phone, which can't run Antseed Desktop: its button opens the /get-started flow (a Telegram bot now, the app on a
+ * computer later), and the line under it sends the site's link on to that computer.
+ */
+function PhonePanel(): JSX.Element {
+  const {share, copied} = useShare('Antseed Desktop', '/');
+  return (
+    <div className={styles.phone}>
+      <Link className={styles.get} to={GET_STARTED}>{PHONE_LABEL}</Link>
+      <p className={styles.foot}>
+        <span>Runs on your computer.</span>{' '}
+        <button type="button" onClick={share}>{copied ? 'Copied' : 'Send me the link →'}</button>
+      </p>
+    </div>
+  );
+}
+
+/** How to start: the Desktop app's download, or the AI gateway's install command; on a phone, the way into the /get-started flow. */
 export function InstallPanel({rootRef}: {rootRef?: RefObject<HTMLDivElement | null>}): JSX.Element {
   const [selected, setSelected] = useState(0);
   const list = useRef<HTMLDivElement>(null);
@@ -96,6 +116,7 @@ export function InstallPanel({rootRef}: {rootRef?: RefObject<HTMLDivElement | nu
           );
         })}
       </div>
+      <PhonePanel />
     </div>
   );
 }

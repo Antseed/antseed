@@ -34,9 +34,8 @@
 .subTitle { font: 500 16px/22px var(--site-font); }
 .subText { font: 400 14px/20px var(--site-font); color: var(--site-text-small); }
 
-/* the nav's two buttons, full width at the sheet's foot; a phone has no downloads */
+/* a phone's two buttons, full width at the sheet's foot: the way to Antseed Desktop from a phone, then the Gateway */
 .actions { display: grid; gap: 12px; margin-top: auto; padding-top: 24px; }
-.actions .action { display: flex; justify-content: center; height: 48px; font-size: 16px; }
 @media (min-width: 761px) { .actions { display: none; } }
 
 /* it arrives from a little above, its rows unrolling one after another; it leaves in a quick fade (CLOSE_MS in usePhoneMenu) */

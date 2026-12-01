@@ -2,7 +2,7 @@ import {RIG, TUNING} from './rig.ts';
 
 const CLEAR = 16;               // px kept between it and the install block
 
-/** A box in the card's px. `install` is null where the block is hidden (a phone). */
+/** A box in the card's px. `install` is null while the block has no box. */
 type Box = {left: number; top: number; right: number; bottom: number};
 export type Room = {W: number; H: number; title: Box; install: Box | null};
 
