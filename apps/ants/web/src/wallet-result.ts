@@ -4,11 +4,15 @@ export class WalletResultDelivery {
   private readonly results = new Map<string, WalletResult>();
   private readonly delivering = new Set<string>();
   private readonly cancelled = new Map<string, number>();
+  /** Results queued for cancelled requests, kept as they change so the poll reads it for free. */
+  private lateResults = 0;
 
   constructor(private readonly send: (result: WalletResult) => Promise<unknown>, private readonly maxAgeMs = 30 * 60_000) {}
 
   enqueue(result: WalletResult): void {
-    if (!this.results.has(result.id)) this.results.set(result.id, result);
+    if (this.results.has(result.id)) return;
+    this.results.set(result.id, result);
+    if (this.cancelled.has(result.id)) this.lateResults++;
   }
 
   /**
@@ -16,12 +20,13 @@ export class WalletResultDelivery {
    * They are retried on every `deliverCancelled` call until acknowledged, refused (4xx), or `maxAgeMs` old.
    */
   markCancelled(id: string, now = Date.now()): void {
-    if (!this.cancelled.has(id)) this.cancelled.set(id, now);
+    if (this.cancelled.has(id)) return;
+    this.cancelled.set(id, now);
+    if (this.results.has(id)) this.lateResults++;
   }
 
   get hasCancelledResults(): boolean {
-    for (const id of this.results.keys()) if (this.cancelled.has(id)) return true;
-    return false;
+    return this.lateResults > 0;
   }
 
   async deliver(activeId: string | null): Promise<void> {
@@ -31,7 +36,7 @@ export class WalletResultDelivery {
     this.delivering.add(activeId);
     try {
       await this.send(result);
-      this.results.delete(activeId);
+      this.removeResult(activeId);
     } catch (error) {
       // The server refused it (for example, the request expired); retrying cannot help.
       if (this.cancelled.has(activeId) && isRefusal(error)) this.forget(activeId);
@@ -57,8 +62,12 @@ export class WalletResultDelivery {
   }
 
   private forget(id: string): void {
+    this.removeResult(id);
     this.cancelled.delete(id);
-    this.results.delete(id);
+  }
+
+  private removeResult(id: string): void {
+    if (this.results.delete(id) && this.cancelled.has(id)) this.lateResults--;
   }
 }
 

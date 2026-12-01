@@ -11,11 +11,11 @@ describe('JobRunner', () => {
     const runner = new JobRunner();
     let finish!: () => void;
     const job = runner.start('stake', () => new Promise<void>(resolve => { finish = resolve; }), '0xAbC');
-    expect(runner.running('0xabc')?.id).toBe(job.id);
-    expect(runner.running('0xdef')).toBeUndefined();
+    expect(runner.runningFor('0xabc')?.id).toBe(job.id);
+    expect(runner.runningFor('0xdef')).toBeUndefined();
     finish();
     await vi.waitFor(() => expect(runner.busy).toBe(false));
-    expect(runner.running('0xabc')).toBeUndefined();
+    expect(runner.runningFor('0xabc')).toBeUndefined();
   });
 
   it('records refresh failures without invoking the callback twice or losing the result', async () => {

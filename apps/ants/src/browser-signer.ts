@@ -134,7 +134,8 @@ export class BrowserSigning {
       return;
     }
     const now = Date.now();
-    for (const [key, entry] of this.abandoned) if (now - entry.at > APPROVAL_WINDOW_MS) this.abandoned.delete(key);
+    // Kept as long as the dashboard watches the cancelled job for a late transaction.
+    for (const [key, entry] of this.abandoned) if (now - entry.at > CONFIRMATION_WINDOW_MS) this.abandoned.delete(key);
     if (onLate) this.abandoned.set(id, { request: pending.request, provider: pending.provider, nonceFloor: pending.nonceFloor, onLate, at: now });
     this.drop(pending, 'You cancelled this wallet request, but your wallet may still send it. Reject it there if it is still open. Activity shows a transaction it sent only if this dashboard hears back from the wallet, so check your wallet history before retrying.');
   }

@@ -66,7 +66,7 @@ export class JobRunner {
   }
 
   /** The running job, if it belongs to `owner` (case-insensitive address match). */
-  running(owner: string): JobView | undefined {
+  runningFor(owner: string): JobView | undefined {
     const job = this.active ? this.jobs.get(this.active) : undefined;
     return job?.status === 'running' && job.owner?.toLowerCase() === owner.toLowerCase() ? job : undefined;
   }

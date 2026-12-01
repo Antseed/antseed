@@ -396,7 +396,7 @@ it.each([true, false])('correlates a wallet request only with its running owner 
   const address = Wallet.createRandom().address;
   const transaction = { id: 'request-1', from: address, to: address, data: '0x', value: '0', chainId: 31337 };
   vi.spyOn(BrowserSigning.prototype, 'request', 'get').mockReturnValue(transaction);
-  const running = vi.spyOn(JobRunner.prototype, 'running').mockReturnValue(active ? { id: 'job-1', kind: 'move', owner: address, status: 'running', steps: [], startedAt: Date.now() } : undefined);
+  const running = vi.spyOn(JobRunner.prototype, 'runningFor').mockReturnValue(active ? { id: 'job-1', kind: 'move', owner: address, status: 'running', steps: [], startedAt: Date.now() } : undefined);
   const server = await createAntsServer({ port: 0, dataDir, address, chain: { chainId: 'base-local', evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [] } });
   servers.push(server);
   const response = await server.app.inject({ method: 'GET', url: '/api/wallet/request', headers: { authorization: `Bearer ${server.token}` } });

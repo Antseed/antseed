@@ -211,7 +211,7 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
     /** The running job the pending wallet request belongs to; the notice and a late confirmation use the same one. */
     const walletJob = () => {
       const transaction = browserSigning.request;
-      return transaction ? jobs.running(selectedAddress ?? transaction.from) : undefined;
+      return transaction ? jobs.runningFor(selectedAddress ?? transaction.from) : undefined;
     };
     app.post<{ Body: { address?: string; chainId?: number; refresh?: boolean; disconnect?: boolean } }>('/api/wallet', async (request, reply) => {
       const body = request.body ?? {};

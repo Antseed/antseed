@@ -54,6 +54,12 @@ const PHASES = {
 } as const;
 type Phase = keyof typeof PHASES;
 const phaseOf = (transaction: BrowserTransaction): Phase => transaction.submittedHash ? 'submitted' : transaction.approvalStarted ? 'confirming' : 'awaiting';
+/** Unreported late hashes retry every 3 s and an active job or request polls every second; idle tabs check every 30 s for actions from another tab. */
+function pollDelay(lateResults: boolean, active: boolean): number {
+  if (lateResults) return 3000;
+  if (active) return 1000;
+  return 30_000;
+}
 
 /** Sync wallet identity before enabling jobs. Every transaction has an explicit wallet approval. */
 export function WalletControls({ config }: { config: DashboardConfig }) {
@@ -141,8 +147,7 @@ export function WalletControls({ config }: { config: DashboardConfig }) {
       }
       catch { /* Normal API surfaces handle server errors. */ }
       finally {
-        // Keep slow idle discovery for actions from another tab; active jobs and unreported late hashes poll promptly.
-        if (!stopped) timer = setTimeout(() => void poll(), delivery.current.hasCancelledResults ? 3000 : running || pending !== null ? 1000 : 30_000);
+        if (!stopped) timer = setTimeout(() => void poll(), pollDelay(delivery.current.hasCancelledResults, running || pending !== null));
       }
     };
     void poll();
