@@ -848,7 +848,7 @@ function isDispatchAnswer(result: Extract<PeerDispatchResult, { done: true }>, s
 /**
  * A dispatch answer the client also got whole (`clientAnswer`). It says
  * nothing of whether Node finished writing the reply (see
- * `_recordAnswerOnDelivery`).
+ * `_recordConversationRoute`).
  */
 function isCompleteDispatchAnswer(result: Extract<PeerDispatchResult, { done: true }>, statusCode: number): boolean {
   return isDispatchAnswer(result, statusCode) && !result.clientAnswer
@@ -4936,21 +4936,40 @@ export class BuyerProxy {
 
   /**
    * How a streamed completion the client got fell short of a whole answer:
-   * nothing in it, or no end signal. `body` is null when it was too long to read.
+   * nothing in it, or no end signal. `client` is what the client got (`body`
+   * null when it was too long to read). `upstream` is the seller's own stream
+   * when an adapter rewrote it: the adapter ends a stream the seller left
+   * unfinished, so the seller's own end signal is required too.
    */
   private _clientStreamAnswer(
     statusCode: number,
     path: string,
-    { contentType, body }: { contentType: string; body: Uint8Array | null },
+    client: { contentType: string; body: Uint8Array | null },
+    upstream: { contentType: string; body: Uint8Array } | null,
   ): { clientAnswer?: 'empty' | 'unfinished' } {
-    if (statusCode >= 300 || body === null || !isCompletionRequestPath(path)) return {}
-    const state = streamAnswerState(contentType, body)
+    if (statusCode >= 300 || client.body === null || !isCompletionRequestPath(path)) return {}
+    const state = streamAnswerState(client.contentType, client.body)
     if (state === 'empty' || state === 'no_events') return { clientAnswer: 'empty' }
-    return state === 'unfinished' ? { clientAnswer: 'unfinished' } : {}
+    if (state === 'unfinished' || (upstream && streamAnswerState(upstream.contentType, upstream.body) === 'unfinished')) {
+      return { clientAnswer: 'unfinished' }
+    }
+    return {}
   }
 
-  /** Makes `route` the chat's last answer once Node has finished writing the reply: one cut off on its way is not an answer. */
-  private _recordAnswerOnDelivery(res: ServerResponse, conversationId: string, route: string): void {
+  /**
+   * Records the chat's route, and makes it the chat's last answer when the
+   * dispatch was a complete answer, once Node has finished writing the reply:
+   * one cut off on its way is not an answer.
+   */
+  private _recordConversationRoute(
+    res: ServerResponse,
+    conversationId: string,
+    route: string,
+    pinAtRouting: string | null,
+    result: Extract<PeerDispatchResult, { done: true }>,
+  ): void {
+    this._conversations.recordRoutedModel(conversationId, route, pinAtRouting)
+    if (!isCompleteDispatchAnswer(result, res.statusCode)) return
     if (res.writableFinished) this._conversations.recordAnswer(conversationId, route)
     else res.once('finish', () => this._conversations.recordAnswer(conversationId, route))
   }
@@ -5340,9 +5359,7 @@ export class BuyerProxy {
             // Only a seller that answered becomes the chat's route: an error
             // must not pin later turns to it.
             if (trackedConversationId && answered) {
-              const route = `${selected.peer.peerId}@${selected.serviceId}`
-              this._conversations.recordRoutedModel(trackedConversationId, route, conversationPinAtRouting)
-              if (isCompleteDispatchAnswer(result, res.statusCode)) this._recordAnswerOnDelivery(res, trackedConversationId, route)
+              this._recordConversationRoute(res, trackedConversationId, `${selected.peer.peerId}@${selected.serviceId}`, conversationPinAtRouting, result)
             }
             return result
           }
@@ -5608,11 +5625,9 @@ export class BuyerProxy {
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     if (trace && result.done && result.interrupted) trace.interrupted = result.interrupted
     if (result.done && trackedConversationId && pinnedServiceId) {
-      const route = `${selectedPeer.peerId}@${pinnedServiceId}`
-      this._conversations.recordRoutedModel(trackedConversationId, route, conversationPinAtRouting)
       // A cancelled, broken, empty or failed answer still leaves the chat on its
       // pinned seller, but only a whole answer makes it the one that answered last.
-      if (isCompleteDispatchAnswer(result, res.statusCode)) this._recordAnswerOnDelivery(res, trackedConversationId, route)
+      this._recordConversationRoute(res, trackedConversationId, `${selectedPeer.peerId}@${pinnedServiceId}`, conversationPinAtRouting, result)
     }
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it.
@@ -5993,14 +6008,16 @@ export class BuyerProxy {
         // only when the adapter rewrites the stream (otherwise it is the seller's
         // own stream), and only up to the size the check reads.
         let clientContentType = 'text/event-stream'
-        const clientStream: Buffer[] = []
+        // Null once a stream outgrows what the check reads, so its start is not kept for nothing.
+        let clientStream: Buffer[] | null = streamResponseAdapter ? [] : null
         let clientStreamBytes = 0
         const writeToClient = (bytes: Uint8Array): void => {
           const chunk = Buffer.from(bytes)
           res.write(chunk)
-          if (!streamResponseAdapter || clientStreamBytes > MAX_INSPECTED_ANSWER_BYTES) return
+          if (clientStream === null) return
           clientStreamBytes += chunk.length
-          if (clientStreamBytes <= MAX_INSPECTED_ANSWER_BYTES) clientStream.push(chunk)
+          if (clientStreamBytes > MAX_INSPECTED_ANSWER_BYTES) clientStream = null
+          else clientStream.push(chunk)
         }
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
@@ -6084,7 +6101,9 @@ export class BuyerProxy {
         }
 
         const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
-        // Inspect the upstream frames, using the same SSE fallback as the client-facing headers.
+        // The finish reason (telemetry only) reads the seller's frames with the
+        // same SSE fallback as the client-facing headers; the seller-health
+        // checks below read the seller's own header, as they always have.
         const inspectionContentType = streamed ? streamContentType(response.headers['content-type']) : response.headers['content-type']
         // A stream's first frame (Anthropic's message_start) can carry the
         // input and cache counts, so a stream is read whole.
@@ -6134,9 +6153,9 @@ export class BuyerProxy {
           // The seller's provider failed after the stream started: the wire
           // ends normally, but the answer never completed.
           const streamFailed = responseForClient.statusCode < 300
-            && hasStreamError(inspectionContentType, fullBody)
+            && hasStreamError(response.headers['content-type'], fullBody)
           const streamedEmpty = !streamFailed && responseForClient.statusCode < 300
-            && isEmptyAnswer(inspectionContentType, fullBody)
+            && isEmptyAnswer(response.headers['content-type'], fullBody)
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
           if (streamedEmpty && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
@@ -6152,11 +6171,17 @@ export class BuyerProxy {
             res.end()
           }
           if (streamFailed) return { done: true, interrupted: 'seller' }
-          return { done: true, emptyAnswer: streamedEmpty, ...this._clientStreamAnswer(responseForClient.statusCode, requestForPeer.path, {
-            contentType: clientContentType,
-            // Too long to read: an answer, as the check counts any stream it does not read.
-            body: !streamResponseAdapter ? fullBody : clientStreamBytes > MAX_INSPECTED_ANSWER_BYTES ? null : Buffer.concat(clientStream),
-          }) }
+          return {
+            done: true,
+            emptyAnswer: streamedEmpty,
+            ...this._clientStreamAnswer(
+              responseForClient.statusCode,
+              requestForPeer.path,
+              // Too long to read (null): an answer, as the check counts any stream it does not read.
+              { contentType: clientContentType, body: !streamResponseAdapter ? fullBody : clientStream && Buffer.concat(clientStream, clientStreamBytes) },
+              streamResponseAdapter ? { contentType: streamContentType(response.headers['content-type']), body: fullBody } : null,
+            ),
+          }
         }
 
         // Non-streamed response — check if retryable

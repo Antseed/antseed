@@ -100,6 +100,12 @@ test('what a client got from a stream: a whole answer, an empty one, no events, 
   const output = { type: 'response.output_text.delta', delta: 'hi' }
   assert.equal(streamAnswerState(SSE_TYPE, sse(output, { type: 'response.completed', response: { status: 'completed', output: [] } })), 'answered')
   assert.equal(streamAnswerState(SSE_TYPE, sse(output)), 'unfinished')
+  // Whole events: data fields join, and an event with no blank line after it never arrived.
+  const multiline = Buffer.from(`data: {"choices":[{"delta":{"content":\ndata: "hi"}}]}\n\n` + 'data: [DONE]\n\n')
+  assert.equal(streamAnswerState(SSE_TYPE, multiline), 'answered')
+  const cutBeforeTheBlankLine = Buffer.from(`data: ${JSON.stringify(chat({ content: 'hi' }))}\n\ndata: ${JSON.stringify(chat({}, 'stop'))}\n`)
+  assert.equal(streamAnswerState(SSE_TYPE, cutBeforeTheBlankLine), 'unfinished')
+  assert.equal(streamAnswerState(SSE_TYPE, sse({ type: 'message_stop' })), 'empty', 'an Anthropic stream that only ends')
   // What it does not read counts as an answer: another format, a body too long, a cut at the output cap.
   assert.equal(streamAnswerState(SSE_TYPE, sse({ unknown: 'shape' })), 'answered')
   assert.equal(streamAnswerState(JSON_TYPE, json({ choices: [{ message: { content: '' } }] })), 'answered')

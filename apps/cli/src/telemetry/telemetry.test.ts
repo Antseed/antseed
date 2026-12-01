@@ -548,12 +548,7 @@ test('a pinned stream with no text and no content type is an empty answer, not t
   const empty = 'data: ' + JSON.stringify({ choices: [{ delta: { content: '' } }] }) + '\n\n'
     + 'data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n'
   // The upstream leaves out its content type; the buyer serves the stream as SSE.
-  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, sent: { requestId: string }, callbacks: RequestStreamCallbacks) => {
-    const start = { requestId: sent.requestId, statusCode: 200, headers: {}, body: new Uint8Array() }
-    callbacks.onResponseStart!(start, { streaming: true })
-    await callbacks.onResponseChunk!({ requestId: sent.requestId, data: Buffer.from(empty), done: true })
-    return { ...start, body: Buffer.from(empty) }
-  }
+  streamingSeller(proxy, empty, {})
   const session = { 'x-claude-code-session-id': '6d1f9b47-3a20-4c8e-b7d5-2e9a0c4f8b13' }
   const turn = pinnedTurns(proxy, session)
   await turn(A, 'first')
@@ -587,20 +582,31 @@ test('a traced request that ends after telemetry was turned off and on again is 
 })
 
 /** A seller that streams `body` as its whole answer, with `headers`. */
-function streamingSeller(proxy: BuyerProxy, body: string, headers: Record<string, string> = { 'content-type': 'text/event-stream' }): void {
+/** A seller that streams `chunks` (one string: a single chunk) as its whole answer, with `headers`. */
+function streamingSeller(proxy: BuyerProxy, chunks: string | string[], headers: Record<string, string> = { 'content-type': 'text/event-stream' }): void {
+  const parts = typeof chunks === 'string' ? [chunks] : chunks
   ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, sent: { requestId: string }, callbacks: RequestStreamCallbacks) => {
     const start = { requestId: sent.requestId, statusCode: 200, headers, body: new Uint8Array() }
     callbacks.onResponseStart!(start, { streaming: true })
-    await callbacks.onResponseChunk!({ requestId: sent.requestId, data: Buffer.from(body), done: true })
-    return { ...start, body: Buffer.from(body) }
+    for (const [index, part] of parts.entries()) {
+      await callbacks.onResponseChunk!({ requestId: sent.requestId, data: Buffer.from(part), done: index === parts.length - 1 })
+    }
+    return { ...start, body: Buffer.from(parts.join('')) }
   }
 }
 
-/** Seller A answers, pinned seller B streams `stream` (on `path`), then A answers again: B's turn and the next. */
-async function streamedTurnBetweenAnswers(t: TestContext, stream: string, path = '/v1/chat/completions') {
+/**
+ * Seller A answers, pinned seller B streams `stream` (on `path`; `bProtocol`: the protocol B
+ * speaks, for a stream the adapter rewrites), then A answers again: B's turn and the next.
+ */
+async function streamedTurnBetweenAnswers(t: TestContext, stream: string | string[], { path = '/v1/chat/completions', bProtocol }: { path?: string; bProtocol?: string } = {}) {
   const A = 'a'.repeat(40)
   const B = 'b'.repeat(40)
   const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, { [A]: 200, [B]: 200 })
+  if (bProtocol) {
+    const seller = ((await (proxy as any)._getPeers()) as PeerInfo[]).find((peer) => peer.peerId === B)!
+    seller.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [bProtocol] } } } as never
+  }
   streamingSeller(proxy, stream)
   const session = { 'x-claude-code-session-id': '2e7c9a14-5b38-4f60-9d21-c4a8b0e6f357' }
   const turn = pinnedTurns(proxy, session)
@@ -634,10 +640,40 @@ test('a stream that stops after some text, with no end signal, is no answer', as
 test('a refusal the protocol adapter leaves out is no answer for the client that asked', async (t) => {
   // An Anthropic client, an OpenAI chat seller: the adapter carries text, not a refusal delta.
   const refusal = chatEvent({ refusal: 'I cannot help with that.' }) + chatEvent({}, 'stop') + 'data: [DONE]\n\n'
-  const { streamedTurn, next, bAttempt } = await streamedTurnBetweenAnswers(t, refusal, '/v1/messages')
+  const { streamedTurn, next, bAttempt } = await streamedTurnBetweenAnswers(t, refusal, { path: '/v1/messages' })
   assert.equal(bAttempt['empty_answer'], true)
   assert.equal(streamedTurn['seller_choice'], 'no_answer')
   assert.equal(next['seller_choice'], 'kept_previous')
+})
+
+test('an end the adapter writes for a stream its seller never ended does not make it a whole answer', async (t) => {
+  // A chat client, an Anthropic seller that sends text and then closes without message_stop:
+  // the transport's last, empty chunk makes the adapter end the client's stream as if it had.
+  const event = (data: object) => `event: ${(data as { type: string }).type}\ndata: ${JSON.stringify(data)}\n\n`
+  const partial = event({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'gpt-5', content: [], usage: { input_tokens: 5, output_tokens: 0 } } })
+    + event({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+    + event({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'The first half of' } })
+  const { streamedTurn, next } = await streamedTurnBetweenAnswers(t, [partial, ''], { bProtocol: 'anthropic-messages' })
+  assert.equal(streamedTurn['seller_choice'], 'no_answer')
+  assert.equal(next['seller_choice'], 'kept_previous')
+})
+
+test('a stream without a content type changes neither the seller health nor the chat route of an automatically chosen seller', async (t) => {
+  const { proxy, telemetry } = await proxyWithTelemetry(t, {}, 200)
+  const empty = chatEvent({ content: '' }) + chatEvent({}, 'stop') + 'data: [DONE]\n\n'
+  streamingSeller(proxy, empty, {})
+  const health: string[] = []
+  ;(proxy as any)._recordSellerFailure = (peerId: string) => { health.push(`failure ${peerId}`) }
+  ;(proxy as any)._recordSellerSuccess = (peerId: string) => { health.push(`success ${peerId}`) }
+  const session = '5c0e8a3f-1d72-4b96-a4e8-9f3b2d7c6e10'
+  await send(proxy, request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] }, { 'x-claude-code-session-id': session }), new FakeResponse('flushed'))
+  await telemetry.close()
+  // As before this change: the seller's own header says nothing, so routing reads no empty answer.
+  assert.deepEqual(health, [`success ${SECRET_PEER}`])
+  const store = (proxy as any)._conversations
+  assert.equal(store.get(`claude-code:${session}`)?.pinnedModel, `${SECRET_PEER}@gpt-5`)
+  // The client got the stream as SSE, with nothing in it: no answer for attribution.
+  assert.equal(store.lastAnsweredBy(`claude-code:${session}`), null)
 })
 
 test('a whole streamed answer is the one before the next turn', async (t) => {
