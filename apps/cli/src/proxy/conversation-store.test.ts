@@ -19,7 +19,7 @@ test('conversation router settings are kept per chat, clone inputs and clear bac
   assert.equal(store.get(first.id)?.peerSource, 'auto')
   assert.equal(store.get(second.id)?.routingSelection, null)
   store.touch({ tool: 'vpr', sessionKey: 'first', lastModel: 'actual-model' })
-  store.recordRoutedModel(first.id, 'a'.repeat(40) + '@actual-model')
+  store.recordRoutedModel(first.id, 'a'.repeat(40) + '@actual-model', { answered: true })
   assert.equal(store.get(first.id)?.routingSelection?.service.serviceId, 'alpha-route')
   store.setRoutingSelection(first.id, null)
   assert.equal(store.get(first.id)?.routingSelection, null)
@@ -203,7 +203,7 @@ test('a route change made while a request is in flight survives that request com
   // User switches the chat's model mid-flight.
   store.setPinnedModel(id, 'claude-sonnet', 'auto')
   // The old request then completes on the old route.
-  const recorded = store.recordRoutedModel(id, oldRoute, pinAtRouting)
+  const recorded = store.recordRoutedModel(id, oldRoute, { pinAtRouting, answered: true })
 
   assert.equal(recorded?.pinnedModel, 'claude-sonnet')
   assert.equal(recorded?.peerSource, 'auto')
@@ -211,7 +211,7 @@ test('a route change made while a request is in flight survives that request com
 
   // A request routed after the switch records its actual peer normally.
   const nextRoute = 'b'.repeat(40) + '@claude-sonnet'
-  const next = store.recordRoutedModel(id, nextRoute, store.get(id)?.pinnedModel ?? null)
+  const next = store.recordRoutedModel(id, nextRoute, { pinAtRouting: store.get(id)?.pinnedModel ?? null, answered: true })
   assert.equal(next?.pinnedModel, nextRoute)
   assert.equal(next?.lastModel, nextRoute)
 })
@@ -231,13 +231,13 @@ test('only a recorded answer makes a route the one that answered last, and a rem
   const { id } = store.touch({ tool: 'codex', sessionKey: 's1' })
   const answered = 'a'.repeat(40) + '@gpt-5'
   const unanswered = 'b'.repeat(40) + '@gpt-5'
-  store.recordRoutedModel(id, answered)
+  store.recordRoutedModel(id, answered, { answered: false })
   assert.equal(store.lastAnsweredBy(id), null, 'a routed model is not an answer')
-  store.recordAnswer(id, answered)
-  store.recordRoutedModel(id, unanswered)
+  store.recordRoutedModel(id, answered, { answered: true })
+  store.recordRoutedModel(id, unanswered, { answered: false })
   assert.equal(store.get(id)?.lastModel, unanswered)
   assert.equal(store.lastAnsweredBy(id), answered)
-  store.recordAnswer('codex:unknown', answered)
+  store.recordRoutedModel('codex:unknown', answered, { answered: true })
   assert.equal(store.lastAnsweredBy('codex:unknown'), null)
   store.remove(id)
   store.touch({ tool: 'codex', sessionKey: 's1' })

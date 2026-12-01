@@ -204,8 +204,14 @@ export class ConversationStore {
   }
 
   /** `pinAtRouting`: the chat's pin when the request was routed. If it has
-      changed since (switched mid-flight), the newer pin is kept. */
-  recordRoutedModel(id: string, routedModel: string, pinAtRouting?: string | null): StoredConversation | null {
+      changed since (switched mid-flight), the newer pin is kept. `answered`:
+      the client got a whole answer, so the route becomes the one that answered
+      last (`lastAnsweredBy`). */
+  recordRoutedModel(
+    id: string,
+    routedModel: string,
+    { pinAtRouting, answered }: { pinAtRouting?: string | null; answered: boolean },
+  ): StoredConversation | null {
     const existing = this._byId.get(id)
     if (!existing) return null
     const record = {
@@ -218,12 +224,8 @@ export class ConversationStore {
       lastActiveAt: Date.now(),
     }
     this._byId.set(id, record)
+    if (answered) this._answeredBy.set(id, routedModel)
     return record
-  }
-
-  /** Remembers the route that gave the chat a whole answer. No-ops for unknown ids. */
-  recordAnswer(id: string, route: string): void {
-    if (this._byId.has(id)) this._answeredBy.set(id, route)
   }
 
   /** The route that last answered the chat while this buyer ran, or null. */

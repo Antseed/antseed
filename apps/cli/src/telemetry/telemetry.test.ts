@@ -200,13 +200,17 @@ function request(body: object, headers: Record<string, string> = {}): Readable {
 
 const OK_BODY = { choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }
 
-/** `sellers`: each seller's peer id and the status it answers with, in place of the one seller answering `status`. */
-async function proxyWithTelemetry(t: TestContext, env: NodeJS.ProcessEnv, status: number, okBody: object = OK_BODY, sellers?: Record<string, number>) {
+/**
+ * `answers`: what the one seller answers with, or each seller's peer id and what it answers with.
+ * A status comes with `okBody` (an error from 400 up); a body comes with status 200.
+ */
+async function proxyWithTelemetry(t: TestContext, env: NodeJS.ProcessEnv, answers: number | Record<string, number | object>, okBody: object = OK_BODY) {
   const dir = await tempDir(t)
   const { events, sender } = capture()
   const configPath = await optedInConfig(dir)
   const telemetry = new BuyerTelemetry({ configPath, getDistinctId: () => WALLET, env: { ...CONFIGURED, ...env }, sender })
-  const peers = sellers ? Object.keys(sellers).map((peerId) => makePeer(peerId)) : [makePeer()]
+  const bySeller = typeof answers === 'number' ? { [SECRET_PEER]: answers } : answers
+  const peers = Object.keys(bySeller).map((peerId) => makePeer(peerId))
   const forwarded: Record<string, string>[] = []
   const proxy = new BuyerProxy({
     adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
@@ -217,8 +221,10 @@ async function proxyWithTelemetry(t: TestContext, env: NodeJS.ProcessEnv, status
       router: { allowsPeerForPolicy: () => true, onResult: () => {} },
       sendRequest: async (peer: PeerInfo, req: { requestId: string; headers: Record<string, string> }) => {
         forwarded.push(req.headers)
-        const statusCode = sellers?.[peer.peerId] ?? status
-        return { requestId: req.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(statusCode < 400 ? okBody : { error: { message: 'upstream failed' } })) }
+        const answer = bySeller[peer.peerId]!
+        const statusCode = typeof answer === 'number' ? answer : 200
+        const body = typeof answer === 'number' ? (statusCode < 400 ? okBody : { error: { message: 'upstream failed' } }) : answer
+        return { requestId: req.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(body)) }
       },
     } as never,
   })
@@ -346,19 +352,23 @@ test('token counts: exact, and only as the seller reported them', () => {
 
 test('conversation memory: counts turns, remembers the seller of a resumed conversation without inventing a turn count, stays bounded', () => {
   const memory = new ConversationMemory(3)
-  const fresh = () => ({ earlierTurns: false, lastSeller: null })
-  const withHistory = () => ({ earlierTurns: true, lastSeller: null })
+  const fresh = { earlierTurns: () => false, lastSeller: null }
+  const withHistory = { earlierTurns: () => true, lastSeller: null }
   assert.deepEqual(memory.nextTurn('a', fresh), { turn: 1, previousSeller: null })
   memory.answered('a', 'seller-1')
   assert.deepEqual(memory.nextTurn('a', withHistory), { turn: 2, previousSeller: 'seller-1' }, 'a conversation with an entry keeps counting')
   assert.deepEqual(memory.nextTurn('old', withHistory), { turn: null, previousSeller: null }, 'first seen with history: neither turn nor seller known')
   memory.answered('old', 'seller-2')
   assert.deepEqual(memory.nextTurn('old', withHistory), { turn: null, previousSeller: 'seller-2' })
-  assert.deepEqual(memory.nextTurn('unseen', () => ({ earlierTurns: false, lastSeller: 'seller-3' })), { turn: null, previousSeller: 'seller-3' }, 'answered while telemetry was off')
+  assert.deepEqual(memory.nextTurn('unseen', { earlierTurns: () => false, lastSeller: 'seller-3' }), { turn: null, previousSeller: 'seller-3' }, 'answered while telemetry was off')
   memory.nextTurn('c', fresh)
   assert.deepEqual(memory.nextTurn('a', fresh), { turn: 1, previousSeller: null }, 'the least recent conversation was dropped')
-  // What came before is asked only for a conversation with no entry.
-  assert.deepEqual(memory.nextTurn('a', () => { throw new Error('asked for a known conversation') }), { turn: 2, previousSeller: null })
+  // The request's history is read only for a conversation with no entry.
+  const notRead = { earlierTurns: () => { throw new Error('read for a known conversation') }, lastSeller: null }
+  assert.deepEqual(memory.nextTurn('a', notRead), { turn: 2, previousSeller: null })
+  // The buyer's record of the last answer wins over the last one counted here.
+  memory.answered('a', 'seller-1')
+  assert.deepEqual(memory.nextTurn('a', { ...notRead, lastSeller: 'seller-4' }), { turn: 3, previousSeller: 'seller-4' })
 })
 
 test('a conversation first seen with history keeps an unknown turn count but remembers its answering seller', async (t) => {
@@ -394,7 +404,7 @@ test('a chat answered while telemetry was off keeps its seller as the one before
 test('after telemetry was off for a while, a chat starts over from the seller that answered meanwhile', async (t) => {
   const A = 'a'.repeat(40)
   const B = 'b'.repeat(40)
-  const { proxy, telemetry, events, configPath } = await proxyWithTelemetry(t, {}, 200, OK_BODY, { [A]: 200, [B]: 200 })
+  const { proxy, telemetry, events, configPath } = await proxyWithTelemetry(t, {}, { [A]: 200, [B]: 200 })
   const session = { 'x-claude-code-session-id': '7d3e9b20-1f64-4a8c-b5e7-3c0a9f2d6e18' }
   const turn = (seller: string, content: string) => send(proxy, request({ model: 'gpt-5', messages: [{ role: 'user', content }] }, { ...session, 'x-antseed-pin-peer': seller }))
   await turn(A, 'first')
@@ -415,7 +425,7 @@ test('a pinned seller that answered with an error is not the one that answered b
   const A = 'a'.repeat(40)
   const B = 'b'.repeat(40)
   // A pinned request is never sent to another seller, so the client gets B's 400.
-  const { proxy, telemetry, events, configPath } = await proxyWithTelemetry(t, {}, 200, OK_BODY, { [A]: 200, [B]: 400 })
+  const { proxy, telemetry, events, configPath } = await proxyWithTelemetry(t, {}, { [A]: 200, [B]: 400 })
   const session = { 'x-claude-code-session-id': '5a2f8c61-9e03-4b7d-a1c4-8e6b0d3f2a97' }
   const turn = (seller: string, content: string) => send(proxy, request({ model: 'gpt-5', messages: [{ role: 'user', content }] }, { ...session, 'x-antseed-pin-peer': seller }))
   await setConsent(telemetry, configPath, false)
@@ -427,6 +437,55 @@ test('a pinned seller that answered with an error is not the one that answered b
   const [third] = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
   assert.equal(third!['seller_id'], A)
   assert.equal(third!['seller_choice'], 'kept_previous')
+})
+
+test('a pinned seller that answered with no text is not the one that answered before', async (t) => {
+  const A = 'a'.repeat(40)
+  const B = 'b'.repeat(40)
+  const empty = { choices: [{ message: { content: '' }, finish_reason: 'stop' }] }
+  // A pinned request is never sent to another seller, so the client gets B's empty answer.
+  const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, { [A]: 200, [B]: empty })
+  const session = { 'x-claude-code-session-id': '3b9e6f12-8c47-4d05-a2e1-7f4c0b8d9a63' }
+  const turn = (seller: string, content: string) => send(proxy, request({ model: 'gpt-5', messages: [{ role: 'user', content }] }, { ...session, 'x-antseed-pin-peer': seller }))
+  await turn(A, 'first')
+  await turn(B, 'second')
+  await turn(A, 'third')
+  await telemetry.close()
+  const [, second, third] = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
+  assert.equal(second!['seller_id'], B)
+  assert.equal(third!['seller_id'], A)
+  assert.equal(third!['seller_choice'], 'kept_previous')
+})
+
+test('an answer that finishes after telemetry is turned on still becomes the one before', async (t) => {
+  const A = 'a'.repeat(40)
+  const B = 'b'.repeat(40)
+  const C = 'c'.repeat(40)
+  const { proxy, telemetry, events, configPath } = await proxyWithTelemetry(t, {}, { [A]: 200, [B]: 200, [C]: 400 })
+  // B's answer is held until the test lets it go.
+  let releaseB!: () => void
+  const bHeld = new Promise<void>((resolve) => { releaseB = resolve })
+  const node = (proxy as any)._node
+  const sendRequest = node.sendRequest
+  node.sendRequest = async (peer: PeerInfo, ...rest: unknown[]) => {
+    if (peer.peerId === B) await bHeld
+    return sendRequest(peer, ...rest)
+  }
+  const session = { 'x-claude-code-session-id': '8f0a4d27-6b13-4e9c-b358-1d7e2c5a0f94' }
+  const turn = (seller: string, content: string) => send(proxy, request({ model: 'gpt-5', messages: [{ role: 'user', content }] }, { ...session, 'x-antseed-pin-peer': seller }))
+  await setConsent(telemetry, configPath, false)
+  await turn(A, 'first')
+  const slow = turn(B, 'second')
+  await setConsent(telemetry, configPath, true)
+  // The first traced turn fails while B is still answering.
+  await turn(C, 'third')
+  releaseB()
+  await slow
+  await turn(B, 'fourth')
+  await telemetry.close()
+  const fourth = events.filter((event) => event.event === 'buyer_request_finished').at(-1)!.properties
+  assert.equal(fourth['seller_id'], B)
+  assert.equal(fourth['seller_choice'], 'kept_previous')
 })
 
 test('a first turn with a prefilled answer is still a first turn', async (t) => {

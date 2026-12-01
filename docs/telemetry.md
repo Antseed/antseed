@@ -268,7 +268,8 @@ Every event, from every product, includes this envelope:
     yet, the turn is `unknown` if the request carries earlier turns (an
     assistant message or tool call followed by more, or a
     `previous_response_id`) or the buyer remembers a seller that answered the
-    conversation while telemetry was off; otherwise counting starts at `1`. An
+    conversation, whether or not that answer was counted (telemetry may have
+    been off, or dropped the count since); otherwise counting starts at `1`. An
     `unknown` turn stays `unknown` while telemetry keeps that count. A buyer
     that restarts remembers no seller, so a client that sends only its latest
     prompt counts from `1` again. Omitted without a conversation.
@@ -340,9 +341,10 @@ Every event, from every product, includes this envelope:
 The buyer remembers each conversation's turn count and last seller in memory
 only (at most 5,000 conversations, the least recent dropped first), so the
 counts start over when the buyer restarts, and when telemetry is turned off or
-on: turns it did not see are never counted. Only a seller whose answer reached
-the client counts as the one that answered, not one whose request failed or
-was cut off.
+on: turns it did not see are never counted. The seller a turn is compared with
+is the one whose whole answer the buyer last passed on in that conversation,
+whether or not telemetry was on then; an answer that failed, was empty or was
+cut off does not count.
 
 A gateway's buyer sends the same events, never with a key, member, workspace
 or end-user id, name or label.
