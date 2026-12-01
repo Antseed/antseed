@@ -473,33 +473,35 @@ export interface TurnsBefore {
  * sent or written to disk, and a restart starts it over.
  */
 export class ConversationMemory {
-  /** `turns` is null when the first request seen here already carried earlier turns. */
+  /** `turns` is null when the conversation had earlier turns before its entry here (see `nextTurn`). */
   private readonly _entries = new Map<string, { turns: number | null; seller: string | null }>()
 
   constructor(private readonly _max = 5_000) {}
 
   /**
    * Counts a new turn and returns the seller that answered the last one.
-   * `before` is what the request and the buyer know of a conversation with no
-   * entry here: whether the request carries earlier turns, and the seller that
-   * last answered it while telemetry was off. Either one makes its turn number
-   * unknown, for as long as the entry lasts.
+   * For a conversation with no entry here, `before` says what the request and
+   * the buyer know of it: the turn number is unknown when the request carries
+   * earlier turns or the buyer remembers a seller that answered it, and counting
+   * starts at 1 otherwise. An unknown turn number stays unknown while the entry
+   * lasts. `before` is only called for a conversation with no entry.
    */
-  nextTurn(key: string, before: TurnsBefore): { turn: number | null; previousSeller: string | null } {
+  nextTurn(key: string, before: () => TurnsBefore): { turn: number | null; previousSeller: string | null } {
     let entry = this._entries.get(key)
     if (entry) {
       this._entries.delete(key)
       if (entry.turns !== null) entry.turns += 1
     } else {
       if (this._entries.size >= this._max) this._entries.delete(this._entries.keys().next().value!)
-      entry = { turns: before.earlierTurns || before.lastSeller ? null : 1, seller: before.lastSeller }
+      const { earlierTurns, lastSeller } = before()
+      entry = { turns: earlierTurns || lastSeller ? null : 1, seller: lastSeller }
     }
     this._entries.set(key, entry)
     return { turn: entry.turns, previousSeller: entry.seller }
   }
 
   /** The current turn again (a client retry), counting nothing new. */
-  sameTurn(key: string, before: TurnsBefore): { turn: number | null; previousSeller: string | null } {
+  sameTurn(key: string, before: () => TurnsBefore): { turn: number | null; previousSeller: string | null } {
     const entry = this._entries.get(key)
     if (!entry) return this.nextTurn(key, before)
     return { turn: entry.turns, previousSeller: entry.seller }
@@ -574,8 +576,9 @@ export class BuyerTelemetry {
   private readonly _client: TelemetryClient
   private readonly _env: NodeJS.ProcessEnv
   private readonly _now: () => number
-  private readonly _conversations = new ConversationMemory()
-  private readonly _retries = new RetryMemory()
+  /** Both start over when consent changes: what happened while telemetry was off was not counted. */
+  private _conversations = new ConversationMemory()
+  private _retries = new RetryMemory()
   private _enabled: boolean
   /** Per wallet: the amount of a credited deposit whose tx hash has not arrived yet. */
   private readonly _awaitingTxHash = new Map<string, string | undefined>()
@@ -616,6 +619,10 @@ export class BuyerTelemetry {
     const before = this._enabled
     this._enabled = this._resolveEnabled()
     if (before && !this._enabled) void this._client.flush()
+    if (before !== this._enabled) {
+      this._conversations = new ConversationMemory()
+      this._retries = new RetryMemory()
+    }
   }
 
   started(props: { paymentsEnabled: boolean; verifierEnabled: boolean; ownsProxyPort: boolean }): void {
@@ -654,6 +661,10 @@ export class BuyerTelemetry {
     if (!this._enabled) return null
     const trace = new RequestTrace(this._now(), peersKnown)
     traces.set(res, trace)
+    // A request that ends after a consent change reports into the memory of its
+    // own period, which the change has set aside.
+    const conversations = this._conversations
+    const retries = this._retries
     let clientAborted = false
     res.once('close', () => {
       // Telemetry never throws into the proxy, whatever the trace holds.
@@ -662,9 +673,9 @@ export class BuyerTelemetry {
         const props = trace.finish(res.statusCode, clientAborted, this._now())
         if (!props) return
         if (props['outcome'] === 'success' && trace.conversationKey && trace.lastSeller) {
-          this._conversations.answered(trace.conversationKey, trace.lastSeller)
+          conversations.answered(trace.conversationKey, trace.lastSeller)
         }
-        if (trace.requestFingerprint) this._retries.finished(trace.requestFingerprint, props['outcome'] === 'success', this._now())
+        if (trace.requestFingerprint) retries.finished(trace.requestFingerprint, props['outcome'] === 'success', this._now())
         if (this._enabled) {
           for (const attempt of attemptEventProperties(trace)) this._client.capture('buyer_seller_attempt', attempt)
         }
@@ -701,7 +712,7 @@ export class BuyerTelemetry {
    * and the seller that answered the turn before. The key never leaves the process.
    * `before`: see `ConversationMemory.nextTurn`.
    */
-  noteConversation(trace: RequestTrace, key: { value: string; source: ConversationKeySource }, before: TurnsBefore): void {
+  noteConversation(trace: RequestTrace, key: { value: string; source: ConversationKeySource }, before: () => TurnsBefore): void {
     trace.conversationKey = key.value
     trace.conversationKeySource = key.source
     // A retry is the same turn again: it keeps its turn number and the seller before it.

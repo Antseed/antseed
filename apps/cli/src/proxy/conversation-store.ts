@@ -218,8 +218,12 @@ export class ConversationStore {
       lastActiveAt: Date.now(),
     }
     this._byId.set(id, record)
-    this._answeredBy.set(id, routedModel)
     return record
+  }
+
+  /** Remembers the route that gave the chat a whole answer. No-ops for unknown ids. */
+  recordAnswer(id: string, route: string): void {
+    if (this._byId.has(id)) this._answeredBy.set(id, route)
   }
 
   /** The route that last answered the chat while this buyer ran, or null. */

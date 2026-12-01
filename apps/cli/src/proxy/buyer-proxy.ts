@@ -835,6 +835,11 @@ function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): voi
   res.end(result.responseBody)
 }
 
+/** A finished dispatch the client got a whole answer from: not an error, not empty, not cut off. */
+function isAnswer(result: Extract<PeerDispatchResult, { done: true }>, statusCode: number): boolean {
+  return statusCode < 400 && !result.emptyAnswer && !result.interrupted
+}
+
 function isBuyerFault(result: DispatchFailure): boolean {
   return result.responseHeaders[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() === 'buyer'
 }
@@ -4548,12 +4553,12 @@ export class BuyerProxy {
         ? { value: trackedConversationId, source: conversationKeySource(conversationIdentity, serializedReq.headers, conversationBody) }
         : cacheKey ? { value: cacheKey, source: 'prompt_cache_key' as const } : null
       if (telemetryKey) {
-        // A seller that answered this chat while telemetry was off still counts as the one before.
-        const answeredBy = trackedConversationId ? this._conversations.lastAnsweredBy(trackedConversationId) : null
-        const lastSeller = answeredBy ? parsePeerPinnedService(answeredBy)?.peerId ?? null : null
-        this._telemetry?.noteConversation(requestTrace, telemetryKey, {
-          earlierTurns: hasEarlierTurns(conversationBody),
-          lastSeller: lastSeller ? normalizePeerId(lastSeller) : null,
+        // Read only for a conversation telemetry has no entry for. A seller that
+        // answered this chat while telemetry was off counts as the one before.
+        this._telemetry?.noteConversation(requestTrace, telemetryKey, () => {
+          const answeredBy = trackedConversationId ? this._conversations.lastAnsweredBy(trackedConversationId) : null
+          const lastSeller = answeredBy ? parsePeerPinnedService(answeredBy)?.peerId ?? null : null
+          return { earlierTurns: hasEarlierTurns(conversationBody), lastSeller }
         })
       }
     }
@@ -5284,16 +5289,14 @@ export class BuyerProxy {
                 failure: { description: 'stream interrupted', sellerOnly: true, weight: 1 },
               })
             }
-            const answered = res.statusCode < 400 && !result.emptyAnswer && !result.interrupted
+            const answered = isAnswer(result, res.statusCode)
             countFailures(answered ? selected.peer.peerId : null)
             // Only a seller that answered becomes the chat's route: an error
             // must not pin later turns to it.
             if (trackedConversationId && answered) {
-              this._conversations.recordRoutedModel(
-                trackedConversationId,
-                `${selected.peer.peerId}@${selected.serviceId}`,
-                conversationPinAtRouting,
-              )
+              const route = `${selected.peer.peerId}@${selected.serviceId}`
+              this._conversations.recordRoutedModel(trackedConversationId, route, conversationPinAtRouting)
+              this._conversations.recordAnswer(trackedConversationId, route)
             }
             return result
           }
@@ -5559,11 +5562,11 @@ export class BuyerProxy {
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     if (trace && result.done && result.interrupted) trace.interrupted = result.interrupted
     if (result.done && trackedConversationId && pinnedServiceId) {
-      this._conversations.recordRoutedModel(
-        trackedConversationId,
-        `${selectedPeer.peerId}@${pinnedServiceId}`,
-        conversationPinAtRouting,
-      )
+      const route = `${selectedPeer.peerId}@${pinnedServiceId}`
+      this._conversations.recordRoutedModel(trackedConversationId, route, conversationPinAtRouting)
+      // A cancelled, broken or failed request still leaves the chat on its pinned
+      // seller, but only an answer makes that seller the one that answered last.
+      if (isAnswer(result, res.statusCode)) this._conversations.recordAnswer(trackedConversationId, route)
     }
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it.

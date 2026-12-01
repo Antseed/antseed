@@ -264,17 +264,18 @@ Every event, from every product, includes this envelope:
     conversation's opening, for a known client that sends neither) or `none`.
     The key itself never leaves the process.
   - `turn_bucket` (`1`, `2_5`, `6_20`, `21_plus`, or `unknown`): which turn of
-    its conversation this is. `unknown` when the first request of the
-    conversation the buyer sees already carries earlier turns (an assistant
-    message or tool call followed by more, or a `previous_response_id`): the
-    conversation began before the buyer remembers it, and its turns are
-    `unknown` for as long as the buyer does. A client that sends only its latest
-    prompt carries no earlier turns, so a conversation it resumes counts from
-    `1` again. Omitted without a conversation.
+    its conversation this is. When telemetry has no count for the conversation
+    yet, the turn is `unknown` if the request carries earlier turns (an
+    assistant message or tool call followed by more, or a
+    `previous_response_id`) or the buyer remembers a seller that answered the
+    conversation while telemetry was off; otherwise counting starts at `1`. An
+    `unknown` turn stays `unknown` while telemetry keeps that count. A buyer
+    that restarts remembers no seller, so a client that sends only its latest
+    prompt counts from `1` again. Omitted without a conversation.
   - `seller_choice`: `first_turn`, `kept_previous` (the seller that answered the
     conversation's last turn answered this one), `switched`, `unknown_previous`
-    (a turn with an `unknown` turn number and no seller the buyer remembers
-    from before), `no_conversation` or `no_answer` (the request did not
+    (a successful turn with an `unknown` turn number and no seller the buyer
+    remembers from before), `no_conversation` or `no_answer` (the request did not
     succeed).
   - `switch_reason`, only when `switched`: `previous_failed` (it was tried and
     failed), `previous_cooling_down`, `previous_unhealthy` (failing lately),
@@ -338,7 +339,10 @@ Every event, from every product, includes this envelope:
 
 The buyer remembers each conversation's turn count and last seller in memory
 only (at most 5,000 conversations, the least recent dropped first), so the
-counts start over when the buyer restarts.
+counts start over when the buyer restarts, and when telemetry is turned off or
+on: turns it did not see are never counted. Only a seller whose answer reached
+the client counts as the one that answered, not one whose request failed or
+was cut off.
 
 A gateway's buyer sends the same events, never with a key, member, workspace
 or end-user id, name or label.
