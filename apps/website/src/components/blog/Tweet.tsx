@@ -1,4 +1,5 @@
 import {useEffect, type ReactNode} from 'react';
+import clsx from 'clsx';
 
 const WIDGETS_SRC = 'https://platform.twitter.com/widgets.js';
 
@@ -30,7 +31,7 @@ type TweetProps = {children: ReactNode; className?: string};
 export function Tweet({children, className}: TweetProps) {
   useEffect(loadXWidgets, []);
   return (
-    <blockquote className={className ? `twitter-tweet ${className}` : 'twitter-tweet'} data-dnt="true">
+    <blockquote className={clsx('twitter-tweet', className)} data-dnt="true">
       {children}
     </blockquote>
   );

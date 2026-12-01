@@ -30,8 +30,7 @@ export function XVideoPost({url, label, lines, date, video, poster}: XVideoPostP
       <video className={styles.video} controls playsInline preload="none" poster={poster} width="1280" height="720">
         <source src={video} type="video/mp4" />
       </video>
-      {/* Inline, so the blog's link and hover colours don't restyle the date line. */}
-      <a href={url} style={{color: '#536471', fontSize: '14px', textDecoration: 'none'}}>{date} · {label}</a>
+      <a href={url} className={styles.postLink}>{date} · {label}</a>
     </Tweet>
   );
 }

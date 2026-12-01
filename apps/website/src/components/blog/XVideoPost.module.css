@@ -48,3 +48,10 @@
   border-radius: 12px;
   margin: 10px 0;
 }
+
+/* Outranks the blog's link and hover rules (src/styles/custom.css), so the date line keeps X's grey. */
+:global(.blog-wrapper .markdown) blockquote.card a.postLink:any-link {
+  color: #536471;
+  font-size: 14px;
+  text-decoration: none;
+}
