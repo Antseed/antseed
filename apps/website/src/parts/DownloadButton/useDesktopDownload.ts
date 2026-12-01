@@ -1,6 +1,6 @@
 import {useEffect, useState, type MouseEvent} from 'react';
 import {RELEASES_URL, useLatestDesktopDownload} from '../../lib/useLatestDesktopDownload';
-import {isMobileGetStartedVisitor, useMobileGetStarted} from '../../lib/useMobileGetStarted';
+import {shouldRouteToGetStarted, useMobileGetStarted} from '../../lib/useMobileGetStarted';
 
 export type Os = 'mac' | 'win' | 'linux';
 export const OS_NAMES: Record<Os, string> = {mac: 'macOS', win: 'Windows', linux: 'Linux'};
@@ -20,13 +20,13 @@ export type DesktopDownload = {
 
 /**
  * The Antseed Desktop download for the visitor's system. Renders as macOS on the server, then follows the visitor once mounted.
- * `isPhone` decides who gets /get-started instead: by default narrow screens too; isMobileDevice offers the download to any computer.
+ * Phones and tablets get /get-started instead, and narrow windows too unless `direct` (shouldRouteToGetStarted).
  */
-export function useDesktopDownload(isPhone: () => boolean = isMobileGetStartedVisitor): DesktopDownload {
+export function useDesktopDownload(direct = false): DesktopDownload {
   const download = useLatestDesktopDownload();
-  const onClick = useMobileGetStarted(isPhone);
+  const onClick = useMobileGetStarted(direct);
   const [phone, setPhone] = useState<boolean | null>(null);
-  useEffect(() => setPhone(isPhone()), [isPhone]);
+  useEffect(() => setPhone(shouldRouteToGetStarted(direct)), [direct]);
   if (phone === null) return {href: RELEASES_URL, os: 'mac', detected: null, phone: false, onClick};
   if (download.platform === 'unknown') return {href: RELEASES_URL, os: null, detected: null, phone, onClick};
   return {href: download.href, os: download.platform, detected: `${download.platform}-${download.arch}`, phone, onClick};

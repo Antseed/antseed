@@ -1,9 +1,8 @@
 import {useEffect, useRef, type JSX} from 'react';
-import clsx from 'clsx';
 import styles from './LinkField.module.css';
 
 /** A link to copy by hand, for when neither sharing nor the clipboard worked (useShare's `manual`): shown selected, ready to copy. */
-export function LinkField({url, className}: {url: string; className?: string}): JSX.Element {
+export function LinkField({url}: {url: string}): JSX.Element {
   const field = useRef<HTMLInputElement>(null);
   useEffect(() => {
     field.current?.focus();
@@ -12,7 +11,7 @@ export function LinkField({url, className}: {url: string; className?: string}): 
   return (
     <input
       ref={field}
-      className={clsx(styles.field, className)}
+      className={styles.field}
       type="text"
       readOnly
       value={url}

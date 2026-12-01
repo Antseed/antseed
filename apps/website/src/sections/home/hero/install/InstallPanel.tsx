@@ -2,10 +2,11 @@ import {useRef, useState, type JSX, type KeyboardEvent, type RefObject} from 're
 import clsx from 'clsx';
 import Link from '@docusaurus/Link';
 import {OS_NAMES, useDesktopDownload, type Os} from '../../../../parts/DownloadButton/useDesktopDownload';
-import {ASSETS, GATEWAY_COMMAND, GATEWAY_DOCS} from '../data';
+import {ASSETS, GATEWAY_COMMAND} from '../data';
 import {UI_ATTR} from '../seed/hand';
 import {OsIcon} from './OsIcon';
 import {VersionsDialog} from './VersionsDialog';
+import {GATEWAY} from '../../../../lib/gateway';
 import {useCopy} from '../../../../lib/useCopy';
 import {GET_STARTED, GET_STARTED_LABEL} from '../../../../lib/useMobileGetStarted';
 import {useShare} from '../../../../lib/useShare';
@@ -27,10 +28,10 @@ const others = (os: Os) => (Object.keys(OS_NAMES) as Os[]).filter((o) => o !== o
 
 /**
  * A panel's face on a phone, which can run neither the app nor the gateway: one full-width button into the way to start there, and a
- * line that sends the page's link on to the computer that will.
+ * line that sends that button's link on to the computer that will.
  */
-function PhoneFace({label, to, runsOn, shareTitle, sharePath = to}: {label: string; to: string; runsOn: string; shareTitle: string; sharePath?: string}): JSX.Element {
-  const {share, copied, manual} = useShare(shareTitle, sharePath);
+function PhoneFace({label, to, runsOn, shareTitle}: {label: string; to: string; runsOn: string; shareTitle: string}): JSX.Element {
+  const {share, copied, manual} = useShare(shareTitle, to);
   return (
     <div className={styles.phone}>
       <Link className={styles.get} to={to}>{label}</Link>
@@ -54,9 +55,9 @@ function GatewayPanel(): JSX.Element {
           <img src={copied ? CHECK_ICON : ASSETS.copy} width={14} height={14} alt="" />
         </button>
       </div>
-      <p className={styles.foot}>Paste it into a terminal or your agent. <Link to={GATEWAY_DOCS}>Gateway docs →</Link></p>
+      <p className={styles.foot}>Paste it into a terminal or your agent. <Link to={GATEWAY.href}>Gateway docs →</Link></p>
       </div>
-      <PhoneFace label="Set Up Gateway →" to={GATEWAY_DOCS} runsOn="Runs on your computer or a server." shareTitle="Set up the Antseed gateway" />
+      <PhoneFace label={`${GATEWAY.label} →`} to={GATEWAY.href} runsOn="Runs on your computer or a server." shareTitle="Set up the Antseed gateway" />
     </>
   );
 }
@@ -81,7 +82,7 @@ function AppPanel(): JSX.Element {
       </p>
       </div>
       <VersionsDialog dialogRef={dialog} detected={target.detected} />
-      <PhoneFace label={GET_STARTED_LABEL} to={GET_STARTED} runsOn="Runs on your computer." shareTitle="Antseed Desktop" sharePath="/" />
+      <PhoneFace label={GET_STARTED_LABEL} to={GET_STARTED} runsOn="Runs on your computer." shareTitle="Get started with Antseed" />
     </>
   );
 }

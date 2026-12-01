@@ -43,8 +43,7 @@ export function Instructions({onBack}: {onBack: () => void}): JSX.Element {
       <Heading as="h1" title="Do this before you leave" className={styles.title} />
       <ol className={styles.steps}>
         {STEPS.map((s, i) => (
-          // data-direct-download: click tracking (Root.tsx) counts this step's button as a download, a narrow window too
-          <li key={s.image} className={styles.step} data-direct-download={s.install && computer ? '' : undefined}>
+          <li key={s.image} className={styles.step}>
             <img className={clsx(styles.shot, s.flush && styles.flush)} src={s.image} alt={s.alt} width={s.width} height={s.height} loading="lazy" decoding="async" />
             <div className={styles.stepText}>
               <span className={styles.number}>{i + 1}</span>

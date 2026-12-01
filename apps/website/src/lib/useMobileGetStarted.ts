@@ -1,4 +1,5 @@
 import {useHistory} from '@docusaurus/router';
+import {classifyMobileDevice} from './mobileDevice';
 
 /* Narrow screens get the /get-started flow. */
 const MOBILE_GET_STARTED_QUERY = '(max-width: 640px)';
@@ -6,29 +7,39 @@ const MOBILE_GET_STARTED_QUERY = '(max-width: 640px)';
 /* Primary input is a touchscreen that can't hover — true on phones and
    tablets, and unaffected by "Desktop site" mode, which fakes the UA string
    and the layout viewport but not the hardware. Touchscreen laptops keep a
-   fine primary pointer with hover, so they stay on the download path. */
+   fine primary pointer with hover; touch-only Windows computers are caught
+   by their UA (classifyMobileDevice). */
 const TOUCH_ONLY_QUERY = '(pointer: coarse) and (hover: none)';
 
-/**
- * True on a phone or tablet whatever the window size: touch-only hardware, the UA-CH mobile bit, or mobile UA tokens. These catch
- * phones browsing in "Desktop site" mode, which report a desktop-sized layout viewport and a spoofed desktop UA (Samsung Internet
- * uses X11/Linux) and used to be handed an AppImage they can't run. A computer is never counted, however narrow its window.
- */
+/** True on a phone or tablet whatever the window size (classifyMobileDevice); a computer is never counted, however narrow its window. */
 export function isMobileDevice(): boolean {
   if (typeof window === 'undefined') return false;
-  if (window.matchMedia(TOUCH_ONLY_QUERY).matches) return true;
   const nav = navigator as Navigator & {userAgentData?: {mobile?: boolean}};
-  if (nav.userAgentData?.mobile) return true;
-  return /Android|iPhone|iPad|Mobi/i.test(navigator.userAgent);
+  return classifyMobileDevice({
+    uaMobile: nav.userAgentData?.mobile === true,
+    userAgent: navigator.userAgent,
+    touchOnly: window.matchMedia(TOUCH_ONLY_QUERY).matches,
+  });
 }
 
 /**
  * True when the visitor should get the /get-started flow instead of a desktop installer: a narrow screen or a phone or tablet
- * (isMobileDevice). Also used by click tracking (Root.tsx) to classify taps on download links.
+ * (isMobileDevice).
  */
 export function isMobileGetStartedVisitor(): boolean {
   if (typeof window === 'undefined') return false;
   return window.matchMedia(MOBILE_GET_STARTED_QUERY).matches || isMobileDevice();
+}
+
+/** Marks a download link that downloads on any computer, a narrow window too (DownloadButton `direct`); click tracking reads it. */
+export const DIRECT_DOWNLOAD_ATTR = 'data-direct-download';
+
+/**
+ * True when a download link should lead to /get-started instead: on a phone or tablet, and for a link that isn't `direct`, in a narrow
+ * window too. Used by the download buttons and by click tracking (Root.tsx), so a tap is counted as what it does.
+ */
+export function shouldRouteToGetStarted(direct = false): boolean {
+  return direct ? isMobileDevice() : isMobileGetStartedVisitor();
 }
 
 /** The phone's way in: the flow that creates a Telegram bot now and pastes its token into Antseed Desktop later. */
@@ -38,11 +49,11 @@ export const GET_STARTED = '/get-started/';
 export const GET_STARTED_LABEL = 'Get Antseed Desktop →';
 
 /* On phones, download links route to the /get-started flow instead of downloading an installer the device can't run. Desktop keeps
-   the direct download. `isPhone` decides which visitors are rerouted (isMobileDevice keeps narrow desktop windows on the download). */
-export function useMobileGetStarted(isPhone: () => boolean = isMobileGetStartedVisitor): (e: {preventDefault: () => void}) => void {
+   the direct download; a `direct` link keeps it in a narrow window too (shouldRouteToGetStarted). */
+export function useMobileGetStarted(direct = false): (e: {preventDefault: () => void}) => void {
   const history = useHistory();
   return (e) => {
-    if (isPhone()) {
+    if (shouldRouteToGetStarted(direct)) {
       e.preventDefault();
       history.push(GET_STARTED);
     }

@@ -9,8 +9,9 @@ type Share = {
   manual: string | null;
 };
 
-/** Shares a page of the site (`path`) through the system sheet. Where there is no sheet, or it fails for any reason but the visitor
- *  closing it, the link is copied; where copying is blocked too, `manual` holds the link to show (LinkField). */
+/** Shares a page of the site (`path`) through the system sheet. Where there is no sheet, or it fails, the link is copied; where
+ *  copying is blocked too, `manual` holds the link to show (LinkField). When the sheet closes without sharing (dismissed, or no
+ *  share targets: both reject as AbortError) the link is shown rather than copied, so nothing is written to the clipboard unasked. */
 export function useShare(title: string, path: string): Share {
   const {copied, copy} = useCopy();
   const [manual, setManual] = useState<string | null>(null);
@@ -21,8 +22,10 @@ export function useShare(title: string, path: string): Share {
         await navigator.share({title, url});
         return;
       } catch (e) {
-        // the visitor closed the share sheet
-        if (e instanceof DOMException && e.name === 'AbortError') return;
+        if (e instanceof DOMException && e.name === 'AbortError') {
+          setManual(url);
+          return;
+        }
       }
     }
     if (!(await copy(url))) setManual(url);
