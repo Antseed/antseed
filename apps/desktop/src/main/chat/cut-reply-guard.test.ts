@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { cutReplyGuard } from './cut-reply-guard.js';
 
 test('a tool call from a reply cut at the output limit is not run, and the model is told why', () => {
-  const guard = cutReplyGuard(20_000);
+  const guard = cutReplyGuard(() => 20_000);
   guard.messageEnded({ role: 'user' });
   guard.messageEnded({ role: 'assistant', stopReason: 'toolUse' });
   assert.equal(guard.toolCall(), undefined);

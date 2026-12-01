@@ -76,7 +76,7 @@ import {
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
 import { ANTSEED_MODEL_MAX_OUTPUT_TOKENS } from '@antseed/node/types';
 import { cutReplyGuard } from './cut-reply-guard.js';
-import { registerGatewayProvider } from './gateway-provider.js';
+import { outputLimit, registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
 import { grantShellGateway } from './gateway-shell-relay.js';
 import { resolveSystemPrompt } from './system-prompt.js';
@@ -328,13 +328,14 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       conversationId,
       preferredPeerId,
       ...tokenLimits,
+      // A guessed limit a seller refuses is asked again at the chat's former fixed limit, which sellers accepted.
+      ...(outputLimitGuessed ? { fallbackMaxTokens: ANTSEED_MODEL_MAX_OUTPUT_TOKENS } : {}),
     });
 
     const authStorage = AuthStorage.inMemory();
     authStorage.setRuntimeApiKey(GATEWAY_PROVIDER_ID, endpoint.apiKey);
     const modelRegistry = ModelRegistry.inMemory(authStorage);
-    // A guessed limit a seller refuses is asked again at the chat's former fixed limit, which sellers accepted.
-    registerGatewayProvider(modelRegistry, gatewayModel.api, outputLimitGuessed ? { retryLimit: ANTSEED_MODEL_MAX_OUTPUT_TOKENS } : {});
+    registerGatewayProvider(modelRegistry, gatewayModel.api);
 
     // Pass the system prompt via resourceLoader so it is applied on every turn.
     // (agent-session rebuilds _baseSystemPrompt from the loader each turn, so a
@@ -357,7 +358,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
         keepRecentTokens: settingsManager.getCompactionKeepRecentTokens(),
       }),
     });
-    const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
+    const cutReplies = cutReplyGuard(() => outputLimit(gatewayModel));
     const toolApprovalExtension = (pi: ExtensionAPI) => {
       pi.on('message_end', (event) => {
         cutReplies.messageEnded(event.message as { role?: string; stopReason?: string });

@@ -110,13 +110,16 @@ test('a chat reply may be as long as the seller announces, up to 32,000 tokens a
   assert.equal(maxTokens({ id: 'quiet', peers: [{ peerId: 'gg' }] }), 16_384);
   assert.equal(maxTokens({ id: 'gpt-x' }), 16_384);
   assert.deepEqual(chatTokenLimits(null, 'unlisted'), { maxTokens: 16_384, outputLimitGuessed: true });
-  // Guessed only where a seller that may answer announced nothing and the default is what goes out.
+  // Guessed wherever a seller that may answer announced nothing: it can refuse what goes out.
   const guessed = (entry: Parameters<typeof toChatModel>[0], serviceId = entry.id): boolean => chatTokenLimits(toChatModel(entry), serviceId).outputLimitGuessed;
   assert.equal(guessed(mixed), true);
   assert.equal(guessed(mixed, `${quiet!}@qwen3-coder`), true);
   assert.equal(guessed(mixed, `${tight!}@qwen3-coder`), false);
   assert.equal(guessed({ id: 'qwen3-coder', max_output_tokens: 20_000, peers: announcing }), false);
-  assert.equal(guessed({ id: 'small-and-quiet', peers: [{ peerId: 'hh', capabilities: { maxOutputTokens: 4_096 } }, { peerId: 'ii' }] }), false);
+  // Auto with one seller announcing 12,000 and one announcing none: 12,000 goes out, and the quiet seller may refuse it.
+  const twelveAndQuiet = { id: 'twelve-and-quiet', peers: [{ peerId: 'll', capabilities: { maxOutputTokens: 12_000 } }, { peerId: 'mm' }] };
+  assert.equal(maxTokens(twelveAndQuiet), 12_000);
+  assert.equal(guessed(twelveAndQuiet), true);
   assert.equal(makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'anthropic-messages', supportsImages: false }).maxTokens, 16_384);
   // At most half the context window, so the prompt keeps the other half: a small model announcing its whole window.
   assert.equal(maxTokens({ id: 'small-window', context_length: 32_768, max_output_tokens: 32_000, peers: [{ peerId: 'jj', capabilities: { maxOutputTokens: 32_000 } }] }), 16_384);

@@ -121,6 +121,16 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       response.end('data: [DONE]\n\n');
       entry.status = 'ok';
     };
+    // Opens every streamed answer below once `waitMs` has passed, with its tool calls counted in the ledger: false
+    // when the client left meanwhile.
+    const startStream = async (waitMs, toolCalls = 0) => {
+      await sleep(waitMs);
+      if (gone()) { entry.status = 'client-gone'; return false; }
+      entry.started = true;
+      if (toolCalls > 0) entry.toolCalls = toolCalls;
+      response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      return true;
+    };
 
     if (tagged && draw() < state.faults.fault500Rate) {
       await sleep(totalMs / 3);
@@ -133,11 +143,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     if (stream && content.includes(PARALLEL_TOOLS_MARKER) && toolNames.length > 0 && body.messages?.at(-1)?.role === 'user') {
       // A read-only tool when one is offered, so a desktop chat runs both calls without an approval prompt.
       const name = toolNames.includes('read') ? 'read' : toolNames[0];
-      await sleep(totalMs);
-      if (gone()) { entry.status = 'client-gone'; return; }
-      entry.started = true;
-      entry.toolCalls = 2;
-      response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      if (!await startStream(totalMs, 2)) return;
       const call = (callId, path) => ({ index: 0, id: callId, type: 'function', function: { name, arguments: JSON.stringify({ path }) } });
       response.write(chunk([{ index: 0, delta: { role: 'assistant', content: null, tool_calls: [call(`call_${tag}_a`, 'testbench-missing-a.txt')] }, finish_reason: null }]));
       response.write(chunk([{ index: 0, delta: { tool_calls: [call(`call_${tag}_b`, 'testbench-missing-b.txt')] }, finish_reason: null }]));
@@ -145,11 +151,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       return;
     }
     if (stream && content.includes(SHELL_WRITE_MARKER) && toolNames.includes('bash') && body.messages?.at(-1)?.role === 'user') {
-      await sleep(totalMs);
-      if (gone()) { entry.status = 'client-gone'; return; }
-      entry.started = true;
-      entry.toolCalls = 1;
-      response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      if (!await startStream(totalMs, 1)) return;
       const call = { index: 0, id: `call_${tag}_shell`, type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'touch testbench-shell-write.txt' }) } };
       response.write(chunk([{ index: 0, delta: { role: 'assistant', content: null, tool_calls: [call] }, finish_reason: null }]));
       finishStream('tool_calls');
@@ -169,10 +171,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       Object.assign(entry, { completion: outTokens, cost: String(usageCost(pricing[body.model], { prompt, completion: outTokens })), toolCalls: 1 });
       // On the request, not only the ledger: the next turn resends the conversation, so it carries the same tag.
       requestRecord.longWrite = { tokens: wanted, maxTokens, finishReason, outTokens };
-      await sleep(totalMs);
-      if (gone()) { entry.status = 'client-gone'; return; }
-      entry.started = true;
-      response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      if (!await startStream(totalMs)) return;
       const callId = `call_${tag}_write`;
       response.write(chunk([{ index: 0, delta: { role: 'assistant', content: null, tool_calls: [{ index: 0, id: callId, type: 'function', function: { name: 'write', arguments: '' } }] }, finish_reason: null }]));
       const step = 4096;
@@ -196,10 +195,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     }
     // Streaming: under load the first byte comes after ~20% of the latency and the rest in chunks over the
     // remaining time; fixed usage waits the whole latency, then sends one chunk.
-    await sleep(load ? totalMs * 0.2 : totalMs);
-    if (gone()) { entry.status = 'client-gone'; return; }
-    entry.started = true;
-    response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    if (!await startStream(load ? totalMs * 0.2 : totalMs)) return;
     const pieces = load ? Math.max(2, Math.min(40, Math.ceil(text.length / 400))) : 1;
     const step = Math.ceil(text.length / pieces);
     const cutAt = disconnect ? Math.max(1, betweenInt(draw, [1, Math.max(1, pieces - 1)])) : -1;
