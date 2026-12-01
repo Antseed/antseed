@@ -34,7 +34,7 @@ import {
   loadOrCreateIdentity,
 } from '@antseed/node'
 import type { PaymentConfig } from '@antseed/node/payments'
-import { checkSellerReadiness, DEFAULT_MIN_SETTLE_DELTA_STR, probeRpcEndpoint } from '@antseed/node/payments'
+import { checkSellerReadiness, DEFAULT_MIN_SETTLE_DELTA_STR, probeRpcEndpoint, replaceHttpUrls } from '@antseed/node/payments'
 import {
   ANTSEED_BASE_RPC_URL_ENV,
   createIdentityClient,
@@ -219,7 +219,8 @@ export async function assertSellerPrerequisites(input: {
   }
 
   // 3. On-chain readiness — only when payments are actually on.
-  if (paymentsEnabled && config.payments.crypto && !skipChainChecks && unreachableRpc) {
+  const shouldCheckChain = paymentsEnabled && Boolean(config.payments.crypto) && !skipChainChecks
+  if (shouldCheckChain && unreachableRpc) {
     // A priced seller must not fall back to serving for free: fail closed.
     const { primaryDisplay, fallbackCount } = unreachableRpc
     const fallbackSummary = fallbackCount > 0 ? ` and ${fallbackCount} fallback${fallbackCount === 1 ? '' : 's'}` : ''
@@ -229,7 +230,7 @@ export async function assertSellerPrerequisites(input: {
         + `This seller charges for ${unreachableRpc.pricedServiceIds.join(', ')}, so it needs the chain to check registration and gas and to settle payments. `
         + 'Check the network, or set a working RPC with --base-rpc-url or payments.crypto.rpcUrl. To run without payments (local testing only), set ANTSEED_ENABLE_SETTLEMENT=false.',
     })
-  } else if (paymentsEnabled && config.payments.crypto && !skipChainChecks) {
+  } else if (shouldCheckChain) {
     try {
       const identity = await loadOrCreateIdentity(dataDir)
       const identityClient = createIdentityClient(config, rpcOverrides)
@@ -250,7 +251,8 @@ export async function assertSellerPrerequisites(input: {
       // silently skipping — that's what broke testnet-together earlier today.
       failures.push({
         title: 'On-chain readiness check failed',
-        detail: `Could not query the configured chain (${redactUrlsIn((err as Error).message)}). Set payments.crypto.rpcUrl or pass --skip-prereq-check to bypass.`,
+        // No URL, not even an origin: the failing endpoint may be a secret fallback.
+        detail: `Could not query the configured chain (${replaceHttpUrls((err as Error).message, () => '[redacted RPC URL]')}). Set payments.crypto.rpcUrl or pass --skip-prereq-check to bypass.`,
       })
     }
   }
@@ -283,18 +285,19 @@ const RPC_PROBE_RETRY_DELAY_MS = 1_000
  */
 export async function probeRpcUrls(
   rpcUrls: readonly string[],
-  options: { timeoutMs?: number; attempts?: number; retryDelayMs?: number } = {},
+  options: { timeoutMs?: number; attempts?: number; retryDelayMs?: number; expectedChainId?: number } = {},
 ): Promise<boolean> {
   const {
     timeoutMs = RPC_PROBE_TIMEOUT_MS,
     attempts = RPC_PROBE_ATTEMPTS,
     retryDelayMs = RPC_PROBE_RETRY_DELAY_MS,
+    expectedChainId,
   } = options
   const urls = [...new Set(rpcUrls.filter((url) => url.length > 0))]
   if (urls.length === 0) return false
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     const answered = await Promise.any(urls.map(async (url) => {
-      if (await probeRpcEndpoint(url, timeoutMs)) return true
+      if (await probeRpcEndpoint(url, timeoutMs, expectedChainId)) return true
       throw new Error('no answer')
     })).catch(() => false)
     if (answered) return true
@@ -725,6 +728,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       const sellerWalletAddress = process.env['ANTSEED_SELLER_WALLET_ADDRESS']
 
       let paymentConfig: PaymentConfig | null = null
+      let evmChainId: number | undefined
       let depositRelayAddress: string | undefined
       let sellerPoolsAddress: string | undefined
       if (preferredMethod === 'crypto') {
@@ -743,6 +747,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           sellerPoolsAddress: config.payments.crypto?.sellerPoolsAddress,
         })
         const fallbackRpcUrls = resolveBaseFallbackRpcUrls(cc)
+        evmChainId = cc.evmChainId
         depositRelayAddress = cc.depositRelayAddress
         sellerPoolsAddress = cc.sellerPoolsAddress || undefined
         const defaultLockAmountUSDCBaseUnits = toUSDCBaseUnits(
@@ -776,6 +781,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         settlementEnv,
         rpcUrls,
         pricedServiceIds,
+        probe: (urls) => probeRpcUrls(urls, { ...(evmChainId ? { expectedChainId: evmChainId } : {}) }),
       })
       const paymentsEnabled = rpcProbe.paymentsEnabled
       if (rpcProbe.rpcReachable === false && !paymentsEnabled) {

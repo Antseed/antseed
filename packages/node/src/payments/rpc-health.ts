@@ -41,8 +41,8 @@ const DEFAULT_PROBE_TIMEOUT_MS = 1_500;
 const DEFAULT_RETRY_BASE_MS = 5_000;
 const DEFAULT_RETRY_MAX_MS = 60_000;
 
-/** POST eth_chainId to one endpoint; true only for a well-formed 0x result. */
-export async function probeRpcEndpoint(rpcUrl: string, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS): Promise<boolean> {
+/** POST eth_chainId to one endpoint; true only for a well-formed 0x result, and only for `expectedChainId` when given. */
+export async function probeRpcEndpoint(rpcUrl: string, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, expectedChainId?: number): Promise<boolean> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -56,7 +56,8 @@ export async function probeRpcEndpoint(rpcUrl: string, timeoutMs = DEFAULT_PROBE
     });
     if (!response.ok) return false;
     const payload = await response.json() as { result?: unknown };
-    return typeof payload.result === 'string' && payload.result.startsWith('0x');
+    if (typeof payload.result !== 'string' || !payload.result.startsWith('0x')) return false;
+    return expectedChainId === undefined || BigInt(payload.result) === BigInt(expectedChainId);
   } catch {
     return false;
   } finally {

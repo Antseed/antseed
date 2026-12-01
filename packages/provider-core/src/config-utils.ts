@@ -364,9 +364,9 @@ export function providerBaseUrl(value: string | undefined, fallback: string, key
 }
 
 /** Whether an upstream URL is safe to send a seller key and buyer media to: https, or plain http only to this machine. */
-export function isSecureUpstreamUrl(url: string | URL): boolean {
+export function isSecureUpstreamUrl(url: string): boolean {
   try {
-    const { protocol, hostname } = typeof url === 'string' ? new URL(url) : url;
+    const { protocol, hostname } = new URL(url);
     return protocol === 'https:' || (protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(hostname));
   } catch {
     return false;

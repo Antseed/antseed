@@ -358,8 +358,8 @@ test('a refuel failure on a secret fallback reaches the event without the fallba
   await refueler.onBalance(1n)
   assert.equal(events.length, 1)
   const event = events[0]!
-  assert.equal(event.status, 'failed')
-  assert.ok(event.status === 'failed' && !event.error.includes('private-fallback'), JSON.stringify(event))
+  assert.ok(event.status === 'failed')
+  assert.doesNotMatch(event.error, /private-fallback/)
 })
 
 test('a fallback on another chain is skipped for a later one on the configured chain', async (t) => {

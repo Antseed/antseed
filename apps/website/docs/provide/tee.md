@@ -72,7 +72,7 @@ node deploy/tee-seller/compose.mjs \
 
 It writes a compose file (JSON, which compose also reads) with the image pinned by digest, your config inline, and each secret as an encrypted variable, and it prints the encrypted variables to allow. Add `--rpc-url-secret` to pass `ANTSEED_BASE_RPC_URL` as a secret.
 
-Add `--fallback-rpc-urls-secret` to pass `ANTSEED_BASE_FALLBACK_RPC_URLS` as an encrypted comma-separated list of HTTPS RPC endpoints. HTTP is allowed only on loopback. Buyers need a verifier version that recognizes this variable to accept a compose file that declares it.
+Add `--fallback-rpc-urls-secret` to pass `ANTSEED_BASE_FALLBACK_RPC_URLS` as an encrypted comma-separated list of HTTPS RPC endpoints. HTTP is allowed only on loopback. Settlement transactions are sent to every RPC endpoint at once, so a fallback is not used only when the primary is down. Use it only with an image whose CLI reads it, and only once the buyers that require TEE verification run a verifier that recognizes it: an older verifier rejects a compose file that declares it.
 
 ## 3. Deploy it on dstack
 

@@ -32,7 +32,7 @@ import {
   SellerPoolsRewardsClient,
   SellerRegistryClient,
 } from '@antseed/node/payments';
-import { isSecureUpstreamUrl, parseCsv } from '@antseed/provider-core';
+import { parseCsv } from '@antseed/provider-core';
 import type { Identity } from '@antseed/node';
 import type { AntseedConfig } from '../config/types.js';
 import { isBuyerProcessAlive } from '../status/node-status.js';
@@ -99,10 +99,9 @@ export function resolveBaseFallbackRpcUrls(
   if (runtimeUrls.length === 0) return chain.fallbackRpcUrls;
 
   const parsedUrls = runtimeUrls.map((url) => parseHttpRpcUrl(url, name));
-  for (const url of parsedUrls) {
-    if (isSecureUpstreamUrl(url)) continue;
-    const { hostname } = url;
-    if (!isIPv4(hostname) || !hostname.startsWith('127.')) {
+  for (const { protocol, hostname } of parsedUrls) {
+    const loopback = hostname === 'localhost' || hostname === '[::1]' || (isIPv4(hostname) && hostname.startsWith('127.'));
+    if (protocol !== 'https:' && !loopback) {
       throw new Error(`${name} must use HTTPS except on loopback`);
     }
   }

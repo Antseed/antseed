@@ -109,9 +109,11 @@ take effect from the verifier release that includes them.
    `ANTSEED_ALERTS_TELEGRAM_TOKEN`, and
    `--env ANTSEED_VERIFIER_PROVIDER_...=<value>` for provider attestation settings. It prints the
    encrypted variables to allow. [`docker-compose.json`](docker-compose.json) is an example.
-   The fallback list allows HTTP only on loopback.
-   Buyers need a verifier version that recognizes `ANTSEED_BASE_FALLBACK_RPC_URLS` to accept
-   a compose file that declares it.
+   The fallback list allows HTTP only on loopback. Reads go to the primary first and then to each
+   fallback in order, but settlement transactions are sent to every endpoint at once.
+   Set it only on an image whose CLI reads `ANTSEED_BASE_FALLBACK_RPC_URLS` (an older one ignores
+   it), and only once the buyers that require TEE verification run a verifier that recognizes it:
+   an older verifier rejects a compose file that declares it.
 3. Deploy it as a dstack app with KMS enabled. Pass the printed secrets as encrypted environment
    variables, allow exactly those, and add no pre-launch or init script. Public logs may be on
    (see [Logs and data](#logs-and-data)). With Phala Cloud's `phala` CLI:
@@ -174,7 +176,9 @@ its listed env variables and never replace its command. Its logs may go to Cloud
 1. Write the seller config as for dstack (same rules), and store each secret in Secret Manager:
    `ANTSEED_IDENTITY_HEX`, the API keys the config names, and optionally `ANTSEED_BASE_RPC_URL`
    and `ANTSEED_BASE_FALLBACK_RPC_URLS` (or set them as env overrides, which buyers can read,
-   if the URLs hold no API keys). Also store
+   if the URLs hold no API keys). Use `ANTSEED_BASE_FALLBACK_RPC_URLS` only with an image that
+   allows it (an older image refuses to start with it), and only once the buyers that require TEE
+   verification run a verifier that recognizes it. Also store
    `ANTSEED_ALERTS_TELEGRAM_TOKEN`, the bot token for seller alerts (set
    `seller.alerts.telegram.chatId` in the config; `botTokenEnv` must stay unset).
 2. Release the secrets only to the attested image, through a workload identity pool that trusts

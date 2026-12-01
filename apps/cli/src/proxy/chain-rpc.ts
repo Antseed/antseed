@@ -147,11 +147,17 @@ interface Endpoint {
   label: string
   /** Set once the endpoint's `eth_chainId` matched; the primary needs no check. */
   chainVerified: boolean
-  chainCheck: Promise<boolean | null> | null
+  chainCheck: Promise<ChainCheck> | null
   failures: number
   openUntil: number
   tokens: number
   refilledAt: number
+}
+
+/** An endpoint's `eth_chainId` answer; `retryAfterMs` from a refused check. */
+interface ChainCheck {
+  result: 'matched' | 'wrong-chain' | 'probe-failed'
+  retryAfterMs?: number | null
 }
 
 interface QueuedCall {
@@ -374,7 +380,7 @@ export class ChainRpcProvider extends JsonRpcProvider {
   /** Sends one payload to the first endpoint not backing off, moving on when one throttles or fails. */
   private async transmit(payload: object): Promise<unknown> {
     const body = JSON.stringify(payload)
-    let lastError: Error | null = null
+    let lastError: RpcUnavailableError | string | null = null
     /** An endpoint answered but refused this request (e.g. 413 on a large aggregate). */
     let refused: Error | null = null
     let attempted = false
@@ -382,10 +388,12 @@ export class ChainRpcProvider extends JsonRpcProvider {
       if (endpoint.openUntil > this.now()) continue
       attempted = true
       await this.pace(endpoint)
-      const onChain = await this.onExpectedChain(endpoint)
-      if (onChain !== true) {
-        this.trip(endpoint, onChain === false ? this.backoffMaxMs : null)
-        lastError = new RpcUnavailableError(onChain === false ? `${endpoint.label} is on another chain` : `${endpoint.label} did not answer eth_chainId`, endpoint.openUntil)
+      const chain = await this.onExpectedChain(endpoint)
+      if (chain.result !== 'matched') {
+        const wrongChain = chain.result === 'wrong-chain'
+        this.trip(endpoint, wrongChain ? this.backoffMaxMs : chain.retryAfterMs ?? null)
+        const detail = wrongChain ? 'is on another chain' : 'did not answer eth_chainId'
+        lastError = new RpcUnavailableError(`${endpoint.label} ${detail}`, endpoint.openUntil)
         continue
       }
       this.counters.requests++
@@ -394,7 +402,7 @@ export class ChainRpcProvider extends JsonRpcProvider {
         response = await this.transport(endpoint.url, body)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        lastError = new Error(`${endpoint.label} did not answer: ${replaceHttpUrls(message, () => endpoint.label)}`)
+        lastError = `${endpoint.label} did not answer: ${replaceHttpUrls(message, () => endpoint.label)}`
         this.trip(endpoint, null)
         continue
       }
@@ -422,27 +430,30 @@ export class ChainRpcProvider extends JsonRpcProvider {
     // Not RpcUnavailableError: a refused Multicall3 aggregate is then sent as one call each.
     if (refused) throw refused
     if (lastError instanceof RpcUnavailableError) throw lastError
-    throw new RpcUnavailableError(lastError?.message ?? 'The RPC endpoints did not answer.', this.unavailableUntil || this.now())
+    throw new RpcUnavailableError(lastError ?? 'The RPC endpoints did not answer.', this.unavailableUntil || this.now())
   }
 
-  /** True once the endpoint's chain id matched, false on another chain, null when it did not answer. Concurrent calls share one check. */
-  private async onExpectedChain(endpoint: Endpoint): Promise<boolean | null> {
-    if (endpoint.chainVerified || this.expectedChainId === null) return true
-    const check = endpoint.chainCheck ??= (async () => {
+  /** Whether the endpoint is on the configured chain. Concurrent calls share one check; a match is remembered. */
+  private async onExpectedChain(endpoint: Endpoint): Promise<ChainCheck> {
+    if (endpoint.chainVerified || this.expectedChainId === null) return { result: 'matched' }
+    const check = endpoint.chainCheck ??= (async (): Promise<ChainCheck> => {
       this.counters.requests++
       try {
         const response = await this.transport(endpoint.url, JSON.stringify({ jsonrpc: '2.0', id: nextInternalId++, method: 'eth_chainId', params: [] }))
         const result = (response.body as { result?: unknown } | null)?.result
-        if (response.status < 200 || response.status >= 300 || typeof result !== 'string') return null
-        return BigInt(result) === this.expectedChainId
+        if (response.status === 429 || isRateLimited(response.body)) this.counters.rateLimited++
+        if (response.status < 200 || response.status >= 300 || typeof result !== 'string') {
+          return { result: 'probe-failed', retryAfterMs: response.retryAfterMs ?? null }
+        }
+        return { result: BigInt(result) === this.expectedChainId ? 'matched' : 'wrong-chain' }
       } catch {
-        return null
+        return { result: 'probe-failed' }
       }
     })()
-    const verified = await check
+    const chain = await check
     if (endpoint.chainCheck === check) endpoint.chainCheck = null
-    if (verified) endpoint.chainVerified = true
-    return verified
+    if (chain.result === 'matched') endpoint.chainVerified = true
+    return chain
   }
 
   /** Exponential back-off with "equal jitter": half the delay fixed, half random. */
