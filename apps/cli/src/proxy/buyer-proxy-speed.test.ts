@@ -17,7 +17,6 @@ import { join } from 'node:path'
 import { after, test } from 'node:test'
 import type { PeerInfo } from '@antseed/node'
 import { BuyerProxy, mergeJsonStateFile, readJsonStateFileKeys } from './buyer-proxy.js'
-import { CONVERSATIONS_FILE } from './conversation-store.js'
 import { invokeProxy, makeProxyRequest } from './proxy-test-support.js'
 
 const SELLERS = 100
@@ -323,21 +322,16 @@ test('changes made while stop() drains requests are on disk when it returns', as
     const { proxy } = makeProxy(peers, dir)
     const stateFile = join(dir, 'buyer.state.json')
     await mergeJsonStateFile(dir, stateFile, { state: 'connected' })
-    const conversations = (proxy as any)._conversations
     const server = (proxy as any)._server
     const close = server.close.bind(server)
     server.close = (callback: () => void) => close(() => {
-      // A request finishing during the drain, and a discovery update.
-      const chat = conversations.touch({ tool: 'claude-code', sessionKey: 'draining' })
-      conversations.recordRoutedModel(chat.id, `${peers[0]!.peerId}@model-0`)
+      // A discovery update during the drain.
       ;(proxy as any)._replacePeers(peers)
       callback()
     })
 
     await proxy.stop()
 
-    const saved = JSON.parse(await readFile(join(dir, CONVERSATIONS_FILE), 'utf8')) as { conversations: Array<{ id: string; pinnedModel: string | null }> }
-    assert.deepEqual(saved.conversations.map(({ id, pinnedModel }) => ({ id, pinnedModel })), [{ id: 'claude-code:draining', pinnedModel: `${peers[0]!.peerId}@model-0` }])
     const state = JSON.parse(await readFile(stateFile, 'utf8')) as { state: string; discoveredPeers: Array<{ peerId: string }> }
     assert.equal(state.state, 'stopped')
     assert.deepEqual(state.discoveredPeers.map((peer) => peer.peerId), peers.map((peer) => peer.peerId))

@@ -32,6 +32,8 @@ export function makeProxyResponse(): {
   body: string
   headersSent: boolean
   writableEnded: boolean
+  /** Set with `writableEnded`: the reply reaches the client whole. */
+  writableFinished: boolean
   writeHead: (statusCode: number, headers: Record<string, string>) => unknown
   setHeader: (name: string, value: string) => unknown
   write: (chunk: string | Buffer | Uint8Array) => unknown
@@ -48,6 +50,7 @@ export function makeProxyResponse(): {
     body: '',
     headersSent: false,
     writableEnded: false,
+    writableFinished: false,
     writeHead(statusCode: number, headers: Record<string, string>) {
       this.statusCode = statusCode
       this.headers = { ...pending, ...headers }
@@ -67,6 +70,7 @@ export function makeProxyResponse(): {
         this.body += Buffer.from(chunk).toString('utf8')
       }
       this.writableEnded = true
+      this.writableFinished = true
       return this
     },
     once() {
