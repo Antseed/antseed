@@ -286,6 +286,15 @@ async function launchElectron({ desktopDir, env, reportDir, event, trace, instan
       await page.getByRole('button', { name: 'Chat', exact: true }).click();
       await page.locator('textarea').first().waitFor({ timeout: 30_000 });
     },
+    /** Sets Agent access in the composer (`Ask first` or `Full access`), as a user does, and returns what the picker shows after. */
+    async setAccess(label) {
+      const picker = () => page.locator('button[aria-haspopup="menu"]').filter({ hasText: /Ask first|Full access/ });
+      await picker().click();
+      await page.getByRole('menuitemradio', { name: label }).click();
+      // Saved per model: give the save its moment before the next message, as a user would.
+      await page.waitForTimeout(1000);
+      return (await picker().innerText()).trim();
+    },
     /** What the chat header's model picker shows now. */
     modelPickerLabel: () => modelPicker().innerText().then((text) => text.trim()),
     /**

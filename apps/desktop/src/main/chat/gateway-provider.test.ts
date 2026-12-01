@@ -3,32 +3,12 @@ import assert from 'node:assert/strict';
 import { streamSimple } from '@mariozechner/pi-ai';
 import { AuthStorage, compact, ModelRegistry } from '@mariozechner/pi-coding-agent';
 import { cutReplyGuard } from './cut-reply-guard.js';
-import { GATEWAY_PROVIDER_ID, makeGatewayModel } from './gateway-model.js';
+import { makeGatewayModel } from './gateway-model.js';
 import { registerGatewayProvider } from './gateway-provider.js';
+import { compactionRequestBodies } from './testing/compaction-requests.js';
 
 const ENDPOINT = { mode: 'local' as const, origin: 'http://127.0.0.1:8379', apiKey: 'antseed_key' };
-const STOP = 'stop before sending';
 const HISTORY = [{ role: 'user' as const, content: 'hello', timestamp: 0 }];
-
-/**
- * The bodies pi's own compaction sends. It calls the provider directly, outside
- * a chat turn, so the only place to see them is the wire: fetch is replaced and
- * answers 400, and nothing leaves.
- */
-async function compactionRequestBodies(run: () => Promise<unknown>): Promise<Array<Record<string, unknown>>> {
-  const bodies: Array<Record<string, unknown>> = [];
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
-    bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-    return new Response(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: STOP } }), { status: 400, headers: { 'content-type': 'application/json' } });
-  }) as typeof fetch;
-  try {
-    await assert.rejects(run, new RegExp(STOP));
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-  return bodies;
-}
 
 test('a compaction summary asks the seller for at most its output limit, on every protocol', async () => {
   const cases = [
@@ -38,7 +18,7 @@ test('a compaction summary asks the seller for at most its output limit, on ever
   ] as const;
   for (const { protocol, field } of cases) {
     const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol, supportsImages: false, maxTokens: 4_096 });
-    registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), GATEWAY_PROVIDER_ID, model.api);
+    registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), model.api);
     // pi asks for 0.8 × the reserve (13,107) for the history and 0.5 × (8,192) for a split turn's prefix.
     const bodies = await compactionRequestBodies(() => compact({
       firstKeptEntryId: 'entry-1',
@@ -54,7 +34,7 @@ test('a compaction summary asks the seller for at most its output limit, on ever
   }
   // Under the limit, pi's own budget goes out as it is.
   const roomy = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-chat-completions', supportsImages: false, maxTokens: 32_000 });
-  registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), GATEWAY_PROVIDER_ID, roomy.api);
+  registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), roomy.api);
   const [body] = await compactionRequestBodies(() => compact({
     firstKeptEntryId: 'entry-1',
     messagesToSummarize: HISTORY,
@@ -82,7 +62,7 @@ function responsesStream(ending: Array<Record<string, unknown>>): Response {
 
 async function streamedReplyStopReason(response: Response): Promise<string> {
   const model = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-responses', supportsImages: false, maxTokens: 4_096 });
-  registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), GATEWAY_PROVIDER_ID, model.api);
+  registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), model.api);
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (async () => response) as typeof fetch;
   try {

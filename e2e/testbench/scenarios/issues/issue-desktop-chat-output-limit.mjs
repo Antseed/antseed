@@ -55,14 +55,11 @@ export async function run(tb) {
   tb.check('the listing\'s guaranteed output limit is the lowest announced', entry?.max_output_tokens === LOWEST_LIMIT, entry?.max_output_tokens ?? 'none');
 
   const ui = await tb.desktop();
-  const { page } = ui;
   // The user's telemetry opt-in, after the desktop wrote its own choice (off in a testbench) at launch.
   await tb.optInBuyerTelemetry();
   await ui.openChat();
   // Full access, so the write runs without an approval card, as in a user's long agent run.
-  await page.locator('button[aria-haspopup="menu"]').filter({ hasText: /Ask first|Full access/ }).click();
-  await page.getByRole('menuitemradio', { name: 'Full access' }).click();
-  await page.waitForTimeout(1000);
+  await ui.setAccess('Full access');
   await ui.screenshot('full-access');
 
   // Sends `prompt` and waits for the reply after its tool call, or the run ending without one (the Stop button gone

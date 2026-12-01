@@ -68,6 +68,7 @@ import { normalizeServiceId } from './normalize.js';
 import { asErrorMessage } from '../utils.js';
 import {
   GATEWAY_PROVIDER_ID,
+  chatCompaction,
   chatTokenLimits,
   makeGatewayModel,
   type ChatModel,
@@ -330,7 +331,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     const authStorage = AuthStorage.inMemory();
     authStorage.setRuntimeApiKey(GATEWAY_PROVIDER_ID, endpoint.apiKey);
     const modelRegistry = ModelRegistry.inMemory(authStorage);
-    registerGatewayProvider(modelRegistry, GATEWAY_PROVIDER_ID, gatewayModel.api);
+    registerGatewayProvider(modelRegistry, gatewayModel.api);
 
     // Pass the system prompt via resourceLoader so it is applied on every turn.
     // (agent-session rebuilds _baseSystemPrompt from the loader each turn, so a
@@ -347,8 +348,12 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       );
     }
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
-    // Compact while a full reply still fits the context window.
-    settingsManager.applyOverrides({ compaction: { reserveTokens: Math.max(settingsManager.getCompactionReserveTokens(), gatewayModel.maxTokens) } });
+    settingsManager.applyOverrides({
+      compaction: chatCompaction(gatewayModel, {
+        reserveTokens: settingsManager.getCompactionReserveTokens(),
+        keepRecentTokens: settingsManager.getCompactionKeepRecentTokens(),
+      }),
+    });
     const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
     const toolApprovalExtension = (pi: ExtensionAPI) => {
       pi.on('message_end', (event) => {

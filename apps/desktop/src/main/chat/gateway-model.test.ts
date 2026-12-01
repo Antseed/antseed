@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { chatTokenLimits, makeGatewayModel } from './gateway-model.js';
+import { chatCompaction, chatTokenLimits, makeGatewayModel } from './gateway-model.js';
 import type { AnthropicGatewayModel } from './anthropic-thinking.js';
 import { recommendAppModels, resolveEntryProtocol, toChatModel, toChatModels } from '../gateway/catalog.js';
 
@@ -315,4 +315,17 @@ test('an Auto chat asks the gateway to prefer its expected seller; a chat withou
   assert.equal(preferring.headers?.['x-antseed-prefer-peer'], 'ab12');
   const plain = makeGatewayModel({ modelId: 'm', endpoint: ENDPOINT, protocol: 'openai-chat-completions', supportsImages: false, preferredPeerId: null });
   assert.equal(plain.headers?.['x-antseed-prefer-peer'], undefined);
+});
+
+test('after compaction, the kept history leaves room for the summary, the next message and a full reply', () => {
+  const PI_DEFAULTS = { reserveTokens: 16_384, keepRecentTokens: 20_000 };
+  // A medium window and a reply of half of it: the prompt gets 19,000, so pi's 20,000 of kept history alone would not fit.
+  const medium = chatCompaction({ contextWindow: 38_000, maxTokens: 19_000 }, PI_DEFAULTS);
+  assert.deepEqual(medium, { reserveTokens: 19_000, keepRecentTokens: 9_500 });
+  assert.ok(medium.keepRecentTokens * 2 <= 38_000 - 19_000);
+  // A large window keeps pi's own settings; a reply above pi's reserve raises it.
+  assert.deepEqual(chatCompaction({ contextWindow: 280_000, maxTokens: 16_384 }, PI_DEFAULTS), PI_DEFAULTS);
+  assert.deepEqual(chatCompaction({ contextWindow: 200_000, maxTokens: 32_000 }, PI_DEFAULTS), { reserveTokens: 32_000, keepRecentTokens: 20_000 });
+  // A window smaller than the reserve keeps no history rather than a negative amount.
+  assert.equal(chatCompaction({ contextWindow: 8_192, maxTokens: 4_096 }, PI_DEFAULTS).keepRecentTokens, 0);
 });

@@ -4,7 +4,7 @@ import { streamSimpleOpenAICompletions } from '@mariozechner/pi-ai/openai-comple
 import { streamSimpleOpenAIResponses } from '@mariozechner/pi-ai/openai-responses';
 import type { ModelRegistry } from '@mariozechner/pi-coding-agent';
 import { streamGatewayAnthropic } from './anthropic-thinking.js';
-import type { GatewayChatModel } from './gateway-model.js';
+import { GATEWAY_PROVIDER_ID, type GatewayChatModel } from './gateway-model.js';
 
 type ProviderStream = (model: Model<Api>, context: Context, options: SimpleStreamOptions) => AssistantMessageEventStream;
 
@@ -52,7 +52,7 @@ function providerStream(api: GatewayChatModel['api']): ProviderStream {
 }
 
 /**
- * Sends every request of this registry's sessions over `api` through the
+ * Sends every request of this registry's gateway sessions over `api` through the
  * chat's stream function: each asks for at most the model's output limit,
  * Anthropic Messages bodies get their thinking shaped
  * (`streamGatewayAnthropic`), and a Responses reply cut mid tool call ends as
@@ -60,9 +60,9 @@ function providerStream(api: GatewayChatModel['api']): ProviderStream {
  * pi makes outside a turn (compaction and branch summaries call the provider
  * directly).
  */
-export function registerGatewayProvider(modelRegistry: ModelRegistry, provider: string, api: GatewayChatModel['api']): void {
+export function registerGatewayProvider(modelRegistry: ModelRegistry, api: GatewayChatModel['api']): void {
   const stream = providerStream(api);
-  modelRegistry.registerProvider(provider, {
+  modelRegistry.registerProvider(GATEWAY_PROVIDER_ID, {
     api,
     streamSimple: (model, context, options) => stream(model, context, withinOutputLimit(model, options)),
   });

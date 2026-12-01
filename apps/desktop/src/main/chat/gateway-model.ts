@@ -67,15 +67,32 @@ type TokenLimits = Pick<ChatModel, 'contextWindow' | 'contextWindowBySeller' | '
  * limit: the default.
  */
 export function chatTokenLimits(model: TokenLimits | null, modelId: string): { contextWindow?: number; maxTokens: number } {
-  const cap = (tokens: number): number => Math.min(tokens, CHAT_MAX_OUTPUT_TOKENS_CEILING);
   const { peerId } = splitPinnedModel(modelId);
   const seller = peerId ? normalizeSellerId(peerId) : undefined;
   const contextWindow = (seller ? model?.contextWindowBySeller?.[seller] : undefined) ?? model?.contextWindow;
-  const window = contextWindow === undefined ? {} : { contextWindow };
-  if (seller) return { ...window, maxTokens: cap(model?.maxOutputTokensBySeller?.[seller] ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS) };
   const lowest = model?.maxOutputTokens;
-  if (lowest === undefined) return { ...window, maxTokens: CHAT_DEFAULT_MAX_OUTPUT_TOKENS };
-  return { ...window, maxTokens: cap(model?.outputLimitUnannounced ? Math.min(lowest, CHAT_DEFAULT_MAX_OUTPUT_TOKENS) : lowest) };
+  const announced = seller
+    ? model?.maxOutputTokensBySeller?.[seller]
+    : lowest !== undefined && model?.outputLimitUnannounced ? Math.min(lowest, CHAT_DEFAULT_MAX_OUTPUT_TOKENS) : lowest;
+  const maxTokens = Math.min(announced ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS, CHAT_MAX_OUTPUT_TOKENS_CEILING);
+  return contextWindow === undefined ? { maxTokens } : { contextWindow, maxTokens };
+}
+
+/**
+ * pi's compaction settings for a chat on `model`, from pi's own (`defaults`).
+ * The reserve is at least a full reply, so pi compacts while one still fits
+ * the window. After compaction the prompt holds the kept history plus the
+ * summary, the system prompt and the next message, so the kept history takes
+ * at most half of what the window leaves the prompt: on a medium window, pi's
+ * default (20,000) alone could fill it.
+ */
+export function chatCompaction(
+  model: { contextWindow: number; maxTokens: number },
+  defaults: { reserveTokens: number; keepRecentTokens: number },
+): { reserveTokens: number; keepRecentTokens: number } {
+  const reserveTokens = Math.max(defaults.reserveTokens, model.maxTokens);
+  const promptTokens = Math.max(model.contextWindow - reserveTokens, 0);
+  return { reserveTokens, keepRecentTokens: Math.min(defaults.keepRecentTokens, Math.floor(promptTokens / 2)) };
 }
 
 /** The desktop chat's session header (the buyer's `x-<tool>-session-id` convention). */

@@ -9,13 +9,13 @@ import { AuthStorage, compact, createAgentSession, generateSummary, ModelRegistr
 import { anthropicEffort, anthropicThinkingMode, shapeAnthropicThinking, type AnthropicGatewayModel, type ThinkingLevel } from './anthropic-thinking.js';
 import { GATEWAY_PROVIDER_ID, makeGatewayModel } from './gateway-model.js';
 import { registerGatewayProvider } from './gateway-provider.js';
+import { compactionRequestBodies, STOP } from './testing/compaction-requests.js';
 
 const ENDPOINT = { mode: 'local' as const, origin: 'http://127.0.0.1:8379', apiKey: 'antseed_key' };
-const STOP = 'stop before sending';
 
 // As the chat does for a session over Anthropic Messages: from here on pi sends
 // every request for that protocol through the chat's stream function.
-registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), GATEWAY_PROVIDER_ID, 'anthropic-messages');
+registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), 'anthropic-messages');
 
 function gatewayModel(modelId: string, reasoning: boolean): AnthropicGatewayModel {
   return makeGatewayModel({ modelId, endpoint: ENDPOINT, protocol: 'anthropic-messages', supportsImages: false, reasoning }) as AnthropicGatewayModel;
@@ -42,26 +42,6 @@ async function chatRequestBody(modelId: string, { reasoning, level }: { reasonin
   }
   assert.ok(body, 'the request body was built');
   return body;
-}
-
-/**
- * The Messages bodies pi's own compaction sends, in the order they left. It
- * calls the provider directly, outside a chat turn, so the only place to see
- * them is the wire: fetch is replaced and answers 400, and nothing leaves.
- */
-async function compactionRequestBodies(run: () => Promise<unknown>): Promise<Array<Record<string, unknown>>> {
-  const bodies: Array<Record<string, unknown>> = [];
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
-    bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-    return new Response(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: STOP } }), { status: 400, headers: { 'content-type': 'application/json' } });
-  }) as typeof fetch;
-  try {
-    await assert.rejects(run, new RegExp(STOP));
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-  return bodies;
 }
 
 const HISTORY = [{ role: 'user' as const, content: 'hello', timestamp: 0 }];
@@ -161,7 +141,7 @@ test('a resumed chat keeps its saved thinking level, off included, whether or no
     const authStorage = AuthStorage.inMemory();
     authStorage.setRuntimeApiKey(GATEWAY_PROVIDER_ID, ENDPOINT.apiKey);
     const modelRegistry = ModelRegistry.inMemory(authStorage);
-    registerGatewayProvider(modelRegistry, GATEWAY_PROVIDER_ID, 'anthropic-messages');
+    registerGatewayProvider(modelRegistry, 'anthropic-messages');
     const model = gatewayModel('claude-haiku-5-5', reasoning);
     const { session } = await createAgentSession({ cwd: dir, agentDir: dir, sessionManager, settingsManager: SettingsManager.inMemory(), authStorage, modelRegistry, model });
     await session.setModel(model);
