@@ -100,17 +100,19 @@
 /* a phone can run neither the app nor the gateway: each panel shows its phone face (PhoneFace), one full-width button into the way
    to start there and the line under it. A narrow screen gets it, and a phone or tablet at any width (html[data-mobile-device], set by
    Root.tsx: a phone in "Desktop site" mode can lay out wider than 760px) */
-.phone { display: none; }
+.phone { display: block; margin-top: 12px; }
+.wide { display: none; }
+/* the complement of max-width: 760px, fractional widths included: a computer's wide screen */
+@media not all and (max-width: 760px) {
+  :global(html:not([data-mobile-device])) .phone { display: none; }
+  :global(html:not([data-mobile-device])) .wide { display: block; }
+}
 .phone .get { justify-content: center; height: 44px; padding: 0 14px; font-size: 15px; }
 .phone .foot { text-align: center; }
 /* the line's button in a 44px tall touch area, up to the touch area of the button above it */
 .phone .foot button::after { inset: -8px -8px -16px; }
-:global(html[data-mobile-device]) .wide { display: none; }
-:global(html[data-mobile-device]) .phone { display: block; margin-top: 12px; }
 @media (max-width: 760px) {
   .install { width: 420px; }
   .tabs { width: auto; }
   .tabs button { flex: 1; }
-  .wide { display: none; }
-  .phone { display: block; margin-top: 12px; }
 }

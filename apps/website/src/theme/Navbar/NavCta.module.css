@@ -4,3 +4,11 @@
 }
 .gateway:hover { background: color-mix(in srgb, var(--site-fill) 88%, black); color: white; text-decoration: none; }
 .gateway:focus-visible { outline: 2px solid var(--site-ink); outline-offset: 2px; }
+
+/* a phone or tablet with the wide bar (1080px and up, no burger): Antseed Desktop's setup takes the Gateway button's place, as it
+   leads in the phone menu; the hero's Set Up Gateway tab still leads to the gateway. The bar has no room for both at 1080px */
+.gateway.getStarted { display: none; }
+@media (min-width: 1080px) {
+  :global(html[data-mobile-device]) .gateway.getStarted { display: flex; }
+  :global(html[data-mobile-device]) .gateway:not(.getStarted) { display: none; }
+}

@@ -10,7 +10,7 @@ import Logo from './Logo';
 import NavLink from './NavLink';
 import ProvidersMenu from './ProvidersMenu';
 import PhoneMenu, {MenuButton, PHONE_MENU_ID} from './PhoneMenu';
-import {GatewayCta} from './NavCta';
+import {GatewayCta, GetStartedCta} from './NavCta';
 import {DOCS, ECOSYSTEM, LIVE_PRICES, NETWORK, isDocsRoute} from './links';
 import {usePhoneMenu} from './usePhoneMenu';
 import styles from './Navbar.module.css';
@@ -60,6 +60,7 @@ export default function Navbar(): JSX.Element {
             </div>
             <SocialLinks className={clsx(styles.link, styles.social)} />
             <ThemeSwitch className={styles.themeSwitch} />
+            <GetStartedCta />
             <GatewayCta className={styles.barGateway} />
             <MenuButton
               buttonRef={menuButton}

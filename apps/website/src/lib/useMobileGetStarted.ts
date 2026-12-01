@@ -1,4 +1,6 @@
+import {useEffect, useState} from 'react';
 import {useHistory} from '@docusaurus/router';
+import {GET_STARTED} from './getStarted';
 import {isMobileDevice} from './mobileDevice';
 
 /* Narrow screens get the /get-started flow. */
@@ -16,15 +18,6 @@ export function shouldRouteToGetStarted(direct = false): boolean {
   return (!direct && window.matchMedia(MOBILE_GET_STARTED_QUERY).matches) || isMobileDevice();
 }
 
-/** The phone's way in: the flow that creates a Telegram bot now and pastes its token into Antseed Desktop later. */
-export const GET_STARTED = '/get-started/';
-
-/** The title the system share sheet shows for GET_STARTED: the hero's phone face and the page's own Share button. */
-export const GET_STARTED_SHARE_TITLE = 'Get started with Antseed';
-
-/** The label on every way into GET_STARTED: the download button on a phone, the hero's phone face and the phone menu. */
-export const GET_STARTED_LABEL = 'Get Antseed Desktop →';
-
 /* On phones, download links route to the /get-started flow instead of downloading an installer the device can't run. Desktop keeps
    the direct download; a `direct` link keeps it in a narrow window too (shouldRouteToGetStarted). */
 export function useMobileGetStarted(direct = false): (e: {preventDefault: () => void}) => void {
@@ -32,7 +25,20 @@ export function useMobileGetStarted(direct = false): (e: {preventDefault: () => 
   return (e) => {
     if (shouldRouteToGetStarted(direct)) {
       e.preventDefault();
-      history.push(GET_STARTED);
+      history.push(GET_STARTED.href);
     }
   };
+}
+
+/** shouldRouteToGetStarted, kept current as the window crosses the narrow-screen width; null until mounted. */
+export function useRoutesToGetStarted(direct = false): boolean | null {
+  const [routes, setRoutes] = useState<boolean | null>(null);
+  useEffect(() => {
+    const narrow = window.matchMedia(MOBILE_GET_STARTED_QUERY);
+    const update = () => setRoutes(shouldRouteToGetStarted(direct));
+    update();
+    narrow.addEventListener('change', update);
+    return () => narrow.removeEventListener('change', update);
+  }, [direct]);
+  return routes;
 }

@@ -1,6 +1,7 @@
 import type {JSX} from 'react';
 import {Button, type ButtonSize} from '../../components/Button';
-import {DIRECT_DOWNLOAD_ATTR, GET_STARTED_LABEL} from '../../lib/useMobileGetStarted';
+import {GET_STARTED} from '../../lib/getStarted';
+import {DIRECT_DOWNLOAD_ATTR} from '../../lib/useMobileGetStarted';
 import {OS_NAMES, useDesktopDownload} from './useDesktopDownload';
 import styles from './DownloadButton.module.css';
 
@@ -25,7 +26,7 @@ export function DownloadButton({label = 'product', size, className, direct}: Pro
           <span className={styles.long}>Download Desktop</span>
           <span className={styles.short}>Download</span>
         </>
-      ) : download.routesToGetStarted ? GET_STARTED_LABEL
+      ) : download.routesToGetStarted ? GET_STARTED.label
         : label === 'os' ? (download.os ? `Download for ${OS_NAMES[download.os]}` : 'Download')
         : 'Download Antseed Desktop'}
     </Button>

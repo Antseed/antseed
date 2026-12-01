@@ -1,12 +1,13 @@
-import {useEffect, useState, type MouseEvent} from 'react';
+import type {MouseEvent} from 'react';
 import {RELEASES_URL, useLatestDesktopDownload} from '../../lib/useLatestDesktopDownload';
-import {shouldRouteToGetStarted, useMobileGetStarted} from '../../lib/useMobileGetStarted';
+import {GET_STARTED} from '../../lib/getStarted';
+import {useMobileGetStarted, useRoutesToGetStarted} from '../../lib/useMobileGetStarted';
 
 export type Os = 'mac' | 'win' | 'linux';
 export const OS_NAMES: Record<Os, string> = {mac: 'macOS', win: 'Windows', linux: 'Linux'};
 
 export type DesktopDownload = {
-  /** The installer for this computer; the releases page on a phone and until the system is known. */
+  /** The installer for this computer; /get-started/ when routesToGetStarted; the releases page until the system is known. */
   href: string;
   /** The computer's system (macOS until it is known, on the server too); null on a phone. */
   os: Os | null;
@@ -14,7 +15,7 @@ export type DesktopDownload = {
   detected: string | null;
   /** The link leads to /get-started instead of downloading: on a phone or tablet, and in a narrow window unless `direct`. */
   routesToGetStarted: boolean;
-  /** Sends the visitor to /get-started when routesToGetStarted, instead of downloading an installer. */
+  /** Sends the visitor to /get-started when routesToGetStarted, before the link knows it (the first render). */
   onClick: (e: MouseEvent<HTMLAnchorElement>) => void;
 };
 
@@ -25,9 +26,11 @@ export type DesktopDownload = {
 export function useDesktopDownload(direct = false): DesktopDownload {
   const download = useLatestDesktopDownload();
   const onClick = useMobileGetStarted(direct);
-  const [routesToGetStarted, setRoutesToGetStarted] = useState<boolean | null>(null);
-  useEffect(() => setRoutesToGetStarted(shouldRouteToGetStarted(direct)), [direct]);
+  const routesToGetStarted = useRoutesToGetStarted(direct);
   if (routesToGetStarted === null) return {href: RELEASES_URL, os: 'mac', detected: null, routesToGetStarted: false, onClick};
-  if (download.platform === 'unknown') return {href: RELEASES_URL, os: null, detected: null, routesToGetStarted, onClick};
-  return {href: download.href, os: download.platform, detected: `${download.platform}-${download.arch}`, routesToGetStarted, onClick};
+  // a link that leads to /get-started goes there whichever way it is opened (a middle click, a new tab), not to an installer
+  if (routesToGetStarted) return {href: GET_STARTED.href, os: null, detected: null, routesToGetStarted, onClick};
+  const {href, platform, arch} = download;
+  const os = platform === 'unknown' ? null : platform;
+  return {href, os, detected: os ? `${os}-${arch}` : null, routesToGetStarted, onClick};
 }

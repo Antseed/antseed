@@ -1,20 +1,33 @@
-import {useState, type JSX} from 'react';
+import {useState, type JSX, type ReactNode} from 'react';
 import clsx from 'clsx';
 import {Button, Heading} from '../../components';
 import {isMobileDevice} from '../../lib/mobileDevice';
 import {ALL_VERSIONS_URL} from '../../lib/useLatestDesktopDownload';
-import {GET_STARTED, GET_STARTED_SHARE_TITLE} from '../../lib/useMobileGetStarted';
+import {GET_STARTED} from '../../lib/getStarted';
 import {useShare} from '../../lib/useShare';
 import {DownloadButton} from '../../parts/DownloadButton/DownloadButton';
 import {LinkField} from '../../parts/LinkField';
 import styles from './GetStarted.module.css';
 
-/** `action`: the step's one button, if it has one: open Telegram, or install Antseed Desktop. */
-type Step = {image: string; alt: string; width: number; height: number; text: string; flush?: boolean; action?: 'telegram' | 'install'};
+/** `action`: the step's one button, if it has one. */
+type Step = {image: string; alt: string; width: number; height: number; text: string; flush?: boolean; action?: ReactNode};
+
+/**
+ * The last step's action. A computer that opened the shared link, in a window of any width, gets the download; anything else (a phone
+ * or tablet, or a computer the device check takes for one, such as a touch-only Linux laptop) a plain link to every installer. It only
+ * mounts in the browser (useStep opens on screen 1), so the device is known on its first render.
+ */
+function InstallAction(): JSX.Element {
+  const [computer] = useState(() => !isMobileDevice());
+  return computer
+    ? <DownloadButton label="os" className={styles.wide} direct />
+    : <a className={styles.installers} href={ALL_VERSIONS_URL} target="_blank" rel="noopener noreferrer">View desktop installers&nbsp;↗</a>;
+}
 
 const STEPS: readonly Step[] = [
   {
-    image: '/img/get-started/step-botfather.webp', width: 1930, height: 730, action: 'telegram',
+    image: '/img/get-started/step-botfather.webp', width: 1930, height: 730,
+    action: <Button href="https://t.me/BotFather" variant="ghost" className={styles.wide}>Open Telegram&nbsp;↗</Button>,
     alt: 'Telegram chat with @BotFather showing the /newbot command',
     text: 'In Telegram, message @BotFather, send /newbot, and pick any name.',
   },
@@ -24,7 +37,7 @@ const STEPS: readonly Step[] = [
     text: "You'll get a token back, keep it, you'll paste it into Antseed Desktop after installing.",
   },
   {
-    image: '/img/get-started/step-vpr.webp', width: 684, height: 400, flush: true, action: 'install',
+    image: '/img/get-started/step-vpr.webp', width: 684, height: 400, flush: true, action: <InstallAction />,
     alt: "Antseed Desktop's Telegram Bot settings with the token field",
     text: 'When you get to your computer, install Antseed Desktop and paste the token into it.',
   },
@@ -32,10 +45,7 @@ const STEPS: readonly Step[] = [
 
 /** Screen 2: create the bot now, paste its token into Antseed Desktop later. */
 export function Instructions({onBack}: {onBack: () => void}): JSX.Element {
-  const {share, copied, manual} = useShare(GET_STARTED_SHARE_TITLE, GET_STARTED);
-  // a computer opened the shared link, in a window of any width: the last step offers the download. This screen only mounts in the
-  // browser (useStep opens on screen 1), so the device is known on its first render.
-  const [computer] = useState(() => !isMobileDevice());
+  const {share, copied, manual} = useShare(GET_STARTED.shareTitle, GET_STARTED.href);
   return (
     <div className={styles.screen}>
       <header className={styles.bar}>
@@ -52,11 +62,7 @@ export function Instructions({onBack}: {onBack: () => void}): JSX.Element {
               <span className={styles.number}>{i + 1}</span>
               <p>{s.text}</p>
             </div>
-            {s.action === 'telegram' && <Button href="https://t.me/BotFather" variant="ghost" className={styles.wide}>Open Telegram&nbsp;↗</Button>}
-            {s.action === 'install' && (computer
-              ? <DownloadButton label="os" className={styles.wide} direct />
-              // a phone or tablet, or a computer the device check takes for one (a touch-only Linux laptop): every installer, a plain link
-              : <a className={styles.installers} href={ALL_VERSIONS_URL} target="_blank" rel="noopener noreferrer">View desktop installers&nbsp;↗</a>)}
+            {s.action}
           </li>
         ))}
       </ol>
