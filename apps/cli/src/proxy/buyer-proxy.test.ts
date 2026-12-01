@@ -7,10 +7,9 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { invokeProxy, makeProxyRequest, makeProxyResponse } from './proxy-test-support.js'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
-import { ResourceRoutes } from './resource-routes.js'
 import {
   ANTSEED_BUYER_FAULT_ERROR_CODE,
   ANTSEED_FAULT_ATTRIBUTION_HEADER,
@@ -1500,12 +1499,10 @@ for (const provider of ['venice'] as const) {
       assert.deepEqual(state, { unrelated: 'preserved' })
       const saved = JSON.parse(await readFile(join(directory, 'buyer.video-routes.json'), 'utf8'))
       assert.equal(saved.resourceRoutes.length, 2)
-      const restored = new ResourceRoutes()
-      restored.hydrate(saved.resourceRoutes)
       const restarted = makeBuyerProxyWithPeers(peers, peers, permissiveRouter())
       ;(restarted as any)._stateDir = directory
       ;(restarted as any)._stateFile = join(directory, 'buyer.state.json')
-      ;(restarted as any)._resourceRoutes = restored
+      await (restarted as any)._loadResourceRoutes()
       ;(restarted as any)._node.sendRequest = (proxy as any)._node.sendRequest
       ;(restarted as any)._node.sendRequestStream = (proxy as any)._node.sendRequestStream
       ;(restarted as any)._pinnedPeer = peers[1]!.peerId
@@ -1655,66 +1652,78 @@ test('an unknown video job is not said to be retired while the saved routes coul
   assert.equal(unread.headers['x-antseed-video-job-retired'], undefined)
 })
 
-function savedVideoRoute(resourceId: string, seller: string) {
-  return { protocol: 'venice-video', resourceId, sellerPeerId: seller.repeat(40), provider: 'venice', service: 'video-model', createdAt: Date.now() }
+function savedVideoRoute(resourceId: string, seller: string, createdAt = Date.now()) {
+  return { protocol: 'venice-video', resourceId, sellerPeerId: seller.repeat(40), provider: 'venice', service: 'video-model', createdAt }
 }
 
-/** A proxy whose state lives in `directory`, holding the given files. */
-async function makeVideoRoutesFixture(directory: string, files: { state?: unknown; routes?: string }) {
+/** A proxy whose state lives in a fresh directory holding the given files. */
+async function makeVideoRoutesFixture(t: TestContext, files: { state?: unknown; routes?: unknown }, port = 0) {
+  const directory = await mkdtemp(join(tmpdir(), 'video-routes-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
   if (files.state !== undefined) await writeFile(join(directory, 'buyer.state.json'), JSON.stringify(files.state))
-  if (files.routes !== undefined) await writeFile(join(directory, 'buyer.video-routes.json'), files.routes)
-  const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter())
-  ;(proxy as any)._stateDir = directory
-  ;(proxy as any)._stateFile = join(directory, 'buyer.state.json')
+  if (files.routes !== undefined) await writeFile(join(directory, 'buyer.video-routes.json'), typeof files.routes === 'string' ? files.routes : JSON.stringify(files.routes))
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+    port,
+    dataDir: directory,
+    node: { router: null, on: () => {}, startBackgroundPeerDiscoverySweep: () => {} } as any,
+    backgroundRefreshIntervalMs: 60 * 60_000,
+  })
+  ;(proxy as any)._refreshPeersNow = async () => []
   const readJson = async (name: string) => JSON.parse(await readFile(join(directory, name), 'utf8'))
-  return { proxy, readJson }
+  return { proxy: proxy as any, readJson }
 }
 
-test('video routes an earlier version saved in buyer.state.json move to their own file on start', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'video-routes-move-'))
-  try {
-    const route = savedVideoRoute('job', 'a')
-    const { proxy, readJson } = await makeVideoRoutesFixture(directory, { state: { discoveredPeers: [], resourceRoutes: [route] } })
-    await (proxy as any)._loadResourceRoutes()
-    assert.deepEqual((proxy as any)._resourceRoutes.resolve('venice-video', 'job'), route)
-    assert.deepEqual(await readJson('buyer.video-routes.json'), { resourceRoutes: [route] })
-    // The peer cache, written every 30 s, no longer carries them.
-    assert.deepEqual(await readJson('buyer.state.json'), { discoveredPeers: [] })
-  } finally {
-    await rm(directory, { recursive: true, force: true })
-  }
+test('video routes an earlier version saved in buyer.state.json move to their own file once the buyer listens', async (t) => {
+  const route = savedVideoRoute('job', 'a')
+  const state = { discoveredPeers: [], resourceRoutes: [route] }
+  const { proxy, readJson } = await makeVideoRoutesFixture(t, { state })
+  await proxy._loadResourceRoutes()
+  assert.deepEqual(proxy._resourceRoutes.resolve('venice-video', 'job'), route)
+  assert.deepEqual(await readJson('buyer.state.json'), state, 'reading the routes writes nothing')
+  await proxy.start()
+  await proxy.stop()
+  assert.deepEqual((await readJson('buyer.video-routes.json')).resourceRoutes, [route])
+  // The peer cache, written every 30 s, no longer carries them.
+  assert.equal('resourceRoutes' in await readJson('buyer.state.json'), false)
 })
 
-test('routes left in buyer.state.json by a move cut short are dropped, and the routes file is used', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'video-routes-leftover-'))
-  try {
-    const stale = savedVideoRoute('stale', 'b')
-    const route = savedVideoRoute('job', 'a')
-    const { proxy, readJson } = await makeVideoRoutesFixture(directory, {
-      state: { discoveredPeers: [], resourceRoutes: [stale] },
-      routes: JSON.stringify({ resourceRoutes: [route] }),
-    })
-    await (proxy as any)._loadResourceRoutes()
-    assert.deepEqual((proxy as any)._resourceRoutes.resolve('venice-video', 'job'), route)
-    assert.equal((proxy as any)._resourceRoutes.resolve('venice-video', 'stale'), null)
-    assert.deepEqual(await readJson('buyer.state.json'), { discoveredPeers: [] })
-  } finally {
-    await rm(directory, { recursive: true, force: true })
-  }
+test('a buyer that finds its port taken leaves the saved video routes where they are', async (t) => {
+  const holder = createServer()
+  await new Promise<void>((resolve) => holder.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise<void>((resolve) => holder.close(() => resolve())))
+  const state = { discoveredPeers: [], resourceRoutes: [savedVideoRoute('job', 'a')] }
+  const { proxy, readJson } = await makeVideoRoutesFixture(t, { state }, (holder.address() as AddressInfo).port)
+  await assert.rejects(proxy.start(), { code: 'EADDRINUSE' })
+  assert.deepEqual(await readJson('buyer.state.json'), state)
+  await assert.rejects(readJson('buyer.video-routes.json'), { code: 'ENOENT' })
 })
 
-test('an unreadable routes file leaves every job unretired and the old copy in place', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'video-routes-unreadable-'))
-  try {
-    const route = savedVideoRoute('job', 'a')
-    const state = { discoveredPeers: [], resourceRoutes: [route] }
-    const { proxy, readJson } = await makeVideoRoutesFixture(directory, { state, routes: '{"resourceRoutes": [' })
-    await (proxy as any)._loadResourceRoutes()
-    assert.equal((proxy as any)._resourceRoutesUnread, true)
-    assert.deepEqual(await readJson('buyer.state.json'), state)
-  } finally {
-    await rm(directory, { recursive: true, force: true })
-  }
+test('after a rollback, routes the older buyer saved are kept and routes moved before it are not restored', async (t) => {
+  const savedAt = Date.now() - 60_000
+  const moved = savedVideoRoute('moved', 'a', savedAt - 1_000)
+  // Left in buyer.state.json by a move cut short; retired since, so the routes file no longer has it.
+  const retired = savedVideoRoute('retired', 'b', savedAt - 2_000)
+  const rollback = savedVideoRoute('rollback', 'c', savedAt + 1_000)
+  const { proxy, readJson } = await makeVideoRoutesFixture(t, {
+    state: { discoveredPeers: [], resourceRoutes: [moved, retired, rollback] },
+    routes: { savedAt, resourceRoutes: [moved] },
+  })
+  await proxy._loadResourceRoutes()
+  await proxy._moveLegacyResourceRoutes()
+  assert.deepEqual(proxy._resourceRoutes.resolve('venice-video', 'moved'), moved)
+  assert.deepEqual(proxy._resourceRoutes.resolve('venice-video', 'rollback'), rollback)
+  assert.equal(proxy._resourceRoutes.resolve('venice-video', 'retired'), null)
+  assert.deepEqual((await readJson('buyer.video-routes.json')).resourceRoutes, [moved, rollback])
+  assert.deepEqual(await readJson('buyer.state.json'), { discoveredPeers: [] })
+})
+
+test('an unreadable routes file leaves every job unretired and the old copy in place', async (t) => {
+  const state = { discoveredPeers: [], resourceRoutes: [savedVideoRoute('job', 'a')] }
+  const { proxy, readJson } = await makeVideoRoutesFixture(t, { state, routes: '{"resourceRoutes": [' })
+  await proxy._loadResourceRoutes()
+  await proxy._moveLegacyResourceRoutes()
+  assert.equal(proxy._resourceRoutesUnread, true)
+  assert.deepEqual(await readJson('buyer.state.json'), state)
 })
 
 test('a video job that reports failed is retired: later retrieves never reach the seller, so it cannot be charged', async () => {

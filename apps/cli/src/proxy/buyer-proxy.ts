@@ -1482,9 +1482,11 @@ export class BuyerProxy {
   private readonly _videoDownloadSlots: VideoDownloadSlots
   /** Retrieves of one video job run one at a time, so a job retired as failed cannot be delivered by a retrieve already under way. */
   private readonly _videoJobQueues = new Map<string, Promise<void>>()
-  /** Jobs whose retirement is being saved: left out of the saved routes, still routable in memory until the save succeeds. */
   /** The saved video routes existed but could not be read at start (see `start`). */
   private _resourceRoutesUnread = false
+  /** Routes were found in buyer.state.json, where earlier versions saved them, and are not yet moved out. */
+  private _legacyResourceRoutesFound = false
+  /** Jobs whose retirement is being saved: left out of the saved routes, still routable in memory until the save succeeds. */
   private readonly _retiringVideoJobs = new Set<string>()
 
   private _cachedPeers: PeerInfo[] = []
@@ -2581,6 +2583,7 @@ export class BuyerProxy {
     // time: the desktop and the gateway start a new one only after the old
     // one has exited, so no older version is left to write the file again.
     await removeLegacyConversationFiles(this._stateDir)
+    await this._moveLegacyResourceRoutes()
     this._startBackgroundRefresh()
     this._startSuspendHeartbeat()
     // Trigger initial discovery immediately so the desktop can show services
@@ -2875,29 +2878,43 @@ export class BuyerProxy {
 
   /**
    * Reads the saved video routes. Earlier versions kept them in
-   * buyer.state.json: they move to their own file, then leave the state file.
+   * buyer.state.json: routes found there are read now and moved once this
+   * buyer owns the listener (`_moveLegacyResourceRoutes`).
    */
   private async _loadResourceRoutes(): Promise<void> {
-    let movedFromStateFile = false
+    // When the routes file was last written; null while there is none yet.
+    let savedAt: number | null = null
     try {
-      this._resourceRoutes.hydrate(JSON.parse(await readFile(this._videoRoutesFile, 'utf8')).resourceRoutes)
+      const saved = JSON.parse(await readFile(this._videoRoutesFile, 'utf8'))
+      this._resourceRoutes.hydrate(saved.resourceRoutes)
+      savedAt = Number.isFinite(saved.savedAt) ? saved.savedAt : Infinity
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return this._markResourceRoutesUnread(error)
-      try {
-        const state = JSON.parse(await readFile(this._stateFile, 'utf8'))
-        if (state.resourceRoutes === undefined) return
-        this._resourceRoutes.hydrate(state.resourceRoutes)
-        movedFromStateFile = true
-      } catch (stateError) {
-        if ((stateError as NodeJS.ErrnoException).code !== 'ENOENT') this._markResourceRoutesUnread(stateError)
-        return
-      }
     }
-    // A move cut short between its two writes leaves the old copy behind: it is dropped on a later start.
-    if (!movedFromStateFile && !('resourceRoutes' in (await readJsonStateFileKeys(this._stateFile, ['resourceRoutes']) ?? {}))) return
+    let legacy: unknown
     try {
-      if (movedFromStateFile) await this._persistResourceRoutes()
-      await this._mergeStateFile({ resourceRoutes: undefined })
+      legacy = JSON.parse(await readFile(this._stateFile, 'utf8')).resourceRoutes
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') this._markResourceRoutesUnread(error)
+      return
+    }
+    if (legacy === undefined) return
+    // Routes created before the routes file was last written were moved
+    // already, and a job retired since must stay retired. Later ones come from
+    // an older buyer run after this one (a rollback) and are kept.
+    const movedBefore = savedAt
+    this._resourceRoutes.hydrate(Array.isArray(legacy) && movedBefore !== null
+      ? legacy.filter((route) => route?.createdAt > movedBefore)
+      : legacy)
+    this._legacyResourceRoutesFound = true
+  }
+
+  /** Writes the routes found in buyer.state.json to their own file, then removes them from the state file. */
+  private async _moveLegacyResourceRoutes(): Promise<void> {
+    if (!this._legacyResourceRoutesFound) return
+    try {
+      await this._persistResourceRoutes()
+      if (await this._mergeStateFile({ resourceRoutes: undefined })) this._legacyResourceRoutesFound = false
     } catch (error) {
       console.warn(`[buyer-proxy] Could not move saved video routes to ${VIDEO_ROUTES_FILE}: ${error instanceof Error ? error.message : String(error)}`)
     }
@@ -2911,6 +2928,7 @@ export class BuyerProxy {
 
   private async _persistResourceRoutes(): Promise<void> {
     const write = this._stateWriteChain.then(() => mergeJsonStateFile(this._stateDir, this._videoRoutesFile, {
+      savedAt: Date.now(),
       resourceRoutes: this._resourceRoutes.snapshot().filter((route) => !this._retiringVideoJobs.has(`${route.protocol}\n${route.resourceId}`)),
     }))
     this._stateWriteChain = write.catch(() => {})
