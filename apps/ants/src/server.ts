@@ -150,21 +150,37 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
     const saved = JSON.parse(await readFile(historyPath, 'utf8')) as Array<[number, string]>;
     for (const [positionId, owner] of saved) if (Number.isSafeInteger(positionId) && positionId > 0 && /^0x[0-9a-fA-F]{40}$/.test(owner)) context.localPositionIds.set(positionId, owner);
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Could not read local position history. Preserve the file and resolve the error before continuing.', { cause: error }); }
-  /** Remember positions `hash` created for `owner` (the wallet that started the action, which may since have switched). */
+  /** Saves run one at a time, so an older snapshot can never be renamed over a newer one. */
+  let historySaved: Promise<void> = Promise.resolve();
+  const saveHistory = () => {
+    const save = historySaved.then(async () => {
+      await mkdir(path.dirname(historyPath), { recursive: true, mode: 0o700 });
+      const temporary = `${historyPath}.${randomBytes(8).toString('hex')}.tmp`;
+      await writeFile(temporary, JSON.stringify([...context.localPositionIds]), { mode: 0o600 });
+      await rename(temporary, historyPath);
+    });
+    historySaved = save.catch(() => {});
+    return save;
+  };
+  /**
+   * Remember positions `hash` created for `owner` (the wallet that started the action, which may since have switched).
+   * Best-effort bookkeeping: an RPC hiccup or a full disk is logged and never fails the step that confirmed.
+   */
   const rememberTransaction = async (hash: string, owner: string = context.address) => {
-    const receipt = await context.provider().getTransactionReceipt(hash);
-    if (!receipt || receipt.status !== 1) return;
-    const wallet = receipt.from.toLowerCase();
-    const previous = context.positionReadBarriers.get(wallet);
-    context.positionReadBarriers.set(wallet, { block: Math.max(previous?.block ?? 0, receipt.blockNumber), at: Math.max(previous?.at ?? 0, Math.floor(Date.now() / 1000)) });
-    const ids = receipt.logs.filter(log => log.address.toLowerCase() === chain.sellerPoolsAddress?.toLowerCase() && log.topics.length === 4 && log.topics[0] === eventId('Transfer(address,address,uint256)')).map(log => Number(BigInt(log.topics[3]!)));
-    if (!ids.length) return;
-    const positions = await context.requirePools().positionsBatch([...new Set(ids)]);
-    for (const position of positions) if (position.owner.toLowerCase() === owner.toLowerCase()) context.localPositionIds.set(position.id, position.owner);
-    await mkdir(path.dirname(historyPath), { recursive: true, mode: 0o700 });
-    const temporary = `${historyPath}.${randomBytes(8).toString('hex')}.tmp`;
-    await writeFile(temporary, JSON.stringify([...context.localPositionIds]), { mode: 0o600 });
-    await rename(temporary, historyPath);
+    try {
+      const receipt = await context.provider().getTransactionReceipt(hash);
+      if (!receipt || receipt.status !== 1) return;
+      const wallet = receipt.from.toLowerCase();
+      const previous = context.positionReadBarriers.get(wallet);
+      context.positionReadBarriers.set(wallet, { block: Math.max(previous?.block ?? 0, receipt.blockNumber), at: Math.max(previous?.at ?? 0, Math.floor(Date.now() / 1000)) });
+      const ids = receipt.logs.filter(log => log.address.toLowerCase() === chain.sellerPoolsAddress?.toLowerCase() && log.topics.length === 4 && log.topics[0] === eventId('Transfer(address,address,uint256)')).map(log => Number(BigInt(log.topics[3]!)));
+      if (!ids.length) return;
+      const positions = await context.requirePools().positionsBatch([...new Set(ids)]);
+      for (const position of positions) if (position.owner.toLowerCase() === owner.toLowerCase()) context.localPositionIds.set(position.id, position.owner);
+      await saveHistory();
+    } catch (error) {
+      console.warn(`[ants] could not record transaction ${hash}: ${describeError(error)}`);
+    }
   };
   // Browser sessions have no wallet at startup; one journal per chain, with jobs tagged by owner.
   const journalPath = path.join(dataDir, 'ants-activity', browserSigning ? `${statePrefix}-browser.json` : `${statePrefix}-${context.address.toLowerCase()}.json`);
@@ -186,8 +202,7 @@ export async function createAntsServer(options: AntsServerOptions): Promise<Ants
      */
     const recordLateConfirmation = async (job: JobView, hash: string) => {
       context.invalidate();
-      try { await rememberTransaction(hash, job.owner); }
-      catch (error) { console.warn(`[ants] could not record transaction ${hash}: ${describeError(error)}`); }
+      await rememberTransaction(hash, job.owner);
       jobs.recordLate(job.id, 'Sent by your wallet after you cancelled', hash);
       context.invalidate();
       views.invalidate();

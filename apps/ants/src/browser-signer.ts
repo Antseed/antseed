@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { safeWalletFailure } from './wallet-errors.js';
+import { CONFIRMATION_WINDOW_MS } from './confirmation-window.js';
 import { AbstractSigner, getAddress, isError, resolveProperties, type Provider, type TransactionReceipt, type TransactionRequest, type TransactionResponse, type TypedDataDomain, type TypedDataField } from 'ethers';
 
 function isTimeout(err: unknown): boolean {
@@ -38,9 +39,8 @@ interface Abandoned extends Reviewed {
 const APPROVAL_IDLE_MS = 10 * 60_000;
 /** How long an opened wallet prompt may sit before the request expires. */
 const APPROVAL_WINDOW_MS = 30 * 60_000;
-/** One receipt poll slice; slices repeat until CONFIRMATION_MAX_MS. */
+/** One receipt poll slice; slices repeat until CONFIRMATION_WINDOW_MS. */
 const CONFIRMATION_SLICE_MS = 180_000;
-const CONFIRMATION_MAX_MS = 30 * 60_000;
 const TRANSACTION_LOOKUP_ATTEMPTS = 5;
 const TRANSACTION_LOOKUP_DELAY_MS = 2_000;
 
@@ -199,7 +199,7 @@ export class BrowserSigning {
   }
   /** ethers 6 rejects with TIMEOUT rather than resolving null; keep polling in slices while the transaction may still land. */
   private async awaitReceipt(provider: Provider, hash: string): Promise<TransactionReceipt | null> {
-    const deadline = Date.now() + CONFIRMATION_MAX_MS;
+    const deadline = Date.now() + CONFIRMATION_WINDOW_MS;
     while (Date.now() < deadline) {
       try {
         const receipt = await provider.waitForTransaction(hash, 1, Math.min(CONFIRMATION_SLICE_MS, deadline - Date.now()));

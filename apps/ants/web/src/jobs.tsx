@@ -6,6 +6,7 @@ import { href } from './router';
 import { describeError } from './format';
 import { readStartedJobs, rememberStartedJob } from './job-session';
 import { useWalletReadiness } from './wallet-readiness';
+import { CONFIRMATION_WINDOW_MS } from '../../src/confirmation-window';
 
 /*
  * Session transaction state, modelled on Uniswap's transaction UX: a pending
@@ -16,8 +17,6 @@ import { useWalletReadiness } from './wallet-readiness';
  */
 
 const POLL_MS = 2000;
-/** How long a cancelled request is watched for a late transaction: the server's 30-minute confirmation window. */
-const FOLLOW_MS = 30 * 60_000;
 
 const hashedSteps = (job: JobView | undefined) => job?.steps.filter(step => !!step.hash).length ?? 0;
 const TOAST_MS = 8000;
@@ -210,7 +209,7 @@ export function JobsProvider({ children }: { children: ReactNode }) {
   followingRef.current = following;
   const followJob = useCallback((id: string) => {
     const after = hashedSteps(jobsRef.current.find(job => job.id === id));
-    setFollowing(list => list.some(item => item.id === id) ? list : [...list, { id, after, until: Date.now() + FOLLOW_MS }]);
+    setFollowing(list => list.some(item => item.id === id) ? list : [...list, { id, after, until: Date.now() + CONFIRMATION_WINDOW_MS }]);
   }, []);
 
   const silentRef = useRef(true);

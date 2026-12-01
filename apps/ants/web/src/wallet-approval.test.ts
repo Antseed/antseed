@@ -65,4 +65,16 @@ describe('wallet approval guard', () => {
     guard.release('first');
     expect(guard.currentJob).toBeUndefined();
   });
+
+  it('does not open the wallet when a cancel finishes while the server still reports the request open', async () => {
+    const guard = new ApprovalGuard();
+    guard.claim('first');
+    let answer!: (live: boolean) => void;
+    // The server answered "open" before it processed the cancel, but that answer arrives last.
+    const ready = guard.readyToPrompt('first', () => new Promise<boolean>(resolve => { answer = resolve; }));
+    await Promise.resolve();
+    expect(await guard.cancel('first', async () => {})).toEqual({ ok: true, released: true });
+    answer(true);
+    expect(await ready).toBe(false);
+  });
 });

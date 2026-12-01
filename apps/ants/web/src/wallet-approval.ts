@@ -7,32 +7,30 @@ export type CancelOutcome = { ok: true; released: boolean } | { ok: false; error
  * cancel's outcome is known.
  */
 export class ApprovalGuard {
-  private active: string | null = null;
-  /** The job of the claimed request, for watching it after a cancel. */
-  private activeJob: string | undefined;
+  /** The claimed request and its job (for watching it after a cancel), released together. */
+  private claimed: { id: string; jobId?: string } | null = null;
   private readonly cancelled = new Set<string>();
   private readonly cancels = new Map<string, Promise<CancelOutcome>>();
 
   get current(): string | null {
-    return this.active;
+    return this.claimed?.id ?? null;
+  }
+
+  get currentJob(): string | undefined {
+    return this.claimed?.jobId;
   }
 
   /** Take the guard for `id`; false while another request is being approved. */
   claim(id: string, jobId?: string): boolean {
-    if (this.active) return false;
-    this.active = id;
-    this.activeJob = jobId;
+    if (this.claimed) return false;
+    this.claimed = { id, jobId };
     return true;
-  }
-
-  get currentJob(): string | undefined {
-    return this.active ? this.activeJob : undefined;
   }
 
   /** Release the guard if `id` still holds it; true when it did. */
   release(id: string): boolean {
-    if (this.active !== id) return false;
-    this.active = null;
+    if (this.claimed?.id !== id) return false;
+    this.claimed = null;
     return true;
   }
 
@@ -62,11 +60,18 @@ export class ApprovalGuard {
   /**
    * After `begin` returns: wait for a cancel in flight, then open the wallet only if `id` is still held
    * here and the server still has it open. A cancel whose answer was lost looks failed to this tab,
-   * so the server's state, not the cancel's outcome, decides.
+   * so the server's state, not the cancel's outcome, decides; a cancel that lands while the server answers wins.
    */
   async readyToPrompt(id: string, isLive: () => Promise<boolean>): Promise<boolean> {
     await this.cancels.get(id);
-    if (this.active !== id || this.cancelled.has(id)) return false;
-    return isLive();
+    if (!this.holds(id)) return false;
+    const live = await isLive();
+    // A cancel can start and finish while the server's answer is on its way, so check again.
+    return live && this.holds(id);
+  }
+
+  /** `id` is still claimed here and no cancel has started for it. */
+  private holds(id: string): boolean {
+    return this.claimed?.id === id && !this.cancelled.has(id);
   }
 }

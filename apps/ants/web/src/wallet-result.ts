@@ -20,7 +20,8 @@ export class WalletResultDelivery {
   }
 
   get hasCancelledResults(): boolean {
-    return [...this.cancelled.keys()].some(id => this.results.has(id));
+    for (const id of this.results.keys()) if (this.cancelled.has(id)) return true;
+    return false;
   }
 
   async deliver(activeId: string | null): Promise<void> {

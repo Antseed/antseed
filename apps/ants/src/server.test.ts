@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Wallet, id, toBeHex, zeroPadValue, type TransactionReceipt } from 'ethers';
@@ -9,6 +9,12 @@ import { BrowserSigning } from './browser-signer.js';
 import { JobRunner } from './jobs.js';
 import * as routes from './routes.js';
 import * as service from './service/index.js';
+
+// Passes through; one test holds a history write back to force overlapping saves.
+vi.mock('node:fs/promises', async (actual) => {
+  const fs = await actual<typeof import('node:fs/promises')>();
+  return { ...fs, writeFile: vi.fn(fs.writeFile) };
+});
 
 const directories: string[] = [];
 const servers: AntsServer[] = [];
@@ -315,6 +321,46 @@ afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => server.close()));
   await Promise.all(directories.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   vi.restoreAllMocks();
+});
+
+it('keeps every position when two confirmations save history at the same time', async () => {
+  vi.spyOn(AntsContext.prototype, 'selectRpc').mockResolvedValue();
+  const registration = vi.spyOn(routes, 'registerRoutes');
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'ants-history-race-test-'));
+  directories.push(dataDir);
+  const address = Wallet.createRandom().address;
+  const pools = Wallet.createRandom().address;
+  // A read-only session for `address`, so positions belong to it without connecting a browser wallet.
+  const options = { port: 0, dataDir, address, browserWallet: false, readOnly: true, chain: { chainId: 'base-local' as const, evmChainId: 31337, rpcUrl: 'http://127.0.0.1:1', fallbackRpcUrls: [], explorerApiUrl: '', sellerPoolsAddress: pools } };
+  const server = await createAntsServer(options);
+  servers.push(server);
+  const topic = (value: string | bigint) => zeroPadValue(toBeHex(value), 32);
+  const minted = (position: bigint) => ({ from: address, status: 1, blockNumber: 5, logs: [{ address: pools, topics: [id('Transfer(address,address,uint256)'), topic(0n), topic(address), topic(position)] }] }) as unknown as TransactionReceipt;
+  vi.spyOn(server.context.provider(), 'getTransactionReceipt').mockImplementation(async (hash) => minted(hash === `0x${'ab'.repeat(32)}` ? 7n : 8n));
+  // The second confirmation reads its position only after the first save took its snapshot,
+  // and the first save is held back, so an unordered second save would land first and be overwritten.
+  let readSecond!: () => void;
+  const secondRead = new Promise<void>(resolve => { readSecond = resolve; });
+  vi.spyOn(server.context, 'requirePools').mockReturnValue({ positionsBatch: async (ids: number[]) => {
+    if (ids.includes(8)) await secondRead;
+    return ids.map(position => ({ id: position, owner: address }));
+  } } as never);
+  const { writeFile: realWriteFile } = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  let finishFirst!: () => void;
+  const firstHeld = new Promise<void>(resolve => { finishFirst = resolve; });
+  vi.mocked(writeFile).mockImplementationOnce(async (...args: Parameters<typeof realWriteFile>) => { await firstHeld; return realWriteFile(...args); });
+  const rememberTransaction = registration.mock.calls[0]![1].rememberTransaction!;
+  const saves = Promise.all([rememberTransaction(`0x${'ab'.repeat(32)}`), rememberTransaction(`0x${'cd'.repeat(32)}`)]);
+  await vi.waitFor(() => expect(writeFile).toHaveBeenCalledTimes(1));
+  readSecond();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  finishFirst();
+  await saves;
+  await server.close();
+  servers.pop();
+  const restarted = await createAntsServer(options);
+  servers.push(restarted);
+  expect([...restarted.context.localPositionIds.keys()].sort()).toEqual([7, 8]);
 });
 
 it('remembers the latest confirmed transaction in the current dashboard session', async () => {
