@@ -826,6 +826,8 @@ export interface ChatStreamFinishInfo {
   usage: ReportedUsage;
   finishReason: string | null;
   toolCalls: Array<{ index: number; id: string; name: string; arguments: string }>;
+  /** The slot of the tool call written last, which an answer cut at its cap was cut in; null without calls. */
+  lastToolCallIndex: number | null;
 }
 
 export interface ChatStreamCallbacks {
@@ -983,7 +985,7 @@ export function createChatStreamParser(
         const sorted = [...toolCalls.entries()]
           .sort((a, b) => a[0] - b[0])
           .map(([index, tc]) => ({ index, ...tc }));
-        callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted });
+        callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted, lastToolCallIndex: lastSlot });
       }
     },
   };
