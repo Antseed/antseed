@@ -60,10 +60,10 @@ and fill the list. They recognise the upstream by the shape of its answer:
 
 | Plugin | Call | Formats | Levels |
 | --- | --- | --- | --- |
-| `provider-openai` | `GET {base}/v1/models` (next to a rewritten chat path, for example `/v3/models`) | Chat Completions, Responses | `capabilities.reasoning_effort`, or `effort.supported_levels` |
+| `provider-openai` | `GET {base}/v1/models` (next to a rewritten chat path, for example `/v3/models`, or its own rewrite) | Chat Completions, Responses | `capabilities.reasoning_effort`, or `effort.supported_levels` |
 | `provider-local-llm` (llama.cpp server) | `GET {base}/props?model=<model>&autoload=false` | Chat Completions | `chat_template_caps.reasoning_effort_levels` minus `reasoning_effort_rejected` |
 | `provider-local-llm` (Ollama) | `POST {base}/api/show` | Chat Completions | the named levels in `thinking.values` |
-| `provider-anthropic` | `GET https://api.anthropic.com/v1/models`, every page, then `GET /v1/models/{model}` for a model the listing does not name (an alias) | Messages | the levels under `capabilities.effort` whose `supported` is true, when `effort.supported` is true |
+| `provider-anthropic` | `GET https://api.anthropic.com/v1/models`, up to 5 pages, then `GET /v1/models/{model}` for a model the listing does not name (an alias) | Messages | the levels under `capabilities.effort` whose `supported` is true, when `effort.supported` is true |
 | `provider-claude-code`, `provider-claude-oauth` (testing only) | as `provider-anthropic`, with the relay's OAuth token and headers | Messages | as `provider-anthropic` |
 | `provider-openai-responses` (testing only) | `GET {base}/codex/models?client_version=<version>` with the relay's token and account header | Responses | the `effort` of each `supported_reasoning_levels` item |
 
@@ -73,8 +73,10 @@ one list covers them all: an `openai` service that also offers Messages is not f
 that a fallback upstream may serve is not filled, and no service is when
 `OPENAI_BODY_INJECT_JSON` sets `model`. Nor is a service that offers a format whose effort
 field the injection sets (`reasoning_effort`, `reasoning.effort`), or Responses on a path
-other than the one next to the chat path (`/v3/chat/completions` with `/v3/responses`). A
-`/v1/models` path rewrite must be a path on the base URL; otherwise nothing is requested.
+other than the one next to the listing (`/v3/models` with `/v3/responses`). A chat path
+rewrite that does not end in `/chat/completions` has no listing next to it, so nothing is
+read unless `/v1/models` is rewritten too. A `/v1/models` path rewrite must be a path on
+the base URL; otherwise nothing is requested.
 A list the seller configured always wins, and nothing is filled for a service with
 `reasoning: false`. `reasoning: true` is set only when the upstream lists a level other
 than `none` (on Ollama, when it says the model thinks; on Anthropic, when
@@ -103,8 +105,10 @@ count as the same.
 A plugin reads the upstream in `Provider.fillCapabilities()`, not in `init()`, so only a
 host that can reconcile same-name providers reads it: `antseed seller start` calls it once
 per provider, after a successful `init()` and before it announces anything, and a fill
-that throws only prints a warning. A seller built on the SDK calls
-`await provider.fillCapabilities?.()` after `init()` the same way, and, when providers
+that throws only prints a warning and keeps the configured capabilities. It runs the
+providers' reads at the same time, so the start waits at most 30 seconds for them. A
+seller built on the SDK calls `await provider.fillCapabilities?.()` after `init()` the
+same way, and, when providers
 share a name, makes sure they still announce a shared service the same way (the node
 refuses to start otherwise). A host that never calls it announces the configured
 capabilities.

@@ -30,16 +30,18 @@ export function modelEntryReasoning(entry: unknown): UpstreamReasoning | null {
 }
 
 /**
- * The models listing next to the chat endpoint the relay calls: an explicit
- * `/v1/models` rewrite, else the chat rewrite's prefix (`/v3/chat/completions`
- * gives `/v3/models`), else `/v1/models`. A rewrite that is not a string is ignored.
+ * The models listing the fill reads: an explicit `/v1/models` rewrite, else the
+ * listing next to the chat endpoint the relay calls (`/v1/models`, or the chat
+ * rewrite's prefix: `/v3/chat/completions` gives `/v3/models`). Null when the chat
+ * rewrite does not end in `/chat/completions`, since no listing sits next to it.
+ * A rewrite that is not a string is ignored.
  */
-export function modelsListingPath(pathRewrite: Record<string, string> | undefined): string {
+export function modelsListingPath(pathRewrite: Record<string, string> | undefined): string | null {
   const explicit: unknown = pathRewrite?.['/v1/models'];
   if (typeof explicit === 'string' && explicit) return explicit;
   const chat: unknown = pathRewrite?.['/v1/chat/completions'];
-  if (typeof chat === 'string' && chat.endsWith('/chat/completions')) return `${chat.slice(0, -'/chat/completions'.length)}/models`;
-  return '/v1/models';
+  if (typeof chat !== 'string') return '/v1/models';
+  return chat.endsWith('/chat/completions') ? `${chat.slice(0, -'/chat/completions'.length)}/models` : null;
 }
 
 /**
@@ -60,27 +62,25 @@ export function modelsListingUrl(baseUrl: string, path: string): string | null {
 }
 
 /**
- * The formats the listing describes as the relay serves them. None when the body
- * injection sets `model`, since the listing's entry is for another model; not a
- * format whose effort the injection sets (`reasoning_effort`, or `reasoning.effort`
- * or a whole non-object `reasoning`, since it is deep-merged), since the buyer's
- * effort never reaches the upstream; and Responses only when its
- * path keeps the chat path's prefix (`/v3/chat/completions` with `/v3/responses`),
- * next to which the listing is read.
+ * The formats the listing describes as the relay serves them. None when there is
+ * no listing to read ({@link modelsListingPath}), or when the body injection sets
+ * `model`, since the listing's entry is for another model; not a format whose
+ * effort the injection sets (`reasoning_effort`, or `reasoning.effort` or a whole
+ * non-object `reasoning`, since it is deep-merged), since the buyer's effort never
+ * reaches the upstream; and Responses only when its path sits next to the listing
+ * (`/v3/models` with `/v3/responses`).
  */
 export function describedProtocols(pathRewrite: Record<string, string> | undefined, bodyInject: Record<string, unknown>): ServiceApiProtocol[] {
-  if (Object.hasOwn(bodyInject, 'model')) return [];
-  const target = (path: string): string => {
-    const rewritten: unknown = pathRewrite?.[path];
-    return typeof rewritten === 'string' ? rewritten : path;
-  };
+  const listing = modelsListingPath(pathRewrite);
+  if (listing === null || Object.hasOwn(bodyInject, 'model')) return [];
+  const rewrittenResponses: unknown = pathRewrite?.['/v1/responses'];
+  const responses = typeof rewrittenResponses === 'string' ? rewrittenResponses : '/v1/responses';
   const reasoning = asJsonObject(bodyInject.reasoning);
   const injectsResponsesEffort = Object.hasOwn(bodyInject, 'reasoning') && (!reasoning || Object.hasOwn(reasoning, 'effort'));
-  const chat = target('/v1/chat/completions');
-  const responsesNextToChat = chat.endsWith('/chat/completions')
-    && target('/v1/responses') === `${chat.slice(0, -'/chat/completions'.length)}/responses`;
+  const responsesNextToListing = listing.endsWith('/models')
+    && responses === `${listing.slice(0, -'/models'.length)}/responses`;
   return OPENAI_LISTING_PROTOCOLS.filter((protocol) => (protocol === 'openai-responses'
-    ? responsesNextToChat && !injectsResponsesEffort
+    ? responsesNextToListing && !injectsResponsesEffort
     : !Object.hasOwn(bodyInject, 'reasoning_effort')));
 }
 
@@ -106,7 +106,10 @@ export async function announceUpstreamReasoning(
 ): Promise<void> {
   const pending = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
   if (pending.length === 0) return;
-  const url = modelsListingUrl(baseUrl, modelsListingPath(pathRewrite));
+  // Without a listing `describedProtocols` describes nothing, so the plugin sets no fill.
+  const path = modelsListingPath(pathRewrite);
+  if (path === null) return;
+  const url = modelsListingUrl(baseUrl, path);
   if (url === null) {
     warnUnreadListing(baseUrl, `${LISTING_LABEL} (its path rewrite is not a path on the base URL)`);
     return;

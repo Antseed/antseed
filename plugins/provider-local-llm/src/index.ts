@@ -1,5 +1,5 @@
 import type { AntseedProviderPlugin, Provider, ServiceApiProtocol } from '@antseed/node';
-import { BaseProvider, OPENAI_LISTING_PROTOCOLS, StaticTokenProvider, parseServiceAliasMap, parseServiceCapabilitiesJson, parseServicePricingJson, serviceAliasKey, servicesAwaitingReasoning } from '@antseed/provider-core';
+import { BaseProvider, OPENAI_LISTING_PROTOCOLS, StaticTokenProvider, parseServiceAliasMap, parseServiceCapabilitiesJson, parseServicePricingJson, servicesAwaitingReasoning, upstreamModelOf } from '@antseed/provider-core';
 import { announceLocalReasoning } from './reasoning.js';
 
 function parseNonNegativeNumber(raw: string | undefined, key: string, fallback: number): number {
@@ -75,16 +75,18 @@ const plugin: AntseedProviderPlugin = {
           allowedServices,
           serviceApiProtocols,
           serviceCapabilities,
-          (service) => serviceRewriteMap?.[serviceAliasKey(service)] ?? service,
+          upstreamModelOf(serviceRewriteMap),
         )
       : undefined;
 
-    const provider = new BaseProvider({
+    return new BaseProvider({
       name: 'local-llm',
       services: allowedServices,
       pricing,
       ...(serviceApiProtocols ? { serviceApiProtocols } : {}),
       ...(serviceCapabilities ? { serviceCapabilities } : {}),
+      // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
+      fillCapabilities: fillReasoning,
       relay: {
         baseUrl,
         authHeaderName: 'authorization',
@@ -95,8 +97,6 @@ const plugin: AntseedProviderPlugin = {
         serviceRewriteMap,
       },
     });
-    // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
-    return fillReasoning ? Object.assign(provider, { fillCapabilities: fillReasoning }) : provider;
   },
 };
 

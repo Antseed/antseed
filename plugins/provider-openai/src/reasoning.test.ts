@@ -83,6 +83,25 @@ describe('reasoning efforts from the upstream model listing', () => {
     expect(modelsListingPath(undefined)).toBe('/v1/models');
   });
 
+  it('fills nothing when a rewritten chat path has no listing next to it', async () => {
+    const fetchMock = mockFetch(() => json(effortListing));
+    const chat = { '/v1/chat/completions': '/v3/chat/completions?deployment=preview' };
+    const start = (rewrite: Record<string, string>) => startedProvider({
+      OPENAI_BASE_URL: 'https://upstream.example',
+      OPENAI_PATH_REWRITE_JSON: JSON.stringify(rewrite),
+      ANTSEED_ALLOWED_SERVICES: 'reasoner-c',
+    });
+    const unlisted = await start(chat);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(unlisted.serviceCapabilities).toBeUndefined();
+    expect(unlisted.fillCapabilities).toBeUndefined();
+    expect(modelsListingPath(chat)).toBeNull();
+    // The seller names the listing for that deployment.
+    const listed = await start({ ...chat, '/v1/models': '/v3/models' });
+    expect(fetchMock.mock.calls.map((call) => call[0])).toEqual(['https://upstream.example/v3/models']);
+    expect(listed.serviceCapabilities?.['reasoner-c']?.reasoningEfforts).toEqual(['low', 'high', 'max']);
+  });
+
   it('ignores a rewrite that is not a string, and init still resolves', async () => {
     expect(modelsListingPath({ '/v1/chat/completions': 4 } as unknown as Record<string, string>)).toBe('/v1/models');
     expect(modelsListingPath({ '/v1/models': null, '/v1/chat/completions': '/v3/chat/completions' } as unknown as Record<string, string>)).toBe('/v3/models');
@@ -185,10 +204,14 @@ describe('reasoning efforts from the upstream model listing', () => {
     expect(filled(await start({ OPENAI_BODY_INJECT_JSON: '{"reasoning":{"effort":"high"}}' }))).toEqual(['reasoner-c']);
     // Deep-merged: a summary setting keeps the buyer's effort.
     expect(filled(await start({ OPENAI_BODY_INJECT_JSON: '{"reasoning":{"summary":"auto"}}' }))).toEqual(['reasoner-c', 'with-responses']);
-    // Responses elsewhere than next to the chat path the listing is read beside.
+    // Responses elsewhere than next to the listing.
     expect(filled(await start({ OPENAI_PATH_REWRITE_JSON: '{"/v1/chat/completions":"/v3/chat/completions"}' }))).toEqual(['reasoner-c']);
     expect(filled(await start({ OPENAI_PATH_REWRITE_JSON: '{"/v1/responses":"/beta/responses"}' }))).toEqual(['reasoner-c']);
     expect(filled(await start({ OPENAI_PATH_REWRITE_JSON: '{"/v1/chat/completions":"/v3/chat/completions","/v1/responses":"/v3/responses"}' })))
+      .toEqual(['reasoner-c', 'with-responses']);
+    // A listing the seller named: Chat Completions is filled from it, Responses only when it sits next to it.
+    expect(filled(await start({ OPENAI_PATH_REWRITE_JSON: '{"/v1/models":"/custom/models"}' }))).toEqual(['reasoner-c']);
+    expect(filled(await start({ OPENAI_PATH_REWRITE_JSON: '{"/v1/models":"/custom/models","/v1/responses":"/custom/responses"}' })))
       .toEqual(['reasoner-c', 'with-responses']);
   });
 

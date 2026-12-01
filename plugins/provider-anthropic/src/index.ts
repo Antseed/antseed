@@ -11,8 +11,8 @@ import {
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
   parseServicePricingJson,
-  serviceAliasKey,
   servicesAwaitingReasoning,
+  upstreamModelOf,
 } from '@antseed/provider-core';
 
 const ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
@@ -76,16 +76,18 @@ const plugin: AntseedProviderPlugin = {
           allowedServices,
           serviceApiProtocols,
           serviceCapabilities,
-          (service) => serviceRewriteMap?.[serviceAliasKey(service)] ?? service,
+          upstreamModelOf(serviceRewriteMap),
         )
       : undefined;
 
-    const provider = new BaseProvider({
+    return new BaseProvider({
       name: 'anthropic',
       services: allowedServices,
       pricing,
       ...(serviceApiProtocols ? { serviceApiProtocols } : {}),
       ...(serviceCapabilities ? { serviceCapabilities } : {}),
+      // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
+      fillCapabilities: fillReasoning,
       relay: {
         ...anthropicMessagesRelay,
         baseUrl: ANTHROPIC_BASE_URL,
@@ -97,8 +99,6 @@ const plugin: AntseedProviderPlugin = {
         serviceRewriteMap,
       },
     });
-    // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
-    return fillReasoning ? Object.assign(provider, { fillCapabilities: fillReasoning }) : provider;
   },
 };
 

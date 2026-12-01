@@ -38,9 +38,9 @@ export function anthropicModelReasoning(entry: unknown): UpstreamReasoning | nul
 
 /**
  * Announce the effort lists of Messages services the seller did not list
- * itself, from Anthropic's Models API (`GET /v1/models`, every page), read once
- * at start with the relay's base URL, key and `anthropic-version`. The listing
- * names models by id, so a model it does not name (an alias such as
+ * itself, from Anthropic's Models API (`GET /v1/models`, up to `MAX_MODELS_PAGES`
+ * pages), read once at start with the relay's base URL, key and `anthropic-version`.
+ * The listing names models by id, so a model those pages do not name (an alias such as
  * `claude-opus-4-5`) is looked up on its own (`GET /v1/models/{model_id}`, which
  * resolves an alias), a few at a time. The whole read ends after `deadlineMs`.
  * Only each model's effort levels are kept. A service without a usable answer

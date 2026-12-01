@@ -15,9 +15,9 @@ import {
   parseServiceAliasMap,
   parseServicePricingJson,
   OPENAI_LISTING_PROTOCOLS,
-  serviceAliasKey,
   servicesAwaitingReasoning,
   stripRelayRequestHeaders,
+  upstreamModelOf,
 } from '@antseed/provider-core';
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
@@ -319,7 +319,7 @@ const plugin: AntseedProviderPlugin = {
     // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
     const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
 
-    const upstreamModelOf = (service: string) => serviceRewriteMap?.[serviceAliasKey(service)] ?? service;
+    const modelOf = upstreamModelOf(serviceRewriteMap);
     // Upstreams that list each model's reasoning levels (by response shape) fill the lists the seller left unset.
     const fillReasoning = fillsReasoning && serviceCapabilities
       ? () => announceUpstreamReasoning(
@@ -330,17 +330,19 @@ const plugin: AntseedProviderPlugin = {
           reasoningServices,
           serviceApiProtocols,
           serviceCapabilities,
-          upstreamModelOf,
+          modelOf,
         )
       : undefined;
 
-    const relayedProvider = new BaseProvider({
+    const baseProvider = new BaseProvider({
       name: 'openai',
       services: allowedServices,
       pricing,
       ...(serviceApiProtocols ? { serviceApiProtocols } : {}),
       ...(serviceUnitBillingModels ? { serviceUnitBillingModels } : {}),
       ...(serviceCapabilities ? { serviceCapabilities } : {}),
+      // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
+      fillCapabilities: fillReasoning,
       relay: {
         baseUrl,
         authHeaderName: 'authorization',
@@ -356,8 +358,6 @@ const plugin: AntseedProviderPlugin = {
         ...(fallbackUpstreams ? { fallbackUpstreams } : {}),
       },
     });
-    // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
-    const baseProvider: Provider = fillReasoning ? Object.assign(relayedProvider, { fillCapabilities: fillReasoning }) : relayedProvider;
     if (flavor !== 'venice') return baseProvider;
     // Venice lists each speech model's voices; announce them unless the seller listed its own.
     const announceSpeechVoices = serviceCapabilities
@@ -366,7 +366,7 @@ const plugin: AntseedProviderPlugin = {
           allowedServices,
           serviceApiProtocols,
           serviceCapabilities,
-          upstreamModelOf,
+          modelOf,
         )
       : undefined;
     return new VeniceImageEditProvider(baseProvider, imageEditModelMap ?? {}, announceSpeechVoices);

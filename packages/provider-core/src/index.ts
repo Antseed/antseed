@@ -5,7 +5,7 @@ export { StaticTokenProvider, OAuthTokenProvider, createTokenProvider, type Auth
 export { OAuthRefreshError } from './token-providers.js';
 export type { TokenProvider, TokenProviderState, OAuthState, OAuthStateStore } from './token-providers.js';
 export { BaseProvider, type BaseProviderConfig } from './base-provider.js';
-export { normalizeServiceModelMap, parseServiceAliasMap, serviceAliasGroups, serviceAliasKey } from './service-alias.js';
+export { normalizeServiceModelMap, parseServiceAliasMap, serviceAliasGroups, serviceAliasKey, upstreamModelOf } from './service-alias.js';
 export { withPinnedUpstreamModel } from './pinned-upstream-model.js';
 export {
   parseNonNegativeNumber,
@@ -42,16 +42,12 @@ export { readDurableJsonRecord, readJsonRecord, readJsonRecordStrict, writeJsonF
 export { imageAnswer, imageAnswerTooLarge, ImageRequestError, imageDataUrl, imageRequestService, MAX_IMAGE_ANSWER_BYTES, readImageEditForm, type BilledImageForm } from './image-request.js';
 export { classifyRunwareCreate, isRunwareModelId, RUNWARE_ACCOUNT_ERROR_CODES, RUNWARE_DEFAULT_BASE_URL, readRunwareAccountStatus, runwareApiUrl, runwareCreateStatus, runwareData, runwareErrorKind, runwareErrorReason, runwareErrors, runwareTasks, type RunwareCreateAnswer, type RunwareError } from './runware.js';
 export { ANTHROPIC_DEFAULT_VERSION, anthropicMessagesRelay, anthropicRejectedSamplingFields } from './anthropic-messages.js';
-export { ANTHROPIC_PROBE_DEADLINE_MS, announceAnthropicReasoning, anthropicModelReasoning } from './anthropic-reasoning.js';
+export { announceAnthropicReasoning } from './anthropic-reasoning.js';
 export {
   ANTHROPIC_LISTING_PROTOCOLS,
   OPENAI_LISTING_PROTOCOLS,
-  REASONING_EFFORT_PROTOCOLS,
-  UPSTREAM_LISTING_MAX_BYTES,
-  UPSTREAM_LISTING_TIMEOUT_MS,
   fetchUpstreamJson,
   fillReasoningCapabilities,
-  listingHost,
   namesReasoningLevel,
   servicesAwaitingReasoning,
   warnUnreadListing,

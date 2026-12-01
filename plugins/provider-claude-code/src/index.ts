@@ -8,8 +8,8 @@ import {
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
   parseServicePricingJson,
-  serviceAliasKey,
   servicesAwaitingReasoning,
+  upstreamModelOf,
 } from '@antseed/provider-core';
 import { ClaudeCodeTokenProvider } from './claude-code-token.js';
 
@@ -84,16 +84,18 @@ const plugin: AntseedProviderPlugin = {
           allowedServices,
           serviceApiProtocols,
           serviceCapabilities,
-          (service) => serviceRewriteMap?.[serviceAliasKey(service)] ?? service,
+          upstreamModelOf(serviceRewriteMap),
         )
       : undefined;
 
-    const provider = new BaseProvider({
+    return new BaseProvider({
       name: 'claude-code',
       services: allowedServices,
       pricing,
       ...(serviceApiProtocols ? { serviceApiProtocols } : {}),
       ...(serviceCapabilities ? { serviceCapabilities } : {}),
+      // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
+      fillCapabilities: fillReasoning,
       relay: {
         ...anthropicMessagesRelay,
         baseUrl: ANTHROPIC_BASE_URL,
@@ -106,8 +108,6 @@ const plugin: AntseedProviderPlugin = {
         extraHeaders,
       },
     });
-    // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
-    return fillReasoning ? Object.assign(provider, { fillCapabilities: fillReasoning }) : provider;
   },
 };
 

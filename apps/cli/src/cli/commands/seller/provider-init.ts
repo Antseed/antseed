@@ -1,5 +1,5 @@
 import type { Provider } from '@antseed/node'
-import { capabilitiesBeforeFill, type InitializedProvider } from './same-name-capabilities.js'
+import { restoreCapabilities, type InitializedProvider } from './same-name-capabilities.js'
 
 /** Defer only known OAuth renewal failures to model health probes. */
 export async function initializeProvider(provider: Provider, healthChecksEnabled: boolean): Promise<boolean> {
@@ -17,25 +17,33 @@ export async function initializeProvider(provider: Provider, healthChecksEnabled
   }
 }
 
+export interface FilledProvider extends InitializedProvider {
+  /** Why the fill threw, as a warning line; its changes were put back. Null when it did not throw. */
+  fillFailure: string | null
+}
+
 /**
- * Start one provider: `init()` (see {@link initializeProvider}), then, when it is
- * ready, the fill of capabilities the seller left unset (`Provider.fillCapabilities`).
- * `before` is taken between the two, so the same-name step restores only what the
- * fill changed, and a disagreement `init()` made still reaches the node's check. A
- * fill that throws never stops the start: it comes back as `fillFailure`.
+ * Fill the capabilities the seller left unset (`Provider.fillCapabilities`) of every
+ * provider whose `init()` succeeded (`ready`), all at the same time, so the start
+ * waits for the slowest upstream rather than for their sum. Returns the providers
+ * in order. Each `before` is taken after `init()` and before the fill, so the
+ * same-name step restores only what the fill changed, and a disagreement `init()`
+ * made still reaches the node's check; a provider that does not fill keeps its live
+ * map as `before` and is never copied. A fill that throws never stops the start:
+ * what it wrote is put back, and it comes back as `fillFailure`.
  */
-export async function startProvider(
-  provider: Provider,
-  healthChecksEnabled: boolean,
-): Promise<{ ready: boolean; before: InitializedProvider['before']; fillFailure: string | null }> {
-  const ready = await initializeProvider(provider, healthChecksEnabled)
-  const before = capabilitiesBeforeFill(provider)
-  if (!ready) return { ready, before, fillFailure: null }
-  try {
-    await provider.fillCapabilities?.()
-    return { ready, before, fillFailure: null }
-  } catch (err) {
-    const fillFailure = `could not read capabilities from the upstream (${err instanceof Error ? err.message : String(err)}); announcing the configured ones`
-    return { ready, before, fillFailure }
-  }
+export async function fillProviders(started: readonly { provider: Provider; ready: boolean }[]): Promise<FilledProvider[]> {
+  return Promise.all(started.map(async ({ provider, ready }): Promise<FilledProvider> => {
+    const filled: FilledProvider = { provider, before: provider.serviceCapabilities, fillFailure: null }
+    if (!ready || !provider.fillCapabilities) return filled
+    try {
+      // A map that can't be copied is not filled: the fill is skipped and announced as failed.
+      filled.before = provider.serviceCapabilities && structuredClone(provider.serviceCapabilities)
+      await provider.fillCapabilities()
+    } catch (err) {
+      restoreCapabilities(filled)
+      filled.fillFailure = `could not read capabilities from the upstream (${err instanceof Error ? err.message : String(err)}); announcing the configured ones`
+    }
+    return filled
+  }))
 }

@@ -67,13 +67,14 @@ export function fillReasoningCapabilities(
   upstream: UpstreamReasoning | null | undefined,
 ): boolean {
   if (!upstream || !Array.isArray(upstream.efforts) || upstream.efforts.length === 0) return false;
-  const configured = serviceCapabilities[service] ?? {};
+  const configured = (Object.hasOwn(serviceCapabilities, service) && serviceCapabilities[service]) || {};
   if (configured.reasoning === false || configured.reasoningEfforts !== undefined) return false;
   const next: ServiceCapabilities = { ...configured, reasoningEfforts: [...upstream.efforts] as string[] };
   if (configured.reasoning === undefined && upstream.reasons === true) next.reasoning = true;
   // The announce path's own rule (label pattern, count, duplicates), so a filled list always announces.
   if (validateServiceCapabilityFields(next).length > 0) return false;
-  serviceCapabilities[service] = next;
+  // Defined, not assigned, so a service named `__proto__` is an entry and not the map's prototype.
+  Object.defineProperty(serviceCapabilities, service, { value: next, writable: true, enumerable: true, configurable: true });
   return true;
 }
 

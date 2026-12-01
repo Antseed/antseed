@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import plugin from './index.js';
-import { anthropicModelReasoning, announceAnthropicReasoning } from '@antseed/provider-core';
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {
@@ -230,34 +229,6 @@ describe('reasoning efforts from the Models API', () => {
     for (const service of services) expect(provider.serviceCapabilities?.[service]?.reasoningEfforts).toHaveLength(5);
   });
 
-  it('ends the whole read at one deadline, however many lookups are left', async () => {
-    // Every lookup hangs until the read is aborted.
-    const hang = vi.fn().mockImplementation(async (input: string, init: RequestInit) => {
-      if (new URL(input).pathname === '/v1/models') return json(listing([]));
-      return new Promise((_resolve, reject) => {
-        if (init.signal?.aborted) reject(init.signal.reason);
-        init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
-      });
-    });
-    const capabilities = {};
-    const services = Array.from({ length: 12 }, (_, i) => `alias-${i}`);
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const started = Date.now();
-    try {
-      await announceAnthropicReasoning(
-        'https://api.anthropic.com', {}, services, Object.fromEntries(services.map((s) => [s, ['anthropic-messages' as const]])),
-        capabilities, (service) => service, hang as unknown as typeof fetch, 50,
-      );
-      expect(warn).toHaveBeenCalledTimes(1);
-      // The first four lookups were sent; the rest were not, once the deadline passed.
-      expect(hang).toHaveBeenCalledTimes(5);
-    } finally {
-      warn.mockRestore();
-    }
-    expect(Date.now() - started).toBeLessThan(2_000);
-    expect(capabilities).toEqual({});
-  });
-
   it('reads nothing at init: an older host that never calls fillCapabilities announces the configured capabilities', async () => {
     const fetchMock = mockFetch(() => json(listing([model('model-a', allLevels)])));
     const provider = plugin.createProvider({ ANTHROPIC_API_KEY: 'sk-ant-test', ANTSEED_ALLOWED_SERVICES: 'model-a' });
@@ -276,13 +247,5 @@ describe('reasoning efforts from the Models API', () => {
     });
     expect(provider.serviceCapabilities?.['model-a']).toEqual({ reasoningEfforts: ['high'] });
     expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it('reads only the documented levels', () => {
-    expect(anthropicModelReasoning(null)).toBeNull();
-    expect(anthropicModelReasoning({ capabilities: null })).toBeNull();
-    expect(anthropicModelReasoning({ capabilities: { effort: { supported: 'yes', low: yes } } })).toBeNull();
-    expect(anthropicModelReasoning({ capabilities: { effort: { supported: true, low: yes, ultra: yes, high: { supported: 'true' } } } }))
-      .toEqual({ efforts: ['low'], reasons: false });
   });
 });

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { Provider, ServiceCapabilities } from '@antseed/node'
-import { startProvider } from './provider-init.js'
-import { capabilitiesBeforeFill, restoreDivergedCapabilities, type InitializedProvider } from './same-name-capabilities.js'
+import { fillProviders, initializeProvider } from './provider-init.js'
+import { restoreDivergedCapabilities } from './same-name-capabilities.js'
 
 // The node's own start check, which refuses same-name providers that disagree on a shared service.
 // It is internal to @antseed/node, so the test loads it from the workspace build.
@@ -33,10 +33,11 @@ function makeProvider(
   }
 }
 
-async function startProviders(providers: Provider[]): Promise<{ entries: InitializedProvider[]; warnings: string[] }> {
-  const entries = providers.map((provider) => ({ provider, before: capabilitiesBeforeFill(provider) }))
-  for (const provider of providers) await provider.fillCapabilities?.()
-  return { entries, warnings: restoreDivergedCapabilities(entries) }
+/** As `antseed seller start` starts them: `init()` one by one, then every fill, then the same-name step. */
+async function startProviders(providers: Provider[]): Promise<{ warnings: string[] }> {
+  const started = []
+  for (const provider of providers) started.push({ provider, ready: await initializeProvider(provider, true) })
+  return { warnings: restoreDivergedCapabilities(await fillProviders(started)) }
 }
 
 const filled: ServiceCapabilities = { reasoning: true, reasoningEfforts: ['low', 'high'] }
@@ -50,9 +51,7 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     })
     const b = makeProvider('openai', structuredClone(configured), () => {})
 
-    const entries = [a, b].map((provider) => ({ provider, before: capabilitiesBeforeFill(provider) }))
-    await a.fillCapabilities?.()
-    await b.fillCapabilities?.()
+    const entries = await fillProviders([a, b].map((provider) => ({ provider, ready: true })))
     // Without the restore, the node refuses this start.
     assert.throws(() => assertSameNameUpstreamsAgree([a, b]), /sharing the name "openai" offer "m"/)
 
@@ -106,9 +105,7 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     }
     const a = make(64000, (caps) => { caps.m = { ...caps.m, ...filled } })
     const b = make(32000, () => {})
-    const entries: InitializedProvider[] = []
-    for (const provider of [a, b]) entries.push({ provider, before: (await startProvider(provider, true)).before })
-    assert.deepEqual(restoreDivergedCapabilities(entries), [])
+    assert.deepEqual((await startProviders([a, b])).warnings, [])
     assert.deepEqual(a.serviceCapabilities?.m, { toolUse: true, contextWindow: 64000, ...filled })
     assert.throws(() => assertSameNameUpstreamsAgree([a, b]), /sharing the name "openai" offer "m"/)
   })
@@ -120,5 +117,17 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     assert.deepEqual(warnings, [])
     assert.deepEqual(a.serviceCapabilities, { m: { contextWindow: 64000, ...filled } })
     assert.throws(() => assertSameNameUpstreamsAgree([a, b]))
+  })
+
+  it('does not write to a provider whose capabilities the fill left alone', async () => {
+    // A provider without a fill, whose map is frozen, beside a same-name one whose upstream fills `m`.
+    const configured = { m: { contextWindow: 64000 } }
+    const plain: Provider = { ...makeProvider('openai', undefined, () => {}), serviceCapabilities: Object.freeze(structuredClone(configured)) }
+    delete plain.fillCapabilities
+    const filling = makeProvider('openai', structuredClone(configured), (caps) => { caps.m = { ...caps.m, ...filled } })
+    const { warnings } = await startProviders([plain, filling])
+    assert.equal(warnings.length, 1)
+    assert.deepEqual(filling.serviceCapabilities, configured)
+    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([plain, filling]))
   })
 })

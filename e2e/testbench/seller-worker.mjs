@@ -16,26 +16,27 @@ async function start({ id, dataDir, configPath, bootstrapNodes, payments, ports 
   const { buildSellerPluginRuntimeEnv } = await import(join(repo, 'apps/cli/dist/cli/commands/seller/start.js'));
   const { buildPluginConfig } = await import(join(repo, 'apps/cli/dist/plugins/loader.js'));
   const { restoreDivergedCapabilities } = await import(join(repo, 'apps/cli/dist/cli/commands/seller/same-name-capabilities.js'));
-  const { startProvider } = await import(join(repo, 'apps/cli/dist/cli/commands/seller/provider-init.js'));
+  const { fillProviders } = await import(join(repo, 'apps/cli/dist/cli/commands/seller/provider-init.js'));
   const config = await loadConfig(configPath);
   seller = new sdk.AntseedNode({ ...testbenchNodeOptions({ role: 'seller', dataDir, bootstrapNodes, payments }), ...(ports ?? {}), displayName: `testbench-${id}` });
-  const initialized = [];
+  const started = [];
   for (const [name, providerConfig] of Object.entries(config.seller.providers)) {
     const pluginDir = WORKSPACE_PLUGINS[providerConfig.plugin];
     if (!pluginDir) throw new Error(`Unsupported plugin ${providerConfig.plugin}`);
     const plugin = (await import(join(repo, 'plugins', pluginDir, 'dist/index.js'))).default;
     const runtimeEnv = buildSellerPluginRuntimeEnv(config.seller, name);
     const provider = await plugin.createProvider(buildPluginConfig(plugin.configSchema ?? plugin.configKeys ?? [], runtimeEnv));
-    // As `antseed seller start`: init, then fill what the config left unset from the upstream; reconciled below.
-    const { before, fillFailure } = await startProvider(provider, false);
-    if (fillFailure) log(`${name}: ${fillFailure}`);
-    initialized.push({ provider, before });
+    if (provider.init) await provider.init();
+    started.push({ name, provider, ready: true });
     const categories = Object.fromEntries(Object.entries(providerConfig.services).filter(([, service]) => service.categories?.length).map(([serviceId, service]) => [serviceId, service.categories]));
     if (Object.keys(categories).length) provider.serviceCategories = categories;
   }
-  // As `antseed seller start`: same-name providers whose upstreams filled a shared service differently announce the config.
-  for (const warning of restoreDivergedCapabilities(initialized)) log(warning);
-  for (const { provider } of initialized) seller.registerProvider(provider);
+  // As `antseed seller start`: every provider fills what the config left unset from its upstream, all at the same
+  // time, then same-name providers whose upstreams filled a shared service differently announce the config.
+  const filled = await fillProviders(started);
+  filled.forEach(({ fillFailure }, index) => { if (fillFailure) log(`${started[index].name}: ${fillFailure}`); });
+  for (const warning of restoreDivergedCapabilities(filled)) log(warning);
+  for (const { provider } of filled) seller.registerProvider(provider);
   await seller.start();
   log(`started ${id} peer=${seller.peerId} dht=${seller.dhtPort} signaling=${seller.signalingPort}`);
   return { peerId: seller.peerId, dhtPort: seller.dhtPort, signalingPort: seller.signalingPort };

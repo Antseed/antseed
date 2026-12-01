@@ -17,8 +17,8 @@ import {
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
   parseServicePricingJson,
-  serviceAliasKey,
   servicesAwaitingReasoning,
+  upstreamModelOf,
 } from '@antseed/provider-core';
 
 import { CredentialStore } from './credential-store.js';
@@ -181,11 +181,11 @@ const plugin: AntseedProviderPlugin = {
           allowedServices,
           serviceApiProtocols,
           serviceCapabilities,
-          (service) => serviceRewriteMap?.[serviceAliasKey(service)] ?? service,
+          upstreamModelOf(serviceRewriteMap),
         )
       : undefined;
 
-    const provider = new ClaudeOAuthProvider({
+    return new ClaudeOAuthProvider({
       name: 'claude-oauth',
       services: allowedServices,
       pricing: {
@@ -198,6 +198,8 @@ const plugin: AntseedProviderPlugin = {
       },
       ...(serviceApiProtocols ? { serviceApiProtocols } : {}),
       ...(serviceCapabilities ? { serviceCapabilities } : {}),
+      // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
+      fillCapabilities: fillReasoning,
       relay: {
         // The version is forced in `extraHeaders` below, so only the body rule applies.
         omitJsonFields: anthropicMessagesRelay.omitJsonFields,
@@ -215,8 +217,6 @@ const plugin: AntseedProviderPlugin = {
         ...(throttleMinTime > 0 ? { throttle: { minTime: throttleMinTime, maxConcurrent: 1 } } : {}),
       },
     });
-    // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
-    return fillReasoning ? Object.assign(provider, { fillCapabilities: fillReasoning }) : provider;
   },
 };
 

@@ -1,16 +1,30 @@
-import { sameNameCapabilitiesKey, type Provider, type ServiceCapabilities } from '@antseed/node'
+import { isDeepStrictEqual } from 'node:util'
+import { sameNameCapabilitiesKey, sameNameServiceKey, type Provider, type ServiceCapabilities } from '@antseed/node'
 
 type CapabilityMap = Record<string, ServiceCapabilities>
 
 export interface InitializedProvider {
   provider: Provider
-  /** The provider's capabilities after `init()`, before the fill, from {@link capabilitiesBeforeFill}. */
+  /**
+   * The provider's capabilities after `init()`, before `fillCapabilities()`: a copy,
+   * or the live map of a provider that does not fill.
+   */
   before: CapabilityMap | undefined
 }
 
-/** A copy of a provider's capabilities, taken before `fillCapabilities()` can fill some from its upstream. */
-export function capabilitiesBeforeFill(provider: Provider): CapabilityMap | undefined {
-  return provider.serviceCapabilities ? structuredClone(provider.serviceCapabilities) : undefined
+/** Puts back, in place, every entry of the provider's capabilities that differs from `before`. */
+export function restoreCapabilities({ provider, before }: InitializedProvider): void {
+  const capabilities = provider.serviceCapabilities
+  if (!capabilities) return
+  for (const service of new Set([...Object.keys(capabilities), ...Object.keys(before ?? {})])) {
+    if (!isDeepStrictEqual(capabilities[service], before?.[service])) restoreService(capabilities, before, service)
+  }
+}
+
+function restoreService(capabilities: CapabilityMap, before: CapabilityMap | undefined, service: string): void {
+  const prior = before?.[service]
+  if (prior === undefined) delete capabilities[service]
+  else capabilities[service] = structuredClone(prior)
 }
 
 /**
@@ -27,7 +41,7 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
   const shared = new Map<string, { name: string; service: string; members: InitializedProvider[] }>()
   for (const entry of entries) {
     for (const service of entry.provider.services) {
-      const key = `${entry.provider.name.toLowerCase()}\u0000${service}`
+      const key = sameNameServiceKey(entry.provider.name, service)
       const group = shared.get(key) ?? { name: entry.provider.name, service, members: [] }
       group.members.push(entry)
       shared.set(key, group)
@@ -42,10 +56,9 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
     if (before.size !== 1 || after.size === 1) continue
     for (const member of members) {
       const capabilities = member.provider.serviceCapabilities
-      if (!capabilities) continue
-      const prior = member.before?.[service]
-      if (prior === undefined) delete capabilities[service]
-      else capabilities[service] = structuredClone(prior)
+      // Only a member whose fill changed the entry is written, so one that did not fill is left untouched.
+      if (!capabilities || sameNameCapabilitiesKey(capabilities[service]) === sameNameCapabilitiesKey(member.before?.[service])) continue
+      restoreService(capabilities, member.before, service)
     }
     const key = name.toLowerCase()
     const entry = restored.get(key) ?? { name, services: [] }

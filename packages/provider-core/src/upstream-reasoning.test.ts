@@ -90,6 +90,14 @@ describe('fillReasoningCapabilities', () => {
     fillReasoningCapabilities(caps, 'm', { efforts: ['none'], reasons: namesReasoningLevel(['none']) });
     expect(caps.m).toEqual({ reasoningEfforts: ['none'] });
   });
+
+  it('fills a service by its own key, whatever its name', () => {
+    const caps: Record<string, ServiceCapabilities> = {};
+    for (const service of ['__proto__', 'constructor']) fillReasoningCapabilities(caps, service, { efforts: ['low'] });
+    expect(Object.getPrototypeOf(caps)).toBe(Object.prototype);
+    expect(Object.keys(caps)).toEqual(['__proto__', 'constructor']);
+    expect(caps.constructor).toEqual({ reasoningEfforts: ['low'] });
+  });
 });
 
 describe('fetchUpstreamJson', () => {

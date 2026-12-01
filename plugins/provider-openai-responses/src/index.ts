@@ -20,8 +20,8 @@ import {
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
   parseServicePricingJson,
-  serviceAliasKey,
   servicesAwaitingReasoning,
+  upstreamModelOf,
 } from '@antseed/provider-core';
 import { announceCodexReasoning, CODEX_LISTING_PROTOCOLS } from './reasoning.js';
 
@@ -637,7 +637,7 @@ class OpenAIResponsesProvider implements Provider {
           config.services,
           config.serviceApiProtocols,
           capabilities,
-          (service) => config.serviceRewriteMap?.[serviceAliasKey(service)] ?? service,
+          upstreamModelOf(config.serviceRewriteMap),
         );
       };
     }
