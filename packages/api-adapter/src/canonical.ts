@@ -79,11 +79,6 @@ export function anthropicReasoningEffortFields(effort: string): Record<string, u
   return { output_config: { effort: effort === OPENAI_LOWEST_EFFORT ? MESSAGES_LOWEST_EFFORT : effort } };
 }
 
-/** Writes a reasoning effort in the Messages API's own fields (`anthropicReasoningEffortFields`). */
-function assignAnthropicReasoningEffort(body: Record<string, unknown>, effort: string | undefined): void {
-  if (effort !== undefined) Object.assign(body, anthropicReasoningEffortFields(effort));
-}
-
 export type CanonicalContentPart =
   | { type: 'text'; text: string }
   | { type: 'image'; url?: string; mediaType?: string; data?: string };
@@ -411,7 +406,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
   body.max_tokens = typeof request.maxOutputTokens === 'number'
     ? request.maxOutputTokens
     : DEFAULT_ANTHROPIC_MAX_TOKENS;
-  assignAnthropicReasoningEffort(body, request.reasoningEffort);
+  if (request.reasoningEffort !== undefined) Object.assign(body, anthropicReasoningEffortFields(request.reasoningEffort));
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop_sequences = Array.isArray(request.stop) ? request.stop : [request.stop];
