@@ -11,7 +11,8 @@ const left = (room: Room, {w, right}: {w: number; right: number}) => room.W - ri
 const DESK_1440: Room = {W: 1404, H: 757, title: {left: 330, top: 101, right: 1074, bottom: 271}, install: {left: 402, top: 297, right: 1002, bottom: 449}};
 const DESK_1280: Room = {W: 1248, H: 657, title: {left: 237, top: 97, right: 1010, bottom: 267}, install: {left: 324, top: 293, right: 924, bottom: 445}};
 const TABLET_820: Room = {W: 788, H: 1037, title: {left: 95, top: 162, right: 693, bottom: 332}, install: {left: 94, top: 358, right: 694, bottom: 510}};
-const PHONE_360: Room = {W: 328, H: 646, title: {left: 16, top: 90, right: 312, bottom: 264}, install: {left: 16, top: 290, right: 312, bottom: 390}};
+// a phone: the install block holds its tabs and a phone face (148 px), and the card grows by as much (HeroText keeps room under it)
+const PHONE_360: Room = {W: 328, H: 694, title: {left: 16, top: 90, right: 312, bottom: 264}, install: {left: 16, top: 290, right: 312, bottom: 438}};
 
 test('on a wide screen it keeps its full size beside the install block', () => {
   const f = fit({...DESK_1440, H: 900});

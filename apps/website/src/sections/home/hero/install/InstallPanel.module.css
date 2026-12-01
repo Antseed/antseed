@@ -97,13 +97,15 @@
   .close::after, .older::after { content: ''; position: absolute; inset: -8px; }
   .older::after { inset: -12px 0 -14px; }
 }
-/* a phone can't run the app: in the tabs' and panels' place the block shows its phone face (PhonePanel), one full-width button into
-   the /get-started flow and the line under it */
+/* a phone can run neither the app nor the gateway: the tabs stay, full width, and each panel shows its phone face (PhoneFace), one
+   full-width button into the way to start there and the line under it */
 .phone { display: none; }
 @media (max-width: 760px) {
   .install { width: 420px; }
-  .tabs, .panels { display: none; }
-  .phone { display: block; }
+  .tabs { width: auto; }
+  .tabs button { flex: 1; }
+  .wide { display: none; }
+  .phone { display: block; margin-top: 12px; }
   .phone .get { justify-content: center; height: 44px; padding: 0 14px; font-size: 15px; }
   .phone .foot { text-align: center; }
   /* the line's button in a 44px tall touch area, up to the touch area of the button above it */

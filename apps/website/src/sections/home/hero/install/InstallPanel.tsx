@@ -25,10 +25,28 @@ const CHECK_ICON = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://
 
 const others = (os: Os) => (Object.keys(OS_NAMES) as Os[]).filter((o) => o !== os).map((o) => OS_NAMES[o]).join(' and ');
 
+/**
+ * A panel's face on a phone, which can run neither the app nor the gateway: one full-width button into the way to start there, and a
+ * line that sends the page's link on to the computer that will.
+ */
+function PhoneFace({label, to, runsOn, shareTitle, sharePath}: {label: string; to: string; runsOn: string; shareTitle: string; sharePath: string}): JSX.Element {
+  const {share, copied} = useShare(shareTitle, sharePath);
+  return (
+    <div className={styles.phone}>
+      <Link className={styles.get} to={to}>{label}</Link>
+      <p className={styles.foot}>
+        <span>{runsOn}</span>{' '}
+        <button type="button" onClick={share}>{copied ? 'Copied' : 'Send me the link →'}</button>
+      </p>
+    </div>
+  );
+}
+
 function GatewayPanel(): JSX.Element {
   const {copied, copy} = useCopy();
   return (
     <>
+      <div className={styles.wide}>
       <div className={styles.row}>
         <em className={styles.prompt}>$</em><code className={styles.command}>{GATEWAY_COMMAND}</code>
         <button className={styles.copy} type="button" aria-label={copied ? 'Copied' : 'Copy'} onClick={() => copy(GATEWAY_COMMAND)}>
@@ -36,6 +54,8 @@ function GatewayPanel(): JSX.Element {
         </button>
       </div>
       <p className={styles.foot}>Paste it into a terminal or your agent. <Link to={GATEWAY_DOCS}>Gateway docs →</Link></p>
+      </div>
+      <PhoneFace label="Set Up Gateway →" to={GATEWAY_DOCS} runsOn="Runs on your computer or a server." shareTitle="Set up the Antseed gateway" sharePath={GATEWAY_DOCS} />
     </>
   );
 }
@@ -45,6 +65,7 @@ function AppPanel(): JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null);
   return (
     <>
+      <div className={styles.wide}>
       <div className={clsx(styles.row, styles.appRow)}>
         <span className={styles.appName}>Antseed Desktop</span>
         <a className={styles.get} href={target.href} target="_blank" rel="noopener noreferrer" onClick={target.onClick}>
@@ -57,31 +78,16 @@ function AppPanel(): JSX.Element {
         <span>{target.os ? `Also on ${others(target.os)}.` : 'For macOS, Windows and Linux.'}</span>{' '}
         <button type="button" onClick={() => dialog.current?.showModal()}>All versions →</button>
       </p>
+      </div>
       <VersionsDialog dialogRef={dialog} detected={target.detected} />
+      <PhoneFace label={PHONE_LABEL} to={GET_STARTED} runsOn="Runs on your computer." shareTitle="Antseed Desktop" sharePath="/" />
     </>
   );
 }
 
 const PANELS: Record<TabId, () => JSX.Element> = {app: AppPanel, gateway: GatewayPanel};
 
-/**
- * The block on a phone, which can't run Antseed Desktop: its button opens the /get-started flow (a Telegram bot now, the app on a
- * computer later), and the line under it sends the site's link on to that computer.
- */
-function PhonePanel(): JSX.Element {
-  const {share, copied} = useShare('Antseed Desktop', '/');
-  return (
-    <div className={styles.phone}>
-      <Link className={styles.get} to={GET_STARTED}>{PHONE_LABEL}</Link>
-      <p className={styles.foot}>
-        <span>Runs on your computer.</span>{' '}
-        <button type="button" onClick={share}>{copied ? 'Copied' : 'Send me the link →'}</button>
-      </p>
-    </div>
-  );
-}
-
-/** How to start: the Desktop app's download, or the AI gateway's install command; on a phone, the way into the /get-started flow. */
+/** How to start: the Desktop app's download, or the AI gateway's install command; on a phone, each tab's way in (PhoneFace). */
 export function InstallPanel({rootRef}: {rootRef?: RefObject<HTMLDivElement | null>}): JSX.Element {
   const [selected, setSelected] = useState(0);
   const list = useRef<HTMLDivElement>(null);
@@ -116,7 +122,6 @@ export function InstallPanel({rootRef}: {rootRef?: RefObject<HTMLDivElement | nu
           );
         })}
       </div>
-      <PhonePanel />
     </div>
   );
 }

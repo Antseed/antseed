@@ -35,7 +35,7 @@
 /* a touch screen: the pill keeps its look in a 44px tall touch area */
 @media (max-width: 1079px) { .pill::after { content: ''; position: absolute; inset: -10px 0; } }
 @media (max-width: 760px) {
-  /* under the install block's phone face: the 16px the mascot keeps clear of it, then the mascot's height (HeroCard.module.css) */
+  /* under the install block (its tabs and phone face): the 16px the mascot keeps clear of it, then the mascot's height (HeroCard.module.css) */
   .content { padding-top: 56px; padding-bottom: calc(16px + min(73vw - 23px, 512px)); }
   .pill { top: -10px; }
   .title { height: auto; padding: 12px 0; font-size: 46px; line-height: 50px; white-space: normal; }

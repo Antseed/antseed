@@ -22,9 +22,9 @@ export function Intro(): JSX.Element {
         eager
         unveil
         className={styles.painting}
-        day="/site/assets/colony/first-day.webp"
-        night="/site/assets/colony/first-night-2.webp"
-        label="An ant plants a small flag on a computer at the top of an anthill while others climb up to join it."
+        day="/site/assets/get-started/almost-there-day.webp"
+        night="/site/assets/get-started/almost-there-night.webp"
+        label="An ant on a stone throws a paper plane from its phone to a second ant waiting by a computer on an anthill."
       />
       <Heading as="h1" title={['Almost there.', "Let's get you on the network."]} secondLine="break" className={styles.title} />
       <ul className={styles.cards}>

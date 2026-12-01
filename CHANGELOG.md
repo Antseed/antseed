@@ -8,7 +8,8 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
-- Website: on a phone, the homepage's first screen and the menu have a **Get Antseed Desktop** button again. It opens the Get started page (`/get-started/`), which sets up the Telegram bot from the phone. Under the first screen's button, **Send me the link** shares the site's address, so you can open it on your computer.
+- Website: on a phone, the homepage's first screen has its **Desktop app** and **Set Up Gateway** tabs again. **Get Antseed Desktop** opens the Get started page (`/get-started/`), which sets up the Telegram bot from the phone, and **Set Up Gateway** opens the gateway quickstart. Under each button, **Send me the link** shares the page's address, so you can open it on your computer. The menu has a **Get Antseed Desktop** button too.
+- Website: the Get started page has its own painting, day and night: an ant on its phone sends a paper plane to an ant waiting at the computer.
 - Website: on a computer, the last step of the Get started page (`/get-started/`) has the Antseed Desktop download button, for people who sent the page's link from their phone.
 
 ## 2026-12-01 — CLI 0.1.269, Desktop 0.2.103
