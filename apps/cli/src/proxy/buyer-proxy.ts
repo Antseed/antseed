@@ -141,14 +141,15 @@ import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import {
   extractConversationIdentity,
   requestClientTool,
-  extractFirstUserSnippet,
+  hasEarlierTurns,
+  trackedSessionKey,
   isCompletionRequestPath,
   isTitleGenerationRequest,
   parseRequestBodyObject,
   withUpstreamSessionHeader,
   type ConversationIdentity,
 } from './conversation-identity.js'
-import { ConversationStore, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
+import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag } from './spend-attribution.js'
@@ -1455,7 +1456,7 @@ export class BuyerProxy {
   private _defaultRouter: DefaultRouterSelection | null = null
   private readonly _routingModels = new RoutingModelsCache()
   private readonly _modelRoutingClient: ModelRoutingClientApi
-  private _conversations!: ConversationStore
+  private readonly _conversations = new ConversationStore()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -1595,7 +1596,6 @@ export class BuyerProxy {
       onLog: (message) => console.warn(`[proxy] ${message}`),
     })
     this._configPath = config.configPath ?? null
-    this._conversations = new ConversationStore(config.dataDir)
     this._pinnedPeer = config.pinnedPeerId?.toLowerCase() ?? null
     this._routingPreferences = config.routingPreferences
       ? {
@@ -2539,7 +2539,6 @@ export class BuyerProxy {
     this._startedAtMs = Date.now()
     // A previous stop() closed state writes; this lifecycle saves its own.
     this._peerStatePersistClosed = false
-    this._conversations.reopen()
     // Read behind the start, so the first model list already has reference prices.
     this._referencePrices.current()
     this._initialDiscoveryPending = true
@@ -2581,6 +2580,11 @@ export class BuyerProxy {
       await new Promise<void>((resolve) => this._server.close(() => resolve()))
       throw error
     }
+    // Once this buyer is the one running: one that finds the port taken leaves
+    // the data dir to the buyer already on it. A data dir has one buyer at a
+    // time: the desktop and the gateway start a new one only after the old
+    // one has exited, so no older version is left to write the file again.
+    await removeLegacyConversationFiles(this._stateDir)
     this._startBackgroundRefresh()
     this._startSuspendHeartbeat()
     // Trigger initial discovery immediately so the desktop can show services
@@ -2674,11 +2678,10 @@ export class BuyerProxy {
         resolve()
       })
     })
-    // Requests that finished while draining changed seller health and their
-    // chats: write those last, so the next buyer starts from them.
+    // Requests that finished while draining changed seller health: write it
+    // last, so the next buyer starts from it.
     this._peerStatePersistClosed = true
     await this._flushPeerState().catch(() => {})
-    await this._conversations.close()
     this._spendAttribution.close()
   }
 
@@ -4520,12 +4523,10 @@ export class BuyerProxy {
     // Internal marker from the system proxy: source profile used only for
     // local conversation attribution. Stripped here so it never reaches a seller.
     delete serializedReq.headers[SYSTEM_PROXY_SOURCE_HEADER]
-    const trackedConversationKey = conversationIdentity
-      ? conversationIdentity.parentSessionKey ?? conversationIdentity.sessionKey
+    const trackedConversationId = conversationIdentity
+      ? conversationId(conversationIdentity.tool, trackedSessionKey(conversationIdentity))
       : null
-    const storedConversation = conversationIdentity && trackedConversationKey
-      ? this._conversations.get(`${conversationIdentity.tool}:${trackedConversationKey}`)
-      : null
+    const storedConversation = trackedConversationId ? this._conversations.get(trackedConversationId) : null
     // Use this chat's router override when present; otherwise follow the buyer's default choice.
     const conversationSelection = storedConversation?.routingSelection ?? null
     // Keep this request's choice stable; later selection changes affect subsequent requests.
@@ -4541,13 +4542,20 @@ export class BuyerProxy {
     const requestTrace = traceFor(res)
     if (requestTrace) {
       // The key that groups a conversation's requests (it never leaves the
-      // process), and the seller that answered its last turn before a restart.
+      // process), and what is known of the turns before this one.
       const cacheKey = conversationIdentity ? null : promptCacheKey(serializedReq)
-      const telemetryKey = conversationIdentity && trackedConversationKey
-        ? { value: `${conversationIdentity.tool}:${trackedConversationKey}`, source: conversationKeySource(conversationIdentity, serializedReq.headers, conversationBody) }
+      const telemetryKey = conversationIdentity && trackedConversationId
+        ? { value: trackedConversationId, source: conversationKeySource(conversationIdentity, serializedReq.headers, conversationBody) }
         : cacheKey ? { value: cacheKey, source: 'prompt_cache_key' as const } : null
-      const storedSeller = storedConversation?.lastModel ? parsePeerPinnedService(storedConversation.lastModel)?.peerId ?? null : null
-      this._telemetry?.noteConversation(requestTrace, telemetryKey, storedSeller ? normalizePeerId(storedSeller) : null)
+      if (telemetryKey) {
+        // A seller that answered this chat while telemetry was off still counts as the one before.
+        const answeredBy = trackedConversationId ? this._conversations.lastAnsweredBy(trackedConversationId) : null
+        const lastSeller = answeredBy ? parsePeerPinnedService(answeredBy)?.peerId ?? null : null
+        this._telemetry?.noteConversation(requestTrace, telemetryKey, {
+          earlierTurns: hasEarlierTurns(conversationBody),
+          lastSeller: lastSeller ? normalizePeerId(lastSeller) : null,
+        })
+      }
     }
     const effectiveRoutedModel = chatPinnedModel ?? this._defaultRoutedModel
     // Where a router pin can come from besides the request's own model: the
@@ -4795,8 +4803,7 @@ export class BuyerProxy {
     if (!storedConversation && isTitleGenerationRequest(conversationBody)) return null
     const { id } = this._conversations.touch({
       tool: conversationIdentity.tool,
-      sessionKey: conversationIdentity.parentSessionKey ?? conversationIdentity.sessionKey,
-      snippet: storedConversation?.snippet ? null : extractFirstUserSnippet(conversationBody),
+      sessionKey: trackedSessionKey(conversationIdentity),
       lastModel: null,
     })
     // Inference attempts link to this ID so fallbacks count as one chat turn.
@@ -4854,7 +4861,7 @@ export class BuyerProxy {
     }
 
     // Track the conversation (subagent traffic rolls up into the parent
-    // chat). The snippet is only extracted the first time a chat is seen.
+    // chat). Only its identity, route and counters are kept, never its content.
     // A thread the tool opened for its own housekeeping is routed and paid
     // for normally, but is not a chat — Codex titles every new chat from one.
     if (conversationIdentity?.isUserThread) {
@@ -4864,14 +4871,13 @@ export class BuyerProxy {
         : chatPinOverrideApplied
           ? chatPinnedModel
           : (parsePeerPinnedService(rawModel) ? rawModel : null)
-      const trackedKey = conversationIdentity.parentSessionKey ?? conversationIdentity.sessionKey
-      const known = this._conversations.get(`${conversationIdentity.tool}:${trackedKey}`)
+      const trackedKey = trackedSessionKey(conversationIdentity)
+      const known = this._conversations.get(conversationId(conversationIdentity.tool, trackedKey))
       // A title turn runs on the tool's own small model and races ahead of the
       // first real turn, so it must not become the chat's model: that pin
       // outranks the default route for every later turn, which would strand
       // the whole session on a model the user never picked.
       const titleTurn = isTitleGenerationRequest(conversationBody)
-      const snippet = known?.snippet ? null : extractFirstUserSnippet(conversationBody)
       // Some tools (T3/Claude) fire title-only requests when a new chat opens.
       // Route them normally, but do not create a blank Antseed conversation row
       // until the first genuine user turn arrives.
@@ -4879,9 +4885,6 @@ export class BuyerProxy {
         const tracked = this._conversations.touch({
           tool: conversationIdentity.tool,
           sessionKey: trackedKey,
-          // Extract until a label sticks: a tool's title-generation request can
-          // race ahead of the first real turn and create the row snippet-less.
-          snippet,
           lastModel: titleTurn ? null : resolvedModel,
         })
         const explicitConversationPin = resolvedModel && (
