@@ -6,15 +6,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AuthStorage, compact, createAgentSession, generateSummary, ModelRegistry, SessionManager, SettingsManager } from '@mariozechner/pi-coding-agent';
 
-import { anthropicEffort, anthropicThinkingMode, registerGatewayAnthropic, shapeAnthropicThinking, type AnthropicGatewayModel, type ThinkingLevel } from './anthropic-thinking.js';
+import { anthropicEffort, anthropicThinkingMode, shapeAnthropicThinking, type AnthropicGatewayModel, type ThinkingLevel } from './anthropic-thinking.js';
 import { GATEWAY_PROVIDER_ID, makeGatewayModel } from './gateway-model.js';
+import { registerGatewayProvider } from './gateway-provider.js';
 
 const ENDPOINT = { mode: 'local' as const, origin: 'http://127.0.0.1:8379', apiKey: 'antseed_key' };
 const STOP = 'stop before sending';
 
 // As the chat does for a session over Anthropic Messages: from here on pi sends
 // every request for that protocol through the chat's stream function.
-registerGatewayAnthropic(ModelRegistry.inMemory(AuthStorage.inMemory()), GATEWAY_PROVIDER_ID);
+registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), GATEWAY_PROVIDER_ID, 'anthropic-messages');
 
 function gatewayModel(modelId: string, reasoning: boolean): AnthropicGatewayModel {
   return makeGatewayModel({ modelId, endpoint: ENDPOINT, protocol: 'anthropic-messages', supportsImages: false, reasoning }) as AnthropicGatewayModel;
@@ -160,7 +161,7 @@ test('a resumed chat keeps its saved thinking level, off included, whether or no
     const authStorage = AuthStorage.inMemory();
     authStorage.setRuntimeApiKey(GATEWAY_PROVIDER_ID, ENDPOINT.apiKey);
     const modelRegistry = ModelRegistry.inMemory(authStorage);
-    registerGatewayAnthropic(modelRegistry, GATEWAY_PROVIDER_ID);
+    registerGatewayProvider(modelRegistry, GATEWAY_PROVIDER_ID, 'anthropic-messages');
     const model = gatewayModel('claude-haiku-5-5', reasoning);
     const { session } = await createAgentSession({ cwd: dir, agentDir: dir, sessionManager, settingsManager: SettingsManager.inMemory(), authStorage, modelRegistry, model });
     await session.setModel(model);

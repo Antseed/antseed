@@ -283,7 +283,7 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
     async optInBuyerTelemetry() {
       await control.optInBuyerTelemetry();
       await event('buyer-telemetry-opt-in', {});
-      await new Promise((resolve) => setTimeout(resolve, 2500));
+      await sleep(2500);
     },
     /**
      * The buyer's product telemetry events as PostHog received them, oldest first (topology `buyer.telemetry: 'capture'`).
@@ -294,7 +294,7 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       for (;;) {
         const events = (await control.telemetryEvents()).events.filter((entry) => (!name || entry.event === name) && match(entry));
         if (events.length > 0 || Date.now() >= deadline) return events;
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await sleep(500);
       }
     },
     /** Closes every channel; metrics.closeAllMs is how long the last call took. */

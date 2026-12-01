@@ -55,6 +55,16 @@ export const CHAT_DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
 type OutputLimits = Pick<ChatModel, 'maxOutputTokens' | 'maxOutputTokensBySeller' | 'outputLimitUnannounced'>;
 
 /**
+ * The context window of a chat on `modelId`: pinned, that seller's own when it
+ * announces one; otherwise the lowest any seller announces. Undefined when
+ * none is known (the model then gets the default).
+ */
+export function chatContextWindow(model: Pick<ChatModel, 'contextWindow' | 'contextWindowBySeller'> | null, modelId: string): number | undefined {
+  const { peerId } = splitPinnedModel(modelId);
+  return (peerId ? model?.contextWindowBySeller?.[normalizeSellerId(peerId)] : undefined) ?? model?.contextWindow;
+}
+
+/**
  * `max_tokens` for a chat on `modelId`, capped at the ceiling. Pinned: that
  * seller's announced limit. Auto: the lowest limit any seller announces, a
  * seller that announces none counting as the default, so whichever seller
@@ -72,7 +82,7 @@ export function chatMaxTokens(model: OutputLimits | null, modelId: string): numb
 /** The desktop chat's session header (the buyer's `x-<tool>-session-id` convention). */
 export const DESKTOP_SESSION_HEADER = 'x-vpr-session-id';
 
-type GatewayChatModel =
+export type GatewayChatModel =
   | Model<'openai-completions'>
   | Model<'openai-responses'>
   | AnthropicGatewayModel;

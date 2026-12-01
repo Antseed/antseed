@@ -68,13 +68,14 @@ import { normalizeServiceId } from './normalize.js';
 import { asErrorMessage } from '../utils.js';
 import {
   GATEWAY_PROVIDER_ID,
+  chatContextWindow,
   chatMaxTokens,
   makeGatewayModel,
   type ChatModel,
 } from './gateway-model.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
-import { registerGatewayAnthropic } from './anthropic-thinking.js';
 import { cutReplyGuard } from './cut-reply-guard.js';
+import { registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
 import { grantShellGateway } from './gateway-shell-relay.js';
 import { resolveSystemPrompt } from './system-prompt.js';
@@ -324,14 +325,14 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       reasoning,
       conversationId,
       preferredPeerId,
-      ...(chatModel?.contextWindow ? { contextWindow: chatModel.contextWindow } : {}),
+      contextWindow: chatContextWindow(chatModel, serviceId),
       maxTokens: chatMaxTokens(chatModel, serviceId),
     });
 
     const authStorage = AuthStorage.inMemory();
     authStorage.setRuntimeApiKey(GATEWAY_PROVIDER_ID, endpoint.apiKey);
     const modelRegistry = ModelRegistry.inMemory(authStorage);
-    if (protocol === 'anthropic-messages') registerGatewayAnthropic(modelRegistry, GATEWAY_PROVIDER_ID);
+    registerGatewayProvider(modelRegistry, GATEWAY_PROVIDER_ID, gatewayModel.api);
 
     // Pass the system prompt via resourceLoader so it is applied on every turn.
     // (agent-session rebuilds _baseSystemPrompt from the loader each turn, so a

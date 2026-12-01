@@ -113,7 +113,7 @@ function summarizeToolItems(items: ToolRenderItem[]): string {
   const counts: Record<VerbBucket, number> = {
     edit: 0, read: 0, bash: 0, search: 0, browse: 0, write: 0, other: 0,
   };
-  // A failed call did nothing: it counts as failed, never as a file written or a command run.
+  // A failed call counts as failed, never as a file written or a command run.
   let failed = 0;
   for (const item of items) {
     if (item.status === 'error') failed += 1;
@@ -143,7 +143,7 @@ function buildToolRenderItem(block: ContentBlock, index: number): ToolRenderItem
   const status = block.status === 'running' || block.status === 'error' || block.status === 'success'
     ? block.status
     : 'success';
-  // A failed write changed no file, so its input is not shown as a diff.
+  // A failed call's input is not shown as a change it made.
   const diff = status === 'error' ? '' : extractToolDiff(block);
   const diffStats = countDiffStats(diff);
   return {

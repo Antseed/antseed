@@ -156,7 +156,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     const longWrite = lastMessage?.role === 'user' ? JSON.stringify(lastMessage.content ?? '').match(LONG_WRITE_MARKER) : null;
     if (stream && longWrite && toolNames.includes('write')) {
       const wanted = Number(longWrite[1]);
-      const maxTokens = requestedMaxTokens(body);
+      const maxTokens = requestRecord.maxTokens ?? null;
       const cut = maxTokens !== null && maxTokens < wanted;
       const outTokens = cut ? maxTokens : wanted;
       const args = JSON.stringify({ path: `testbench-long-write-${wanted}.txt`, content: makeText(wanted) });

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { chatMaxTokens, makeGatewayModel } from './gateway-model.js';
+import { chatContextWindow, chatMaxTokens, makeGatewayModel } from './gateway-model.js';
 import type { AnthropicGatewayModel } from './anthropic-thinking.js';
 import { recommendAppModels, resolveEntryProtocol, toChatModel, toChatModels } from '../gateway/catalog.js';
 
@@ -84,7 +84,7 @@ test('a chat reply may be as long as the seller announces, up to 32,000 tokens a
       endpoint: ENDPOINT,
       protocol: 'openai-chat-completions',
       supportsImages: false,
-      ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+      contextWindow: chatContextWindow(model, serviceId),
       maxTokens: chatMaxTokens(model, serviceId),
     }).maxTokens;
   };
@@ -115,6 +115,19 @@ test('a chat reply may be as long as the seller announces, up to 32,000 tokens a
   // At most half the context window, so the prompt keeps the other half: a small model announcing its whole window.
   assert.equal(maxTokens({ id: 'small-window', context_length: 32_768, max_output_tokens: 32_000, peers: [{ peerId: 'jj', capabilities: { maxOutputTokens: 32_000 } }] }), 16_384);
   assert.equal(maxTokens({ id: 'tiny-window', context_length: 8_192, peers: [{ peerId: 'kk' }] }), 4_096);
+  // The window is the sellers' own: pinned, that seller's; in Auto, the smallest any seller announces.
+  const [wide, narrow] = ['d', 'e'].map((digit) => digit.repeat(40));
+  const windows = { id: 'windows', peers: [
+    { peerId: wide!, capabilities: { contextWindow: 65_536, maxOutputTokens: 32_000 } },
+    { peerId: narrow!, capabilities: { contextWindow: 16_384, maxOutputTokens: 32_000 } },
+  ] };
+  assert.equal(maxTokens(windows, `${wide!}@windows`), 32_000);
+  assert.equal(maxTokens(windows, `${narrow!}@windows`), 8_192);
+  assert.equal(maxTokens(windows), 8_192);
+  // A seller that announces its whole window as its output limit, beside one that announces no window.
+  const whole = { id: 'whole', peers: [{ peerId: wide!, capabilities: { contextWindow: 32_000, maxOutputTokens: 32_000 } }, { peerId: narrow! }] };
+  assert.equal(maxTokens(whole, `${wide!}@whole`), 16_000);
+  assert.equal(maxTokens(whole), 16_000);
 });
 
 test('vision needs every peer to accept images unless the gateway guarantees it', () => {
