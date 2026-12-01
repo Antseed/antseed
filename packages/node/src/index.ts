@@ -311,6 +311,7 @@ export {
   shouldEmitDebugLine,
 } from './utils/debug.js';
 export { exposedResponseHeaders, isExposedResponseHeader } from './utils/response-headers.js';
+export { sameNameCapabilitiesKey, sameNameServiceKey } from './seller-request-handler.js';
 export { withFileLock, type FileLockOptions } from './utils/file-lock.js';
 export {
   signSpendingAuth,

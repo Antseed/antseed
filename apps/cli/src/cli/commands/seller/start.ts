@@ -56,7 +56,8 @@ import { UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core'
 import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antseed/ant-agent'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
-import { initializeProvider } from './provider-init.js'
+import { fillProviders, initializeProvider } from './provider-init.js'
+import { restoreDivergedCapabilities } from './same-name-capabilities.js'
 import { redact, redactUrlsIn, sharedChainProvider } from '../../../proxy/chain-rpc.js'
 import { rpcUsage, withRpcSource } from '../../../proxy/rpc-sources.js'
 import { DEFAULT_LOW_BALANCE_USD, SellerAlerts } from '../../../seller-alerts/alerts.js'
@@ -659,7 +660,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       )
       await ensurePluginsUpToDate(selectedProviderPackages)
 
-      const providers: Provider[] = []
+      const started: { name: string; provider: Provider; ready: boolean }[] = []
       for (const providerName of selectedProviderNames) {
         const providerCfg = effectiveSellerConfig.providers[providerName]!
         const packageName = resolvePluginPackage(providerCfg.plugin)
@@ -684,20 +685,32 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
             ANTSEED_DATA_DIR: globalOpts.dataDir,
           }
           const provider = await plugin.createProvider(pluginConfig)
+          let ready = true
           if (provider.init) {
             spinner.text = `Validating credentials for "${providerName}"...`
-            const ready = await initializeProvider(provider, effectiveSellerConfig.healthCheck?.enabled !== false)
+            ready = await initializeProvider(provider, effectiveSellerConfig.healthCheck?.enabled !== false)
             if (!ready) {
               spinner.warn(chalk.yellow(`Provider "${providerName}" OAuth unavailable; services hidden until health checks recover`))
             }
           }
-          providers.push(provider)
+          started.push({ name: providerName, provider, ready })
           spinner.succeed(chalk.green(`Provider "${providerName}" loaded via ${packageName}`))
         } catch (err) {
           spinner.fail(chalk.red(`Failed to load provider "${providerName}": ${(err as Error).message}`))
           process.exit(1)
         }
       }
+      // Every ready provider fills what the config left unset from its upstream, all at the same time.
+      const fillSpinner = ora('Reading capabilities from the upstreams...')
+      if (started.some(({ provider, ready }) => ready && provider.fillCapabilities)) fillSpinner.start()
+      const filled = await fillProviders(started)
+      for (const [index, { fillFailure }] of filled.entries()) {
+        if (fillFailure) fillSpinner.warn(chalk.yellow(`Provider "${started[index]!.name}": ${fillFailure}`))
+      }
+      fillSpinner.stop()
+      // Same-name providers whose upstreams filled a shared service differently announce what the config sets.
+      for (const warning of restoreDivergedCapabilities(filled)) console.log(chalk.yellow(`  ${warning}`))
+      const providers = filled.map(({ provider }) => provider)
 
       const bootstrapNodes = config.network.bootstrapNodes.length > 0
         ? toBootstrapConfig(parseBootstrapList(config.network.bootstrapNodes))
