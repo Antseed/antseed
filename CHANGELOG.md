@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- The website blog has a post announcing Antseed's $5.7M raise, and the home page banner now links to it.
+
 ## 2026-12-01 — CLI 0.1.269, Desktop 0.2.103
 
 ### Packages
