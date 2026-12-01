@@ -6,10 +6,32 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- The website blog has a post announcing Antseed's $5.7M raise, and the home page banner now links to it.
+
 ### Fixed
 
 - Desktop: a chat reply may now be as long as its seller allows, up to 32,000 tokens, instead of always 8,192. A long agent run no longer stops when the model hits 8,192 tokens in the middle of a large tool call, such as writing a big file, which also left the file written truncated. In Auto the chat asks for the lowest output limit the model's sellers announce, counting a seller that announces none as 16,384, so whichever seller answers accepts it; pinned to one seller, that seller's own, or 16,384 when it announces none. A reply asks for at most half the context window (pinned, the seller's own), compaction summaries ask for no more than the seller's limit, and the chat compacts the conversation early enough for a full reply to fit. A tool call from a reply that still reached the limit is no longer run: the model is told its reply was cut and to do the work in smaller steps, and the chat shows the call as failed instead of "Wrote 1 file".
-- The buyer no longer rewrites its state and conversation files several times a second. A busy buyer wrote gigabytes an hour to disk: every discovery update rewrote the whole discovered peer list in `buyer.state.json`, and every request rewrote `conversations.json` a few times. Background peer cache and health changes are now batched into one write at most every 30 seconds, and conversation changes into one write every 2 seconds. The first peer list, the end of the startup discovery sweep, an explicit peer refresh and shutdown still write at once. While the buyer runs, a batch whose write fails stays pending and is written again; a failed write at shutdown is logged and not retried.
+- Buyer telemetry (CLI, desktop, gateway): a turn of a conversation is compared with the right seller: the one whose whole answer the buyer last finished writing to the client in that conversation, including one that finished while telemetry was off. An answer that failed, was empty, was cut off, ended without its protocol's end signal, or that the buyer never finished writing no longer counts as one, and its own turn reports `seller_choice` `no_answer`. An answer is judged as the client got it: a stream with no events, or one the protocol adapter left nothing of (an OpenAI chat refusal sent to an Anthropic client), is empty, and `empty_answer` on `buyer_seller_attempt` marks it, as it now does for a pinned seller's empty answer and a completion answered with no body at all. Turning telemetry off or on starts its conversation counts over, and a request still running across that change is not reported. Retries and seller health do not change.
+
+## 2026-12-01 — CLI 0.1.269, Desktop 0.2.103
+
+### Packages
+
+- `@antseed/cli@0.1.269`
+- `@antseed/ants@0.1.83`
+- `@antseed/gateway-console@0.1.39`
+
+### Desktop
+
+- `@antseed/desktop@0.2.103`
+
+### Fixed
+
+- The staking dashboard (standalone and in the gateway console) no longer stays stuck behind a wallet request that cannot finish. A wallet approval that was not submitted can be cancelled from its notification or next to the wallet button, switching wallets drops an unopened approval instead of failing with "Waiting for the previous wallet action to finish", and a transaction the wallet sends after its request was cancelled is still recorded in Activity once it confirms.
+- The buyer no longer rewrites its state file several times a second. A busy buyer wrote gigabytes an hour to disk: every discovery update rewrote the whole discovered peer list in `buyer.state.json`. Background peer cache and health changes are now batched into one write at most every 30 seconds. The first peer list, the end of the startup discovery sweep, an explicit peer refresh and shutdown still write at once.
+- Buyer (CLI, desktop, gateway): the buyer no longer writes a conversation file. It used to keep its conversation records (labels, routes, spend and token counters) in `conversations.json` in the buyer data dir and reload them when it started, and each record also held the first 80 characters of the conversation's first user message as a `snippet`, whatever the gateway's content logging setting; every request also rewrote the file a few times. The records now live in memory only, and `GET /_antseed/conversations` no longer returns a `snippet`. A buyer removes the `conversations.json` an older version left, and its temp file, once its proxy is listening. What lasted across a restart now lasts until the buyer restarts: a chat's seller affinity and chosen route, and a label or route set through `/_antseed/conversations/update`. After a restart, a chat's next turn is routed like a new chat's, so a client that continues a stored response with `previous_response_id` may reach a seller that does not have it and should send the conversation again. Telemetry: the first request a buyer sees from a conversation that began before it started reports `seller_choice` `unknown_previous` instead of `first_turn`.
 
 ## 2026-11-30 — provider-runware-image 0.1.1
 

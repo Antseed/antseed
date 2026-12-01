@@ -36,6 +36,6 @@
 @media (max-width: 1079px) { .pill::after { content: ''; position: absolute; inset: -10px 0; } }
 @media (max-width: 760px) {
   .content { padding-top: 56px; padding-bottom: 78px; }
-  .pill { top: -10px; }
+  .pill { top: -10px; height: auto; min-height: 24px; padding: 4px 12px; border-radius: 12px; text-align: center; }
   .title { height: auto; padding: 12px 0; font-size: 46px; line-height: 50px; white-space: normal; }
 }
