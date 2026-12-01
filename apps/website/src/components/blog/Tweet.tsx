@@ -19,20 +19,17 @@ function loadXWidgets(): void {
   document.body.appendChild(script);
 }
 
-type TweetProps = {style?: CSSProperties} & (
-  | {url: string; label: string; children?: never}
-  | {children: ReactNode; url?: never; label?: never}
-);
+type TweetProps = {children: ReactNode; style?: CSSProperties};
 
 /**
- * A post on X. X's script swaps the blockquote for the live post. Until then, or where the script is
- * blocked, readers see a link to the post (`url`, `label`), or the post's own markup when `children` is given.
+ * A post on X. X's script swaps the blockquote for the live post, found by the link to it inside `children`.
+ * Until then, or where the script is blocked, readers see `children`.
  */
-export function Tweet({url, label, style, children}: TweetProps) {
+export function Tweet({children, style}: TweetProps) {
   useEffect(loadXWidgets, []);
   return (
     <blockquote className="twitter-tweet" data-dnt="true" style={style}>
-      {children ?? <a href={url}>{label}</a>}
+      {children}
     </blockquote>
   );
 }
