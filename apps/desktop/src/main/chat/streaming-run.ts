@@ -352,7 +352,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
     const toolApprovalExtension = (pi: ExtensionAPI) => {
       pi.on('message_end', (event) => {
-        cutReplies.messageEnded(event.message as { role?: string; stopReason?: string });
+        if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
       });
       pi.on('tool_call', async (event) => {
         // Before approval: the user is never asked about a call whose arguments are cut off.

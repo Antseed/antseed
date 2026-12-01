@@ -13,6 +13,7 @@
 // with a reason the model can act on, no file is written, and the run goes on to its reply.
 import { readdirSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { longWriteFile } from '../../lib/mock.mjs';
 
 const MODEL = 'testbench-chat';
 const WRITE_TOKENS = 12_000;
@@ -69,9 +70,10 @@ export async function run(tb) {
   const observeWrites = async () => {
     const writes = [];
     const toolResults = [];
-    for (const seller of tb.sellers) {
-      for (const request of await tb.mockRequests(seller.id)) {
-        if (request.longWrite) writes.push({ seller: seller.id, ...request.longWrite });
+    const logs = await Promise.all(tb.sellers.map(async (seller) => ({ seller: seller.id, requests: await tb.mockRequests(seller.id) })));
+    for (const { seller, requests } of logs) {
+      for (const request of requests) {
+        if (request.longWrite) writes.push({ seller, ...request.longWrite });
         if (request.toolResult) toolResults.push(request.toolResult);
       }
     }
@@ -83,7 +85,8 @@ export async function run(tb) {
     const root = join(tb.manifest.buyerDir, 'desktop');
     let names = [];
     try { names = readdirSync(root, { recursive: true }); } catch { /* nothing written */ }
-    return Object.fromEntries(names.filter((name) => /^testbench-long-write-\d+\.txt$/.test(basename(String(name))))
+    const ours = new Set([WRITE_TOKENS, CUT_WRITE_TOKENS].map(longWriteFile));
+    return Object.fromEntries(names.filter((name) => ours.has(basename(String(name))))
       .map((name) => [basename(String(name)), statSync(join(root, String(name))).size]));
   };
 
@@ -101,7 +104,7 @@ export async function run(tb) {
   tb.check('the long write reached a seller upstream once', writes.length === 1, { ...observed, upstreamWrites: writes });
   tb.check(`the desktop chat asked for the lowest announced output limit (${LOWEST_LIMIT}), not ${OLD_FIXED_LIMIT}`, write.maxTokens === LOWEST_LIMIT, observed);
   tb.check('the upstream finished the write call instead of cutting it at max_tokens', write.finishReason === 'tool_calls', observed);
-  tb.check(`the agent wrote the whole file (${WRITE_TOKENS * 4} bytes), not a truncated one`, toolResults.some((result) => result.includes(`wrote ${WRITE_TOKENS * 4} bytes`)) && files[`testbench-long-write-${WRITE_TOKENS}.txt`] === WRITE_TOKENS * 4, observed);
+  tb.check(`the agent wrote the whole file (${WRITE_TOKENS * 4} bytes), not a truncated one`, toolResults.some((result) => result.includes(`wrote ${WRITE_TOKENS * 4} bytes`)) && files[longWriteFile(WRITE_TOKENS)] === WRITE_TOKENS * 4, observed);
   tb.check('the desktop ran the write and showed the reply after it', outcome === 'reply', observed);
 
   // A write longer than every seller's limit: the upstream cuts it, and the desktop must not run what is left of it.
@@ -114,7 +117,7 @@ export async function run(tb) {
   const cutObserved = { upstreamWrite: cutWrite, writeResult: cutResults, files: cutFiles, desktop: cutOutcome };
   tb.check(`a ${CUT_WRITE_TOKENS}-token write is cut at the output limit (${LOWEST_LIMIT})`, cutWrite.maxTokens === LOWEST_LIMIT && cutWrite.finishReason === 'length', cutObserved);
   tb.check('the desktop did not run the cut write call: no file written, the model told why', cutResults.length > 0 && cutResults.every((result) => !/wrote \d+ bytes/i.test(result)) && cutResults.some((result) => /output limit/i.test(result))
-    && !(`testbench-long-write-${CUT_WRITE_TOKENS}.txt` in cutFiles), cutObserved);
+    && !(longWriteFile(CUT_WRITE_TOKENS) in cutFiles), cutObserved);
   tb.check('the run went on to its reply after the refused write', cutOutcome === 'reply', cutObserved);
 
   tb.check('no renderer errors during the run', ui.errors.length === 0, ui.errors.slice(0, 5));

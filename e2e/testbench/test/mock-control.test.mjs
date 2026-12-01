@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { controlClient, newToken, startControlServer } from '../lib/control.mjs';
-import { MAX_LONG_WRITE_TOKENS, MOCK_USAGE, startMock } from '../lib/mock.mjs';
+import { longWriteFile, MAX_LONG_WRITE_TOKENS, MOCK_USAGE, startMock } from '../lib/mock.mjs';
 import { createTestbenchApi, parseSse } from '../lib/tb.mjs';
 
 describe('mock upstream', () => {
@@ -50,7 +50,7 @@ describe('mock upstream', () => {
       });
       const cut = parseSse(await (await write(MAX_LONG_WRITE_TOKENS)).text());
       assert.equal(cut.toolArguments.length, 400);
-      assert.match(cut.toolArguments, new RegExp(`^\\{"path":"testbench-long-write-${MAX_LONG_WRITE_TOKENS}\\.txt","content":"`));
+      assert.ok(cut.toolArguments.startsWith(`{"path":${JSON.stringify(longWriteFile(MAX_LONG_WRITE_TOKENS))},"content":"`), cut.toolArguments.slice(0, 80));
       assert.equal(cut.finishReason, 'length');
 
       const over = parseSse(await (await write(MAX_LONG_WRITE_TOKENS + 1)).text());

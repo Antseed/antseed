@@ -1,3 +1,5 @@
+import type { StopReason } from '@mariozechner/pi-ai';
+
 /**
  * A reply that ends at its output limit (`stopReason: 'length'`) can end in the
  * middle of a tool call. pi parses the call's unfinished arguments and runs it,
@@ -9,9 +11,9 @@
 export function cutReplyGuard(maxTokens: number) {
   let cut = false;
   return {
-    /** Every `message_end`; only an assistant reply changes the guard. */
-    messageEnded(message: { role?: string; stopReason?: string }): void {
-      if (message.role === 'assistant') cut = message.stopReason === 'length';
+    /** How each assistant reply ended (its `message_end`). */
+    replyEnded(stopReason: StopReason): void {
+      cut = stopReason === 'length';
     },
     /** A `tool_call` result: blocks it when the reply it came from was cut. */
     toolCall(): { block: true; reason: string } | undefined {

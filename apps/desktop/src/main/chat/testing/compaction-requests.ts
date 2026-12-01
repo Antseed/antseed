@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import type { Api, Model } from '@mariozechner/pi-ai';
+import { compact } from '@mariozechner/pi-coding-agent';
 
 /** The error every stubbed request answers with, so the caller sees it and nothing is sent. */
 export const STOP = 'stop before sending';
@@ -22,4 +24,23 @@ export async function compactionRequestBodies(run: () => Promise<unknown>): Prom
     globalThis.fetch = originalFetch;
   }
   return bodies;
+}
+
+/** A one-message history to summarise. */
+export const HISTORY = [{ role: 'user' as const, content: 'hello', timestamp: 0 }];
+
+/**
+ * pi's compaction of `HISTORY` with `reserveTokens`, as a run of it: split
+ * (two summaries, the history and the turn's prefix) or not (one).
+ */
+export function compaction(model: Model<Api>, apiKey: string, { split, reserveTokens = 16_384 }: { split: boolean; reserveTokens?: number }): () => Promise<unknown> {
+  return () => compact({
+    firstKeptEntryId: 'entry-1',
+    messagesToSummarize: HISTORY,
+    turnPrefixMessages: split ? HISTORY : [],
+    isSplitTurn: split,
+    tokensBefore: 0,
+    fileOps: { read: new Set<string>(), written: new Set<string>(), edited: new Set<string>() },
+    settings: { enabled: true, reserveTokens, keepRecentTokens: 20_000 },
+  }, model, apiKey);
 }

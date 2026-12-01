@@ -4,12 +4,12 @@ import { streamSimple } from '@mariozechner/pi-ai';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AuthStorage, compact, createAgentSession, generateSummary, ModelRegistry, SessionManager, SettingsManager } from '@mariozechner/pi-coding-agent';
+import { AuthStorage, createAgentSession, generateSummary, ModelRegistry, SessionManager, SettingsManager } from '@mariozechner/pi-coding-agent';
 
 import { anthropicEffort, anthropicThinkingMode, shapeAnthropicThinking, type AnthropicGatewayModel, type ThinkingLevel } from './anthropic-thinking.js';
 import { GATEWAY_PROVIDER_ID, makeGatewayModel } from './gateway-model.js';
 import { registerGatewayProvider } from './gateway-provider.js';
-import { compactionRequestBodies, STOP } from './testing/compaction-requests.js';
+import { compaction, compactionRequestBodies, HISTORY, STOP } from './testing/compaction-requests.js';
 
 const ENDPOINT = { mode: 'local' as const, origin: 'http://127.0.0.1:8379', apiKey: 'antseed_key' };
 
@@ -44,7 +44,6 @@ async function chatRequestBody(modelId: string, { reasoning, level }: { reasonin
   return body;
 }
 
-const HISTORY = [{ role: 'user' as const, content: 'hello', timestamp: 0 }];
 
 test('a compaction summary for a current Claude model asks for adaptive thinking, never a thinking budget', async () => {
   const model = gatewayModel('claude-haiku-5-5', true);
@@ -57,15 +56,7 @@ test('a compaction summary for a current Claude model asks for adaptive thinking
 
 test('a split-turn compaction sends no `disabled` thinking, which current models reject', async () => {
   const model = gatewayModel('claude-opus-5-5', true);
-  const bodies = await compactionRequestBodies(() => compact({
-    firstKeptEntryId: 'entry-1',
-    messagesToSummarize: HISTORY,
-    turnPrefixMessages: HISTORY,
-    isSplitTurn: true,
-    tokensBefore: 0,
-    fileOps: { read: new Set<string>(), written: new Set<string>(), edited: new Set<string>() },
-    settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
-  }, model, ENDPOINT.apiKey));
+  const bodies = await compactionRequestBodies(compaction(model, ENDPOINT.apiKey, { split: true }));
   // The history summary (`high`) and the turn-prefix summary (no level).
   assert.equal(bodies.length, 2);
   const thinking = bodies.map((body) => body['thinking']);

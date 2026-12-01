@@ -13,7 +13,7 @@ import type { GatewayEndpoint } from '../gateway/service.js';
 import { gatewayRequestHeaders } from '../gateway/request-headers.js';
 import type { AnthropicGatewayModel } from './anthropic-thinking.js';
 import { PREFER_PEER_HEADER } from './auto-seller.js';
-import { normalizeSellerId, splitPinnedModel } from '../../shared/pinned-model.js';
+import { splitPinnedModel } from '../../shared/pinned-model.js';
 
 /** pi-ai provider id for gateway models; never sent on the wire. */
 export const GATEWAY_PROVIDER_ID = 'antseed-gateway';
@@ -68,14 +68,16 @@ type TokenLimits = Pick<ChatModel, 'contextWindow' | 'contextWindowBySeller' | '
  * limit: the default.
  */
 export function chatTokenLimits(model: TokenLimits | null, modelId: string): { contextWindow?: number; maxTokens: number } {
-  const { peerId } = splitPinnedModel(modelId);
-  const seller = peerId ? normalizeSellerId(peerId) : undefined;
+  // The pin parser gives the seller id normalized (lowercase, no `0x`), as the listing keys it.
+  const seller = splitPinnedModel(modelId).peerId ?? undefined;
   const contextWindow = (seller ? model?.contextWindowBySeller?.[seller] : undefined) ?? model?.contextWindow;
   // The limit that applies to the route: the pinned seller's, or in Auto the lowest any seller announces.
   const announced = seller ? model?.maxOutputTokensBySeller?.[seller] : model?.maxOutputTokens;
-  // In Auto, a seller that announces none counts as the default; none known at all is the default too.
-  const unannounced = announced === undefined || (!seller && model?.outputLimitUnannounced === true);
-  const maxTokens = Math.min(announced ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS, unannounced ? CHAT_DEFAULT_MAX_OUTPUT_TOKENS : CHAT_MAX_OUTPUT_TOKENS_CEILING);
+  // No limit known: the default.
+  const limit = announced ?? CHAT_DEFAULT_MAX_OUTPUT_TOKENS;
+  // In Auto, a seller that announces none may answer, so it counts as the default.
+  const quietSellerInAuto = !seller && model?.outputLimitUnannounced === true;
+  const maxTokens = Math.min(limit, quietSellerInAuto ? CHAT_DEFAULT_MAX_OUTPUT_TOKENS : CHAT_MAX_OUTPUT_TOKENS_CEILING);
   return contextWindow === undefined ? { maxTokens } : { contextWindow, maxTokens };
 }
 
@@ -105,12 +107,7 @@ export function chatCompaction(
 export async function setChatModel(session: AgentSession, model: GatewayChatModel): Promise<void> {
   await session.setModel(model);
   const settings = session.settingsManager;
-  settings.applyOverrides({
-    compaction: chatCompaction(model, {
-      reserveTokens: settings.getCompactionReserveTokens(),
-      keepRecentTokens: settings.getCompactionKeepRecentTokens(),
-    }),
-  });
+  settings.applyOverrides({ compaction: chatCompaction(model, settings.getCompactionSettings()) });
 }
 
 /** The desktop chat's session header (the buyer's `x-<tool>-session-id` convention). */
