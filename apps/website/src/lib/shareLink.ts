@@ -26,3 +26,20 @@ export async function shareLink(
     return 'manual';
   }
 }
+
+/**
+ * Runs one attempt at a time: a call made while the last one is still running (a second tap while the share sheet is open) is
+ * ignored and resolves to undefined, so an older attempt can't land after a newer one.
+ */
+export function oneAtATime(): <T>(attempt: () => Promise<T>) => Promise<T | undefined> {
+  let running = false;
+  return async (attempt) => {
+    if (running) return undefined;
+    running = true;
+    try {
+      return await attempt();
+    } finally {
+      running = false;
+    }
+  };
+}

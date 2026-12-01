@@ -7,7 +7,7 @@ import {ALL_VERSIONS_URL} from '../../lib/useLatestDesktopDownload';
 import {GET_STARTED} from '../../lib/getStarted';
 import {useShare} from '../../lib/useShare';
 import {DownloadButton} from '../../parts/DownloadButton/DownloadButton';
-import {LinkField} from '../../parts/LinkField';
+import {CopyField} from '../../parts/CopyField';
 import styles from './GetStarted.module.css';
 
 /** `action`: the step's one button, if it has one. */
@@ -54,7 +54,7 @@ export function Instructions({onBack}: {onBack: () => void}): JSX.Element {
         <button type="button" className={styles.back} onClick={onBack}><span aria-hidden="true">←&nbsp;</span>Back</button>
         <button type="button" className={styles.share} onClick={share} aria-label="Share this page">{copied ? 'Copied' : 'Share'}</button>
       </header>
-      {manual && <LinkField url={manual} />}
+      {manual && <CopyField value={manual} />}
       <Heading as="h1" title="Do this before you leave" className={styles.title} />
       <ol className={styles.steps}>
         {STEPS.map((s, i) => (

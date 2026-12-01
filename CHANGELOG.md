@@ -12,7 +12,8 @@ This project uses selective package publishing. Each release entry lists the pub
 - Website: the Get started page has its own painting, day and night: an ant on its phone sends a paper plane to an ant waiting at the computer.
 - Website: on a computer, the last step of the Get started page (`/get-started/`) has the Antseed Desktop download button, for people who sent the page's link from their phone. Recognized computers get their system's download at any window width, a touch-only Windows device too; a computer whose system isn't recognized gets a link to the latest release, and a phone or tablet a link to every desktop installer.
 - Website: the install guide's **latest release page** link opens the release page on every computer instead of starting a download, and is counted as a visit to another site, not a download.
-- Website: on a phone or tablet laid out wide enough to show it, the homepage Desktop section's **Get Antseed Desktop** button opens the Get started page (`/get-started/`); on a computer it still starts the download.
+- Website: on a phone or tablet laid out wide enough to show them, the homepage Desktop section's **Get Antseed Desktop** button and the Network page's **Start earning** button open the Get started page (`/get-started/`); on a computer they still start the download.
+- Website: opened on a computer, for example from a link sent from a phone, the Get started page offers the Antseed Desktop download on its first screen too.
 
 ### Fixed
 

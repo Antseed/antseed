@@ -11,7 +11,7 @@
  * loaded here.
  */
 
-import {DOWNLOAD_BASE_URL} from './useLatestDesktopDownload';
+import {DOWNLOAD_BASE_URL, RELEASES_URL} from './useLatestDesktopDownload';
 import {GET_STARTED} from './getStarted';
 
 type DataLayerEvent = Record<string, unknown> & {event: string};
@@ -36,13 +36,36 @@ export function track(event: string, params: Record<string, unknown> = {}): void
  * target, and /releases/latest is what `useLatestDesktopDownload` returns
  * when detection fails. The bare /releases list (the "all platforms &
  * versions" escape hatch) is deliberately excluded: browsing versions is not
- * a download conversion, and it tracks as a plain outbound click.
+ * a download conversion, and it tracks as a plain outbound click. So does a
+ * link that means the latest release page itself (`releasePage`: it carries
+ * RELEASE_PAGE_ATTR, as the install guide's does), which opens that page.
  */
-export function isDownloadUrl(href: string): boolean {
+export function isDownloadUrl(href: string, {releasePage = false}: {releasePage?: boolean} = {}): boolean {
+  if (releasePage && isLatestReleaseUrl(href)) return false;
   return (
     /^https?:\/\/download\.antseed\.com(\/|$)/i.test(href) ||
     /^https?:\/\/(www\.)?github\.com\/Antseed\/antseed\/releases\/(latest|download)(\/|$)/i.test(href)
   );
+}
+
+/**
+ * Marks a link to the latest release page that means that page (the install guide's "latest release page"): it opens there and is
+ * counted as an outbound click. Any other link to it is a download: click tracking (Root.tsx) turns it into the latest installer.
+ * docs/start/install.md writes it out as a literal attribute: rename it there too.
+ */
+export const RELEASE_PAGE_ATTR = 'data-release-page';
+
+/** The latest release page however a link spells it: any letter case, with or without a trailing slash. */
+function isLatestReleaseUrl(href: string): boolean {
+  const normalize = (url: string) => {
+    try {
+      const {hostname, pathname} = new URL(url);
+      return `${hostname}${pathname}`.toLowerCase().replace(/^www\./, '').replace(/\/+$/, '');
+    } catch {
+      return url;
+    }
+  };
+  return normalize(href) === normalize(RELEASES_URL);
 }
 
 /**

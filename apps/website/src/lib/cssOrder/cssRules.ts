@@ -229,6 +229,11 @@ function conditionsOf(media: string): Conditions | null {
   return out;
 }
 
+/** Whether `width` is an end of the range that the range leaves out (a complement query's open bound). */
+function excludesEndpoint(range: Conditions, width: number): boolean {
+  return (range.min === width && range.minOpen) || (range.max === width && range.maxOpen);
+}
+
 /** Whether two rules' `@media` conditions can hold at once (viewport widths that overlap, no opposite preference). */
 export function mediaCanOverlap(a: string, b: string): boolean {
   const [x, y] = [conditionsOf(a), conditionsOf(b)];
@@ -236,7 +241,7 @@ export function mediaCanOverlap(a: string, b: string): boolean {
   const [low, high] = [Math.max(x.min, y.min), Math.min(x.max, y.max)];
   if (low > high) return false;
   // meeting at one width that either side leaves out
-  if (low === high && ((x.min === low && x.minOpen) || (y.min === low && y.minOpen) || (x.max === high && x.maxOpen) || (y.max === high && y.maxOpen))) return false;
+  if (low === high && (excludesEndpoint(x, low) || excludesEndpoint(y, low))) return false;
   for (const [feature, value] of x.features) if (y.features.has(feature) && y.features.get(feature) !== value) return false;
   return true;
 }

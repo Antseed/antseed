@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {shareLink} from './shareLink.ts';
+import {oneAtATime, shareLink} from './shareLink.ts';
 
 const URL = 'https://example.com/get-started/';
 const reject = (name: string) => async () => { throw Object.assign(new Error(name), {name}); };
@@ -29,4 +29,19 @@ test('a closed share sheet, or one with no targets, shows the link without writi
   const outcome = await shareLink(URL, 'Title', reject('AbortError'), async () => { wrote = true; return true; });
   assert.equal(outcome, 'manual');
   assert.equal(wrote, false);
+});
+
+test('a second share while the first is still open is ignored, so the first one decides the outcome', async () => {
+  const gate = oneAtATime();
+  let close = () => {};
+  const sheet = () => new Promise<void>((resolve) => { close = resolve; });
+  let attempts = 0;
+  const first = gate(() => { attempts++; return shareLink(URL, 'Title', sheet, copies(true)); });
+  const second = await gate(() => { attempts++; return shareLink(URL, 'Title', reject('InvalidStateError'), copies(true)); });
+  assert.equal(second, undefined);
+  close();
+  assert.equal(await first, 'shared');
+  assert.equal(attempts, 1);
+  // once it has settled, the next share runs
+  assert.equal(await gate(() => shareLink(URL, 'Title', undefined, copies(true))), 'copied');
 });

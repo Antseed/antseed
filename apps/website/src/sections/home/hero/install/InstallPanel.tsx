@@ -10,7 +10,7 @@ import {GATEWAY} from '../../../../lib/gateway';
 import {useCopy} from '../../../../lib/useCopy';
 import {GET_STARTED} from '../../../../lib/getStarted';
 import {useShare, type ShareDestination} from '../../../../lib/useShare';
-import {LinkField} from '../../../../parts/LinkField';
+import {CopyField} from '../../../../parts/CopyField';
 import {useTabThumb} from './useTabThumb';
 import styles from './InstallPanel.module.css';
 
@@ -43,7 +43,7 @@ function PhoneFace({destination, labelSuffix = '', runsOn, computer}: {
         <span>{runsOn}</span>{' '}
         <button type="button" onClick={share}>{copied ? 'Copied' : 'Send me the link →'}</button>
       </p>
-      {manual && <LinkField url={manual} />}
+      {manual && <CopyField value={manual} />}
       <div className={styles.computer}>{computer}</div>
     </div>
   );
@@ -70,7 +70,7 @@ function CommandRow({focus = false}: {focus?: boolean}): JSX.Element {
           <img src={copied ? CHECK_ICON : ASSETS.copy} width={14} height={14} alt="" />
         </button>
       </div>
-      {manual && <LinkField url={GATEWAY_COMMAND} label="Command to copy" />}
+      {manual && <CopyField value={GATEWAY_COMMAND} label="Command to copy" />}
     </>
   );
 }

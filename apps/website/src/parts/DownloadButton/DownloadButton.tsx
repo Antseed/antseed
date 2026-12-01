@@ -10,17 +10,20 @@ import styles from './DownloadButton.module.css';
  */
 export type DownloadLabel = 'product' | 'get' | 'os' | 'nav';
 
-/** `direct`: the download for any computer, a narrow window too; only a phone or tablet gets the /get-started flow. The link carries
- *  useDesktopDownload's data attributes so click tracking counts it the same way. */
-type Props = {label?: DownloadLabel; size?: ButtonSize; className?: string; direct?: boolean};
+/**
+ * `direct`: the download for any computer, a narrow window too; only a phone or tablet gets the /get-started flow. The link carries
+ * useDesktopDownload's data attributes so click tracking counts it the same way. `text`: a label of its own in place of `label`'s, on
+ * a phone too (Start earning). `variant`: the Button's.
+ */
+type Props = {label?: DownloadLabel; text?: string; size?: ButtonSize; variant?: 'primary' | 'ghost'; className?: string; direct?: boolean};
 
 /** Antseed Desktop's download for this computer; on a phone, the /get-started flow. A plain link to the installer, which the site's
  *  download tracking (src/theme/Root.tsx) recognises by its URL and, for the phone routing, by useDesktopDownload's data attributes. */
-export function DownloadButton({label = 'product', size, className, direct}: Props): JSX.Element {
+export function DownloadButton({label = 'product', text, size, variant, className, direct}: Props): JSX.Element {
   const download = useDesktopDownload(direct);
   return (
-    <Button href={download.href} size={size} className={className} onClick={download.onClick} data={download.data}>
-      {label === 'nav' ? (
+    <Button href={download.href} size={size} variant={variant} className={className} onClick={download.onClick} data={download.data}>
+      {text ?? (label === 'nav' ? (
         <>
           <span className={styles.long}>Download Desktop</span>
           <span className={styles.short}>Download</span>
@@ -28,7 +31,7 @@ export function DownloadButton({label = 'product', size, className, direct}: Pro
       ) : download.routesToGetStarted ? GET_STARTED.label
         : label === 'os' ? (download.os ? `Download for ${OS_NAMES[download.os]}` : 'Download')
         : label === 'get' ? 'Get Antseed Desktop'
-        : 'Download Antseed Desktop'}
+        : 'Download Antseed Desktop')}
     </Button>
   );
 }

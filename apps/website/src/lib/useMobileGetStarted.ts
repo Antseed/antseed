@@ -8,9 +8,10 @@ import {isMobileDevice, observeDevice} from './mobileDevice';
 const MOBILE_GET_STARTED_QUERY = '(max-width: 640px)';
 
 /**
- * Marks a download link built by useDesktopDownload: it leads phones to /get-started (useMobileGetStarted) and, while it still holds
- * the releases page, downloads the latest installer. Click tracking (Root.tsx) reroutes and resolves only links that carry it, so a
- * plain link to an installer or to the releases page is counted as a download and opens where it says.
+ * Marks a download link built by useDesktopDownload: it leads phones to /get-started (useMobileGetStarted). Click tracking (Root.tsx)
+ * counts a tap as a Get started entry only on links that carry it; a plain link to an installer is a download on any device. A link
+ * to the releases page is a download too (turned into the latest installer), unless it means the page itself (RELEASE_PAGE_ATTR in
+ * analytics.ts, an outbound visit).
  */
 export const DESKTOP_DOWNLOAD_ATTR = 'data-desktop-download';
 
@@ -26,9 +27,10 @@ export function shouldRouteToGetStarted(direct = false): boolean {
   return routeFor(!direct && window.matchMedia(MOBILE_GET_STARTED_QUERY).matches);
 }
 
-/** The routing rule, given whether the narrow-screen width counts: a narrow window, or a phone or tablet. */
-function routeFor(narrow: boolean): boolean {
-  return narrow || isMobileDevice();
+/** The routing rule, given whether the narrow-screen width counts: a narrow window, or a phone or tablet (`mobile`, when the caller
+ *  has the device check's answer already). */
+function routeFor(narrow: boolean, mobile?: boolean): boolean {
+  return narrow || (mobile ?? isMobileDevice());
 }
 
 /* On phones, download links route to the /get-started flow instead of downloading an installer the device can't run. Desktop keeps
@@ -49,10 +51,10 @@ export function useRoutesToGetStarted(direct = false): boolean | null {
   const [routes, setRoutes] = useState<boolean | null>(null);
   useEffect(() => {
     // a direct link's destination doesn't depend on the window's width
-    if (direct) return observeDevice((kind) => setRoutes(kind !== 'computer'));
+    if (direct) return observeDevice((kind) => setRoutes(routeFor(false, kind !== 'computer')));
     let narrow = false;
     let mobile = false;
-    const update = () => setRoutes(narrow || mobile);
+    const update = () => setRoutes(routeFor(narrow, mobile));
     const stopWidth = observeMediaQuery(MOBILE_GET_STARTED_QUERY, (matches) => { narrow = matches; update(); });
     const stopInput = observeDevice((kind) => { mobile = kind !== 'computer'; update(); });
     return () => { stopWidth(); stopInput(); };

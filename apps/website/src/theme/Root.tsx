@@ -10,6 +10,7 @@ import {
   isGetStartedUrl,
   isOutboundUrl,
   platformFromUrl,
+  RELEASE_PAGE_ATTR,
   sectionOf,
   visibleLabel,
   withGaAttribution,
@@ -47,15 +48,6 @@ function useScrollState() {
     window.addEventListener('scroll', onScroll, {passive: true});
     return () => window.removeEventListener('scroll', onScroll);
   }, []);
-}
-
-/** The latest release page however a link spells it: any letter case, with or without a trailing slash. */
-function isLatestReleaseUrl(absolute: string): boolean {
-  const normalize = (url: string) => {
-    const {hostname, pathname} = new URL(url);
-    return `${hostname}${pathname}`.toLowerCase().replace(/\/+$/, '');
-  };
-  return normalize(absolute) === normalize(RELEASES_URL);
 }
 
 /**
@@ -108,22 +100,21 @@ function useClickTracking() {
         page_path: window.location.pathname,
       };
 
-      // a plain link to the latest release page (the install guide's) opens that page: an outbound visit, not a download. Only a
-      // Desktop download button turns it into the installer (below)
-      const desktopButton = anchor.hasAttribute(DESKTOP_DOWNLOAD_ATTR);
-      if (isDownloadUrl(absolute) && (desktopButton || !isLatestReleaseUrl(absolute))) {
+      // a link marked as the latest release page itself (the install guide's) opens that page: an outbound visit, not a download
+      if (isDownloadUrl(absolute, {releasePage: anchor.hasAttribute(RELEASE_PAGE_ATTR)})) {
+        const desktopButton = anchor.hasAttribute(DESKTOP_DOWNLOAD_ATTR);
         // A Desktop download button (DESKTOP_DOWNLOAD_ATTR) that still holds a
         // download href (its first render) reroutes phones to /get-started on
         // tap (useMobileGetStarted, which runs after this capture listener) —
         // count those as funnel entries, not download conversions. A `direct` button downloads in a narrow desktop window too.
         // Once a button links to /get-started itself, isGetStartedUrl below counts it. Any other download link (a build in the
-        // versions list, an installer asset) does what it says on any device, so it is counted as a download.
+        // versions list, an installer asset, a post's link to the app) does what it says on any device, so it is counted as a download.
         if (desktopButton && shouldRouteToGetStarted(anchor.hasAttribute(DIRECT_DOWNLOAD_ATTR))) {
           track('get_started', common);
           return;
         }
-        // a Desktop download button that still holds the releases page (before its system is known) is turned into the latest
-        // installer
+        // a link to the releases page (a Desktop download button before its system is known, Start earning, a post's link to the
+        // app) is turned into the latest installer
         if (
           absolute === RELEASES_URL &&
           e.type === 'click' &&
