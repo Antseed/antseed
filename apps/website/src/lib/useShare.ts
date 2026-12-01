@@ -6,7 +6,7 @@ type Share = {
   share: () => Promise<void>;
   /** True for a moment after the link was copied. */
   copied: boolean;
-  /** The URL to show for manual copying after a share AbortError or a failed clipboard write; null until then. */
+  /** The URL to show for manual copying after the last share ended in an AbortError or a failed clipboard write; null otherwise. */
   manual: string | null;
 };
 
@@ -19,6 +19,7 @@ export function useShare({href, shareTitle}: ShareDestination): Share {
   const [manual, setManual] = useState<string | null>(null);
   const share = async () => {
     const url = `${window.location.origin}${href}`;
+    setManual(null);
     const outcome = await shareLink(url, shareTitle, navigator.share ? (data) => navigator.share(data) : undefined, copy);
     if (outcome === 'manual') setManual(url);
   };

@@ -7,6 +7,13 @@ import {isMobileDevice, observeDevice} from './mobileDevice';
 /* Narrow screens get the /get-started flow. */
 const MOBILE_GET_STARTED_QUERY = '(max-width: 640px)';
 
+/**
+ * Marks a download link built by useDesktopDownload: it leads phones to /get-started (useMobileGetStarted) and, while it still holds
+ * the releases page, downloads the latest installer. Click tracking (Root.tsx) reroutes and resolves only links that carry it, so a
+ * plain link to an installer or to the releases page is counted as a download and opens where it says.
+ */
+export const DESKTOP_DOWNLOAD_ATTR = 'data-desktop-download';
+
 /** Marks a download link that downloads on any computer, a narrow window too (DownloadButton `direct`); click tracking reads it. */
 export const DIRECT_DOWNLOAD_ATTR = 'data-direct-download';
 
@@ -41,8 +48,10 @@ export function useMobileGetStarted(direct = false): (e: {preventDefault: () => 
 export function useRoutesToGetStarted(direct = false): boolean | null {
   const [routes, setRoutes] = useState<boolean | null>(null);
   useEffect(() => {
+    // a direct link's destination doesn't depend on the window's width
+    if (direct) return observeDevice(() => setRoutes(isMobileDevice()));
     let narrow = false;
-    const update = () => setRoutes(routeFor(!direct && narrow));
+    const update = () => setRoutes(routeFor(narrow));
     const stopWidth = observeMediaQuery(MOBILE_GET_STARTED_QUERY, (matches) => { narrow = matches; update(); });
     const stopInput = observeDevice(update);
     return () => { stopWidth(); stopInput(); };

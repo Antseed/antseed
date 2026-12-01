@@ -195,12 +195,27 @@ export function clashingProperties(a: Rule, b: Rule): string[] {
 
 type Conditions = {min: number; max: number; features: Map<string, string>};
 
+/** How far past X a complement `not all and (max-width: X)` starts: any width above X, so it never overlaps `(max-width: X)`. */
+const COMPLEMENT_EPSILON = 0.001;
+
 function conditionsOf(media: string): Conditions | null {
   if (media.includes(',')) return null;
   const out: Conditions = {min: 0, max: Infinity, features: new Map()};
   for (const segment of media.split(/(?=@)/)) {
     const viewport = segment.startsWith('@media');
-    for (const [, feature, value] of segment.matchAll(/\(\s*([a-z-]+)\s*:\s*([^)]+?)\s*\)/g)) {
+    const conditions = [...segment.matchAll(/\(\s*([a-z-]+)\s*:\s*([^)]+?)\s*\)/g)];
+    // `not all and (max-width: X)`, the exact complement of `(max-width: X)`: wider than X, fractional widths included. A negation
+    // of more than one condition can't be told apart here, so it is taken to overlap anything
+    if (viewport && /^@media\s+not\s+all\s+and\s/.test(segment)) {
+      const [only, ...rest] = conditions;
+      if (!only || rest.length) return null;
+      const [, feature, value] = only;
+      if (feature === 'max-width') out.min = Math.max(out.min, parseFloat(value) + COMPLEMENT_EPSILON);
+      else if (feature === 'min-width') out.max = Math.min(out.max, parseFloat(value) - COMPLEMENT_EPSILON);
+      else return null;
+      continue;
+    }
+    for (const [, feature, value] of conditions) {
       if (viewport && feature === 'max-width') out.max = Math.min(out.max, parseFloat(value));
       else if (viewport && feature === 'min-width') out.min = Math.max(out.min, parseFloat(value));
       else if (/^(prefers-|hover|pointer)/.test(feature)) out.features.set(feature, value);

@@ -118,7 +118,8 @@ export function withGaAttribution(href: string): string {
 
 /**
  * True for internal links into the /get-started mobile onboarding flow
- * (e.g. the mobile-sidebar navbar item). Expects an absolute URL.
+ * (the hero's phone face, the nav and menu buttons, and Desktop download
+ * buttons that lead there on a phone). Expects an absolute URL.
  */
 export function isGetStartedUrl(href: string): boolean {
   try {

@@ -15,8 +15,8 @@ import {
   withGaAttribution,
 } from '@site/src/lib/analytics';
 import {useDocumentReveal} from '@site/src/lib/useDocumentReveal';
-import {deviceKind, MOBILE_DEVICE_ATTR, observeDevice, TOUCH_ONLY_ATTR} from '@site/src/lib/mobileDevice';
-import {DIRECT_DOWNLOAD_ATTR, shouldRouteToGetStarted} from '@site/src/lib/useMobileGetStarted';
+import {DEVICE_CHECKED_ATTR, deviceKind, MOBILE_DEVICE_ATTR, observeDevice, TOUCH_ONLY_ATTR} from '@site/src/lib/mobileDevice';
+import {DESKTOP_DOWNLOAD_ATTR, DIRECT_DOWNLOAD_ATTR, shouldRouteToGetStarted} from '@site/src/lib/useMobileGetStarted';
 import {
   RELEASES_URL,
   resolveLatestDesktopDownload,
@@ -55,15 +55,16 @@ function useScrollState() {
  *
  * Emits:
  *   download_vpr   — a download link (our download proxy on
- *                    download.antseed.com, or the GitHub releases fallback),
- *                    on viewports wide enough to actually download (the
- *                    desktop conversion event). The proxy then reports
+ *                    download.antseed.com, or the GitHub releases fallback)
+ *                    that downloads: any such link except a Desktop download
+ *                    button that leads to /get-started on this device and
+ *                    window (the desktop conversion event). The proxy then reports
  *                    download started/completed/aborted server-side, so this
  *                    click event is the top of that funnel.
  *   get_started    — the mobile funnel entry: a /get-started link, or a
- *                    download link tapped on a phone viewport, where
- *                    useMobileGetStarted reroutes to /get-started instead
- *                    of downloading
+ *                    Desktop download button tapped on a phone viewport,
+ *                    where useMobileGetStarted reroutes to /get-started
+ *                    instead of downloading
  *   outbound_click — any link leaving antseed.com
  */
 function useClickTracking() {
@@ -99,16 +100,21 @@ function useClickTracking() {
       };
 
       if (isDownloadUrl(absolute)) {
-        // A CTA that still holds a download href (the first render, or a plain
-        // download link) reroutes phones to /get-started on tap
-        // (useMobileGetStarted, which runs after this capture listener) —
+        // A Desktop download button (DESKTOP_DOWNLOAD_ATTR) that still holds a
+        // download href (its first render) reroutes phones to /get-started on
+        // tap (useMobileGetStarted, which runs after this capture listener) —
         // count those as funnel entries, not download conversions. A `direct` button downloads in a narrow desktop window too.
-        // Once a CTA links to /get-started itself, isGetStartedUrl below counts it.
-        if (shouldRouteToGetStarted(anchor.hasAttribute(DIRECT_DOWNLOAD_ATTR))) {
+        // Once a button links to /get-started itself, isGetStartedUrl below counts it. Any other download link (a build in the
+        // versions list, the docs' release page link) does what it says on any device, so it is counted as a download.
+        const desktopButton = anchor.hasAttribute(DESKTOP_DOWNLOAD_ATTR);
+        if (desktopButton && shouldRouteToGetStarted(anchor.hasAttribute(DIRECT_DOWNLOAD_ATTR))) {
           track('get_started', common);
           return;
         }
+        // only a Desktop download button that still holds the releases page (before its system is known) is turned into the latest
+        // installer; a link to the releases page opens it
         if (
+          desktopButton &&
           absolute === RELEASES_URL &&
           e.type === 'click' &&
           e.button === 0 &&
@@ -227,13 +233,15 @@ function useHashLanding() {
   }, [pathname, hash]);
 }
 
-/** Marks a phone or tablet on <html> (MOBILE_DEVICE_ATTR, TOUCH_ONLY_ATTR), for the phone's ways in that CSS shows at any width;
- *  kept current as the primary input changes. */
+/** Marks a phone or tablet on <html> (MOBILE_DEVICE_ATTR, TOUCH_ONLY_ATTR), for the phone's ways in that CSS shows at any width, and
+ *  that the check has run (DEVICE_CHECKED_ATTR); kept current as the primary input changes. */
 function useMobileDeviceMark() {
   useEffect(() => observeDevice(() => {
     const kind = deviceKind();
-    document.documentElement.toggleAttribute(MOBILE_DEVICE_ATTR, kind !== 'computer');
-    document.documentElement.toggleAttribute(TOUCH_ONLY_ATTR, kind === 'touch-only');
+    const root = document.documentElement;
+    root.toggleAttribute(MOBILE_DEVICE_ATTR, kind !== 'computer');
+    root.toggleAttribute(TOUCH_ONLY_ATTR, kind === 'touch-only');
+    root.setAttribute(DEVICE_CHECKED_ATTR, '');
   }), []);
 }
 

@@ -86,7 +86,8 @@
 :global(:root[data-theme='dark']) .build i { color: #98c463; }
 .older { display: block; margin-top: 12px; text-align: center; color: var(--foot); text-decoration: none; font-size: 12.5px; }
 
-/* a touch screen: the tabs, the download button and All versions keep their look, each in a 44px tall touch area */
+/* a touch screen (a narrow one, or a phone or tablet at any width: html[data-mobile-device], set by Root.tsx): the tabs, the download
+   button and All versions keep their look, each in a 44px tall touch area */
 @media (max-width: 1079px) {
   .tabs button::after, .get::after, .foot button::after { content: ''; position: absolute; inset: -10px 0; }
   .tabs button::after { inset: -8px 0; }
@@ -96,6 +97,19 @@
   .close, .older { position: relative; }
   .close::after, .older::after { content: ''; position: absolute; inset: -8px; }
   .older::after { inset: -12px 0 -14px; }
+}
+/* the same on a phone or tablet wider than that (html[data-mobile-device], set by Root.tsx); :where keeps these as specific as the
+   rules above, so the phone face's own insets win */
+@media not all and (max-width: 1079px) {
+  :where(:global(html[data-mobile-device])) .tabs button::after, :where(:global(html[data-mobile-device])) .get::after,
+  :where(:global(html[data-mobile-device])) .foot button::after { content: ''; position: absolute; inset: -10px 0; }
+  :where(:global(html[data-mobile-device])) .tabs button::after { inset: -8px 0; }
+  :where(:global(html[data-mobile-device])) .get::after { inset: -4px 0; }
+  :where(:global(html[data-mobile-device])) .get, :where(:global(html[data-mobile-device])) .foot button { position: relative; }
+  :where(:global(html[data-mobile-device])) .close, :where(:global(html[data-mobile-device])) .older { position: relative; }
+  :where(:global(html[data-mobile-device])) .close::after,
+  :where(:global(html[data-mobile-device])) .older::after { content: ''; position: absolute; inset: -8px; }
+  :where(:global(html[data-mobile-device])) .older::after { inset: -12px 0 -14px; }
 }
 /* a phone can run neither the app nor the gateway: each panel shows its phone face (PhoneFace), one full-width button into the way
    to start there and the line under it. A narrow screen gets it, and a phone or tablet at any width (html[data-mobile-device], set by
@@ -111,9 +125,10 @@
 .phone .foot { text-align: center; }
 /* the line's button in a 44px tall touch area, up to the touch area of the button above it */
 .phone .foot button::after { inset: -8px -8px -16px; }
-/* the computer's own setup under it, only where touch-only hardware is the only sign of a phone (a touch-only Linux computer too) */
+/* the computer's own setup under it, wherever the device may be a computer: a computer's narrow window (once the device check has
+   run, so a phone's first paint doesn't show it), or touch-only hardware as the only sign of a phone (a touch-only Linux computer too) */
 .computer { display: none; }
-:global(html[data-touch-only]) .computer { display: block; }
+:global(html[data-device-checked]:not([data-mobile-device])) .computer, :global(html[data-touch-only]) .computer { display: block; }
 @media (max-width: 760px) {
   .install { width: 420px; }
   .tabs { width: auto; }

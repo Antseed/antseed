@@ -37,7 +37,8 @@
 /* a phone's two buttons, full width at the sheet's foot: the way to Antseed Desktop from a phone, then the Gateway. Above 760px the
    bar carries the Gateway button, so they go, unless the device is a phone or tablet (html[data-mobile-device], set by Root.tsx) */
 .actions { display: grid; gap: 12px; margin-top: auto; padding-top: 24px; }
-@media (min-width: 761px) { .actions { display: none; } }
+/* the complement of the bar's max-width: 760px (Navbar.module.css), fractional widths included */
+@media not all and (max-width: 760px) { .actions { display: none; } }
 :global(html[data-mobile-device]) .actions { display: grid; }
 
 /* it arrives from a little above, its rows unrolling one after another; it leaves in a quick fade (CLOSE_MS in usePhoneMenu) */

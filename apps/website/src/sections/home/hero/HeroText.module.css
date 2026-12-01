@@ -34,6 +34,8 @@
 @media (max-width: 1023px) { .title { font-size: 8.4vw; line-height: 1.04; } }   /* "intelligence network" on one line on a tablet */
 /* a touch screen: the pill keeps its look in a 44px tall touch area */
 @media (max-width: 1079px) { .pill::after { content: ''; position: absolute; inset: -10px 0; } }
+/* the same on a phone or tablet wider than that (html[data-mobile-device], set by Root.tsx) */
+@media not all and (max-width: 1079px) { :where(:global(html[data-mobile-device])) .pill::after { content: ''; position: absolute; inset: -10px 0; } }
 @media (max-width: 760px) {
   /* under the install block (its tabs and phone face): the gap the mascot keeps clear of it, then the mascot's height (both set on the
      card, HeroCard.tsx) */

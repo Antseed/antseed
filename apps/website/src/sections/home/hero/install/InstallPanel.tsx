@@ -1,4 +1,4 @@
-import {useRef, useState, type JSX, type KeyboardEvent, type ReactNode, type RefObject} from 'react';
+import {useEffect, useRef, useState, type JSX, type KeyboardEvent, type ReactNode, type RefObject} from 'react';
 import clsx from 'clsx';
 import Link from '@docusaurus/Link';
 import {OS_NAMES, useDesktopDownload, type Os} from '../../../../parts/DownloadButton/useDesktopDownload';
@@ -28,8 +28,9 @@ const others = (os: Os) => (Object.keys(OS_NAMES) as Os[]).filter((o) => o !== o
 
 /**
  * A panel's face on a phone, which can run neither the app nor the gateway: one full-width button into the way to start there, and a
- * line that sends that button's link on to the computer that will. `computer`: a way to the computer's own setup, shown only where
- * touch-only hardware is the only sign of a phone (html[data-touch-only], Root.tsx), since that can be a touch-only Linux computer.
+ * line that sends that button's link on to the computer that will. `computer`: a way to the computer's own setup, shown wherever
+ * the device may be a computer (InstallPanel.module.css): a computer's narrow window, or touch-only hardware as the only sign of a
+ * phone (html[data-touch-only], Root.tsx), since that can be a touch-only Linux computer.
  */
 function PhoneFace({destination, labelSuffix = '', runsOn, computer}: {
   destination: ShareDestination & {label: string}; labelSuffix?: string; runsOn: string; computer: ReactNode;
@@ -48,13 +49,16 @@ function PhoneFace({destination, labelSuffix = '', runsOn, computer}: {
   );
 }
 
-/** The gateway's install command with its copy button. */
-function CommandRow(): JSX.Element {
+/** The gateway's install command with its copy button. `focus`: the copy button takes the focus when it appears, in place of the
+ *  button that revealed the command, so a keyboard or screen reader keeps its place. */
+function CommandRow({focus = false}: {focus?: boolean}): JSX.Element {
   const {copied, copy} = useCopy();
+  const button = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (focus) button.current?.focus(); }, [focus]);
   return (
     <div className={styles.row}>
       <em className={styles.prompt}>$</em><code className={styles.command}>{GATEWAY_COMMAND}</code>
-      <button className={styles.copy} type="button" aria-label={copied ? 'Copied' : 'Copy'} onClick={() => copy(GATEWAY_COMMAND)}>
+      <button ref={button} className={styles.copy} type="button" aria-label={copied ? 'Copied' : 'Copy'} onClick={() => copy(GATEWAY_COMMAND)}>
         <img src={copied ? CHECK_ICON : ASSETS.copy} width={14} height={14} alt="" />
       </button>
     </div>
@@ -74,7 +78,7 @@ function GatewayPanel(): JSX.Element {
         labelSuffix=" →"
         runsOn="Runs on your computer or a server."
         computer={command
-          ? <CommandRow />
+          ? <CommandRow focus />
           : <p className={styles.foot}>On a computer?{' '}<button type="button" onClick={() => setCommand(true)}>Show the command →</button></p>}
       />
     </>
@@ -84,27 +88,28 @@ function GatewayPanel(): JSX.Element {
 function AppPanel(): JSX.Element {
   const target = useDesktopDownload();
   const dialog = useRef<HTMLDialogElement>(null);
+  const allVersions = <button type="button" onClick={() => dialog.current?.showModal()}>All versions →</button>;
   return (
     <>
       <div className={styles.wide}>
-      <div className={clsx(styles.row, styles.appRow)}>
-        <span className={styles.appName}>Antseed Desktop</span>
-        <a className={styles.get} href={target.href} target="_blank" rel="noopener noreferrer" onClick={target.onClick}>
-          {target.os && <OsIcon os={target.os} />}
-          <span className={styles.long}>{target.os ? `Download for ${OS_NAMES[target.os]}` : 'Download'}</span>
-          <span className={styles.short}>Download</span>
-        </a>
-      </div>
-      <p className={styles.foot}>
-        <span>{target.os ? `Also on ${others(target.os)}.` : 'For macOS, Windows and Linux.'}</span>{' '}
-        <button type="button" onClick={() => dialog.current?.showModal()}>All versions →</button>
-      </p>
+        <div className={clsx(styles.row, styles.appRow)}>
+          <span className={styles.appName}>Antseed Desktop</span>
+          <a className={styles.get} href={target.href} target="_blank" rel="noopener noreferrer" onClick={target.onClick} {...target.data}>
+            {target.os && <OsIcon os={target.os} />}
+            <span className={styles.long}>{target.os ? `Download for ${OS_NAMES[target.os]}` : 'Download'}</span>
+            <span className={styles.short}>Download</span>
+          </a>
+        </div>
+        <p className={styles.foot}>
+          <span>{target.os ? `Also on ${others(target.os)}.` : 'For macOS, Windows and Linux.'}</span>{' '}
+          {allVersions}
+        </p>
       </div>
       <VersionsDialog dialogRef={dialog} detected={target.detected} />
       <PhoneFace
         destination={GET_STARTED}
         runsOn="Runs on your computer."
-        computer={<p className={styles.foot}>On a computer?{' '}<button type="button" onClick={() => dialog.current?.showModal()}>All versions →</button></p>}
+        computer={<p className={styles.foot}>On a computer?{' '}{allVersions}</p>}
       />
     </>
   );

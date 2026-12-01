@@ -140,17 +140,19 @@ export function useLatestDesktopDownload(): DesktopDownload {
 
   useEffect(() => {
     if (!ExecutionEnvironment.canUseDOM) return;
-    let cancelled = false;
-    // detected again when the primary input changes: a convertible that loaded as a tablet resolves its installer as a laptop
+    // detected again when the primary input changes: a convertible that loaded as a tablet resolves its installer as a laptop. Only
+    // the latest detection's arch is kept, so an earlier one that resolves late can't overwrite it; 0 once unmounted
+    let latest = 0;
     const stop = observeDevice(() => {
+      const run = ++latest;
       const p = detectPlatform();
       setPlatform(p);
       setArch(defaultArchFor(p));
       detectArch(p).then(a => {
-        if (!cancelled) setArch(a);
+        if (run === latest) setArch(a);
       });
     });
-    return () => { cancelled = true; stop(); };
+    return () => { latest = 0; stop(); };
   }, []);
 
   const url = downloadUrlFor(platform, arch);

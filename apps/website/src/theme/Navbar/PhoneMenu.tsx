@@ -20,9 +20,9 @@ type Props = {
 };
 
 /**
- * The sheet under the nav where the bar's links don't fit: the links at one size, Providers' two pages under it, and on a phone
- * (760px and under, where the bar has no button) two buttons at its foot: the /get-started flow, a phone's way to Antseed Desktop,
- * and the Gateway.
+ * The sheet under the nav where the bar's links don't fit: the links at one size, Providers' two pages under it, and two buttons at
+ * its foot at 760px and under (where the bar has no button) and on a phone or tablet at any width (html[data-mobile-device]): the
+ * /get-started flow, a phone's way to Antseed Desktop, and the Gateway.
  */
 export default function PhoneMenu({phase, sheetRef, onNavigate}: Props): JSX.Element {
   return (
