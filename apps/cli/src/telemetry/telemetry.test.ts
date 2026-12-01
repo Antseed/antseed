@@ -165,21 +165,29 @@ function makePeer(peerId = SECRET_PEER): PeerInfo {
   } as unknown as PeerInfo
 }
 
-/** A response that, like a Node ServerResponse, emits `close` once it ends. */
+/**
+ * A response that, like a Node ServerResponse, emits `close` once it ends. `completion`:
+ * `flushed` closes once its bytes are flushed, after the proxy has reported its attempt, as a
+ * real one does; `undelivered` is a reply the client went away from while it was still being
+ * sent (ended, never finished).
+ */
 class FakeResponse extends EventEmitter {
   statusCode = 0
   headersSent = false
   writableEnded = false
   writableFinished = false
   body = ''
+  constructor(private readonly completion: 'default' | 'flushed' | 'undelivered' = 'default') { super() }
   writeHead(statusCode: number) { this.statusCode = statusCode; this.headersSent = true; return this }
   setHeader() { return this }
   write(chunk: string | Uint8Array) { this.body += Buffer.from(chunk).toString(); return true }
   end(chunk?: string | Uint8Array) {
     if (chunk !== undefined) this.write(chunk)
     this.writableEnded = true
-    this.writableFinished = true
-    queueMicrotask(() => this.emit('close'))
+    this.writableFinished = this.completion !== 'undelivered'
+    const close = () => this.emit('close')
+    if (this.completion === 'flushed') setImmediate(close)
+    else queueMicrotask(close)
     return this
   }
   /** A destroyed socket closes on a later tick, after the proxy has reported the attempt. */
@@ -202,7 +210,8 @@ const OK_BODY = { choices: [{ message: { content: 'ok' }, finish_reason: 'stop' 
 
 /**
  * `answers`: what the one seller answers with, or each seller's peer id and what it answers with.
- * A status comes with `okBody` (an error from 400 up); a body comes with status 200.
+ * A status comes with `okBody` (an error from 400 up); a body (an object as JSON, or raw bytes)
+ * comes with status 200.
  */
 async function proxyWithTelemetry(t: TestContext, env: NodeJS.ProcessEnv, answers: number | Record<string, number | object>, okBody: object = OK_BODY) {
   const dir = await tempDir(t)
@@ -224,7 +233,8 @@ async function proxyWithTelemetry(t: TestContext, env: NodeJS.ProcessEnv, answer
         const answer = bySeller[peer.peerId]!
         const statusCode = typeof answer === 'number' ? answer : 200
         const body = typeof answer === 'number' ? (statusCode < 400 ? okBody : { error: { message: 'upstream failed' } }) : answer
-        return { requestId: req.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(body)) }
+        const bytes = body instanceof Uint8Array ? Buffer.from(body) : Buffer.from(JSON.stringify(body))
+        return { requestId: req.requestId, statusCode, headers: { 'content-type': 'application/json' }, body: bytes }
       },
     } as never,
   })
@@ -244,27 +254,6 @@ async function send(proxy: BuyerProxy, req: Readable, res = new FakeResponse()):
   await (proxy as any)._handleRequest(req, res)
   await new Promise((resolve) => setImmediate(resolve))
   return res
-}
-
-/** A reply whose socket closes once its bytes are flushed, after the proxy has reported its attempt, as a real one does. */
-class FlushedResponse extends FakeResponse {
-  override end(chunk?: string | Uint8Array) {
-    if (chunk !== undefined) this.write(chunk)
-    this.writableEnded = true
-    this.writableFinished = true
-    setImmediate(() => this.emit('close'))
-    return this
-  }
-}
-
-/** A reply the client went away from while it was still being sent: ended, never finished. */
-class UndeliveredResponse extends FakeResponse {
-  override end(chunk?: string | Uint8Array) {
-    if (chunk !== undefined) this.write(chunk)
-    this.writableEnded = true
-    queueMicrotask(() => this.emit('close'))
-    return this
-  }
 }
 
 /** Turns of one chat, each pinned to the seller it names. */
@@ -479,11 +468,30 @@ test('a pinned seller that answered with no text is not the one that answered be
   const session = { 'x-claude-code-session-id': '3b9e6f12-8c47-4d05-a2e1-7f4c0b8d9a63' }
   const turn = pinnedTurns(proxy, session)
   await turn(A, 'first')
-  await turn(B, 'second')
+  await turn(B, 'second', new FakeResponse('flushed'))
   await turn(A, 'third')
   await telemetry.close()
   const [, second, third] = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
   assert.equal(second!['seller_id'], B)
+  assert.equal(second!['seller_choice'], 'no_answer', 'an empty answer kept or switched nothing')
+  assert.equal('switch_reason' in second!, false)
+  assert.equal(third!['seller_id'], A)
+  assert.equal(third!['seller_choice'], 'kept_previous')
+})
+
+test('a pinned seller that answered with no body at all is not the one that answered before', async (t) => {
+  const A = 'a'.repeat(40)
+  const B = 'b'.repeat(40)
+  const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, { [A]: 200, [B]: new Uint8Array() })
+  const turn = pinnedTurns(proxy, { 'x-claude-code-session-id': '4f8b2e60-7a19-4c3d-9e85-b0d6a1c7f329' })
+  await turn(A, 'first')
+  await turn(B, 'second', new FakeResponse('flushed'))
+  await turn(A, 'third')
+  await telemetry.close()
+  const bAttempt = events.filter((event) => event.event === 'buyer_seller_attempt' && event.properties['seller_id'] === B).at(-1)!.properties
+  assert.equal(bAttempt['empty_answer'], true)
+  const [, second, third] = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
+  assert.equal(second!['seller_choice'], 'no_answer')
   assert.equal(third!['seller_id'], A)
   assert.equal(third!['seller_choice'], 'kept_previous')
 })
@@ -525,7 +533,7 @@ test('a seller whose reply never fully reached the client is not the one that an
   const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, { [A]: 200, [B]: 200 })
   const turn = pinnedTurns(proxy, { 'x-claude-code-session-id': '0e6c3a91-2d78-4f5b-9c14-a8b7e2f05d36' })
   await turn(A, 'first')
-  await turn(B, 'second', new UndeliveredResponse())
+  await turn(B, 'second', new FakeResponse('undelivered'))
   await turn(A, 'third')
   await telemetry.close()
   const third = events.filter((event) => event.event === 'buyer_request_finished').at(-1)!.properties
@@ -549,7 +557,7 @@ test('a pinned stream with no text and no content type is an empty answer, not t
   const session = { 'x-claude-code-session-id': '6d1f9b47-3a20-4c8e-b7d5-2e9a0c4f8b13' }
   const turn = pinnedTurns(proxy, session)
   await turn(A, 'first')
-  await send(proxy, request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'second' }] }, { ...session, 'x-antseed-pin-peer': B }), new FlushedResponse())
+  await send(proxy, request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'second' }] }, { ...session, 'x-antseed-pin-peer': B }), new FakeResponse('flushed'))
   await turn(A, 'third')
   await telemetry.close()
   const streamedAttempt = events.filter((event) => event.event === 'buyer_seller_attempt' && event.properties['seller_id'] === B).at(-1)!.properties

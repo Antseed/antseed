@@ -277,7 +277,7 @@ Every event, from every product, includes this envelope:
     conversation's last turn answered this one), `switched`, `unknown_previous`
     (a successful turn with an `unknown` turn number and no seller the buyer
     remembers from before), `no_conversation` or `no_answer` (the request did not
-    succeed).
+    succeed, or its answer was empty).
   - `switch_reason`, only when `switched`: `previous_failed` (it was tried and
     failed), `previous_cooling_down`, `previous_unhealthy` (failing lately),
     `previous_unavailable` (no longer offering the model), `previous_excluded`
@@ -330,7 +330,7 @@ Every event, from every product, includes this envelope:
     attempt alone, plus `empty_answer` (the seller answered with no text or
     tool call and another seller was asked). `none` on success.
   - `http_status`: this attempt's status (100–599) when it failed with one.
-  - `empty_answer`: the answer had no text or tool call.
+  - `empty_answer`: the answer had no text or tool call, or no body at all.
   - `streamed`, `duration_ms` (this attempt, from sending it until it
     ended) and `seller_ttft_ms` (this seller's time to first byte, omitted
     when it sent no answer).

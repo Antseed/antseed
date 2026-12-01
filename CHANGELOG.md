@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Buyer telemetry (CLI, desktop, gateway): a turn of a conversation is compared with the right seller. It is the seller whose whole answer the client last got in that conversation, including one that finished while telemetry was off; an answer that failed, was empty, was cut off or never fully reached the client no longer counts as one. Turning telemetry off or on starts its conversation counts over, and a request still running across that change is not reported. `empty_answer` on `buyer_seller_attempt` now marks a pinned seller's empty answer too, and a streamed answer sent without a content type is read as the SSE the client got, for its emptiness and its finish reason.
+- Buyer telemetry (CLI, desktop, gateway): a turn of a conversation is compared with the right seller. It is the seller whose whole answer the client last got in that conversation, including one that finished while telemetry was off; an answer that failed, was empty, was cut off or never fully reached the client no longer counts as one. Turning telemetry off or on starts its conversation counts over, and a request still running across that change is not reported. An empty answer reports `seller_choice` `no_answer` rather than a kept or switched seller, and `empty_answer` on `buyer_seller_attempt` now marks a pinned seller's empty answer too, as well as a completion answered with no body at all. A streamed answer sent without a content type is read as the SSE the client got, for its emptiness and its finish reason.
 
 ## 2026-12-01 — CLI 0.1.269, Desktop 0.2.103
 

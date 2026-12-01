@@ -290,7 +290,8 @@ export class RequestTrace {
   /** Why this turn's seller differs from the previous one; null when it does not. */
   private _sellerChoice(outcome: RequestOutcome): { choice: SellerChoice; reason: SwitchReason | null } {
     if (this.conversationKey === null) return { choice: 'no_conversation', reason: null }
-    if (outcome !== 'success' || this.lastSeller === null) return { choice: 'no_answer', reason: null }
+    // An empty answer is no answer: there is no seller to have kept or switched to.
+    if (outcome !== 'success' || this.lastSeller === null || !this.lastAttemptWasNonEmptySuccess) return { choice: 'no_answer', reason: null }
     // A conversation older than this buyer: the seller of its last turn is not known.
     if (this.previousSeller === null) return { choice: this.turn === null ? 'unknown_previous' : 'first_turn', reason: null }
     if (this.previousSeller === this.lastSeller) return { choice: 'kept_previous', reason: null }
@@ -298,8 +299,8 @@ export class RequestTrace {
     return { choice: 'switched', reason }
   }
 
-  /** The last attempt's answer reached the client whole: a success, and not empty. */
-  get gaveWholeAnswer(): boolean {
+  /** The last attempt succeeded with an answer that was not empty. Whether the request as a whole succeeded is its outcome's to say. */
+  get lastAttemptWasNonEmptySuccess(): boolean {
     const result = this.attemptLog.at(-1)?.result
     return result?.outcome === 'success' && !result.emptyAnswer
   }
@@ -677,7 +678,7 @@ export class BuyerTelemetry {
         if (!res.writableFinished) clientAborted = true
         const props = trace.finish(res.statusCode, clientAborted, this._now())
         if (!props) return
-        if (props['outcome'] === 'success' && trace.gaveWholeAnswer && trace.conversationKey && trace.lastSeller) {
+        if (props['outcome'] === 'success' && trace.lastAttemptWasNonEmptySuccess && trace.conversationKey && trace.lastSeller) {
           memory.conversations.answered(trace.conversationKey, trace.lastSeller)
         }
         if (trace.requestFingerprint) memory.retries.finished(trace.requestFingerprint, props['outcome'] === 'success', this._now())
