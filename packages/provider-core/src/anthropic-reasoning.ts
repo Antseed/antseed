@@ -1,13 +1,13 @@
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
+import { asJsonObject } from './bounded-read.js';
 import {
   ANTHROPIC_LISTING_PROTOCOLS,
-  asJsonObject,
   fetchUpstreamJson,
   fillReasoningCapabilities,
   servicesAwaitingReasoning,
   type UpstreamReasoning,
   warnUnreadListing,
-} from '@antseed/provider-core';
+} from './upstream-reasoning.js';
 
 /** The `output_config.effort` levels the Models API reports, in its own order of strength. */
 const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;

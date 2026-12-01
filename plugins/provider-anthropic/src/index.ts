@@ -4,6 +4,7 @@ import {
   ANTHROPIC_LISTING_PROTOCOLS,
   BaseProvider,
   StaticTokenProvider,
+  announceAnthropicReasoning,
   anthropicMessagesRelay,
   buildServiceApiProtocols,
   parseNonNegativeNumber,
@@ -13,7 +14,6 @@ import {
   serviceAliasKey,
   servicesAwaitingReasoning,
 } from '@antseed/provider-core';
-import { announceAnthropicReasoning } from './reasoning.js';
 
 const ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
 

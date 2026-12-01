@@ -64,6 +64,8 @@ and fill the list. They recognise the upstream by the shape of its answer:
 | `provider-local-llm` (llama.cpp server) | `GET {base}/props?model=<model>&autoload=false` | Chat Completions | `chat_template_caps.reasoning_effort_levels` minus `reasoning_effort_rejected` |
 | `provider-local-llm` (Ollama) | `POST {base}/api/show` | Chat Completions | the named levels in `thinking.values` |
 | `provider-anthropic` | `GET https://api.anthropic.com/v1/models`, every page, then `GET /v1/models/{model}` for a model the listing does not name (an alias) | Messages | the levels under `capabilities.effort` whose `supported` is true, when `effort.supported` is true |
+| `provider-claude-code`, `provider-claude-oauth` (testing only) | as `provider-anthropic`, with the relay's OAuth token and headers | Messages | as `provider-anthropic` |
+| `provider-openai-responses` (testing only) | `GET {base}/codex/models?client_version=<version>` with the relay's token and account header | Responses | the `effort` of each `supported_reasoning_levels` item |
 
 A service is filled only when every format it offers is one its source describes, since
 one list covers them all: an `openai` service that also offers Messages is not filled from
@@ -85,14 +87,16 @@ capabilities of the services it would have filled unchanged, logs one line namin
 and endpoint (never the configured path, which can hold a key), and the seller starts
 normally; services that got a usable answer, for example from an Anthropic listing page
 read before a failed one, are still filled. `provider-openai` makes one call per provider;
-`provider-anthropic` one per listing page (at most 5 pages of 1000 models), stopping once
-every model is found, then one lookup per model the listing does not name, four at a time
-(none after a failed listing), and ends the whole read after 30 seconds;
-`provider-local-llm` tries `/props` and then `/api/show` for each model, four models at a
-time, and ends the whole read after 30 seconds. When providers with the same name offer
-a service and their upstreams fill it differently, `antseed seller start` announces the
-configured capabilities for all of them and prints a warning, since buyers see one entry
-per provider name. Lists that differ only in order count as the same.
+`provider-anthropic` (and `provider-claude-code` and `provider-claude-oauth`) one per
+listing page (at most 5 pages of 1000 models), stopping once every model is found, then
+one lookup per model the listing does not name, four at a time (none after a failed
+listing), and ends the whole read after 30 seconds; `provider-openai-responses` makes
+one call per provider; `provider-local-llm` tries `/props` and then `/api/show` for each
+model, four models at a time, and ends the whole read after 30 seconds. When providers
+with the same name offer a service and their upstreams fill it differently,
+`antseed seller start` announces the configured capabilities for all of them and prints
+a warning, since buyers see one entry per provider name. Lists that differ only in order
+count as the same.
 
 ### When the plugins read it
 

@@ -6,12 +6,26 @@ import type {
   SerializedHttpResponse,
   ServiceApiProtocol,
 } from '@antseed/node';
-import { BaseProvider, OAuthTokenProvider, StaticTokenProvider, parseServiceAliasMap, parseNonNegativeNumber, parseServicePricingJson, parseServiceCapabilitiesJson, anthropicMessagesRelay } from '@antseed/provider-core';
+import {
+  ANTHROPIC_LISTING_PROTOCOLS,
+  BaseProvider,
+  OAuthTokenProvider,
+  StaticTokenProvider,
+  announceAnthropicReasoning,
+  anthropicMessagesRelay,
+  parseNonNegativeNumber,
+  parseServiceAliasMap,
+  parseServiceCapabilitiesJson,
+  parseServicePricingJson,
+  serviceAliasKey,
+  servicesAwaitingReasoning,
+} from '@antseed/provider-core';
 
 import { CredentialStore } from './credential-store.js';
 
 const DEFAULT_ANTHROPIC_VERSION = '2023-06-01';
 const CLAUDE_CODE_VERSION = '2.1.312';
+const ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
 const CLAUDE_CODE_OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
 const CLAUDE_CODE_OAUTH_TOKEN_ENDPOINT = 'https://platform.claude.com/v1/oauth/token';
 const CLAUDE_CODE_IDENTITY_PROMPT = "You are Claude Code, Anthropic's official CLI for Claude.";
@@ -146,10 +160,32 @@ const plugin: AntseedProviderPlugin = {
     const serviceApiProtocols = buildServiceApiProtocols(allowedServices, 'anthropic-messages');
     const serviceRewriteMap = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     const servicePricing = parseServicePricingJson(config['ANTSEED_SERVICE_PRICING_JSON']);
-    const serviceCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
+    const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const throttleMinTime = parseInt(config['ANTSEED_THROTTLE_MIN_TIME_MS'] ?? '0', 10);
+    const fillsReasoning = servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, ANTHROPIC_LISTING_PROTOCOLS).length > 0;
+    // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
+    const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
+    const extraHeaders = {
+      accept: 'application/json',
+      'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20',
+      'anthropic-version': DEFAULT_ANTHROPIC_VERSION,
+      'anthropic-dangerous-direct-browser-access': 'true',
+      'user-agent': `claude-cli/${CLAUDE_CODE_VERSION}`,
+      'x-app': 'cli',
+    };
+    // The Models API lists each model's effort levels; fill the lists the seller left unset, with the relay's token and headers.
+    const fillReasoning = fillsReasoning && serviceCapabilities
+      ? async () => announceAnthropicReasoning(
+          ANTHROPIC_BASE_URL,
+          { authorization: `Bearer ${await tokenProvider.getToken()}`, ...extraHeaders },
+          allowedServices,
+          serviceApiProtocols,
+          serviceCapabilities,
+          (service) => serviceRewriteMap?.[serviceAliasKey(service)] ?? service,
+        )
+      : undefined;
 
-    return new ClaudeOAuthProvider({
+    const provider = new ClaudeOAuthProvider({
       name: 'claude-oauth',
       services: allowedServices,
       pricing: {
@@ -165,18 +201,11 @@ const plugin: AntseedProviderPlugin = {
       relay: {
         // The version is forced in `extraHeaders` below, so only the body rule applies.
         omitJsonFields: anthropicMessagesRelay.omitJsonFields,
-        baseUrl: 'https://api.anthropic.com',
+        baseUrl: ANTHROPIC_BASE_URL,
         authHeaderName: 'authorization',
         authHeaderValue: `Bearer ${accessToken}`,
         tokenProvider,
-        extraHeaders: {
-          accept: 'application/json',
-          'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20',
-          'anthropic-version': DEFAULT_ANTHROPIC_VERSION,
-          'anthropic-dangerous-direct-browser-access': 'true',
-          'user-agent': `claude-cli/${CLAUDE_CODE_VERSION}`,
-          'x-app': 'cli',
-        },
+        extraHeaders,
         maxConcurrency,
         allowedServices,
         serviceRewriteMap,
@@ -186,6 +215,8 @@ const plugin: AntseedProviderPlugin = {
         ...(throttleMinTime > 0 ? { throttle: { minTime: throttleMinTime, maxConcurrent: 1 } } : {}),
       },
     });
+    // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
+    return fillReasoning ? Object.assign(provider, { fillCapabilities: fillReasoning }) : provider;
   },
 };
 

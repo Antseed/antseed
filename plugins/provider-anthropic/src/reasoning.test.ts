@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import plugin from './index.js';
-import { anthropicModelReasoning, announceAnthropicReasoning } from './reasoning.js';
+import { anthropicModelReasoning, announceAnthropicReasoning } from '@antseed/provider-core';
 
 const originalFetch = globalThis.fetch;
 afterEach(() => {

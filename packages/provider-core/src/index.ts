@@ -42,6 +42,7 @@ export { readDurableJsonRecord, readJsonRecord, readJsonRecordStrict, writeJsonF
 export { imageAnswer, imageAnswerTooLarge, ImageRequestError, imageDataUrl, imageRequestService, MAX_IMAGE_ANSWER_BYTES, readImageEditForm, type BilledImageForm } from './image-request.js';
 export { classifyRunwareCreate, isRunwareModelId, RUNWARE_ACCOUNT_ERROR_CODES, RUNWARE_DEFAULT_BASE_URL, readRunwareAccountStatus, runwareApiUrl, runwareCreateStatus, runwareData, runwareErrorKind, runwareErrorReason, runwareErrors, runwareTasks, type RunwareCreateAnswer, type RunwareError } from './runware.js';
 export { ANTHROPIC_DEFAULT_VERSION, anthropicMessagesRelay, anthropicRejectedSamplingFields } from './anthropic-messages.js';
+export { ANTHROPIC_PROBE_DEADLINE_MS, announceAnthropicReasoning, anthropicModelReasoning } from './anthropic-reasoning.js';
 export {
   ANTHROPIC_LISTING_PROTOCOLS,
   OPENAI_LISTING_PROTOCOLS,
