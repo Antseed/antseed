@@ -72,20 +72,20 @@ it('shows the request\'s step on one line just above the box, outside the messag
   expect(markup).toContain('aria-live="polite">Switching to Private...</span>');
 });
 
-it('shows the slow-provider note on that line once the provider has sent nothing for a while', () => {
+it('renders both slow-note variants and announces the full text', () => {
   getUiStateRef().chatProviderWaitStartedAt = Date.now() - SLOW_AFTER_MS - 1_000;
   const markup = renderToStaticMarkup(<ChatView embedded />);
   expect(markup).toContain(slowNoteLine);
   expect(markup).toContain(`aria-live="polite">${SLOW_MESSAGE}</span>`);
 });
 
-it('keeps the slow-provider note to one line in a narrow pane: its first sentence, with the whole note as its tooltip and announced', () => {
-  expect(SLOW_MESSAGE.startsWith(SLOW_SHORT_MESSAGE)).toBe(true);
+it('shows a fresh payment step on that line, and announces it, in place of the slow-provider note', () => {
   getUiStateRef().chatProviderWaitStartedAt = Date.now() - SLOW_AFTER_MS - 1_000;
+  getUiStateRef().chatThinkingPhase = 'Co-signing request cost';
   const markup = renderToStaticMarkup(<ChatView embedded />);
-  expect(markup).toContain(`<span class="${chatViewStyles.chatStatusShort}">${SLOW_SHORT_MESSAGE}</span>`);
-  expect(markup).toContain(`title="${SLOW_MESSAGE}"`);
-  expect(markup).toContain(`aria-live="polite">${SLOW_MESSAGE}</span>`);
+  expect(markup).toContain(statusLine('Co-signing request cost...'));
+  expect(markup).toContain('aria-live="polite">Co-signing request cost...</span>');
+  expect(markup).not.toContain(SLOW_SHORT_MESSAGE);
 });
 
 it('keeps that line between the box and the draft\'s attachments or the funding note', () => {

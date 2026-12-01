@@ -115,7 +115,7 @@ import type { AiChatMessage, AiMessageMeta } from './conversation-types.js';
 import type { ActiveRun, ChatStreamErrorPayload } from './engine-types.js';
 import type { GatewayEndpoint } from '../gateway/service.js';
 import { passPrivacyGate, requiresPrivate, type PrivacyGate } from './privacy-gate.js';
-import type { ChatAiStreamDonePayload, OutgoingPrivacy } from '../../shared/chat-gateway-types.js';
+import type { ChatAiStreamDonePayload, OutgoingPrivacy, UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 import { runEventEmitter, sendTagOf } from './send-options.js';
 
 /** What the engine knows about a gateway model, for one send. */
@@ -446,7 +446,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     let finalAssistantCreatedAt: number | undefined;
     // Why the last reply, which is kept, may not have finished (see `classifyReplyEndCandidate`). Set
     // when it ends; a cut-off is only a candidate until the stream is checked after the run.
-    const replyEnd: { candidate?: ChatAiStreamDonePayload['unfinished'] } = {};
+    const replyEnd: { candidate?: UnfinishedReplyReason } = {};
     let servedPeer: { peerId: string; peerName?: string; servedModel?: string } | null = null;
     const sentUnder = protect ? 'private' : modeAtSend;
     const routeMeta = (): AiMessageMeta => ({ ...(servedPeer ?? {}), ...(sentUnder ? { privacy: sentUnder } : {}) });

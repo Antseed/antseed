@@ -946,11 +946,14 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   const obscuredByComposer = Boolean(attachmentWarning) || modelMenuOpen || sellerMenuOpen;
   const boxAntHidden = Boolean(activeToolApprovalRequest) || obscuredByComposer;
   // Studio has no walking ant, so its box ant announces the request's status:
-  // a real step, or the slow-provider note. An image request's placeholder
-  // already says what it is doing.
+  // a real step, or the slow-provider note. A fresh step comes first, since
+  // the request is still on the buyer's side (paying) and the provider not yet
+  // to blame. An image request's placeholder already says what it is doing.
   const usesBoxAntStatus = embedded && !imageRequestInProgress;
+  const studioPhase = usesBoxAntStatus ? snap.chatThinkingPhase : null;
   const providerSlow = useProviderSlow(usesBoxAntStatus ? snap.chatProviderWaitStartedAt : null);
-  const antStatus = formatThinkingStatus(providerSlow, usesBoxAntStatus ? snap.chatThinkingPhase : null);
+  const showsSlowNote = providerSlow && studioPhase === null;
+  const antStatus = formatThinkingStatus(showsSlowNote, studioPhase);
   // On screen, that status is one line just above the box, beside the ant and
   // outside the messages, so it never covers them and stays in view while the
   // user reads back. While the draft's warning or a menu covers the ant, the
@@ -1318,7 +1321,7 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
               // shows the slow-provider note's first sentence, and the line's
               // tooltip always holds the whole status.
               <p className={styles.chatStatusLine} aria-hidden="true" title={statusLine}>
-                {providerSlow ? (
+                {showsSlowNote ? (
                   <>
                     <span className={styles.chatStatusFull}>{SLOW_MESSAGE}</span>
                     <span className={styles.chatStatusShort}>{SLOW_SHORT_MESSAGE}</span>

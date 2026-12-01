@@ -1,6 +1,6 @@
 import { ANTSEED_BUYER_FAULT_ERROR_CODE } from '@antseed/node/types';
 import { FREE_TIER_EXHAUSTED_ERROR_ID, readFreeTierLimit, type FreeTierLimit } from '@antseed/node';
-import type { ChatAiStreamDonePayload } from '../../shared/chat-gateway-types.js';
+import type { UnfinishedReplyReason } from '../../shared/chat-gateway-types.js';
 
 // Note: `payment_required` is part of this union but is never produced by
 // `classifyChatStreamFailure`; `toGatewayStopReason` maps the gateway's 402s
@@ -555,7 +555,7 @@ export type ReplyEndMessage = {
  * the usage, never came. Some sellers report no usage at all, so a cut-off is
  * only a candidate: the caller checks whether the stream reached its end.
  */
-export function classifyReplyEndCandidate(message: ReplyEndMessage): ChatAiStreamDonePayload['unfinished'] {
+export function classifyReplyEndCandidate(message: ReplyEndMessage): UnfinishedReplyReason | undefined {
   if (message.stopReason === 'length') return 'length';
   if (message.stopReason !== 'stop' || message.usage.output > 0) return undefined;
   return message.content.some((block) => block.type === 'text' && (block.text ?? '').trim().length > 0) ? 'cut_off' : undefined;

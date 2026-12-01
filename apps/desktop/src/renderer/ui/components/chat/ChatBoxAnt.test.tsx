@@ -35,23 +35,23 @@ test('in Studio the ant rests once the turn ends', () => {
 });
 
 test('in the main chat the reply starting makes the ant happy, as before', () => {
-  assert.equal(happyChange({ answering: false, sending: true, replyCompletionVersion: 0 }, { answering: true, sending: true, replyCompletionVersion: 0 }, false), true);
-  assert.equal(happyChange({ answering: true, sending: true, replyCompletionVersion: 0 }, { answering: true, sending: true, replyCompletionVersion: 0 }, false), null);
+  assert.equal(happyChange({ answering: false, sending: true, replyCompletionVersion: 0 }, { answering: true, sending: true, replyCompletionVersion: 0 }, false), 'show');
+  assert.equal(happyChange({ answering: true, sending: true, replyCompletionVersion: 0 }, { answering: true, sending: true, replyCompletionVersion: 0 }, false), 'keep');
 });
 
 test('in Studio the stream opening keeps the ant thinking, and only a finished reply makes it happy', () => {
-  assert.equal(happyChange({ answering: false, sending: true, replyCompletionVersion: 3 }, { answering: true, sending: true, replyCompletionVersion: 3 }, true), null);
+  assert.equal(happyChange({ answering: false, sending: true, replyCompletionVersion: 3 }, { answering: true, sending: true, replyCompletionVersion: 3 }, true), 'keep');
   // A stopped, failed or cut-off request ends without a finished reply.
-  assert.equal(happyChange({ answering: true, sending: true, replyCompletionVersion: 3 }, { answering: false, sending: false, replyCompletionVersion: 3 }, true), null);
-  assert.equal(happyChange({ answering: true, sending: true, replyCompletionVersion: 3 }, { answering: false, sending: false, replyCompletionVersion: 4 }, true), true);
+  assert.equal(happyChange({ answering: true, sending: true, replyCompletionVersion: 3 }, { answering: false, sending: false, replyCompletionVersion: 3 }, true), 'keep');
+  assert.equal(happyChange({ answering: true, sending: true, replyCompletionVersion: 3 }, { answering: false, sending: false, replyCompletionVersion: 4 }, true), 'show');
 });
 
 test('in Studio a queued message sent as a reply finishes ends the happy face, and the ant thinks at once', () => {
   // The reply finishes and the ant looks happy...
   const finished = { answering: false, sending: false, replyCompletionVersion: 4 };
-  assert.equal(happyChange({ answering: true, sending: true, replyCompletionVersion: 3 }, finished, true), true);
+  assert.equal(happyChange({ answering: true, sending: true, replyCompletionVersion: 3 }, finished, true), 'show');
   // ...then the queued message goes out before the happy face is over.
-  assert.equal(happyChange(finished, { answering: false, sending: true, replyCompletionVersion: 4 }, true), false);
+  assert.equal(happyChange(finished, { answering: false, sending: true, replyCompletionVersion: 4 }, true), 'clear');
   const next = { oops: false, happy: true, sending: true, answering: false, typing: false, thinksUntilDone: true };
   assert.equal(pickFace({ ...next, routing: false }), 'think');
   assert.equal(pickFace({ ...next, routing: true }), 'route');

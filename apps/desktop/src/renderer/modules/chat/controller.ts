@@ -185,14 +185,14 @@ export function initChatModule({
   let firstModelShownRecorded = false;
   /**
    * Each sending chat and its current turn, from the send and then from each
-   * agent turn's start: when it started, whether it still waits on its
-   * provider for output (from the turn's start, which comes after the send's
-   * own steps like a privacy switch, until its first non-blank text or
-   * reasoning delta, or the start of a tool call; never during those steps),
-   * and how many text blocks earlier turns wrote (their words narrate the
-   * work, not the answer).
+   * agent turn's start: when it started, since when it has waited on its
+   * provider for output (null when it isn't waiting: from the turn's start,
+   * which comes after the send's own steps like a privacy switch, or from the
+   * latest payment step (`restartProviderWaits`), until its first non-blank
+   * text or reasoning delta, or the start of a tool call), and how many text
+   * blocks earlier turns wrote (their words narrate the work, not the answer).
    */
-  type ConversationTurn = { startedAt: number; waitingForProvider: boolean; earlierTextBlocks: number };
+  type ConversationTurn = { startedAt: number; waitingForProviderSince: number | null; earlierTextBlocks: number };
   const turnsByConversation = new Map<string, ConversationTurn>();
   const streamCompletedAtByConversation = new Map<string, number>();
   const streamFailedAtByConversation = new Map<string, number>();
@@ -657,13 +657,13 @@ export function initChatModule({
   /** Shows the open chat's turn timing: when its turn started and, while it waits on its provider, since when. */
   function projectActiveTurnTiming(turn: ConversationTurn | undefined): void {
     uiState.chatThinkingStartedAt = turn?.startedAt ?? null;
-    uiState.chatProviderWaitStartedAt = turn?.waitingForProvider ? turn.startedAt : null;
+    uiState.chatProviderWaitStartedAt = turn?.waitingForProviderSince ?? null;
   }
 
   function setConversationSending(convId: string, sending: boolean): void {
     if (sending) {
       // Nothing has reached the provider yet: its wait starts with the first turn.
-      if (!turnsByConversation.has(convId)) turnsByConversation.set(convId, { startedAt: Date.now(), waitingForProvider: false, earlierTextBlocks: 0 });
+      if (!turnsByConversation.has(convId)) turnsByConversation.set(convId, { startedAt: Date.now(), waitingForProviderSince: null, earlierTextBlocks: 0 });
     } else {
       turnsByConversation.delete(convId);
     }
@@ -672,15 +672,16 @@ export function initChatModule({
   }
 
   /**
-   * Ends a turn's wait on its provider at the turn's first output: a tool call,
-   * or a text or reasoning `delta` that is not blank. Clears the open chat's
-   * copy too, and says whether a wait ended so the caller can notify.
+   * Ends a turn's wait on its provider at the turn's first output: a tool call
+   * (no `deltaText`), or a text or reasoning delta whose text is not blank.
+   * Clears the open chat's copy too, and says whether a wait ended so the
+   * caller can notify.
    */
-  function endProviderWait(convId: string, delta?: { text?: string }): boolean {
+  function endProviderWait(convId: string, deltaText?: string): boolean {
     const turn = turnsByConversation.get(convId);
-    if (!turn?.waitingForProvider) return false;
-    if (delta && !String(delta.text ?? '').trim()) return false;
-    turn.waitingForProvider = false;
+    if (turn?.waitingForProviderSince == null) return false;
+    if (deltaText !== undefined && !String(deltaText).trim()) return false;
+    turn.waitingForProviderSince = null;
     if (convId === uiState.chatActiveConversation) projectActiveTurnTiming(turn);
     return true;
   }
@@ -1980,7 +1981,7 @@ export function initChatModule({
         // the reply already has came from earlier turns.
         const earlier = streamingMessagesByConversation.get(data.conversationId);
         const earlierTextBlocks = earlier ? getStreamingBlocks(earlier).filter((block) => block.type === 'text').length : 0;
-        const turn: ConversationTurn = { startedAt, waitingForProvider: true, earlierTextBlocks };
+        const turn: ConversationTurn = { startedAt, waitingForProviderSince: startedAt, earlierTextBlocks };
         turnsByConversation.set(data.conversationId, turn);
         if (data.conversationId === uiState.chatActiveConversation) projectActiveTurnTiming(turn);
         notifyUiStateChanged();
@@ -2042,7 +2043,7 @@ export function initChatModule({
     bridge.onChatAiStreamDelta?.((data) => {
       if (isStaleReplyEvent(data)) return;
       if (!hasConversationStreamingMessage(data.conversationId)) return;
-      if (endProviderWait(data.conversationId, data) && data.conversationId === uiState.chatActiveConversation) {
+      if (endProviderWait(data.conversationId, data.text ?? '') && data.conversationId === uiState.chatActiveConversation) {
         notifyUiStateChanged();
       }
       if (data.blockType === 'text') {
@@ -2253,11 +2254,30 @@ export function initChatModule({
     }
   }
 
+  /**
+   * A payment step means a request is still on the buyer's side, short of its
+   * provider, so each turn waiting on its provider starts that wait over. The
+   * gateway's log lines don't say which request they belong to. Says whether
+   * the open chat's wait moved, so the caller can notify.
+   */
+  function restartProviderWaits(): boolean {
+    const now = Date.now();
+    for (const turn of turnsByConversation.values()) {
+      if (turn.waitingForProviderSince !== null) turn.waitingForProviderSince = now;
+    }
+    const activeTurn = uiState.chatActiveConversation ? turnsByConversation.get(uiState.chatActiveConversation) : undefined;
+    if (activeTurn?.waitingForProviderSince == null) return false;
+    projectActiveTurnTiming(activeTurn);
+    return true;
+  }
+
   function handleLogLineForThinkingPhase(line: string): void {
-    if (!uiState.chatSending) return;
-    if (isImageRequestPhase(uiState.chatThinkingPhase)) return;
+    if (!uiState.chatSending && turnsByConversation.size === 0) return;
     const phase = paymentLogToThinkingPhase(line);
     if (!phase) return;
+    if (restartProviderWaits()) notifyUiStateChanged();
+    if (!uiState.chatSending) return;
+    if (isImageRequestPhase(uiState.chatThinkingPhase)) return;
     clearThinkingPhaseExpiry();
     thinkingPhaseExpiryTimer = setTimeout(() => {
       thinkingPhaseExpiryTimer = null;

@@ -38,17 +38,19 @@ const OOPS_MS = 3700;
 /** What the ant watches to know when to look happy. */
 export type HappyWatch = { answering: boolean; sending: boolean; replyCompletionVersion: number };
 
+/** What a move does to the happy face: brings it, ends it, or leaves it as it is. */
+export type HappyChange = 'show' | 'clear' | 'keep';
+
 /**
- * How the move from `prev` to `next` changes the happy face: true brings it,
- * false ends it, null leaves it. In the main chat the reply starting brings
- * it. With `thinksUntilDone` the agent keeps working after that, so a reply
- * finishing brings it, and a new request (a queued message sent as soon as
- * the last one finished) ends it.
+ * How the move from `prev` to `next` changes the happy face. In the main chat
+ * the reply starting shows it. With `thinksUntilDone` the agent keeps working
+ * after that, so a reply finishing shows it, and a new request (a queued
+ * message sent as soon as the last one finished) clears it.
  */
-export function happyChange(prev: HappyWatch, next: HappyWatch, thinksUntilDone: boolean): boolean | null {
-  if (!thinksUntilDone) return next.answering && !prev.answering ? true : null;
-  if (next.sending && !prev.sending) return false;
-  return next.replyCompletionVersion > prev.replyCompletionVersion ? true : null;
+export function happyChange(prev: HappyWatch, next: HappyWatch, thinksUntilDone: boolean): HappyChange {
+  if (!thinksUntilDone) return next.answering && !prev.answering ? 'show' : 'keep';
+  if (next.sending && !prev.sending) return 'clear';
+  return next.replyCompletionVersion > prev.replyCompletionVersion ? 'show' : 'keep';
 }
 
 /**
@@ -133,8 +135,9 @@ export function ChatBoxAnt({
 
   useEffect(() => {
     const next = { answering, sending, replyCompletionVersion };
-    const change = happyChange(watched.current, next, thinksUntilDone);
-    if (change !== null) setHappy(change);
+    const action = happyChange(watched.current, next, thinksUntilDone);
+    if (action === 'show') setHappy(true);
+    if (action === 'clear') setHappy(false);
     watched.current = next;
   }, [answering, sending, replyCompletionVersion, thinksUntilDone]);
 

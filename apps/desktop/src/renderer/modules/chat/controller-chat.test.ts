@@ -3,7 +3,6 @@ import { createInitialUiState } from '../../core/state';
 import type { DesktopBridge } from '../../types/bridge';
 import type { ChatAiStreamDonePayload } from '../../../shared/chat-gateway-types.js';
 import { initChatModule } from './controller';
-import { isProviderSlow, SLOW_AFTER_MS } from '../../ui/components/chat/thinking-status';
 
 type Handler = (data: never) => void;
 type SendStream = NonNullable<DesktopBridge['chatAiSendStream']>;
@@ -550,6 +549,27 @@ describe('chat controller', () => {
     expect(uiState.chatProviderWaitStartedAt).toBeNull();
   });
 
+  it('starts the open chat\'s wait on its provider over at each payment step, which comes before the provider', async () => {
+    const { api, uiState, emit, emitReplyBlock, answer, sendId } = await startPendingReply();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    emit('start', { conversationId: 'conv-a', turn: 0 });
+    expect(uiState.chatProviderWaitStartedAt).toBe(1_000);
+    // Paying for the request takes 40 seconds; its last step starts the wait on the provider over.
+    now.mockReturnValue(41_000);
+    api.handleLogLineForThinkingPhase('[BuyerNegotiator] Payment negotiated');
+    expect(uiState.chatThinkingPhase).toBe('Payment ready');
+    expect(uiState.chatProviderWaitStartedAt).toBe(41_000);
+    expect(uiState.chatThinkingStartedAt).toBe(1_000);
+    // Once the provider has answered, a payment step starts no wait.
+    emitReplyBlock('conv-a', 'Here is the plan.');
+    api.handleLogLineForThinkingPhase('[BuyerNegotiator] Payment negotiated');
+    expect(uiState.chatProviderWaitStartedAt).toBeNull();
+    now.mockRestore();
+    emit('done', { conversationId: 'conv-a', sendId });
+    answer.resolve({ ok: true });
+    await waitFor(() => !uiState.chatSending);
+  });
+
   it.each<[string, 'text' | 'thinking']>([
     ['an empty text block', 'text'],
     ['an empty reasoning block', 'thinking'],
@@ -558,11 +578,10 @@ describe('chat controller', () => {
     emit('start', { conversationId: 'conv-a', turn: 0 });
     const waitStartedAt = uiState.chatProviderWaitStartedAt;
     expect(waitStartedAt).toEqual(expect.any(Number));
-    // The provider opens a block, then sends only blank space for over 30 seconds.
+    // The provider opens a block, then sends only blank space.
     emit('blockStart', { conversationId: 'conv-a', index: 0, blockType });
     emit('delta', { conversationId: 'conv-a', index: 0, blockType, text: '\n' });
     expect(uiState.chatProviderWaitStartedAt).toBe(waitStartedAt);
-    expect(isProviderSlow(uiState.chatProviderWaitStartedAt, (waitStartedAt ?? 0) + SLOW_AFTER_MS)).toBe(true);
     // Its first words end the wait.
     emit('delta', { conversationId: 'conv-a', index: 0, blockType, text: 'Checking the tests' });
     expect(uiState.chatProviderWaitStartedAt).toBeNull();
