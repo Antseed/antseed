@@ -309,12 +309,14 @@ const plugin: AntseedProviderPlugin = {
     }));
     // The listing describes the primary upstream's model, and only the formats `describedProtocols` names:
     // a service with another format, or that a fallback upstream may serve, can meet other levels.
-    const described = describedProtocols(pathRewrite, bodyInject);
+    // Venice publishes its levels for `reasoning_effort`, so on Venice they describe Chat Completions only.
+    const described = describedProtocols(pathRewrite, bodyInject)
+      .filter((protocol) => flavor !== 'venice' || protocol === 'openai-chat-completions');
     const reasoningServices = allowedServices.filter((service) => (serviceApiProtocols?.[service] ?? []).every((protocol) => described.includes(protocol))
       && !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
-    // OpenRouter lists levels per model but not per host, so its catalogue is not read. Venice lists them
-    // per model (`model_spec.capabilities.reasoningEffortOptions`), but that listing is not read yet.
-    const fillsReasoning = flavor === 'generic'
+    // Venice lists them in `model_spec.capabilities`. OpenRouter lists levels per model but not per host,
+    // so its catalogue is not read.
+    const fillsReasoning = (flavor === 'generic' || flavor === 'venice')
       && servicesAwaitingReasoning(reasoningServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0;
     // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
     const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);

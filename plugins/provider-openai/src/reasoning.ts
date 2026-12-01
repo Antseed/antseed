@@ -12,8 +12,10 @@ import {
 
 /**
  * Reasoning levels of one model entry from an OpenAI-compatible `/models`
- * listing, by the entry's shape: `capabilities.reasoning_effort` (xAI) or
- * `effort.supported_levels` (DeepSeek). Null for any other shape.
+ * listing, by the entry's shape: `capabilities.reasoning_effort` (xAI),
+ * `effort.supported_levels` (DeepSeek) or `model_spec.capabilities.reasoningEffortOptions`
+ * (Venice, which says whether the model reasons in `supportsReasoning`, and has no
+ * levels when `supportsReasoningEffort` is false). Null for any other shape.
  */
 export function modelEntryReasoning(entry: unknown): UpstreamReasoning | null {
   const model = asJsonObject(entry);
@@ -25,6 +27,10 @@ export function modelEntryReasoning(entry: unknown): UpstreamReasoning | null {
   const effort = asJsonObject(model.effort);
   if (effort && Array.isArray(effort.supported_levels)) {
     return { efforts: effort.supported_levels, reasons: namesReasoningLevel(effort.supported_levels) };
+  }
+  const spec = asJsonObject(asJsonObject(model.model_spec)?.capabilities);
+  if (spec && spec.supportsReasoningEffort !== false && Array.isArray(spec.reasoningEffortOptions)) {
+    return { efforts: spec.reasoningEffortOptions, reasons: spec.supportsReasoning === true };
   }
   return null;
 }
@@ -67,8 +73,9 @@ export function modelsListingUrl(baseUrl: string, path: string): string | null {
  * `model`, since the listing's entry is for another model; not a format whose
  * effort the injection sets (`reasoning_effort`, or `reasoning.effort` or a whole
  * non-object `reasoning`, since it is deep-merged), since the buyer's effort never
- * reaches the upstream; and Responses only when its path sits next to the listing
- * (`/v3/models` with `/v3/responses`).
+ * reaches the upstream, nor Chat Completions when it turns Venice's thinking off
+ * (`venice_parameters.disable_thinking: true`); and Responses only when its path
+ * sits next to the listing (`/v3/models` with `/v3/responses`).
  */
 export function describedProtocols(pathRewrite: Record<string, string> | undefined, bodyInject: Record<string, unknown>): ServiceApiProtocol[] {
   const listing = modelsListingPath(pathRewrite);
@@ -77,11 +84,12 @@ export function describedProtocols(pathRewrite: Record<string, string> | undefin
   const responses = typeof rewrittenResponses === 'string' ? rewrittenResponses : '/v1/responses';
   const reasoning = asJsonObject(bodyInject.reasoning);
   const injectsResponsesEffort = Object.hasOwn(bodyInject, 'reasoning') && (!reasoning || Object.hasOwn(reasoning, 'effort'));
+  const disablesThinking = asJsonObject(bodyInject.venice_parameters)?.disable_thinking === true;
   const responsesNextToListing = listing.endsWith('/models')
     && responses === `${listing.slice(0, -'/models'.length)}/responses`;
   return OPENAI_LISTING_PROTOCOLS.filter((protocol) => (protocol === 'openai-responses'
     ? responsesNextToListing && !injectsResponsesEffort
-    : !Object.hasOwn(bodyInject, 'reasoning_effort')));
+    : !Object.hasOwn(bodyInject, 'reasoning_effort') && !disablesThinking));
 }
 
 /** The fixed label the log names for the listing, whatever path it was read from. */

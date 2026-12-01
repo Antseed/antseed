@@ -24,7 +24,7 @@ function mockFetch(answer: () => Response | Promise<Response>) {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-// Shapes of the vendors' own model listings; ids and hosts are placeholders.
+// Shapes of the vendors' own model listings; ids and hosts are placeholders, except Venice's.
 const xaiListing = {
   object: 'list',
   data: [
@@ -35,6 +35,16 @@ const xaiListing = {
 const effortListing = {
   object: 'list',
   data: [{ id: 'reasoner-c', object: 'model', owned_by: 'example', effort: { supported_levels: ['low', 'high', 'max'], default_level: 'high' } }],
+};
+// Entries of Venice's text listing, trimmed to the reasoning fields: levels, reasoning without levels, no reasoning.
+const veniceListing = {
+  object: 'list',
+  type: 'text',
+  data: [
+    { id: 'qwen3-5-397b-a17b', object: 'model', type: 'text', model_spec: { capabilities: { supportsFunctionCalling: true, supportsReasoning: true, supportsReasoningEffort: true, reasoningEffortOptions: ['none', 'low', 'medium', 'high'], defaultReasoningEffort: 'low' } } },
+    { id: 'z-ai-glm-5-3', object: 'model', type: 'text', model_spec: { capabilities: { supportsFunctionCalling: true, supportsReasoning: true, supportsReasoningEffort: false } } },
+    { id: 'venice-uncensored-1-2', object: 'model', type: 'text', model_spec: { capabilities: { supportsFunctionCalling: true, supportsReasoning: false, supportsReasoningEffort: false } } },
+  ],
 };
 
 /** Started as `antseed seller start` starts it: `init()`, then the capability fill. */
@@ -246,8 +256,55 @@ describe('reasoning efforts from the upstream model listing', () => {
     const wrapped = new VeniceImageEditProvider(delegate, {});
     await wrapped.fillCapabilities?.();
     expect(wrapped.serviceCapabilities?.['reasoner-c']?.reasoningEfforts).toEqual(['low', 'high', 'max']);
-    const unfilled = await plugin.createProvider({ OPENAI_API_KEY: 'sk-test-key', OPENAI_PROVIDER_FLAVOR: 'venice', ANTSEED_ALLOWED_SERVICES: 'reasoner-c' });
-    expect(unfilled.fillCapabilities).toBeUndefined();
+  });
+
+  it('fills Venice chat services from its model listing, through the image edit wrapper, and leaves image services alone', async () => {
+    const fetchMock = mockFetch(() => json(veniceListing));
+    const provider = await plugin.createProvider({
+      OPENAI_API_KEY: 'sk-test-key',
+      OPENAI_PROVIDER_FLAVOR: 'venice',
+      ANTSEED_ALLOWED_SERVICES: 'qwen,z-ai-glm-5-3,venice-uncensored-1-2,venice-sd35',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"qwen":"qwen3-5-397b-a17b"}',
+    });
+    expect(provider).toBeInstanceOf(VeniceImageEditProvider);
+    expect(provider.fillCapabilities).toBeTypeOf('function');
+    await provider.init?.();
+    const image = structuredClone(provider.serviceCapabilities?.['venice-sd35']);
+    await provider.fillCapabilities?.();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('https://api.venice.ai/api/v1/models');
+    expect((init.headers as Record<string, string>).authorization).toBe('Bearer sk-test-key');
+    expect(provider.serviceCapabilities?.qwen).toEqual({ reasoning: true, reasoningEfforts: ['none', 'low', 'medium', 'high'] });
+    expect(provider.serviceCapabilities?.['z-ai-glm-5-3']).toBeUndefined();
+    expect(provider.serviceCapabilities?.['venice-uncensored-1-2']).toBeUndefined();
+    expect(provider.serviceCapabilities?.['venice-sd35']).toEqual(image);
+  });
+
+  it('fills only Chat Completions on Venice: a service that also offers Responses is left alone', async () => {
+    mockFetch(() => json(veniceListing));
+    const provider = await startedProvider({
+      OPENAI_PROVIDER_FLAVOR: 'venice',
+      ANTSEED_ALLOWED_SERVICES: 'qwen3-5-397b-a17b,with-responses',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"with-responses":"qwen3-5-397b-a17b"}',
+      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"with-responses":["openai-responses"]}',
+    });
+    expect(provider.serviceCapabilities?.['qwen3-5-397b-a17b']?.reasoningEfforts).toEqual(['none', 'low', 'medium', 'high']);
+    expect(provider.serviceCapabilities?.['with-responses']).toBeUndefined();
+  });
+
+  it('fills nothing for Chat Completions when the body injection turns Venice\'s thinking off', async () => {
+    const fetchMock = mockFetch(() => json(veniceListing));
+    const start = (inject: unknown) => startedProvider({
+      OPENAI_PROVIDER_FLAVOR: 'venice',
+      ANTSEED_ALLOWED_SERVICES: 'qwen3-5-397b-a17b',
+      OPENAI_BODY_INJECT_JSON: JSON.stringify(inject),
+    });
+    const off = await start({ venice_parameters: { disable_thinking: true } });
+    expect(off.fillCapabilities).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+    const on = await start({ venice_parameters: { disable_thinking: false, include_venice_system_prompt: false } });
+    expect(on.serviceCapabilities?.['qwen3-5-397b-a17b']?.reasoningEfforts).toEqual(['none', 'low', 'medium', 'high']);
   });
 
   it('keeps what the seller configured and never fills reasoning false', async () => {
@@ -308,12 +365,12 @@ describe('reasoning efforts from the upstream model listing', () => {
     }
   });
 
-  it('does not read the OpenRouter catalogue or the Venice listing, nor list image services', async () => {
+  it('does not read the OpenRouter catalogue, nor list image services', async () => {
     const fetchMock = mockFetch(() => json(effortListing));
+    expect((await plugin.createProvider({ OPENAI_API_KEY: 'sk-test-key', OPENAI_PROVIDER_FLAVOR: 'openrouter', ANTSEED_ALLOWED_SERVICES: 'reasoner-c' })).fillCapabilities).toBeUndefined();
     const openrouter = await startedProvider({ OPENAI_BASE_URL: 'https://openrouter.ai/api', ANTSEED_ALLOWED_SERVICES: 'reasoner-c' });
+    expect(openrouter.fillCapabilities).toBeUndefined();
     expect(openrouter.serviceCapabilities).toBeUndefined();
-    const venice = await startedProvider({ OPENAI_PROVIDER_FLAVOR: 'venice', ANTSEED_ALLOWED_SERVICES: 'reasoner-c' });
-    expect(venice.serviceCapabilities).toBeUndefined();
     const images = await startedProvider({ OPENAI_BASE_URL: 'https://upstream.example', ANTSEED_ALLOWED_SERVICES: 'gpt-image-1' });
     expect(images.serviceCapabilities?.['gpt-image-1']).toEqual({ outputs: ['image'] });
     expect(fetchMock).not.toHaveBeenCalled();
@@ -339,5 +396,19 @@ describe('reasoning efforts from the upstream model listing', () => {
     expect(modelEntryReasoning({ id: 'x', capabilities: { reasoning_effort: null } })).toBeNull();
     expect(modelEntryReasoning({ id: 'x', effort: {} })).toBeNull();
     expect(modelEntryReasoning({ id: 'x', effort: { supported_levels: ['none'] } })).toEqual({ efforts: ['none'], reasons: false });
+  });
+
+  it('reads Venice\'s model_spec.capabilities.reasoningEffortOptions, and whether the model reasons from supportsReasoning', () => {
+    const [levels, noLevels, plain] = veniceListing.data;
+    expect(modelEntryReasoning(levels)).toEqual({ efforts: ['none', 'low', 'medium', 'high'], reasons: true });
+    expect(modelEntryReasoning(noLevels)).toBeNull();
+    expect(modelEntryReasoning(plain)).toBeNull();
+    expect(modelEntryReasoning({ id: 'x', model_spec: { capabilities: { reasoningEffortOptions: ['low'] } } })).toEqual({ efforts: ['low'], reasons: false });
+    expect(modelEntryReasoning({ id: 'x', model_spec: { capabilities: { supportsReasoning: true, reasoningEffortOptions: null } } })).toBeNull();
+  });
+
+  it('reads no Venice levels when the entry says the model takes no reasoning effort', () => {
+    const capabilities = { supportsReasoning: true, supportsReasoningEffort: false, reasoningEffortOptions: ['low', 'high'] };
+    expect(modelEntryReasoning({ id: 'x', model_spec: { capabilities } })).toBeNull();
   });
 });

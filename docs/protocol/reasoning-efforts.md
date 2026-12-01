@@ -60,7 +60,7 @@ and fill the list. They recognise the upstream by the shape of its answer:
 
 | Plugin | Call | Formats | Levels |
 | --- | --- | --- | --- |
-| `provider-openai` | `GET {base}/v1/models` (next to a rewritten chat path, for example `/v3/models`, or its own rewrite) | Chat Completions, Responses | `capabilities.reasoning_effort`, or `effort.supported_levels` |
+| `provider-openai` | `GET {base}/v1/models` (next to a rewritten chat path, for example `/v3/models`, or its own rewrite) | Chat Completions, Responses (Chat Completions only on Venice, whose levels are for `reasoning_effort`) | `capabilities.reasoning_effort`, `effort.supported_levels`, or Venice's `model_spec.capabilities.reasoningEffortOptions` |
 | `provider-local-llm` (llama.cpp server) | `GET {base}/props?model=<model>&autoload=false` | Chat Completions | `chat_template_caps.reasoning_effort_levels` minus `reasoning_effort_rejected` |
 | `provider-local-llm` (Ollama) | `POST {base}/api/show` | Chat Completions | the named levels in `thinking.values` |
 | `provider-anthropic` | `GET https://api.anthropic.com/v1/models`, up to 5 pages, then `GET /v1/models/{model}` for a model the listing does not name (an alias) | Messages | the levels under `capabilities.effort` whose `supported` is true, when `effort.supported` is true |
@@ -72,17 +72,19 @@ one list covers them all: an `openai` service that also offers Messages is not f
 `/v1/models`. The listing describes the main upstream's model only, so an `openai` service
 that a fallback upstream may serve is not filled, and no service is when
 `OPENAI_BODY_INJECT_JSON` sets `model`. Nor is a service that offers a format whose effort
-field the injection sets (`reasoning_effort`, `reasoning.effort`), or Responses on a path
-other than the one next to the listing (`/v3/models` with `/v3/responses`). A chat path
-rewrite that does not end in `/chat/completions` has no listing next to it, so nothing is
-read unless `/v1/models` is rewritten too. A `/v1/models` path rewrite must be a path on
-the base URL; otherwise nothing is requested.
+field the injection sets (`reasoning_effort`, `reasoning.effort`), Chat Completions when the
+injection turns Venice's thinking off (`venice_parameters.disable_thinking: true`), or
+Responses on a path other than the one next to the listing (`/v3/models` with
+`/v3/responses`). A chat path rewrite that does not end in `/chat/completions` has no
+listing next to it, so nothing is read unless `/v1/models` is rewritten too. A
+`/v1/models` path rewrite must be a path on the base URL; otherwise nothing is requested.
 A list the seller configured always wins, and nothing is filled for a service with
 `reasoning: false`. `reasoning: true` is set only when the upstream lists a level other
-than `none` (on Ollama, when it says the model thinks; on Anthropic, when
-`capabilities.thinking.supported` is true). A list with any label that breaks the label
-rule fills nothing. A filled list is exactly what the upstream publishes, so it may lack
-`none` even where the upstream can turn reasoning off with it.
+than `none` (on Ollama, when it says the model thinks; on Venice, when
+`supportsReasoning` is true; on Anthropic, when `capabilities.thinking.supported` is
+true). A list with any label that breaks the label rule fills nothing. A filled list is
+exactly what the upstream publishes, so it may lack `none` even where the upstream can
+turn reasoning off with it.
 
 A failed or oversized (over 4 MiB) answer, or one slower than 10 seconds, leaves the
 capabilities of the services it would have filled unchanged, logs one line naming the host
@@ -115,9 +117,8 @@ refuses to start otherwise). A host that never calls it announces the configured
 capabilities.
 
 Not read: OpenRouter's catalogue (it lists levels per model in `reasoning.supported_efforts`,
-but not per host, and the host that serves a request may accept others), Venice's model
-listing (it lists levels per model in `model_spec.capabilities.reasoningEffortOptions`;
-the plugin doesn't read it yet), and vLLM or SGLang (they publish no levels).
+but not per host, and the host that serves a request may accept others), and vLLM or
+SGLang (they publish no levels).
 
 ## Wire format
 
