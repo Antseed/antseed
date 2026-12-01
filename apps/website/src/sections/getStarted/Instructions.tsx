@@ -1,7 +1,9 @@
 import {useState, type JSX} from 'react';
 import clsx from 'clsx';
 import {Button, Heading} from '../../components';
-import {GET_STARTED, isMobileDevice} from '../../lib/useMobileGetStarted';
+import {isMobileDevice} from '../../lib/mobileDevice';
+import {ALL_VERSIONS_URL} from '../../lib/useLatestDesktopDownload';
+import {GET_STARTED, GET_STARTED_SHARE_TITLE} from '../../lib/useMobileGetStarted';
 import {useShare} from '../../lib/useShare';
 import {DownloadButton} from '../../parts/DownloadButton/DownloadButton';
 import {LinkField} from '../../parts/LinkField';
@@ -29,7 +31,7 @@ const STEPS: readonly Step[] = [
 
 /** Screen 2: create the bot now, paste its token into Antseed Desktop later. */
 export function Instructions({onBack}: {onBack: () => void}): JSX.Element {
-  const {share, copied, manual} = useShare('Get started with Antseed', GET_STARTED);
+  const {share, copied, manual} = useShare(GET_STARTED_SHARE_TITLE, GET_STARTED);
   // a computer opened the shared link, in a window of any width: the last step offers the download. This screen only mounts in the
   // browser (useStep opens on screen 1), so the device is known on its first render.
   const [computer] = useState(() => !isMobileDevice());
@@ -50,7 +52,10 @@ export function Instructions({onBack}: {onBack: () => void}): JSX.Element {
               <p>{s.text}</p>
             </div>
             {s.telegram && <Button href="https://t.me/BotFather" variant="ghost" className={styles.wide}>Open Telegram&nbsp;↗</Button>}
-            {s.install && computer && <DownloadButton label="os" className={styles.wide} direct />}
+            {s.install && (computer
+              ? <DownloadButton label="os" className={styles.wide} direct />
+              // a phone or tablet, or a computer the device check takes for one (a touch-only Linux laptop): every installer, a plain link
+              : <a className={styles.installers} href={ALL_VERSIONS_URL} target="_blank" rel="noopener noreferrer">View desktop installers&nbsp;↗</a>)}
           </li>
         ))}
       </ol>

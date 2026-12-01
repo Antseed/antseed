@@ -5,7 +5,7 @@ type Share = {
   share: () => Promise<void>;
   /** True for a moment after the link was copied. */
   copied: boolean;
-  /** The link to show for copying by hand, once neither sharing nor the clipboard worked; null until then. */
+  /** The URL to show for manual copying after a share AbortError or a failed clipboard write; null until then. */
   manual: string | null;
 };
 

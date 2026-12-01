@@ -12,9 +12,9 @@ export type DesktopDownload = {
   os: Os | null;
   /** The build id ("mac-arm64") once detected. */
   detected: string | null;
-  /** A phone or tablet: the link leads to /get-started instead. */
-  phone: boolean;
-  /** Sends phones to /get-started instead of downloading an installer they can't run. */
+  /** The link leads to /get-started instead of downloading: on a phone or tablet, and in a narrow window unless `direct`. */
+  routesToGetStarted: boolean;
+  /** Sends the visitor to /get-started when routesToGetStarted, instead of downloading an installer. */
   onClick: (e: MouseEvent<HTMLAnchorElement>) => void;
 };
 
@@ -25,9 +25,9 @@ export type DesktopDownload = {
 export function useDesktopDownload(direct = false): DesktopDownload {
   const download = useLatestDesktopDownload();
   const onClick = useMobileGetStarted(direct);
-  const [phone, setPhone] = useState<boolean | null>(null);
-  useEffect(() => setPhone(shouldRouteToGetStarted(direct)), [direct]);
-  if (phone === null) return {href: RELEASES_URL, os: 'mac', detected: null, phone: false, onClick};
-  if (download.platform === 'unknown') return {href: RELEASES_URL, os: null, detected: null, phone, onClick};
-  return {href: download.href, os: download.platform, detected: `${download.platform}-${download.arch}`, phone, onClick};
+  const [routesToGetStarted, setRoutesToGetStarted] = useState<boolean | null>(null);
+  useEffect(() => setRoutesToGetStarted(shouldRouteToGetStarted(direct)), [direct]);
+  if (routesToGetStarted === null) return {href: RELEASES_URL, os: 'mac', detected: null, routesToGetStarted: false, onClick};
+  if (download.platform === 'unknown') return {href: RELEASES_URL, os: null, detected: null, routesToGetStarted, onClick};
+  return {href: download.href, os: download.platform, detected: `${download.platform}-${download.arch}`, routesToGetStarted, onClick};
 }

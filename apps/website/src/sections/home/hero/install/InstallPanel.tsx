@@ -8,7 +8,7 @@ import {OsIcon} from './OsIcon';
 import {VersionsDialog} from './VersionsDialog';
 import {GATEWAY} from '../../../../lib/gateway';
 import {useCopy} from '../../../../lib/useCopy';
-import {GET_STARTED, GET_STARTED_LABEL} from '../../../../lib/useMobileGetStarted';
+import {GET_STARTED, GET_STARTED_LABEL, GET_STARTED_SHARE_TITLE} from '../../../../lib/useMobileGetStarted';
 import {useShare} from '../../../../lib/useShare';
 import {LinkField} from '../../../../parts/LinkField';
 import {useTabThumb} from './useTabThumb';
@@ -82,7 +82,7 @@ function AppPanel(): JSX.Element {
       </p>
       </div>
       <VersionsDialog dialogRef={dialog} detected={target.detected} />
-      <PhoneFace label={GET_STARTED_LABEL} to={GET_STARTED} runsOn="Runs on your computer." shareTitle="Get started with Antseed" />
+      <PhoneFace label={GET_STARTED_LABEL} to={GET_STARTED} runsOn="Runs on your computer." shareTitle={GET_STARTED_SHARE_TITLE} />
     </>
   );
 }

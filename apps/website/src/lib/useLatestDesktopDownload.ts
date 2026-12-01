@@ -1,6 +1,6 @@
 import {useEffect, useState} from 'react';
 import ExecutionEnvironment from '@docusaurus/ExecutionEnvironment';
-import {isMobileDevice} from './useMobileGetStarted';
+import {isMobileDevice} from './mobileDevice';
 
 /**
  * Resolves the Antseed Desktop download URL for the visitor's OS + arch.

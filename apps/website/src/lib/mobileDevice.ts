@@ -1,4 +1,11 @@
-/** What the browser says about the device, read by isMobileDevice (useMobileGetStarted.ts). */
+/* Primary input is a touchscreen that can't hover — true on phones and
+   tablets, and unaffected by "Desktop site" mode, which fakes the UA string
+   and the layout viewport but not the hardware. Touchscreen laptops keep a
+   fine primary pointer with hover; touch-only Windows computers are caught
+   by their UA (classifyMobileDevice). */
+const TOUCH_ONLY_QUERY = '(pointer: coarse) and (hover: none)';
+
+/** What the browser says about the device, read by isMobileDevice. */
 export type DeviceSignals = {
   /** The UA-CH mobile bit (navigator.userAgentData.mobile). */
   uaMobile: boolean;
@@ -17,4 +24,15 @@ export function classifyMobileDevice({uaMobile, userAgent, touchOnly}: DeviceSig
   if (/Android|iPhone|iPad|Mobi|Windows Phone/i.test(userAgent)) return true;
   if (/Windows NT/.test(userAgent)) return false;
   return touchOnly;
+}
+
+/** True on a phone or tablet whatever the window size (classifyMobileDevice); a computer is never counted, however narrow its window. */
+export function isMobileDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  const nav = navigator as Navigator & {userAgentData?: {mobile?: boolean}};
+  return classifyMobileDevice({
+    uaMobile: nav.userAgentData?.mobile === true,
+    userAgent: navigator.userAgent,
+    touchOnly: window.matchMedia(TOUCH_ONLY_QUERY).matches,
+  });
 }

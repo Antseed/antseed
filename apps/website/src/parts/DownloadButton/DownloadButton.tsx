@@ -25,7 +25,7 @@ export function DownloadButton({label = 'product', size, className, direct}: Pro
           <span className={styles.long}>Download Desktop</span>
           <span className={styles.short}>Download</span>
         </>
-      ) : download.phone ? GET_STARTED_LABEL
+      ) : download.routesToGetStarted ? GET_STARTED_LABEL
         : label === 'os' ? (download.os ? `Download for ${OS_NAMES[download.os]}` : 'Download')
         : 'Download Antseed Desktop'}
     </Button>

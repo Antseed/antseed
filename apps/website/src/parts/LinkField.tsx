@@ -1,7 +1,7 @@
 import {useEffect, useRef, type JSX} from 'react';
 import styles from './LinkField.module.css';
 
-/** A link to copy by hand, for when neither sharing nor the clipboard worked (useShare's `manual`): shown selected, ready to copy. */
+/** A read-only URL field that focuses and selects the link for manual copying (useShare's `manual`). */
 export function LinkField({url}: {url: string}): JSX.Element {
   const field = useRef<HTMLInputElement>(null);
   useEffect(() => {
