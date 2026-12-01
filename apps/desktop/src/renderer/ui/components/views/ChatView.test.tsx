@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createInitialUiState } from '../../../core/state';
 import { getUiStateRef, initStore } from '../../../core/store';
-import { SLOW_AFTER_MS, SLOW_MESSAGE } from '../chat/thinking-status';
+import { SLOW_AFTER_MS, SLOW_MESSAGE, SLOW_SHORT_MESSAGE } from '../chat/thinking-status';
 import walkingAntStyles from '../chat/WalkingAnt.module.scss';
 import { ChatView } from './ChatView';
 import chatViewStyles from './ChatView.module.scss';
@@ -30,6 +30,17 @@ vi.mock('../../hooks/useRetainedState', async (importOriginal) => {
   };
 });
 
+/** Studio's status line as it renders: silent, on one line, with the whole status as its tooltip. */
+function statusLine(status: string, shown: string = status): string {
+  return `<p class="${chatViewStyles.chatStatusLine}" aria-hidden="true" title="${status}">${shown}</p>`;
+}
+
+/** The slow-provider note's line: the whole note, or its first sentence alone where the whole note won't fit. */
+const slowNoteLine = statusLine(
+  SLOW_MESSAGE,
+  `<span class="${chatViewStyles.chatStatusFull}">${SLOW_MESSAGE}</span><span class="${chatViewStyles.chatStatusShort}">${SLOW_SHORT_MESSAGE}</span>`,
+);
+
 beforeEach(() => {
   draft.attachmentWarning = null;
   draft.attachedFiles = [];
@@ -53,7 +64,7 @@ it('shows the Studio agent at work on the ant above the box, without the walking
 it('shows the request\'s step on one line just above the box, outside the messages, and the ant announces it', () => {
   getUiStateRef().chatThinkingPhase = 'Switching to Private';
   const markup = renderToStaticMarkup(<ChatView embedded />);
-  const line = markup.indexOf(`<p class="${chatViewStyles.chatStatusLine}" aria-hidden="true">Switching to Private...</p>`);
+  const line = markup.indexOf(statusLine('Switching to Private...'));
   expect(line).toBeGreaterThan(-1);
   expect(markup.indexOf(`class="${chatViewStyles.chatMessages}"`)).toBeGreaterThan(-1);
   expect(line).toBeGreaterThan(markup.indexOf(`class="${chatViewStyles.chatInputArea}"`));
@@ -64,7 +75,16 @@ it('shows the request\'s step on one line just above the box, outside the messag
 it('shows the slow-provider note on that line once the provider has sent nothing for a while', () => {
   getUiStateRef().chatProviderWaitStartedAt = Date.now() - SLOW_AFTER_MS - 1_000;
   const markup = renderToStaticMarkup(<ChatView embedded />);
-  expect(markup).toContain(`<p class="${chatViewStyles.chatStatusLine}" aria-hidden="true">${SLOW_MESSAGE}</p>`);
+  expect(markup).toContain(slowNoteLine);
+  expect(markup).toContain(`aria-live="polite">${SLOW_MESSAGE}</span>`);
+});
+
+it('keeps the slow-provider note to one line in a narrow pane: its first sentence, with the whole note as its tooltip and announced', () => {
+  expect(SLOW_MESSAGE.startsWith(SLOW_SHORT_MESSAGE)).toBe(true);
+  getUiStateRef().chatProviderWaitStartedAt = Date.now() - SLOW_AFTER_MS - 1_000;
+  const markup = renderToStaticMarkup(<ChatView embedded />);
+  expect(markup).toContain(`<span class="${chatViewStyles.chatStatusShort}">${SLOW_SHORT_MESSAGE}</span>`);
+  expect(markup).toContain(`title="${SLOW_MESSAGE}"`);
   expect(markup).toContain(`aria-live="polite">${SLOW_MESSAGE}</span>`);
 });
 
@@ -73,7 +93,7 @@ it('keeps that line between the box and the draft\'s attachments or the funding 
   draft.attachedFiles = [{ id: 'file-1', name: 'notes.txt', mimeType: 'text/plain', size: 12, base64: 'aGVsbG8=' }];
   funding.tone = 'warning';
   const markup = renderToStaticMarkup(<ChatView embedded />);
-  const line = markup.indexOf(`<p class="${chatViewStyles.chatStatusLine}" aria-hidden="true">${SLOW_MESSAGE}</p>`);
+  const line = markup.indexOf(slowNoteLine);
   expect(line).toBeGreaterThan(markup.indexOf('Every session is reserved'));
   expect(line).toBeGreaterThan(markup.indexOf(`class="${chatViewStyles.chatAttachmentTray}"`));
   expect(line).toBeLessThan(markup.indexOf('data-composer'));
@@ -82,10 +102,10 @@ it('keeps that line between the box and the draft\'s attachments or the funding 
 it('says the Studio agent is still at work on that line when a warning covers the ant', () => {
   draft.attachmentWarning = 'This model cannot read images.';
   const markup = renderToStaticMarkup(<ChatView embedded />);
-  expect(markup).toContain(`<p class="${chatViewStyles.chatStatusLine}" aria-hidden="true">Thinking...</p>`);
+  expect(markup).toContain(statusLine('Thinking...'));
   expect(markup).not.toContain(`class="${walkingAntStyles.container}"`);
   getUiStateRef().chatThinkingPhase = 'Co-signing request cost';
-  expect(renderToStaticMarkup(<ChatView embedded />)).toContain(`<p class="${chatViewStyles.chatStatusLine}" aria-hidden="true">Co-signing request cost...</p>`);
+  expect(renderToStaticMarkup(<ChatView embedded />)).toContain(statusLine('Co-signing request cost...'));
 });
 
 it('adds no line while an image request\'s placeholder says what it does', () => {
@@ -98,7 +118,7 @@ it('adds no line while an image request\'s placeholder says what it does', () =>
 it('says nothing of a slow provider once output has arrived', () => {
   getUiStateRef().chatProviderWaitStartedAt = null;
   const markup = renderToStaticMarkup(<ChatView embedded />);
-  expect(markup).not.toContain(SLOW_MESSAGE);
+  expect(markup).not.toContain(SLOW_SHORT_MESSAGE);
 });
 
 it('adds no line while an approval card says what the agent waits on', () => {

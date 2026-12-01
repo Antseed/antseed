@@ -24,7 +24,7 @@ import { ChatBubble } from '../chat/ChatBubble';
 import { isImageRequestPhase } from '../chat/chat-shared';
 import { hasSearchPhraseMatch, isToolResultOnlyMessage } from '../chat/chat-utils.js';
 import { WalkingAnt } from '../chat/WalkingAnt';
-import { formatThinkingStatus, useProviderSlow } from '../chat/thinking-status';
+import { SLOW_MESSAGE, SLOW_SHORT_MESSAGE, formatThinkingStatus, useProviderSlow } from '../chat/thinking-status';
 import { ImageGenerationPlaceholder } from '../chat/ImageGenerationPlaceholder';
 import { ToolApprovalCard } from '../chat/ToolApprovalCard';
 import { FundingStatusNotice } from './FundingStatusNotice';
@@ -948,15 +948,15 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
   // Studio has no walking ant, so its box ant announces the request's status:
   // a real step, or the slow-provider note. An image request's placeholder
   // already says what it is doing.
-  const providerSlow = useProviderSlow(embedded && !imageRequestInProgress ? snap.chatProviderWaitStartedAt : null);
-  const studioPhase = embedded && !imageRequestInProgress ? snap.chatThinkingPhase : null;
-  const antStatus = formatThinkingStatus(providerSlow, studioPhase);
+  const usesBoxAntStatus = embedded && !imageRequestInProgress;
+  const providerSlow = useProviderSlow(usesBoxAntStatus ? snap.chatProviderWaitStartedAt : null);
+  const antStatus = formatThinkingStatus(providerSlow, usesBoxAntStatus ? snap.chatThinkingPhase : null);
   // On screen, that status is one line just above the box, beside the ant and
   // outside the messages, so it never covers them and stays in view while the
   // user reads back. While the draft's warning or a menu covers the ant, the
   // line still says the work goes on. An approval card already says what the
   // agent waits on, so it gets no line.
-  const showStatusLine = embedded && showThinkingIndicator && !activeToolApprovalRequest && !imageRequestInProgress;
+  const showStatusLine = usesBoxAntStatus && showThinkingIndicator && !activeToolApprovalRequest;
   const statusLine = showStatusLine
     ? antStatus ?? (obscuredByComposer ? formatThinkingStatus(false, 'Thinking') : null)
     : null;
@@ -1313,8 +1313,18 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
             )}
 
             {statusLine ? (
-              // The ant tells screen readers, even while covered, so this line stays silent.
-              <p className={styles.chatStatusLine} aria-hidden="true">{statusLine}</p>
+              // The ant tells screen readers the whole status, even while covered,
+              // so this line stays silent. It keeps to one line: a narrow pane
+              // shows the slow-provider note's first sentence, and the line's
+              // tooltip always holds the whole status.
+              <p className={styles.chatStatusLine} aria-hidden="true" title={statusLine}>
+                {providerSlow ? (
+                  <>
+                    <span className={styles.chatStatusFull}>{SLOW_MESSAGE}</span>
+                    <span className={styles.chatStatusShort}>{SLOW_SHORT_MESSAGE}</span>
+                  </>
+                ) : statusLine}
+              </p>
             ) : null}
 
             <div className={styles.chatInputRow} data-composer>

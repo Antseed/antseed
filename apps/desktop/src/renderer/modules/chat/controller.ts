@@ -192,7 +192,8 @@ export function initChatModule({
    * and how many text blocks earlier turns wrote (their words narrate the
    * work, not the answer).
    */
-  const turnsByConversation = new Map<string, { startedAt: number; waitingForProvider: boolean; earlierTextBlocks: number }>();
+  type ConversationTurn = { startedAt: number; waitingForProvider: boolean; earlierTextBlocks: number };
+  const turnsByConversation = new Map<string, ConversationTurn>();
   const streamCompletedAtByConversation = new Map<string, number>();
   const streamFailedAtByConversation = new Map<string, number>();
   const localConversationMessages = new Map<string, ChatMessage[]>();
@@ -641,8 +642,7 @@ export function initChatModule({
     uiState.chatSendingConversationIds = turnsByConversation.size === 0 ? [] : Array.from(turnsByConversation.keys());
     uiState.chatSending = sending;
     uiState.chatSendingConversationId = conversationSending ? activeConvId : null;
-    uiState.chatThinkingStartedAt = turn?.startedAt ?? null;
-    uiState.chatProviderWaitStartedAt = turn?.waitingForProvider ? turn.startedAt : null;
+    projectActiveTurnTiming(turn);
     uiState.chatInputDisabled = sending;
     uiState.chatSendDisabled = sending;
     uiState.chatAbortVisible = sending;
@@ -652,6 +652,12 @@ export function initChatModule({
       clearThinkingPhaseExpiry();
     }
     notifyUiStateChanged();
+  }
+
+  /** Shows the open chat's turn timing: when its turn started and, while it waits on its provider, since when. */
+  function projectActiveTurnTiming(turn: ConversationTurn | undefined): void {
+    uiState.chatThinkingStartedAt = turn?.startedAt ?? null;
+    uiState.chatProviderWaitStartedAt = turn?.waitingForProvider ? turn.startedAt : null;
   }
 
   function setConversationSending(convId: string, sending: boolean): void {
@@ -675,7 +681,7 @@ export function initChatModule({
     if (!turn?.waitingForProvider) return false;
     if (delta && !String(delta.text ?? '').trim()) return false;
     turn.waitingForProvider = false;
-    if (convId === uiState.chatActiveConversation) uiState.chatProviderWaitStartedAt = null;
+    if (convId === uiState.chatActiveConversation) projectActiveTurnTiming(turn);
     return true;
   }
 
@@ -831,10 +837,15 @@ export function initChatModule({
     setConversationStreamingMessage(convId, null);
   }
 
-  /** Adds a finished reply to the open chat, with inline reasoning moved out of its words, and returns it as added. */
-  function commitAssistantMessage(message: ChatMessage): ChatMessage {
+  /** A finished reply as a chat keeps it: inline reasoning moved out of its words, and a creation time. */
+  function prepareAssistantMessage(message: ChatMessage): ChatMessage {
     if (Array.isArray(message?.content)) extractInlineThinkBlocks(message.content as ContentBlock[]);
-    const assistantMessage = { ...message, createdAt: message?.createdAt || Date.now() };
+    return { ...message, createdAt: message?.createdAt || Date.now() };
+  }
+
+  /** Adds a finished reply to the open chat and returns it as added. */
+  function commitAssistantMessage(message: ChatMessage): ChatMessage {
+    const assistantMessage = prepareAssistantMessage(message);
     uiState.chatMessages = [...uiState.chatMessages, assistantMessage];
     if (uiState.chatActiveConversation) {
       setLocalConversationMessages(uiState.chatActiveConversation, uiState.chatMessages as ChatMessage[]);
@@ -847,9 +858,7 @@ export function initChatModule({
   }
 
   function appendAssistantMessageToConversation(convId: string, message: ChatMessage): void {
-    if (Array.isArray(message?.content)) extractInlineThinkBlocks(message.content as ContentBlock[]);
-    const assistantMessage = { ...message, createdAt: message?.createdAt || Date.now() };
-    setLocalConversationMessages(convId, [...(getLocalConversationMessages(convId) ?? []), assistantMessage]);
+    setLocalConversationMessages(convId, [...(getLocalConversationMessages(convId) ?? []), prepareAssistantMessage(message)]);
   }
 
   // ---------------------------------------------------------------------------
@@ -1971,11 +1980,9 @@ export function initChatModule({
         // the reply already has came from earlier turns.
         const earlier = streamingMessagesByConversation.get(data.conversationId);
         const earlierTextBlocks = earlier ? getStreamingBlocks(earlier).filter((block) => block.type === 'text').length : 0;
-        turnsByConversation.set(data.conversationId, { startedAt, waitingForProvider: true, earlierTextBlocks });
-        if (data.conversationId === uiState.chatActiveConversation) {
-          uiState.chatThinkingStartedAt = startedAt;
-          uiState.chatProviderWaitStartedAt = startedAt;
-        }
+        const turn: ConversationTurn = { startedAt, waitingForProvider: true, earlierTextBlocks };
+        turnsByConversation.set(data.conversationId, turn);
+        if (data.conversationId === uiState.chatActiveConversation) projectActiveTurnTiming(turn);
         notifyUiStateChanged();
       }
       if (!hasConversationStreamingMessage(data.conversationId)) {

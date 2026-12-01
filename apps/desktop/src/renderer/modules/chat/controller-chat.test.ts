@@ -60,10 +60,10 @@ function setup(conversations: Conv[] = [conv('conv-a', 'model-a'), conv('conv-b'
   };
   const api = initChatModule({ bridge: bridge as never, uiState, appendSystemLog: () => undefined });
   const emit = (name: string, data: unknown) => { for (const handler of handlers[name] ?? []) handler(data as never); };
-  /** The first block of a turn already started, with its words (or reasoning). */
-  const emitReplyBlock = (conversationId: string, text: string, blockType: 'text' | 'thinking' = 'text') => {
-    emit('blockStart', { conversationId, index: 0, blockType });
-    emit('delta', { conversationId, index: 0, blockType, text });
+  /** A block of a turn already started (its first by default), with its words (or reasoning). */
+  const emitReplyBlock = (conversationId: string, text: string, blockType: 'text' | 'thinking' = 'text', index = 0) => {
+    emit('blockStart', { conversationId, index, blockType });
+    emit('delta', { conversationId, index, blockType, text });
   };
   /** An agent turn's stream opening with its first words (or reasoning); each test sends its own ending. */
   const emitReplyStart = (conversationId: string, text: string, blockType: 'text' | 'thinking' = 'text', turn = 0) => {
@@ -76,17 +76,12 @@ function setup(conversations: Conv[] = [conv('conv-a', 'model-a'), conv('conv-b'
 type Setup = ReturnType<typeof setup>;
 
 /** An earlier agent turn in conv-a: its words and a tool call, in the order given. */
-function emitToolTurn(emit: Setup['emit'], emitReplyStart: Setup['emitReplyStart'], { words, wordsAfterTool = false }: { words: string; wordsAfterTool?: boolean }) {
+function emitToolTurn(emit: Setup['emit'], emitReplyBlock: Setup['emitReplyBlock'], { words, wordsAfterTool = false }: { words: string; wordsAfterTool?: boolean }) {
   const tool = (index: number) => emit('blockStart', { conversationId: 'conv-a', index, blockType: 'tool_use', toolId: 'tool-1', toolName: 'bash' });
-  if (!wordsAfterTool) {
-    emitReplyStart('conv-a', words);
-    tool(1);
-    return;
-  }
   emit('start', { conversationId: 'conv-a', turn: 0 });
-  tool(0);
-  emit('blockStart', { conversationId: 'conv-a', index: 1, blockType: 'text' });
-  emit('delta', { conversationId: 'conv-a', index: 1, blockType: 'text', text: words });
+  if (wordsAfterTool) tool(0);
+  emitReplyBlock('conv-a', words, 'text', wordsAfterTool ? 1 : 0);
+  if (!wordsAfterTool) tool(1);
 }
 
 /** conv-a open with a message sent and its run still going: a test streams the reply, then resolves `answer`. */
@@ -507,8 +502,8 @@ describe('chat controller', () => {
     // The same with the words after the tool call, in the same earlier turn.
     ['whose words came after an earlier turn\'s tool', { kept: 'Weighing the options', blockType: 'thinking', earlierTurn: { words: 'Running the tests now.', wordsAfterTool: true } }],
   ])('keeps a reply %s, without counting it as a finished answer', async (_label, { kept, blockType = 'text', unfinished, earlierTurn }) => {
-    const { uiState, emit, emitReplyStart, answer, sendId } = await startPendingReply();
-    if (earlierTurn) emitToolTurn(emit, emitReplyStart, earlierTurn);
+    const { uiState, emit, emitReplyBlock, emitReplyStart, answer, sendId } = await startPendingReply();
+    if (earlierTurn) emitToolTurn(emit, emitReplyBlock, earlierTurn);
     emitReplyStart('conv-a', kept, blockType, earlierTurn ? 1 : 0);
     emit('done', { conversationId: 'conv-a', sendId, ...(unfinished ? { unfinished } : {}) });
     if (unfinished === 'cut_off') {
@@ -523,8 +518,8 @@ describe('chat controller', () => {
   });
 
   it('counts the words of a last turn that follows a tool as the answer', async () => {
-    const { uiState, emit, emitReplyStart, answer, sendId } = await startPendingReply();
-    emitToolTurn(emit, emitReplyStart, { words: 'Running the tests now.', wordsAfterTool: true });
+    const { uiState, emit, emitReplyBlock, emitReplyStart, answer, sendId } = await startPendingReply();
+    emitToolTurn(emit, emitReplyBlock, { words: 'Running the tests now.', wordsAfterTool: true });
     emitReplyStart('conv-a', 'All tests pass.', 'text', 1);
     emit('done', { conversationId: 'conv-a', sendId });
     answer.resolve({ ok: true });

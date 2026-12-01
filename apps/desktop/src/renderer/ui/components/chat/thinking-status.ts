@@ -2,12 +2,14 @@ import { useEffect, useState } from 'react';
 
 /** Long enough that a working seller has usually started answering. */
 export const SLOW_AFTER_MS = 30_000;
-export const SLOW_MESSAGE = 'Still waiting on this provider. You can stop and try another model.';
+/** The slow-provider note's first sentence: Studio's status line shows it alone where the whole note won't fit. */
+export const SLOW_SHORT_MESSAGE = 'Still waiting on this provider.';
+export const SLOW_MESSAGE = `${SLOW_SHORT_MESSAGE} You can stop and try another model.`;
 
 /**
  * What a request's status line says: the slow-provider note once the provider
  * is slow, else the step or word given, or nothing without one. The walking
- * ant, Studio's box ant and its covered line all say it the same way.
+ * ant, Studio's box ant and its status line all say it the same way.
  */
 export function formatThinkingStatus(slow: boolean, label: string): string;
 export function formatThinkingStatus(slow: boolean, label: string | null): string | null;
