@@ -47,12 +47,7 @@ interface Harness {
 
 async function startHarness(t: TestContext, peers: PeerInfo[], extra: Partial<BuyerProxyConfig> = {}, withSecret = true): Promise<Harness> {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-gateway-policy-'))
-  let proxy: BuyerProxy | undefined
-  // Conversation writes land in the data dir: let them finish before removing it.
-  t.after(async () => {
-    await (proxy as any)?._conversations.flush()
-    await rm(dataDir, { recursive: true, force: true })
-  })
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
   if (withSecret) {
     await mkdir(join(dataDir, 'gateway'), { recursive: true })
     await writeFile(join(dataDir, GATEWAY_CONTROL_SECRET_FILE), `${SECRET}\n`, { mode: 0o600 })
@@ -68,7 +63,7 @@ async function startHarness(t: TestContext, peers: PeerInfo[], extra: Partial<Bu
       return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
     },
   }
-  proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir, node: node as any, ...extra })
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir, node: node as any, ...extra })
   ;(proxy as any)._getPeers = async () => peers
   ;(proxy as any)._cachedPeers = peers
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()

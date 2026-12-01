@@ -6,9 +6,23 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-01 — CLI 0.1.269, Desktop 0.2.103
+
+### Packages
+
+- `@antseed/cli@0.1.269`
+- `@antseed/ants@0.1.83`
+- `@antseed/gateway-console@0.1.39`
+
+### Desktop
+
+- `@antseed/desktop@0.2.103`
+
 ### Fixed
 
-- The buyer no longer rewrites its state and conversation files several times a second. A busy buyer wrote gigabytes an hour to disk: every discovery update rewrote the whole discovered peer list in `buyer.state.json`, and every request rewrote `conversations.json` a few times. Background peer cache and health changes are now batched into one write at most every 30 seconds, and conversation changes into one write every 2 seconds. The first peer list, the end of the startup discovery sweep, an explicit peer refresh and shutdown still write at once. While the buyer runs, a batch whose write fails stays pending and is written again; a failed write at shutdown is logged and not retried.
+- The staking dashboard (standalone and in the gateway console) no longer stays stuck behind a wallet request that cannot finish. A wallet approval that was not submitted can be cancelled from its notification or next to the wallet button, switching wallets drops an unopened approval instead of failing with "Waiting for the previous wallet action to finish", and a transaction the wallet sends after its request was cancelled is still recorded in Activity once it confirms.
+- The buyer no longer rewrites its state file several times a second. A busy buyer wrote gigabytes an hour to disk: every discovery update rewrote the whole discovered peer list in `buyer.state.json`. Background peer cache and health changes are now batched into one write at most every 30 seconds. The first peer list, the end of the startup discovery sweep, an explicit peer refresh and shutdown still write at once.
+- Buyer (CLI, desktop, gateway): the buyer no longer writes a conversation file. It used to keep its conversation records (labels, routes, spend and token counters) in `conversations.json` in the buyer data dir and reload them when it started, and each record also held the first 80 characters of the conversation's first user message as a `snippet`, whatever the gateway's content logging setting; every request also rewrote the file a few times. The records now live in memory only, and `GET /_antseed/conversations` no longer returns a `snippet`. A buyer removes the `conversations.json` an older version left, and its temp file, once its proxy is listening. What lasted across a restart now lasts until the buyer restarts: a chat's seller affinity and chosen route, and a label or route set through `/_antseed/conversations/update`. After a restart, a chat's next turn is routed like a new chat's, so a client that continues a stored response with `previous_response_id` may reach a seller that does not have it and should send the conversation again. Telemetry: the first request a buyer sees from a conversation that began before it started reports `seller_choice` `unknown_previous` instead of `first_turn`.
 
 ## 2026-11-30 — provider-runware-image 0.1.1
 

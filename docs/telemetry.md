@@ -263,12 +263,19 @@ Every event, from every product, includes this envelope:
     (the client's prompt cache key alone), `prompt_prefix` (a hash of the
     conversation's opening, for a known client that sends neither) or `none`.
     The key itself never leaves the process.
-  - `turn_bucket` (`1`, `2_5`, `6_20`, `21_plus`, or `unknown` for a
-    conversation that began before the buyer started): which turn of its
-    conversation this is. Omitted without a conversation.
+  - `turn_bucket` (`1`, `2_5`, `6_20`, `21_plus`, or `unknown`): which turn of
+    its conversation this is. `unknown` when the first request of the
+    conversation the buyer sees already carries earlier turns (an assistant
+    message or tool call followed by more, or a `previous_response_id`): the
+    conversation began before the buyer remembers it, and its turns are
+    `unknown` for as long as the buyer does. A client that sends only its latest
+    prompt carries no earlier turns, so a conversation it resumes counts from
+    `1` again. Omitted without a conversation.
   - `seller_choice`: `first_turn`, `kept_previous` (the seller that answered the
-    conversation's last turn answered this one), `switched`, `no_conversation`
-    or `no_answer` (the request did not succeed).
+    conversation's last turn answered this one), `switched`, `unknown_previous`
+    (a turn with an `unknown` turn number and no seller the buyer remembers
+    from before), `no_conversation` or `no_answer` (the request did not
+    succeed).
   - `switch_reason`, only when `switched`: `previous_failed` (it was tried and
     failed), `previous_cooling_down`, `previous_unhealthy` (failing lately),
     `previous_unavailable` (no longer offering the model), `previous_excluded`

@@ -32,7 +32,7 @@ import {
   type PostHogSender,
   type TelemetryClient,
 } from '@antseed/telemetry'
-import { CLI_EVENT_CATALOG, CLIENT_TOOLS, CONNECTED_APP_TOOLS, REQUEST_PROTOCOLS, ROUTING_VERSION, SELLER_ID_PATTERN } from './catalog.js'
+import { CLI_EVENT_CATALOG, CLIENT_TOOLS, CONNECTED_APP_TOOLS, REQUEST_PROTOCOLS, ROUTING_VERSION, SELLER_ID_PATTERN, type SellerChoice } from './catalog.js'
 import { posthogConfig, resolveCliConsent } from './settings.js'
 import { detectInstallMethod } from '../update/install-method.js'
 import pkg from '../../package.json' with { type: 'json' }
@@ -43,7 +43,7 @@ export type RequestOutcome = 'success' | 'failed' | 'cancelled'
 /** How the proxy could tell which conversation a request belongs to. */
 export type ConversationKeySource = 'tool_session' | 'prompt_cache_key' | 'prompt_prefix' | 'none'
 /** Whether the request stayed on its conversation's previous seller. */
-export type SellerChoice = 'first_turn' | 'kept_previous' | 'switched' | 'no_conversation' | 'no_answer'
+export type { SellerChoice }
 /**
  * Why a conversation's previous seller did not answer this turn. The proxy
  * sets it while routing; `previous_failed` (it was tried and failed) is found
@@ -291,7 +291,8 @@ export class RequestTrace {
   private _sellerChoice(outcome: RequestOutcome): { choice: SellerChoice; reason: SwitchReason | null } {
     if (this.conversationKey === null) return { choice: 'no_conversation', reason: null }
     if (outcome !== 'success' || this.lastSeller === null) return { choice: 'no_answer', reason: null }
-    if (this.previousSeller === null) return { choice: 'first_turn', reason: null }
+    // A conversation older than this buyer: the seller of its last turn is not known.
+    if (this.previousSeller === null) return { choice: this.turn === null ? 'unknown_previous' : 'first_turn', reason: null }
     if (this.previousSeller === this.lastSeller) return { choice: 'kept_previous', reason: null }
     const reason = this.sellers.has(this.previousSeller) ? 'previous_failed' : this.previousSkipped ?? 'other'
     return { choice: 'switched', reason }
@@ -458,38 +459,49 @@ function turnBucket(turn: number): string {
   return '21_plus'
 }
 
+/** What is known of a conversation's turns before the first request telemetry sees of it. */
+export interface TurnsBefore {
+  /** The request carries earlier turns (`hasEarlierTurns`). */
+  earlierTurns: boolean
+  /** The seller that last answered it in this buyer, while telemetry was off. */
+  lastSeller: string | null
+}
+
 /**
  * Each conversation's turn count and last answering seller, so a request can
  * say whether it kept its seller. In memory only and bounded: nothing here is
  * sent or written to disk, and a restart starts it over.
  */
 export class ConversationMemory {
-  /** `turns` is null when the conversation began before this buyer started. */
+  /** `turns` is null when the first request seen here already carried earlier turns. */
   private readonly _entries = new Map<string, { turns: number | null; seller: string | null }>()
 
   constructor(private readonly _max = 5_000) {}
 
   /**
    * Counts a new turn and returns the seller that answered the last one.
-   * `storedSeller` (from the saved conversation list) stands in after a restart.
+   * `before` is what the request and the buyer know of a conversation with no
+   * entry here: whether the request carries earlier turns, and the seller that
+   * last answered it while telemetry was off. Either one makes its turn number
+   * unknown, for as long as the entry lasts.
    */
-  nextTurn(key: string, storedSeller: string | null): { turn: number | null; previousSeller: string | null } {
+  nextTurn(key: string, before: TurnsBefore): { turn: number | null; previousSeller: string | null } {
     let entry = this._entries.get(key)
     if (entry) {
       this._entries.delete(key)
       if (entry.turns !== null) entry.turns += 1
     } else {
       if (this._entries.size >= this._max) this._entries.delete(this._entries.keys().next().value!)
-      entry = { turns: storedSeller ? null : 1, seller: storedSeller }
+      entry = { turns: before.earlierTurns || before.lastSeller ? null : 1, seller: before.lastSeller }
     }
     this._entries.set(key, entry)
     return { turn: entry.turns, previousSeller: entry.seller }
   }
 
   /** The current turn again (a client retry), counting nothing new. */
-  sameTurn(key: string, storedSeller: string | null): { turn: number | null; previousSeller: string | null } {
+  sameTurn(key: string, before: TurnsBefore): { turn: number | null; previousSeller: string | null } {
     const entry = this._entries.get(key)
-    if (!entry) return this.nextTurn(key, storedSeller)
+    if (!entry) return this.nextTurn(key, before)
     return { turn: entry.turns, previousSeller: entry.seller }
   }
 
@@ -687,19 +699,15 @@ export class BuyerTelemetry {
   /**
    * Links a request to its conversation: how it was grouped, which turn it is
    * and the seller that answered the turn before. The key never leaves the process.
+   * `before`: see `ConversationMemory.nextTurn`.
    */
-  noteConversation(trace: RequestTrace, key: { value: string; source: ConversationKeySource } | null, storedSeller: string | null): void {
-    if (!key) return
+  noteConversation(trace: RequestTrace, key: { value: string; source: ConversationKeySource }, before: TurnsBefore): void {
     trace.conversationKey = key.value
     trace.conversationKeySource = key.source
-    if (trace.clientRetry) {
-      // The same turn again: keep its turn number and the seller before it.
-      const { turn, previousSeller } = this._conversations.sameTurn(key.value, storedSeller)
-      trace.turn = turn
-      trace.previousSeller = previousSeller
-      return
-    }
-    const { turn, previousSeller } = this._conversations.nextTurn(key.value, storedSeller)
+    // A retry is the same turn again: it keeps its turn number and the seller before it.
+    const { turn, previousSeller } = trace.clientRetry
+      ? this._conversations.sameTurn(key.value, before)
+      : this._conversations.nextTurn(key.value, before)
     trace.turn = turn
     trace.previousSeller = previousSeller
   }
