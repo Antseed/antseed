@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import test from 'node:test'
 import { Contract, Interface, isError } from 'ethers'
+import { GasAutoRefueler, type GasRefuelEvent } from '@antseed/node'
 import { startFakeChainRpc } from './chain-rpc-test-support.js'
 import { ChainRpcProvider, MULTICALL3_ADDRESS, redact, redactUrlsIn, resetSharedChainProviders, RpcUnavailableError, sharedChainProvider, type RpcTransport } from './chain-rpc.js'
 
@@ -281,4 +282,72 @@ test('never follows a redirect: the endpoint is skipped and the RPC body is not 
 
   assert.equal(await provider.send('eth_getCode', [addresses[0], 'latest']), '0x6080604052')
   assert.equal(redirected, 0)
+})
+
+test('a fallback answering HTTP 404 is skipped for the next one', async (t) => {
+  const asked: string[] = []
+  const transport: RpcTransport = async (url, body) => {
+    asked.push(url)
+    const request = JSON.parse(body) as { id: number }
+    if (url.includes('primary')) return { status: 503, body: null }
+    if (url.includes('runtime')) return { status: 404, body: null }
+    return { status: 200, body: { jsonrpc: '2.0', id: request.id, result: '0x2a' } }
+  }
+  const provider = new ChainRpcProvider(['https://primary.example.test', 'https://runtime.example.test/v2/example-key', 'https://configured.example.test'], 8453, { transport })
+  t.after(() => provider.destroy())
+
+  assert.equal(await provider.getBalance(addresses[0]!), 42n)
+  assert.deepEqual(asked, ['https://primary.example.test', 'https://runtime.example.test/v2/example-key', 'https://configured.example.test'])
+  asked.length = 0
+  assert.equal(await provider.getBalance(addresses[1]!), 42n)
+  assert.deepEqual(asked, ['https://configured.example.test'], 'the 404 fallback backs off like a failing one')
+})
+
+test('errors name a fallback by its position, never by its URL', async (t) => {
+  const statuses = [404, 400, 503]
+  for (const status of statuses) {
+    const transport: RpcTransport = async (url) => (url.includes('primary') ? { status: 503, body: null } : { status, body: null })
+    const provider = new ChainRpcProvider(['https://primary.example.test/v2/primary-key', 'https://private-fallback.example.test/v2/example-key'], 8453, { transport })
+    t.after(() => provider.destroy())
+    await assert.rejects(provider.getBalance(addresses[0]!), (error: unknown) => {
+      const message = String((error as Error).message)
+      assert.ok(!message.includes('private-fallback'), `${status}: ${message}`)
+      assert.match(message, /RPC fallback 1 responded with HTTP/)
+      return true
+    })
+  }
+  const failing: RpcTransport = async (url) => { throw new Error(`connect ECONNREFUSED ${url}`) }
+  const provider = new ChainRpcProvider(['https://private-fallback.example.test/v2/example-key', 'https://private-fallback-b.example.test/v2/example-key'], 8453, { transport: failing })
+  t.after(() => provider.destroy())
+  await assert.rejects(provider.getBalance(addresses[0]!), (error: unknown) => {
+    const message = String((error as Error).message)
+    assert.ok(!message.includes('example-key') && !message.includes('private-fallback-b'), message)
+    assert.match(message, /RPC fallback 1 did not answer/)
+    return true
+  })
+})
+
+test('a refuel failure on a secret fallback reaches the event without the fallback URL', async (t) => {
+  const transport: RpcTransport = async (url) => (url.includes('primary') ? { status: 503, body: null } : { status: 404, body: null })
+  const provider = new ChainRpcProvider(['https://primary.example.test', 'https://private-fallback.example.test/v2/example-key'], 8453, { transport })
+  t.after(() => provider.destroy())
+  const events: GasRefuelEvent[] = []
+  const refueler = new GasAutoRefueler({
+    address: addresses[0]!,
+    triggerBalanceWei: 10n,
+    swapper: {
+      usdcBalance: (address) => provider.getBalance(address),
+      maxSwapCostWei: async () => 1n,
+      quote: async () => 1n,
+      swap: async () => '0x',
+    },
+    onEvent: (event) => { events.push(event) },
+  })
+  t.after(() => refueler.stop())
+
+  await refueler.onBalance(1n)
+  assert.equal(events.length, 1)
+  const event = events[0]!
+  assert.equal(event.status, 'failed')
+  assert.ok(event.status === 'failed' && !event.error.includes('private-fallback'), JSON.stringify(event))
 })

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { ApprovedSellerImage } from './approved-seller-images.js'
-import { LITERAL_ENV, SECRET_ENV, check, checkHiddenSecrets, checkSellerConfig, isObj, parseJson, RuleError, type SellerUpstream } from './seller-config-rules.js'
+import { LITERAL_ENV, check, checkHiddenSecrets, checkSellerConfig, isObj, isSecretEnvName, parseJson, RuleError, type SellerUpstream } from './seller-config-rules.js'
 
 export type { SellerUpstream } from './seller-config-rules.js'
 
@@ -72,7 +72,7 @@ function checkEnvironment(env: unknown): Set<string> {
     const ref = /^\$\{([A-Z][A-Z0-9_]*)\}$/.exec(value)?.[1]
     if (ref) {
       const signingKey = key === 'ANTSEED_VERIFIER_SIGNING_KEY' && ref === 'ANTSEED_IDENTITY_HEX'
-      check(SECRET_ENV.test(ref) && (ref === key || signingKey), `environment ${key} may not come from a hidden variable`)
+      check(isSecretEnvName(ref) && (ref === key || signingKey), `environment ${key} may not come from a hidden variable`)
       secrets.add(ref)
     } else {
       check(LITERAL_ENV.test(key), `environment ${key} is not allowed`)

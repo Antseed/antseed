@@ -32,7 +32,7 @@ import {
   SellerPoolsRewardsClient,
   SellerRegistryClient,
 } from '@antseed/node/payments';
-import { isSecureUpstreamUrl } from '@antseed/provider-core';
+import { isSecureUpstreamUrl, parseCsv } from '@antseed/provider-core';
 import type { Identity } from '@antseed/node';
 import type { AntseedConfig } from '../config/types.js';
 import { isBuyerProcessAlive } from '../status/node-status.js';
@@ -92,11 +92,10 @@ export function resolveBaseFallbackRpcUrls(
   env: NodeJS.ProcessEnv = process.env,
 ): string[] | undefined {
   const name = 'ANTSEED_BASE_FALLBACK_RPC_URLS';
-  const runtimeUrls = env[name]?.split(',')
-    .map((url) => normalizeHttpRpcUrl(url, name))
-    .filter((url) => url !== undefined);
-  if (!runtimeUrls?.length) return chain.fallbackRpcUrls;
+  const runtimeUrls = parseCsv(env[name]);
+  if (runtimeUrls.length === 0) return chain.fallbackRpcUrls;
 
+  for (const url of runtimeUrls) normalizeHttpRpcUrl(url, name);
   for (const url of runtimeUrls) {
     if (isSecureUpstreamUrl(url)) continue;
     const { hostname } = new URL(url);

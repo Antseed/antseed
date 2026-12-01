@@ -155,13 +155,11 @@ export class RpcHealthMonitor {
 
   private async _probeOnce(): Promise<boolean> {
     let ok = false;
-    let lastError: string | null = null;
-    for (const [index, url] of this._rpcUrls.entries()) {
+    for (const url of this._rpcUrls) {
       if (await probeRpcEndpoint(url, this._probeTimeoutMs)) {
         ok = true;
         break;
       }
-      lastError = `no eth_chainId response from RPC endpoint ${index + 1} within ${this._probeTimeoutMs}ms`;
     }
     this._attempts += 1;
     this._lastCheckedAt = Date.now();
@@ -181,7 +179,8 @@ export class RpcHealthMonitor {
       }
     } else {
       this._state = 'unreachable';
-      this._lastError = lastError;
+      // Every endpoint failed; the last one is named by position, since a fallback URL can be a secret.
+      this._lastError = `no eth_chainId response from RPC endpoint ${this._rpcUrls.length} within ${this._probeTimeoutMs}ms`;
     }
     return ok;
   }

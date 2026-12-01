@@ -50,6 +50,7 @@ import {
   parseOptionalPositiveIntegerEnv,
   restartSupervisor,
   selectSellerProviderNames,
+  summarizeUnreachableRpc,
 } from './start.js';
 
 test('seller runtime passes extraProtocols per service without changing the default', () => {
@@ -830,7 +831,7 @@ test('assertSellerPrerequisites refuses a priced seller whose RPC did not answer
     paymentsEnabled: true,
     runtimePricingOverride: false,
     skipChainChecks: false,
-    unreachableRpc: { urls: ['http://10.255.255.1:8545'], pricedServiceIds: ['kimi-k2.6'] },
+    unreachableRpc: { ...summarizeUnreachableRpc(['http://10.255.255.1:8545']), pricedServiceIds: ['kimi-k2.6'] },
   };
   const errors: string[] = [];
   const originalError = console.error;
@@ -874,7 +875,7 @@ test('the unreachable-RPC prerequisite failure never prints the secret parts of 
     runtimePricingOverride: false,
     skipChainChecks: false,
     unreachableRpc: {
-      urls: ['https://lb.drpc.live/primary-secret-key', 'https://rpc-user-secret:rpc-pass-secret@fallback.example.test/?apikey=fallback-secret-key'],
+      ...summarizeUnreachableRpc(['https://lb.drpc.live/primary-secret-key', 'https://rpc-user-secret:rpc-pass-secret@fallback.example.test/?apikey=fallback-secret-key']),
       pricedServiceIds: ['kimi-k2.6'],
     },
   });
@@ -903,7 +904,7 @@ test('seller startup omits fallback origins when all RPC probes fail', async (t)
   const output = await capturePrerequisiteErrors({
     dataDir: '/tmp/no-identity-here', config, effectiveSeller: config.seller, providerNames: [],
     paymentsEnabled: decision.paymentsEnabled, runtimePricingOverride: false, skipChainChecks: false,
-    unreachableRpc: { urls: rpcUrls, pricedServiceIds },
+    unreachableRpc: { ...summarizeUnreachableRpc(rpcUrls), pricedServiceIds },
   });
   assert.equal(output.includes('private-fallback-'), false);
   assert.match(output, /No answer from https:\/\/primary\.example\.test\/… and 2 fallbacks after/);
@@ -976,7 +977,7 @@ test('a plugin unit price with zero token defaults and no config pricing keeps p
       paymentsEnabled: decision.paymentsEnabled,
       runtimePricingOverride: false,
       skipChainChecks: false,
-      unreachableRpc: { urls: rpcUrls, pricedServiceIds },
+      unreachableRpc: { ...summarizeUnreachableRpc(rpcUrls), pricedServiceIds },
     }), /seller prerequisites not met/);
   } finally {
     console.error = originalError;

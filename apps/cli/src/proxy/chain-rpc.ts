@@ -10,12 +10,15 @@
  *   Multicall3 `aggregate3` call, for an allow-list of caller-independent
  *   views (`BATCHABLE_SELECTORS`).
  * - Chain constants (`eth_chainId`, deployed contract code) are remembered.
- * - An endpoint that answers 429 / JSON-RPC -32005 / 5xx / a network error
- *   is skipped for an exponentially growing, jittered period and the call
- *   moves to the next endpoint. When every endpoint is backing off the call
- *   fails at once with `RpcUnavailableError` without touching the network,
- *   so callers serve cached data instead of hammering.
+ * - An endpoint that answers 429 / JSON-RPC -32005 / 5xx / 401 / 403 / 404 /
+ *   a network error is skipped for an exponentially growing, jittered period
+ *   and the call moves to the next endpoint. Any other HTTP error moves the
+ *   call on without the back-off. When every endpoint is backing off the
+ *   call fails at once with `RpcUnavailableError` without touching the
+ *   network, so callers serve cached data instead of hammering.
  * - Requests are paced per endpoint so a burst never exceeds a few per second.
+ * - Errors name the primary by its redacted origin and a fallback by its
+ *   position: a fallback can be a secret, and its origin alone gives it away.
  */
 import { Interface, JsonRpcProvider, Network, type JsonRpcPayload, type JsonRpcResult } from 'ethers'
 import { replaceHttpUrls, withUrlCredentials } from '@antseed/node/payments'
@@ -137,6 +140,8 @@ const BATCHABLE_SELECTORS = (() => {
 
 interface Endpoint {
   url: string
+  /** How errors name the endpoint (see the header). */
+  label: string
   failures: number
   openUntil: number
   tokens: number
@@ -176,7 +181,7 @@ export class ChainRpcProvider extends JsonRpcProvider {
     super(unique[0], evmChainId ? Network.from(evmChainId) : undefined, { staticNetwork: !!evmChainId, batchMaxCount: 1 })
     this.now = options.now ?? Date.now
     this.rps = options.requestsPerSecond ?? 8
-    this.endpoints = unique.map((url) => ({ url, failures: 0, openUntil: 0, tokens: this.rps, refilledAt: this.now() }))
+    this.endpoints = unique.map((url, index) => ({ url, label: index === 0 ? redact(url) : `RPC fallback ${index}`, failures: 0, openUntil: 0, tokens: this.rps, refilledAt: this.now() }))
     this.transport = options.transport ?? fetchTransport
     this.random = options.random ?? Math.random
     this.batchWindowMs = options.batchWindowMs === undefined ? 5 : options.batchWindowMs
@@ -362,6 +367,8 @@ export class ChainRpcProvider extends JsonRpcProvider {
   private async transmit(payload: object): Promise<unknown> {
     const body = JSON.stringify(payload)
     let lastError: Error | null = null
+    /** An endpoint answered but refused this request (e.g. 413 on a large aggregate). */
+    let refused: Error | null = null
     let attempted = false
     for (const endpoint of this.endpoints) {
       if (endpoint.openUntil > this.now()) continue
@@ -372,23 +379,25 @@ export class ChainRpcProvider extends JsonRpcProvider {
       try {
         response = await this.transport(endpoint.url, body)
       } catch (error) {
-        lastError = error instanceof Error ? error : new Error(String(error))
+        const message = error instanceof Error ? error.message : String(error)
+        lastError = new Error(`${endpoint.label} did not answer: ${replaceHttpUrls(message, () => endpoint.label)}`)
         this.trip(endpoint, null)
         continue
       }
       if (response.status === 429 || isRateLimited(response.body)) {
         this.counters.rateLimited++
         this.trip(endpoint, response.retryAfterMs ?? null)
-        lastError = new RpcUnavailableError(`${redact(endpoint.url)} is rate limiting requests`, endpoint.openUntil)
+        lastError = new RpcUnavailableError(`${endpoint.label} is rate limiting requests`, endpoint.openUntil)
         continue
       }
-      if (response.status >= 500 || response.status === 401 || response.status === 403) {
+      if (response.status >= 500 || response.status === 401 || response.status === 403 || response.status === 404) {
         this.trip(endpoint, response.retryAfterMs ?? null)
-        lastError = new RpcUnavailableError(`${redact(endpoint.url)} responded with HTTP ${response.status}`, endpoint.openUntil)
+        lastError = new RpcUnavailableError(`${endpoint.label} responded with HTTP ${response.status}`, endpoint.openUntil)
         continue
       }
       if (response.status < 200 || response.status >= 300) {
-        throw new Error(`${redact(endpoint.url)} responded with HTTP ${response.status}`)
+        refused = new Error(`${endpoint.label} responded with HTTP ${response.status}`)
+        continue
       }
       endpoint.failures = 0
       return response.body
@@ -398,6 +407,8 @@ export class ChainRpcProvider extends JsonRpcProvider {
       const retryAt = this.unavailableUntil
       throw new RpcUnavailableError(`Every RPC endpoint is backing off after errors or rate limits; retrying in ${Math.max(1, Math.ceil((retryAt - this.now()) / 1000))} s.`, retryAt)
     }
+    // Not RpcUnavailableError: a refused Multicall3 aggregate is then sent as one call each.
+    if (refused) throw refused
     if (lastError instanceof RpcUnavailableError) throw lastError
     throw new RpcUnavailableError(lastError?.message ?? 'The RPC endpoints did not answer.', this.unavailableUntil || this.now())
   }

@@ -34,7 +34,7 @@ import {
   loadOrCreateIdentity,
 } from '@antseed/node'
 import type { PaymentConfig } from '@antseed/node/payments'
-import { checkSellerReadiness, DEFAULT_MIN_SETTLE_DELTA_STR, probeRpcEndpoint } from '@antseed/node/payments'
+import { checkSellerReadiness, DEFAULT_MIN_SETTLE_DELTA_STR, probeRpcEndpoint, replaceHttpUrls } from '@antseed/node/payments'
 import {
   ANTSEED_BASE_RPC_URL_ENV,
   createIdentityClient,
@@ -149,6 +149,16 @@ export function describeBaseRpc(rpcUrl: string, source: 'runtime override' | 'co
   return lines
 }
 
+/** What the unreachable-RPC failure shows: the primary's redacted origin and the number of fallbacks, never a fallback, which can be a secret. */
+export interface UnreachableRpcSummary {
+  primaryDisplay: string
+  fallbackCount: number
+}
+
+export function summarizeUnreachableRpc(urls: string[]): UnreachableRpcSummary {
+  return { primaryDisplay: redact(urls[0] ?? ''), fallbackCount: Math.max(0, urls.length - 1) }
+}
+
 /**
  * Gate `antseed seller start` on required prerequisites:
  *   1. At least one service is configured for the selected provider.
@@ -169,7 +179,7 @@ export async function assertSellerPrerequisites(input: {
   skipChainChecks: boolean
   rpcOverrides?: CryptoConfigOverrides
   /** Set when the startup probe got no answer from any RPC: the chain checks fail without querying. */
-  unreachableRpc?: { urls: string[]; pricedServiceIds: string[] }
+  unreachableRpc?: UnreachableRpcSummary & { pricedServiceIds: string[] }
 }): Promise<void> {
   const {
     dataDir,
@@ -211,12 +221,11 @@ export async function assertSellerPrerequisites(input: {
   // 3. On-chain readiness — only when payments are actually on.
   if (paymentsEnabled && config.payments.crypto && !skipChainChecks && unreachableRpc) {
     // A priced seller must not fall back to serving for free: fail closed.
-    const [primaryRpcUrl, ...fallbacks] = unreachableRpc.urls
-    const fallbackCount = fallbacks.length
+    const { primaryDisplay, fallbackCount } = unreachableRpc
     const fallbackSummary = fallbackCount > 0 ? ` and ${fallbackCount} fallback${fallbackCount === 1 ? '' : 's'}` : ''
     failures.push({
       title: 'Base RPC unreachable',
-      detail: `No answer from ${redact(primaryRpcUrl ?? '')}${fallbackSummary} after ${RPC_PROBE_ATTEMPTS} tries (${RPC_PROBE_TIMEOUT_MS / 1000} s each). `
+      detail: `No answer from ${primaryDisplay}${fallbackSummary} after ${RPC_PROBE_ATTEMPTS} tries (${RPC_PROBE_TIMEOUT_MS / 1000} s each). `
         + `This seller charges for ${unreachableRpc.pricedServiceIds.join(', ')}, so it needs the chain to check registration and gas and to settle payments. `
         + 'Check the network, or set a working RPC with --base-rpc-url or payments.crypto.rpcUrl. To run without payments (local testing only), set ANTSEED_ENABLE_SETTLEMENT=false.',
     })
@@ -792,7 +801,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           runtimePricingOverride: forcePricingOverride,
           skipChainChecks: Boolean(options.skipPrereqCheck),
           rpcOverrides,
-          ...(rpcProbe.rpcReachable === false ? { unreachableRpc: { urls: rpcUrls, pricedServiceIds } } : {}),
+          ...(rpcProbe.rpcReachable === false ? { unreachableRpc: { ...summarizeUnreachableRpc(rpcUrls), pricedServiceIds } } : {}),
         })
       } catch {
         process.exit(1)
@@ -1421,8 +1430,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
                   void alerts.record({ kind: 'gas_refueled', severity: 'info', title: `Gas refueled: swapped ${usdc} USDC for ETH`, detail: `tx ${event.record.txHash}` })
                   void gasMonitor?.checkNow()
                 } else if (event.status === 'failed') {
-                  console.log(chalk.yellow(`Gas auto-refuel failed: ${event.error}. Retrying at ${new Date(event.retryAt).toISOString()}.`))
-                  void alerts.record({ kind: 'gas_refuel_failed', severity: 'warning', title: 'Gas auto-refuel failed', detail: `${event.error}. Send ETH to ${event.address} if this persists.` })
+                  // The gas provider names its endpoints without URLs; this keeps any other URL (a secret fallback) out of stdout and alerts too.
+                  const error = replaceHttpUrls(event.error, () => '<RPC URL>')
+                  console.log(chalk.yellow(`Gas auto-refuel failed: ${error}. Retrying at ${new Date(event.retryAt).toISOString()}.`))
+                  void alerts.record({ kind: 'gas_refuel_failed', severity: 'warning', title: 'Gas auto-refuel failed', detail: `${error}. Send ETH to ${event.address} if this persists.` })
                 } else {
                   console.log(chalk.yellow(`Gas auto-refuel skipped (${event.reason}): ${event.detail}.`))
                   void alerts.record({ kind: 'gas_refuel_failed', severity: 'warning', title: 'Gas auto-refuel skipped', detail: `${event.detail}. Send ETH to ${event.address} to keep selling.` })

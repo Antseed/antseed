@@ -47,8 +47,11 @@ export const LITERAL_ENV = new RegExp(`^(?:ANTSEED_TEE_PEER_ID|${RPC_ENVS.join('
 export const ALERTS_TOKEN_ENV = 'ANTSEED_ALERTS_TELEGRAM_TOKEN'
 /** Secrets the CLI reads itself; any other hidden variable must be a provider API key the config names. */
 const NODE_SECRETS = new Set(['ANTSEED_IDENTITY_HEX', ...RPC_ENVS, ALERTS_TOKEN_ENV])
+const PROVIDER_API_KEY_ENV = /^[A-Z][A-Z0-9_]*_API_KEY$/
 /** Names a hidden secret may have (checkHiddenSecrets narrows API keys to the ones the config names). */
-export const SECRET_ENV = new RegExp(`^(?:${[...NODE_SECRETS].join('|')}|[A-Z][A-Z0-9_]*_API_KEY)$`)
+export function isSecretEnvName(name: string): boolean {
+  return NODE_SECRETS.has(name) || PROVIDER_API_KEY_ENV.test(name)
+}
 /** Prefixes of variables the CLI reads for its own settings (telemetry, payments, tunnels), never API keys. */
 const RESERVED_ENV = /^(?:ANTSEED_|POSTHOG_|CDP_)/
 
@@ -162,6 +165,6 @@ export function checkSellerConfig(config: unknown): { upstreams: SellerUpstream[
 /** Hidden secrets may only be the node's own secrets and the API keys the seller config names. */
 export function checkHiddenSecrets(secrets: Iterable<string>, apiKeyEnvs: ReadonlySet<string>): void {
   for (const name of secrets) {
-    check(SECRET_ENV.test(name) && (NODE_SECRETS.has(name) || (apiKeyEnvs.has(name) && !RESERVED_ENV.test(name))), `environment ${name} is hidden but is not an API key the seller config names`)
+    check(NODE_SECRETS.has(name) || (PROVIDER_API_KEY_ENV.test(name) && apiKeyEnvs.has(name) && !RESERVED_ENV.test(name)), `environment ${name} is hidden but is not an API key the seller config names`)
   }
 }
