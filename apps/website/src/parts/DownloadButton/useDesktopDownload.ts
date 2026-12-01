@@ -18,12 +18,15 @@ export type DesktopDownload = {
   onClick: (e: MouseEvent<HTMLAnchorElement>) => void;
 };
 
-/** The Antseed Desktop download for the visitor's system. Renders as macOS on the server, then follows the visitor once mounted. */
-export function useDesktopDownload(): DesktopDownload {
+/**
+ * The Antseed Desktop download for the visitor's system. Renders as macOS on the server, then follows the visitor once mounted.
+ * `isPhone` decides who gets /get-started instead: by default narrow screens too; isMobileDevice offers the download to any computer.
+ */
+export function useDesktopDownload(isPhone: () => boolean = isMobileGetStartedVisitor): DesktopDownload {
   const download = useLatestDesktopDownload();
-  const onClick = useMobileGetStarted();
+  const onClick = useMobileGetStarted(isPhone);
   const [phone, setPhone] = useState<boolean | null>(null);
-  useEffect(() => setPhone(isMobileGetStartedVisitor()), []);
+  useEffect(() => setPhone(isPhone()), [isPhone]);
   if (phone === null) return {href: RELEASES_URL, os: 'mac', detected: null, phone: false, onClick};
   if (download.platform === 'unknown') return {href: RELEASES_URL, os: null, detected: null, phone, onClick};
   return {href: download.href, os: download.platform, detected: `${download.platform}-${download.arch}`, phone, onClick};

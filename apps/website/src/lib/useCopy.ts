@@ -17,17 +17,19 @@ async function writeClipboard(text: string): Promise<boolean> {
   }
 }
 
-/** `copy(text)` writes it to the clipboard; `copied` stays true for a moment after a copy succeeds. */
-export function useCopy(): {copied: boolean; copy: (text: string) => void} {
+/** `copy(text)` writes it to the clipboard and resolves to whether it could; `copied` stays true for a moment after a copy succeeds. */
+export function useCopy(): {copied: boolean; copy: (text: string) => Promise<boolean>} {
   const [copied, setCopied] = useState(false);
   const timer = useRef(0);
   useEffect(() => () => window.clearTimeout(timer.current), []);
   const copy = useCallback((text: string) => {
-    writeClipboard(text).then((ok) => {
-      if (!ok) return;
-      setCopied(true);
-      window.clearTimeout(timer.current);
-      timer.current = window.setTimeout(() => setCopied(false), COPIED_MS);
+    return writeClipboard(text).then((ok) => {
+      if (ok) {
+        setCopied(true);
+        window.clearTimeout(timer.current);
+        timer.current = window.setTimeout(() => setCopied(false), COPIED_MS);
+      }
+      return ok;
     });
   }, []);
   return {copied, copy};

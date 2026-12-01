@@ -15,7 +15,7 @@ import {
   withGaAttribution,
 } from '@site/src/lib/analytics';
 import {useDocumentReveal} from '@site/src/lib/useDocumentReveal';
-import {isMobileGetStartedVisitor} from '@site/src/lib/useMobileGetStarted';
+import {isMobileDevice, isMobileGetStartedVisitor} from '@site/src/lib/useMobileGetStarted';
 import {
   RELEASES_URL,
   resolveLatestDesktopDownload,
@@ -101,8 +101,10 @@ function useClickTracking() {
         // On phones (including "Desktop site" mode) Antseed Desktop CTAs keep their
         // download href but reroute to /get-started on tap
         // (useMobileGetStarted, which runs after this capture listener) —
-        // count those as funnel entries, not download conversions.
-        if (isMobileGetStartedVisitor()) {
+        // count those as funnel entries, not download conversions. A button marked data-direct-download downloads on any
+        // computer, a narrow window too (DownloadButton `direct`), so only a phone or tablet is rerouted there.
+        const rerouted = anchor.closest('[data-direct-download]') ? isMobileDevice() : isMobileGetStartedVisitor();
+        if (rerouted) {
           track('get_started', common);
           return;
         }
