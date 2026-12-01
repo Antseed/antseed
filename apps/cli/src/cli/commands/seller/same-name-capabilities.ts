@@ -17,14 +17,20 @@ export function restoreCapabilities({ provider, before }: InitializedProvider): 
   const capabilities = provider.serviceCapabilities
   if (!capabilities) return
   for (const service of new Set([...Object.keys(capabilities), ...Object.keys(before ?? {})])) {
-    if (!isDeepStrictEqual(capabilities[service], before?.[service])) restoreService(capabilities, before, service)
+    if (!isDeepStrictEqual(ownCapabilities(capabilities, service), ownCapabilities(before, service))) restoreService(capabilities, before, service)
   }
 }
 
+/** A service's own entry, so a service named `constructor` or `__proto__` never reads the prototype. */
+function ownCapabilities(map: CapabilityMap | undefined, service: string): ServiceCapabilities | undefined {
+  return map && Object.hasOwn(map, service) ? map[service] : undefined
+}
+
 function restoreService(capabilities: CapabilityMap, before: CapabilityMap | undefined, service: string): void {
-  const prior = before?.[service]
+  const prior = ownCapabilities(before, service)
   if (prior === undefined) delete capabilities[service]
-  else capabilities[service] = structuredClone(prior)
+  // Defined, not assigned, so a service named `__proto__` is an entry and not the map's prototype.
+  else Object.defineProperty(capabilities, service, { value: structuredClone(prior), writable: true, enumerable: true, configurable: true })
 }
 
 /**
@@ -51,13 +57,13 @@ export function restoreDivergedCapabilities(entries: readonly InitializedProvide
   const restored = new Map<string, { name: string; services: string[] }>()
   for (const { name, service, members } of shared.values()) {
     if (members.length < 2) continue
-    const before = new Set(members.map((member) => sameNameCapabilitiesKey(member.before?.[service])))
-    const after = new Set(members.map((member) => sameNameCapabilitiesKey(member.provider.serviceCapabilities?.[service])))
+    const before = new Set(members.map((member) => sameNameCapabilitiesKey(ownCapabilities(member.before, service))))
+    const after = new Set(members.map((member) => sameNameCapabilitiesKey(ownCapabilities(member.provider.serviceCapabilities, service))))
     if (before.size !== 1 || after.size === 1) continue
     for (const member of members) {
       const capabilities = member.provider.serviceCapabilities
       // Only a member whose fill changed the entry is written, so one that did not fill is left untouched.
-      if (!capabilities || sameNameCapabilitiesKey(capabilities[service]) === sameNameCapabilitiesKey(member.before?.[service])) continue
+      if (!capabilities || sameNameCapabilitiesKey(ownCapabilities(capabilities, service)) === sameNameCapabilitiesKey(ownCapabilities(member.before, service))) continue
       restoreService(capabilities, member.before, service)
     }
     const key = name.toLowerCase()

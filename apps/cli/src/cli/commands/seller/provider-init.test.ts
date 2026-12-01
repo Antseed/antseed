@@ -81,6 +81,50 @@ describe('filling the providers\' capabilities', () => {
     assert.equal(started!.fillFailure, null)
   })
 
+  it('does not fill a provider whose capabilities cannot be copied, and says it read nothing', async () => {
+    let filled = false
+    const serviceCapabilities = new Proxy<Record<string, ServiceCapabilities>>({ 'test-model': { contextWindow: 64000 } }, {})
+    const provider = { ...makeProvider(), serviceCapabilities, async fillCapabilities() { filled = true } }
+    const [started] = await fillProviders([{ provider, ready: true }])
+    assert.equal(filled, false)
+    assert.equal(started!.before, serviceCapabilities)
+    assert.match(started!.fillFailure ?? '', /^did not read capabilities from the upstream: they could not be copied \(.+\); announcing the configured ones$/)
+  })
+
+  it('still resolves when putting back what a fill wrote throws', async () => {
+    const serviceCapabilities: Record<string, ServiceCapabilities> = {}
+    const provider = {
+      ...makeProvider(),
+      serviceCapabilities,
+      async fillCapabilities() {
+        serviceCapabilities['test-model'] = { reasoningEfforts: ['low'] }
+        Object.freeze(serviceCapabilities)
+        throw new Error('listing exploded')
+      },
+    }
+    const [started] = await fillProviders([{ provider, ready: true }])
+    assert.match(started!.fillFailure ?? '', /^could not read capabilities from the upstream \(listing exploded\); /)
+  })
+
+  it('puts back a service named after an Object.prototype key as its own entry', async () => {
+    for (const service of ['constructor', '__proto__']) {
+      const serviceCapabilities: Record<string, ServiceCapabilities> = {}
+      const provider = {
+        ...makeProvider(),
+        services: [service],
+        serviceCapabilities,
+        async fillCapabilities() {
+          Object.defineProperty(serviceCapabilities, service, { value: { reasoningEfforts: ['low'] }, writable: true, enumerable: true, configurable: true })
+          throw new Error('listing exploded')
+        },
+      }
+      const [started] = await fillProviders([{ provider, ready: true }])
+      assert.match(started!.fillFailure ?? '', /listing exploded\); announcing the configured ones$/, service)
+      assert.equal(Object.hasOwn(serviceCapabilities, service), false, service)
+      assert.equal(Object.getPrototypeOf(serviceCapabilities), Object.prototype, service)
+    }
+  })
+
   it('does not fill a provider whose init failed', async () => {
     let filled = false
     const failed = { ...makeProvider(authFailure()), async fillCapabilities() { filled = true } }

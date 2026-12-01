@@ -40,6 +40,11 @@ describe('servicesAwaitingReasoning', () => {
     expect(servicesAwaitingReasoning(['a'], undefined, undefined, OPENAI_LISTING_PROTOCOLS)).toEqual([]);
     expect(servicesAwaitingReasoning(['a'], { a: [] }, undefined, OPENAI_LISTING_PROTOCOLS)).toEqual([]);
   });
+
+  it('reads a service only from its own entries, whatever its name', () => {
+    expect(servicesAwaitingReasoning(['constructor'], {}, {}, OPENAI_LISTING_PROTOCOLS)).toEqual([]);
+    expect(servicesAwaitingReasoning(['constructor'], { constructor: [...chat] }, {}, OPENAI_LISTING_PROTOCOLS)).toEqual(['constructor']);
+  });
 });
 
 describe('fillReasoningCapabilities', () => {

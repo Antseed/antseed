@@ -106,9 +106,10 @@ A plugin reads the upstream in `Provider.fillCapabilities()`, not in `init()`, s
 host that can reconcile same-name providers reads it: `antseed seller start` calls it once
 per provider, after a successful `init()` and before it announces anything, and a fill
 that throws only prints a warning and keeps the configured capabilities. It runs the
-providers' reads at the same time, so the start waits at most 30 seconds for them. A
-seller built on the SDK calls `await provider.fillCapabilities?.()` after `init()` the
-same way, and, when providers
+providers' reads at the same time, so the built-in plugins' reads take at most 30 seconds
+together; a token refresh by a testing-only OAuth plugin, or a third-party fill, comes on
+top. A seller built on the SDK calls `await provider.fillCapabilities?.()` after `init()`
+the same way, and, when providers
 share a name, makes sure they still announce a shared service the same way (the node
 refuses to start otherwise). A host that never calls it announces the configured
 capabilities.

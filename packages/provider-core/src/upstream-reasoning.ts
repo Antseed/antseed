@@ -47,9 +47,9 @@ export function servicesAwaitingReasoning(
   described: readonly ServiceApiProtocol[],
 ): string[] {
   return services.filter((service) => {
-    const protocols = serviceApiProtocols?.[service];
+    const protocols = serviceApiProtocols && Object.hasOwn(serviceApiProtocols, service) ? serviceApiProtocols[service] : undefined;
     if (!protocols?.length || !protocols.every((protocol) => described.includes(protocol))) return false;
-    const caps = serviceCapabilities?.[service];
+    const caps = serviceCapabilities && Object.hasOwn(serviceCapabilities, service) ? serviceCapabilities[service] : undefined;
     return caps?.reasoning !== false && caps?.reasoningEfforts === undefined;
   });
 }

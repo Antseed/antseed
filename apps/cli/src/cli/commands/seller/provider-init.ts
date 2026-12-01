@@ -30,20 +30,35 @@ export interface FilledProvider extends InitializedProvider {
  * same-name step restores only what the fill changed, and a disagreement `init()`
  * made still reaches the node's check; a provider that does not fill keeps its live
  * map as `before` and is never copied. A fill that throws never stops the start:
- * what it wrote is put back, and it comes back as `fillFailure`.
+ * what it wrote is put back, and it comes back as `fillFailure`, as does a map that
+ * can't be copied (the fill does not run) and a put-back that throws.
  */
 export async function fillProviders(started: readonly { provider: Provider; ready: boolean }[]): Promise<FilledProvider[]> {
   return Promise.all(started.map(async ({ provider, ready }): Promise<FilledProvider> => {
     const filled: FilledProvider = { provider, before: provider.serviceCapabilities, fillFailure: null }
     if (!ready || !provider.fillCapabilities) return filled
     try {
-      // A map that can't be copied is not filled: the fill is skipped and announced as failed.
       filled.before = provider.serviceCapabilities && structuredClone(provider.serviceCapabilities)
+    } catch (err) {
+      // A map that can't be copied can't be put back, so the fill does not run.
+      filled.fillFailure = `did not read capabilities from the upstream: they could not be copied (${reason(err)}); announcing the configured ones`
+      return filled
+    }
+    try {
       await provider.fillCapabilities()
     } catch (err) {
-      restoreCapabilities(filled)
-      filled.fillFailure = `could not read capabilities from the upstream (${err instanceof Error ? err.message : String(err)}); announcing the configured ones`
+      const failure = `could not read capabilities from the upstream (${reason(err)})`
+      try {
+        restoreCapabilities(filled)
+        filled.fillFailure = `${failure}; announcing the configured ones`
+      } catch (restoreErr) {
+        filled.fillFailure = `${failure}; what it wrote could not all be put back (${reason(restoreErr)})`
+      }
     }
     return filled
   }))
+}
+
+function reason(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
 }
