@@ -50,18 +50,28 @@ function PhoneFace({destination, labelSuffix = '', runsOn, computer}: {
 }
 
 /** The gateway's install command with its copy button. `focus`: the copy button takes the focus when it appears, in place of the
- *  button that revealed the command, so a keyboard or screen reader keeps its place. */
+ *  button that revealed the command, so a keyboard or screen reader keeps its place. Where the browser blocks copying, the whole
+ *  command shows under the row, selected to copy by hand, since a narrow row cuts it short. */
 function CommandRow({focus = false}: {focus?: boolean}): JSX.Element {
   const {copied, copy} = useCopy();
+  const [manual, setManual] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (focus) button.current?.focus(); }, [focus]);
+  // cleared first, so a second failed try shows the field again, focused and selected
+  const onCopy = async () => {
+    setManual(false);
+    setManual(!(await copy(GATEWAY_COMMAND)));
+  };
   return (
-    <div className={styles.row}>
-      <em className={styles.prompt}>$</em><code className={styles.command}>{GATEWAY_COMMAND}</code>
-      <button ref={button} className={styles.copy} type="button" aria-label={copied ? 'Copied' : 'Copy'} onClick={() => copy(GATEWAY_COMMAND)}>
-        <img src={copied ? CHECK_ICON : ASSETS.copy} width={14} height={14} alt="" />
-      </button>
-    </div>
+    <>
+      <div className={styles.row}>
+        <em className={styles.prompt}>$</em><code className={styles.command}>{GATEWAY_COMMAND}</code>
+        <button ref={button} className={styles.copy} type="button" aria-label={copied ? 'Copied' : 'Copy'} onClick={onCopy}>
+          <img src={copied ? CHECK_ICON : ASSETS.copy} width={14} height={14} alt="" />
+        </button>
+      </div>
+      {manual && <LinkField url={GATEWAY_COMMAND} label="Command to copy" />}
+    </>
   );
 }
 

@@ -1,8 +1,8 @@
 import {useEffect, useRef, type JSX} from 'react';
 import styles from './LinkField.module.css';
 
-/** A read-only URL field that focuses and selects the link for manual copying (useShare's `manual`). */
-export function LinkField({url}: {url: string}): JSX.Element {
+/** A read-only field that focuses and selects a link for manual copying (useShare's `manual`), or other text, named by `label`. */
+export function LinkField({url, label = 'Link to copy'}: {url: string; label?: string}): JSX.Element {
   const field = useRef<HTMLInputElement>(null);
   useEffect(() => {
     field.current?.focus();
@@ -15,7 +15,7 @@ export function LinkField({url}: {url: string}): JSX.Element {
       type="text"
       readOnly
       value={url}
-      aria-label="Link to copy"
+      aria-label={label}
       onFocus={(e) => e.currentTarget.select()}
     />
   );

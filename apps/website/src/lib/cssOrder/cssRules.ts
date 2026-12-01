@@ -193,31 +193,36 @@ export function clashingProperties(a: Rule, b: Rule): string[] {
   return out;
 }
 
-type Conditions = {min: number; max: number; features: Map<string, string>};
+/** Viewport widths from `min` to `max`; `minOpen`/`maxOpen`: the bound itself is left out (a complement query's). */
+type Conditions = {min: number; max: number; minOpen: boolean; maxOpen: boolean; features: Map<string, string>};
 
-/** How far past X a complement `not all and (max-width: X)` starts: any width above X, so it never overlaps `(max-width: X)`. */
-const COMPLEMENT_EPSILON = 0.001;
+/** `not all and (max-width: X)` or `not all and (min-width: X)` and nothing else: the exact complement of one width condition. */
+const COMPLEMENT = /^@media\s+not\s+all\s+and\s+\(\s*(min|max)-width\s*:\s*(\d+(?:\.\d+)?)px\s*\)\s*$/;
 
 function conditionsOf(media: string): Conditions | null {
   if (media.includes(',')) return null;
-  const out: Conditions = {min: 0, max: Infinity, features: new Map()};
+  const out: Conditions = {min: 0, max: Infinity, minOpen: false, maxOpen: false, features: new Map()};
+  const atLeast = (min: number, open: boolean) => {
+    if (min > out.min || (min === out.min && open)) [out.min, out.minOpen] = [min, open];
+  };
+  const atMost = (max: number, open: boolean) => {
+    if (max < out.max || (max === out.max && open)) [out.max, out.maxOpen] = [max, open];
+  };
   for (const segment of media.split(/(?=@)/)) {
     const viewport = segment.startsWith('@media');
-    const conditions = [...segment.matchAll(/\(\s*([a-z-]+)\s*:\s*([^)]+?)\s*\)/g)];
-    // `not all and (max-width: X)`, the exact complement of `(max-width: X)`: wider than X, fractional widths included. A negation
-    // of more than one condition can't be told apart here, so it is taken to overlap anything
-    if (viewport && /^@media\s+not\s+all\s+and\s/.test(segment)) {
-      const [only, ...rest] = conditions;
-      if (!only || rest.length) return null;
-      const [, feature, value] = only;
-      if (feature === 'max-width') out.min = Math.max(out.min, parseFloat(value) + COMPLEMENT_EPSILON);
-      else if (feature === 'min-width') out.max = Math.min(out.max, parseFloat(value) - COMPLEMENT_EPSILON);
-      else return null;
+    if (viewport && /^@media\s+not\s/.test(segment)) {
+      // the complement of one width condition: `not all and (max-width: X)` is every width above X, fractional ones included. Any
+      // other negation can't be read here, so it is taken to overlap anything
+      const complement = COMPLEMENT.exec(segment.trim());
+      if (!complement) return null;
+      const width = parseFloat(complement[2]);
+      if (complement[1] === 'max') atLeast(width, true);
+      else atMost(width, true);
       continue;
     }
-    for (const [, feature, value] of conditions) {
-      if (viewport && feature === 'max-width') out.max = Math.min(out.max, parseFloat(value));
-      else if (viewport && feature === 'min-width') out.min = Math.max(out.min, parseFloat(value));
+    for (const [, feature, value] of segment.matchAll(/\(\s*([a-z-]+)\s*:\s*([^)]+?)\s*\)/g)) {
+      if (viewport && feature === 'max-width') atMost(parseFloat(value), false);
+      else if (viewport && feature === 'min-width') atLeast(parseFloat(value), false);
       else if (/^(prefers-|hover|pointer)/.test(feature)) out.features.set(feature, value);
     }
   }
@@ -228,7 +233,10 @@ function conditionsOf(media: string): Conditions | null {
 export function mediaCanOverlap(a: string, b: string): boolean {
   const [x, y] = [conditionsOf(a), conditionsOf(b)];
   if (!x || !y) return true;
-  if (Math.max(x.min, y.min) > Math.min(x.max, y.max)) return false;
+  const [low, high] = [Math.max(x.min, y.min), Math.min(x.max, y.max)];
+  if (low > high) return false;
+  // meeting at one width that either side leaves out
+  if (low === high && ((x.min === low && x.minOpen) || (y.min === low && y.minOpen) || (x.max === high && x.maxOpen) || (y.max === high && y.maxOpen))) return false;
   for (const [feature, value] of x.features) if (y.features.has(feature) && y.features.get(feature) !== value) return false;
   return true;
 }

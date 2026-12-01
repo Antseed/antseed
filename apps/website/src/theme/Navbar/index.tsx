@@ -60,7 +60,7 @@ export default function Navbar(): JSX.Element {
             </div>
             <SocialLinks className={clsx(styles.link, styles.social)} />
             <ThemeSwitch className={styles.themeSwitch} />
-            <NavSetupLinks gatewayClassName={styles.barGateway} />
+            <NavSetupLinks />
             <MenuButton
               buttonRef={menuButton}
               open={menu.expanded}

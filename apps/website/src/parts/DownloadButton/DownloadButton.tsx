@@ -5,10 +5,10 @@ import {OS_NAMES, useDesktopDownload} from './useDesktopDownload';
 import styles from './DownloadButton.module.css';
 
 /**
- * `product`: "Download Antseed Desktop". `os`: "Download for macOS", for the visitor's system. `nav`: "Download Desktop", shortened
- * on narrow screens. On a phone the product and system labels read "Get Antseed Desktop →".
+ * `product`: "Download Antseed Desktop". `get`: "Get Antseed Desktop". `os`: "Download for macOS", for the visitor's system. `nav`:
+ * "Download Desktop", shortened on narrow screens. On a phone the product, get and system labels read "Get Antseed Desktop →".
  */
-export type DownloadLabel = 'product' | 'os' | 'nav';
+export type DownloadLabel = 'product' | 'get' | 'os' | 'nav';
 
 /** `direct`: the download for any computer, a narrow window too; only a phone or tablet gets the /get-started flow. The link carries
  *  useDesktopDownload's data attributes so click tracking counts it the same way. */
@@ -27,6 +27,7 @@ export function DownloadButton({label = 'product', size, className, direct}: Pro
         </>
       ) : download.routesToGetStarted ? GET_STARTED.label
         : label === 'os' ? (download.os ? `Download for ${OS_NAMES[download.os]}` : 'Download')
+        : label === 'get' ? 'Get Antseed Desktop'
         : 'Download Antseed Desktop'}
     </Button>
   );

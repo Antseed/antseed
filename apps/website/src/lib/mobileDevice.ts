@@ -60,25 +60,31 @@ export const DEVICE_CHECKED_ATTR = 'data-device-checked';
 /** This browser's DeviceKind; `computer` on the server. */
 export function deviceKind(): DeviceKind {
   if (typeof window === 'undefined') return 'computer';
+  return readDeviceKind(window.matchMedia(TOUCH_ONLY_QUERY).matches);
+}
+
+/** This browser's DeviceKind, given whether its primary input is touch-only (TOUCH_ONLY_QUERY), as an observer has just read it. */
+function readDeviceKind(touchOnly: boolean): DeviceKind {
   const nav = navigator as Navigator & {userAgentData?: {mobile?: boolean; platform?: string}};
   return classifyDevice({
     uaMobile: nav.userAgentData?.mobile === true,
     userAgent: navigator.userAgent,
-    touchOnly: window.matchMedia(TOUCH_ONLY_QUERY).matches,
+    touchOnly,
     touchPoints: navigator.maxTouchPoints ?? 0,
     platform: `${nav.userAgentData?.platform ?? ''} ${navigator.platform ?? ''}`,
   });
 }
 
-/** True on a phone or tablet whatever the window size (classifyDevice); a computer is never counted, however narrow its window. */
+/** True for a phone or tablet and for an ambiguous touch-only device (classifyDevice), which can be a touch-only Linux computer; the
+ *  window's width plays no part. */
 export function isMobileDevice(): boolean {
   return deviceKind() !== 'computer';
 }
 
 /**
- * Calls `onChange` now and whenever the primary input changes (a convertible switching between tablet and laptop), when the device
- * check can change its answer; returns the unsubscribe, for an effect's cleanup.
+ * Calls `onChange` with this browser's DeviceKind now and whenever the primary input changes (a convertible switching between tablet
+ * and laptop), when the device check can change its answer; returns the unsubscribe, for an effect's cleanup.
  */
-export function observeDevice(onChange: () => void): () => void {
-  return observeMediaQuery(TOUCH_ONLY_QUERY, () => onChange());
+export function observeDevice(onChange: (kind: DeviceKind) => void): () => void {
+  return observeMediaQuery(TOUCH_ONLY_QUERY, (touchOnly) => onChange(readDeviceKind(touchOnly)));
 }

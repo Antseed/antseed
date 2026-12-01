@@ -1,7 +1,8 @@
-import {useEffect, useState, type JSX, type ReactNode} from 'react';
+import {type JSX, type ReactNode} from 'react';
 import clsx from 'clsx';
 import {Button, Heading} from '../../components';
-import {isMobileDevice, observeDevice} from '../../lib/mobileDevice';
+import {isMobileDevice} from '../../lib/mobileDevice';
+import {useRoutesToGetStarted} from '../../lib/useMobileGetStarted';
 import {ALL_VERSIONS_URL} from '../../lib/useLatestDesktopDownload';
 import {GET_STARTED} from '../../lib/getStarted';
 import {useShare} from '../../lib/useShare';
@@ -16,12 +17,11 @@ type Step = {image: string; alt: string; width: number; height: number; text: st
  * The last step's action. A computer that opened the shared link, in a window of any width, gets the download; anything else (a phone
  * or tablet, or a computer the device check takes for one, such as a touch-only Linux laptop) a plain link to every installer. It only
  * mounts in the browser (useStep opens on screen 1), so the device is known on its first render, and it follows the device check as
- * the primary input changes (a convertible folded into a tablet), as the download button does.
+ * the primary input changes (a convertible folded into a tablet) by the download button's own routing rule.
  */
 function InstallAction(): JSX.Element {
-  const [computer, setComputer] = useState(() => !isMobileDevice());
-  useEffect(() => observeDevice(() => setComputer(!isMobileDevice())), []);
-  return computer
+  const installers = useRoutesToGetStarted(true) ?? isMobileDevice();
+  return !installers
     ? <DownloadButton label="os" className={styles.wide} direct />
     : <a className={styles.installers} href={ALL_VERSIONS_URL} target="_blank" rel="noopener noreferrer">View desktop installers&nbsp;↗</a>;
 }

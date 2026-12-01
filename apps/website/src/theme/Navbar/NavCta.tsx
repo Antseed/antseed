@@ -10,11 +10,11 @@ import styles from './NavCta.module.css';
  * no burger to open the phone menu that carries it) Get Antseed Desktop in its place. CSS swaps them (html[data-mobile-device], set
  * by Root.tsx).
  */
-export function NavSetupLinks({gatewayClassName}: {gatewayClassName: string}): JSX.Element {
+export function NavSetupLinks(): JSX.Element {
   return (
     <>
       <NavLink item={GET_STARTED} className={clsx(styles.cta, styles.getStarted)} />
-      <NavLink item={GATEWAY} className={clsx(styles.cta, styles.gateway, gatewayClassName)} />
+      <NavLink item={GATEWAY} className={clsx(styles.cta, styles.gateway)} />
     </>
   );
 }

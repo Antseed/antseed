@@ -49,11 +49,12 @@ export function useRoutesToGetStarted(direct = false): boolean | null {
   const [routes, setRoutes] = useState<boolean | null>(null);
   useEffect(() => {
     // a direct link's destination doesn't depend on the window's width
-    if (direct) return observeDevice(() => setRoutes(isMobileDevice()));
+    if (direct) return observeDevice((kind) => setRoutes(kind !== 'computer'));
     let narrow = false;
-    const update = () => setRoutes(routeFor(narrow));
+    let mobile = false;
+    const update = () => setRoutes(narrow || mobile);
     const stopWidth = observeMediaQuery(MOBILE_GET_STARTED_QUERY, (matches) => { narrow = matches; update(); });
-    const stopInput = observeDevice(update);
+    const stopInput = observeDevice((kind) => { mobile = kind !== 'computer'; update(); });
     return () => { stopWidth(); stopInput(); };
   }, [direct]);
   return routes;
