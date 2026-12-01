@@ -310,7 +310,9 @@ test('seller choice: first turn, kept, and each kind of switch', () => {
   restarted.conversationKey = 'k'
   restarted.turn = null
   restarted.noteAttempt(A)
-  assert.equal(restarted.finish(200, false, 1)!['turn_bucket'], 'unknown', 'a conversation older than this buyer')
+  const resumed = restarted.finish(200, false, 1)!
+  assert.equal(resumed['turn_bucket'], 'unknown', 'a conversation older than this buyer')
+  assert.equal(resumed['seller_choice'], 'unknown_previous', 'its last seller is not known')
 })
 
 test('token counts: exact, and only as the seller reported them', () => {
@@ -333,15 +335,59 @@ test('token counts: exact, and only as the seller reported them', () => {
   assert.equal('input_tokens' in failed.finish(503, false, 1)!, false, 'counts only for a successful answer')
 })
 
-test('conversation memory: counts turns, remembers the answering seller, stays bounded', () => {
-  const memory = new ConversationMemory(2)
-  assert.deepEqual(memory.nextTurn('a', null), { turn: 1, previousSeller: null })
+test('conversation memory: counts turns, remembers the seller of a resumed conversation without inventing a turn count, stays bounded', () => {
+  const memory = new ConversationMemory(3)
+  const fresh = { earlierTurns: false, lastSeller: null }
+  const withHistory = { earlierTurns: true, lastSeller: null }
+  assert.deepEqual(memory.nextTurn('a', fresh), { turn: 1, previousSeller: null })
   memory.answered('a', 'seller-1')
-  assert.deepEqual(memory.nextTurn('a', null), { turn: 2, previousSeller: 'seller-1' })
-  assert.deepEqual(memory.nextTurn('old', 'seller-2'), { turn: null, previousSeller: 'seller-2' }, 'after a restart: seller known, turn not')
-  assert.deepEqual(memory.nextTurn('old', null), { turn: null, previousSeller: 'seller-2' })
-  memory.nextTurn('c', null)
-  assert.deepEqual(memory.nextTurn('a', null), { turn: 1, previousSeller: null }, 'the least recent conversation was dropped')
+  assert.deepEqual(memory.nextTurn('a', withHistory), { turn: 2, previousSeller: 'seller-1' }, 'a conversation with an entry keeps counting')
+  assert.deepEqual(memory.nextTurn('old', withHistory), { turn: null, previousSeller: null }, 'first seen with history: neither turn nor seller known')
+  memory.answered('old', 'seller-2')
+  assert.deepEqual(memory.nextTurn('old', withHistory), { turn: null, previousSeller: 'seller-2' })
+  assert.deepEqual(memory.nextTurn('unseen', { earlierTurns: false, lastSeller: 'seller-3' }), { turn: null, previousSeller: 'seller-3' }, 'answered while telemetry was off')
+  memory.nextTurn('c', fresh)
+  assert.deepEqual(memory.nextTurn('a', fresh), { turn: 1, previousSeller: null }, 'the least recent conversation was dropped')
+})
+
+test('a conversation first seen with history keeps an unknown turn count but remembers its answering seller', async (t) => {
+  const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200, OK_BODY)
+  const headers = { 'x-claude-code-session-id': '2b7d9e10-4c3a-4f8e-9d21-6a5c0e8f1b37' }
+  // The first request this buyer sees already carries the chat's earlier turns.
+  const history = [{ role: 'user', content: 'first' }, { role: 'assistant', content: 'answer' }]
+  await send(proxy, request({ model: 'gpt-5', messages: [...history, { role: 'user', content: 'second' }] }, headers))
+  await send(proxy, request({ model: 'gpt-5', messages: [...history, { role: 'user', content: 'third' }] }, headers))
+  await telemetry.close()
+  const [resumed, next] = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
+  assert.equal(resumed!['turn_bucket'], 'unknown')
+  assert.equal(resumed!['seller_choice'], 'unknown_previous')
+  assert.equal(next!['turn_bucket'], 'unknown')
+  assert.equal(next!['seller_choice'], 'kept_previous')
+})
+
+test('a chat answered while telemetry was off keeps its seller as the one before, when telemetry is turned on', async (t) => {
+  const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200, OK_BODY)
+  const headers = { 'x-claude-code-session-id': '4e8a1c3f-7b29-4d60-8f15-c2a9d7e0b641' }
+  ;(telemetry as any)._enabled = false
+  // A client that sends only its latest prompt.
+  await send(proxy, request({ model: 'gpt-5', messages: [{ role: 'user', content: 'first' }] }, headers))
+  ;(telemetry as any)._enabled = true
+  await send(proxy, request({ model: 'gpt-5', messages: [{ role: 'user', content: 'second' }] }, headers))
+  await telemetry.close()
+  const finished = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
+  assert.equal(finished.length, 1)
+  assert.equal(finished[0]!['turn_bucket'], 'unknown')
+  assert.equal(finished[0]!['seller_choice'], 'kept_previous')
+})
+
+test('a first turn with a prefilled answer is still a first turn', async (t) => {
+  const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200, OK_BODY)
+  const headers = { 'x-claude-code-session-id': '9c41e2d7-5b80-4f13-a6e2-0d7b3f9a8c54' }
+  await send(proxy, request({ model: 'gpt-5', messages: [{ role: 'user', content: 'list three colors' }, { role: 'assistant', content: '1.' }] }, headers))
+  await telemetry.close()
+  const [first] = events.filter((event) => event.event === 'buyer_request_finished').map((event) => event.properties)
+  assert.equal(first!['turn_bucket'], '1')
+  assert.equal(first!['seller_choice'], 'first_turn')
 })
 
 test('a conversation through the proxy: turn, kept seller, cache share; nothing added for the seller', async (t) => {
