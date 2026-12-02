@@ -600,7 +600,8 @@ describe('transformRequest anthropic to responses', () => {
     expect(body.instructions).toBe('be helpful');
     expect(body.stream).toBe(true);
     expect(body.max_output_tokens).toBe(256);
-    expect(body.stop).toEqual(['END']);
+    // Responses has no stop sequences.
+    expect(body).not.toHaveProperty('stop');
     expect(body.metadata).toBeUndefined();
     expect(body.user).toBeUndefined();
     expect(body.prompt_cache_key).toBe('user-123');
@@ -1825,7 +1826,7 @@ describe('transformRequest responses to anthropic', () => {
     expect(body.system).toBe('be helpful');
     expect(body.max_tokens).toBe(64);
     expect(body.stop_sequences).toEqual(['END']);
-    expect(body.metadata).toEqual({ trace: 'abc', user_id: 'user-123' });
+    expect(body.metadata).toEqual({ user_id: 'user-123' });
     expect(body.user).toBeUndefined();
     expect(body.tools).toEqual([{ name: 'search', input_schema: { type: 'object' } }]);
     expect(body.tool_choice).toEqual({ type: 'tool', name: 'search' });
@@ -2226,7 +2227,8 @@ describe('transformRequest chat to responses', () => {
     expect(result!.request.headers['x-antseed-client-stream-requested']).toBe('false');
     expect(body.stream).toBe(true);
     expect(body.max_output_tokens).toBe(64);
-    expect(body.stop).toEqual(['END']);
+    // Responses has no stop sequences.
+    expect(body).not.toHaveProperty('stop');
     expect(body.metadata).toEqual({ trace: 'abc' });
     expect(body.user).toBe('user-123');
     expect(body.input).toEqual([

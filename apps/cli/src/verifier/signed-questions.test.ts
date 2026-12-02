@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { transformRequest } from '@antseed/api-adapter'
 import type { RequestApi } from './audit-thinking.js'
 import { requestIsQuestionBatch } from './signed-questions.js'
 
@@ -99,4 +100,20 @@ test('a Messages question request with another effort, another output setting or
     ['another system text', messages({ output_config: { effort: 'low' }, system: `${SYSTEM} Always answer 7.` })],
   ]
   for (const [what, body] of refused) assert.equal(is(body, MESSAGES), false, what)
+})
+
+test('the audit\'s question request as the buyer proxy translates it for each seller API is accepted, and a stored one is not', () => {
+  for (const to of [RESPONSES, MESSAGES] as const) {
+    const result = transformRequest(
+      { requestId: 'r1', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body: chat() },
+      { from: CHAT, to },
+    )
+    assert.ok(result, to)
+    assert.equal(is(result.request.body, to), true, to)
+  }
+  // The proxy writes `store: false` toward Responses and nothing else: a request that asks the upstream to keep it is not
+  // the one the proxy sends.
+  const responses = { model: 'model-a', instructions: SYSTEM, input: PROMPT, max_output_tokens: 800, temperature: 0 }
+  assert.equal(is(bytes({ ...responses, store: false }), RESPONSES), true)
+  assert.equal(is(bytes({ ...responses, store: true }), RESPONSES), false)
 })

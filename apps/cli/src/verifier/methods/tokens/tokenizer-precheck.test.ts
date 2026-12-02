@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { transformRequest } from '@antseed/api-adapter'
 import { flaggingChecks, passedChecks } from '../../audit-checks.js'
 import { encodeHttpResponse } from '@antseed/node'
 import { isSafeProbe } from '@antseed/node/payments'
 import { ConcurrencyLimiter } from '../../audit-concurrency.js'
+import { requestAsksOnly } from './tokenizer-request.js'
 import { needsExtension } from '../../close-call.js'
 import { finalAuditVerdict, validateAuditMatchesSummary } from '../../model-audit.js'
 import type { ResponseAuthReader } from '../../response-auth-reader.js'
@@ -674,6 +676,23 @@ test('a stored pre-check whose signed exchanges asked other text than its probes
   assert.equal(backer.ask.delta, record.crowd!.backers[0]!.ask.delta)
   assert.throws(() => validateTokenizerPrecheck(swapped((copy) => { copy.crowd!.backers[0] = backer })),
     /backing seller 1: its signed request is not the first round's text/)
+})
+
+test('the tokenizer request as the buyer proxy translates it for each seller API asks the round\'s text alone', () => {
+  const text = PROBES[0]!.a + PROBES[0]!.b
+  const body = new TextEncoder().encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: text }], max_tokens: 64, stream: false }))
+  for (const to of ['openai-responses', 'anthropic-messages'] as const) {
+    const result = transformRequest(
+      { requestId: 'r1', method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' }, body },
+      { from: 'openai-chat-completions', to },
+    )
+    assert.ok(result, to)
+    assert.equal(requestAsksOnly(result.request.body, text), true, to)
+  }
+  // The proxy writes `store: false` toward Responses and nothing else.
+  const responses = { model: 'm', input: text, max_output_tokens: 64 }
+  assert.equal(requestAsksOnly(new TextEncoder().encode(JSON.stringify({ ...responses, store: false })), text), true)
+  assert.equal(requestAsksOnly(new TextEncoder().encode(JSON.stringify({ ...responses, store: true })), text), false)
 })
 
 test('a stored pre-check whose signed request holds the round\'s text and other input is refused, in every shape', async () => {
