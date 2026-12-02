@@ -5924,16 +5924,36 @@ export class BuyerProxy {
     // is the seller's own reply, before any translation for the client.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { sellerResponse, telemetry, latencyMs, modelNotFound, responseFault, isVideo }: {
+      { sellerResponse, telemetry, latencyMs, modelNotFound, responseFault, isVideo, streamFailed = false }: {
         sellerResponse: SerializedHttpResponse
         telemetry: ResponseTelemetry
         latencyMs: number
         modelNotFound: boolean
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
+        /** The seller's event stream, sent whole, failed in it or stopped before its protocol's end. */
+        streamFailed?: boolean
       },
     ): PeerDispatchResult => {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
+      // A stream the seller sent whole is judged as a streamed one is: one that failed in it or stopped before its
+      // end is no answer. An automatically chosen seller's is retried on another; otherwise the client gets it as
+      // the seller sent it, and it counts against the seller, never for it.
+      if (streamFailed && response.statusCode < 300) {
+        if (extraAttempt && !pinned) {
+          const message = 'The seller\'s stream failed or ended before the response finished'
+          const body = requestProtocol === 'anthropic-messages'
+            ? { type: 'error', error: { type: 'api_error', message }, request_id: null }
+            : { error: { message, type: 'server_error', code: null, param: null } }
+          return dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify(body))
+        }
+        if (pinned && this._attribution.isBuyerHealthy(this._now())) {
+          this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'stream interrupted')
+        }
+        res.writeHead(response.statusCode, responseHeaders)
+        res.end(Buffer.from(response.body))
+        return { done: true, interrupted: 'seller' }
+      }
       // Whether the seller answered is judged on its own reply: a translation can make an empty one look
       // answered (a content filter's stop reads as a Messages `refusal`), and it is the same seller for every client API.
       const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && !asksForNoOutput
@@ -6240,8 +6260,9 @@ export class BuyerProxy {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
         // The seller's provider failed after the stream started, or the stream stopped before its protocol's end:
-        // the wire ended, but the answer never completed. Known before the router hears of the result.
-        const streamFailed = streamed && responseForClient.statusCode < 300
+        // the wire ended, but the answer never completed. Known before the router hears of the result. A stream
+        // the seller sent as one whole response is judged the same way (see finishBufferedResponse).
+        const streamFailed = responseForClient.statusCode < 300
           && (hasStreamError(response.headers['content-type'], fullBody)
             || streamAnswerState(response.headers['content-type'], fullBody) === 'unfinished')
         if (router && responseFault !== 'buyer') {
@@ -6294,7 +6315,7 @@ export class BuyerProxy {
         }
 
         // Non-streamed response — check if retryable
-        return finishBufferedResponse(responseForClient, { sellerResponse: response, telemetry, latencyMs, modelNotFound, responseFault, isVideo: false })
+        return finishBufferedResponse(responseForClient, { sellerResponse: response, telemetry, latencyMs, modelNotFound, responseFault, isVideo: false, streamFailed })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
         const upstreamResponse = await this._node.sendRequest(selectedPeer, requestForPeer, {

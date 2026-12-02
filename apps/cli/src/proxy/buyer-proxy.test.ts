@@ -8252,3 +8252,85 @@ test('a Messages seller\'s not_found_error for its model is a missing model; one
   assert.equal(missing(answer({ type: 'not_found_error', message: 'model: claude-x' })), true)
   assert.equal(missing(answer({ type: 'not_found_error', message: 'File not found: file_1' })), false)
 })
+
+for (const [label, cutBody] of [
+  ['cut before its finish reason', 'data: {"id":"c","choices":[{"index":0,"delta":{"role":"assistant","content":"Hal"}}]}\n\n'],
+  ['ended by an error event', 'data: {"id":"c","choices":[{"index":0,"delta":{"role":"assistant","content":"Hal"}}]}\n\nevent: error\ndata: {"error":{"message":"upstream failed","type":"server_error"}}\n\n'],
+] as const) {
+  const whole = 'data: {"id":"d","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"}}]}\n\ndata: {"id":"d","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+  const headers = { 'content-type': 'text/event-stream' }
+
+  test(`a native stream a seller delivered whole but ${label} is no served answer: another seller is asked`, async () => {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: {
+      onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void
+      onResponseChunk: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void
+    }) => {
+      attempts.push(peer.peerId)
+      const response = { requestId: request.requestId, statusCode: 200, headers, body: Buffer.from(peer.peerId === cheap.peerId ? cutBody : whole) }
+      // The seller sent its stream as one whole response, not chunk by chunk.
+      callbacks.onResponseStart(response, { streaming: false })
+      return response
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }], stream: true } }))
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+    assert.equal(res.statusCode, 200)
+    assert.match(res.body, /Hello/)
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 0, 'the cut answer is no success')
+  })
+
+  test(`a pinned native stream a seller delivered whole but ${label} counts against the seller, not for it`, async () => {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: {
+      onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void
+    }) => {
+      attempts.push(peer.peerId)
+      const response = { requestId: request.requestId, statusCode: 200, headers, body: Buffer.from(cutBody) }
+      callbacks.onResponseStart(response, { streaming: false })
+      return response
+    }
+    await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': cheap.peerId }, body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }], stream: true } }))
+    assert.deepEqual(attempts, [cheap.peerId])
+    const health = sellerHealthOf(proxy, cheap, clock.now())
+    assert.equal(health?.successes ?? 0, 0)
+    assert.equal(health?.failures, 1)
+  })
+}
+
+for (const accept of ['text/event-stream', 'application/json, text/event-stream']) {
+  test(`a Responses prewarm sent with stream false and Accept ${accept} reaches a Messages-only seller as a prewarm`, async () => {
+    const peer = makePeer('a', ['anthropic'])
+    peer.providerServiceApiProtocols = { anthropic: { services: { 'model-a': ['anthropic-messages'] } } }
+    const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+    ;(proxy as any)._refreshPeersNow = async () => {}
+    const sent: Array<Record<string, unknown>> = []
+    const answer = { id: 'msg_1', type: 'message', role: 'assistant', model: 'model-a', content: [], stop_reason: 'max_tokens', stop_sequence: null, usage: { input_tokens: 3, output_tokens: 0 } }
+    const reply = (request: SerializedHttpRequest) => {
+      sent.push(parseJsonBody(request.body) as Record<string, unknown>)
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(answer)) }
+    }
+    ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => reply(request)
+    ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: {
+      onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void
+    }) => {
+      const response = reply(request)
+      callbacks.onResponseStart(response, { streaming: false })
+      return response
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/responses',
+      headers: { accept },
+      body: { model: 'model-a', input: 'hello', stream: false, prompt_cache_options: { prewarm: true } },
+    }))
+    assert.equal(res.statusCode, 200, res.body)
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0]?.max_tokens, 0)
+    assert.equal(sent[0]?.stream, false)
+  })
+}
