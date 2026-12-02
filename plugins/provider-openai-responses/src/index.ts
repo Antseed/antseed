@@ -41,8 +41,6 @@ const SESSION_ID_HEADER = 'session_id';
 const CLIENT_SESSION_ID_HEADER = 'session-id';
 // Set by the seller from the authenticated connection.
 const BUYER_PEER_ID_HEADER = 'x-antseed-buyer-peer-id';
-// About 256 tokens, the prefix OpenAI's API routes its prompt cache by.
-const SESSION_PREFIX_CHARS = 1024;
 
 function expandHome(path: string): string {
   if (path === '~') return homedir();
@@ -328,7 +326,7 @@ function prepareRequestBody(
     // The backend routes a conversation to its prompt cache by the `session_id`
     // header; `prompt_cache_key` in the body alone rarely hits. Codex sends both
     // with the same id, so the header comes from the body key, or, without one,
-    // from the start of the prompt.
+    // from the conversation's opening.
     let headers = withoutHeader(request.headers, CLIENT_STREAM_REQUESTED_HEADER);
     if (!getHeader(headers, SESSION_ID_HEADER).trim() && !getHeader(headers, CLIENT_SESSION_ID_HEADER).trim()) {
       const promptCacheKey = typeof parsed.prompt_cache_key === 'string' ? parsed.prompt_cache_key.trim() : '';
@@ -363,23 +361,49 @@ function moveInstructionsIntoInput(body: Record<string, unknown>): void {
   body.input = [{ role: 'developer', content: [{ type: 'input_text', text: instructions }] }, ...input];
 }
 
-// The backend picks a cache machine by `session_id`, as OpenAI's API picks one
-// by a hash of the first ~256 tokens of the prompt. Without a client id, hash
-// that much of the prompt: it stays the same as a conversation grows, and one
-// buyer's conversations that share it would share the cached prefix anyway.
-// A prompt shorter than that gets a new id each turn, but caching starts at
-// 1024 tokens, so every prompt that can be cached keeps its id.
-// The buyer's peer id goes first, so buyers of one seller never share a session.
+// The backend finds a prompt's cache by the `session_id` header alone. Codex
+// sends one id per session (a conversation and its sub-agents). Without a client
+// id, the conversation's opening stands in for one: everything before the
+// model's first reply (system, developer and user messages, and item
+// references). It never changes as the conversation grows, and it holds the
+// first user message, so conversations of one buyer (a gateway can carry many
+// users) with the same tools and system prompt but different first messages get
+// their own sessions. Two conversations with the same buyer, tools and opening
+// share one. The model is left out: the backend keeps a cache per model within a
+// session, so a conversation that switches model keeps its session. The buyer's
+// peer id goes first, so buyers of one seller never share a session.
 function derivePromptSessionId(body: Record<string, unknown>, buyerPeerId: string): string {
-  let prefix = [buyerPeerId, String(body.model ?? ''), JSON.stringify(body.tools ?? null)].join('\n');
-  if (Array.isArray(body.input)) {
-    for (const item of body.input) {
-      if (prefix.length >= SESSION_PREFIX_CHARS) break;
-      prefix += `\n${JSON.stringify(item)}`;
+  const input = Array.isArray(body.input) ? body.input : [];
+  const opening: string[] = [];
+  for (const item of input) {
+    if (!item || typeof item !== 'object') break;
+    const { role, type, id, content } = item as Record<string, unknown>;
+    if (type === 'item_reference') {
+      opening.push(`item_reference\n${String(id ?? '')}`);
+      continue;
     }
+    if (role !== 'system' && role !== 'developer' && role !== 'user') break;
+    opening.push(`${role}\n${messageText(content)}`);
   }
-  const hex = createHash('sha256').update(prefix.slice(0, SESSION_PREFIX_CHARS)).digest('hex');
+  const hex = createHash('sha256')
+    .update(JSON.stringify([buyerPeerId, body.tools ?? null, opening]))
+    .digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+// A message's text, the same whether a client sends it as a string or as text
+// parts; other parts (images, files) count by their JSON.
+function messageText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return JSON.stringify(content ?? null);
+  return content
+    .map((part) => {
+      const record = part && typeof part === 'object' ? (part as Record<string, unknown>) : {};
+      return typeof record.text === 'string' && /^(input_text|output_text|text)$/.test(String(record.type))
+        ? record.text
+        : JSON.stringify(part);
+    })
+    .join('');
 }
 
 function parseClientStreamRequestedHeader(headers: Record<string, string>): boolean | undefined {

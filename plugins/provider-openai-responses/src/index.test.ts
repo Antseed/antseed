@@ -418,7 +418,7 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('derives a session_id from the buyer and the start of the prompt when the client sends no key, so the backend reuses the cache', async () => {
+  it('derives one session_id per conversation from the buyer and the conversation opening when the client sends no key', async () => {
     const authFile = writeAuthFile({
       tokens: {
         access_token: makeJwt({}),
@@ -464,9 +464,9 @@ describe('provider-openai-responses plugin', () => {
     expect(first).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
     // Stable as the conversation grows.
     expect(await send({ instructions: systemPrompt, input: turn2 })).toBe(first);
-    // A different start of the instructions, or another model, is another session.
+    // Different instructions are another session; another model is the same conversation and keeps its session.
     expect(await send({ instructions: `${systemPrompt} Answer in French.`.replace('terse', 'chatty'), input: turn1 })).not.toBe(first);
-    expect(await send({ model: 'gpt-5.5-mini', instructions: systemPrompt, input: turn1 })).not.toBe(first);
+    expect(await send({ model: 'gpt-5.5-mini', instructions: systemPrompt, input: turn2 })).toBe(first);
     // Another buyer never shares a session, even with the same prompt.
     expect(await send({ instructions: systemPrompt, input: turn1 }, '<peerId-b>')).not.toBe(first);
     // Without instructions, the first message separates conversations.
@@ -474,13 +474,34 @@ describe('provider-openai-responses plugin', () => {
     expect(noInstructions).toMatch(/^[0-9a-f-]{36}$/);
     expect(noInstructions).not.toBe(first);
     expect(await send({ input: 'Which shelf holds the coils?' })).not.toBe(noInstructions);
-    // A tool list longer than the hashed prefix puts one buyer's conversations on one session, whatever the prompt;
-    // a changed tool list is another session.
-    const withTools = await send({ tools, instructions: 'Be brief.', input: turn1 });
+    // One buyer (a gateway, say) with many users of one agent: the same tools and system prompt, each user's
+    // conversation its own session, kept through tool calls as it grows.
+    // Tools and system prompt alone run far past the first 1,024 characters (which the id used to hash).
     expect(JSON.stringify(tools).length).toBeGreaterThan(1024);
-    expect(await send({ tools, instructions: 'Answer in French.', input: [{ role: 'user', content: 'Hello?' }] })).toBe(withTools);
-    expect(await send({ tools: tools.slice(1), instructions: 'Be brief.', input: turn1 })).not.toBe(withTools);
-    expect(await send({ tools, instructions: 'Be brief.', input: turn1 }, '<peerId-b>')).not.toBe(withTools);
+    expect(systemPrompt.length).toBeGreaterThan(1024);
+    const userA = [{ role: 'user', content: 'Which aisle holds the drums?' }];
+    const userB = [{ role: 'user', content: 'Write a short poem about pallets.' }];
+    const sessionA = await send({ tools, instructions: systemPrompt, input: userA });
+    const sessionB = await send({ tools, instructions: systemPrompt, input: userB });
+    expect(sessionB).not.toBe(sessionA);
+    const userALater = [
+      ...userA,
+      { type: 'function_call', call_id: 'call_1', name: 'inventory_tool_0', arguments: '{"aisle":7}' },
+      { type: 'function_call_output', call_id: 'call_1', output: 'drums' },
+      { role: 'assistant', content: [{ type: 'output_text', text: 'Aisle 7.' }] },
+      { role: 'user', content: 'And the coils?' },
+    ];
+    expect(await send({ tools, instructions: systemPrompt, input: userALater })).toBe(sessionA);
+    // The same opening message sent as text parts instead of a string is the same conversation.
+    expect(await send({ tools, instructions: systemPrompt, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Which aisle holds the drums?' }] }] })).toBe(sessionA);
+    // An item reference before the first user message doesn't hide it: different first messages, different sessions.
+    const reference = { type: 'item_reference', id: 'msg_shared_context' };
+    const refA = await send({ tools, instructions: systemPrompt, input: [reference, ...userA] });
+    expect(await send({ tools, instructions: systemPrompt, input: [reference, ...userB] })).not.toBe(refA);
+    expect(await send({ tools, instructions: systemPrompt, input: [reference, ...userALater] })).toBe(refA);
+    // A changed tool list, or another buyer, is another session.
+    expect(await send({ tools: tools.slice(1), instructions: systemPrompt, input: userA })).not.toBe(sessionA);
+    expect(await send({ tools, instructions: systemPrompt, input: userA }, '<peerId-b>')).not.toBe(sessionA);
 
     expect(sessionIds.every((id) => typeof id === 'string')).toBe(true);
     const body = JSON.parse(new TextDecoder().decode((fetchMock.mock.calls[0] as [string, RequestInit])[1].body as Uint8Array)) as Record<string, unknown>;
@@ -524,18 +545,16 @@ describe('provider-openai-responses plugin', () => {
     expect(first).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
     expect(await send(turn2, systemPrompt)).toBe(first);
 
-    // A short conversation with no instructions or tools: its id may change while the prompt is too short
-    // to cache, and stays the same from the first turn large enough to cache (1024 tokens, ~4096 characters).
+    // A short conversation with no instructions or tools keeps one id from its first turn.
     const conversation: unknown[] = [{ role: 'user', content: 'Hi.' }];
     const ids: Array<string | null> = [];
     while (JSON.stringify(conversation).length < 4096 * 3) {
-      ids.push(JSON.stringify(conversation).length >= 4096 ? await send(conversation) : null);
+      ids.push(await send(conversation));
       conversation.push({ role: 'assistant', content: 'Noted. '.repeat(20) }, { role: 'user', content: 'Next part, please.' });
     }
-    const cacheable = ids.filter((id) => id !== null);
-    expect(cacheable.length).toBeGreaterThan(2);
-    expect(new Set(cacheable).size).toBe(1);
-    expect(await send([{ role: 'user', content: 'Hi.' }])).not.toBe(cacheable[0]);
+    expect(ids.length).toBeGreaterThan(5);
+    expect(new Set(ids).size).toBe(1);
+    expect(await send([{ role: 'user', content: 'Hello.' }])).not.toBe(ids[0]);
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
