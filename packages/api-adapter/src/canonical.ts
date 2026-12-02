@@ -942,7 +942,9 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
     role: 'assistant',
     model: response.model,
     content,
-    stop_reason: mapFinishReasonToAnthropicStopReason(response.stopReason),
+    // Never null in a whole Messages answer: one that ended without saying why stopped on its own, or to call its tools.
+    stop_reason: mapFinishReasonToAnthropicStopReason(response.stopReason)
+      ?? (content.some((block) => block.type === 'tool_use') ? 'tool_use' : 'end_turn'),
     stop_sequence: null,
     usage: anthropicUsage(response.usage),
   };

@@ -848,7 +848,12 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
             event: 'message_delta',
             data: {
               type: 'message_delta',
-              delta: { stop_reason: mapFinishReasonToAnthropicStopReason(event.finishReason), stop_sequence: null },
+              // Messages leaves stop_reason null only in message_start: an answer that ended without saying why
+              // (a Chat stream's [DONE] with no finish_reason) stopped on its own, or to call its tools.
+              delta: {
+                stop_reason: mapFinishReasonToAnthropicStopReason(event.finishReason) ?? (event.toolCalls.length > 0 ? 'tool_use' : 'end_turn'),
+                stop_sequence: null,
+              },
               // Cumulative usage, as Anthropic's message_delta allows. Input
               // counts are left out when the upstream reported none, so a
               // client keeps the message_start value instead of a made-up zero.
