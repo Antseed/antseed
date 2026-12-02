@@ -572,6 +572,43 @@ describe('function strictness toward a Responses seller', () => {
   });
 });
 
+describe('a Responses function that leaves strict out, toward a Chat Completions or Messages seller', () => {
+  // Responses "attempts to use strict validation when the schema is compatible" when `strict` is omitted (the
+  // function calling guide: every object sets `additionalProperties: false` and requires all its properties).
+  const compatible = { type: 'object', properties: { city: { type: 'string' } }, required: ['city'], additionalProperties: false };
+  const tool = (parameters: Record<string, unknown>, strict?: boolean) => ({ type: 'function', name: 'weather', parameters, ...(strict !== undefined ? { strict } : {}) });
+  const sent = (parameters: Record<string, unknown>, strict?: boolean) => ({
+    chat: translatedBody(RESPONSES, CHAT, { input: 'x', tools: [tool(parameters, strict)] }).tools[0].function,
+    messages: translatedBody(RESPONSES, MESSAGES, { input: 'x', tools: [tool(parameters, strict)] }).tools[0],
+  });
+
+  it('stays strict where its schema is compatible with strict mode', () => {
+    const { chat, messages } = sent(compatible);
+    expect(chat.strict).toBe(true);
+    expect(messages.strict).toBe(true);
+  });
+
+  it('stays non-strict where its schema is not compatible with strict mode', () => {
+    const optional = sent({ ...compatible, required: [] });
+    expect(optional.chat).not.toHaveProperty('strict');
+    expect(optional.messages).not.toHaveProperty('strict');
+    const open = sent({ type: 'object', properties: { city: { type: 'string' } }, required: ['city'] });
+    expect(open.chat).not.toHaveProperty('strict');
+    expect(open.messages).not.toHaveProperty('strict');
+    // A nested object must close too, and strict mode takes no `allOf`.
+    const nestedOpen = sent({ ...compatible, properties: { where: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } }, required: ['where'] });
+    expect(nestedOpen.chat).not.toHaveProperty('strict');
+    const allOf = sent({ ...compatible, properties: { city: { allOf: [{ type: 'string' }] } } });
+    expect(allOf.chat).not.toHaveProperty('strict');
+  });
+
+  it('keeps an explicit strict false', () => {
+    const { chat, messages } = sent(compatible, false);
+    expect(chat.strict).toBe(false);
+    expect(messages.strict).toBe(false);
+  });
+});
+
 describe('the deprecated Messages output_format', () => {
   it('carries output_format as output_config.format is carried, and output_config.format wins over it', () => {
     const control = { messages: [{ role: 'user', content: 'x' }], output_config: { format: { type: 'json_schema', schema: SCHEMA } } };

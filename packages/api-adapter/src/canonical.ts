@@ -39,6 +39,7 @@ import {
   requiresEveryProperty,
 } from './anthropic-json-schema.js';
 import { isPdfFileUrl } from './data-url.js';
+import { isOpenAIStrictSchema } from './openai-json-schema.js';
 import { requestsResponsesCachePrewarm } from './untranslatable.js';
 
 export interface CanonicalFunctionTool {
@@ -2566,6 +2567,9 @@ function normalizeResponsesTools(tools: unknown[], reserved: ReadonlySet<string>
     const entry: CanonicalFunctionTool = { name: tool.name, parameters: toolParameters(tool.parameters) };
     if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
     if (typeof tool.strict === 'boolean') entry.strict = tool.strict;
+    // Left out, Responses runs the function strict when its schema allows strict mode (see isOpenAIStrictSchema),
+    // while Chat Completions and Messages run a function without `strict` non-strict: it goes as strict there.
+    else if (isOpenAIStrictSchema(entry.parameters)) entry.strict = true;
     return entry;
   };
   const objects = tools.filter((raw): raw is Record<string, unknown> => Boolean(raw) && typeof raw === 'object' && !Array.isArray(raw));
