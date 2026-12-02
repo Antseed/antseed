@@ -53,7 +53,7 @@ The Foundation sold ANTS from its own holdings to selected investors for USD 2,4
 
 ### 02 Additional Foundation OTC sale
 
-The Foundation sold ANTS from its own holdings to selected investors for USD 3,350,000 during a subsequent funding round. Each purchase carried a 12-month lock-up from its closing date, followed by linear vesting in 24 equal monthly installments.
+The Foundation sold ANTS from its own holdings to selected investors for USD 3,350,000 during a [subsequent funding round](/blog/funding-the-open-intelligence-network/). Each purchase carried a 12-month lock-up from its closing date, followed by linear vesting in 24 equal monthly installments.
 
 ## Security and custody risks
 
