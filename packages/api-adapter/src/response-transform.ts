@@ -11,7 +11,7 @@ import {
   type NamespacedToolNames,
 } from './canonical.js';
 import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
-import { encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesAnswerFromSse, responsesEndTurn, responsesFailure } from './utils.js';
+import { answerFailure, CHAT_FAILED_FINISH_MESSAGE, CHAT_FAILED_FINISH_REASON, encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesAnswerFromSse, responsesEndTurn, responsesFailure } from './utils.js';
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -34,6 +34,27 @@ type ResponseRenderer = (response: CanonicalLlmResponse) => Record<string, unkno
 
 /** The status a client gets for a seller's answer that failed: the seller, a gateway to the model, gave no valid answer. */
 const FAILED_ANSWER_STATUS = 502;
+
+/**
+ * The Responses error codes (a failed Response's `error.code`) that blame the request, not the model: a client
+ * that sends it again gets the same failure, so it gets a 400, which no client retries.
+ */
+const REQUEST_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'invalid_prompt', 'data_residency_mismatch', 'bio_policy', 'misalignment_policy_violation',
+  'invalid_image', 'invalid_image_format', 'invalid_base64_image', 'invalid_image_url', 'image_too_large',
+  'image_too_small', 'image_parse_error', 'image_content_policy_violation', 'invalid_image_mode',
+  'image_file_too_large', 'unsupported_image_media_type', 'empty_image_file', 'failed_to_download_image',
+  'image_file_not_found',
+]);
+
+/** The status a client gets for a failed Responses answer: a rate limit is a 429, a bad request a 400, any other failure a 502. */
+function failedAnswerStatus(code: string | null): number {
+  if (code === 'rate_limit_exceeded') return 429;
+  return code !== null && REQUEST_FAILURE_CODES.has(code) ? 400 : FAILED_ANSWER_STATUS;
+}
+
+/** The longest message a client gets from an error body that is not JSON (a proxy's HTML page): the rest is cut. */
+const MAX_PLAIN_ERROR_CHARS = 1_000;
 
 const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalizer>> = {
   'anthropic-messages': normalizeAnthropicMessagesResponseBody,
@@ -70,10 +91,12 @@ export function transformResponse(
 
   // A Responses answer that failed or was cancelled is no answer, whatever its status: the client gets the
   // failure as an error, as the stream's `response.failed` gives it one.
-  const failure = options.from === 'openai-responses' ? responsesFailure(parsed) : null;
+  const failure = options.from === 'openai-responses' ? responsesFailure(parsed)
+    : options.from === 'openai-chat-completions' ? chatAnswerFailure(parsed)
+      : null;
   if (failure) {
     return transformErrorResponse(
-      { ...response, statusCode: FAILED_ANSWER_STATUS },
+      { ...response, statusCode: failedAnswerStatus(failure.code) },
       { error: { message: failure.message, type: failure.code ?? 'api_error', code: failure.code } },
       options,
     );
@@ -92,7 +115,7 @@ export function transformResponse(
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = withNamespacedCalls(
     options.includeReasoning === true ? normalized : withoutReasoning,
-    options.to === 'openai-responses' ? options.namespacedTools : undefined,
+    options.namespacedTools,
   );
   const body = render(canonical);
 
@@ -159,6 +182,14 @@ function withoutLeadingThinkMarkup(response: CanonicalLlmResponse, requestedMode
   };
 }
 
+/** Why a Chat answer failed, when it ended with the `error` finish reason (see CHAT_FAILED_FINISH_REASON); null otherwise. */
+function chatAnswerFailure(body: Record<string, unknown>): { message: string; code: string | null } | null {
+  const choice = Array.isArray(body.choices) ? body.choices[0] as Record<string, unknown> | undefined : undefined;
+  if (!choice || choice.finish_reason !== CHAT_FAILED_FINISH_REASON) return null;
+  const reported = body.error && typeof body.error === 'object' ? answerFailure(body) : null;
+  return reported ?? { message: CHAT_FAILED_FINISH_MESSAGE, code: null };
+}
+
 /** The answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `finishReasonWithCutToolCall`). */
 function withCutToolCall(response: CanonicalLlmResponse, maxOutputTokens: number | null | undefined): CanonicalLlmResponse {
   const calls = response.output.filter((item) => item.type === 'function_call');
@@ -167,14 +198,14 @@ function withCutToolCall(response: CanonicalLlmResponse, maxOutputTokens: number
   return { ...response, stopReason, ...(response.endTurn !== undefined ? { endTurn: responsesEndTurn(calls.length, stopReason) } : {}) };
 }
 
-/** A call to a flattened namespace function as the client defined it: the tool's own name and its namespace. */
+/** A call to a function the seller saw under another name as the client defined it: its own name, and its namespace if any. */
 function withNamespacedCalls(response: CanonicalLlmResponse, namespacedTools: NamespacedToolNames | undefined): CanonicalLlmResponse {
   if (!namespacedTools || Object.keys(namespacedTools).length === 0) return response;
   return {
     ...response,
     output: response.output.map((item) => {
       const origin = item.type === 'function_call' ? namespacedToolFor(namespacedTools, item.name) : undefined;
-      return origin ? { ...item, name: origin.name, namespace: origin.namespace } : item;
+      return origin ? { ...item, name: origin.name, ...(origin.namespace !== undefined ? { namespace: origin.namespace } : {}) } : item;
     }),
   };
 }
@@ -221,7 +252,8 @@ function anthropicErrorType(statusCode: number): string {
 /** An error body that is not JSON, read as its message. */
 function plainTextError(body: Uint8Array): Record<string, unknown> {
   const text = new TextDecoder().decode(body).trim();
-  return text.length > 0 ? { error: { message: text } } : {};
+  if (text.length === 0) return {};
+  return { error: { message: text.length > MAX_PLAIN_ERROR_CHARS ? `${text.slice(0, MAX_PLAIN_ERROR_CHARS)}…` : text } };
 }
 
 /**
@@ -306,6 +338,7 @@ function buildOpenAIChatStream(body: Record<string, unknown>): Uint8Array {
     pushChunk({ reasoning_content: message.reasoning_content });
   }
   if (typeof message.content === 'string' && message.content.length > 0) pushChunk({ content: message.content });
+  if (typeof message.refusal === 'string' && message.refusal.length > 0) pushChunk({ refusal: message.refusal });
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   for (const [index, call] of toolCalls.entries()) pushChunk({ tool_calls: [{ index, ...asRecord(call) }] });
 
@@ -340,6 +373,15 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
         item: { ...outputItem, status: 'in_progress', content: [] },
       });
       for (const [contentIndex, part] of content.entries()) {
+        if (part.type === 'refusal') {
+          const refusal = typeof part.refusal === 'string' ? part.refusal : '';
+          const at = { output_index: outputIndex, item_id: outputItem.id, content_index: contentIndex };
+          pushEvent('response.content_part.added', { ...at, part: { type: 'refusal', refusal: '' } });
+          pushEvent('response.refusal.delta', { ...at, delta: refusal });
+          pushEvent('response.refusal.done', { ...at, refusal });
+          pushEvent('response.content_part.done', { ...at, part });
+          continue;
+        }
         pushEvent('response.content_part.added', {
           output_index: outputIndex,
           item_id: outputItem.id,
@@ -443,10 +485,20 @@ function normalizeOpenAIError(parsed: Record<string, unknown>): Record<string, u
   };
 }
 
+/**
+ * The seller's headers for a body this adapter wrote: without the ones that described the seller's body (its
+ * type, length and encoding, in any letter case), so none contradicts the new body, with `replacements` set.
+ */
+function rewrittenBodyHeaders(headers: Record<string, string>, replacements: Record<string, string>): Record<string, string> {
+  const stale = new Set(['content-length', 'content-encoding', ...Object.keys(replacements)]);
+  const kept = Object.fromEntries(Object.entries(headers).filter(([name]) => !stale.has(name.toLowerCase())));
+  return { ...kept, ...replacements };
+}
+
 function jsonHeaders(headers: Record<string, string>): Record<string, string> {
-  return { ...headers, 'content-type': 'application/json' };
+  return rewrittenBodyHeaders(headers, { 'content-type': 'application/json' });
 }
 
 function streamHeaders(headers: Record<string, string>): Record<string, string> {
-  return { ...headers, 'content-type': 'text/event-stream', 'cache-control': 'no-cache' };
+  return rewrittenBodyHeaders(headers, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
 }

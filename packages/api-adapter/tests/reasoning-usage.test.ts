@@ -21,12 +21,31 @@ function sellerUsage(protocol: ServiceApiProtocol, reasoning: number | undefined
   return { input_tokens: 10, output_tokens: 300, total_tokens: 310, ...(reasoning !== undefined ? { output_tokens_details: { reasoning_tokens: reasoning } } : {}) };
 }
 
-/** The usage a client of `protocol` must read for that same answer. */
+/**
+ * The usage a client of `protocol` must read for that same answer. A Responses usage always has both breakdowns,
+ * its reasoning count 0 when the seller itemised none.
+ */
 function clientUsage(protocol: ServiceApiProtocol, reasoning: number | undefined): Record<string, unknown> {
   if (protocol === MESSAGES) {
     return { input_tokens: 10, output_tokens: 300, ...(reasoning !== undefined ? { output_tokens_details: { thinking_tokens: reasoning } } : {}) };
   }
+  if (protocol === RESPONSES) {
+    return {
+      input_tokens: 10, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+      output_tokens: 300, output_tokens_details: { reasoning_tokens: reasoning ?? 0 }, total_tokens: 310,
+    };
+  }
   return sellerUsage(protocol, reasoning);
+}
+
+/** A client's usage invents no reasoning count: a Responses client, whose usage always itemises one, reads 0. */
+function expectNoInventedCount(to: ServiceApiProtocol, usage: Record<string, unknown>): void {
+  expect(usage).not.toHaveProperty('completion_tokens_details');
+  if (to === RESPONSES) {
+    expect(usage.output_tokens_details).toEqual({ reasoning_tokens: 0 });
+  } else {
+    expect(usage).not.toHaveProperty('output_tokens_details');
+  }
 }
 
 function sellerJson(protocol: ServiceApiProtocol, reasoning: number | undefined): Record<string, unknown> {
@@ -127,9 +146,7 @@ describe('reasoning token count at the end of a translated stream', () => {
   });
 
   it.each(PAIRS)('invents no count when a $from seller itemises none for a $to client', ({ from, to }) => {
-    const usage = translatedStreamUsage(from, to, undefined) as Record<string, unknown>;
-    expect(usage).not.toHaveProperty('completion_tokens_details');
-    expect(usage).not.toHaveProperty('output_tokens_details');
+    expectNoInventedCount(to, translatedStreamUsage(from, to, undefined) as Record<string, unknown>);
   });
 });
 
@@ -141,9 +158,7 @@ describe('reasoning token count in a stream built from a JSON answer', () => {
   });
 
   it.each(PAIRS)('invents no count when a $from seller itemises none for a $to client', ({ from, to }) => {
-    const usage = builtStreamUsage(from, to, undefined) as Record<string, unknown>;
-    expect(usage).not.toHaveProperty('completion_tokens_details');
-    expect(usage).not.toHaveProperty('output_tokens_details');
+    expectNoInventedCount(to, builtStreamUsage(from, to, undefined) as Record<string, unknown>);
   });
 });
 
@@ -183,7 +198,7 @@ describe('reasoning token count read from a stream', () => {
     const sse = chatChunk([{ index: 0, delta: { role: 'assistant', content: 'Done.' }, finish_reason: null }])
       + chatChunk([{ index: 0, delta: {}, finish_reason: 'stop' }]) + chatChunk([], { usage }) + 'data: [DONE]\n\n';
     expect(streamedUsage(CHAT, MESSAGES, sse)).toEqual({ input_tokens: 200, cache_read_input_tokens: 800, output_tokens: 300, output_tokens_details: { thinking_tokens: 250 } });
-    expect(streamedUsage(CHAT, RESPONSES, sse)).toEqual({ input_tokens: 1000, output_tokens: 300, total_tokens: 1300, input_tokens_details: { cached_tokens: 800 }, output_tokens_details: { reasoning_tokens: 250 } });
+    expect(streamedUsage(CHAT, RESPONSES, sse)).toEqual({ input_tokens: 1000, output_tokens: 300, total_tokens: 1300, input_tokens_details: { cached_tokens: 800, cache_write_tokens: 0 }, output_tokens_details: { reasoning_tokens: 250 } });
   });
 
   it('reaches a Messages client whose seller reported no input', () => {
@@ -241,7 +256,10 @@ describe('a reasoning token count and the output total it belongs to', () => {
     const last = { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 };
     const sse = chatChunk([{ index: 0, delta: { role: 'assistant', content: 'Done.' }, finish_reason: null }], { usage: first })
       + chatChunk([{ index: 0, delta: {}, finish_reason: 'stop' }]) + chatChunk([], { usage: last }) + 'data: [DONE]\n\n';
-    expect(streamedUsage(CHAT, RESPONSES, sse)).toEqual({ input_tokens: 10, output_tokens: 4, total_tokens: 14 });
+    expect(streamedUsage(CHAT, RESPONSES, sse)).toEqual({
+      input_tokens: 10, input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+      output_tokens: 4, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 14,
+    });
   });
 });
 

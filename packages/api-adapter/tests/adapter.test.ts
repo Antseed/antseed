@@ -1244,7 +1244,8 @@ describe('createStreamingAdapter anthropic to chat', () => {
       input_tokens: 9100,
       output_tokens: 50,
       total_tokens: 9150,
-      input_tokens_details: { cached_tokens: 9000 },
+      input_tokens_details: { cached_tokens: 9000, cache_write_tokens: 0 },
+      output_tokens_details: { reasoning_tokens: 0 },
     });
   });
 

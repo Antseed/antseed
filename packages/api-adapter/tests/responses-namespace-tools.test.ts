@@ -49,8 +49,10 @@ describe('Responses tools sent to a chat seller', () => {
     ]);
     expect(chat.tools.find((tool: Json) => tool.function.name === 'spawn_agent')).toEqual({
       type: 'function',
-      function: { name: 'spawn_agent', description: 'Does spawn_agent.', parameters: { type: 'object', properties: {} } },
+      // The namespace's description has no field of its own in Chat: it comes first in each of its functions'.
+      function: { name: 'spawn_agent', description: 'Tools for spawning and managing sub-agents.\n\nDoes spawn_agent.', parameters: { type: 'object', properties: {} } },
     });
+    expect(chat.tools.find((tool: Json) => tool.function.name === 'exec_command').function.description).toBe('Does exec_command.');
     expect(chat.tool_choice).toBe('auto');
   });
 
@@ -386,5 +388,17 @@ describe('parallel_tool_calls and a Messages seller or client', () => {
     const chat = JSON.parse(decoder.decode(result.request.body)) as Json;
     expect(chat.parallel_tool_calls).toBe(false);
     expect(chat.tool_choice).toBe('auto');
+  });
+});
+
+describe('a namespace\'s description', () => {
+  it('reaches a chat seller in each of its functions\' descriptions', () => {
+    const { chat } = translate(request([
+      { type: 'namespace', name: 'files', description: 'Work on the user\'s files.', tools: [fn('read'), { type: 'function', name: 'list', parameters: { type: 'object', properties: {} } }] },
+    ]));
+    expect(chat.tools.map((tool: Json) => tool.function.description)).toEqual([
+      'Work on the user\'s files.\n\nDoes read.',
+      'Work on the user\'s files.',
+    ]);
   });
 });

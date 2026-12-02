@@ -1,4 +1,5 @@
-import { namespacedToolFor, type NamespacedToolNames } from './canonical.js';
+import { anthropicUsage, namespacedToolFor, openAIChatUsage, openAIResponsesUsage, type NamespacedToolNames } from './canonical.js';
+import { createJsonObjectPrefixReader } from './json-prefix.js';
 import { createLeadingThinkMarkupFilter, type LeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
@@ -56,6 +57,8 @@ type CanonicalStreamEvent =
   // The source opened a text item, which may stay empty.
   | { type: 'text_start' }
   | { type: 'text_delta'; delta: string }
+  // The model declined to answer: OpenAI's refusal (a Chat delta's `refusal`, a Responses `response.refusal.delta`).
+  | { type: 'refusal_delta'; delta: string }
   | { type: 'reasoning_delta'; delta: string }
   | { type: 'tool_call_start'; index: number; id: string; name: string }
   | { type: 'tool_call_delta'; index: number; argumentsDelta: string }
@@ -188,7 +191,7 @@ function withoutLeadingThinkMarkup(events: CanonicalStreamEvent[], filter: Leadi
     }
     // Held text goes out before a tool call, where the seller sent it: after the call, a Messages client would
     // get a second block at index 0 and a Responses client the items out of order.
-    if (event.type === 'tool_call_start') pushPieces(filter.release());
+    if (event.type === 'tool_call_start' || event.type === 'refusal_delta') pushPieces(filter.release());
     if (event.type === 'response_done') pushPieces(filter.end(responsesEndTurn(event.toolCalls.length, event.finishReason)));
     // A stream that failed was cut off: what is held goes out before the failure, an open block as reasoning.
     if (event.type === 'response_error') pushPieces(filter.end(false));
@@ -226,6 +229,10 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
     onReasoning(delta) {
       emitStart(parser.getId(), parser.getModel());
       emitted.push({ type: 'reasoning_delta', delta });
+    },
+    onRefusal(delta) {
+      emitStart(parser.getId(), parser.getModel());
+      emitted.push({ type: 'refusal_delta', delta });
     },
     onToolCallStart(index, id, name) {
       emitStart(parser.getId(), parser.getModel());
@@ -485,6 +492,9 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   // its deltas sent: only the rest goes out.
   const sentParts = new Map<string, string>();
   let sentText = '';
+  // The same for the refusal parts, which are no text: sent as refusal deltas.
+  const sentRefusals = new Map<string, string>();
+  let sentRefusal = '';
   // The answer's messages. An event names its message by item_id, by output_index, by both or by neither, and
   // a message is found by either name: a seller whose closing events name another index than its deltas still
   // closes the message they wrote. An event that names no known message belongs to the one the deltas write to,
@@ -564,6 +574,19 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     emitted.push({ type: 'text_delta', delta });
   };
 
+  const emitRefusal = (emitted: CanonicalStreamEvent[], key: string, delta: string): void => {
+    sentRefusals.set(key, (sentRefusals.get(key) ?? '') + delta);
+    sentRefusal += delta;
+    emitted.push({ type: 'refusal_delta', delta });
+  };
+
+  /** A refusal part's whole text, from the event that closes it or its item. */
+  const reconcileRefusal = (emitted: CanonicalStreamEvent[], key: string, whole: unknown): void => {
+    if (typeof whole !== 'string') return;
+    const rest = restOf(whole, sentRefusals.get(key) ?? '');
+    if (rest.length > 0) emitRefusal(emitted, key, rest);
+  };
+
   /** The rest of `whole`, beyond what was sent, when what was sent is its start; nothing when they differ. */
   const restOf = (whole: string, sent: string): string => (whole.startsWith(sent) ? whole.slice(sent.length) : '');
 
@@ -579,6 +602,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     for (const [contentIndex, part] of content.entries()) {
       const value = objectValue(part);
       if (value.type === 'output_text') reconcilePart(emitted, partKey(message, contentIndex), value.text);
+      if (value.type === 'refusal') reconcileRefusal(emitted, partKey(message, contentIndex), value.refusal);
     }
   };
 
@@ -625,16 +649,20 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   const reconcileAnswer = (emitted: CanonicalStreamEvent[], output: unknown): void => {
     const items = Array.isArray(output) ? output : [];
     const texts: string[] = [];
+    const refusals: string[] = [];
     for (const rawItem of items) {
       const item = objectValue(rawItem);
       if (item.type !== 'message' || !Array.isArray(item.content)) continue;
       for (const part of item.content) {
         const value = objectValue(part);
         if (value.type === 'output_text' && typeof value.text === 'string') texts.push(value.text);
+        if (value.type === 'refusal' && typeof value.refusal === 'string') refusals.push(value.refusal);
       }
     }
     const rest = restOf(texts.join(''), sentText);
     if (rest.length > 0) emitText(emitted, partKey(messageFor(undefined, undefined), 0), rest);
+    const refusalRest = restOf(refusals.join(''), sentRefusal);
+    if (refusalRest.length > 0) emitRefusal(emitted, `${partKey(messageFor(undefined, undefined), 0)}:refusal`, refusalRest);
     for (const [outputIndex, rawItem] of items.entries()) {
       const item = objectValue(rawItem);
       if (item.type === 'function_call') reconcileCall(emitted, outputIndex, item);
@@ -678,6 +706,19 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         if (type === 'response.output_text.done') {
           emitStart(emitted);
           reconcilePart(emitted, partKey(messageFor(data.item_id, data.output_index), data.content_index), data.text);
+          continue;
+        }
+
+        if (type === 'response.refusal.delta') {
+          emitStart(emitted);
+          currentMessage = messageFor(data.item_id, data.output_index);
+          if (typeof data.delta === 'string') emitRefusal(emitted, partKey(currentMessage, data.content_index), data.delta);
+          continue;
+        }
+
+        if (type === 'response.refusal.done') {
+          emitStart(emitted);
+          reconcileRefusal(emitted, partKey(messageFor(data.item_id, data.output_index), data.content_index), data.refusal);
           continue;
         }
 
@@ -812,6 +853,11 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
           continue;
         }
 
+        if (event.type === 'refusal_delta') {
+          chunks.push(renderChunk({ refusal: event.delta }));
+          continue;
+        }
+
         if (event.type === 'tool_call_start') {
           chunks.push(renderChunk({
             tool_calls: [{
@@ -857,7 +903,15 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
   };
 }
 
+/** A Messages `stop_reason`: an answer whose model refused, and that ended its turn, ended with a `refusal`. */
+function anthropicStopReason(finishReason: string | null, hasToolCalls: boolean, refused: boolean): string {
+  const stopReason = mapFinishReasonToAnthropicStopReason(finishReason, hasToolCalls);
+  return refused && stopReason === 'end_turn' ? 'refusal' : stopReason;
+}
+
 function createAnthropicStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
+  // The model refused (see `refusal_delta`).
+  let refused = false;
   let messageStarted = false;
   let messageStopped = false;
   // Each block takes the next index when it first appears, whatever the order: thinking, text, each
@@ -876,6 +930,8 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   // arguments are a whole JSON object, then streams. Calls that arrive one
   // after another stream as they come.
   let openToolArguments = '';
+  // Reads the open call's arguments as they come (see forwardToolArguments).
+  let openToolReader = createJsonObjectPrefixReader();
   const heldTools = new Map<number, { start: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>; deltas: string[] }>();
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
@@ -958,6 +1014,19 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     });
   };
 
+  /**
+   * Streams the open call's arguments while they can still be one JSON object: the Messages SDKs parse every
+   * prefix of a tool's input, and throw on one that is not an object's. What can't continue it (a value that
+   * is no object, text after the whole object, a broken token) is dropped from there on, so the client's input
+   * is the object sent so far, an empty one when nothing could be.
+   */
+  const forwardToolArguments = (emitted: Array<{ event?: string; data: unknown | string }>, index: number, delta: string): void => {
+    const valid = delta.slice(0, openToolReader.feed(delta));
+    if (valid.length === 0) return;
+    emitToolDelta(emitted, index, valid);
+    openToolArguments += valid;
+  };
+
   const openTool = (emitted: Array<{ event?: string; data: unknown | string }>, event: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>): void => {
     const blockIndex = nextBlockIndex++;
     toolBlockIndexes.set(event.index, blockIndex);
@@ -969,13 +1038,15 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
         content_block: {
           type: 'tool_use',
           id: event.id || `toolu_${event.index + 1}`,
-          name: event.name || 'tool',
+          // A tool the seller saw under a shorter name goes back under the client's own.
+          name: namespacedToolFor(options.namespacedTools, event.name)?.name ?? (event.name || 'tool'),
           input: {},
         },
       },
     });
     openToolIndex = event.index;
     openToolArguments = '';
+    openToolReader = createJsonObjectPrefixReader();
   };
 
   /** Streams held calls in order while the open block is done (`all`: every one, at the end of the response). */
@@ -985,10 +1056,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
       heldTools.delete(index);
       closeOpenTool(emitted);
       openTool(emitted, held.start);
-      for (const delta of held.deltas) {
-        emitToolDelta(emitted, index, delta);
-        openToolArguments += delta;
-      }
+      for (const delta of held.deltas) forwardToolArguments(emitted, index, delta);
     }
   };
 
@@ -1023,7 +1091,9 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
           continue;
         }
 
-        if (event.type === 'text_delta') {
+        // Messages has no refusal block: a refusal is the answer's text, and its stop reason says it refused.
+        if (event.type === 'text_delta' || event.type === 'refusal_delta') {
+          if (event.type === 'refusal_delta') refused = true;
           startMessage(emitted, null);
           closeThinking(emitted);
           releaseHeldTools(emitted, true);
@@ -1066,8 +1136,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
           // Only the open block takes arguments: a block that has stopped takes no delta, so what a seller sends
           // a call after its block closed (whitespace after its whole object) is dropped.
           if (event.index !== openToolIndex) continue;
-          emitToolDelta(emitted, event.index, event.argumentsDelta);
-          openToolArguments += event.argumentsDelta;
+          forwardToolArguments(emitted, event.index, event.argumentsDelta);
           releaseHeldTools(emitted, false);
           continue;
         }
@@ -1084,14 +1153,14 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
               type: 'message_delta',
               // Messages leaves stop_reason null only in message_start: an answer that ended without saying why
               // (a Chat stream's [DONE] with no finish_reason) stopped on its own, or to call its tools.
-              delta: { stop_reason: mapFinishReasonToAnthropicStopReason(event.finishReason, event.toolCalls.length > 0), stop_sequence: null },
+              delta: { stop_reason: anthropicStopReason(event.finishReason, event.toolCalls.length > 0, refused), stop_sequence: null },
               // Cumulative usage, as Anthropic's message_delta allows. Input
               // counts are left out when the upstream reported none, so a
               // client keeps the message_start value instead of a made-up zero.
               // When they are reported, cache reads are written even at 0, so
               // a cache count message_start showed can't outlive the final split.
               usage: reportsInput(event.usage)
-                ? { ...anthropicUsage(event.usage), cache_read_input_tokens: event.usage.cachedInputTokens }
+                ? { ...anthropicUsage(event.usage), cache_read_input_tokens: event.usage.cachedInputTokens, ...(event.usage.cacheWriteTokens !== undefined ? { cache_creation_input_tokens: event.usage.cacheWriteTokens } : {}) }
                 : { output_tokens: event.usage.outputTokens, ...reasoningUsageFields(event.usage, 'anthropic-messages') },
             },
           });
@@ -1144,8 +1213,14 @@ const RESPONSES_ERROR_CODES = new Map([
 function createResponsesStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   let sequenceNumber = 0;
   let responseCreated = false;
+  // The answer's message: opened by its first text or refusal, each a content part in the order it first came.
+  let messageStarted = false;
   let outputStarted = false;
   let textBuffer = '';
+  let textContentIndex = 0;
+  let refusalStarted = false;
+  let refusalBuffer = '';
+  let refusalContentIndex = 0;
   // Reasoning the model writes before its answer: the first output item, streamed as it comes
   // (a long think would otherwise leave the client's stream silent) and closed when the answer starts.
   let reasoning: 'none' | 'open' | 'closed' = 'none';
@@ -1198,16 +1273,24 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   // The finished message and tool calls, in output_index order. An answer cut at a limit was cut in the item it
   // wrote last, or in a tool call whose arguments stop mid-value: those are incomplete, the others whole.
   type ItemStatus = 'completed' | 'incomplete';
+  type MessagePart = { type: 'output_text'; text: string; annotations: unknown[] } | { type: 'refusal'; refusal: string };
+  /** The message's parts, in content_index order. */
+  const messageParts = (): MessagePart[] => {
+    const parts: Array<{ index: number; part: MessagePart }> = [];
+    if (outputStarted) parts.push({ index: textContentIndex, part: { type: 'output_text', text: textBuffer, annotations: [] } });
+    if (refusalStarted) parts.push({ index: refusalContentIndex, part: { type: 'refusal', refusal: refusalBuffer } });
+    return parts.sort((a, b) => a.index - b.index).map(({ part }) => part);
+  };
   type AnswerItem =
-    | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
+    | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: MessagePart[]; phase?: 'commentary' }
     | { type: 'function_call'; id: string; call_id: string; name: string; namespace?: string; arguments: string; status: ItemStatus };
   const answerItems = (terminal: { status: ItemStatus }): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
-    if (outputStarted) {
+    if (messageStarted) {
       items.push({
         index: getMessageOutputIndex(),
-        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(terminal, lastWritten === 'text'), content: [{ type: 'output_text', text: textBuffer, annotations: [] }], ...phase },
+        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(terminal, lastWritten === 'text'), content: messageParts(), ...phase },
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
@@ -1247,26 +1330,46 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     });
   };
 
-  const ensureTextOutputStarted = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
+  const ensureMessageStarted = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
     ensureResponseCreated(emitted, null);
-    if (outputStarted) return;
-    outputStarted = true;
-    const msgId = getMessageId();
+    if (messageStarted) return;
+    messageStarted = true;
     pushEvent(emitted, 'response.output_item.added', {
       output_index: getMessageOutputIndex(),
       item: {
         type: 'message',
-        id: msgId,
+        id: getMessageId(),
         role: 'assistant',
         status: 'in_progress',
         content: [],
       },
     });
+  };
+  const nextContentIndex = (): number => (outputStarted ? 1 : 0) + (refusalStarted ? 1 : 0);
+
+  const ensureTextOutputStarted = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
+    ensureMessageStarted(emitted);
+    if (outputStarted) return;
+    textContentIndex = nextContentIndex();
+    outputStarted = true;
     pushEvent(emitted, 'response.content_part.added', {
       output_index: getMessageOutputIndex(),
-      item_id: msgId,
-      content_index: 0,
+      item_id: getMessageId(),
+      content_index: textContentIndex,
       part: { type: 'output_text', text: '', annotations: [] },
+    });
+  };
+
+  const ensureRefusalStarted = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
+    ensureMessageStarted(emitted);
+    if (refusalStarted) return;
+    refusalContentIndex = nextContentIndex();
+    refusalStarted = true;
+    pushEvent(emitted, 'response.content_part.added', {
+      output_index: getMessageOutputIndex(),
+      item_id: getMessageId(),
+      content_index: refusalContentIndex,
+      part: { type: 'refusal', refusal: '' },
     });
   };
 
@@ -1293,9 +1396,23 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           pushEvent(emitted, 'response.output_text.delta', {
             output_index: getMessageOutputIndex(),
             item_id: getMessageId(),
-            content_index: 0,
+            content_index: textContentIndex,
             delta: event.delta,
             logprobs: [],
+          });
+          continue;
+        }
+
+        if (event.type === 'refusal_delta') {
+          closeReasoning(emitted);
+          ensureRefusalStarted(emitted);
+          refusalBuffer += event.delta;
+          if (event.delta.length > 0) lastWritten = 'text';
+          pushEvent(emitted, 'response.refusal.delta', {
+            output_index: getMessageOutputIndex(),
+            item_id: getMessageId(),
+            content_index: refusalContentIndex,
+            delta: event.delta,
           });
           continue;
         }
@@ -1305,7 +1422,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           ensureResponseCreated(emitted, null);
           // Only reasoning before the answer has a place before it in the client's history: once text or
           // a tool call has started, more reasoning is dropped.
-          if (reasoning === 'closed' || outputStarted || toolCalls.size > 0) continue;
+          if (reasoning === 'closed' || messageStarted || toolCalls.size > 0) continue;
           if (reasoning === 'none') {
             if (!hasReasoningText(event.delta)) continue;
             reasoning = 'open';
@@ -1331,7 +1448,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             id: event.id || `call_${event.index + 1}`,
             name: origin?.name ?? (event.name || 'tool'),
             arguments: '',
-            ...(origin ? { namespace: origin.namespace } : {}),
+            ...(origin?.namespace !== undefined ? { namespace: origin.namespace } : {}),
           };
           toolCalls.set(event.index, toolCall);
           lastWritten = event.index;
@@ -1382,19 +1499,15 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           closeReasoning(emitted);
           for (const { index, item } of finished) {
             if (item.type === 'message') {
-              pushEvent(emitted, 'response.output_text.done', {
-                output_index: index,
-                item_id: msgId,
-                content_index: 0,
-                text: textBuffer,
-                logprobs: [],
-              });
-              pushEvent(emitted, 'response.content_part.done', {
-                output_index: index,
-                item_id: msgId,
-                content_index: 0,
-                part: { type: 'output_text', text: textBuffer, annotations: [] },
-              });
+              for (const [contentIndex, part] of item.content.entries()) {
+                const at = { output_index: index, item_id: msgId, content_index: contentIndex };
+                if (part.type === 'refusal') {
+                  pushEvent(emitted, 'response.refusal.done', { ...at, refusal: part.refusal });
+                } else {
+                  pushEvent(emitted, 'response.output_text.done', { ...at, text: part.text, logprobs: [] });
+                }
+                pushEvent(emitted, 'response.content_part.done', { ...at, part });
+              }
               pushEvent(emitted, 'response.output_item.done', { output_index: index, item });
               continue;
             }
@@ -1525,40 +1638,8 @@ function mergeUsage(previous: ReportedUsage, next: ReportedUsage): ReportedUsage
     outputTokens: output.outputTokens,
     freshInputTokens: input.freshInputTokens,
     cachedInputTokens: input.cachedInputTokens,
+    ...(input.cacheWriteTokens !== undefined ? { cacheWriteTokens: input.cacheWriteTokens } : {}),
     ...(output.reasoningTokens !== undefined ? { reasoningTokens: output.reasoningTokens } : {}),
-  };
-}
-
-function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    prompt_tokens: usage.inputTokens,
-    completion_tokens: usage.outputTokens,
-    total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
-    ...reasoningUsageFields(usage, 'openai-chat-completions'),
-  };
-}
-
-function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    input_tokens: usage.inputTokens,
-    output_tokens: usage.outputTokens,
-    total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { input_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
-    ...reasoningUsageFields(usage, 'openai-responses'),
-  };
-}
-
-function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
-  return {
-    input_tokens: usage.freshInputTokens,
-    output_tokens: usage.outputTokens,
-    ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
-    ...reasoningUsageFields(usage, 'anthropic-messages'),
   };
 }
 

@@ -209,7 +209,8 @@ describe('a Messages client\'s tool blocks from a seller that interleaves parall
       chatChunk({}, 'tool_calls'),
     ]);
     const { blocks } = messagesAnswer(events);
-    expect(blocks.map((block) => [block.name, block.partial_json])).toEqual([['first', '12'], ['second', '{"b":2}']]);
+    // A scalar is no tool input, so none of it reaches the client: the first call's input is an empty object.
+    expect(blocks.map((block) => [block.name, block.partial_json ?? ''])).toEqual([['first', ''], ['second', '{"b":2}']]);
   });
 });
 

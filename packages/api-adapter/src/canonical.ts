@@ -21,6 +21,7 @@ import {
   type ReportedUsage,
 } from './utils.js';
 import { isAnthropicSupportedJsonSchema } from './anthropic-json-schema.js';
+import { isPdfFileUrl } from './data-url.js';
 import { requestsResponsesCachePrewarm } from './untranslatable.js';
 
 export interface CanonicalFunctionTool {
@@ -34,9 +35,13 @@ export interface CanonicalFunctionTool {
   origin?: NamespacedToolName;
 }
 
-/** A function inside a Responses `namespace` tool: Codex groups some tools so and expects calls back with both. */
+/**
+ * The client's own name for a function the seller sees under another: one inside a Responses `namespace` tool
+ * (Codex groups some tools so and expects calls back with both), or a Messages tool whose name is longer than
+ * an OpenAI function name may be (no `namespace`).
+ */
 export interface NamespacedToolName {
-  namespace: string;
+  namespace?: string;
   name: string;
 }
 
@@ -301,6 +306,8 @@ function assignToolsAndToolChoice(
 
 export type CanonicalOutputItem =
   | { type: 'text'; text: string; phase?: CanonicalResponseMessagePhase }
+  // The model declined to answer: OpenAI's `refusal` (a Chat message's field, a Responses content part).
+  | { type: 'refusal'; text: string }
   | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string; namespace?: string };
 
 export interface CanonicalLlmResponse {
@@ -706,7 +713,42 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   if (isPlainObject(body.metadata) && typeof body.metadata.user_id === 'string') request.user = body.metadata.user_id;
   if (request.user === undefined && typeof body.user === 'string') request.user = body.user;
   if (request.user !== undefined) request.promptCacheKey = request.user;
+  shortenLongToolNames(request);
   return request;
+}
+
+/**
+ * Gives each function whose name is longer than an OpenAI function name may be (a Messages tool name may have
+ * 128 characters, an OpenAI one 64) a short name of its own, everywhere the request names it: its tool, the
+ * calls in its history and its tool choice. The tool keeps the client's name as its `origin`, so a seller's
+ * call goes back under it.
+ */
+function shortenLongToolNames(request: CanonicalLlmRequest): void {
+  const long = new Set<string>();
+  for (const tool of request.tools ?? []) if (tool.name.length > MAX_FUNCTION_NAME_LENGTH) long.add(tool.name);
+  for (const item of request.input) if (item.type === 'function_call' && item.name.length > MAX_FUNCTION_NAME_LENGTH) long.add(item.name);
+  if (long.size === 0) return;
+  const taken = new Set([...(request.tools ?? []).map((tool) => tool.name), ...request.input.flatMap((item) => (item.type === 'function_call' ? [item.name] : []))]);
+  const short = new Map<string, string>();
+  for (const name of long) {
+    let candidate = shortToolName(name);
+    for (let n = 2; taken.has(candidate); n++) candidate = shortToolName(name, `_${n}`);
+    taken.add(candidate);
+    short.set(name, candidate);
+  }
+  request.tools = request.tools?.map((tool) => (short.has(tool.name) ? { ...tool, name: short.get(tool.name)!, origin: { name: tool.name } } : tool));
+  request.input = request.input.map((item) => (item.type === 'function_call' && short.has(item.name) ? { ...item, name: short.get(item.name)! } : item));
+  if (request.toolChoice && typeof request.toolChoice === 'object' && short.has(request.toolChoice.name)) {
+    request.toolChoice = { ...request.toolChoice, name: short.get(request.toolChoice.name)! };
+  }
+}
+
+/** A long function name cut to fit, with a hash of the whole name so two that share their start stay apart. */
+function shortToolName(name: string, suffix = ''): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < name.length; i++) hash = Math.imul(hash ^ name.charCodeAt(i), 0x01000193) >>> 0;
+  const tail = `_${hash.toString(16).padStart(8, '0')}${suffix}`;
+  return name.slice(0, MAX_FUNCTION_NAME_LENGTH - tail.length) + tail;
 }
 
 export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): CanonicalLlmRequest {
@@ -914,13 +956,17 @@ export function normalizeOpenAIChatResponseBody(
     ? firstChoice.message as Record<string, unknown>
     : {};
 
-  const text = toStringContent(message.content);
+  // A seller that sends the content as parts sends one answer in pieces: they join as they are, as a
+  // Responses message's parts do, with no separator the model never wrote.
+  const text = Array.isArray(message.content) ? textFromResponsesContent(message.content) : toStringContent(message.content);
   const reasoning = chatReasoningText(message);
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   const output: CanonicalOutputItem[] = [];
   if (text.length > 0) {
     output.push({ type: 'text', text, phase: toolCalls.length > 0 ? 'commentary' : undefined });
   }
+  const refusal = (typeof message.refusal === 'string' ? message.refusal : '') + refusalFromResponsesContent(message.content);
+  if (refusal.length > 0) output.push({ type: 'refusal', text: refusal });
   for (const [index, rawToolCall] of toolCalls.entries()) {
     if (!rawToolCall || typeof rawToolCall !== 'object') continue;
     const toolCall = rawToolCall as Record<string, unknown>;
@@ -964,6 +1010,8 @@ export function normalizeOpenAIResponsesResponseBody(
       const text = textFromResponsesContent(item.content);
       const phase = normalizeResponseMessagePhase(item.phase);
       if (text.length > 0) output.push({ type: 'text', text, ...(phase ? { phase } : {}) });
+      const refusal = refusalFromResponsesContent(item.content);
+      if (refusal.length > 0) output.push({ type: 'refusal', text: refusal });
       continue;
     }
     if (item.type === 'function_call') {
@@ -1038,6 +1086,10 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
     .filter((item): item is { type: 'text'; text: string } => item.type === 'text')
     .map((item) => item.text)
     .join('');
+  const refusal = response.output
+    .filter((item): item is Extract<CanonicalOutputItem, { type: 'refusal' }> => item.type === 'refusal')
+    .map((item) => item.text)
+    .join('');
   const toolCalls = response.output
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'function_call' }> => item.type === 'function_call')
     .map((item) => ({
@@ -1056,6 +1108,8 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
       message: {
         role: 'assistant',
         content: text.length > 0 ? text : null,
+        // Every Chat answer message has a refusal, null unless the model refused.
+        refusal: refusal.length > 0 ? refusal : null,
         ...(response.reasoning ? { reasoning_content: response.reasoning } : {}),
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
       },
@@ -1070,6 +1124,10 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
   const textItems = response.output
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'text' }> => item.type === 'text');
   const text = textItems.map((item) => item.text).join('');
+  const refusal = response.output
+    .filter((item): item is Extract<CanonicalOutputItem, { type: 'refusal' }> => item.type === 'refusal')
+    .map((item) => item.text)
+    .join('');
   const phase = textItems.find((item) => item.phase)?.phase;
   // A reply cut at its output limit, or by a content filter, is incomplete, as a Responses seller reports it.
   const terminal = responsesTerminalStatus(response.stopReason);
@@ -1080,13 +1138,16 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     output.push(openAIResponsesReasoningItem(response.id, response.reasoning, response.reasoningModel ?? response.model));
   }
 
-  if (text.length > 0) {
+  if (text.length > 0 || refusal.length > 0) {
     output.push({
       type: 'message',
       id: openAIResponsesMessageId(response.id),
       role: 'assistant',
-      status: openAIResponsesItemStatus(terminal, last?.type === 'text'),
-      content: [{ type: 'output_text', text, annotations: [] }],
+      status: openAIResponsesItemStatus(terminal, last?.type === 'text' || last?.type === 'refusal'),
+      content: [
+        ...(text.length > 0 ? [{ type: 'output_text', text, annotations: [] }] : []),
+        ...(refusal.length > 0 ? [{ type: 'refusal', refusal }] : []),
+      ],
       ...(phase ? { phase } : {}),
     });
   }
@@ -1126,7 +1187,8 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
     content.push({ type: 'thinking', thinking: response.reasoning, signature });
   }
   for (const item of response.output) {
-    if (item.type === 'text') {
+    // Messages has no refusal block: the refusal is the answer's text, and its stop reason says it refused.
+    if (item.type === 'text' || item.type === 'refusal') {
       content.push({ type: 'text', text: item.text });
       continue;
     }
@@ -1145,41 +1207,48 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
     model: response.model,
     content,
     // Never null in a whole Messages answer: one that ended without saying why stopped on its own, or to call its tools.
-    stop_reason: mapFinishReasonToAnthropicStopReason(response.stopReason, content.some((block) => block.type === 'tool_use')),
+    stop_reason: anthropicStopReasonFor(response, content.some((block) => block.type === 'tool_use')),
     stop_sequence: null,
     usage: anthropicUsage(response.usage),
   };
 }
 
-function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
+/** A Chat Completions usage object; the cache split is itemised when the answer read or wrote the cache. */
+export function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
+  const cacheWrites = usage.cacheWriteTokens ?? 0;
   return {
     prompt_tokens: usage.inputTokens,
     completion_tokens: usage.outputTokens,
     total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
+    ...(usage.cachedInputTokens > 0 || cacheWrites > 0
+      ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens, ...(cacheWrites > 0 ? { cache_write_tokens: cacheWrites } : {}) } }
       : {}),
     ...reasoningUsageFields(usage, 'openai-chat-completions'),
   };
 }
 
-function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
+/**
+ * A Responses usage object. Both of its breakdowns are always there, as a Response's usage has them: the cache
+ * reads and writes among the input, and the reasoning among the output, 0 when the seller reported none.
+ */
+export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
   return {
     input_tokens: usage.inputTokens,
+    input_tokens_details: { cached_tokens: usage.cachedInputTokens, cache_write_tokens: usage.cacheWriteTokens ?? 0 },
     output_tokens: usage.outputTokens,
+    output_tokens_details: { reasoning_tokens: usage.reasoningTokens ?? 0 },
     total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { input_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
-    ...reasoningUsageFields(usage, 'openai-responses'),
   };
 }
 
-function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
+/** A Messages usage object: its `input_tokens` are the input that neither read nor wrote the cache. */
+export function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
+  const cacheWrites = usage.cacheWriteTokens ?? 0;
   return {
-    input_tokens: usage.freshInputTokens,
+    input_tokens: Math.max(0, usage.freshInputTokens - cacheWrites),
     output_tokens: usage.outputTokens,
     ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
+    ...(cacheWrites > 0 ? { cache_creation_input_tokens: cacheWrites } : {}),
     ...reasoningUsageFields(usage, 'anthropic-messages'),
   };
 }
@@ -1412,9 +1481,12 @@ function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPa
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
     if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
     if (block.type === 'input_file') {
-      // Only an inline PDF: a file by id or URL, or of another type, has no counterpart in every target.
-      const data = typeof block.file_data === 'string' ? pdfDataFromDataUrl(block.file_data) : undefined;
-      return data !== undefined ? [canonicalPdf({ data }, block.filename)] : [];
+      // Only a PDF, inline or by URL: a file of another type has no counterpart in every target, and one by id
+      // is not translated at all (see untranslatable.ts).
+      const data = typeof block.file_data === 'string' ? pdfDataFromFileData(block.file_data) : undefined;
+      if (data !== undefined) return [canonicalPdf({ data }, block.filename)];
+      if (typeof block.file_url === 'string' && isPdfFileUrl(block.file_url, block.filename)) return [canonicalPdf({ url: block.file_url }, block.filename)];
+      return [];
     }
     return [];
   });
@@ -1434,6 +1506,19 @@ function pdfDataFromDataUrl(url: string): string | undefined {
   const match = /^data:application\/pdf(?:;[^;,]*)*;base64,/i.exec(url.slice(0, 256));
   const data = match ? url.slice(match[0].length) : '';
   return data.length > 0 ? data : undefined;
+}
+
+/** The first bytes of every PDF (`%PDF-`), as base64 begins them. */
+const PDF_BASE64_SIGNATURE = 'JVBERi0';
+
+/**
+ * The base64 data of a Responses `file_data` that holds a PDF: a `data:application/pdf;base64,` URL, or plain
+ * base64 whose bytes begin as every PDF does. Undefined for anything else.
+ */
+function pdfDataFromFileData(fileData: string): string | undefined {
+  const fromUrl = pdfDataFromDataUrl(fileData);
+  if (fromUrl !== undefined) return fromUrl;
+  return fileData.startsWith(PDF_BASE64_SIGNATURE) ? fileData : undefined;
 }
 
 function pdfDataUrl(data: string): string {
@@ -1523,8 +1608,23 @@ function textFromResponsesContent(value: unknown): string {
   if (!Array.isArray(value)) return '';
   return value
     .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
-    .map((part) => typeof part.text === 'string' ? part.text : '')
+    .map((part) => part.type !== 'refusal' && typeof part.text === 'string' ? part.text : '')
     .join('');
+}
+
+/** The refusal of one Responses output message: its `refusal` parts, joined as its text parts are. */
+function refusalFromResponsesContent(value: unknown): string {
+  if (!Array.isArray(value)) return '';
+  return value
+    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
+    .map((part) => part.type === 'refusal' && typeof part.refusal === 'string' ? part.refusal : '')
+    .join('');
+}
+
+/** A Messages answer's `stop_reason` when the model refused: a refusal that ended its turn is a `refusal`. */
+function anthropicStopReasonFor(response: CanonicalLlmResponse, hasToolCalls: boolean): string {
+  const stopReason = mapFinishReasonToAnthropicStopReason(response.stopReason, hasToolCalls);
+  return stopReason === 'end_turn' && response.output.some((item) => item.type === 'refusal') ? 'refusal' : stopReason;
 }
 
 /** True when any block in this value carries a `cache_control` marker. */
@@ -1707,6 +1807,11 @@ function normalizeResponsesTools(tools: unknown[], reserved: ReadonlySet<string>
       const inner = functionTool(raw as Record<string, unknown>);
       if (!inner) continue;
       const origin = { namespace: tool.name, name: inner.name };
+      // A Chat or Messages function stands alone, so each one carries what its namespace's description says of it.
+      const description = [tool.description, inner.description]
+        .filter((text): text is string => typeof text === 'string' && text.length > 0)
+        .join('\n\n');
+      if (description.length > 0) inner.description = description;
       const own = flatFunctionName(inner.name);
       let name = taken.has(own) ? prefixedToolName(tool.name, inner.name) : own;
       for (let n = 2; taken.has(name); n++) name = prefixedToolName(tool.name, inner.name, `_${n}`);

@@ -21,3 +21,13 @@ export function base64Bytes(text: string): Uint8Array | null {
   for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
   return bytes;
 }
+
+/** Whether a file sent by URL is a PDF, as its URL's path or its filename names it (`.pdf`). */
+export function isPdfFileUrl(url: string, filename: unknown): boolean {
+  if (typeof filename === 'string' && /\.pdf$/i.test(filename.trim())) return true;
+  try {
+    return /\.pdf$/i.test(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}

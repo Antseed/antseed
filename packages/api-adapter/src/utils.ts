@@ -158,6 +158,8 @@ export interface TokenUsage {
 export interface ReportedUsage extends TokenUsage {
   /** Reasoning tokens, a part of `outputTokens`. A reported 0 is kept; absent when the reply itemises none. */
   reasoningTokens?: number;
+  /** Input tokens written to the prompt cache, a part of `freshInputTokens`; absent when the reply reports none. */
+  cacheWriteTokens?: number;
 }
 
 /** Where each API itemises reasoning inside its usage object: `[details, count]`. */
@@ -186,11 +188,27 @@ export type ReasoningUsageProtocol = keyof typeof REASONING_TOKEN_FIELDS;
  */
 export function extractReportedUsage(parsed: Record<string, unknown>, protocol: ReasoningUsageProtocol): ReportedUsage {
   const [detailsField, countField] = REASONING_TOKEN_FIELDS[protocol];
-  const details = usageObjectOf(parsed)[detailsField];
+  const usageObject = usageObjectOf(parsed);
+  const details = usageObject[detailsField];
   const count = details && typeof details === 'object' ? (details as Record<string, unknown>)[countField] : undefined;
-  return typeof count === 'number' && Number.isFinite(count) && count >= 0
-    ? { ...extractUsage(parsed), reasoningTokens: Math.floor(count) }
-    : extractUsage(parsed);
+  const cacheWrites = cacheWriteTokensOf(usageObject, protocol);
+  return {
+    ...extractUsage(parsed),
+    ...(typeof count === 'number' && Number.isFinite(count) && count >= 0 ? { reasoningTokens: Math.floor(count) } : {}),
+    ...(cacheWrites !== undefined ? { cacheWriteTokens: cacheWrites } : {}),
+  };
+}
+
+/**
+ * The input tokens a reply wrote to the prompt cache, where `protocol` reports them: Messages'
+ * `cache_creation_input_tokens`, the OpenAI APIs' `cache_write_tokens` in their input details.
+ */
+function cacheWriteTokensOf(usage: Record<string, unknown>, protocol: ReasoningUsageProtocol): number | undefined {
+  const holder = protocol === 'anthropic-messages' ? usage
+    : usage[protocol === 'openai-responses' ? 'input_tokens_details' : 'prompt_tokens_details'];
+  if (!holder || typeof holder !== 'object') return undefined;
+  const value = (holder as Record<string, unknown>)[protocol === 'anthropic-messages' ? 'cache_creation_input_tokens' : 'cache_write_tokens'];
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
 }
 
 /** The reasoning token count as `protocol` itemises it in a usage object; nothing when the reply reported none. */
@@ -868,6 +886,15 @@ export function responsesFailure(response: Record<string, unknown>, status: unkn
   return !explained && status === 'cancelled' ? { ...failure, message: 'The response was cancelled' } : failure;
 }
 
+/**
+ * The finish reason some OpenAI-compatible servers give an answer whose generation failed. It is none of Chat
+ * Completions' reasons: the answer did not finish, so a client gets it as a failure, never as a finished answer.
+ */
+export const CHAT_FAILED_FINISH_REASON = 'error';
+
+/** What a client is told when a Chat seller ended its answer with the `error` finish reason and no error of its own. */
+export const CHAT_FAILED_FINISH_MESSAGE = 'The upstream reported that generating the response failed';
+
 /** What a client is told when a seller's stream stopped before its answer ended. */
 export const STREAM_CUT_OFF_MESSAGE = 'The upstream ended the stream before the response finished';
 
@@ -1006,6 +1033,8 @@ export interface ChatStreamCallbacks {
   onChoice?(): void;
   onText(delta: string): void;
   onReasoning?(delta: string): void;
+  /** The model declined to answer: a delta's `refusal`. */
+  onRefusal?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
   /** The stream ended after saying so, with a `finish_reason` or `[DONE]`. */
@@ -1031,6 +1060,8 @@ export function createChatStreamParser(
   let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
   let sawDoneMarker = false;
+  // The answer failed (see CHAT_FAILED_FINISH_REASON): it never finishes.
+  let failed = false;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
   // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
   // send parallel calls under one index (or none) and tell them apart only by
@@ -1108,6 +1139,13 @@ export function createChatStreamParser(
         const delta = firstChoice?.delta && typeof firstChoice.delta === 'object'
           ? firstChoice.delta as Record<string, unknown> : null;
 
+        if (firstChoice?.finish_reason === CHAT_FAILED_FINISH_REASON && finishReason === null) {
+          // Nothing after a failure is part of the answer, as nothing after [DONE] is.
+          callbacks.onError({ error: { message: CHAT_FAILED_FINISH_MESSAGE, type: 'server_error' } });
+          sawDoneMarker = true;
+          failed = true;
+          continue;
+        }
         if (typeof firstChoice?.finish_reason === 'string' && firstChoice.finish_reason.length > 0) {
           finishReason = firstChoice.finish_reason;
         }
@@ -1118,11 +1156,13 @@ export function createChatStreamParser(
         }
 
         const textDelta = typeof delta?.content === 'string' ? delta.content : '';
+        const refusalDelta = typeof delta?.refusal === 'string' ? delta.refusal : '';
         const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
-        if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
+        if (textDelta.length > 0 || refusalDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
           callbacks.onText(textDelta);
         }
+        if (refusalDelta.length > 0) callbacks.onRefusal?.(refusalDelta);
 
         for (const tcRaw of deltaToolCalls) {
           if (!tcRaw || typeof tcRaw !== 'object') continue;
@@ -1168,7 +1208,7 @@ export function createChatStreamParser(
 
       // Thoughts held back at the end go out even when the stream was cut: the client has the rest of them.
       if (done) flushHeldReasoning();
-      if (done && (finishReason !== null || sawDoneMarker)) {
+      if (done && !failed && (finishReason !== null || sawDoneMarker)) {
         const sorted = [...toolCalls.entries()]
           .sort((a, b) => a[0] - b[0])
           .map(([index, tc]) => ({ index, ...tc }));

@@ -637,13 +637,14 @@ test('a stream that stops after some text, with no end signal, is no answer', as
   assert.equal(next['seller_choice'], 'kept_previous')
 })
 
-test('a refusal the protocol adapter leaves out is no answer for the client that asked', async (t) => {
-  // An Anthropic client, an OpenAI chat seller: the adapter carries text, not a refusal delta.
+test('a refusal reaches the client that asked through the protocol adapter, so it is an answer', async (t) => {
+  // An Anthropic client, an OpenAI chat seller: the adapter carries the refusal as text that stops with refusal.
   const refusal = chatEvent({ refusal: 'I cannot help with that.' }) + chatEvent({}, 'stop') + 'data: [DONE]\n\n'
   const { streamedTurn, next, bAttempt } = await streamedTurnBetweenAnswers(t, refusal, { path: '/v1/messages' })
-  assert.equal(bAttempt['empty_answer'], true)
-  assert.equal(streamedTurn['seller_choice'], 'no_answer')
-  assert.equal(next['seller_choice'], 'kept_previous')
+  assert.equal(bAttempt['empty_answer'], false)
+  // As a whole streamed answer does (see 'a whole streamed answer is the one before the next turn').
+  assert.equal(streamedTurn['seller_choice'], 'switched')
+  assert.equal(next['seller_choice'], 'switched')
 })
 
 test('an end the adapter writes for a stream its seller never ended does not make it a whole answer', async (t) => {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter } from '../src/stream-transform.js';
 import type { ServiceApiProtocol } from '../src/types.js';
@@ -1002,9 +1002,15 @@ describe('nothing a source sends after its end reaches the client', () => {
   });
 
   it.each(PAIRS)('after a finished %s stream, a later ending changes nothing for a %s client', (from, to) => {
-    for (const events of bothWays(from, to, [...SOURCES[from].text, ...SOURCES[from].finish, ...LATE_ENDING[from]])) {
-      expect(events.some((event) => event.data.includes('9000')), AFTER_END).toBe(false);
-      expectFinished(to, events);
+    // A clock whose seconds hold the late ending's count: a stream's `created` time is no count it carried.
+    vi.useFakeTimers({ now: 1_790_009_000_000, toFake: ['Date'] });
+    try {
+      for (const events of bothWays(from, to, [...SOURCES[from].text, ...SOURCES[from].finish, ...LATE_ENDING[from]])) {
+        expect(events.some((event) => /(?<![0-9])9000(?![0-9])/.test(event.data)), AFTER_END).toBe(false);
+        expectFinished(to, events);
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 
