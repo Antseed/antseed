@@ -13,6 +13,7 @@ import {
   normalizePolicy,
   policyAllowsModel,
   policyAllowsPeer,
+  policyAllowsService,
   resolveServiceAlias,
   sameRoutingModel,
 } from './policy.js'
@@ -216,8 +217,37 @@ test('a legacy alias resolves to the one AIR it names; an exact match or an ambi
   assert.equal(resolveServiceAlias('runware:10@11', ['runware:101@1']), 'runware:10@11', 'an AIR is never an alias')
   assert.equal(resolveServiceAlias('runware-10-11', []), 'runware-10-11')
 
+  // Provisional (gateway admission): a legacy alias may name an allowed AIR; two AIRs never name each other.
   assert.equal(policyAllowsModel({ allowedModels: ['runware:10@11'] }, 'runware-10-11'), true)
+  assert.equal(policyAllowsModel({ allowedModels: ['runware-10-11'] }, 'runware:10@11'), true)
   assert.equal(policyAllowsModel({ allowedModels: ['runware:10@11'] }, `${PEER_A}@runware-10-11`), true)
-  assert.equal(policyAllowsModel({ allowedModels: ['runware:10@11', 'runware:101@1'] }, 'runware-10-11'), false, 'ambiguous')
   assert.equal(policyAllowsModel({ allowedModels: ['runware:10@11'] }, 'runware:101@1'), false)
+})
+
+test('the buyer authorizes the dispatched service, resolving allow-list entries against the same catalog (#1911)', () => {
+  const only = (...ids: string[]) => () => ids
+  const allowAir = { allowedModels: ['runware:10@11'] }
+  assert.equal(policyAllowsService(allowAir, 'runware:10@11', only('runware:10@11')), true)
+  // The dispatched service is never read as an alias of an allowed AIR.
+  assert.equal(policyAllowsService(allowAir, 'runware-10-11', only('runware-10-11', 'runware:10@11')), false, 'a literal service named like the alias')
+  assert.equal(policyAllowsService(allowAir, 'runware:101@1', only('runware:101@1')), false)
+  // A saved legacy entry keeps naming its AIR when the catalog holds only that one.
+  const allowAlias = { allowedModels: ['runware-10-11'] }
+  assert.equal(policyAllowsService(allowAlias, 'runware:10@11', only('runware:10@11')), true)
+  assert.equal(policyAllowsService(allowAlias, 'runware:10@11', only('runware:10@11', 'runware:101@1')), false, 'ambiguous: fail closed')
+  assert.equal(policyAllowsService(allowAlias, 'runware:101@1', only('runware:10@11', 'runware:101@1')), false, 'ambiguous: fail closed')
+  assert.equal(policyAllowsService(allowAlias, 'runware:10@11', only('runware-10-11', 'runware:10@11')), false, 'the entry names the literal service')
+  assert.equal(policyAllowsService(allowAlias, 'runware-10-11', only('runware-10-11', 'runware:10@11')), true)
+  // The catalog is not read when an entry matches as it is.
+  assert.equal(policyAllowsService({ allowedModels: ['gpt-5'] }, 'GPT-5', () => { throw new Error('catalog read') }), true)
+  assert.equal(policyAllowsService(null, 'anything', only()), true)
+  assert.equal(policyAllowsService(allowAir, null, only()), false)
+})
+
+test('a route saved under a legacy alias still applies to the AIR it resolves to, so a strict route never widens (#1911)', () => {
+  const strict = { modelRoutes: { 'runware-10-11': { peerIds: [PEER_A], strict: true } } }
+  assert.deepEqual(findModelRoute(strict, 'runware:10@11'), { peerIds: [PEER_A], strict: true })
+  assert.deepEqual(findModelRoute(strict, `${PEER_A}@runware:10@11`), { peerIds: [PEER_A], strict: true })
+  // A route saved under an AIR applies only to that AIR.
+  assert.equal(findModelRoute({ modelRoutes: { 'runware:10@11': { peerIds: [PEER_A] } } }, 'runware:101@1'), null)
 })

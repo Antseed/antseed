@@ -190,6 +190,7 @@ import {
   meaningfulPolicy,
   narrowPolicy,
   policyAllowsModel,
+  policyAllowsService,
   policyModelKey,
   resolveServiceAlias,
   serviceModelKey,
@@ -2318,11 +2319,14 @@ export class BuyerProxy {
   }
 
   /** `GET /_antseed/route-preview`: what routing would do for a model-only request, ineligible sellers included. */
-  private async _routePreview(model: string, requestPolicy: RoutingPolicy | null): Promise<RoutePreviewCandidate[]> {
+  private async _routePreview(requestedModel: string, requestPolicy: RoutingPolicy | null): Promise<RoutePreviewCandidate[]> {
     const peers = await this._getPeers()
+    // As a request would: a legacy alias resolves first, then the allow list
+    // judges the service it resolves to.
+    const model = resolveServiceAlias(requestedModel, this._serviceCatalog(peers, requestedModel))
     const plan = this._planChatModelRoutes(peers, model, requestPolicy)
     const effective = plan.effectivePolicy
-    const modelAllowed = policyAllowsModel(effective, model)
+    const modelAllowed = policyAllowsService(effective, model, () => this._serviceCatalog(peers, model))
     // Routing never considers a service its seller announces as failing, so
     // those sellers are listed here with the reason.
     const planned = new Set<string>(plan.verdicts.map((verdict) => verdict.peer.peerId))
@@ -4233,9 +4237,10 @@ export class BuyerProxy {
     for (const service of services) {
       const peer = peers.find((candidate) => candidate.peerId === service.peerId)
       if (!peer || this._routerExclusionReasons(peer, service.serviceId, requestPolicy).length > 0) continue
-      const models = service.catalog
-        ? [...new Set(service.catalog.models.map((model) => model.serviceId))]
-          .filter((model) => !policy || policyAllowsModel(policy, model))
+      const catalogModels = service.catalog ? [...new Set(service.catalog.models.map((model) => model.serviceId))] : null
+      const models = catalogModels
+        ? catalogModels
+          .filter((model) => !policy || policyAllowsService(policy, model, () => catalogModels))
           .sort((a, b) => a.localeCompare(b))
         : null
       const price = Number(service.priceMicroUsdc)
@@ -4308,28 +4313,24 @@ export class BuyerProxy {
   }
 
   /**
-   * The request with a legacy model alias replaced by the one service it names on
-   * the network (`resolveServiceAlias`); unchanged when the model matches a
-   * service as it is, is ambiguous, or names nothing.
+   * The service ids `peers` offer under `service`'s canonical key, failing ones
+   * included: the catalog a legacy alias, or an allow-list entry, is resolved
+   * against (`resolveServiceAlias`, `policyAllowsService`).
    */
-  private _withResolvedServiceAlias(request: SerializedHttpRequest): SerializedHttpRequest {
-    const requested = extractRequestedService(request)
-    if (!requested || requested === ROUTED_MODEL_ALIAS) return request
-    const pin = parsePeerPinnedService(requested)
-    const service = pin?.service ?? requested.trim()
-    // An id with `@` inside it is matched whole, never as an alias.
-    if (service.indexOf('@') > 0) return request
+  private _serviceCatalog(peers: readonly PeerInfo[], service: string): string[] {
     const modelKey = canonicalModelKey(service)
-    if (!modelKey || this._cachedPeers.length === 0) return request
-    // The sweep's cache only: resolving an alias never starts a peer lookup.
-    const offers = buildNetworkServiceOffers(this._cachedPeers, { modelKey })
-    const resolved = resolveServiceAlias(service, offers.map((offer) => offer.serviceId))
-    if (resolved === service) return request
-    return withRoutedModel(request, pin ? `${pin.peerId}@${resolved}` : resolved)
+    if (!modelKey) return []
+    return buildNetworkServiceOffers([...peers], { modelKey, includeFailing: true }).map((offer) => offer.serviceId)
+  }
+
+  /** Whether the effective allow list permits dispatching `service`, resolving entries against `peers`. */
+  private _allowsDispatchedService(requestPolicy: RoutingPolicy | null, peers: readonly PeerInfo[], service: string | null): boolean {
+    if (!requestPolicy) return true
+    return policyAllowsService(this._effectivePolicy(requestPolicy), service, () => this._serviceCatalog(peers, service ?? ''))
   }
 
   private _policyAllowsOffer(requestPolicy: RoutingPolicy, peer: PeerInfo | undefined, offer: NetworkServiceOffer): boolean {
-    if (!peer || !policyAllowsModel(this._effectivePolicy(requestPolicy), offer.serviceId)) return false
+    if (!peer || !this._allowsDispatchedService(requestPolicy, this._cachedPeers, offer.serviceId)) return false
     const facts = this._policyFacts(peer, offer)
     return pinnedPeerExclusionReasons(requestPolicy, facts, offer.serviceId).length === 0
       // The whole buyer level, as routing applies it: a seller below the buyer's
@@ -4639,9 +4640,6 @@ export class BuyerProxy {
     // is only rewritten once the router path is certain (below), so a request that goes direct
     // keeps its connect-time model.
     const systemRoutedAsAlias = routerSelection !== null && systemRoutedModel && storedConversation?.peerSource !== 'user'
-    // A saved legacy alias of exactly one AIR is sent on as that AIR, so the policy,
-    // routing and the seller all see the service it names.
-    serializedReq = this._withResolvedServiceAlias(serializedReq)
     const rawService = systemRoutedAsAlias ? ROUTED_MODEL_ALIAS : extractRequestedService(serializedReq)
     // `<routerPeer>@<routingServiceId>`: the request names a routing service as
     // its model, so that router picks the model and seller for this request.
@@ -5042,7 +5040,7 @@ export class BuyerProxy {
     }
 
     const requestProtocol = detectRequestServiceApiProtocol(serializedReq)
-    const requestedService = extractRequestedService(serializedReq)
+    let requestedService = extractRequestedService(serializedReq)
     // A speech request prefers, on each peer (pinned or not), a provider that offers its voice.
     const requestedVoice = requestProtocol === 'openai-audio-speech'
       ? extractRequestBodyFields(serializedReq.headers, serializedReq.body)?.['voice']
@@ -5084,15 +5082,18 @@ export class BuyerProxy {
       }))
     }
 
+    const modelNotAllowed = (service: string | null): PeerDispatchResult => dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({
+      error: {
+        type: 'permission_error',
+        code: 'model_not_allowed',
+        message: `Model "${service ?? 'unknown'}" is not allowed by the routing policy.`,
+        param: 'model',
+      },
+    }))
+    // Provisional: a legacy alias may still name an allowed AIR. The service this
+    // request dispatches is authorized below, once the catalog is known.
     if (requestPolicy && !policyAllowsModel(this._effectivePolicy(requestPolicy), requestedService)) {
-      return dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify({
-        error: {
-          type: 'permission_error',
-          code: 'model_not_allowed',
-          message: `Model "${requestedService ?? 'unknown'}" is not allowed by the routing policy.`,
-          param: 'model',
-        },
-      }))
+      return modelNotAllowed(requestedService)
     }
 
     // Discover peers
@@ -5113,6 +5114,23 @@ export class BuyerProxy {
       }
       log('No sellers available')
       return dispatchFailure(502, { 'content-type': 'text/plain' }, 'No sellers available on the network. Is a seeder running?')
+    }
+
+    if (!explicitPeerId && requestedService) {
+      // The final target (after the default route and chat overrides) is known
+      // now: a legacy alias that names exactly one service among the sellers
+      // discovery found is sent on as that service, so the policy, routing and
+      // the seller all see it. The allow list then judges that service.
+      const resolved = resolveServiceAlias(requestedService, this._serviceCatalog(peers, requestedService))
+      if (resolved !== requestedService.trim()) {
+        log(`Model alias resolved: ${requestedService} -> ${resolved}`)
+        serializedReq = withRoutedModel(serializedReq, resolved)
+        requestedService = resolved
+        if (trace) trace.model = resolved
+      }
+      if (!this._allowsDispatchedService(requestPolicy, peers, requestedService)) {
+        return modelNotAllowed(requestedService)
+      }
     }
 
     if (!explicitPeerId && requestedService) {
@@ -5357,6 +5375,7 @@ export class BuyerProxy {
             {
               gatewayRouted: requestPolicy !== null,
               routingConversationKey,
+              allowsService: (serviceId) => this._allowsDispatchedService(requestPolicy, peers, serviceId),
               extraAttempt: !comparisonUsed && index + 1 < candidates.length,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
@@ -5448,14 +5467,19 @@ export class BuyerProxy {
       return match ? [match] : sources
     }
 
-    const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
-      narrowToPinned(candidateSources),
-      requestProtocol,
-      requestedService,
-      explicitProvider,
-      'lenient',
-      requestedVoice,
-    )
+    // A legacy alias names the one service the pinned seller offers under it,
+    // resolved each time the seller's announcement is (re)read.
+    let pinnedTarget = requestedService
+    const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => {
+      const sources = narrowToPinned(candidateSources)
+      const pinnedPeer = sources.find((p) => p.peerId.toLowerCase() === pinnedPeerId)
+      if (requestedService && pinnedPeer) {
+        const resolved = resolveServiceAlias(requestedService, this._serviceCatalog([pinnedPeer], requestedService))
+        if (resolved !== pinnedTarget?.trim()) log(`Model alias resolved for pinned seller: ${requestedService} -> ${resolved}`)
+        pinnedTarget = resolved
+      }
+      return selectCandidatePeersForRouting(sources, requestProtocol, pinnedTarget, explicitProvider, 'lenient', requestedVoice)
+    }
 
     let hasForcedRefresh = false
     const refreshPeerSelection = async (reason: string): Promise<void> => {
@@ -5550,8 +5574,8 @@ export class BuyerProxy {
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
     const selectedPlan = routingPlans.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, 'lenient', requestedVoice)
-    const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, pinnedTarget, explicitProvider, 'lenient', requestedVoice)
+    const pinnedServiceId = selectedPlan?.serviceId ?? pinnedTarget
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
       : requiredParameters
@@ -5577,7 +5601,7 @@ export class BuyerProxy {
         ? findAdvertisedServiceOffer(selectedPeer, selectedPlan.provider, pinnedServiceId, true)
         : null
       const facts = this._policyFacts(selectedPeer, offer)
-      const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, requestedService)
+      const reasons = pinnedPeerExclusionReasons(requestPolicy, facts, pinnedServiceId)
       addBuyerConfigReasons(reasons, policyExclusionReasons(this._buyerHardPolicy(), facts))
       if (reasons.length > 0) {
         log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... refused by routing policy: ${reasons.join('; ')}`)
@@ -5589,6 +5613,11 @@ export class BuyerProxy {
           },
         }))
       }
+    }
+    // The allow list judges the service the pinned seller is sent, not the name asked for.
+    if (!this._allowsDispatchedService(requestPolicy, discoveredPeers, pinnedServiceId)) {
+      log(`Pinned request refused: ${pinnedServiceId ?? 'unknown'} is not allowed by the routing policy`)
+      return modelNotAllowed(pinnedServiceId)
     }
     if (!peerAllowedByPolicy(policyRouter, pinnedRequest, selectedPeer)) {
       log(`Pinned peer ${selectedPeer.peerId.slice(0, 12)}... filtered out by buyer routing policy`)
@@ -5641,12 +5670,16 @@ export class BuyerProxy {
       selectedPeer,
       routingPlans,
       requestProtocol,
-      requestedService,
+      pinnedTarget,
       explicitProvider,
       router,
       true,
       signal,
-      { routingConversationKey, teeBinding },
+      {
+        routingConversationKey,
+        teeBinding,
+        allowsService: (serviceId) => this._allowsDispatchedService(requestPolicy, discoveredPeers, serviceId),
+      },
     )
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     if (trace && result.done && result.interrupted) trace.interrupted = result.interrupted
@@ -5810,6 +5843,7 @@ export class BuyerProxy {
       extraAttempt = false,
       attemptTimeoutMs = null,
       teeBinding = null,
+      allowsService,
     }: {
       gatewayRouted?: boolean
       routingConversationKey?: string | null
@@ -5818,6 +5852,8 @@ export class BuyerProxy {
       attemptTimeoutMs?: number | null
       /** Send only on the connection with this session hash (a required TEE attestation's). */
       teeBinding?: string | null
+      /** The model allow list, judged on the service this attempt actually sends. */
+      allowsService?: (serviceId: string | null) => boolean
     } = {},
   ): Promise<PeerDispatchResult> {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
@@ -5827,6 +5863,22 @@ export class BuyerProxy {
 
     if (!selectedRoutePlan) {
       return { done: false, statusCode: 502, responseBody: Buffer.from('No compatible provider route'), responseHeaders: { 'content-type': 'text/plain' }, errorMessage: null }
+    }
+    const dispatchedService = selectedRoutePlan.serviceId ?? requestedService
+    if (allowsService && !allowsService(dispatchedService)) {
+      log(`Dispatch refused: ${dispatchedService ?? 'unknown'} is not allowed by the routing policy`)
+      return {
+        done: false,
+        statusCode: 403,
+        responseBody: Buffer.from(JSON.stringify({ error: {
+          type: 'permission_error',
+          code: 'model_not_allowed',
+          message: `Model "${dispatchedService ?? 'unknown'}" is not allowed by the routing policy.`,
+          param: 'model',
+        } })),
+        responseHeaders: { 'content-type': 'application/json' },
+        errorMessage: null,
+      }
     }
 
     // Soft supportedParameters check — only for direct routes, since a

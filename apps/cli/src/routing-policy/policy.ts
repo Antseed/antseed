@@ -149,7 +149,12 @@ export function sameRoutingModel(a: string, b: string): boolean {
   return key !== '' && key === policyModelKey(b)
 }
 
-/** The policy's route for a model, by exact key first, then by `sameRoutingModel`. */
+/**
+ * The policy's route for a model, by exact key first, then by `sameRoutingModel`.
+ * A route saved under a spelling without `@` inside it also applies to every
+ * service with its canonical key, as before AIRs were matched whole, so
+ * resolving a legacy alias to its AIR never drops a saved (strict) route.
+ */
 export function findModelRoute(policy: RoutingPolicy | null | undefined, model: string | null | undefined): ModelRoute | null {
   if (!policy?.modelRoutes || !model) return null
   const exact = policy.modelRoutes[model]
@@ -158,6 +163,12 @@ export function findModelRoute(policy: RoutingPolicy | null | undefined, model: 
   if (!wanted) return null
   for (const [key, route] of Object.entries(policy.modelRoutes)) {
     if (policyModelKey(key) === wanted) return route
+  }
+  const canonical = canonicalModelKey(modelServiceId(model))
+  if (!canonical) return null
+  for (const [key, route] of Object.entries(policy.modelRoutes)) {
+    const service = modelServiceId(key)
+    if (!isAirStyleId(service) && canonicalModelKey(service) === canonical) return route
   }
   return null
 }
@@ -463,11 +474,54 @@ export function policyAllowsPeer(policy: RoutingPolicy, peerId: string): boolean
 export function policyAllowsModel(policy: RoutingPolicy | null | undefined, model: string | null | undefined): boolean {
   if (!policy?.allowedModels) return true
   if (!model) return false
-  if (policy.allowedModels.some((allowed) => sameRoutingModel(allowed, model))) return true
-  // A legacy alias of exactly one allowed AIR passes; the buyer resolves it against
-  // the network and applies the policy again to the service it resolves to.
   const service = modelServiceId(model)
-  return resolveServiceAlias(service, policy.allowedModels.map(modelServiceId)) !== service.trim()
+  return policy.allowedModels.some((allowed) => mayNameSameService(modelServiceId(allowed), service))
+}
+
+/**
+ * Provisional only (gateway admission, previews): whether two service ids can
+ * name the same service. Equal service keys always do. An AIR and a spelling
+ * without `@` inside it that share a canonical key may too, because a legacy
+ * alias names an AIR when the catalog holds only that one; two different AIRs
+ * never do. The buyer decides with `policyAllowsService` once the catalog is known.
+ */
+function mayNameSameService(a: string, b: string): boolean {
+  if (serviceModelKey(a) === serviceModelKey(b)) return true
+  if (isAirStyleId(a) && isAirStyleId(b)) return false
+  const key = canonicalModelKey(a)
+  return key !== '' && key === canonicalModelKey(b)
+}
+
+/** An id with `@` after its first character, such as a Runware AIR (`runware:10@11`). */
+function isAirStyleId(service: string): boolean {
+  return service.trim().indexOf('@') > 0
+}
+
+/**
+ * Whether the allow list permits `service`, the bare service id the buyer
+ * dispatches. Each entry is resolved against the same catalog as the request
+ * (`resolveServiceAlias`) and compared by `serviceModelKey`, so a saved legacy
+ * alias keeps naming its AIR, an entry that names several services matches
+ * none of them, and the dispatched service is never itself read as an alias.
+ * The catalog is read only when an entry needs resolving.
+ */
+export function policyAllowsService(
+  policy: RoutingPolicy | null | undefined,
+  service: string | null | undefined,
+  catalog: () => Iterable<string>,
+): boolean {
+  if (!policy?.allowedModels) return true
+  if (!service) return false
+  const key = serviceModelKey(service)
+  const canonical = canonicalModelKey(service)
+  let ids: string[] | null = null
+  return policy.allowedModels.some((allowed) => {
+    const entry = modelServiceId(allowed)
+    if (serviceModelKey(entry) === key) return true
+    if (!canonical || canonicalModelKey(entry) !== canonical) return false
+    ids ??= [...catalog()]
+    return serviceModelKey(resolveServiceAlias(entry, ids)) === key
+  })
 }
 
 export function encodePolicyHeader(policy: RoutingPolicy): string {
