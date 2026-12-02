@@ -46,6 +46,9 @@ describe('translation matrix', () => {
     const structured = { stopReason: 'end_turn', text: '{"city":"Paris","temperature_c":14.5}', blockTypes: ['text'], calls: [], usage: { input_tokens: 30, output_tokens: 12 } };
     assert.deepEqual(failed(expectations({ client: 'messages', script: 'structured', stream: false, seen: structured, live: true })), []);
     assert.deepEqual(failed(expectations({ client: 'messages', script: 'structured', stream: false, seen: { ...structured, text: 'It is 14 degrees.' }, live: true })), ['the text is a JSON object of the schema']);
+    // The schema allows no other key, and a number JSON can write but no model means is not a temperature.
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'structured', stream: false, seen: { ...structured, text: '{"city":"Paris","temperature_c":14,"extra":1}' }, live: true })), ['the text is a JSON object of the schema']);
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'structured', stream: false, seen: { ...structured, text: '{"city":"Paris","temperature_c":1e999}' }, live: true })), ['the text is a JSON object of the schema']);
 
     const cut = { finishReason: 'length', text: 'Paris began as a', calls: [], usage: { prompt_tokens: 20, completion_tokens: 16 } };
     assert.deepEqual(failed(expectations({ client: 'chat', script: 'length', stream: true, seen: cut, live: true })), []);

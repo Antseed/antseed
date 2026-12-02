@@ -233,7 +233,10 @@ export function expectations({ client, script, stream, seen, live = false, upstr
   if (threw) return checks;
 
   const structured = script === 'structured' ? parseArgs(seen.text) : undefined;
-  const structuredOk = isObject(structured) && typeof structured.city === 'string' && typeof structured.temperature_c === 'number';
+  // Exactly the schema's keys (it sets `additionalProperties: false`), and a temperature that is a real number.
+  const structuredOk = isObject(structured)
+    && JSON.stringify(Object.keys(structured).sort()) === JSON.stringify(Object.keys(FORECAST.schema.properties).sort())
+    && typeof structured.city === 'string' && Number.isFinite(structured.temperature_c);
 
   if (client === 'messages') {
     const stop = { text: 'end_turn', compact: 'end_turn', cached: 'end_turn', think: 'end_turn', structured: 'end_turn', tool: 'tool_use', parallel: 'tool_use', length: 'max_tokens', 'length-tool': 'max_tokens', 'capped-tool': 'max_tokens', filter: 'refusal' }[script];
