@@ -93,7 +93,7 @@ function attestation(kind: Attest, worker: string, key: string) {
   const certified = make();
   const signer = kind === 'forged' ? make() : certified;
   const statement = {
-    v: 1 as const, teamId: 'H3M5BXXQR2', signingId: 'com.antseed.macworker', cdhash: 'ab'.repeat(20), sip: kind !== 'sip-off',
+    v: 1 as const, teamId: 'H3M5BXXQR2', signingId: 'com.antseed.colony', cdhash: 'ab'.repeat(20), sip: kind !== 'sip-off',
     hardenedRuntime: true, debuggerDenied: true, keyAppBound: true, os: 'macOS 26.2', serial: 'C02TEST0MD6T', udid: '00000000-0000-1000-8000-0123456789AB', issued: Math.floor(Date.now() / 1000), nonce: 'n',
   };
   const signature = sign('sha256', Buffer.from(workerAttestationMessage(worker, key, statement)), { key: signer.privateKey, dsaEncoding: 'der' }).toString('base64');

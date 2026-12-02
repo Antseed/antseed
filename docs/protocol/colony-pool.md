@@ -614,7 +614,7 @@ Attestations travel in `hello` and answer the pool's challenge nonce:
 
 ```json
 {
-  "v": 1, "teamId": "H3M5BXXQR2", "signingId": "com.antseed.macworker", "cdhash": "<hex>",
+  "v": 1, "teamId": "H3M5BXXQR2", "signingId": "com.antseed.colony", "cdhash": "<hex>",
   "sip": true, "hardenedRuntime": true, "debuggerDenied": true, "keyAppBound": true,
   "os": "macOS 26.2", "serial": "<serial number>", "udid": "<hardware UUID>",
   "models": { "<service>": { "model": "<repo@revision>", "sha256": "<files digest>", "engine": "<engine binary sha256>",

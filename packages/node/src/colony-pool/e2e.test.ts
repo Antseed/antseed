@@ -234,7 +234,7 @@ describe('worker attestations', () => {
       certificate: worker.signMessageSync(workerKeyCertificateMessage(POOL, key, expires, attestationKey)),
     };
     const statement = {
-      v: 1 as const, teamId: 'H3M5BXXQR2', signingId: 'com.antseed.macworker', cdhash: 'ab'.repeat(20),
+      v: 1 as const, teamId: 'H3M5BXXQR2', signingId: 'com.antseed.colony', cdhash: 'ab'.repeat(20),
       sip: true, hardenedRuntime: true, debuggerDenied: true, keyAppBound: true, os: 'macOS 26.2', serial: 'C02TEST0MD6T', udid: '00000000-0000-1000-8000-0123456789AB',
       issued: Math.floor(Date.now() / 1000), nonce: 'n1', ...overrides,
     };

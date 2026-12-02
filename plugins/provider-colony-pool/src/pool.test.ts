@@ -92,7 +92,7 @@ function fakeAttester(report: { sip?: boolean; teamId?: string | null; device?: 
     async attest(nonce, worker, key) {
       this.calls++;
       const statement = {
-        v: 1 as const, teamId: report.teamId === undefined ? 'H3M5BXXQR2' : report.teamId, signingId: 'com.antseed.macworker',
+        v: 1 as const, teamId: report.teamId === undefined ? 'H3M5BXXQR2' : report.teamId, signingId: 'com.antseed.colony',
         cdhash: 'ab'.repeat(20), sip: report.sip ?? true, hardenedRuntime: true, debuggerDenied: true, keyAppBound: true,
         os: 'macOS 26.2', serial: report.device?.serial ?? 'C02TEST0MD6T', udid: report.device?.udid ?? '00000000-0000-1000-8000-0123456789AB',
         ...(report.models ? { models: report.models() } : {}),

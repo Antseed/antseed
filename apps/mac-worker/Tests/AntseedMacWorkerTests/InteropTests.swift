@@ -101,7 +101,7 @@ final class InteropTests: XCTestCase {
 
     func testAttestedWitnessSignsAsInNode() {
         let statement: [String: Any] = [
-            "v": 1, "teamId": "H3M5BXXQR2", "signingId": "com.antseed.macworker", "cdhash": String(repeating: "ab", count: 20),
+            "v": 1, "teamId": "H3M5BXXQR2", "signingId": "com.antseed.colony", "cdhash": String(repeating: "ab", count: 20),
             "sip": true, "hardenedRuntime": true, "debuggerDenied": false, "keyAppBound": true, "os": "macOS 26.2",
             "serial": "C02TEST0MD6T", "udid": "00000000-0000-1000-8000-0123456789AB", "issued": 1767225600, "nonce": "n0",
             "models": [
@@ -116,13 +116,13 @@ final class InteropTests: XCTestCase {
         // workerAttestationMessage in @antseed/node/worker-e2e for the same statement.
         XCTAssertEqual(
             Protection.attestationMessage(worker: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", keyHex: "04ab", statement: statement),
-            "antseed-worker-attestation/v1\nworker:0x70997970c51812dc3a010c7d01b50e0d17dc79c8\nkey:04ab\nteam:H3M5BXXQR2\nsigning-id:com.antseed.macworker\ncdhash:abababababababababababababababababababab\nsip:1\nhardened-runtime:1\ndebugger-denied:0\nkey-app-bound:1\nos:macOS 26.2\nserial:C02TEST0MD6T\nudid:00000000-0000-1000-8000-0123456789AB\nmodels:a-svc=org/a@0000000000000000000000000000000000000000#3434343434343434343434343434343434343434343434343434343434343434,qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3#1212121212121212121212121212121212121212121212121212121212121212\nwitness:qwen3.5-2b=qwen3_5-2b/metal/tp1/mlx-q4g64/text#5656565656565656565656565656565656565656565656565656565656565656#7878787878787878787878787878787878787878787878787878787878787878#9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a\nissued:1767225600\nnonce:n0"
+            "antseed-worker-attestation/v1\nworker:0x70997970c51812dc3a010c7d01b50e0d17dc79c8\nkey:04ab\nteam:H3M5BXXQR2\nsigning-id:com.antseed.colony\ncdhash:abababababababababababababababababababab\nsip:1\nhardened-runtime:1\ndebugger-denied:0\nkey-app-bound:1\nos:macOS 26.2\nserial:C02TEST0MD6T\nudid:00000000-0000-1000-8000-0123456789AB\nmodels:a-svc=org/a@0000000000000000000000000000000000000000#3434343434343434343434343434343434343434343434343434343434343434,qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3#1212121212121212121212121212121212121212121212121212121212121212\nwitness:qwen3.5-2b=qwen3_5-2b/metal/tp1/mlx-q4g64/text#5656565656565656565656565656565656565656565656565656565656565656#7878787878787878787878787878787878787878787878787878787878787878#9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a\nissued:1767225600\nnonce:n0"
         )
     }
 
     func testAttestedEngineSignsAsInNode() {
         let statement: [String: Any] = [
-            "v": 1, "teamId": "H3M5BXXQR2", "signingId": "com.antseed.macworker", "cdhash": String(repeating: "ab", count: 20),
+            "v": 1, "teamId": "H3M5BXXQR2", "signingId": "com.antseed.colony", "cdhash": String(repeating: "ab", count: 20),
             "sip": true, "hardenedRuntime": true, "debuggerDenied": false, "keyAppBound": true, "os": "macOS 26.2",
             "serial": "C02TEST0MD6T", "udid": "00000000-0000-1000-8000-0123456789AB", "issued": 1767225600, "nonce": "n0",
             "models": [
@@ -139,7 +139,7 @@ final class InteropTests: XCTestCase {
         // workerAttestationMessage in @antseed/node/worker-e2e for the same statement.
         XCTAssertEqual(
             Protection.attestationMessage(worker: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", keyHex: "04ab", statement: statement),
-            "antseed-worker-attestation/v1\nworker:0x70997970c51812dc3a010c7d01b50e0d17dc79c8\nkey:04ab\nteam:H3M5BXXQR2\nsigning-id:com.antseed.macworker\ncdhash:abababababababababababababababababababab\nsip:1\nhardened-runtime:1\ndebugger-denied:0\nkey-app-bound:1\nos:macOS 26.2\nserial:C02TEST0MD6T\nudid:00000000-0000-1000-8000-0123456789AB\nmodels:a-svc=org/a@0000000000000000000000000000000000000000#3434343434343434343434343434343434343434343434343434343434343434#7878787878787878787878787878787878787878787878787878787878787878,b-old=org/b@1111111111111111111111111111111111111111#5656565656565656565656565656565656565656565656565656565656565656,qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3#1212121212121212121212121212121212121212121212121212121212121212#7878787878787878787878787878787878787878787878787878787878787878\nwitness:qwen3.5-2b=qwen3_5-2b/metal/tp1/mlx-q4g64/text#5656565656565656565656565656565656565656565656565656565656565656#7878787878787878787878787878787878787878787878787878787878787878#9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a\nissued:1767225600\nnonce:n0"
+            "antseed-worker-attestation/v1\nworker:0x70997970c51812dc3a010c7d01b50e0d17dc79c8\nkey:04ab\nteam:H3M5BXXQR2\nsigning-id:com.antseed.colony\ncdhash:abababababababababababababababababababab\nsip:1\nhardened-runtime:1\ndebugger-denied:0\nkey-app-bound:1\nos:macOS 26.2\nserial:C02TEST0MD6T\nudid:00000000-0000-1000-8000-0123456789AB\nmodels:a-svc=org/a@0000000000000000000000000000000000000000#3434343434343434343434343434343434343434343434343434343434343434#7878787878787878787878787878787878787878787878787878787878787878,b-old=org/b@1111111111111111111111111111111111111111#5656565656565656565656565656565656565656565656565656565656565656,qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3#1212121212121212121212121212121212121212121212121212121212121212#7878787878787878787878787878787878787878787878787878787878787878\nwitness:qwen3.5-2b=qwen3_5-2b/metal/tp1/mlx-q4g64/text#5656565656565656565656565656565656565656565656565656565656565656#7878787878787878787878787878787878787878787878787878787878787878#9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a\nissued:1767225600\nnonce:n0"
         )
     }
 
@@ -184,7 +184,7 @@ final class InteropTests: XCTestCase {
 
     func testAttestedModelsSignAsInNode() {
         let statement: [String: Any] = [
-            "v": 1, "teamId": "H3M5BXXQR2", "signingId": "com.antseed.macworker", "cdhash": String(repeating: "ab", count: 20),
+            "v": 1, "teamId": "H3M5BXXQR2", "signingId": "com.antseed.colony", "cdhash": String(repeating: "ab", count: 20),
             "sip": true, "hardenedRuntime": true, "debuggerDenied": false, "keyAppBound": true, "os": "macOS 26.2",
             "serial": "C02TEST0MD6T", "udid": "00000000-0000-1000-8000-0123456789AB", "issued": 1767225600, "nonce": "n0",
             "models": [
@@ -195,7 +195,7 @@ final class InteropTests: XCTestCase {
         // workerAttestationMessage in @antseed/node/worker-e2e for the same statement.
         XCTAssertEqual(
             Protection.attestationMessage(worker: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", keyHex: "04ab", statement: statement),
-            "antseed-worker-attestation/v1\nworker:0x70997970c51812dc3a010c7d01b50e0d17dc79c8\nkey:04ab\nteam:H3M5BXXQR2\nsigning-id:com.antseed.macworker\ncdhash:abababababababababababababababababababab\nsip:1\nhardened-runtime:1\ndebugger-denied:0\nkey-app-bound:1\nos:macOS 26.2\nserial:C02TEST0MD6T\nudid:00000000-0000-1000-8000-0123456789AB\nmodels:a-svc=org/a@0000000000000000000000000000000000000000#3434343434343434343434343434343434343434343434343434343434343434,qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3#1212121212121212121212121212121212121212121212121212121212121212\nissued:1767225600\nnonce:n0"
+            "antseed-worker-attestation/v1\nworker:0x70997970c51812dc3a010c7d01b50e0d17dc79c8\nkey:04ab\nteam:H3M5BXXQR2\nsigning-id:com.antseed.colony\ncdhash:abababababababababababababababababababab\nsip:1\nhardened-runtime:1\ndebugger-denied:0\nkey-app-bound:1\nos:macOS 26.2\nserial:C02TEST0MD6T\nudid:00000000-0000-1000-8000-0123456789AB\nmodels:a-svc=org/a@0000000000000000000000000000000000000000#3434343434343434343434343434343434343434343434343434343434343434,qwen3.5-2b=mlx-community/Qwen3.5-2B-MLX-4bit@93760be4f1f69842a46bc13dbdc0f19e291392a3#1212121212121212121212121212121212121212121212121212121212121212\nissued:1767225600\nnonce:n0"
         )
     }
 
@@ -227,22 +227,22 @@ final class InteropTests: XCTestCase {
     func testAttestationMessageAndSignatureMatchNode() throws {
         let keyHex = "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
         let statement: [String: Any] = [
-            "v": 1, "teamId": "H3M5BXXQR2", "signingId": "com.antseed.macworker", "cdhash": String(repeating: "ab", count: 20),
+            "v": 1, "teamId": "H3M5BXXQR2", "signingId": "com.antseed.colony", "cdhash": String(repeating: "ab", count: 20),
             "sip": true, "hardenedRuntime": true, "debuggerDenied": false, "keyAppBound": true, "os": "macOS 26.2",
             "serial": "C02TEST0MD6T", "udid": "00000000-0000-1000-8000-0123456789AB", "issued": 1767225600, "nonce": "n0",
         ]
         let message = Protection.attestationMessage(worker: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", keyHex: keyHex, statement: statement)
         // workerAttestationMessage in @antseed/node/worker-e2e for the same statement.
-        XCTAssertEqual(message, "antseed-worker-attestation/v1\nworker:0x70997970c51812dc3a010c7d01b50e0d17dc79c8\nkey:\(keyHex)\nteam:H3M5BXXQR2\nsigning-id:com.antseed.macworker\ncdhash:abababababababababababababababababababab\nsip:1\nhardened-runtime:1\ndebugger-denied:0\nkey-app-bound:1\nos:macOS 26.2\nserial:C02TEST0MD6T\nudid:00000000-0000-1000-8000-0123456789AB\nissued:1767225600\nnonce:n0")
+        XCTAssertEqual(message, "antseed-worker-attestation/v1\nworker:0x70997970c51812dc3a010c7d01b50e0d17dc79c8\nkey:\(keyHex)\nteam:H3M5BXXQR2\nsigning-id:com.antseed.colony\ncdhash:abababababababababababababababababababab\nsip:1\nhardened-runtime:1\ndebugger-denied:0\nkey-app-bound:1\nos:macOS 26.2\nserial:C02TEST0MD6T\nudid:00000000-0000-1000-8000-0123456789AB\nissued:1767225600\nnonce:n0")
         // Node's DER signature (crypto.sign sha256) verifies with CryptoKit, so the reverse direction uses the same encoding.
         let publicKey = try P256.Signing.PublicKey(x963Representation: try Data(hexString: keyHex))
-        let signature = try P256.Signing.ECDSASignature(derRepresentation: Data(base64Encoded: "MEUCIQCiJy66wEGNJOwI6UpEzshogWUjJxcZKm5fIlzEM7Q2DQIgNnI1XLKIrBEgzq/yVvAittamdxynKykA1dGMDjKivQU=")!)
+        let signature = try P256.Signing.ECDSASignature(derRepresentation: Data(base64Encoded: "MEYCIQC34v9uMdLNKQ3xDsoEzTE79CLxMrTUkjxDbVmhUEEYgQIhAOYM+1MQU2M9xt41aWgOhBccC3b4xSF8ZE9IPnD/cLhG")!)
         XCTAssertTrue(publicKey.isValidSignature(signature, for: Data(message.utf8)))
         XCTAssertFalse(publicKey.isValidSignature(signature, for: Data(message.replacingOccurrences(of: "sip:1", with: "sip:0").utf8)))
     }
 
     func testAFullySignedBuildIsNotHardenedWhilePromptsReachTheEngine() throws {
-        let identity = Protection.CodeIdentity(teamId: "H3M5BXXQR2", signingId: "com.antseed.macworker", cdhash: "ab", hardenedRuntime: true)
+        let identity = Protection.CodeIdentity(teamId: "H3M5BXXQR2", signingId: "com.antseed.colony", cdhash: "ab", hardenedRuntime: true)
         let report = Protection.Report(identity: identity, sip: true, debuggerDenied: true, keyAppBound: true)
         XCTAssertFalse(report.hardened)
         XCTAssertTrue(report.summary.contains("TensorFold"))
