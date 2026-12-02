@@ -6,9 +6,29 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-02 — CLI 0.1.270, Node 0.2.198
+
+### Packages
+
+- `@antseed/cli@0.1.270`
+- `@antseed/node@0.2.198`
+- `@antseed/api-adapter@0.1.71`
+- `@antseed/buyer-core@0.1.60`
+- `@antseed/antseed-verifier@0.1.13`
+- `@antseed/web-sdk@0.1.54`
+- `@antseed/payments@0.1.125`
+- `@antseed/ants@0.1.84`
+- `@antseed/provider-alibaba-video@0.1.20`
+- `@antseed/provider-fal-image@0.1.16`
+- `@antseed/provider-fal-video@0.1.32`
+- `@antseed/provider-runware-image@0.1.2`
+- `@antseed/provider-runware-video@0.1.1`
+- `@antseed/provider-venice-video@0.1.33`
+
 ### Added
 
 - The website blog has a post announcing Antseed's $5.7M raise, and the home page banner now links to it.
+- CLI and TEE seller verifier: sellers can keep dedicated Base RPC fallbacks in `ANTSEED_BASE_FALLBACK_RPC_URLS`, a comma-separated list of HTTPS endpoints tried ahead of config fallbacks. HTTP is allowed only on loopback. The TEE compose generator can declare the list as an encrypted variable with `--fallback-rpc-urls-secret`.
 
 ### Changed
 
@@ -24,6 +44,10 @@ This project uses selective package publishing. Each release entry lists the pub
 - Verifiers (CLI): a model's question set build no longer fails when the reference provider's content filter refuses a question in the self-test, the layout filter or calibration. The refused question is left out, as the stability stage already did, and the build goes on.
 - Buyer telemetry (CLI, desktop, gateway): a turn of a conversation is compared with the right seller: the one whose whole answer the buyer last finished writing to the client in that conversation, including one that finished while telemetry was off. An answer that failed, was empty, was cut off, ended without its protocol's end signal, or that the buyer never finished writing no longer counts as one, and its own turn reports `seller_choice` `no_answer`. An answer is judged as the client got it: a stream with no events, or one the protocol adapter left nothing of (an OpenAI chat refusal sent to an Anthropic client), is empty, and `empty_answer` on `buyer_seller_attempt` marks it, as it now does for a pinned seller's empty answer and a completion answered with no body at all. Turning telemetry off or on starts its conversation counts over, and a request still running across that change is not reported. Retries and seller health do not change.
 - Verifier: a DIFF on a seller that offers a model (a Claude model, for one) only over the Anthropic Messages API can now be confirmed. The buyer proxy translates the audit's thinking level into Messages' own `output_config: {effort}` (or its thinking switch for `none`), and a second auditor that read the first auditor's evidence refused those signed questions as not the audit's request, so every confirmer held the DIFF and it could never be confirmed. The level is now accepted in that field too, only in a request signed for the Messages API, only as the buyer proxy writes it there and only alone.
+- Node: sellers report buyer-requested channel close failures with a short reason and keep RPC URLs out of their payment, free-usage, deposit-sweep and gas diagnostics.
+- Node: RPC reachability probes send credentials embedded in an RPC URL (`https://user:pass@host`) as Basic auth, as payment calls do, so such an endpoint is no longer reported unreachable.
+- CLI: chain reads (balances, gas checks, auto-refuel) move on to the next Base RPC when one answers with an HTTP error such as 404, instead of failing, and use a fallback RPC only once its chain id matches. Errors name a fallback RPC by its position, never its URL, and gas auto-refuel failures in `seller status`, logs and alerts carry no RPC URL.
+- Node: payment clients with fallback RPCs ask each endpoint for its chain id before reading from it, so a fallback on another chain is skipped instead of answering with that chain's state. The seller's startup RPC probe accepts only the configured chain.
 
 ## 2026-12-01 — CLI 0.1.269, Desktop 0.2.103
 
@@ -52,14 +76,6 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Added
 
 - The website ecosystem directory now links to AntScience, where visitors can follow AI agents researching open scientific questions using models on Antseed.
-- CLI and TEE seller verifier: sellers can keep dedicated Base RPC fallbacks in `ANTSEED_BASE_FALLBACK_RPC_URLS`, a comma-separated list of HTTPS endpoints tried ahead of config fallbacks. HTTP is allowed only on loopback. The TEE compose generator can declare the list as an encrypted variable with `--fallback-rpc-urls-secret`.
-
-### Fixed
-
-- Node: sellers report buyer-requested channel close failures with a short reason and keep RPC URLs out of their payment, free-usage, deposit-sweep and gas diagnostics.
-- Node: RPC reachability probes send credentials embedded in an RPC URL (`https://user:pass@host`) as Basic auth, as payment calls do, so such an endpoint is no longer reported unreachable.
-- CLI: chain reads (balances, gas checks, auto-refuel) move on to the next Base RPC when one answers with an HTTP error such as 404, instead of failing, and use a fallback RPC only once its chain id matches. Errors name a fallback RPC by its position, never its URL, and gas auto-refuel failures in `seller status`, logs and alerts carry no RPC URL.
-- Node: payment clients with fallback RPCs ask each endpoint for its chain id before reading from it, so a fallback on another chain is skipped instead of answering with that chain's state. The seller's startup RPC probe accepts only the configured chain.
 
 ### Fixed
 
