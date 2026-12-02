@@ -18,6 +18,9 @@ import {
   makeStreamingStartResponse,
   mapFinishReasonToAnthropicStopReason,
   openAIResponsesFunctionCallId,
+  openAIResponsesCustomToolCallId,
+  customToolInput,
+  customToolInputSoFar,
   openAIResponsesItemStatus,
   openAIResponsesMessageId,
   parseJsonSafe,
@@ -52,6 +55,8 @@ interface CanonicalStreamToolCall {
   arguments: string;
   /** The Responses namespace of the client's tool, whose own name `name` then is. */
   namespace?: string;
+  /** A call to the client's Responses `custom` tool: it goes back as a `custom_tool_call`. */
+  custom?: true;
 }
 
 type CanonicalStreamEvent =
@@ -1241,18 +1246,22 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   const createdAt = Math.floor(Date.now() / 1000);
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
   // No two calls share a call_id, and no two items an id (`abc` and `fc_abc` would both be item `fc_abc`). A call
-  // keeps the ids its first event gave it, so every later event, `.done` ones included, names the same item.
+  // keeps the ids its first event gave it, so every later event, `.done` ones included, names the same item. A
+  // custom tool call's item id starts with `ctc_`, a function call's with `fc_`.
   const toolCallId = createStreamToolCallIds((index) => `call_${index + 1}`);
   const takeItemId = createUniqueIds();
   const toolItemIds = new Map<number, string>();
   const toolItemId = (index: number): string => {
     let itemId = toolItemIds.get(index);
     if (itemId === undefined) {
-      itemId = takeItemId(openAIResponsesFunctionCallId(toolCallId(index, '')));
+      const callId = toolCallId(index, '');
+      itemId = takeItemId(toolCalls.get(index)?.custom ? openAIResponsesCustomToolCallId(callId) : openAIResponsesFunctionCallId(callId));
       toolItemIds.set(index, itemId);
     }
     return itemId;
   };
+  // The input each custom tool call has streamed to the client so far, by the call's index.
+  const customInputsSent = new Map<number, string>();
   // Each output item takes the next output_index when it first appears, whatever the order: reasoning,
   // each message and each tool call. A tool call can start before the text.
   let nextOutputIndex = 0;
@@ -1305,10 +1314,11 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       : { type: 'output_text', text: message.text, annotations: [] }));
   type AnswerItem =
     | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: MessagePart[]; phase?: 'commentary' }
-    | { type: 'function_call'; id: string; call_id: string; name: string; namespace?: string; arguments: string; status: ItemStatus };
-  const answerItems = (terminal: { status: ItemStatus }): Array<{ index: number; item: AnswerItem }> => {
+    | { type: 'function_call'; id: string; call_id: string; name: string; namespace?: string; arguments: string; status: ItemStatus }
+    | { type: 'custom_tool_call'; id: string; call_id: string; name: string; namespace?: string; input: string; status: ItemStatus };
+  const answerItems = (terminal: { status: ItemStatus }): Array<{ index: number; item: AnswerItem; call?: number }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
-    const items: Array<{ index: number; item: AnswerItem }> = [];
+    const items: Array<{ index: number; item: AnswerItem; call?: number }> = [];
     for (const [index, message] of messages.entries()) {
       const writtenLast = lastWritten === 'text' && lastWrittenMessage === index;
       items.push({
@@ -1318,6 +1328,15 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
       const outputIndex = getToolOutputIndex(toolCall.index);
+      const status = openAIResponsesItemStatus(terminal, lastWritten === toolCall.index, toolCall.arguments);
+      if (toolCall.custom) {
+        items.push({
+          index: outputIndex,
+          call: toolCall.index,
+          item: { type: 'custom_tool_call', id: toolItemId(toolCall.index), call_id: toolCall.id, name: toolCall.name, ...namespaceOf(toolCall), input: customToolInput(toolCall.arguments), status },
+        });
+        continue;
+      }
       items.push({
         index: outputIndex,
         item: { type: 'function_call', id: toolItemId(toolCall.index), call_id: toolCall.id, name: toolCall.name, ...namespaceOf(toolCall), arguments: toolCall.arguments, status: openAIResponsesItemStatus(terminal, lastWritten === toolCall.index, toolCall.arguments) },
@@ -1470,7 +1489,8 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         if (event.type === 'tool_call_start') {
           closeReasoning(emitted);
           ensureResponseCreated(emitted, null);
-          // A call to a flattened namespace function goes back under the tool's own name and its namespace.
+          // A call to a flattened namespace function goes back under the tool's own name and its namespace, and a
+          // call to a custom tool as a `custom_tool_call`.
           const origin = namespacedToolFor(options.namespacedTools, event.name);
           const toolCall: CanonicalStreamToolCall = {
             index: event.index,
@@ -1478,10 +1498,27 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             name: origin?.name ?? (event.name || 'tool'),
             arguments: '',
             ...(origin?.namespace !== undefined ? { namespace: origin.namespace } : {}),
+            ...(origin?.custom ? { custom: true as const } : {}),
           };
           toolCalls.set(event.index, toolCall);
           toolCallSinceMessage = true;
           lastWritten = event.index;
+          if (toolCall.custom) {
+            customInputsSent.set(event.index, '');
+            pushEvent(emitted, 'response.output_item.added', {
+              output_index: getToolOutputIndex(event.index),
+              item: {
+                type: 'custom_tool_call',
+                id: toolItemId(event.index),
+                call_id: toolCall.id,
+                name: toolCall.name,
+                ...namespaceOf(toolCall),
+                input: '',
+                status: 'in_progress',
+              },
+            });
+            continue;
+          }
           const itemId = toolItemId(event.index);
           pushEvent(emitted, 'response.output_item.added', {
             output_index: getToolOutputIndex(event.index),
@@ -1509,6 +1546,20 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           const toolCall = { ...existing, arguments: existing.arguments + event.argumentsDelta };
           toolCalls.set(event.index, toolCall);
           if (event.argumentsDelta.length > 0) lastWritten = event.index;
+          if (toolCall.custom) {
+            // The seller writes the input as a JSON string; the client gets its text as far as it has arrived whole.
+            const sent = customInputsSent.get(event.index) ?? '';
+            const soFar = customToolInputSoFar(toolCall.arguments);
+            if (soFar.length > sent.length && soFar.startsWith(sent)) {
+              customInputsSent.set(event.index, soFar);
+              pushEvent(emitted, 'response.custom_tool_call_input.delta', {
+                output_index: getToolOutputIndex(event.index),
+                item_id: toolItemId(toolCall.index),
+                delta: soFar.slice(sent.length),
+              });
+            }
+            continue;
+          }
           pushEvent(emitted, 'response.function_call_arguments.delta', {
             output_index: getToolOutputIndex(event.index),
             item_id: toolItemId(event.index),
@@ -1527,7 +1578,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           // The finished message and tool calls, built once for their `.done` events and the final response.
           const finished = answerItems(terminal);
           closeReasoning(emitted);
-          for (const { index, item } of finished) {
+          for (const { index, item, call } of finished) {
             if (item.type === 'message') {
               for (const [contentIndex, part] of item.content.entries()) {
                 const at = { output_index: index, item_id: item.id, content_index: contentIndex };
@@ -1538,6 +1589,16 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
                 }
                 pushEvent(emitted, 'response.content_part.done', { ...at, part });
               }
+              pushEvent(emitted, 'response.output_item.done', { output_index: index, item });
+              continue;
+            }
+            if (item.type === 'custom_tool_call') {
+              // What the streamed deltas did not carry yet: the rest of a whole input.
+              const already = (call !== undefined ? customInputsSent.get(call) : undefined) ?? '';
+              if (item.input.length > already.length && item.input.startsWith(already)) {
+                pushEvent(emitted, 'response.custom_tool_call_input.delta', { output_index: index, item_id: item.id, delta: item.input.slice(already.length) });
+              }
+              pushEvent(emitted, 'response.custom_tool_call_input.done', { output_index: index, item_id: item.id, input: item.input });
               pushEvent(emitted, 'response.output_item.done', { output_index: index, item });
               continue;
             }

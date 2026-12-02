@@ -170,6 +170,77 @@ export function createStreamToolCallIds(fallback: (index: number) => string): (i
   };
 }
 
+/** The item id of a `custom_tool_call`, which a Responses server starts with `ctc_`. */
+export function openAIResponsesCustomToolCallId(callId: string): string {
+  return callId.startsWith('ctc_') ? callId : `ctc_${callId}`;
+}
+
+/**
+ * The plain-text input of a call to a Responses `custom` tool, which a seller without custom tools called as a
+ * function of one string, `input` (see normalizeResponsesTools). Arguments cut before they closed (an answer
+ * stopped at its output limit) give the input written so far. Arguments without an `input` string are passed
+ * on as their JSON, so the tool shows the model what it sent rather than running on nothing.
+ */
+export function customToolInput(args: Record<string, unknown> | string): string {
+  const parsed = typeof args === 'string' ? (args.trim() === '' ? {} : parseJsonSafe(args)) : args;
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const { input } = parsed as Record<string, unknown>;
+    if (typeof input === 'string') return input;
+    return Object.keys(parsed).length > 0 ? JSON.stringify(parsed) : '';
+  }
+  return typeof args === 'string' ? customToolInputSoFar(args) : '';
+}
+
+const CUSTOM_INPUT_OPENING = /^\s*\{\s*"input"\s*:\s*"/;
+const JSON_ESCAPES: Record<string, string> = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
+
+/**
+ * The part of a custom call's `input` that the arguments streamed so far hold whole: the JSON string after
+ * `{"input":"`, decoded up to its closing quote or up to an escape that has not fully arrived (a surrogate pair
+ * counts as one). It only grows as arguments arrive, so a stream sends the difference as an input delta.
+ */
+export function customToolInputSoFar(args: string): string {
+  const opening = CUSTOM_INPUT_OPENING.exec(args);
+  if (!opening) return '';
+  let out = '';
+  let i = opening[0].length;
+  const hexAt = (at: number): number | null => {
+    const hex = args.slice(at, at + 4);
+    return /^[0-9a-fA-F]{4}$/.test(hex) ? parseInt(hex, 16) : null;
+  };
+  while (i < args.length) {
+    const char = args[i]!;
+    if (char === '"') break;
+    if (char !== '\\') {
+      out += char;
+      i += 1;
+      continue;
+    }
+    const escape = args[i + 1];
+    if (escape === undefined) break;
+    if (escape !== 'u') {
+      out += JSON_ESCAPES[escape] ?? escape;
+      i += 2;
+      continue;
+    }
+    const code = hexAt(i + 2);
+    if (code === null) break;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      // A high surrogate waits for its low half, so a character is never sent in two pieces.
+      if (args.length < i + 12) break;
+      const low = args.slice(i + 6, i + 8) === '\\u' ? hexAt(i + 8) : null;
+      if (low !== null && low >= 0xdc00 && low <= 0xdfff) {
+        out += String.fromCharCode(code, low);
+        i += 12;
+        continue;
+      }
+    }
+    out += String.fromCharCode(code);
+    i += 6;
+  }
+  return out;
+}
+
 export function parseJsonSafe(raw: string): unknown {
   try {
     return JSON.parse(raw) as unknown;
