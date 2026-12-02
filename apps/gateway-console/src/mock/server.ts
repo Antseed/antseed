@@ -964,9 +964,13 @@ const routes: Array<[string, string, Handler]> = [
     requireWorkspace(params['id']!, 'admin')
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(params['period'] ?? '')) throw new MockError(400, 'invalid_period', 'period must be a month, e.g. 2026-10.')
     const statement = mockStatement(params['id']!, params['period']!)
+    const search = new URLSearchParams(window.location.search)
+    const loaded = performance.now() > 8_000
+    // ?funding=pending: the deposit check ends 8 seconds after load; until then the funding is marked as loading.
+    const funding = search.get('funding') === 'pending' && !loaded ? { fundingPending: true } : {}
     // ?settlements=pending: the explorer lists the settlements 8 seconds after load; until then the statement is a draft without them.
-    if (new URLSearchParams(window.location.search).get('settlements') !== 'pending' || performance.now() > 8_000) return statement
-    return { ...statement, status: 'open', issuedAt: null, settlementsPending: true, suppliers: statement.suppliers.map((supplier) => ({ ...supplier, settlements: null })) }
+    if (search.get('settlements') !== 'pending' || loaded) return { ...statement, ...funding }
+    return { ...statement, ...funding, status: 'open', issuedAt: null, settlementsPending: true, suppliers: statement.suppliers.map((supplier) => ({ ...supplier, settlements: null })) }
   }],
   ['GET', '/workspaces/:id/wallet', ({ params }) => {
     const { workspace: ws } = requireWorkspace(params['id']!, 'admin')

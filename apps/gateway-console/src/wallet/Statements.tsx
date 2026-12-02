@@ -189,6 +189,11 @@ const UNLISTED_SETTLEMENTS = 'Settlements not available: the chain explorer has 
 /** Why a draft shows no settlements yet: the explorer is still listing them (`settlementsPending`). */
 const LOADING_SETTLEMENTS = 'Loading this month\'s settlements from the chain explorer; they appear here in a moment.'
 
+/** Whether part of the statement is still being read (`settlementsPending`, `fundingPending`): it is shown, never saved. */
+function loading(statement: PurchaseStatement | undefined): boolean {
+  return Boolean(statement?.settlementsPending || statement?.fundingPending)
+}
+
 function unlistedSettlements(statement: PurchaseStatement): string {
   return statement.settlementsPending ? LOADING_SETTLEMENTS : UNLISTED_SETTLEMENTS
 }
@@ -313,8 +318,8 @@ export function StatementPage({ period }: { period: string }) {
   const statement = useQuery({
     queryKey: qk.statement(workspace.id, period),
     queryFn: () => api.wallet.statement(workspace.id, period),
-    // The gateway answers before the explorer has listed a large month's settlements; it keeps reading them.
-    refetchInterval: (query) => (query.state.data?.settlementsPending ? 3_000 : false),
+    // The gateway answers before the explorer has listed a large month's settlements, or before a deposit check ends; it keeps reading them.
+    refetchInterval: (query) => (loading(query.state.data) ? 3_000 : false),
   })
   const chain = useChain()
   const status = useStatus()
@@ -418,8 +423,9 @@ export function StatementPage({ period }: { period: string }) {
                 </section>
                 <section>
                   <h2 className="gc-statement__label">Money in this month</h2>
+                  {doc.fundingPending && <p className="gc-muted">Checking the workspace's latest deposits; any from this month appear here in a moment.</p>}
                   {doc.funding.deposits.length === 0
-                    ? <p className="gc-muted">No deposits this month.</p>
+                    ? !doc.fundingPending && <p className="gc-muted">No deposits this month.</p>
                     : (
                       <ul className="gc-doc__sources">
                         {doc.funding.deposits.map((deposit) => (
@@ -445,11 +451,11 @@ export function StatementPage({ period }: { period: string }) {
             </article>
             <div className="gc-inline gc-inline--wrap gc-no-print">
               <Switch checked={details} onChange={showDetails} label="Model details" />
-              {/* A saved copy never updates: not before the settlements are read, or it would look like a month without them. */}
-              <Button leadingIcon={<Icon.download size={14} />} onClick={() => window.print()} disabled={doc.settlementsPending}>Print or save as PDF</Button>
-              <Button variant="outline" leadingIcon={<Icon.download size={14} />} onClick={() => downloadCsv(doc, details)} disabled={doc.settlementsPending}>Download CSV</Button>
+              {/* A saved copy never updates: not while settlements or deposits are being read, or it would look like a month without them. */}
+              <Button leadingIcon={<Icon.download size={14} />} onClick={() => window.print()} disabled={loading(doc)}>Print or save as PDF</Button>
+              <Button variant="outline" leadingIcon={<Icon.download size={14} />} onClick={() => downloadCsv(doc, details)} disabled={loading(doc)}>Download CSV</Button>
               {doc.status === 'open' && <Button variant="outline" onClick={() => setEditing(true)}>Billing details</Button>}
-              {doc.settlementsPending && <span className="gc-muted">The PDF and CSV are ready once the settlements load.</span>}
+              {loading(doc) && <span className="gc-muted">The PDF and CSV are ready once the statement has loaded.</span>}
             </div>
           </>
         )}

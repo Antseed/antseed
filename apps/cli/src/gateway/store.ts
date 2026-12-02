@@ -2557,16 +2557,16 @@ export class GatewayStore {
         FROM ledger_entries l
         WHERE ${paidStatementSpendSql('l')} AND l.workspace_id = ? AND l.created_at >= ? AND l.created_at < ?
         GROUP BY l.seller_peer_id, service, l.routing_fee
-      `).all(workspaceId, from, to)) as Array<Record<string, unknown>>
+      `).all(workspaceId, from, to)) as StatementLineSqlRow[]
     return rows.map((row) => ({
-      sellerPeerId: row['seller_peer_id'] as string | null,
-      model: row['service'] as string | null,
-      routingFee: row['routing_fee'] === 1,
-      requests: row['requests'] as number,
-      inputTokens: row['input_tokens'] as number,
-      cachedInputTokens: row['cached_input_tokens'] as number,
-      outputTokens: row['output_tokens'] as number,
-      spentUsdc: row['spent'] as number,
+      sellerPeerId: row.seller_peer_id,
+      model: row.service,
+      routingFee: row.routing_fee === 1,
+      requests: row.requests,
+      inputTokens: row.input_tokens,
+      cachedInputTokens: row.cached_input_tokens,
+      outputTokens: row.output_tokens,
+      spentUsdc: row.spent,
     }))
   }
 
@@ -3086,6 +3086,18 @@ export interface BillingProfileRecord {
   /** Anything else the buyer wants on its statements (a PO number, cost centre, contact). */
   notes: string | null
   updatedAt: number
+}
+
+/** A statement line as both its queries return it (the monthly rollup's and the ledger's). */
+interface StatementLineSqlRow {
+  seller_peer_id: string | null
+  service: string | null
+  routing_fee: number
+  requests: number
+  input_tokens: number
+  cached_input_tokens: number
+  output_tokens: number
+  spent: number
 }
 
 interface BillingProfileRow {

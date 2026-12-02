@@ -31,7 +31,8 @@ const SERVICE = statementServiceSql
 export const paidStatementSpendSql = (alias: string) => `${alias}.kind = 'spend' AND ${alias}.amount_usdc < 0`
 const PAID = paidStatementSpendSql
 
-const KEY_COLUMNS = 'month_start, workspace_id, buyer_identity, seller_peer_id, service, routing_fee'
+/** The rollup's key, workspace first: statements read one workspace's month. */
+const KEY_COLUMNS = 'workspace_id, month_start, buyer_identity, seller_peer_id, service, routing_fee'
 const TOTALS = ['requests', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'spent_usdc'] as const
 
 /** Rows the triggers keep: above `ledger_from`, or at most the backfill's cursor (see `usage-rollup-sql.ts`). */
@@ -48,8 +49,8 @@ function sameLine(alias: string, rolled: string): string {
 
 function keys(alias: string): string[] {
   return [
-    MONTH(`${alias}.created_at`),
     `COALESCE(${alias}.workspace_id, '')`,
+    MONTH(`${alias}.created_at`),
     `${alias}.buyer_identity`,
     `COALESCE(${alias}.seller_peer_id, '')`,
     `COALESCE(${SERVICE(alias)}, '')`,
@@ -96,15 +97,18 @@ const CHANGED = ['workspace_id', 'buyer_identity', 'seller_peer_id', 'model', 's
 export function statementRollupMigrationSql(): string {
   return `
   CREATE TABLE statement_monthly (
-    month_start INTEGER NOT NULL,
     workspace_id TEXT NOT NULL,
+    month_start INTEGER NOT NULL,
     buyer_identity TEXT NOT NULL,
     seller_peer_id TEXT NOT NULL,
     service TEXT NOT NULL,
     routing_fee INTEGER NOT NULL,
     ${TOTALS.map((column) => `${column} INTEGER NOT NULL DEFAULT 0`).join(',\n    ')},
-    PRIMARY KEY (workspace_id, month_start, buyer_identity, seller_peer_id, service, routing_fee)
+    PRIMARY KEY (${KEY_COLUMNS})
   ) WITHOUT ROWID;
+  -- The shared-wallet check: which workspaces paid from a wallet before a month (GatewayStore.workspacesSpendingFrom).
+  CREATE INDEX statement_monthly_buyer_month ON statement_monthly (buyer_identity, month_start, workspace_id)
+    WHERE spent_usdc > 0 AND workspace_id <> '';
   CREATE TABLE statement_rollup_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     ledger_from INTEGER NOT NULL,

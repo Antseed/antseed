@@ -530,6 +530,8 @@ export interface PurchaseStatement {
   settlementsSource: string | null
   /** True on a draft answered while the explorer is still listing the month's settlements (none shown yet, or an earlier read's): ask again shortly. */
   settlementsPending?: boolean
+  /** True while the workspace's deposits are still being checked (`funding` may miss one yet): ask again shortly. */
+  fundingPending?: boolean
   /**
    * How many other workspaces paid from the same wallet by the month's end (not named: a reader may not see them).
    * Settlements are the wallet's: with a shared wallet a seller's settlements also pay the other workspaces' purchases.

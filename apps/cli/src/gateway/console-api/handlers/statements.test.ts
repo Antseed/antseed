@@ -36,6 +36,8 @@ let alsoIndexed = false
 /** Deposits the buyer recorded for the wallet. */
 let history: string[] = []
 const LATE_DEPOSIT = `0x${'e4'.repeat(32)}`
+/** A deposit of March 2026 whose check waits for `depositGate`. */
+const SLOW_DEPOSIT = `0x${'e5'.repeat(32)}`
 let ledgerSeq = 0
 /** The buyer's payment channels (`GET /_antseed/channels`), and whether reading them fails. */
 let channels: Array<Record<string, unknown>> = []
@@ -91,6 +93,7 @@ function setup(): ConsoleRouter {
     resolveChain: async () => CHAIN,
     verifyDeposit: async (_chain, txHash, wallet) => {
       await depositGate
+      if (txHash === SLOW_DEPOSIT) return { txHash, wallet, kind: 'transfer', creditedUsdc: 30_000_000, feeUsdc: 0, blockNumber: 5, blockTime: Date.UTC(2026, 2, 9), sources: [] }
       return txHash === LATE_DEPOSIT ? { txHash, wallet, kind: 'transfer', creditedUsdc: 20_000_000, feeUsdc: 0, blockNumber: 4, blockTime: OCT + 50_000, sources: [] } : null
     },
     statements: {
@@ -418,14 +421,14 @@ test('a settlement list that expires while the statement is built is shown as lo
   }
 })
 
-test('a deposit check that takes long holds neither the statement nor its settlements', async () => {
+test('a deposit check that takes long holds neither the statement nor its settlements, and its deposit appears once checked', async () => {
   const router = setup()
   const path = `/workspaces/${workspaceId}/statements/2026-03`
   store.setBillingProfile(workspaceId, PROFILE)
   now = Date.UTC(2026, 3, 3)
   explorerMonth = [Date.UTC(2026, 2, 1), Date.UTC(2026, 3, 1)]
   const recorded = history
-  history = [`0x${'e5'.repeat(32)}`]
+  history = [SLOW_DEPOSIT]
   const historyReads = () => buyer.requests.filter((req) => req.url.startsWith('/_antseed/deposits/history')).length
   const readsBefore = historyReads()
   let releaseDeposits!: () => void
@@ -434,12 +437,24 @@ test('a deposit check that takes long holds neither the statement nor its settle
   try {
     const waiting = await call(router, 'GET', path, admin()) as PurchaseStatement
     assert.equal(waiting.settlementsPending, true)
+    assert.equal(waiting.fundingPending, true)
     await answer()
     // The console's next poll: the settlements are read, the deposit check still runs (joined, not started again).
     const read = await call(router, 'GET', path, admin()) as PurchaseStatement
     assert.equal(read.settlementsPending, undefined)
-    assert.equal(read.status, 'final')
-    assert.equal(historyReads() - readsBefore, 1, 'one deposit check for both views')
+    assert.equal(read.status, 'final', 'funding is read again on every view: it does not hold the statement back')
+    assert.equal(read.fundingPending, true)
+    assert.deepEqual(read.funding.deposits, [])
+    // The check finishes; the next poll shows its deposit, from the store, without another check.
+    releaseDeposits()
+    let checked = read
+    for (let poll = 0; poll < 50 && checked.fundingPending; poll += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      checked = await call(router, 'GET', path, admin()) as PurchaseStatement
+    }
+    assert.equal(checked.fundingPending, undefined)
+    assert.deepEqual(checked.funding.deposits.map((deposit) => deposit.txHash), [SLOW_DEPOSIT])
+    assert.equal(historyReads() - readsBefore, 1, 'one deposit check for all three views')
   } finally {
     releaseDeposits()
     depositGate = null
