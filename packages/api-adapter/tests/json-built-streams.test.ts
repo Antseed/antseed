@@ -34,7 +34,9 @@ describe('a stream built from a seller\'s JSON answer', () => {
     const start = events.find((e) => e.event === 'message_start')!.data.message;
     const delta = events.find((e) => e.event === 'message_delta')!.data;
     expect(start.id).toBe(answer.id);
-    expect(start.usage).toEqual({ ...answer.usage, output_tokens: 0 });
+    // The output's breakdown comes with the end.
+    const { output_tokens_details: _outputDetails, ...inputUsage } = answer.usage;
+    expect(start.usage).toEqual({ ...inputUsage, output_tokens: 0 });
     expect(delta.delta.stop_reason).toBe(answer.stop_reason);
     expect(delta.usage).toEqual(answer.usage);
     expect(answer.usage).toMatchObject({ input_tokens: 40, cache_read_input_tokens: 60, output_tokens: 7 });

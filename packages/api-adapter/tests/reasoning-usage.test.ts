@@ -43,6 +43,9 @@ function expectNoInventedCount(to: ServiceApiProtocol, usage: Record<string, unk
   expect(usage).not.toHaveProperty('completion_tokens_details');
   if (to === RESPONSES) {
     expect(usage.output_tokens_details).toEqual({ reasoning_tokens: 0 });
+  } else if (to === MESSAGES) {
+    // A whole Messages answer has the field, null when no breakdown was reported (the API reference: "or null").
+    expect(usage.output_tokens_details ?? null).toBeNull();
   } else {
     expect(usage).not.toHaveProperty('output_tokens_details');
   }

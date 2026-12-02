@@ -1801,6 +1801,11 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
     // Never null in a whole Messages answer: one that ended without saying why stopped on its own, or to call its tools.
     stop_reason: anthropicStopReasonFor(response, content.some((block) => block.type === 'tool_use')),
     stop_sequence: null,
+    // Fields every Message has (the API reference's Returns), null with nothing to report: no container tool ran,
+    // no diagnostics were asked for, and no other API gives a refusal's category or explanation.
+    container: null,
+    diagnostics: null,
+    stop_details: null,
     usage: anthropicMessageUsage(response.usage),
   };
 }
@@ -1813,10 +1818,13 @@ function anthropicMessageUsage(usage: ReportedUsage): Record<string, unknown> {
   return {
     cache_creation_input_tokens: null,
     cache_read_input_tokens: null,
+    output_tokens_details: null,
     ...anthropicUsage(usage),
     cache_creation: null,
+    inference_geo: null,
     server_tool_use: null,
     service_tier: null,
+    speed: null,
   };
 }
 

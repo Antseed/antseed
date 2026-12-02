@@ -42,7 +42,7 @@ describe('every field the client API types an answer with (AS29, AB8)', () => {
     expect(json(translate(MESSAGES, CHAT, 200, messagesAnswer([{ type: 'text', text: 'Hi' }]))).choices[0].logprobs).toBeNull();
     expect(json(translate(CHAT, MESSAGES, 200, chatAnswer({}))).usage).toEqual({
       input_tokens: 3, output_tokens: 4, cache_creation_input_tokens: null, cache_read_input_tokens: null,
-      cache_creation: null, server_tool_use: null, service_tier: null,
+      cache_creation: null, inference_geo: null, output_tokens_details: null, server_tool_use: null, service_tier: null, speed: null,
     });
   });
 });
@@ -120,5 +120,45 @@ describe('citations, creation time and refusals after think markup (AS26b, AB24,
   it('releases held think markup before a refusal', () => {
     const body = json(translate(CHAT, MESSAGES, 200, chatAnswer({ content: '<think', refusal: 'No.' })));
     expect(body.content.map((block: { text: string }) => block.text)).toEqual(['<think', 'No.']);
+  });
+});
+
+describe('the fields of a translated Messages answer', () => {
+  const responsesAnswer = (extra: Record<string, unknown> = {}) => ({
+    id: 'resp_1', object: 'response', model: 'example-model', status: 'completed', created_at: 1_700_000_000,
+    output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Hi', annotations: [] }] }],
+    usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 },
+    ...extra,
+  });
+
+  it('a translated Messages answer carries every field the Messages API returns, null when there is nothing to report', () => {
+    const answers: Array<[string, Record<string, any>]> = [
+      ['Chat', json(translate(CHAT, MESSAGES, 200, chatAnswer({})))],
+      ['Responses', json(translate(RESPONSES, MESSAGES, 200, responsesAnswer()))],
+      ['Chat content_filter', json(translate(CHAT, MESSAGES, 200, { ...chatAnswer({}), choices: [{ index: 0, message: { role: 'assistant', content: 'I can' }, finish_reason: 'content_filter' }] }))],
+    ];
+    for (const [label, answer] of answers) {
+      // The Message object's fields (the Messages API reference, Returns): each "X or null" is there.
+      expect({ label, container: answer.container, diagnostics: answer.diagnostics, stop_details: answer.stop_details })
+        .toEqual({ label, container: null, diagnostics: null, stop_details: null });
+      expect(answer).toHaveProperty('stop_sequence', null);
+      expect({ label, ...answer.usage }).toMatchObject({
+        label,
+        cache_creation: null,
+        cache_creation_input_tokens: null,
+        cache_read_input_tokens: null,
+        inference_geo: null,
+        output_tokens_details: null,
+        server_tool_use: null,
+        service_tier: null,
+        speed: null,
+      });
+    }
+    expect(answers[2]![1].stop_reason).toBe('refusal');
+  });
+
+  it('keeps an output_tokens_details the seller reported', () => {
+    const chat = json(translate(CHAT, MESSAGES, 200, chatAnswer({}, { usage: { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7, completion_tokens_details: { reasoning_tokens: 2 } } })));
+    expect(chat.usage.output_tokens_details).toEqual({ thinking_tokens: 2 });
   });
 });

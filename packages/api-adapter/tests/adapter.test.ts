@@ -984,7 +984,7 @@ describe('createStreamingAdapter chat to anthropic', () => {
 
     expect(streamed).toEqual({ input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 50 });
     // The whole answer's usage adds the fields only a whole Messages answer types, null here.
-    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual({ ...streamed, cache_creation_input_tokens: null, cache_creation: null, server_tool_use: null, service_tier: null });
+    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual({ ...streamed, cache_creation_input_tokens: null, output_tokens_details: null, cache_creation: null, inference_geo: null, server_tool_use: null, service_tier: null, speed: null });
   });
 
   it('does not invent input tokens in message_delta when the chat stream reports no usage', () => {
@@ -2433,7 +2433,7 @@ describe('transformResponse responses to anthropic', () => {
       input_tokens: 3000,
       output_tokens: 42,
       cache_read_input_tokens: 34_500_000,
-      cache_creation_input_tokens: null, cache_creation: null, server_tool_use: null, service_tier: null,
+      cache_creation_input_tokens: null, output_tokens_details: null, cache_creation: null, inference_geo: null, server_tool_use: null, service_tier: null, speed: null,
     });
   });
 
@@ -3125,7 +3125,7 @@ describe('createStreamingAdapter responses to anthropic', () => {
 
     expect(streamed).toEqual({ input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 50 });
     // The whole answer's usage adds the fields only a whole Messages answer types, null here.
-    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual({ ...streamed, cache_creation_input_tokens: null, cache_creation: null, server_tool_use: null, service_tier: null });
+    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual({ ...streamed, cache_creation_input_tokens: null, output_tokens_details: null, cache_creation: null, inference_geo: null, server_tool_use: null, service_tier: null, speed: null });
   });
 
   it('takes the input split from response.completed when response.created also carried usage', () => {
