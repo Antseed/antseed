@@ -685,6 +685,8 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
   if (value === 'stop') return 'end_turn';
   if (value === 'length') return 'max_tokens';
   if (value === 'tool_calls' || value === 'function_call') return 'tool_use';
+  // Messages has no `content_filter`: an answer a safety filter stopped is a `refusal`.
+  if (value === 'content_filter') return 'refusal';
   return value;
 }
 

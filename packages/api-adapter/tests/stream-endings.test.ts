@@ -448,10 +448,10 @@ describe('a Responses stream that ends with response.incomplete', () => {
   const notStreamed = (reason: string, to: StreamProtocol): Json =>
     JSON.parse(decoder.decode(transformResponse(body(reason), { from: RESPONSES, to, fallbackModel: 'm' })!.body)) as Json;
 
-  // Which Messages stop reason a content filter becomes is the stop reason table's to say; the stream only agrees with it.
+  // A content filter is Messages' `refusal`, streamed or not.
   it.each([
     ['max_output_tokens', 'max_tokens'],
-    ['content_filter', undefined],
+    ['content_filter', 'refusal'],
   ])('ends normally for a Messages client on %s, like the not-streamed answer', (reason, stopReason) => {
     const events = translate(RESPONSES, MESSAGES, [RESPONSE_CREATED, RESPONSE_TEXT, incomplete(reason)]);
 
@@ -459,7 +459,7 @@ describe('a Responses stream that ends with response.incomplete', () => {
     const delta = JSON.parse(events.at(-2)!.data) as Json;
     expect(delta.usage).toMatchObject({ input_tokens: 100, output_tokens: 7 });
     const answer = notStreamed(reason, MESSAGES);
-    expect(answer.stop_reason).toEqual(stopReason ?? expect.any(String));
+    expect(answer.stop_reason).toBe(stopReason);
     expect(delta.delta.stop_reason).toBe(answer.stop_reason);
     expect(delta.usage).toMatchObject(answer.usage);
   });

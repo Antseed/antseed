@@ -2431,7 +2431,8 @@ describe('transformResponse responses to anthropic', () => {
   it('maps incomplete responses stop reasons to anthropic stop reasons', () => {
     const cases: Array<{ reason: string; expectedStopReason: string }> = [
       { reason: 'max_output_tokens', expectedStopReason: 'max_tokens' },
-      { reason: 'content_filter', expectedStopReason: 'content_filter' },
+      // `content_filter` is no Messages stop reason; a filtered answer is Messages' `refusal`.
+      { reason: 'content_filter', expectedStopReason: 'refusal' },
     ];
 
     for (const { reason, expectedStopReason } of cases) {

@@ -54,17 +54,15 @@ const buffered = (to: ServiceApiProtocol, body: Json, includeReasoning = true): 
 const bufferedAsStream = (to: ServiceApiProtocol, body: Json): Array<{ event: string | null; data: Json }> =>
   sseEvents(decoder.decode(translateChatBody(to, body, true)));
 
-const REASONS: Array<{ finish: string; reason: string; stopReason: string | null }> = [
+const REASONS: Array<{ finish: string; reason: string; stopReason: string }> = [
   { finish: 'length', reason: 'max_output_tokens', stopReason: 'max_tokens' },
-  // Messages has no stop reason for another vendor's filter (`refusal` is Claude's own). Which one it should get is
-  // the stop-reason table's question, left open here: these tests only require that it does not read as finished.
-  { finish: 'content_filter', reason: 'content_filter', stopReason: null },
+  // Messages names an answer its safety filter stopped `refusal`; `content_filter` is no Messages stop reason.
+  { finish: 'content_filter', reason: 'content_filter', stopReason: 'refusal' },
 ];
 
-/** A Messages stop reason for this cut: the one named, or any but a finished turn's. */
-const expectStopReason = (actual: unknown, stopReason: string | null): void => {
-  if (stopReason !== null) expect(actual).toBe(stopReason);
-  else expect(actual).not.toBe('end_turn');
+/** The Messages stop reason for this cut. */
+const expectStopReason = (actual: unknown, stopReason: string): void => {
+  expect(actual).toBe(stopReason);
 };
 
 const lastResponseEvent = (events: Array<{ event: string | null; data: Json }>) =>
@@ -142,15 +140,14 @@ describe('a chat answer that finished, for a Responses client', () => {
 });
 
 describe.each(REASONS)('a chat answer cut by finish_reason $finish, for a Messages client', ({ finish, stopReason }) => {
-  const named = stopReason ?? 'that is not end_turn';
-  it(`streams a stop_reason ${named}`, () => {
+  it(`streams a stop_reason ${stopReason}`, () => {
     const events = translateChatStream(MESSAGES, cutStream(finish, 'text'));
     const delta = events.find((e) => e.event === 'message_delta')!;
     expectStopReason(delta.data.delta.stop_reason, stopReason);
     expect(events.at(-1)!.event).toBe('message_stop');
   });
 
-  it(`answers a stop_reason ${named} buffered, sent as JSON or as a stream`, () => {
+  it(`answers a stop_reason ${stopReason} buffered, sent as JSON or as a stream`, () => {
     expectStopReason(buffered(MESSAGES, chatBody(finish, 'text')).stop_reason, stopReason);
     const events = bufferedAsStream(MESSAGES, chatBody(finish, 'text'));
     expectStopReason(events.find((e) => e.event === 'message_delta')!.data.delta.stop_reason, stopReason);
