@@ -110,7 +110,14 @@ export function anthropicReasoningEffortFields(effort: string): Record<string, u
 
 export type CanonicalContentPart =
   | { type: 'text'; text: string }
-  | { type: 'image'; url?: string; mediaType?: string; data?: string };
+  | {
+    type: 'image';
+    url?: string;
+    mediaType?: string;
+    data?: string;
+    /** The OpenAI protocols' `detail` (`auto`, `low`, `high`, ...), copied as the client wrote it; Messages has none. */
+    detail?: string;
+  };
 
 export type CanonicalResponseMessagePhase = 'commentary' | 'final_answer';
 
@@ -1102,7 +1109,7 @@ function renderCanonicalContentToOpenAIChat(content: CanonicalContentPart[]): st
       continue;
     }
     const url = imageUrlFromCanonicalPart(part);
-    if (url) rendered.push({ type: 'image_url', image_url: { url } });
+    if (url) rendered.push({ type: 'image_url', image_url: { url, ...(part.detail ? { detail: part.detail } : {}) } });
   }
   return rendered;
 }
@@ -1115,7 +1122,8 @@ function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[]
       continue;
     }
     const url = imageUrlFromCanonicalPart(part);
-    if (url) rendered.push({ type: 'input_image', image_url: url });
+    // `detail` is required on a Responses input_image; `auto` is its default.
+    if (url) rendered.push({ type: 'input_image', image_url: url, detail: part.detail ?? 'auto' });
   }
   return rendered;
 }
@@ -1150,10 +1158,10 @@ function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] 
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
     if (block.type === 'image_url' && block.image_url && typeof block.image_url === 'object') {
-      const url = (block.image_url as Record<string, unknown>).url;
-      return typeof url === 'string' ? [canonicalImageFromUrl(url)] : [];
+      const { url, detail } = block.image_url as Record<string, unknown>;
+      return typeof url === 'string' ? [canonicalImageFromUrl(url, detail)] : [];
     }
-    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url)];
+    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
     return [];
   });
 }
@@ -1165,14 +1173,15 @@ function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPa
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
-    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url)];
+    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
     return [];
   });
 }
 
-function canonicalImageFromUrl(url: string): CanonicalContentPart {
+function canonicalImageFromUrl(url: string, detail?: unknown): CanonicalContentPart {
   const data = url.match(/^data:([^;,]+);base64,(.*)$/);
-  return data ? { type: 'image', mediaType: data[1], data: data[2] } : { type: 'image', url };
+  const image: CanonicalContentPart = data ? { type: 'image', mediaType: data[1], data: data[2] } : { type: 'image', url };
+  return typeof detail === 'string' && detail.length > 0 ? { ...image, detail } : image;
 }
 
 function canonicalImageFromAnthropicSource(source: unknown): CanonicalContentPart | undefined {

@@ -105,3 +105,43 @@ describe('assistant history sent to a Responses seller', () => {
   });
 });
 
+describe('image detail', () => {
+  it('carries a Chat image detail to a Responses input_image', () => {
+    const body = translate(CHAT, RESPONSES, {
+      messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png', detail: 'low' } }] }],
+    });
+
+    expect(body.input).toEqual([
+      { type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/a.png', detail: 'low' }] },
+    ]);
+  });
+
+  it('carries a Responses image detail to a Chat image_url', () => {
+    const body = translate(RESPONSES, CHAT, {
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/a.png', detail: 'high' }] }],
+    });
+
+    expect(body.messages).toEqual([
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png', detail: 'high' } }] },
+    ]);
+  });
+
+  it('writes the required Responses detail as auto when the source has none', () => {
+    const body = translate(MESSAGES, RESPONSES, {
+      messages: [{ role: 'user', content: [anthropicImage] }],
+    });
+
+    expect(body.input).toEqual([
+      { type: 'message', role: 'user', content: [{ type: 'input_image', image_url: pngDataUrl, detail: 'auto' }] },
+    ]);
+  });
+
+  it('is dropped for a Messages seller, whose image has no detail', () => {
+    const body = translate(RESPONSES, MESSAGES, {
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_image', image_url: pngDataUrl, detail: 'low' }] }],
+    });
+
+    expect(body.messages).toEqual([{ role: 'user', content: [anthropicImage] }]);
+  });
+});
+
