@@ -5,7 +5,10 @@ import styles from './Pay.module.css';
 import {PAINTINGS} from '../../lib/paintings';
 
 export type Coin = {src: string; night?: string; width: number; height: number; alt: string};
-export type PayPath = {title: string; coin: Coin; features: readonly Feature[]; actions: readonly ActionLink[]};
+/** `desktopDownload`: the action is Antseed Desktop's download (DownloadButton), with its own label: the installer on a computer,
+ *  /get-started on a phone or tablet. */
+export type PayAction = ActionLink | {desktopDownload: true; label: string; variant?: ActionLink['variant']};
+export type PayPath = {title: string; coin: Coin; features: readonly Feature[]; actions: readonly PayAction[]};
 
 /** A point on about two short lines. */
 const point = (text: ReactNode) => <span className={styles.point}>{text}</span>;
@@ -29,7 +32,7 @@ export const PAY_PATHS: readonly PayPath[] = [
       {icon: 'check', text: point('The provider settles on Base and the unused budget returns to you.')},
     ],
     actions: [
-      {href: 'https://github.com/Antseed/antseed/releases/latest', label: 'Start earning'},
+      {label: 'Start earning', desktopDownload: true},
       {href: '/docs/payments/', label: 'How payments work', variant: 'ghost'},
     ],
   },
