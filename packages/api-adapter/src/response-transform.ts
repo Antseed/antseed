@@ -11,7 +11,8 @@ import {
   type NamespacedToolNames,
 } from './canonical.js';
 import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
-import { answerFailure, CHAT_FAILED_FINISH_MESSAGE, CHAT_FAILED_FINISH_REASON, encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesAnswerFromSse, responsesEndTurn, responsesFailure } from './utils.js';
+import { answerFailure, CHAT_FAILED_FINISH_MESSAGE, CHAT_FAILED_FINISH_REASON, encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesEndTurn, responsesFailure, toolArgumentsWhole, type AnswerFailure } from './utils.js';
+import { answerFromSse } from './sse-answer.js';
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -40,7 +41,7 @@ const FAILED_ANSWER_STATUS = 502;
  * that sends it again gets the same failure, so it gets a 400, which no client retries.
  */
 const REQUEST_FAILURE_CODES: ReadonlySet<string> = new Set([
-  'invalid_prompt', 'data_residency_mismatch', 'bio_policy', 'misalignment_policy_violation',
+  'invalid_prompt', 'context_length_exceeded', 'data_residency_mismatch', 'bio_policy', 'misalignment_policy_violation',
   'invalid_image', 'invalid_image_format', 'invalid_base64_image', 'invalid_image_url', 'image_too_large',
   'image_too_small', 'image_parse_error', 'image_content_policy_violation', 'invalid_image_mode',
   'image_file_too_large', 'unsupported_image_media_type', 'empty_image_file', 'failed_to_download_image',
@@ -84,23 +85,23 @@ export function transformResponse(
   if (response.statusCode >= 400) {
     return transformErrorResponse(response, json ?? plainTextError(response.body), options);
   }
-  // A request translated to Responses always streams (see transformRequest). A seller that streamed the answer
-  // to a client that did not ask to stream gives its final Response, which then reads as its JSON answer would.
-  const parsed = json ?? (options.from === 'openai-responses' ? responsesAnswerFromSse(new TextDecoder().decode(response.body)) : null);
-  if (!parsed) return response;
+  // A request translated to Responses always streams (see transformRequest), and any seller may stream an answer
+  // the client did not ask to stream: its whole stream reads as the JSON answer it stands for (see answerFromSse).
+  let parsed = json;
+  if (!parsed) {
+    const fromStream = answerFromSse(options.from, new TextDecoder().decode(response.body));
+    if (fromStream && 'failure' in fromStream) return failedAnswer(response, fromStream.failure, options);
+    parsed = fromStream?.answer ?? null;
+  }
+  // A 2xx body that is no answer of the seller's API (not JSON, cut, or an error) is never passed on as one.
+  if (!parsed) return failedAnswer(response, { message: NOT_AN_ANSWER_MESSAGE, code: null }, options);
 
   // A Responses answer that failed or was cancelled is no answer, whatever its status: the client gets the
-  // failure as an error, as the stream's `response.failed` gives it one.
-  const failure = options.from === 'openai-responses' ? responsesFailure(parsed)
+  // failure as an error, as the stream's `response.failed` gives it one. So is any body that holds no answer.
+  const failure = options.from === 'openai-responses' ? responsesFailure(parsed) ?? responsesNonAnswer(parsed)
     : options.from === 'openai-chat-completions' ? chatAnswerFailure(parsed)
-      : null;
-  if (failure) {
-    return transformErrorResponse(
-      { ...response, statusCode: failedAnswerStatus(failure.code) },
-      { error: { message: failure.message, type: failure.code ?? 'api_error', code: failure.code } },
-      options,
-    );
-  }
+      : messagesAnswerFailure(parsed);
+  if (failure) return failedAnswer(response, failure, options);
 
   const read = normalize(parsed, {
     id: fallbackResponseId(response.requestId, options.to),
@@ -112,6 +113,10 @@ export function transformResponse(
     options.from === 'openai-chat-completions' ? withoutLeadingThinkMarkup(read, options.fallbackModel ?? null) : read,
     options.maxOutputTokens,
   );
+  // A tool call whose arguments are not whole JSON, in an answer nothing cut, is no call a client may act on.
+  if (!isCutStop(normalized.stopReason) && normalized.output.some((item) => item.type === 'function_call' && !toolArgumentsWhole(item.arguments))) {
+    return failedAnswer(response, { message: INVALID_TOOL_ARGUMENTS_MESSAGE, code: null }, options);
+  }
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = withNamespacedCalls(
     options.includeReasoning === true ? normalized : withoutReasoning,
@@ -182,12 +187,74 @@ function withoutLeadingThinkMarkup(response: CanonicalLlmResponse, requestedMode
   };
 }
 
-/** Why a Chat answer failed, when it ended with the `error` finish reason (see CHAT_FAILED_FINISH_REASON); null otherwise. */
-function chatAnswerFailure(body: Record<string, unknown>): { message: string; code: string | null } | null {
+/** What a client is told for a 2xx body that is no answer of the seller's API. */
+const NOT_AN_ANSWER_MESSAGE = 'The upstream answered with a body that holds no response';
+/** What a client is told for a tool call whose arguments are not whole JSON in an answer nothing cut. */
+const INVALID_TOOL_ARGUMENTS_MESSAGE = 'The upstream returned a tool call whose arguments are not valid JSON';
+
+/** Whether an answer was cut short (by its output limit or a content filter), so its last call may be partial. */
+function isCutStop(stopReason: string | null): boolean {
+  return stopReason === 'length' || stopReason === 'content_filter';
+}
+
+/** The seller's failed answer as an error in the client's API shape, with the status that fits it. */
+function failedAnswer(
+  response: SerializedHttpResponse,
+  failure: AnswerFailure & { statusCode?: number },
+  options: ServiceApiResponseTransformOptions,
+): SerializedHttpResponse {
+  return transformErrorResponse(
+    { ...response, statusCode: failure.statusCode ?? failedAnswerStatus(failure.code) },
+    { error: { message: failure.message, code: failure.code, ...(failure.errorType ? { type: failure.errorType } : {}), ...(failure.param !== undefined ? { param: failure.param } : {}) } },
+    options,
+  );
+}
+
+/**
+ * Why a Chat answer failed: it ended with the `error` finish reason (see CHAT_FAILED_FINISH_REASON), or it holds
+ * no choice with a message (an error body sent with a 2xx, or no answer at all). Null for an answer.
+ */
+function chatAnswerFailure(body: Record<string, unknown>): AnswerFailure | null {
   const choice = Array.isArray(body.choices) ? body.choices[0] as Record<string, unknown> | undefined : undefined;
-  if (!choice || choice.finish_reason !== CHAT_FAILED_FINISH_REASON) return null;
   const reported = body.error && typeof body.error === 'object' ? answerFailure(body) : null;
+  if (!choice || typeof choice !== 'object' || !choice.message || typeof choice.message !== 'object') {
+    return reported ?? { message: NOT_AN_ANSWER_MESSAGE, code: null };
+  }
+  if (choice.finish_reason !== CHAT_FAILED_FINISH_REASON) return null;
   return reported ?? { message: CHAT_FAILED_FINISH_MESSAGE, code: null };
+}
+
+/** The status the Messages API gives each error type, for an error body a seller sent with a 2xx. */
+const ANTHROPIC_ERROR_STATUSES: Readonly<Record<string, number>> = {
+  invalid_request_error: 400,
+  authentication_error: 401,
+  billing_error: 402,
+  permission_error: 403,
+  not_found_error: 404,
+  request_too_large: 413,
+  rate_limit_error: 429,
+  api_error: 500,
+  timeout_error: 504,
+  overloaded_error: 529,
+};
+
+/** Why a Messages body is no answer: an error body (`type: 'error'`), or no `content` list. Null for an answer. */
+function messagesAnswerFailure(body: Record<string, unknown>): (AnswerFailure & { statusCode?: number }) | null {
+  if (body.type === 'error') {
+    const failure = answerFailure(body);
+    const error = body.error && typeof body.error === 'object' ? body.error as Record<string, unknown> : {};
+    const status = typeof error.type === 'string' ? ANTHROPIC_ERROR_STATUSES[error.type] : undefined;
+    return { ...failure, ...(status !== undefined ? { statusCode: status } : {}) };
+  }
+  return Array.isArray(body.content) ? null : { message: NOT_AN_ANSWER_MESSAGE, code: null };
+}
+
+/** Why a Responses body is no finished answer: a job still queued or running, or a body with no `output` list. */
+function responsesNonAnswer(body: Record<string, unknown>): AnswerFailure | null {
+  if (body.status === 'queued' || body.status === 'in_progress') {
+    return { message: `The upstream answered with a response that is still ${body.status as string}`, code: null };
+  }
+  return Array.isArray(body.output) ? null : { message: NOT_AN_ANSWER_MESSAGE, code: null };
 }
 
 /** The answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `finishReasonWithCutToolCall`). */
@@ -230,7 +297,7 @@ function transformErrorResponse(
 ): SerializedHttpResponse {
   const body = options.to === 'anthropic-messages'
     ? { type: 'error', error: { type: anthropicErrorType(response.statusCode), message: extractErrorMessage(parsed) }, request_id: null }
-    : { error: normalizeOpenAIError(parsed) };
+    : { error: normalizeOpenAIError(parsed, response.statusCode) };
   return {
     ...response,
     headers: jsonHeaders(response.headers),
@@ -245,6 +312,7 @@ const ANTHROPIC_ERROR_TYPES: Readonly<Record<number, string>> = {
   402: 'billing_error',
   403: 'permission_error',
   404: 'not_found_error',
+  408: 'timeout_error',
   409: 'conflict_error',
   413: 'request_too_large',
   429: 'rate_limit_error',
@@ -476,8 +544,22 @@ function fallbackResponseId(requestId: string, targetProtocol: ServiceApiProtoco
   return `chatcmpl-${requestId}`;
 }
 
+/**
+ * The OpenAI error type for an error that names none, from its status: the types the OpenAI APIs answer with,
+ * `rate_limit_exceeded` for a 429 and `server_error` for a 5xx.
+ */
+function openAIErrorTypeFor(statusCode: number): string {
+  if (statusCode === 401) return 'authentication_error';
+  if (statusCode === 403) return 'permission_error';
+  if (statusCode === 404) return 'not_found_error';
+  if (statusCode === 408) return 'timeout_error';
+  if (statusCode === 429) return 'rate_limit_exceeded';
+  if (statusCode >= 500) return 'server_error';
+  return 'invalid_request_error';
+}
+
 /** An OpenAI error object: its `code` and `param` are always there, null when the seller named none. */
-function normalizeOpenAIError(parsed: Record<string, unknown>): Record<string, unknown> {
+function normalizeOpenAIError(parsed: Record<string, unknown>, statusCode: number): Record<string, unknown> {
   const error = parsed.error;
   if (error && typeof error === 'object' && !Array.isArray(error)) {
     const errorPayload = error as Record<string, unknown>;
@@ -486,11 +568,11 @@ function normalizeOpenAIError(parsed: Record<string, unknown>): Record<string, u
       param: null,
       ...errorPayload,
       message: typeof errorPayload.message === 'string' ? errorPayload.message : extractErrorMessage(parsed),
-      type: typeof errorPayload.type === 'string' ? errorPayload.type : 'api_error',
+      type: typeof errorPayload.type === 'string' ? errorPayload.type : openAIErrorTypeFor(statusCode),
     };
   }
 
-  let type = 'api_error';
+  let type = openAIErrorTypeFor(statusCode);
   if (typeof error === 'string' && error.length > 0) {
     type = error;
   } else if (typeof parsed.type === 'string' && parsed.type.length > 0) {

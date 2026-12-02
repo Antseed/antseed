@@ -122,7 +122,7 @@ describe('think markup leaked at the start of a chat answer', () => {
       if (reasoning) expect(responses.output[0].content).toEqual([{ type: 'reasoning_text', text: reasoning }]);
 
       const messages = buffered('anthropic-messages', chatBody(content));
-      expect(messages.content.filter((block: Json) => block.type === 'text')).toEqual(text ? [{ type: 'text', text }] : []);
+      expect(messages.content.filter((block: Json) => block.type === 'text')).toEqual(text ? [{ type: 'text', text, citations: null }] : []);
       expect(messages.content.filter((block: Json) => block.type === 'thinking').map((block: Json) => block.thinking)).toEqual(reasoning ? [reasoning] : []);
 
       const sse = decoder.decode(translateChatBody('openai-responses', chatBody(content), true));
@@ -242,7 +242,7 @@ describe('think markup that is part of the answer', () => {
     const answer = buffered('openai-responses', chatBody(content));
     expect(answer.output_text).toBe(content);
     expect(answer.output.map((item: Json) => item.type)).toEqual(['message']);
-    expect(buffered('anthropic-messages', chatBody(content)).content).toEqual([{ type: 'text', text: content }]);
+    expect(buffered('anthropic-messages', chatBody(content)).content).toEqual([{ type: 'text', text: content, citations: null }]);
   });
 
   it('is stripped only once, at the start: a second closing tag stays', () => {
@@ -295,7 +295,7 @@ describe('think markup from a Messages or Responses seller', () => {
 
   it('is the answer\'s own text in a buffered Responses answer', () => {
     expect(translate('openai-responses', 'openai-chat-completions', responsesAnswer(LITERAL)).choices[0].message.content).toBe(LITERAL);
-    expect(translate('openai-responses', 'anthropic-messages', responsesAnswer(LITERAL)).content).toEqual([{ type: 'text', text: LITERAL }]);
+    expect(translate('openai-responses', 'anthropic-messages', responsesAnswer(LITERAL)).content).toEqual([{ type: 'text', text: LITERAL, citations: null }]);
   });
 
   it('is the answer\'s own text in a streamed Messages or Responses answer', () => {

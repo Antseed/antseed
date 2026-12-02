@@ -789,7 +789,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         if (type === 'response.completed' || type === 'response.incomplete') {
           const response = objectValue(data.response);
           // A final record that says failed or cancelled is no answer, as the same answer buffered is not
-          // (see responsesAnswerFromSse). `response.incomplete` stays incomplete whatever its record says.
+          // (see answerFromSse). `response.incomplete` stays incomplete whatever its record says.
           const failure = type === 'response.completed' ? responsesFailure(response) : null;
           if (failure) {
             emitted.push({ type: 'response_error', ...failure });

@@ -339,6 +339,14 @@ export interface CanonicalLlmResponse {
   usage: ReportedUsage;
 }
 
+/**
+ * The id of a call its seller gave none: the answer's id and the call's place in it, so no call of another
+ * answer has it (a client keys tool results by id), with only the characters every API takes in an id.
+ */
+export function madeUpCallId(prefix: string, responseId: string, index: number): string {
+  return `${prefix}_${responseId.replace(/[^a-zA-Z0-9_-]/g, '_')}_${index + 1}`;
+}
+
 function responseFunctionCallId(id: string): string {
   return id.startsWith('fc_') ? id : `fc_${id}`;
 }
@@ -1030,7 +1038,7 @@ export function normalizeOpenAIChatResponseBody(
     const sellerId = sellerIdOf(toolCall);
     output.push({
       type: 'function_call',
-      id: sellerId.length > 0 ? sellerId : takeMadeUp(`call_${index + 1}`),
+      id: sellerId.length > 0 ? sellerId : takeMadeUp(madeUpCallId('call', id, index)),
       name: typeof fn.name === 'string' ? fn.name : '',
       arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {}),
     });
@@ -1058,6 +1066,8 @@ export function normalizeOpenAIResponsesResponseBody(
   const output: CanonicalOutputItem[] = [];
 
   const items = Array.isArray(body.output) ? body.output : [];
+  // A call the seller marks incomplete was cut, whatever the answer's status says.
+  let cutCall = false;
   for (const itemRaw of items) {
     if (!itemRaw || typeof itemRaw !== 'object') continue;
     const item = itemRaw as Record<string, unknown>;
@@ -1079,11 +1089,14 @@ export function normalizeOpenAIResponsesResponseBody(
         name: typeof item.name === 'string' ? item.name : '',
         arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {}),
       });
+      if (item.status === 'incomplete') cutCall = true;
     }
   }
 
   const usage = extractReportedUsage(body, 'openai-responses');
-  const stopReason = responsesFinishReason(body, output.some((item) => item.type === 'function_call'));
+  const stopReason = cutCall
+    ? 'length'
+    : responsesFinishReason(body, output.some((item) => item.type === 'function_call'));
   return { id, model, output, stopReason, usage };
 }
 
@@ -1116,9 +1129,10 @@ export function normalizeAnthropicMessagesResponseBody(
         type: 'function_call',
         id: typeof block.id === 'string' ? block.id : '',
         name: typeof block.name === 'string' ? block.name : '',
+        // Input that is not an object (a cut stream's partial JSON) stays text, so it reads as no whole call.
         arguments: block.input && typeof block.input === 'object' && !Array.isArray(block.input)
           ? block.input as Record<string, unknown>
-          : {},
+          : typeof block.input === 'string' ? block.input : {},
       });
     }
   }
@@ -1148,7 +1162,7 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
   const calls = response.output
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'function_call' }> => item.type === 'function_call');
   // No two calls of one answer share an id, even ones that differed only by an `fc_` prefix.
-  const callIds = uniqueToolCallIds(calls.map((item) => chatFunctionCallId(item.id)), (index) => `call_${index + 1}`);
+  const callIds = uniqueToolCallIds(calls.map((item) => chatFunctionCallId(item.id)), (index) => madeUpCallId('call', response.id, index));
   const toolCalls = calls
     .map((item, index) => ({
       id: callIds[index]!,
@@ -1224,7 +1238,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
   // No two calls share a call_id, and no two items an id: `abc` and `fc_abc` would both be item `fc_abc`.
   const calls = response.output
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'function_call' }> => item.type === 'function_call');
-  const callIds = new Map(uniqueToolCallIds(calls.map((item) => item.id), (index) => `call_${index + 1}`)
+  const callIds = new Map(uniqueToolCallIds(calls.map((item) => item.id), (index) => madeUpCallId('call', response.id, index))
     .map((id, index) => [calls[index]!, id] as const));
   const takeItemId = createUniqueIds();
   for (const item of response.output) {
@@ -1283,12 +1297,13 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
   // No two tool_use blocks share an id, and none is empty: a client sends each back in its tool_result.
   const calls = response.output
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'function_call' }> => item.type === 'function_call');
-  const callIds = new Map(uniqueToolCallIds(calls.map((item) => item.id), (index) => `toolu_${index + 1}`)
+  const callIds = new Map(uniqueToolCallIds(calls.map((item) => item.id), (index) => madeUpCallId('toolu', response.id, index))
     .map((id, index) => [calls[index]!, id] as const));
   for (const item of response.output) {
     // Messages has no refusal block: the refusal is the answer's text, and its stop reason says it refused.
     if (item.type === 'text' || item.type === 'refusal') {
-      content.push({ type: 'text', text: item.text });
+      // Every Messages text block has its citations, null when it cites nothing.
+      content.push({ type: 'text', text: item.text, citations: null });
       continue;
     }
     content.push({

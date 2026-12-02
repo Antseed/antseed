@@ -417,8 +417,16 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
   const separateCached = toNonNegativeInt(usage.cache_read_input_tokens ?? usage.prompt_cache_hit_tokens);
 
   const isSubsetShape = hasPromptTokens || inputDetails.cached_tokens !== undefined;
-  const cachedInputTokens = Math.max(subsetCached, separateCached);
-  const rawInput = isSubsetShape ? baseInput : baseInput + cacheCreationInputTokens;
+  // Messages compaction: the top-level counts leave out the sampling step that wrote the summary, which is billed
+  // too. Its usage is a `compaction` entry of `iterations` (the API docs: sum the iterations for the total).
+  const compaction = !isSubsetShape && Array.isArray(usage.iterations)
+    ? usage.iterations.filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === 'object' && (entry as Record<string, unknown>).type === 'compaction')
+    : [];
+  const compactionFresh = compaction.reduce((total, entry) => total + toNonNegativeInt(entry.input_tokens) + toNonNegativeInt(entry.cache_creation_input_tokens), 0);
+  const compactionCached = compaction.reduce((total, entry) => total + toNonNegativeInt(entry.cache_read_input_tokens), 0);
+  const compactionOutput = compaction.reduce((total, entry) => total + toNonNegativeInt(entry.output_tokens), 0);
+  const cachedInputTokens = Math.max(subsetCached, separateCached) + compactionCached;
+  const rawInput = isSubsetShape ? baseInput : baseInput + cacheCreationInputTokens + compactionFresh;
   const freshInputTokens = isSubsetShape
     ? Math.max(0, rawInput - cachedInputTokens)
     : rawInput;
@@ -426,7 +434,7 @@ export function extractUsage(parsed: Record<string, unknown>): TokenUsage {
     ? rawInput
     : rawInput + cachedInputTokens;
 
-  return { inputTokens, outputTokens, freshInputTokens, cachedInputTokens };
+  return { inputTokens, outputTokens: outputTokens + compactionOutput, freshInputTokens, cachedInputTokens };
 }
 
 export function extractProviderResponseFacts(parsed: Record<string, unknown>): ProviderResponseFacts {
@@ -820,9 +828,9 @@ export function finishReasonWithCutToolCall(
  * counterpart for, or none at all, is the end of a turn: `tool_use` when the answer calls a tool, else `end_turn`.
  */
 export function mapFinishReasonToAnthropicStopReason(value: unknown, hasToolCalls: boolean): string {
-  if (value === 'stop') return 'end_turn';
+  // A finished turn says what the answer holds: `tool_use` exactly when it calls a tool, whatever the seller said.
+  if (value === 'stop' || value === 'tool_calls' || value === 'function_call') return hasToolCalls ? 'tool_use' : 'end_turn';
   if (value === 'length') return 'max_tokens';
-  if (value === 'tool_calls' || value === 'function_call') return 'tool_use';
   // Messages has no `content_filter`: an answer a safety filter stopped is a `refusal`.
   if (value === 'content_filter') return 'refusal';
   return hasToolCalls ? 'tool_use' : 'end_turn';
@@ -836,6 +844,8 @@ const CHAT_FINISH_REASONS = new Set(['stop', 'length', 'tool_calls', 'content_fi
  * outside Chat's set, or none at all, is the end of a turn: `tool_calls` when the answer calls a tool, else `stop`.
  */
 export function chatFinishReason(finishReason: unknown, hasToolCalls: boolean): string {
+  // A finished turn says what the answer holds: `tool_calls` exactly when it calls a tool, whatever the seller said.
+  if (finishReason === 'stop' || finishReason === 'tool_calls') return hasToolCalls ? 'tool_calls' : 'stop';
   if (typeof finishReason === 'string' && CHAT_FINISH_REASONS.has(finishReason)) return finishReason;
   return hasToolCalls ? 'tool_calls' : 'stop';
 }
@@ -881,7 +891,7 @@ export function openAIResponsesItemStatus(
 }
 
 /** Whether a tool call's arguments end where they should: none at all, or one whole JSON value. */
-function toolArgumentsWhole(args: unknown): boolean {
+export function toolArgumentsWhole(args: unknown): boolean {
   if (typeof args !== 'string' || args.trim() === '') return true;
   try {
     JSON.parse(args);
@@ -976,6 +986,10 @@ export function extractErrorMessage(parsed: Record<string, unknown>): string {
 export interface AnswerFailure {
   message: string;
   code: string | null;
+  /** The error's own type, when the seller gave one beside its code. */
+  errorType?: string;
+  /** The request parameter the error names, when the seller named one. */
+  param?: string | null;
 }
 
 /** The failure a report describes, in any of the standards: a relay's plain text, or a JSON error or failed answer. */
@@ -988,7 +1002,14 @@ export function answerFailure(failure: unknown): AnswerFailure {
     ? body.error as Record<string, unknown>
     : {};
   const code = [error.code, error.type, body.code].find((value) => typeof value === 'string');
-  return { message: extractErrorMessage(body), code: typeof code === 'string' ? code : null };
+  const type = typeof error.type === 'string' && error.type.length > 0 ? error.type : undefined;
+  const param = typeof error.param === 'string' || error.param === null ? error.param as string | null : undefined;
+  return {
+    message: extractErrorMessage(body),
+    code: typeof code === 'string' ? code : null,
+    ...(type ? { errorType: type } : {}),
+    ...(param !== undefined ? { param } : {}),
+  };
 }
 
 /**
@@ -1014,54 +1035,6 @@ export const CHAT_FAILED_FINISH_MESSAGE = 'The upstream reported that generating
 
 /** What a client is told when a seller's stream stopped before its answer ended. */
 export const STREAM_CUT_OFF_MESSAGE = 'The upstream ended the stream before the response finished';
-
-/**
- * The Response a Responses seller's whole event stream ends with, read as its JSON answer would be: the record
- * of `response.completed` or `response.incomplete`, with the items the stream finished when the record lists
- * none. A stream that failed (`response.failed`, an error event) or stopped before its end gives a `failed`
- * Response saying why (see `responsesFailure`). Null when the text is no Responses stream.
- */
-export function responsesAnswerFromSse(text: string): Record<string, unknown> | null {
-  const asRecord = (value: unknown): Record<string, unknown> =>
-    value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  const failed = (failure: AnswerFailure): Record<string, unknown> => ({ object: 'response', status: 'failed', error: failure });
-  // Keyed by the seller's output_index, which no array is ever indexed with: a huge index would make one.
-  const finishedItems = new Map<number, unknown>();
-  let isResponsesStream = false;
-  // The text is whole: its last event ends with it.
-  for (const event of parseSseBuffer(`${text}\n\n`).events) {
-    if (event.data === '[DONE]') continue;
-    const parsed = parseJsonSafe(event.data);
-    if (isSseFailure(event, parsed)) return failed(answerFailure(parsed));
-    const data = asRecord(parsed);
-    const type = typeof data.type === 'string' ? data.type : event.event;
-    if (!type?.startsWith('response.')) continue;
-    isResponsesStream = true;
-    // Any index orders the item, as a live stream keeps an item whatever its index.
-    if (type === 'response.output_item.done' && Number.isFinite(data.output_index)) {
-      finishedItems.set(data.output_index as number, data.item);
-      continue;
-    }
-    // A failed record says why in its error, as responsesFailure reads it for the status `failed`.
-    if (type === 'response.failed') return failed(answerFailure(asRecord(data.response)));
-    if (type === 'response.completed' || type === 'response.incomplete') {
-      const response = asRecord(data.response);
-      const listed = Array.isArray(response.output) && response.output.length > 0;
-      return {
-        ...response,
-        // The event says the answer is incomplete, whether its record repeats the status or not.
-        status: type === 'response.incomplete' ? 'incomplete' : response.status ?? 'completed',
-        output: listed ? response.output : streamItems(finishedItems),
-      };
-    }
-  }
-  return isResponsesStream ? failed({ message: STREAM_CUT_OFF_MESSAGE, code: null }) : null;
-}
-
-/** The items a stream finished, in output_index order. */
-function streamItems(items: Map<number, unknown>): unknown[] {
-  return [...items.keys()].sort((a, b) => a - b).map((index) => items.get(index)).filter((item) => item && typeof item === 'object');
-}
 
 /**
  * Whether an SSE event reports a failure, in any of the standards: an `event: error` frame (a seller's

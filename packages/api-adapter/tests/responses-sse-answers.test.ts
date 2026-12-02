@@ -34,7 +34,7 @@ describe('a Responses seller that streamed to a client that did not ask to strea
     expect(chat.usage).toMatchObject({ prompt_tokens: 12, completion_tokens: 3, prompt_tokens_details: { cached_tokens: 8 } });
 
     const messages = json(translate('openai-responses', 'anthropic-messages', 200, sse, { contentType: 'text/event-stream' }));
-    expect(messages.content).toEqual([{ type: 'text', text: 'Hello there' }]);
+    expect(messages.content).toEqual([{ type: 'text', text: 'Hello there', citations: null }]);
     expect(messages.usage).toMatchObject({ input_tokens: 4, cache_read_input_tokens: 8, output_tokens: 3 });
   });
 
@@ -56,7 +56,7 @@ describe('a Responses seller that streamed to a client that did not ask to strea
     const started = performance.now();
     const messages = json(translate('openai-responses', 'anthropic-messages', 200, spread, { contentType: 'text/event-stream' }));
     expect(performance.now() - started).toBeLessThan(1000);
-    expect(messages.content).toEqual([{ type: 'text', text: 'first' }, { type: 'text', text: 'second' }]);
+    expect(messages.content).toEqual([{ type: 'text', text: 'first', citations: null }, { type: 'text', text: 'second', citations: null }]);
   });
 
   it('keeps an item at a fractional index, as a live stream does', () => {

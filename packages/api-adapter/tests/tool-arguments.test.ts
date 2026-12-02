@@ -16,10 +16,16 @@ describe('tool arguments that are empty or not a JSON object', () => {
   });
 
   it('reach a Messages client as an empty input object in a whole answer', () => {
-    for (const args of ['', '   ', 'not json', '[1,2]', '"text"', '42', 'null']) {
+    for (const args of ['', '   ', '[1,2]', '"text"', '42', 'null']) {
       const body = json(translate('openai-chat-completions', 'anthropic-messages', 200, chatAnswer(args)));
       expect(body.content).toEqual([{ type: 'tool_use', id: 'call_1', name: 'look', input: {} }]);
     }
+  });
+
+  it('that are not JSON at all, in an answer nothing cut, reach a Messages client as a failure, never as a call', () => {
+    const res = translate('openai-chat-completions', 'anthropic-messages', 200, chatAnswer('not json'));
+    expect(res.statusCode).toBe(502);
+    expect(json(res).type).toBe('error');
   });
 
   it('go to a Messages seller as an empty input object', () => {

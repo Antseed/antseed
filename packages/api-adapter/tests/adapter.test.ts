@@ -830,7 +830,7 @@ describe('transformResponse', () => {
     expect(body.type).toBe('message');
     expect(body.stop_reason).toBe('tool_use');
     expect(body.content).toEqual([
-      { type: 'text', text: 'Working on it' },
+      { type: 'text', text: 'Working on it', citations: null },
       { type: 'tool_use', id: 'call_123', name: 'write', input: { path: 'hello.txt' } },
     ]);
   });
@@ -2393,7 +2393,7 @@ describe('transformResponse responses to anthropic', () => {
 
     const content = body.content as Array<Record<string, unknown>>;
     expect(content).toEqual([
-      { type: 'text', text: 'Working on it' },
+      { type: 'text', text: 'Working on it', citations: null },
       { type: 'tool_use', id: 'call_123', name: 'write', input: { path: 'hello.txt' } },
     ]);
   });

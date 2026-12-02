@@ -21,6 +21,6 @@ describe('the text of one Responses message', () => {
       usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
     };
     expect(json(translate('openai-responses', 'openai-chat-completions', 200, body)).choices[0].message.content).toBe('Hello, world');
-    expect(json(translate('openai-responses', 'anthropic-messages', 200, body)).content).toEqual([{ type: 'text', text: 'Hello, world' }]);
+    expect(json(translate('openai-responses', 'anthropic-messages', 200, body)).content).toEqual([{ type: 'text', text: 'Hello, world', citations: null }]);
   });
 });

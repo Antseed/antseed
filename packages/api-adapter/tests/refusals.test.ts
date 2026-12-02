@@ -55,7 +55,7 @@ describe('a model refusal reaches the client as a refusal, never as an empty ans
 
   it('a Chat seller\'s refusal reaches a Messages client as text that stops with refusal', () => {
     const body = json(translate(CHAT, MESSAGES, 200, chatRefusal));
-    expect(body.content).toEqual([{ type: 'text', text: REFUSAL }]);
+    expect(body.content).toEqual([{ type: 'text', text: REFUSAL, citations: null }]);
     expect(body.stop_reason).toBe('refusal');
   });
 
@@ -67,7 +67,7 @@ describe('a model refusal reaches the client as a refusal, never as an empty ans
 
   it('a Responses seller\'s refusal part reaches a Messages client as text that stops with refusal', () => {
     const body = json(translate(RESPONSES, MESSAGES, 200, responsesRefusal));
-    expect(body.content).toEqual([{ type: 'text', text: REFUSAL }]);
+    expect(body.content).toEqual([{ type: 'text', text: REFUSAL, citations: null }]);
     expect(body.stop_reason).toBe('refusal');
   });
 
@@ -148,7 +148,7 @@ describe('a Chat seller whose answer content is a list of parts', () => {
       ...chatRefusal,
       choices: [{ index: 0, message: { role: 'assistant', content: [{ type: 'text', text: 'Hel' }, { type: 'text', text: 'lo.' }] }, finish_reason: 'stop' }],
     }));
-    expect(body.content).toEqual([{ type: 'text', text: 'Hello.' }]);
+    expect(body.content).toEqual([{ type: 'text', text: 'Hello.', citations: null }]);
   });
 
   it('keeps a refusal part a refusal', () => {

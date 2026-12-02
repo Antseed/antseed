@@ -211,10 +211,10 @@ describe('a tool call the cap cut, which the seller calls finished', () => {
     expect(Object.fromEntries(final.output.map((item: Json) => [item.call_id, item.status]))).toEqual({ call_1: 'incomplete', call_2: 'completed' });
   });
 
-  it('stays finished when its arguments are whole, when it stayed under the cap, or when no cap was set', () => {
+  it('stays finished when its arguments are whole, and is a failure, never a call, when they stop mid-value under the cap or with no cap', () => {
     expect(bufferedWithCap(answer('{"path":"a"}', 600), 600)).toMatchObject({ status: 'completed' });
-    expect(bufferedWithCap(answer('{"path":', 200), 600)).toMatchObject({ status: 'completed' });
-    expect(bufferedWithCap(answer('{"path":', 600), null)).toMatchObject({ status: 'completed' });
+    expect(bufferedWithCap(answer('{"path":', 200), 600)).toMatchObject({ error: { message: expect.stringMatching(/not valid JSON/) } });
+    expect(bufferedWithCap(answer('{"path":', 600), null)).toMatchObject({ error: { message: expect.stringMatching(/not valid JSON/) } });
     expect(streamedWithCap(frames('{"path":"a"}', 600), 600)).toMatchObject({ event: 'response.completed' });
     expect(streamedWithCap(frames('{"path":', 200), 600)).toMatchObject({ event: 'response.completed' });
   });

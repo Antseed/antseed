@@ -166,7 +166,7 @@ describe('Chat Completions reasoning, translated to a Messages response', () => 
     const body = translateBody(CHAT, MESSAGES, reply({ [field]: 'Light scatters.' })) as MessagesReply;
     expect(body.content).toEqual([
       { type: 'thinking', thinking: 'Light scatters.', signature: 'antseed.reasoning.v1:example-model#chatcmpl-1' },
-      { type: 'text', text: 'Because of Rayleigh scattering.' },
+      { type: 'text', text: 'Because of Rayleigh scattering.', citations: null },
     ]);
   });
 
@@ -174,7 +174,7 @@ describe('Chat Completions reasoning, translated to a Messages response', () => 
     'makes no thinking block of empty reasoning %j',
     (message) => {
       const body = translateBody(CHAT, MESSAGES, reply(message)) as MessagesReply;
-      expect(body.content).toEqual([{ type: 'text', text: 'Because of Rayleigh scattering.' }]);
+      expect(body.content).toEqual([{ type: 'text', text: 'Because of Rayleigh scattering.', citations: null }]);
     },
   );
 
@@ -484,7 +484,7 @@ describe('thoughts a seller writes that the Messages client did not ask for', ()
 
   it('leaves them out of a non-streamed Messages response, as before', () => {
     const body = translateBody(CHAT, MESSAGES, reply({ reasoning_content: 'Own thoughts.' }), false, { includeReasoning: false }) as MessagesReply;
-    expect(body.content).toEqual([{ type: 'text', text: 'Hi' }]);
+    expect(body.content).toEqual([{ type: 'text', text: 'Hi', citations: null }]);
   });
 
   it('leaves them out of a Messages stream built from a whole response, as before', () => {
