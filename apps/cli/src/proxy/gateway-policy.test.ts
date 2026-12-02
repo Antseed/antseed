@@ -1460,3 +1460,29 @@ test('one seller offering two AIRs with the same canonical key lists both, and e
     }
   }
 })
+
+test('a saved legacy AIR alias still resolves when it names one service, and the policy applies to that service (#1911)', async (t) => {
+  const air = makePeer('h', { input: 1, output: 1, trust: 70, serviceId: 'runware:10@11' })
+  const single = await startHarness(t, [air])
+  const detail = await fetch(`${single.url}/v1/models/runware-10-11`)
+  assert.equal(detail.status, 200)
+  assert.equal(((await detail.json()) as { id: string }).id, 'runware:10@11')
+  assert.equal((await chat(single, {}, 'runware-10-11')).status, 200)
+  assert.equal(single.dispatched.at(-1)?.peerId, air.peerId)
+  assert.equal((await chat(single, withPolicy({ allowedModels: ['runware:10@11'] }), 'runware-10-11')).status, 200)
+
+  const generic = await startHarness(t, [makePeer('i', { input: 1, output: 1, trust: 70, serviceId: 'example:model@v1' })])
+  assert.equal((await fetch(`${generic.url}/v1/models/examplemodelv1`)).status, 200)
+  assert.equal((await chat(generic, {}, 'examplemodelv1')).status, 200)
+
+  const other = await startHarness(t, [makePeer('j', { input: 1, output: 1, trust: 70, serviceId: 'runware:101@1' })])
+  const refused = await chat(other, withPolicy({ allowedModels: ['runware:10@11'] }), 'runware-10-11')
+  assert.equal(refused.status, 403, 'the alias resolves to runware:101@1, which the policy does not allow')
+  assert.equal(((await refused.json()) as any).error.code, 'model_not_allowed')
+  assert.equal(other.dispatched.length, 0)
+
+  const both = await startHarness(t, [air, makePeer('k', { input: 1, output: 1, trust: 70, serviceId: 'runware:101@1' })])
+  assert.equal((await fetch(`${both.url}/v1/models/runware-10-11`)).status, 404, 'ambiguous')
+  assert.notEqual((await chat(both, {}, 'runware-10-11')).status, 200)
+  assert.equal(both.dispatched.length, 0)
+})

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildNetworkServiceOffers } from './service-catalog.js';
+import { buildNetworkServiceOffers, selectPreferredNetworkServiceOffer, type NetworkServiceOffer } from './service-catalog.js';
 
 describe('buildNetworkServiceOffers', () => {
   it('leaves out services the seller announces as failing unless asked, and attaches health', () => {
@@ -125,5 +125,17 @@ describe('buildNetworkServiceOffers', () => {
       protocol: 'openai-chat-completions',
       type: 'text',
     }]);
+  });
+});
+
+describe('selectPreferredNetworkServiceOffer', () => {
+  const offer = (serviceId: string, inputUsdPerMillion: number): NetworkServiceOffer => ({
+    peerId: 'a'.repeat(40), provider: 'openai', serviceId, inputUsdPerMillion, outputUsdPerMillion: inputUsdPerMillion,
+  } as NetworkServiceOffer);
+
+  it('prefers an offer not limited to coding, then the cheapest', () => {
+    expect(selectPreferredNetworkServiceOffer([offer('m-coding-only', 1), offer('m', 3), offer('m-latest', 2)])?.serviceId).toBe('m-latest');
+    expect(selectPreferredNetworkServiceOffer([offer('m-coding-only', 1)])?.serviceId).toBe('m-coding-only');
+    expect(selectPreferredNetworkServiceOffer([])).toBeNull();
   });
 });

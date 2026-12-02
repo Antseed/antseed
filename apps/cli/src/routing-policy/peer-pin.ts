@@ -9,7 +9,7 @@ export function peerIdKey(value: string): string {
 }
 
 /** A valid peer id (40 hex characters) in its comparison form, or null. */
-export function normalizePeerId(value: string): string | null {
+export function parsePeerId(value: string): string | null {
   const key = peerIdKey(value)
   return /^[0-9a-f]{40}$/.test(key) ? key : null
 }
@@ -27,7 +27,7 @@ export function parsePeerPinnedService(value: string): { peerId: string; service
     return null
   }
 
-  const peerId = normalizePeerId(value.slice(0, separatorIndex))
+  const peerId = parsePeerId(value.slice(0, separatorIndex))
   const service = value.slice(separatorIndex + 1).trim()
   if (!peerId || service.length === 0) {
     return null

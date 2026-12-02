@@ -13,7 +13,7 @@
  * configuration either.
  */
 
-import { canonicalModelKey } from '@antseed/node/model-identity'
+import { canonicalModelKey, serviceModelKey } from '@antseed/node/model-identity'
 import { parsePeerPinnedService, peerIdKey } from './peer-pin.js'
 
 export const ROUTING_POLICY_HEADER = 'x-antseed-routing-policy'
@@ -109,18 +109,29 @@ export function modelServiceId(model: string): string {
   return parsePeerPinnedService(trimmed)?.service ?? trimmed
 }
 
+export { serviceModelKey }
+
 /**
- * The match key of a bare service id (no seller pin), shared by policy
- * comparison and the buyer's advertised-offer selection (`proxy/routing.ts`),
- * so a request that passes the policy is dispatched as that same service.
- * Uses `canonicalModelKey` unless the service id's first `@` is after its first
- * character; in that case it lowercases the whole id, so punctuation removal
- * cannot collapse distinct AIR ids such as `runware:10@11` and `runware:101@1`.
+ * The service a requested id names among `serviceIds`. An id that matches one
+ * of them by `serviceModelKey` is returned as it is. Otherwise a spelling
+ * without `@` inside it, such as the punctuation-normalized alias the model
+ * list once published for an AIR (`runware-10-11` for `runware:10@11`), is
+ * resolved to the one AIR with its canonical key; when there is none, or more
+ * than one, the id is returned unchanged and matches nothing.
  */
-export function serviceModelKey(service: string): string {
+export function resolveServiceAlias(service: string, serviceIds: Iterable<string>): string {
   const trimmed = service.trim()
-  if (trimmed.indexOf('@') > 0) return trimmed.toLowerCase()
-  return canonicalModelKey(trimmed) || trimmed.toLowerCase()
+  const key = serviceModelKey(trimmed)
+  const canonical = canonicalModelKey(trimmed)
+  const candidates = new Map<string, string>()
+  for (const id of serviceIds) {
+    const idKey = serviceModelKey(id)
+    if (idKey === key) return trimmed
+    if (canonical && trimmed.indexOf('@') <= 0 && id.trim().indexOf('@') > 0 && canonicalModelKey(id) === canonical && !candidates.has(idKey)) {
+      candidates.set(idKey, id.trim())
+    }
+  }
+  return candidates.size === 1 ? [...candidates.values()][0]! : trimmed
 }
 
 /**
@@ -452,7 +463,11 @@ export function policyAllowsPeer(policy: RoutingPolicy, peerId: string): boolean
 export function policyAllowsModel(policy: RoutingPolicy | null | undefined, model: string | null | undefined): boolean {
   if (!policy?.allowedModels) return true
   if (!model) return false
-  return policy.allowedModels.some((allowed) => sameRoutingModel(allowed, model))
+  if (policy.allowedModels.some((allowed) => sameRoutingModel(allowed, model))) return true
+  // A legacy alias of exactly one allowed AIR passes; the buyer resolves it against
+  // the network and applies the policy again to the service it resolves to.
+  const service = modelServiceId(model)
+  return resolveServiceAlias(service, policy.allowedModels.map(modelServiceId)) !== service.trim()
 }
 
 export function encodePolicyHeader(policy: RoutingPolicy): string {

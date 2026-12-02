@@ -101,7 +101,7 @@ import {
   takeRoutingOptions,
   type RequestRoutingOptions,
 } from './request-utils.js'
-import { normalizePeerId, parsePeerPinnedService, peerIdKey } from '../routing-policy/peer-pin.js'
+import { parsePeerId, parsePeerPinnedService, peerIdKey } from '../routing-policy/peer-pin.js'
 import { BuyerIdentityLoader } from '../buyer-identities/loader.js'
 import { createReferencePriceSource, type ReferencePriceSource } from './reference-prices.js'
 import {
@@ -191,9 +191,11 @@ import {
   narrowPolicy,
   policyAllowsModel,
   policyModelKey,
+  resolveServiceAlias,
   serviceModelKey,
   type RoutingPolicy,
 } from '../routing-policy/policy.js'
+import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
   buyerConfigReason,
   buyerHardPolicy,
@@ -3617,7 +3619,7 @@ export class BuyerProxy {
         res.end(JSON.stringify({ ok: false, error: 'Invalid JSON body' }))
         return
       }
-      const normalized = normalizePeerId(peerId) ?? peerId
+      const normalized = parsePeerId(peerId) ?? peerId
       if (!/^[0-9a-f]{40}$/.test(normalized)) {
         res.writeHead(400, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: false, error: 'peerId must be a 40-character hex peer id' }))
@@ -4170,7 +4172,8 @@ export class BuyerProxy {
       } catch {
         modelId = modelIdRaw.trim()
       }
-      const modelKey = serviceModelKey(modelId)
+      const resolvedId = resolveServiceAlias(modelId, models.map((entry) => entry.id))
+      const modelKey = serviceModelKey(resolvedId)
       const model = models.find((entry) => serviceModelKey(entry.id) === modelKey)
       if (!model) {
         res.writeHead(404, responseHeaders)
@@ -4302,6 +4305,27 @@ export class BuyerProxy {
       deterministic: true,
       ...(openChannels ? { openChannels } : {}),
     })
+  }
+
+  /**
+   * The request with a legacy model alias replaced by the one service it names on
+   * the network (`resolveServiceAlias`); unchanged when the model matches a
+   * service as it is, is ambiguous, or names nothing.
+   */
+  private _withResolvedServiceAlias(request: SerializedHttpRequest): SerializedHttpRequest {
+    const requested = extractRequestedService(request)
+    if (!requested || requested === ROUTED_MODEL_ALIAS) return request
+    const pin = parsePeerPinnedService(requested)
+    const service = pin?.service ?? requested.trim()
+    // An id with `@` inside it is matched whole, never as an alias.
+    if (service.indexOf('@') > 0) return request
+    const modelKey = canonicalModelKey(service)
+    if (!modelKey || this._cachedPeers.length === 0) return request
+    // The sweep's cache only: resolving an alias never starts a peer lookup.
+    const offers = buildNetworkServiceOffers(this._cachedPeers, { modelKey })
+    const resolved = resolveServiceAlias(service, offers.map((offer) => offer.serviceId))
+    if (resolved === service) return request
+    return withRoutedModel(request, pin ? `${pin.peerId}@${resolved}` : resolved)
   }
 
   private _policyAllowsOffer(requestPolicy: RoutingPolicy, peer: PeerInfo | undefined, offer: NetworkServiceOffer): boolean {
@@ -4565,7 +4589,7 @@ export class BuyerProxy {
     const chatPinnedModel = storedConversation?.peerSource === 'user'
       ? storedConversation.pinnedModel
       : storedAutoRoute?.service ?? storedConversation?.pinnedModel ?? null
-    const preferredPeerHeader = normalizePeerId(serializedReq.headers['x-antseed-prefer-peer'] ?? '')
+    const preferredPeerHeader = parsePeerId(serializedReq.headers['x-antseed-prefer-peer'] ?? '')
     const preferredConversationPeerId = preferredPeerHeader ?? storedAutoRoute?.peerId ?? null
     const requestTrace = traceFor(res)
     if (requestTrace) {
@@ -4615,6 +4639,9 @@ export class BuyerProxy {
     // is only rewritten once the router path is certain (below), so a request that goes direct
     // keeps its connect-time model.
     const systemRoutedAsAlias = routerSelection !== null && systemRoutedModel && storedConversation?.peerSource !== 'user'
+    // A saved legacy alias of exactly one AIR is sent on as that AIR, so the policy,
+    // routing and the seller all see the service it names.
+    serializedReq = this._withResolvedServiceAlias(serializedReq)
     const rawService = systemRoutedAsAlias ? ROUTED_MODEL_ALIAS : extractRequestedService(serializedReq)
     // `<routerPeer>@<routingServiceId>`: the request names a routing service as
     // its model, so that router picks the model and seller for this request.

@@ -13,6 +13,7 @@ import {
   normalizePolicy,
   policyAllowsModel,
   policyAllowsPeer,
+  resolveServiceAlias,
   sameRoutingModel,
 } from './policy.js'
 
@@ -205,4 +206,18 @@ test('service ids containing @ are matched whole unless the prefix is a peer id 
   assert.equal(sameRoutingModel('RUNWARE:100@1', 'runware:100@1'), true)
   assert.equal(policyAllowsModel({ allowedModels: ['runware:10@11'] }, 'runware:101@1'), false)
   assert.equal(findModelRoute({ modelRoutes: { 'runware:100@1': { peerIds: [PEER_A] } } }, 'civitai:4201@1'), null)
+})
+
+test('a legacy alias resolves to the one AIR it names; an exact match or an ambiguous alias stays as it is (#1911)', () => {
+  assert.equal(resolveServiceAlias('runware-10-11', ['runware:10@11', 'gpt-5']), 'runware:10@11')
+  assert.equal(resolveServiceAlias('examplemodelv1', ['example:model@v1']), 'example:model@v1')
+  assert.equal(resolveServiceAlias('runware-10-11', ['runware:10@11', 'runware:101@1']), 'runware-10-11', 'ambiguous')
+  assert.equal(resolveServiceAlias('gpt-56', ['gpt-5.6', 'runware:10@11']), 'gpt-56', 'an ordinary alias already matches')
+  assert.equal(resolveServiceAlias('runware:10@11', ['runware:101@1']), 'runware:10@11', 'an AIR is never an alias')
+  assert.equal(resolveServiceAlias('runware-10-11', []), 'runware-10-11')
+
+  assert.equal(policyAllowsModel({ allowedModels: ['runware:10@11'] }, 'runware-10-11'), true)
+  assert.equal(policyAllowsModel({ allowedModels: ['runware:10@11'] }, `${PEER_A}@runware-10-11`), true)
+  assert.equal(policyAllowsModel({ allowedModels: ['runware:10@11', 'runware:101@1'] }, 'runware-10-11'), false, 'ambiguous')
+  assert.equal(policyAllowsModel({ allowedModels: ['runware:10@11'] }, 'runware:101@1'), false)
 })

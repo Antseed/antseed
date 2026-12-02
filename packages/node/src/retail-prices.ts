@@ -1,13 +1,15 @@
-import { canonicalModelKey } from './model-identity.js';
+import { canonicalModelKey, serviceModelKey } from './model-identity.js';
 
 /** A model's retail price in USD per million tokens; null when the list has none. */
 export type RetailPrice = { input: number | null; output: number | null; cachedInput: number | null };
 export type RetailPriceMap = Map<string, RetailPrice>;
 
 /**
- * Retail prices per million tokens, keyed by canonical model (both a model's
+ * Retail prices per million tokens, keyed by `serviceModelKey` (both a model's
  * id and its name; the first listed wins), from an OpenRouter-style models
- * list. Null when the list is malformed or prices nothing.
+ * list: the canonical model, or the whole id of an AIR-style id with `@` inside
+ * it, so two AIRs that share a canonical key keep separate prices. Null when
+ * the list is malformed or prices nothing.
  */
 export function parseRetailPrices(body: unknown): RetailPriceMap | null {
   const data = body && typeof body === 'object' ? (body as Record<string, unknown>).data : null;
@@ -36,8 +38,9 @@ export function parseRetailPrices(body: unknown): RetailPriceMap | null {
     if (!(price.input ?? 0) && !(price.output ?? 0)) continue;
     for (const label of [id, name]) {
       if (typeof label !== 'string' || !label.trim()) continue;
-      const key = canonicalModelKey(label);
-      if (key && !prices.has(key)) prices.set(key, price);
+      if (!canonicalModelKey(label)) continue;
+      const key = serviceModelKey(label);
+      if (!prices.has(key)) prices.set(key, price);
     }
   }
   return prices.size > 0 ? prices : null;
@@ -86,7 +89,7 @@ export function totalRetailUsage(
   };
   const totals: RetailUsageTotals = { retailUsd: 0, paidUsd: 0, matchedServices: 0, matchedRequests: 0 };
   for (const row of rows) {
-    const price = row.serviceName ? prices.get(canonicalModelKey(row.serviceName)) : undefined;
+    const price = row.serviceName ? prices.get(serviceModelKey(row.serviceName)) : undefined;
     if (!price) continue;
     // The buyer's input tokens are fresh plus cached; cached ones are priced apart.
     const retail = retailTokenCostUsd(count(row.inputTokens), count(row.cachedInputTokens), count(row.outputTokens), price);

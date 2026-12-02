@@ -1062,3 +1062,20 @@ test('a text service with @ in its id keeps the reference price the retail list 
   assert.equal(model?.id, 'example:model@v1')
   assert.deepEqual(model?.reference_price, { input_usd_per_million: 4, output_usd_per_million: 8 })
 })
+
+test('two text AIRs with one canonical key keep separate reference prices (#1911)', () => {
+  const seller = makePeer({
+    peerId: 'd'.repeat(40),
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+    providerServiceApiProtocols: { openai: { services: {
+      'example:model1@23': ['openai-chat-completions'],
+      'example:model12@3': ['openai-chat-completions'],
+    } } },
+  })
+  const referencePrices = parseRetailPrices({ data: [{ id: 'example:model1@23', pricing: { prompt: '0.000004', completion: '0.000008' } }] })
+  const models = buildNetworkModels([seller], NOW_MS, { referencePrices })
+  assert.deepEqual(models.map((model) => [model.id, model.reference_price ?? null]).sort(), [
+    ['example:model12@3', null],
+    ['example:model1@23', { input_usd_per_million: 4, output_usd_per_million: 8 }],
+  ])
+})

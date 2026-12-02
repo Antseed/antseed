@@ -13,7 +13,7 @@ import {
 import { parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery';
 import { parsePersistedPeers } from '../../../proxy/buyer-proxy.js';
 import { buildPaymentsConfig } from './chain-config-helper.js';
-import { normalizePeerId } from '../../../routing-policy/peer-pin.js';
+import { parsePeerId } from '../../../routing-policy/peer-pin.js';
 import { resolveEffectiveBuyerConfig } from '../../../config/effective.js';
 import {
   collectServiceTags,
@@ -66,7 +66,7 @@ async function loadPeersFromBuyerDaemon(dataDir: string): Promise<PeerInfo[] | n
 }
 
 function sellerAddressForPeer(peer: PeerInfo): string {
-  return normalizePeerId(peer.metadata?.sellerContract ?? '') ?? peer.peerId;
+  return parsePeerId(peer.metadata?.sellerContract ?? '') ?? peer.peerId;
 }
 
 function isDelegatedSeller(peer: PeerInfo): boolean {
@@ -315,7 +315,7 @@ export function registerNetworkPeerCommand(networkCmd: Command): void {
     )
     .option('--json', 'output as JSON', false)
     .action(async (peerIdArg: string, options: PeerOptions) => {
-      const normalized = normalizePeerId(peerIdArg);
+      const normalized = parsePeerId(peerIdArg);
       if (!normalized) {
         console.error(chalk.red('Error: peerId must be a 40-char hex EVM address (with or without 0x prefix).'));
         process.exit(1);

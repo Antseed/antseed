@@ -4,6 +4,19 @@ import { canonicalModelKey, stripModelDecorations } from '@antseed/protocol/mode
 // it don't depend on the node SDK; re-exported here for existing callers.
 export { CODING_ONLY_SUFFIX_RE, canonicalModelKey, findModelById, sameCanonicalModel } from '@antseed/protocol/model-identity';
 
+/**
+ * The match key of a bare service id (no seller pin), for routing policy, offer
+ * selection, the model list and retail prices. Uses `canonicalModelKey` unless
+ * the id's first `@` is after its first character, as in a Runware AIR
+ * (`creator:family@version`); then it lowercases the whole id, so punctuation
+ * removal cannot collapse distinct AIRs such as `runware:10@11` and `runware:101@1`.
+ */
+export function serviceModelKey(serviceId: string): string {
+  const trimmed = serviceId.trim();
+  if (trimmed.indexOf('@') > 0) return trimmed.toLowerCase();
+  return canonicalModelKey(trimmed) || trimmed.toLowerCase();
+}
+
 const DISPLAY_TOKEN_CASING: Record<string, string> = {
   ai: 'AI',
   chatgpt: 'ChatGPT',

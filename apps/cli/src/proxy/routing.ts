@@ -19,7 +19,7 @@ import {
   type TargetProtocolSelection,
 } from './service-api-adapter.js'
 import { log } from './request-utils.js'
-import { normalizePeerId } from '../routing-policy/peer-pin.js'
+import { parsePeerId } from '../routing-policy/peer-pin.js'
 import { serviceModelKey } from '../routing-policy/policy.js'
 
 export type PeerProtocolRoutePlan = {
@@ -96,7 +96,7 @@ export function getExplicitPeerIdOverride(
 ): string | null {
   // Per-request header takes priority over session pin
   const header = request.headers['x-antseed-pin-peer']?.trim()
-  if (header && header.length > 0) return normalizePeerId(header) ?? header.toLowerCase()
+  if (header && header.length > 0) return parsePeerId(header) ?? header.toLowerCase()
   if (requestPinnedPeerId) return requestPinnedPeerId.toLowerCase()
   return sessionPinnedPeerId?.toLowerCase() ?? null
 }
@@ -201,11 +201,13 @@ export function findAdvertisedServiceOffer(
  * this model" apart from "it is served, but not on this API".
  */
 export function findAdvertisedServiceProtocols(peers: PeerInfo[], requestedService: string, includeFailing = false): string[] {
-  if (!canonicalModelKey(requestedService)) return []
+  const modelKey = canonicalModelKey(requestedService)
+  if (!modelKey) return []
   const isRequested = matchRequestedService(requestedService)
   const protocols = new Set<string>()
   for (const offer of buildNetworkServiceOffers(peers, {
     includeFailing,
+    modelKey,
     only: (_provider, serviceId) => isRequested(serviceId),
   })) {
     for (const protocol of offer.protocols) protocols.add(protocol)
@@ -264,10 +266,12 @@ export function findFailingServiceOffers(
   requestedService: string,
   explicitProvider: string | null = null,
 ): NetworkServiceOffer[] {
-  if (!canonicalModelKey(requestedService)) return []
+  const modelKey = canonicalModelKey(requestedService)
+  if (!modelKey) return []
   const isRequested = matchRequestedService(requestedService)
   return buildNetworkServiceOffers(peers, {
     includeFailing: true,
+    modelKey,
     only: (provider, serviceId) => isRequested(serviceId)
       && (!explicitProvider || provider.toLowerCase() === explicitProvider),
   }).filter((offer) => offer.health?.status === 'failing')

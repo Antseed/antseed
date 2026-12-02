@@ -22,7 +22,7 @@ import {
   serviceMatchesTagFilter,
 } from './tag-filter.js';
 import { formatUsdPerMillion } from './pricing-format.js';
-import { normalizePeerId } from '../../../routing-policy/peer-pin.js';
+import { parsePeerId } from '../../../routing-policy/peer-pin.js';
 
 type PeerSortKey = 'score' | 'volume' | 'sessions' | 'price' | 'recent';
 
@@ -201,7 +201,7 @@ type PeerInfoJson = Omit<PeerInfo, 'onChainReputationScore'> & {
 };
 
 function normalizeAddressHex(raw: string | undefined): string | null {
-  return normalizePeerId(raw ?? '');
+  return parsePeerId(raw ?? '');
 }
 
 /**

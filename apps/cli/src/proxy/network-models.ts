@@ -13,14 +13,14 @@ import {
   modelRouteTotalPrice,
   normalizedModelReputationScore,
   rankModelRoutes,
-  selectLowestPricedNetworkServiceOffer,
+  selectPreferredNetworkServiceOffer,
   type CatalogServiceCapabilities,
   type CatalogServiceProtocol,
   type NetworkServiceOffer,
   type ModelRoutingPreferences,
   type PeerInfo,
 } from '@antseed/node'
-import { CODING_ONLY_SUFFIX_RE, canonicalModelKey, preferredModelDisplayName } from '@antseed/node/model-identity'
+import { canonicalModelKey, preferredModelDisplayName } from '@antseed/node/model-identity'
 import { freeTierProgramForService, isPricedService, type FreeTierProgram } from '@antseed/node/free-tier-program'
 import type { RoutingProtocol, ServiceHealth, ServicePerformance } from '@antseed/node'
 import type { RouterOptionSpec } from '@antseed/router-core'
@@ -161,7 +161,7 @@ export type NetworkModelBuildOptions = {
   teeScope?: (peer: PeerInfo) => TeeScope | null
   /** `buildNetworkServiceOffers(peers)`, when the caller already built it. */
   offers?: NetworkServiceOffer[]
-  /** Retail prices by canonical model key; text models found there list them as `reference_price`. */
+  /** Retail prices by `serviceModelKey`; text models found there list them as `reference_price`. */
   referencePrices?: RetailPriceMap | null
 }
 
@@ -318,10 +318,9 @@ export function buildNetworkModels(
   }
 
   for (const duplicateOffers of offersByPeerModel.values()) {
-    // One winner per seller and service key, so two AIRs a seller offers both stay
-    // listed: offers not limited to coding first, then the cheapest.
-    const unrestricted = duplicateOffers.filter((candidate) => !CODING_ONLY_SUFFIX_RE.test(candidate.serviceId))
-    const offer = selectLowestPricedNetworkServiceOffer(unrestricted.length > 0 ? unrestricted : duplicateOffers)
+    // One winner per seller and service key (the catalog's rule), so two AIRs a
+    // seller offers both stay listed.
+    const offer = selectPreferredNetworkServiceOffer(duplicateOffers)
     if (!offer) continue
     const key = serviceModelKey(offer.serviceId)
     if (!key) continue
@@ -330,7 +329,7 @@ export function buildNetworkModels(
       entry = {
         id: offer.serviceId,
         name: preferredModelDisplayName(offer.serviceId),
-        aliases: [],
+        aliases: [key],
         object: 'model',
         created,
         owned_by: 'antseed',
@@ -356,7 +355,6 @@ export function buildNetworkModels(
       // spelling of an AIR (`runware-10-11`) no longer matches `runware:10@11`.
       const alias = normalizedModelAlias(duplicate.serviceId)
       if (serviceModelKey(alias) === key) entry.aliases.push(alias)
-      entry.aliases.push(key)
     }
     // Text wins over image, image over decision, so a canonically merged
     // model stays routable for the most general client.
@@ -398,9 +396,10 @@ export function buildNetworkModels(
 
   // The list prices tokens, so only text models compare with it. The type is
   // final here: a merged model is text once any of its offers is.
-  // The retail map is indexed by canonical key, not the list's service key.
-  for (const entry of byModelKey.values()) {
-    const price = entry.type === 'text' ? options.referencePrices?.get(canonicalModelKey(entry.id)) : undefined
+  // The retail map is indexed by the same service key, so two AIRs that share a
+  // canonical key don't share a price.
+  for (const [key, entry] of byModelKey) {
+    const price = entry.type === 'text' ? options.referencePrices?.get(key) : undefined
     if (price) entry.reference_price = referencePriceFields(price)
   }
 

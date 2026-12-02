@@ -71,6 +71,7 @@ export {
   inferServiceProtocol,
   resolveServiceProtocol,
   selectLowestPricedCanonicalOffers,
+  selectPreferredNetworkServiceOffer,
   selectLowestPricedNetworkServiceOffer,
   type BuildNetworkServiceOffersOptions,
   type CatalogServiceCapabilities,
