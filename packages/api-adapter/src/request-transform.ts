@@ -112,7 +112,7 @@ export function transformRequest(
       ? repairLegacyResponsesItemIds(body)
       : null;
     return {
-      request: repairedBody ? { ...request, body: encodeJson(repairedBody) } : request,
+      request: repairedBody ? withBody(request, repairedBody) : request,
       streamRequested,
       requestedModel: normalized.model,
       includeReasoning: requestsReasoningState(options.from, body),
@@ -156,12 +156,16 @@ function requestsReasoningState(from: ServiceApiProtocol, body: Record<string, u
   return requestsThinking(body);
 }
 
-/** Whether a Messages request switches thinking on, with a budget (`enabled`) or without one (`adaptive`). */
+/**
+ * Whether a Messages request switches thinking on, with a budget (`enabled`) or without one (`adaptive`), and
+ * wants its text shown.
+ */
 function requestsThinking(body: Record<string, unknown>): boolean {
   const thinking = body.thinking;
   if (!thinking || typeof thinking !== 'object' || Array.isArray(thinking)) return false;
   const type = (thinking as Record<string, unknown>).type;
-  return type === 'enabled' || type === 'adaptive';
+  // `display: 'omitted'` asks for thinking without its text: an empty `thinking` field, no thinking deltas.
+  return (type === 'enabled' || type === 'adaptive') && (thinking as Record<string, unknown>).display !== 'omitted';
 }
 
 /**
@@ -197,6 +201,12 @@ function repairLegacyResponsesItemIds(body: Record<string, unknown>): Record<str
   // See withoutAdapterReasoningItems.
   const kept = body.input.filter((item) => !isAdapterReasoningInput(item));
   if (kept.length !== body.input.length) changed = true;
+  // The function_call items whose legacy ids are repaired below: an item_reference to one follows it.
+  const repairedCallIds = new Set(kept.flatMap((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+    const { type, id } = item as Record<string, unknown>;
+    return type === 'function_call' && typeof id === 'string' && !id.startsWith('fc_') ? [id] : [];
+  }));
   const input = kept.map((item) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
     const record = item as Record<string, unknown>;
@@ -212,12 +222,10 @@ function repairLegacyResponsesItemIds(body: Record<string, unknown>): Record<str
     ) {
       const responseId = record.id.slice(0, -LEGACY_RESPONSES_MESSAGE_ID_SUFFIX.length);
       if (responseId.length > 0) repairedId = openAIResponsesMessageId(responseId);
-    } else if (
-      record.type === 'item_reference'
-      && (record.id.startsWith('call_') || record.id.startsWith('tool_'))
-    ) {
+    } else if (record.type === 'item_reference' && repairedCallIds.has(record.id)) {
       repairedId = openAIResponsesFunctionCallId(record.id);
     }
+    // Any other item_reference names an item its provider stores, by an id that is opaque here: it stays as sent.
 
     if (!repairedId) return item;
     changed = true;
@@ -234,12 +242,21 @@ function repairLegacyResponsesItemIds(body: Record<string, unknown>): Record<str
  * them is returned unchanged.
  */
 export function withoutAdapterReasoningItems(request: SerializedHttpRequest): SerializedHttpRequest {
-  if (!new TextDecoder().decode(request.body).includes(ADAPTER_REASONING_TAG)) return request;
+  if (!mayHoldAdapterTag(request.body)) return request;
   const body = parseJsonObject(request.body);
   if (!body || !Array.isArray(body.input)) return request;
   const input = body.input.filter((item) => !isAdapterReasoningInput(item));
   if (input.length === body.input.length) return request;
   return withBody(request, { ...body, input });
+}
+
+/**
+ * Whether a body may hold the adapter's reasoning tag, so it is worth parsing: the tag as written, or any JSON
+ * `\u` escape, which can spell it in other characters (RFC 8259 section 7). Other bodies pass untouched.
+ */
+function mayHoldAdapterTag(body: Uint8Array): boolean {
+  const text = new TextDecoder().decode(body);
+  return text.includes(ADAPTER_REASONING_TAG) || text.includes('\\u');
 }
 
 function isAdapterReasoningInput(item: unknown): boolean {
@@ -253,7 +270,7 @@ function isAdapterReasoningInput(item: unknown): boolean {
  * dropped, and a request with none of them is returned unchanged.
  */
 export function withoutAdapterThinkingBlocks(request: SerializedHttpRequest): SerializedHttpRequest {
-  if (!new TextDecoder().decode(request.body).includes(ADAPTER_REASONING_TAG)) return request;
+  if (!mayHoldAdapterTag(request.body)) return request;
   const body = parseJsonObject(request.body);
   if (!body || !Array.isArray(body.messages)) return request;
   let removed = false;
@@ -283,6 +300,9 @@ function withBody(request: SerializedHttpRequest, body: Record<string, unknown>)
   return { ...request, headers, body: rewritten };
 }
 
+/** Header names that describe the client's own body, which a translated body replaces (RFC 9110 section 8). */
+const BODY_HEADERS: ReadonlySet<string> = new Set(['content-type', 'content-length', 'content-encoding', 'content-md5', 'digest', 'content-digest']);
+
 function headersForTargetProtocol(
   headers: Record<string, string>,
   targetProtocol: ServiceApiProtocol,
@@ -290,7 +310,7 @@ function headersForTargetProtocol(
   const transformedHeaders: Record<string, string> = { ...headers };
   for (const headerName of Object.keys(transformedHeaders)) {
     const lower = headerName.toLowerCase();
-    if (lower === 'anthropic-beta') delete transformedHeaders[headerName];
+    if (lower === 'anthropic-beta' || BODY_HEADERS.has(lower)) delete transformedHeaders[headerName];
     if (targetProtocol !== 'anthropic-messages' && lower === 'anthropic-version') {
       delete transformedHeaders[headerName];
     }
