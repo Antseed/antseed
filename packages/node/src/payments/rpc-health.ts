@@ -41,7 +41,7 @@ const DEFAULT_PROBE_TIMEOUT_MS = 1_500;
 const DEFAULT_RETRY_BASE_MS = 5_000;
 const DEFAULT_RETRY_MAX_MS = 60_000;
 
-/** POST eth_chainId to one endpoint; true only for a well-formed 0x result, and only for `expectedChainId` when given. */
+/** POST eth_chainId to one endpoint. Without an expected chain id, success requires a string result starting with 0x; with one, the parsed result must also match it. */
 export async function probeRpcEndpoint(rpcUrl: string, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, expectedChainId?: number): Promise<boolean> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);

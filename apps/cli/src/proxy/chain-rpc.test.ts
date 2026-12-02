@@ -397,7 +397,7 @@ test('reads that share a failed chain check back the fallback off once', async (
   let probes = 0
   const transport: RpcTransport = async (url, body) => {
     const request = JSON.parse(body) as { method: string }
-    if (url.includes('primary')) return { status: 503, body: null }
+    if (url.includes('primary')) return { status: 503, body: null, retryAfterMs: 10_000 }
     if (request.method === 'eth_chainId') {
       probes++
       await probeDone
@@ -414,7 +414,5 @@ test('reads that share a failed chain check back the fallback off once', async (
   const settled = await Promise.allSettled(reads)
   assert.ok(settled.every((result) => result.status === 'rejected'))
   assert.equal(probes, 1, 'one shared eth_chainId')
-  const fallback = (provider as unknown as { endpoints: Array<{ openUntil: number; failures: number }> }).endpoints[1]!
-  assert.equal(fallback.failures, 1)
-  assert.equal(fallback.openUntil, now + 1_000, 'the first-failure back-off, not one per waiting read')
+  assert.equal(provider.unavailableUntil, now + 1_000, 'the first-failure back-off, not one per waiting read')
 })

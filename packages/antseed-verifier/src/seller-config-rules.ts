@@ -169,6 +169,6 @@ export function checkSellerConfig(config: unknown): { upstreams: SellerUpstream[
 /** Hidden secrets may only be the node's own secrets and the API keys the seller config names. */
 export function checkHiddenSecrets(secrets: Iterable<string>, apiKeyEnvs: ReadonlySet<string>): void {
   for (const name of secrets) {
-    check(NODE_SECRETS.has(name) || (PROVIDER_API_KEY_ENV.test(name) && apiKeyEnvs.has(name) && !RESERVED_ENV.test(name)), `environment ${name} is hidden but is not an API key the seller config names`)
+    check(isSecretEnvName(name) && (NODE_SECRETS.has(name) || (apiKeyEnvs.has(name) && !RESERVED_ENV.test(name))), `environment ${name} is hidden but is not an API key the seller config names`)
   }
 }

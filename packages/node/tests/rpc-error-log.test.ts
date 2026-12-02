@@ -10,6 +10,10 @@ describe('formatRpcErrorForLog', () => {
     expect(formatted).not.toContain('example-token');
   });
 
+  it('redacts a whole URL, past a backtick in its query', () => {
+    expect(formatRpcErrorForLog('failed at https://rpc.example.test/v2?a=`b`&key=example-key now')).toBe('failed at [redacted RPC URL] now');
+  });
+
   it('stops a URL at a space, double quote or angle bracket', () => {
     expect(replaceHttpUrls('a https://one.example.test/x b <https://two.example.test/y>', () => 'URL')).toBe('a URL b <URL>');
   });

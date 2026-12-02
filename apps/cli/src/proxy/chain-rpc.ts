@@ -435,27 +435,30 @@ export class ChainRpcProvider extends JsonRpcProvider {
    */
   private async onExpectedChain(endpoint: Endpoint): Promise<ChainCheck> {
     if (endpoint.chainVerified || this.expectedChainId === null) return 'matched'
-    const check = endpoint.chainCheck ??= (async (): Promise<ChainCheck> => {
-      this.counters.requests++
-      let retryAfterMs: number | null = null
-      let chain: ChainCheck = 'probe-failed'
-      try {
-        const response = await this.transport(endpoint.url, JSON.stringify({ jsonrpc: '2.0', id: nextInternalId++, method: 'eth_chainId', params: [] }))
-        const result = (response.body as { result?: unknown } | null)?.result
-        if (response.status === 429 || isRateLimited(response.body)) this.counters.rateLimited++
-        retryAfterMs = response.retryAfterMs ?? null
-        if (response.status >= 200 && response.status < 300 && typeof result === 'string') {
-          chain = BigInt(result) === this.expectedChainId ? 'matched' : 'wrong-chain'
-        }
-      } catch {
-        chain = 'probe-failed'
-      }
-      if (chain === 'matched') endpoint.chainVerified = true
-      else this.trip(endpoint, chain === 'wrong-chain' ? this.backoffMaxMs : retryAfterMs)
-      return chain
-    })()
+    const check = endpoint.chainCheck ??= this.probeEndpointChain(endpoint)
     const chain = await check
     if (endpoint.chainCheck === check) endpoint.chainCheck = null
+    return chain
+  }
+
+  /** One `eth_chainId` request: remembers a match, backs the endpoint off otherwise. */
+  private async probeEndpointChain(endpoint: Endpoint): Promise<ChainCheck> {
+    this.counters.requests++
+    let retryAfterMs: number | null = null
+    let chain: ChainCheck = 'probe-failed'
+    try {
+      const response = await this.transport(endpoint.url, JSON.stringify({ jsonrpc: '2.0', id: nextInternalId++, method: 'eth_chainId', params: [] }))
+      const result = (response.body as { result?: unknown } | null)?.result
+      if (response.status === 429 || isRateLimited(response.body)) this.counters.rateLimited++
+      retryAfterMs = response.retryAfterMs ?? null
+      if (response.status >= 200 && response.status < 300 && typeof result === 'string') {
+        chain = BigInt(result) === this.expectedChainId ? 'matched' : 'wrong-chain'
+      }
+    } catch {
+      chain = 'probe-failed'
+    }
+    if (chain === 'matched') endpoint.chainVerified = true
+    else this.trip(endpoint, chain === 'wrong-chain' ? this.backoffMaxMs : retryAfterMs)
     return chain
   }
 
@@ -515,7 +518,7 @@ export function redact(url: string): string {
 
 /**
  * `text` with every http(s) URL in it passed through `redact`. For error messages that can quote
- * an RPC URL, such as ethers' `info.requestUrl`. A URL runs to the next space, quote or angle bracket.
+ * an RPC URL, such as ethers' `info.requestUrl`. A URL runs to the next space, double quote or angle bracket.
  */
 export function redactUrlsIn(text: string): string {
   return replaceHttpUrls(text, redact)

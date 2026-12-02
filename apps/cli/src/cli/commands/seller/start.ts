@@ -34,7 +34,7 @@ import {
   loadOrCreateIdentity,
 } from '@antseed/node'
 import type { PaymentConfig } from '@antseed/node/payments'
-import { checkSellerReadiness, DEFAULT_MIN_SETTLE_DELTA_STR, probeRpcEndpoint, replaceHttpUrls } from '@antseed/node/payments'
+import { checkSellerReadiness, DEFAULT_MIN_SETTLE_DELTA_STR, probeRpcEndpoint, redactRpcUrls } from '@antseed/node/payments'
 import {
   ANTSEED_BASE_RPC_URL_ENV,
   createIdentityClient,
@@ -252,7 +252,7 @@ export async function assertSellerPrerequisites(input: {
       failures.push({
         title: 'On-chain readiness check failed',
         // No URL, not even an origin: the failing endpoint may be a secret fallback.
-        detail: `Could not query the configured chain (${replaceHttpUrls((err as Error).message, () => '[redacted RPC URL]')}). Set payments.crypto.rpcUrl or pass --skip-prereq-check to bypass.`,
+        detail: `Could not query the configured chain (${redactRpcUrls((err as Error).message)}). Set payments.crypto.rpcUrl or pass --skip-prereq-check to bypass.`,
       })
     }
   }
