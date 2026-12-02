@@ -8,7 +8,7 @@ import { describe, it } from 'node:test';
 import { sanitizeConfig, DEFAULT_SOURCE_CONFIG } from '../lib/config.mjs';
 import { MOCK_USAGE, NO_USAGE_MARKER, startMock, summarizeDeliveries, usageCost } from '../lib/mock.mjs';
 import { createPrng } from '../lib/prng.mjs';
-import { createTestbenchApi, parseSse } from '../lib/tb.mjs';
+import { createTestbenchApi, oraclePassLabel, parseSse } from '../lib/tb.mjs';
 import { classifyScenarioError } from '../lib/report.mjs';
 import { bootstrapCounts, BUYER_PATTERNS, classifyError, clientSummary, costLinesCheck, countPatterns, CRASH_PATTERN, externalHosts, GATES, gateProblems, latencyPercentiles, loadTimings, mergeDeliveries, peerLogs, runAll, runLoad, SELLER_PATTERNS, stressRun, stressTopology } from '../lib/stress.mjs';
 import { combinedGate } from '../scenarios/issues/issue-1050-stale-channel.mjs';
@@ -816,5 +816,15 @@ describe('tb.request', () => {
       await assert.rejects(tb.chat({ model: 'm', prompt: '[req:bad] hi' }), /failed with 500/);
       assert.equal(tb.summary().metrics.requests, 3);
     });
+  });
+});
+
+describe('payment oracle verdict name', () => {
+  it('says "exactly" only when the settlement equals the delivered cost, and names a seller\'s shortfall otherwise', () => {
+    const channels = [{}, {}];
+    assert.equal(oraclePassLabel({ channels, money: { settledMinusExpected: '0' } }), 'payment oracle: delivered work paid exactly across 2 channel(s), deposits conserved');
+    const short = oraclePassLabel({ channels, money: { settledMinusExpected: '-1483206' } });
+    assert.ok(!short.includes('exactly'), short);
+    assert.match(short, /sellers unpaid for 1483206 micro-USDC of upstream work/);
   });
 });

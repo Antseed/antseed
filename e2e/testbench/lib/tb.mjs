@@ -38,6 +38,18 @@ function percentile(values, p) {
 const SETTLE_WATCH_MS = 90_000;
 
 /**
+ * The name of a payment oracle verdict with no violation. Only a run that settled exactly the mock's delivered cost
+ * says "exactly": under injected faults or restarts a seller can go unpaid for upstream work it never billed (its
+ * own loss, never the buyer's), and the name says how much.
+ */
+export function oraclePassLabel(analysis) {
+  const channels = `${analysis.channels.length} channel(s)`;
+  const short = -BigInt(analysis.money?.settledMinusExpected ?? '0');
+  if (short <= 0n) return `payment oracle: delivered work paid exactly across ${channels}, deposits conserved`;
+  return `payment oracle: every answer the client received paid and nothing beyond upstream delivery across ${channels}, deposits conserved; sellers unpaid for ${short} micro-USDC of upstream work under the injected faults`;
+}
+
+/**
  * The object every scenario receives. Talks to the buyer proxy like a real client and to the
  * supervisor control API for privileged actions. Records events, checks and metrics for the report.
  */
@@ -493,7 +505,7 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       checkAll([
         ...(analysis.violations.length
           ? analysis.violations.map((violation) => ({ name: `payment oracle: ${violation.kind}`, ok: false, detail: violation }))
-          : [{ name: `payment oracle: delivered work paid exactly across ${analysis.channels.length} channel(s), deposits conserved`, ok: true, detail: analysis.money }]),
+          : [{ name: oraclePassLabel(analysis), ok: true, detail: analysis.money }]),
         ...(costCheck ? [costCheck] : []),
       ]);
       return analysis;
