@@ -3,7 +3,8 @@
  * state the client's provider holds, a cache prewarm the target cannot express, an output limit of
  * zero) never reach a seller through a protocol translation: translated, each became a paid
  * generation the client did not ask for. A native seller still takes them; with none, the buyer
- * answers 400 in the client API's error shape and dispatches nothing.
+ * answers 400 in the client API's error shape (a Messages thread continue: 404 thread_not_found) and
+ * dispatches nothing.
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -143,6 +144,31 @@ test('a Messages request with neither a model nor a pin is told so in the Messag
   assert.equal(body.error.code, 'missing_routing_target')
   assert.match(body.error.message, /No model or peer was specified/)
   assert.equal(body.request_id, null)
+})
+
+test('a Messages thread continued with no Messages seller gets thread_not_found, so the client replays it as a create', async () => {
+  const chatSeller = makeSeller('a', 'openai', 'openai-chat-completions')
+  const { proxy, dispatched } = makeProxy([chatSeller])
+  const ask = (thread: Record<string, unknown>) => invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'anthropic-version': '2023-06-01', 'anthropic-beta': 'message-threads-2026-08-12' },
+    body: { model: 'model-a', max_tokens: 10, messages: [{ role: 'user', content: 'and then?' }], thread },
+  }))
+  const res = await ask({ type: 'continue', previous_message_id: 'msg_previous' })
+  assert.deepEqual(dispatched, [])
+  // Message threads: a continue the API cannot serve is a 404 not_found_error whose
+  // `error.details.error_code` is `thread_not_found`; the SDK thread helper then sends the whole
+  // conversation again as a `create`, which a chat seller can take.
+  assert.equal(res.statusCode, 404, res.body)
+  const body = JSON.parse(res.body) as { type: string; error: { type: string; message: string; details?: { error_code?: string } }; request_id: unknown }
+  assert.equal(body.type, 'error')
+  assert.equal(body.error.type, 'not_found_error')
+  assert.equal(body.error.details?.error_code, 'thread_not_found')
+  assert.equal(body.request_id, null)
+
+  const replay = await ask({ type: 'create' })
+  assert.equal(replay.statusCode, 200, replay.body)
+  assert.deepEqual(dispatched.map((d) => d.request.path), ['/v1/chat/completions'])
 })
 
 test('Claude Code\'s /v1/messages?beta=true still reaches a chat seller through translation', async () => {

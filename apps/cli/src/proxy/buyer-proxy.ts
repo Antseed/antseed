@@ -128,6 +128,7 @@ import {
   selectCandidatePeersForRouting,
   translationRefusal,
   untranslatableRequestBody,
+  untranslatableRequestStatus,
   untranslatableRouteRefusal,
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
@@ -4732,7 +4733,7 @@ export class BuyerProxy {
         const untranslatable = untranslatableRouteRefusal(peers, request, requestProtocol, null, getExplicitProviderOverride(request), 'strict')
         if (untranslatable) {
           log(`Request rejected: only a native seller can serve it (${untranslatable.param})`)
-          sendJson(res, 400, untranslatableRequestBody(requestProtocol, untranslatable))
+          sendJson(res, untranslatableRequestStatus(requestProtocol, untranslatable), untranslatableRequestBody(requestProtocol, untranslatable))
           return
         }
       }
@@ -5187,7 +5188,7 @@ export class BuyerProxy {
         const untranslatable = untranslatableRouteRefusal(discoveredPeers, serializedReq, requestProtocol, requestedService, explicitProvider, 'strict')
         if (untranslatable) {
           log(`Request rejected: only a native seller can serve it (${untranslatable.param})`)
-          return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify(untranslatableRequestBody(requestProtocol, untranslatable)))
+          return dispatchFailure(untranslatableRequestStatus(requestProtocol, untranslatable), { 'content-type': 'application/json' }, JSON.stringify(untranslatableRequestBody(requestProtocol, untranslatable)))
         }
         // Every seller of the model was left out only for not offering the voice asked for.
         const voiceVerdicts = verdicts.filter((verdict) => verdict.reasons.includes(UNSUPPORTED_VOICE_REASON))
@@ -5540,7 +5541,7 @@ export class BuyerProxy {
       const untranslatable = untranslatableRouteRefusal(narrowToPinned(discoveredPeers), serializedReq, requestProtocol, requestedService, explicitProvider, 'lenient')
       if (untranslatable) {
         log(`Pinned peer ${pinnedPeerId.slice(0, 12)}... reaches this request's API only through a translation (${untranslatable.param})`)
-        return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify(untranslatableRequestBody(requestProtocol, untranslatable)))
+        return dispatchFailure(untranslatableRequestStatus(requestProtocol, untranslatable), { 'content-type': 'application/json' }, JSON.stringify(untranslatableRequestBody(requestProtocol, untranslatable)))
       }
       const protocolLabel = requestProtocol ? `protocol=${requestProtocol}` : 'protocol=unknown'
       const providerLabel = explicitProvider ? `provider=${explicitProvider}` : 'provider=auto'
@@ -5956,7 +5957,7 @@ export class BuyerProxy {
         // The same streaming the translation was asked for, so a prewarm streamed by Accept is caught too.
         const untranslatable = translationRefusal(requestForPeer, strategy.from, strategy.to, { streamRequested: clientWantsStreaming })
         if (untranslatable) {
-          res.writeHead(400, { 'content-type': 'application/json' })
+          res.writeHead(untranslatableRequestStatus(requestProtocol, untranslatable), { 'content-type': 'application/json' })
           res.end(JSON.stringify(untranslatableRequestBody(requestProtocol, untranslatable)))
           return { done: true }
         }

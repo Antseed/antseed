@@ -307,7 +307,7 @@ function translationCheck(
 /**
  * Why a request gets no route when only a seller of its own API can serve it and the sellers that
  * could otherwise take it reach that API through a translation, or null. The answer to send then is
- * a 400 (`untranslatableRequestBody`), not "no seller serves the model".
+ * a 400 (`untranslatableRequestBody`; a 404 for a Messages thread), not "no seller serves the model".
  *
  * Null as well when a seller could take the request as it is but was left out for another reason: its
  * health check announces the model failing, or the buyer's policy, a cooldown or a required parameter
@@ -338,11 +338,36 @@ export function untranslatableRouteRefusal(
   return null
 }
 
-/** The 400 for a request only a seller of its own API can serve, in that API's error shape. */
+/**
+ * A Messages `thread` continue that no Messages seller can take: the thread is held by the client's
+ * provider, so here it cannot be continued, which the Messages API answers with a 404 whose
+ * `error.details.error_code` is `thread_not_found`. The client (the SDK thread helper does this) then
+ * sends the whole conversation again as a `create`, which a translated seller can take.
+ */
+function isThreadNotFound(requestProtocol: ServiceApiProtocol | null, refusal: UntranslatableRequest): boolean {
+  return requestProtocol === 'anthropic-messages' && refusal.param === 'thread'
+}
+
+/** The status of the answer to a request only a seller of its own API can serve: 400, or 404 for a thread. */
+export function untranslatableRequestStatus(
+  requestProtocol: ServiceApiProtocol | null,
+  refusal: UntranslatableRequest,
+): number {
+  return isThreadNotFound(requestProtocol, refusal) ? 404 : 400
+}
+
+/** The answer to a request only a seller of its own API can serve, in that API's error shape. */
 export function untranslatableRequestBody(
   requestProtocol: ServiceApiProtocol | null,
   refusal: UntranslatableRequest,
 ): Record<string, unknown> {
+  if (isThreadNotFound(requestProtocol, refusal)) {
+    return {
+      type: 'error',
+      error: { type: 'not_found_error', message: refusal.message, details: { error_code: 'thread_not_found' } },
+      request_id: null,
+    }
+  }
   if (requestProtocol === 'anthropic-messages') {
     // `request_id` is required in the Messages error shape (`string | null`).
     return { type: 'error', error: { type: 'invalid_request_error', message: refusal.message }, request_id: null }
