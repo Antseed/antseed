@@ -1011,8 +1011,9 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         object: 'response',
         model: responseModel,
         status: 'in_progress',
-        // Only the end says why a reply ended early.
+        // Only the end says why a reply ended early, and only a failure has an error.
         incomplete_details: null,
+        error: null,
         created_at: createdAt,
         output: [],
         output_text: '',
@@ -1188,6 +1189,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               object: 'response',
               model: responseModel,
               ...terminal,
+              error: null,
               created_at: createdAt,
               output: [
                 ...(reasoning === 'none' ? [] : [getReasoningItem()]),
@@ -1217,7 +1219,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               error: { code: RESPONSES_ERROR_CODES.get(event.code ?? '') ?? 'server_error', message: event.message },
               output: [],
               output_text: '',
-              usage: null,
+              // No usage: a Response may leave it out, but never sends it null.
             },
           });
         }
@@ -1244,6 +1246,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           model: responseModel,
           status: 'in_progress',
           incomplete_details: null,
+          error: null,
           created_at: createdAt,
           output: [],
           output_text: '',

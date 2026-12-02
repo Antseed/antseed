@@ -156,7 +156,9 @@ const EXPECT_FAILED: Record<StreamProtocol, (events: SseEvent[], message: string
   [RESPONSES](events, message) {
     expect(events.at(-1)?.event, FAILURE).toBe('response.failed');
     const { response } = JSON.parse(events.at(-1)!.data) as Json;
-    expect(response).toMatchObject({ status: 'failed', output: [], usage: null, error: { message } });
+    expect(response).toMatchObject({ status: 'failed', output: [], error: { message } });
+    // usage is optional in a Response, never null: a failed answer leaves it out.
+    expect(response).not.toHaveProperty('usage');
     expect(names(events).filter((name) => name === 'response.failed')).toHaveLength(1);
     expect(names(events).filter((name) => name?.endsWith('.done') || name === 'response.completed' || name === 'response.incomplete')).toEqual([]);
     expect(doneMarkers(events)).toEqual([]);
@@ -1013,5 +1015,64 @@ describe('nothing a source sends after its end reaches the client', () => {
       adapter.adaptChunk({ requestId: 'req', data: encoder.encode(frame), done: false });
     }
     expect(adapter.adaptChunk({ requestId: 'req', data: new Uint8Array(0), done: true })).toEqual([{ requestId: 'req', data: new Uint8Array(0), done: true }]);
+  });
+});
+
+describe('every Response object in a translated Responses stream', () => {
+  // `error` is a required field of a Response (null unless it failed); `usage` is optional but never null; and
+  // `end_turn`, which says whether the turn ended, belongs to the end only.
+  const expectWellFormed = (label: string, events: SseEvent[]): void => {
+    const responses = jsonFrames(events).filter((body) => body.response).map((body) => ({ type: body.type as string, response: body.response as Json }));
+    expect(responses.length, label).toBeGreaterThan(0);
+    for (const [at, { type, response }] of responses.entries()) {
+      const where = `${label}: ${type}`;
+      expect(response, where).toHaveProperty('error');
+      if (type === 'response.failed') expect(response.error, where).toEqual(expect.objectContaining({ message: expect.any(String) }));
+      else expect(response.error, where).toBeNull();
+      expect(response.usage, where).not.toBeNull();
+      if (at < responses.length - 1) expect(response, where).not.toHaveProperty('end_turn');
+    }
+  };
+  const chatAnswer: Json = {
+    id: 'chatcmpl-1', object: 'chat.completion', model: 'm',
+    choices: [{ index: 0, message: { role: 'assistant', content: 'The answer is' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 100, completion_tokens: 7, total_tokens: 107 },
+  };
+  const messagesAnswer = (stopReason: string): Json => ({
+    id: 'msg_1', type: 'message', role: 'assistant', model: 'm',
+    content: [{ type: 'text', text: 'The answer is' }], stop_reason: stopReason, stop_sequence: null,
+    usage: { input_tokens: 100, output_tokens: 7 },
+  });
+  const bufferedAsStream = (from: StreamProtocol, body: Json): SseEvent[] => parseSse(decoder.decode(transformResponse(
+    { requestId: 'req', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(body)) },
+    { from, to: RESPONSES, streamRequested: true, fallbackModel: 'm' },
+  )!.body));
+
+  it('has error, never usage null, and end_turn only at the end, live and sent from a whole answer', () => {
+    for (const from of [CHAT, MESSAGES] as const) {
+      const source = SOURCES[from];
+      expectWellFormed(`${from} finished`, translate(from, RESPONSES, [...source.text, ...source.finish]));
+      expectWellFormed(`${from} cut`, translate(from, RESPONSES, source.text));
+      expectWellFormed(`${from} error`, translate(from, RESPONSES, [...source.text, source.errorEvent]));
+    }
+    expectWellFormed('chat length', translate(CHAT, RESPONSES, [...SOURCES[CHAT].text, chatChunk({}, 'length'), CHAT_USAGE, frame('[DONE]')]));
+    expectWellFormed('whole chat answer', bufferedAsStream(CHAT, chatAnswer));
+    expectWellFormed('whole messages answer', bufferedAsStream(MESSAGES, messagesAnswer('end_turn')));
+    expectWellFormed('whole messages answer cut', bufferedAsStream(MESSAGES, messagesAnswer('max_tokens')));
+  });
+
+  it('has error null in a not-streamed answer', () => {
+    const answer = JSON.parse(decoder.decode(transformResponse(
+      { requestId: 'req', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(chatAnswer)) },
+      { from: CHAT, to: RESPONSES, fallbackModel: 'm' },
+    )!.body)) as Json;
+    expect(answer).toHaveProperty('error', null);
+  });
+
+  it('has error null in a keep-alive', () => {
+    const adapter = createStreamingAdapter({ from: CHAT, to: RESPONSES, fallbackModel: 'm' })!;
+    for (const f of SOURCES[CHAT].text) adapter.adaptChunk({ requestId: 'req', data: encoder.encode(f), done: false });
+    const keepAlive = parseSse(decoder.decode(adapter.keepAlive!()!));
+    expectWellFormed('keep-alive', keepAlive);
   });
 });

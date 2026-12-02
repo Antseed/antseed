@@ -909,6 +909,8 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     object: 'response',
     model: response.model,
     ...terminal,
+    // Every Response has an error, null unless it failed.
+    error: null,
     created_at: Math.floor(Date.now() / 1000),
     output,
     output_text: text,

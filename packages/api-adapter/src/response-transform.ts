@@ -347,9 +347,10 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
     );
   };
 
+  // The answer as it opens: only the end says why a reply ended early, whether the turn ended, and what it used.
+  const { end_turn: _endTurn, usage: _usage, ...opening } = body;
   pushEvent('response.created', {
-    // Only the end says why a reply ended early.
-    response: { ...body, status: 'in_progress', incomplete_details: null, output: [], output_text: '' },
+    response: { ...opening, status: 'in_progress', incomplete_details: null, error: null, output: [], output_text: '' },
   });
 
   const output = Array.isArray(body.output) ? body.output as Record<string, unknown>[] : [];
