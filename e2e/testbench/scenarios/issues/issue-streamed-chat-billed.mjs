@@ -76,7 +76,10 @@ export async function run(tb) {
   );
 
   const optedOutAnswer = parseSse(optedOut.text);
-  tb.check('the request that asks for no usage was answered in full, with the closing usage chunk', optedOut.status === 200 && optedOutAnswer.done && optedOutAnswer.content.includes('Hello from') && JSON.stringify(optedOutAnswer.usage) === JSON.stringify(MOCK_USAGE), { status: optedOut.status, ...optedOutAnswer });
+  // The seller adds its own price to the usage it passes on, as `estimated_cost` in USD.
+  const usageMatches = ['prompt_tokens', 'completion_tokens', 'total_tokens'].every((key) => optedOutAnswer.usage?.[key] === MOCK_USAGE[key]);
+  tb.check('the request that asks for no usage was answered in full, with the closing usage chunk', optedOut.status === 200 && optedOutAnswer.done && optedOutAnswer.content.includes('Hello from') && usageMatches, { status: optedOut.status, ...optedOutAnswer });
+  tb.check('the closing usage chunk carries the seller\'s price as its estimated cost', optedOutAnswer.usage?.estimated_cost === Number(cost) / 1e6, { usage: optedOutAnswer.usage, costMicroUsdc: String(cost) });
   tb.check('the upstream was asked for usage anyway', askedUpstream?.includeUsage === true, askedUpstream);
   tb.check('the path with a dot segment was refused', dotPath.status === 400 && JSON.parse(dotPath.text).error?.code === 'invalid_request_path', { status: dotPath.status, body: dotPath.text.slice(0, 300) });
   const silentAnswer = parseSse(silent.text);
