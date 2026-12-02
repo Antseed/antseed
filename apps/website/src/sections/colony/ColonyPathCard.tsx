@@ -1,7 +1,7 @@
 import type {JSX} from 'react';
 import {Actions, Button, Wash} from '../../components';
 import type {ColonyPath} from './paths';
-import {TELEGRAM_URL} from './config';
+import TelegramButton from './TelegramButton';
 import {useJoinHref} from './useColony';
 import styles from './Colonies.module.css';
 
@@ -18,7 +18,7 @@ export default function ColonyPathCard({path}: {path: ColonyPath}): JSX.Element 
         {signUp ? (
           <>
             <Button href={join} size="page">Join the waitlist</Button>
-            {TELEGRAM_URL && <Button href={TELEGRAM_URL} variant="ghost" size="page">Join the local AI Telegram group</Button>}
+            <TelegramButton />
           </>
         ) : (
           <Button disabled size="page">{path.state}</Button>
