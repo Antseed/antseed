@@ -185,21 +185,31 @@ export function findAdvertisedServiceOffer(
   /** Also match services the seller's own health check announces as failing (pinned requests). */
   includeFailing = false,
 ): NetworkServiceOffer | null {
+  const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+  if (CODING_ONLY_SERVICE_ID.test(requestedService)) {
+    return offers[0] ?? null
+  }
+  return selectLowestPricedNetworkServiceOffer(offers)
+}
+
+/** Every service of `provider` on `peer` that matches the requested model, whatever its price or protocols. */
+function findAdvertisedServiceOffers(
+  peer: PeerInfo,
+  provider: string,
+  requestedService: string,
+  includeFailing: boolean,
+): NetworkServiceOffer[] {
   const requestedKey = canonicalModelKey(requestedService)
-  if (!requestedKey) return null
+  if (!requestedKey) return []
   const wantedProvider = provider.toLowerCase()
   // Only the matching services are built: a seller announces hundreds, and
   // route planning asks for one of them per seller, per model.
-  const offers = buildNetworkServiceOffers([peer], {
+  return buildNetworkServiceOffers([peer], {
     includeFailing,
     modelKey: requestedKey,
     only: (offerProvider, serviceId) => offerProvider.toLowerCase() === wantedProvider
       && isRequestedServiceMatch(serviceId, requestedService),
   })
-  if (CODING_ONLY_SERVICE_ID.test(requestedService)) {
-    return offers[0] ?? null
-  }
-  return selectLowestPricedNetworkServiceOffer(offers)
 }
 
 /**
@@ -411,29 +421,33 @@ function selectAdvertisedServiceByProtocol(
   canTranslateTo?: (targetProtocol: ServiceApiProtocol) => boolean,
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: PeerProtocolRoutePlan }> = []
+  // Each matching service is judged on the protocols it speaks before any price is compared: a cheaper alias
+  // the request cannot reach must not hide a dearer one that serves it.
+  const codingOnly = CODING_ONLY_SERVICE_ID.test(requestedService)
   for (const provider of candidates) {
-    const offer = findAdvertisedServiceOffer(peer, provider, requestedService, includeFailing)
-    if (!offer) continue
-    let supportedProtocols: ServiceApiProtocol[] = []
-    if (offer.protocols.length > 0) {
-      supportedProtocols = offer.protocols.filter((protocol): protocol is ServiceApiProtocol => (
-        protocol === 'anthropic-messages'
-        || protocol === 'openai-chat-completions'
-        || protocol === 'openai-responses'
-        || protocol === 'openai-images'
-        || protocol === 'openai-audio-speech'
-        || protocol === 'typesafe-systemone'
-        || isNativeVideoProtocol(protocol)
-      ))
-    } else if (offer.protocol) {
-      supportedProtocols = [offer.protocol]
+    const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
+    for (const offer of codingOnly ? offers.slice(0, 1) : offers) {
+      let supportedProtocols: ServiceApiProtocol[] = []
+      if (offer.protocols.length > 0) {
+        supportedProtocols = offer.protocols.filter((protocol): protocol is ServiceApiProtocol => (
+          protocol === 'anthropic-messages'
+          || protocol === 'openai-chat-completions'
+          || protocol === 'openai-responses'
+          || protocol === 'openai-images'
+          || protocol === 'openai-audio-speech'
+          || protocol === 'typesafe-systemone'
+          || isNativeVideoProtocol(protocol)
+        ))
+      } else if (offer.protocol) {
+        supportedProtocols = [offer.protocol]
+      }
+      const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslateTo)
+      if (!selection) continue
+      compatible.push({
+        offer,
+        plan: { provider, selection, serviceId: offer.serviceId },
+      })
     }
-    const selection = selectTargetProtocolForRequest(requestProtocol, supportedProtocols, canTranslateTo)
-    if (!selection) continue
-    compatible.push({
-      offer,
-      plan: { provider, selection, serviceId: offer.serviceId },
-    })
   }
   // A speech request goes to the cheapest provider that offers its voice. When
   // none does, the cheapest provider is still planned, so routing can tell the

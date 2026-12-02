@@ -491,3 +491,11 @@ describe('the generation endpoint is matched exactly', () => {
     expect(untranslatableRequest('openai-responses', 'openai-chat-completions', request('/V1/RESPONSES', RESPONSES))).toMatchObject({ param: 'path' });
   });
 });
+
+describe('a conversation that is not the list its API requires', () => {
+  it('is not translated into an empty one (AR36)', () => {
+    expectRefused('openai-chat-completions', 'openai-responses', { model: 'gpt-x', messages: 'hello' }, 'messages');
+    expectRefused('anthropic-messages', 'openai-chat-completions', { model: 'claude-x', max_tokens: 64, messages: { role: 'user', content: 'hi' } }, 'messages');
+    expectRefused('openai-responses', 'anthropic-messages', { model: 'gpt-x', input: 42 }, 'input');
+  });
+});

@@ -298,3 +298,38 @@ test('a router may only recommend native sellers for a request only they can ser
   assert.deepEqual(ids(responsesRequest({ conversation: 'conv_1', input: 'next' })), [responsesSeller.peerId])
   assert.deepEqual(ids(responsesRequest({ input: 'hi' })), [chatSeller.peerId, responsesSeller.peerId].sort())
 })
+
+test('a cheaper alias the request cannot be translated to does not hide the native service of the same model', async () => {
+  const { resolvePeerRoutePlan } = await import('./routing.js')
+  const cheap = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+  const dear = { inputUsdPerMillion: 5, outputUsdPerMillion: 10 }
+  const peer = {
+    peerId: 'c'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    reputationScore: 80,
+    providerPricing: { openai: { defaults: cheap, services: { 'model-a': cheap, model_a: dear } } },
+    providerServiceApiProtocols: { openai: { services: { 'model-a': ['openai-chat-completions'], model_a: ['openai-responses'] } } },
+  } as PeerInfo
+  const serialized: SerializedHttpRequest = {
+    requestId: 'r', method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'model-a', previous_response_id: 'resp_1', input: 'next' })),
+  }
+  const plan = resolvePeerRoutePlan(peer, 'openai-responses', 'model-a', null, 'strict', { request: serialized })
+  assert.equal(plan?.serviceId, 'model_a')
+  assert.deepEqual(plan?.selection, { targetProtocol: 'openai-responses', requiresTransform: false })
+})
+
+test('a request whose conversation is not the list its API requires is answered 400, never translated into an empty generation', async () => {
+  const responsesSeller = makeSeller('d', 'openai-responses', 'openai-responses')
+  const { proxy, dispatched } = makeProxy([responsesSeller])
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/chat/completions',
+    body: { model: 'model-a', messages: 'hello' },
+  }))
+  assert.deepEqual(dispatched.map((d) => d.request.path), [], 'nothing may be dispatched to a seller')
+  assert.equal(res.statusCode, 400)
+  const error = (JSON.parse(res.body) as { error: Record<string, unknown> }).error
+  assert.equal(error.type, 'invalid_request_error')
+  assert.equal(error.param, 'messages')
+})

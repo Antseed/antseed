@@ -85,6 +85,14 @@ export function untranslatableRequest(
   const fields = body !== undefined ? body : request.body ? parseJsonObject(request.body) : null;
   if (!fields) return null;
   const conversationField = from === 'openai-responses' ? 'input' : 'messages';
+  // A Responses `input` is text or a list of items, and may be left out; Chat and Messages require a list of messages.
+  const conversation = fields[conversationField];
+  const validConversation = from === 'openai-responses'
+    ? conversation === undefined || conversation === null || typeof conversation === 'string' || Array.isArray(conversation)
+    : Array.isArray(conversation);
+  if (!validConversation) {
+    return refuse(conversationField, `${conversationField} is not ${from === 'openai-responses' ? 'text or a list of items' : 'a list of messages'}; translated, it would become an empty conversation.`);
+  }
   const parts = conversationParts(from, fields[conversationField]);
   if (parts.some(isStoredFilePart)) {
     return refuse(conversationField, 'The request refers to a file its provider stores (file_id).');
