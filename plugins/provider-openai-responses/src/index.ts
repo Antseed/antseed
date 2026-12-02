@@ -321,19 +321,17 @@ function prepareRequestBody(
       const sysIdx = input.findIndex((m) => m.role === 'system' || m.role === 'developer');
       if (sysIdx >= 0) {
         const sysMsg = input[sysIdx]!;
-        let instructionText: string;
-        if (typeof sysMsg.content === 'string') {
-          instructionText = sysMsg.content;
-        } else if (Array.isArray(sysMsg.content)) {
-          instructionText = (sysMsg.content as Array<{ type?: string; text?: string }>)
-            .filter((c) => c.type === 'text' && typeof c.text === 'string')
-            .map((c) => c.text as string)
-            .join('');
-        } else {
-          instructionText = '';
+        // Its text parts are `input_text` (Responses' input content); only a message that is all text moves,
+        // so nothing it holds (an image) is lost on the way.
+        const parts = Array.isArray(sysMsg.content) ? sysMsg.content as Array<{ type?: string; text?: string }> : null;
+        const allText = typeof sysMsg.content === 'string'
+          || (parts !== null && parts.every((c) => (c.type === 'input_text' || c.type === 'text') && typeof c.text === 'string'));
+        if (allText) {
+          parsed.instructions = typeof sysMsg.content === 'string'
+            ? sysMsg.content
+            : parts!.map((c) => c.text as string).join('');
+          input.splice(sysIdx, 1);
         }
-        parsed.instructions = instructionText;
-        input.splice(sysIdx, 1);
       }
     }
 
@@ -383,16 +381,17 @@ function withoutHeader(headers: Record<string, string>, name: string): Record<st
 }
 
 function collapseResponsesSseResponse(response: SerializedHttpResponse): SerializedHttpResponse {
-  const result = parseResponsesSse(new TextDecoder().decode(response.body));
-  if (!result) {
-    return response;
-  }
-
+  const text = new TextDecoder().decode(response.body);
+  // An error status, or an answer the upstream sent as JSON after all, is passed on as it is.
+  const eventStream = getHeader(response.headers, 'content-type').toLowerCase().includes('text/event-stream')
+    || /^(?::|data:|event:|id:|retry:)/.test(text.replace(/^\uFEFF/, '').trimStart());
+  if (response.statusCode >= 400 || !eventStream) return response;
+  const result = parseResponsesSse(text);
   return {
     ...response,
     statusCode: result.statusCode ?? response.statusCode,
     headers: {
-      ...response.headers,
+      ...withoutHeader(withoutHeader(response.headers, 'content-length'), 'content-type'),
       'content-type': 'application/json',
     },
     body: new TextEncoder().encode(JSON.stringify(result.body)),
@@ -411,76 +410,113 @@ function sseField(line: string): { name: string; value: string } | null {
   return { name: line.slice(0, colon), value: value.startsWith(' ') ? value.slice(1) : value };
 }
 
-function parseResponsesSse(text: string): { body: Record<string, unknown>; statusCode?: number } | null {
-  const outputItems: Array<Record<string, unknown> | undefined> = [];
+/** What a caller is told when the upstream's stream stopped before its last event. */
+const STREAM_CUT_OFF_MESSAGE = 'The upstream ended the stream before the response finished';
 
-  for (const block of text.replace(/\r\n?/g, '\n').split('\n\n')) {
+/**
+ * The Responses error codes that blame the request, not the model: a caller that sends it again gets the same
+ * failure, so it gets a 400 (the rules the API adapter uses for a failed answer).
+ */
+const REQUEST_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'invalid_prompt', 'context_length_exceeded', 'data_residency_mismatch', 'bio_policy', 'misalignment_policy_violation',
+  'invalid_image', 'invalid_image_format', 'invalid_base64_image', 'invalid_image_url', 'image_too_large',
+  'image_too_small', 'image_parse_error', 'image_content_policy_violation', 'invalid_image_mode',
+  'image_file_too_large', 'unsupported_image_media_type', 'empty_image_file', 'failed_to_download_image',
+  'image_file_not_found',
+]);
+
+/** The status a caller gets for a failed stream: a rate limit is a 429, a bad request a 400, any other failure a 502. */
+function failedStreamStatus(code: unknown): number {
+  if (code === 'rate_limit_exceeded') return 429;
+  return typeof code === 'string' && REQUEST_FAILURE_CODES.has(code) ? 400 : 502;
+}
+
+/**
+ * The upstream's whole stream as the JSON answer a non-stream caller gets, by the API adapter's rules: only events
+ * the stream ended with a blank line count (WHATWG: an event pending at the end is discarded), an event's type is
+ * its `event` field or else the `type` in its data, and a stream that never reached `response.completed` or
+ * `response.incomplete` was cut. What streamed as items and deltas is kept when the last record lists no output.
+ */
+function parseResponsesSse(text: string): { body: Record<string, unknown>; statusCode?: number } {
+  const items = new Map<number, Record<string, unknown>>();
+  const asRecord = (value: unknown): Record<string, unknown> | null => (
+    value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
+  );
+  const part = (data: Record<string, unknown>): Record<string, unknown> | null => {
+    const item = typeof data.output_index === 'number' ? items.get(data.output_index) : undefined;
+    if (!item || typeof data.content_index !== 'number') return null;
+    const content = (Array.isArray(item.content) ? item.content : (item.content = [])) as Record<string, unknown>[];
+    return content[data.content_index] ?? (content[data.content_index] = {});
+  };
+
+  const blocks = text.replace(/\r\n?/g, '\n').split('\n\n');
+  // The text after the last blank line never ended: it is not an event.
+  blocks.pop();
+  for (const block of blocks) {
     const fields = block.split('\n').map(sseField);
-    // The last `event` field of a block names it.
-    const event = fields.filter((field) => field?.name === 'event').at(-1)?.value.trim();
-    // `response.incomplete` ends a stream that hit `max_output_tokens`; it carries
-    // the partial answer like `response.completed`.
-    if (
-      event !== 'response.completed'
-      && event !== 'response.incomplete'
-      && event !== 'response.failed'
-      && event !== 'error'
-      && event !== 'response.output_item.done'
-    ) {
+    const named = fields.filter((field) => field?.name === 'event').at(-1)?.value.trim();
+    const data = fields.filter((field) => field?.name === 'data').map((field) => field!.value).join('\n').trim();
+    if (!data || data === '[DONE]') continue;
+    let parsed: Record<string, unknown> | null;
+    try {
+      parsed = asRecord(JSON.parse(data));
+    } catch {
+      // An `event: error` frame may carry plain text (a relay's message).
+      if (named === 'error') return { body: { error: { type: 'server_error', code: null, param: null, message: data } }, statusCode: 502 };
       continue;
     }
+    if (!parsed) continue;
+    const event = named || (typeof parsed.type === 'string' ? parsed.type : '');
 
-    const data = fields
-      .filter((field) => field?.name === 'data')
-      .map((field) => field!.value)
-      .join('\n')
-      .trim();
-    if (!data || data === '[DONE]') continue;
-
-    try {
-      const parsed = JSON.parse(data) as Record<string, unknown>;
-      if (event === 'response.output_item.done') {
-        const item = parsed.item;
-        const outputIndex = parsed.output_index;
-        if (typeof outputIndex === 'number' && Number.isInteger(outputIndex) && outputIndex >= 0
-          && item && typeof item === 'object' && !Array.isArray(item)) {
-          outputItems[outputIndex] = item as Record<string, unknown>;
-        }
-        continue;
+    if (event === 'error') return failedStreamResult(parsed);
+    if (event === 'response.failed') return failedStreamResult(asRecord(parsed.response) ?? parsed);
+    if (event === 'response.output_item.added' || event === 'response.output_item.done') {
+      const item = asRecord(parsed.item);
+      if (typeof parsed.output_index === 'number' && item && (event === 'response.output_item.done' || !items.has(parsed.output_index))) {
+        items.set(parsed.output_index, { ...item });
       }
-
-      if (event === 'error') {
-        return { body: normalizeUpstreamStreamError(parsed), statusCode: 502 };
-      }
-
-      const nested = parsed.response;
-      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-        const body = nested as Record<string, unknown>;
-        if (event === 'response.failed') {
-          return { body: normalizeUpstreamStreamError(body), statusCode: 502 };
-        }
-        const completedOutput = outputItems.filter(
-          (item): item is Record<string, unknown> => item !== undefined,
-        );
-        if (completedOutput.length > 0 && (!Array.isArray(body.output) || body.output.length === 0)) {
-          return { body: { ...body, output: completedOutput } };
-        }
-        return { body };
-      }
-
-      if (event === 'response.failed') {
-        return { body: normalizeUpstreamStreamError(parsed), statusCode: 502 };
-      }
-
-      if (Array.isArray(parsed.output) || typeof parsed.output_text === 'string') {
-        return { body: parsed };
-      }
-    } catch {
       continue;
+    }
+    if (event === 'response.content_part.added' || event === 'response.content_part.done') {
+      const target = part(parsed);
+      if (target) Object.assign(target, asRecord(parsed.part) ?? {});
+      continue;
+    }
+    if (event === 'response.output_text.delta' && typeof parsed.delta === 'string') {
+      const target = part(parsed);
+      if (target) {
+        target.type ??= 'output_text';
+        target.text = `${typeof target.text === 'string' ? target.text : ''}${parsed.delta}`;
+      }
+      continue;
+    }
+    if (event === 'response.function_call_arguments.delta' && typeof parsed.delta === 'string' && typeof parsed.output_index === 'number') {
+      const item = items.get(parsed.output_index);
+      if (item) item.arguments = `${typeof item.arguments === 'string' ? item.arguments : ''}${parsed.delta}`;
+      continue;
+    }
+    if (event === 'response.completed' || event === 'response.incomplete') {
+      const body = asRecord(parsed.response) ?? parsed;
+      const listed = Array.isArray(body.output) && body.output.length > 0;
+      const built = [...items.keys()].sort((x, y) => x - y).map((key) => items.get(key)!);
+      return {
+        body: {
+          ...body,
+          // The event says the answer is incomplete, whether its record repeats the status or not.
+          ...(event === 'response.incomplete' ? { status: 'incomplete' } : {}),
+          ...(listed ? {} : { output: built }),
+        },
+      };
     }
   }
+  return { body: { error: { type: 'server_error', code: null, param: null, message: STREAM_CUT_OFF_MESSAGE } }, statusCode: 502 };
+}
 
-  return null;
+/** A failed stream as an OpenAI error object, with the status its code calls for; a flat `code` and `param` are kept. */
+function failedStreamResult(payload: Record<string, unknown>): { body: Record<string, unknown>; statusCode: number } {
+  const body = normalizeUpstreamStreamError(payload);
+  const error = body.error as Record<string, unknown>;
+  return { body, statusCode: failedStreamStatus(error.code ?? error.type) };
 }
 
 function normalizeUpstreamStreamError(payload: Record<string, unknown>): Record<string, unknown> {
@@ -490,13 +526,17 @@ function normalizeUpstreamStreamError(payload: Record<string, unknown>): Record<
   const message = typeof error.message === 'string'
     ? error.message
     : (typeof payload.message === 'string' ? payload.message : 'Responses stream failed');
+  const code = typeof error.code === 'string' ? error.code : (typeof payload.code === 'string' ? payload.code : null);
   const type = typeof error.type === 'string'
     ? error.type
-    : (typeof payload.type === 'string' ? payload.type : 'api_error');
+    : (code !== null && code !== 'rate_limit_exceeded' ? code : (typeof payload.type === 'string' && payload.type !== 'error' ? payload.type : 'api_error'));
+  const param = typeof error.param === 'string' || error.param === null ? error.param : (typeof payload.param === 'string' || payload.param === null ? payload.param : null);
   return {
     error: {
       ...error,
       type,
+      code,
+      param,
       message,
     },
   };

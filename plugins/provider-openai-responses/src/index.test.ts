@@ -371,6 +371,67 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
+  it('moves a developer message of input_text parts into instructions, and keeps a message it cannot fully move (AR38a)', async () => {
+    const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ id: 'resp_1' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const provider = plugin.createProvider({ OPENAI_RESPONSES_AUTH_FILE: authFile, ANTSEED_ALLOWED_SERVICES: 'gpt-5.5' });
+    const send = async (input: unknown[]) => {
+      await provider.handleRequest({
+        requestId: 'req-instructions', method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', input, stream: false })),
+      });
+      const [, init] = fetchMock.mock.calls.at(-1) as [string, RequestInit];
+      return JSON.parse(new TextDecoder().decode((init.body as Uint8Array) ?? new Uint8Array(0))) as Record<string, any>;
+    };
+    const moved = await send([{ role: 'developer', content: [{ type: 'input_text', text: 'Use German' }] }, { role: 'user', content: 'Hello' }]);
+    expect(moved.instructions).toBe('Use German');
+    expect(moved.input).toEqual([{ role: 'user', content: 'Hello' }]);
+    const image = { type: 'input_image', image_url: 'https://example.com/a.png' };
+    const kept = await send([{ role: 'developer', content: [{ type: 'input_text', text: 'Match this.' }, image] }, { role: 'user', content: 'Hello' }]);
+    expect(kept.input).toHaveLength(2);
+    rmSync(dirname(authFile), { recursive: true, force: true });
+  });
+
+  it('collapses an upstream stream for a non-stream caller by the adapter\'s rules (AB4, AB6, AS8, AS11)', async () => {
+    const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
+    let sse = '';
+    globalThis.fetch = vi.fn().mockImplementation(async () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch;
+    const provider = plugin.createProvider({ OPENAI_RESPONSES_AUTH_FILE: authFile, ANTSEED_ALLOWED_SERVICES: 'gpt-5.5' });
+    const call = async (stream: string) => {
+      sse = stream;
+      const response = await provider.handleRequest({
+        requestId: 'req-collapse', method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', input: 'hi', stream: false })),
+      });
+      return { status: response.statusCode, type: response.headers['content-type'], body: JSON.parse(new TextDecoder().decode(response.body)) as Record<string, any> };
+    };
+    // A keep-alive comment and nothing else: no answer, never the raw stream with a 200.
+    const ping = await call(': ping\n\n');
+    expect(ping.status).toBe(502);
+    expect(ping.type).toBe('application/json');
+    // Data-only events: the type is in the data.
+    const dataOnly = await call(`data: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_9', status: 'completed', output: [{ type: 'message', id: 'm', role: 'assistant', content: [{ type: 'output_text', text: 'ok', annotations: [] }] }] } })}\n\n`);
+    expect(dataOnly.status).toBe(200);
+    expect(dataOnly.body.id).toBe('resp_9');
+    // A last event the stream never ended is not dispatched: the stream was cut.
+    const cut = await call(`event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_9', status: 'completed', output: [] } })}`);
+    expect(cut.status).toBe(502);
+    // An incomplete answer streamed only as deltas keeps them.
+    const partial = await call([
+      `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'm', role: 'assistant', content: [] } })}\n\n`,
+      `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'half' })}\n\n`,
+      `event: response.incomplete\ndata: ${JSON.stringify({ type: 'response.incomplete', response: { id: 'resp_9', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [] } })}\n\n`,
+    ].join(''));
+    expect(partial.body.status).toBe('incomplete');
+    expect(partial.body.output[0].content[0].text).toBe('half');
+    // A rate limit stays a 429, with the seller's code and param.
+    const limited = await call(`event: error\ndata: ${JSON.stringify({ type: 'error', code: 'rate_limit_exceeded', message: 'Slow down', param: null })}\n\n`);
+    expect(limited.status).toBe(429);
+    expect(limited.body.error).toMatchObject({ code: 'rate_limit_exceeded', message: 'Slow down', param: null });
+    rmSync(dirname(authFile), { recursive: true, force: true });
+  });
+
   it('sends the prompt cache key as the session_id header so the backend reuses the cache', async () => {
     const authFile = writeAuthFile({
       tokens: {
@@ -741,9 +802,12 @@ describe('provider-openai-responses plugin', () => {
     expect(response.statusCode).toBe(502);
     expect(response.headers['content-type']).toBe('application/json');
     const body = JSON.parse(new TextDecoder().decode(response.body)) as Record<string, unknown>;
+    // An OpenAI error object: its code and param are always there, null when the upstream named none.
     expect(body).toEqual({
       error: {
         type: 'server_error',
+        code: null,
+        param: null,
         message: 'backend failed',
       },
     });
