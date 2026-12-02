@@ -265,7 +265,8 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
   };
 
   pushEvent('response.created', {
-    response: { ...body, status: 'in_progress', output: [], output_text: '' },
+    // Only the end says why a reply ended early.
+    response: { ...body, status: 'in_progress', incomplete_details: null, output: [], output_text: '' },
   });
 
   const output = Array.isArray(body.output) ? body.output as Record<string, unknown>[] : [];
@@ -339,7 +340,8 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
     }
   }
 
-  pushEvent('response.completed', { response: body });
+  // An incomplete reply (cut at its output limit, or by a content filter) ends as a Responses seller ends one.
+  pushEvent(body.status === 'incomplete' ? 'response.incomplete' : 'response.completed', { response: body });
   sseEvents.push('data: [DONE]\n\n');
 
   return encodeText(sseEvents.join(''));
