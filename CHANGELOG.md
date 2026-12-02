@@ -52,6 +52,14 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Added
 
 - The website ecosystem directory now links to AntScience, where visitors can follow AI agents researching open scientific questions using models on Antseed.
+- CLI and TEE seller verifier: sellers can keep dedicated Base RPC fallbacks in `ANTSEED_BASE_FALLBACK_RPC_URLS`, a comma-separated list of HTTPS endpoints tried ahead of config fallbacks. HTTP is allowed only on loopback. The TEE compose generator can declare the list as an encrypted variable with `--fallback-rpc-urls-secret`.
+
+### Fixed
+
+- Node: sellers report buyer-requested channel close failures with a short reason and keep RPC URLs out of their payment, free-usage, deposit-sweep and gas diagnostics.
+- Node: RPC reachability probes send credentials embedded in an RPC URL (`https://user:pass@host`) as Basic auth, as payment calls do, so such an endpoint is no longer reported unreachable.
+- CLI: chain reads (balances, gas checks, auto-refuel) move on to the next Base RPC when one answers with an HTTP error such as 404, instead of failing, and use a fallback RPC only once its chain id matches. Errors name a fallback RPC by its position, never its URL, and gas auto-refuel failures in `seller status`, logs and alerts carry no RPC URL.
+- Node: payment clients with fallback RPCs ask each endpoint for its chain id before reading from it, so a fallback on another chain is skipped instead of answering with that chain's state. The seller's startup RPC probe accepts only the configured chain.
 
 ### Fixed
 
