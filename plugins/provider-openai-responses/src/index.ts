@@ -367,13 +367,18 @@ function moveInstructionsIntoInput(body: Record<string, unknown>): void {
 // by a hash of the first ~256 tokens of the prompt. Without a client id, hash
 // that much of the prompt: it stays the same as a conversation grows, and one
 // buyer's conversations that share it would share the cached prefix anyway.
+// A prompt shorter than that gets a new id each turn, but caching starts at
+// 1024 tokens, so every prompt that can be cached keeps its id.
 // The buyer's peer id goes first, so buyers of one seller never share a session.
 function derivePromptSessionId(body: Record<string, unknown>, buyerPeerId: string): string {
-  const input = Array.isArray(body.input) ? body.input.map((item) => JSON.stringify(item)) : [];
-  const prefix = [buyerPeerId, String(body.model ?? ''), JSON.stringify(body.tools ?? null), ...input]
-    .join('\n')
-    .slice(0, SESSION_PREFIX_CHARS);
-  const hex = createHash('sha256').update(prefix).digest('hex');
+  let prefix = [buyerPeerId, String(body.model ?? ''), JSON.stringify(body.tools ?? null)].join('\n');
+  if (Array.isArray(body.input)) {
+    for (const item of body.input) {
+      if (prefix.length >= SESSION_PREFIX_CHARS) break;
+      prefix += `\n${JSON.stringify(item)}`;
+    }
+  }
+  const hex = createHash('sha256').update(prefix.slice(0, SESSION_PREFIX_CHARS)).digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 

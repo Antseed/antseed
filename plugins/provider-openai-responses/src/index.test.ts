@@ -505,13 +505,13 @@ describe('provider-openai-responses plugin', () => {
       OPENAI_RESPONSES_AUTH_FILE: authFile,
       ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
     });
-    const send = async (input: unknown[]) => {
+    const send = async (input: unknown[], instructions?: string) => {
       await provider.handleRequest({
         requestId: 'req-no-buyer',
         method: 'POST',
         path: '/v1/responses',
         headers: { 'content-type': 'application/json' },
-        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', instructions: 'You are a terse inventory assistant. '.repeat(40), input })),
+        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', instructions, input })),
       });
       const calls = fetchMock.mock.calls;
       return new Headers((calls[calls.length - 1] as [string, RequestInit])[1].headers).get('session_id');
@@ -519,13 +519,27 @@ describe('provider-openai-responses plugin', () => {
 
     const turn1 = [{ role: 'user', content: 'Which aisle holds the drums?' }];
     const turn2 = [...turn1, { role: 'assistant', content: 'Aisle 7.' }, { role: 'user', content: 'And the coils?' }];
-    const first = await send(turn1);
+    const systemPrompt = 'You are a terse inventory assistant. '.repeat(40);
+    const first = await send(turn1, systemPrompt);
     expect(first).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-    expect(await send(turn2)).toBe(first);
+    expect(await send(turn2, systemPrompt)).toBe(first);
+
+    // A short conversation with no instructions or tools: its id may change while the prompt is too short
+    // to cache, and stays the same from the first turn large enough to cache (1024 tokens, ~4096 characters).
+    const conversation: unknown[] = [{ role: 'user', content: 'Hi.' }];
+    const ids: Array<string | null> = [];
+    while (JSON.stringify(conversation).length < 4096 * 3) {
+      ids.push(JSON.stringify(conversation).length >= 4096 ? await send(conversation) : null);
+      conversation.push({ role: 'assistant', content: 'Noted. '.repeat(20) }, { role: 'user', content: 'Next part, please.' });
+    }
+    const cacheable = ids.filter((id) => id !== null);
+    expect(cacheable.length).toBeGreaterThan(2);
+    expect(new Set(cacheable).size).toBe(1);
+    expect(await send([{ role: 'user', content: 'Hi.' }])).not.toBe(cacheable[0]);
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('sends instructions as the first developer message of input, as Codex does, because gpt-6.2 never caches instructions', async () => {
+  it('moves top-level instructions into the first developer message and normalizes string input', async () => {
     const authFile = writeAuthFile({
       tokens: {
         access_token: makeJwt({}),
