@@ -706,8 +706,11 @@ function isRouterSuccess(statusCode: number, path: string, retryableStatusCodes:
 export function isModelNotFoundResponse(response: SerializedHttpResponse): boolean {
   if (response.statusCode !== 400 && response.statusCode !== 404) return false
   try {
-    const parsed = JSON.parse(Buffer.from(response.body).toString('utf-8')) as { error?: { code?: unknown } }
-    return parsed?.error?.code === 'model_not_found'
+    const parsed = JSON.parse(Buffer.from(response.body).toString('utf-8')) as { error?: { code?: unknown; type?: unknown; message?: unknown } }
+    if (parsed?.error?.code === 'model_not_found') return true
+    // The Messages API names no code: its 404 is a not_found_error whose message names the model (`model: <id>`).
+    return response.statusCode === 404 && parsed?.error?.type === 'not_found_error'
+      && typeof parsed.error.message === 'string' && /^model:/i.test(parsed.error.message.trim())
   } catch {
     return false
   }

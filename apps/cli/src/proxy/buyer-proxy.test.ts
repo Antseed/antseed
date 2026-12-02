@@ -8245,3 +8245,10 @@ test('count_tokens answers 400 for a body that is not JSON (AR37)', async () => 
   assert.equal(res.statusCode, 400)
   assert.equal((JSON.parse(res.body) as { error: { type: string } }).error.type, 'invalid_request_error')
 })
+
+test('a Messages seller\'s not_found_error for its model is a missing model; one for another resource is not (FA15c)', async () => {
+  const { isModelNotFoundResponse: missing } = await import('./buyer-proxy.js')
+  const answer = (error: Record<string, unknown>) => ({ requestId: 'r', statusCode: 404, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ type: 'error', error })) })
+  assert.equal(missing(answer({ type: 'not_found_error', message: 'model: claude-x' })), true)
+  assert.equal(missing(answer({ type: 'not_found_error', message: 'File not found: file_1' })), false)
+})
