@@ -383,6 +383,32 @@ describe('documents', () => {
     ]);
   });
 
+  it('drop a tool result\'s URL PDF for a Chat seller without adding a user message', () => {
+    const urlPdf = { type: 'document', source: { type: 'url', url: 'https://example.com/report.pdf' } };
+    const body = translate(MESSAGES, CHAT, {
+      messages: [
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'fetch', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: [{ type: 'text', text: 'Fetched.' }, urlPdf] }] },
+      ],
+    });
+
+    expect((body.messages as unknown[]).slice(1)).toEqual([
+      { role: 'tool', tool_call_id: 'toolu_1', content: 'Fetched.' },
+    ]);
+  });
+
+  it('send no user turn for a Messages turn that holds only a URL PDF to a Chat seller', () => {
+    const urlPdf = { type: 'document', source: { type: 'url', url: 'https://example.com/report.pdf' } };
+    const body = translate(MESSAGES, CHAT, {
+      messages: [
+        { role: 'user', content: 'Read the next file.' },
+        { role: 'user', content: [urlPdf] },
+      ],
+    });
+
+    expect(body.messages).toEqual([{ role: 'user', content: 'Read the next file.' }]);
+  });
+
   it('drop a Messages document sent by file id', () => {
     const document = { type: 'document', source: { type: 'file', file_id: 'file_abc' } };
 

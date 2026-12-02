@@ -257,9 +257,11 @@ export function renderCanonicalRequestToOpenAIChatBody(
   // A Chat tool message holds only text. The images and files of a run of tool results follow it in one user
   // message, since no other message may come between an assistant's tool calls and their results.
   let toolResultParts: CanonicalContentPart[] = [];
+  // Parts Chat can't take (a file by URL) are dropped, and a user message left with nothing is not sent.
   const flushToolResultParts = (): void => {
     if (toolResultParts.length === 0) return;
-    messages.push({ role: 'user', content: renderCanonicalContentToOpenAIChat(toolResultParts) });
+    const content = renderCanonicalContentToOpenAIChat(toolResultParts);
+    if (Array.isArray(content) && content.length > 0) messages.push({ role: 'user', content });
     toolResultParts = [];
   };
 
@@ -276,9 +278,12 @@ export function renderCanonicalRequestToOpenAIChatBody(
           continue;
         }
       }
+      const content = renderCanonicalContentToOpenAIChat(item.content);
+      // A user turn whose every part Chat can't take is not sent; one the client sent empty still is.
+      if (item.role === 'user' && content === '' && item.content.some((part) => part.type !== 'text')) continue;
       messages.push({
         role: item.role,
-        content: renderCanonicalContentToOpenAIChat(item.content),
+        content,
         ...(item.role === 'assistant' && reasoningOf(item) ? { reasoning_content: item.reasoning } : {}),
       });
       continue;
