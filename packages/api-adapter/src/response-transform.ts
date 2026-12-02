@@ -35,6 +35,27 @@ type ResponseRenderer = (response: CanonicalLlmResponse) => Record<string, unkno
 /** The status a client gets for a seller's answer that failed: the seller, a gateway to the model, gave no valid answer. */
 const FAILED_ANSWER_STATUS = 502;
 
+/**
+ * The Responses error codes (a failed Response's `error.code`) that blame the request, not the model: a client
+ * that sends it again gets the same failure, so it gets a 400, which no client retries.
+ */
+const REQUEST_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'invalid_prompt', 'data_residency_mismatch', 'bio_policy', 'misalignment_policy_violation',
+  'invalid_image', 'invalid_image_format', 'invalid_base64_image', 'invalid_image_url', 'image_too_large',
+  'image_too_small', 'image_parse_error', 'image_content_policy_violation', 'invalid_image_mode',
+  'image_file_too_large', 'unsupported_image_media_type', 'empty_image_file', 'failed_to_download_image',
+  'image_file_not_found',
+]);
+
+/** The status a client gets for a failed Responses answer: a rate limit is a 429, a bad request a 400, any other failure a 502. */
+function failedAnswerStatus(code: string | null): number {
+  if (code === 'rate_limit_exceeded') return 429;
+  return code !== null && REQUEST_FAILURE_CODES.has(code) ? 400 : FAILED_ANSWER_STATUS;
+}
+
+/** The longest message a client gets from an error body that is not JSON (a proxy's HTML page): the rest is cut. */
+const MAX_PLAIN_ERROR_CHARS = 1_000;
+
 const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalizer>> = {
   'anthropic-messages': normalizeAnthropicMessagesResponseBody,
   'openai-chat-completions': normalizeOpenAIChatResponseBody,
@@ -73,7 +94,7 @@ export function transformResponse(
   const failure = options.from === 'openai-responses' ? responsesFailure(parsed) : null;
   if (failure) {
     return transformErrorResponse(
-      { ...response, statusCode: FAILED_ANSWER_STATUS },
+      { ...response, statusCode: failedAnswerStatus(failure.code) },
       { error: { message: failure.message, type: failure.code ?? 'api_error', code: failure.code } },
       options,
     );
@@ -221,7 +242,8 @@ function anthropicErrorType(statusCode: number): string {
 /** An error body that is not JSON, read as its message. */
 function plainTextError(body: Uint8Array): Record<string, unknown> {
   const text = new TextDecoder().decode(body).trim();
-  return text.length > 0 ? { error: { message: text } } : {};
+  if (text.length === 0) return {};
+  return { error: { message: text.length > MAX_PLAIN_ERROR_CHARS ? `${text.slice(0, MAX_PLAIN_ERROR_CHARS)}…` : text } };
 }
 
 /**
