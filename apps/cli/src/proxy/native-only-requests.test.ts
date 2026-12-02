@@ -155,7 +155,7 @@ test('a Messages thread continued with no Messages seller gets thread_not_found,
     body: { model: 'model-a', max_tokens: 10, messages: [{ role: 'user', content: 'and then?' }], thread },
   }))
   const res = await ask({ type: 'continue', previous_message_id: 'msg_previous' })
-  assert.deepEqual(dispatched, [])
+  assert.equal(dispatched.length, 0)
   // Message threads: a continue the API cannot serve is a 404 not_found_error whose
   // `error.details.error_code` is `thread_not_found`; the SDK thread helper then sends the whole
   // conversation again as a `create`, which a chat seller can take.
