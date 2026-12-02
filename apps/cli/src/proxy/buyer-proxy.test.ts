@@ -7509,11 +7509,13 @@ test('an empty answer a content filter stopped is retried on the next seller, wh
 })
 
 test('a Messages seller\'s refusal with no text is an answer, whatever API the client speaks', async () => {
-  // A Chat client gets the refusal translated to a `content_filter` stop with no content, which alone reads as
-  // empty. The seller refused: its own reply decides, as it does for a Messages client.
+  // A Chat client gets the refusal translated to a `content_filter` stop with no content, and a Responses client
+  // an incomplete reply a content filter stopped, which alone read as empty. The seller refused: its own reply
+  // decides, as it does for a Messages client.
   const clients = [
-    { api: 'chat', path: '/v1/chat/completions', body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hello' }] }, stop: (body: any) => body.choices[0].finish_reason },
-    { api: 'messages', path: '/v1/messages', body: { model: 'gpt-5', max_tokens: 64, messages: [{ role: 'user', content: 'Hello' }] }, stop: (body: any) => body.stop_reason },
+    { api: 'chat', path: '/v1/chat/completions', body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hello' }] }, stop: (body: any) => body.choices[0].finish_reason, expected: 'content_filter' },
+    { api: 'messages', path: '/v1/messages', body: { model: 'gpt-5', max_tokens: 64, messages: [{ role: 'user', content: 'Hello' }] }, stop: (body: any) => body.stop_reason, expected: 'refusal' },
+    { api: 'responses', path: '/v1/responses', body: { model: 'gpt-5', input: 'Hello' }, stop: (body: any) => `${body.status}: ${body.incomplete_details?.reason}`, expected: 'incomplete: content_filter' },
   ]
   for (const client of clients) {
     const clock = makeTestClock()
@@ -7531,7 +7533,7 @@ test('a Messages seller\'s refusal with no text is an answer, whatever API the c
 
     const res = await invokeProxy(proxy, makeProxyRequest({ path: client.path, body: client.body }))
     assert.equal(res.statusCode, 200, `${client.api}: ${res.body}`)
-    assert.equal(client.stop(JSON.parse(res.body)), client.api === 'chat' ? 'content_filter' : 'refusal', client.api)
+    assert.equal(client.stop(JSON.parse(res.body)), client.expected, client.api)
     assert.deepEqual(attempts, [cheap.peerId], `${client.api}: the refusal is not retried`)
     assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0, client.api)
   }
