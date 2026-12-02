@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createJsonObjectPrefixReader } from '../src/json-prefix.js';
-import { translateChatStream } from './chat-stream-support.js';
+import { translateChatBody, translateChatStream } from './chat-stream-support.js';
+import { transformRequest } from '../src/request-transform.js';
 
 const chunk = (delta: Record<string, unknown>, finishReason: string | null = null): string =>
   `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'example-model', choices: [{ index: 0, delta, finish_reason: finishReason }] })}\n\n`;
@@ -82,5 +83,55 @@ describe('the JSON object prefix reader', () => {
     expect(reader.whole()).toBe(false);
     reader.feed('} ');
     expect(reader.whole()).toBe(true);
+  });
+});
+
+describe('a Chat seller\'s tool call ids reach a Messages client as Messages ids', () => {
+  const MESSAGES_ID = /^[a-zA-Z0-9_-]+$/;
+  const SELLER_IDS = ['functions.get_weather:0', 'call 1/2'];
+  const answer = {
+    id: 'chatcmpl-1', object: 'chat.completion', model: 'example-model',
+    choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: SELLER_IDS.map((id) => ({ id, type: 'function', function: { name: 'get_weather', arguments: '{"city":"Oslo"}' } })) } }],
+  };
+  const streamFrames = [
+    chunk({ role: 'assistant', content: null, tool_calls: SELLER_IDS.map((id, index) => ({ index, id, type: 'function', function: { name: 'get_weather', arguments: '{"city":"Oslo"}' } })) }),
+    chunk({}, 'tool_calls'),
+  ];
+
+  /** The Chat request a Messages client's next turn becomes, sending back `ids` with their results. */
+  function nextTurnToChat(ids: string[]): Record<string, any> {
+    const result = transformRequest({
+      requestId: 'r2', method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({
+        model: 'example-model', max_tokens: 64,
+        messages: [
+          { role: 'user', content: 'weather?' },
+          { role: 'assistant', content: ids.map((id) => ({ type: 'tool_use', id, name: 'get_weather', input: { city: 'Oslo' } })) },
+          { role: 'user', content: ids.map((id) => ({ type: 'tool_result', tool_use_id: id, content: 'cold' })) },
+        ],
+      })),
+    }, { from: 'anthropic-messages', to: 'openai-chat-completions' });
+    expect(result).not.toBeNull();
+    return JSON.parse(new TextDecoder().decode(result!.request.body)) as Record<string, any>;
+  }
+
+  it('in a buffered answer, and the next turn gives the seller its own ids back', () => {
+    const body = JSON.parse(new TextDecoder().decode(translateChatBody('anthropic-messages', answer))) as Record<string, any>;
+    const ids = body.content.filter((block: { type: string }) => block.type === 'tool_use').map((block: { id: string }) => block.id);
+    expect(ids.length).toBe(2);
+    for (const id of ids) expect(id).toMatch(MESSAGES_ID);
+    const chat = nextTurnToChat(ids);
+    expect(chat.messages[1].tool_calls.map((call: { id: string }) => call.id)).toEqual(SELLER_IDS);
+    expect(chat.messages.filter((m: { role: string }) => m.role === 'tool').map((m: { tool_call_id: string }) => m.tool_call_id)).toEqual(SELLER_IDS);
+  });
+
+  it('in a streamed answer, and the next turn gives the seller its own ids back', () => {
+    const ids = translateChatStream('anthropic-messages', streamFrames)
+      .filter((event) => event.data.type === 'content_block_start' && event.data.content_block.type === 'tool_use')
+      .map((event) => event.data.content_block.id as string);
+    expect(ids.length).toBe(2);
+    for (const id of ids) expect(id).toMatch(MESSAGES_ID);
+    const chat = nextTurnToChat(ids);
+    expect(chat.messages[1].tool_calls.map((call: { id: string }) => call.id)).toEqual(SELLER_IDS);
   });
 });

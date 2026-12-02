@@ -8,6 +8,8 @@ import {
   hasReasoningText,
   chatFinishReason,
   mapFinishReasonToAnthropicStopReason,
+  messagesToolId,
+  openAIToolIdFromMessages,
   openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
   openAIResponsesCustomToolCallId,
@@ -709,14 +711,14 @@ export function renderCanonicalRequestToAnthropicMessagesBody(source: CanonicalL
     } else if (item.type === 'function_call') {
       appendBlock('assistant', {
         type: 'tool_use',
-        id: item.id,
+        id: messagesToolId(item.id),
         name: item.name,
         input: parseToolArguments(item.arguments),
       });
     } else {
       appendBlock('user', {
         type: 'tool_result',
-        tool_use_id: item.callId,
+        tool_use_id: messagesToolId(item.callId),
         content: typeof item.output === 'string' ? item.output : renderCanonicalContentToAnthropic(item.output),
       });
     }
@@ -1569,7 +1571,8 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
     }
     content.push({
       type: 'tool_use',
-      id: callIds.get(item)!,
+      // The seller's id as a Messages client may send it back (see messagesToolId).
+      id: messagesToolId(callIds.get(item)!),
       name: item.name || 'tool',
       input: parseToolArguments(item.arguments),
     });
@@ -2097,7 +2100,8 @@ function appendAnthropicContentBlocks(
       input.push({
         type: 'function_call',
         ...reasoning.take(),
-        id: typeof block.id === 'string' && block.id.length > 0 ? block.id : `call_${input.length + 1}`,
+        // An id this adapter encoded for Messages (see messagesToolId) goes back as the seller wrote it.
+        id: typeof block.id === 'string' && block.id.length > 0 ? openAIToolIdFromMessages(block.id) : `call_${input.length + 1}`,
         name: typeof block.name === 'string' && block.name.length > 0 ? block.name : 'tool',
         arguments: block.input && typeof block.input === 'object' && !Array.isArray(block.input)
           ? block.input as Record<string, unknown>
@@ -2108,7 +2112,7 @@ function appendAnthropicContentBlocks(
 
     if (role === 'user' && block.type === 'tool_result') {
       flushMessage();
-      const callId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
+      const callId = typeof block.tool_use_id === 'string' ? openAIToolIdFromMessages(block.tool_use_id) : '';
       if (callId.length > 0) {
         const output = anthropicToolOutput(block.content);
         // The other APIs have no error flag on a tool's result: the result says it in its text.

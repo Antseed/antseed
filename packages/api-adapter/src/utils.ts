@@ -170,6 +170,62 @@ export function createStreamToolCallIds(fallback: (index: number) => string): (i
   };
 }
 
+/** What a Messages tool_use `id` and tool_result `tool_use_id` may hold (the Messages API's pattern for both). */
+const MESSAGES_TOOL_ID = /^[a-zA-Z0-9_-]+$/;
+/** The start of a Messages tool id that stands for an OpenAI id Messages does not take (see messagesToolId). */
+const ENCODED_TOOL_ID_PREFIX = 'toolid_b64_';
+const BASE64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+function base64UrlEncode(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const n = (bytes[i]! << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0);
+    const chars = i + 2 < bytes.length ? 4 : i + 1 < bytes.length ? 3 : 2;
+    for (let c = 0; c < chars; c++) out += BASE64URL[(n >> (18 - 6 * c)) & 63];
+  }
+  return out;
+}
+
+function base64UrlDecode(text: string): string | null {
+  if (text.length % 4 === 1) return null;
+  const bytes: number[] = [];
+  let bits = 0;
+  let value = 0;
+  for (const char of text) {
+    const digit = BASE64URL.indexOf(char);
+    if (digit < 0) return null;
+    value = (value << 6) | digit;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((value >> bits) & 0xff);
+    }
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array(bytes));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A tool call id as a Messages `tool_use.id` or `tool_result.tool_use_id` may hold it (letters, digits, `_` and
+ * `-`). An OpenAI id may hold any character (`functions.get_weather:0`), so one Messages does not take, or one that
+ * starts like an encoded id, is sent as `toolid_b64_<base64url of the id>`. The encoding is the same for a call and
+ * its result, and reversible (see openAIToolIdFromMessages), so the id reaches its seller again as it wrote it.
+ */
+export function messagesToolId(id: string): string {
+  return MESSAGES_TOOL_ID.test(id) && !id.startsWith(ENCODED_TOOL_ID_PREFIX) ? id : `${ENCODED_TOOL_ID_PREFIX}${base64UrlEncode(id)}`;
+}
+
+/** The OpenAI id a Messages tool id stands for: the id messagesToolId encoded, or the id as it is. */
+export function openAIToolIdFromMessages(id: string): string {
+  if (!id.startsWith(ENCODED_TOOL_ID_PREFIX)) return id;
+  const decoded = base64UrlDecode(id.slice(ENCODED_TOOL_ID_PREFIX.length));
+  return decoded !== null && messagesToolId(decoded) === id ? decoded : id;
+}
+
 /** The item id of a `custom_tool_call`, which a Responses server starts with `ctc_`. */
 export function openAIResponsesCustomToolCallId(callId: string): string {
   return callId.startsWith('ctc_') ? callId : `ctc_${callId}`;

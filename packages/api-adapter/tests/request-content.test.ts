@@ -632,3 +632,56 @@ describe('a request to a seller of its own protocol', () => {
     expect(transformRequest(request, { from: protocol, to: protocol })!.request.body).toEqual(bytes);
   });
 });
+
+describe('tool call ids toward a Messages seller', () => {
+  const MESSAGES_ID = /^[a-zA-Z0-9_-]+$/;
+
+  /** Every tool_use id and tool_use_id of a Messages body, as [id, kind] pairs in order. */
+  function toolIds(body: Record<string, unknown>): Array<{ kind: 'use' | 'result'; id: string }> {
+    const ids: Array<{ kind: 'use' | 'result'; id: string }> = [];
+    for (const message of body.messages as Array<{ content: Array<Record<string, unknown>> }>) {
+      for (const block of message.content) {
+        if (block.type === 'tool_use') ids.push({ kind: 'use', id: block.id as string });
+        if (block.type === 'tool_result') ids.push({ kind: 'result', id: block.tool_use_id as string });
+      }
+    }
+    return ids;
+  }
+
+  it('sends only ids Messages takes, the same for a call and its result, from a Chat or a Responses history', () => {
+    const chat = translate(CHAT, MESSAGES, { messages: [
+      { role: 'user', content: 'weather?' },
+      { role: 'assistant', content: null, tool_calls: [
+        { id: 'functions.get_weather:0', type: 'function', function: { name: 'get_weather', arguments: '{}' } },
+        { id: 'call:1/a', type: 'function', function: { name: 'get_weather', arguments: '{}' } },
+      ] },
+      { role: 'tool', tool_call_id: 'functions.get_weather:0', content: 'cold' },
+      { role: 'tool', tool_call_id: 'call:1/a', content: 'warm' },
+    ] });
+    const responses = translate(RESPONSES, MESSAGES, { input: [
+      { role: 'user', content: 'weather?' },
+      { type: 'function_call', call_id: 'functions.get_weather:0', name: 'get_weather', arguments: '{}' },
+      { type: 'function_call', call_id: 'call:1/a', name: 'get_weather', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'functions.get_weather:0', output: 'cold' },
+      { type: 'function_call_output', call_id: 'call:1/a', output: 'warm' },
+    ] });
+    for (const [label, body] of [['chat', chat], ['responses', responses]] as const) {
+      const ids = toolIds(body);
+      expect(ids.length, label).toBe(4);
+      for (const { id } of ids) expect(id, label).toMatch(MESSAGES_ID);
+      const uses = ids.filter((entry) => entry.kind === 'use').map((entry) => entry.id);
+      const results = ids.filter((entry) => entry.kind === 'result').map((entry) => entry.id);
+      expect(results, label).toEqual(uses);
+      expect(new Set(uses).size, label).toBe(2);
+    }
+  });
+
+  it('keeps an id Messages takes as it is', () => {
+    const body = translate(CHAT, MESSAGES, { messages: [
+      { role: 'user', content: 'weather?' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'call_abc-1', type: 'function', function: { name: 'f', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'call_abc-1', content: 'ok' },
+    ] });
+    expect(toolIds(body).map((entry) => entry.id)).toEqual(['call_abc-1', 'call_abc-1']);
+  });
+});

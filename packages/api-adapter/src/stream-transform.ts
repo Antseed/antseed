@@ -17,6 +17,7 @@ import {
   openAIResponsesReasoningItem,
   makeStreamingStartResponse,
   mapFinishReasonToAnthropicStopReason,
+  messagesToolId,
   openAIResponsesFunctionCallId,
   openAIResponsesCustomToolCallId,
   customToolInput,
@@ -1164,7 +1165,8 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
         index: blockIndex,
         content_block: {
           type: 'tool_use',
-          id: toolUseId(event.index, event.id),
+          // The seller's id as a Messages client may send it back (see messagesToolId).
+          id: messagesToolId(toolUseId(event.index, event.id)),
           // A tool the seller saw under a shorter name goes back under the client's own.
           name: namespacedToolFor(options.namespacedTools, event.name)?.name ?? (event.name || 'tool'),
           input: {},
