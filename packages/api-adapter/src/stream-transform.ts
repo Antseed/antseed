@@ -3,10 +3,10 @@ import { createLeadingThinkMarkupFilter, type LeadingThinkMarkupFilter, type Thi
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
+  answerFailure,
   anthropicStopReasonToCanonical,
   createChatStreamParser,
   encodeSseEvents,
-  extractErrorMessage,
   extractReportedUsage,
   hasReasoningText,
   isSseFailure,
@@ -22,6 +22,7 @@ import {
   reasoningUsageFields,
   finishReasonWithCutToolCall,
   responsesEndTurn,
+  responsesFailure,
   responsesFinishReason,
   responsesTerminalStatus,
   type ReportedUsage,
@@ -508,7 +509,9 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         }
 
         if (type === 'response.failed') {
-          emitted.push(responseError(objectValue(data.response)));
+          // The failure a failed JSON answer reports too (see transformResponse).
+          const failure = responsesFailure(objectValue(data.response), 'failed');
+          if (failure) emitted.push({ type: 'response_error', ...failure });
           continue;
         }
 
@@ -1236,13 +1239,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 
 /** A canonical failure from what the stream reported: the relay's plain text, or a vendor's JSON error. */
 function responseError(failure: unknown): CanonicalStreamEvent {
-  if (failure === null || typeof failure !== 'object') {
-    return { type: 'response_error', message: String(failure ?? '') || 'Upstream error', code: null };
-  }
-  const body = failure as Record<string, unknown>;
-  const error = objectValue(body.error);
-  const code = [error.code, error.type, body.code].find((value) => typeof value === 'string');
-  return { type: 'response_error', message: extractErrorMessage(body), code: typeof code === 'string' ? code : null };
+  return { type: 'response_error', ...answerFailure(failure) };
 }
 
 function emitCompletedResponseOutput(

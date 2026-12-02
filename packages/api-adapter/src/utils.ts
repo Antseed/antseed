@@ -820,6 +820,37 @@ export function extractErrorMessage(parsed: Record<string, unknown>): string {
   return 'Upstream error';
 }
 
+/** Why an answer failed: the seller's message, and its error code or type when it names one. */
+export interface AnswerFailure {
+  message: string;
+  code: string | null;
+}
+
+/** The failure a report describes, in any of the standards: a relay's plain text, or a JSON error or failed answer. */
+export function answerFailure(failure: unknown): AnswerFailure {
+  if (failure === null || typeof failure !== 'object') {
+    return { message: String(failure ?? '') || 'Upstream error', code: null };
+  }
+  const body = failure as Record<string, unknown>;
+  const error = body.error && typeof body.error === 'object' && !Array.isArray(body.error)
+    ? body.error as Record<string, unknown>
+    : {};
+  const code = [error.code, error.type, body.code].find((value) => typeof value === 'string');
+  return { message: extractErrorMessage(body), code: typeof code === 'string' ? code : null };
+}
+
+/**
+ * Why a Responses answer did not finish, or null when it did: its `status` is `failed` (its `error` says why)
+ * or `cancelled`. Read from a JSON answer and from a stream's `response.failed` alike.
+ */
+export function responsesFailure(response: Record<string, unknown>, status: unknown = response.status): AnswerFailure | null {
+  if (status !== 'failed' && status !== 'cancelled') return null;
+  const failure = answerFailure(response);
+  const error = response.error && typeof response.error === 'object' ? response.error as Record<string, unknown> : {};
+  const explained = typeof error.message === 'string' && error.message.length > 0;
+  return !explained && status === 'cancelled' ? { ...failure, message: 'The response was cancelled' } : failure;
+}
+
 /**
  * Whether an SSE event reports a failure, in any of the standards: an `event: error` frame (a seller's
  * relay sends plain text, a vendor JSON), an event of type `error`, or a chunk with an `error` field.

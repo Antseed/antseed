@@ -11,7 +11,7 @@ import {
   type NamespacedToolNames,
 } from './canonical.js';
 import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
-import { encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, reasoningUsageFields, responsesEndTurn, type ReportedUsage } from './utils.js';
+import { encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, reasoningUsageFields, responsesEndTurn, responsesFailure, type ReportedUsage } from './utils.js';
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -31,6 +31,9 @@ type ResponseNormalizer = (
   fallbacks: { id: string; model: string; requestedModel?: string | null },
 ) => CanonicalLlmResponse;
 type ResponseRenderer = (response: CanonicalLlmResponse) => Record<string, unknown>;
+
+/** The status a client gets for a seller's answer that failed: the seller, a gateway to the model, gave no valid answer. */
+const FAILED_ANSWER_STATUS = 502;
 
 const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalizer>> = {
   'anthropic-messages': normalizeAnthropicMessagesResponseBody,
@@ -61,6 +64,17 @@ export function transformResponse(
     return transformErrorResponse(response, parsed ?? plainTextError(response.body), options);
   }
   if (!parsed) return response;
+
+  // A Responses answer that failed or was cancelled is no answer, whatever its status: the client gets the
+  // failure as an error, as the stream's `response.failed` gives it one.
+  const failure = options.from === 'openai-responses' ? responsesFailure(parsed) : null;
+  if (failure) {
+    return transformErrorResponse(
+      { ...response, statusCode: FAILED_ANSWER_STATUS },
+      { error: { message: failure.message, type: failure.code ?? 'api_error', code: failure.code } },
+      options,
+    );
+  }
 
   const read = normalize(parsed, {
     id: fallbackResponseId(response.requestId, options.to),
