@@ -167,14 +167,23 @@ function withCutToolCall(response: CanonicalLlmResponse, maxOutputTokens: number
   return { ...response, stopReason, ...(response.endTurn !== undefined ? { endTurn: responsesEndTurn(calls.length, stopReason) } : {}) };
 }
 
-/** A call to a flattened namespace function as the client defined it: the tool's own name and its namespace. */
+/**
+ * A call to a flattened namespace function or a custom tool as the client defined it: the tool's own name, its
+ * namespace and, for a custom tool, `custom`, so it goes back as a `custom_tool_call`.
+ */
 function withNamespacedCalls(response: CanonicalLlmResponse, namespacedTools: NamespacedToolNames | undefined): CanonicalLlmResponse {
   if (!namespacedTools || Object.keys(namespacedTools).length === 0) return response;
   return {
     ...response,
     output: response.output.map((item) => {
       const origin = item.type === 'function_call' ? namespacedToolFor(namespacedTools, item.name) : undefined;
-      return origin ? { ...item, name: origin.name, namespace: origin.namespace } : item;
+      if (!origin) return item;
+      return {
+        ...item,
+        name: origin.name,
+        ...(origin.namespace ? { namespace: origin.namespace } : {}),
+        ...(origin.custom ? { custom: true as const } : {}),
+      };
     }),
   };
 }
@@ -390,6 +399,18 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
         name: outputItem.name,
         arguments: argumentsText,
       });
+      pushEvent('response.output_item.done', { output_index: outputIndex, item: outputItem });
+      continue;
+    }
+
+    if (outputItem.type === 'custom_tool_call') {
+      const input = typeof outputItem.input === 'string' ? outputItem.input : '';
+      pushEvent('response.output_item.added', {
+        output_index: outputIndex,
+        item: { ...outputItem, status: 'in_progress', input: '' },
+      });
+      pushEvent('response.custom_tool_call_input.delta', { output_index: outputIndex, item_id: outputItem.id, delta: input });
+      pushEvent('response.custom_tool_call_input.done', { output_index: outputIndex, item_id: outputItem.id, input });
       pushEvent('response.output_item.done', { output_index: outputIndex, item: outputItem });
       continue;
     }

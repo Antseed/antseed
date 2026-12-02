@@ -9,6 +9,8 @@ import {
   mapFinishReasonToAnthropicStopReason,
   openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
+  openAIResponsesCustomToolCallId,
+  customToolInput,
   openAIResponsesMessageId,
   openAIResponsesReasoningItem,
   parseJsonSafe,
@@ -28,19 +30,25 @@ export interface CanonicalFunctionTool {
   description?: string;
   parameters: Record<string, unknown>;
   /**
-   * The Responses `namespace` tool this function came from, and its name there. `name` is the flat name a
-   * target without namespaces sees (see normalizeResponsesTools); a call to it goes back as `origin`.
+   * The Responses tool this function stands for, when it is not a plain function: one inside a `namespace`
+   * tool, or a `custom` tool. `name` is the flat name a target without namespaces or custom tools sees (see
+   * normalizeResponsesTools); a call to it goes back as `origin`.
    */
   origin?: NamespacedToolName;
 }
 
-/** A function inside a Responses `namespace` tool: Codex groups some tools so and expects calls back with both. */
+/**
+ * A Responses tool a target without namespaces or custom tools gets as a plain function: a function or custom
+ * tool inside a `namespace` tool (Codex groups some tools so and expects calls back with the namespace), or a
+ * `custom` tool (`custom`), whose calls go back as `custom_tool_call` items with a plain-text `input`.
+ */
 export interface NamespacedToolName {
-  namespace: string;
+  namespace?: string;
   name: string;
+  custom?: true;
 }
 
-/** The functions a request flattened out of its namespace tools, by the flat name the seller sees. */
+/** The functions a request made of its namespace and custom tools, by the flat name the seller sees. */
 export type NamespacedToolNames = Record<string, NamespacedToolName>;
 
 /** The function a seller's call to the flat `name` is for, when it was flattened out of a namespace. */
@@ -301,7 +309,15 @@ function assignToolsAndToolChoice(
 
 export type CanonicalOutputItem =
   | { type: 'text'; text: string; phase?: CanonicalResponseMessagePhase }
-  | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string; namespace?: string };
+  | {
+    type: 'function_call';
+    id: string;
+    name: string;
+    arguments: Record<string, unknown> | string;
+    namespace?: string;
+    /** A call to a Responses `custom` tool, which a Responses client gets as a `custom_tool_call`. */
+    custom?: true;
+  };
 
 export interface CanonicalLlmResponse {
   id: string;
@@ -821,9 +837,10 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
         continue;
       }
       // Any other item without a role (a tool output, a built-in tool call) ends the reasoning's turn.
-      if (type !== 'function_call' && typeof msg.role !== 'string') reasoning.take();
+      if (type !== 'function_call' && type !== 'custom_tool_call' && typeof msg.role !== 'string') reasoning.take();
 
-      if (type === 'function_call_output') {
+      // A custom tool's output is a tool result like a function's.
+      if (type === 'function_call_output' || type === 'custom_tool_call_output') {
         request.input.push({
           type: 'function_call_output',
           callId: typeof msg.call_id === 'string' ? msg.call_id : '',
@@ -842,6 +859,21 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
             ? flatName(msg.namespace, name)
             : name,
           arguments: typeof msg.arguments === 'string' ? msg.arguments : JSON.stringify(msg.arguments ?? {}),
+          ...reasoning.take(),
+        });
+        continue;
+      }
+
+      // A call to a custom tool goes to the seller as a call to the function its tool is there: its plain-text
+      // input becomes that function's one argument.
+      if (type === 'custom_tool_call') {
+        const name = typeof msg.name === 'string' ? msg.name : '';
+        request.input.push({
+          type: 'function_call',
+          id: typeof msg.call_id === 'string' && msg.call_id.length > 0
+            ? msg.call_id : (typeof msg.id === 'string' ? msg.id : ''),
+          name: flatName(typeof msg.namespace === 'string' && msg.namespace.length > 0 ? msg.namespace : undefined, name, true),
+          arguments: JSON.stringify({ [CUSTOM_TOOL_INPUT]: typeof msg.input === 'string' ? msg.input : '' }),
           ...reasoning.take(),
         });
         continue;
@@ -887,7 +919,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
     const responseFormat = canonicalResponseFormat(textFormat.type, textFormat);
     if (responseFormat) request.responseFormat = responseFormat;
   }
-  const toolChoice = normalizeResponsesToolChoice(body.tool_choice, flatName);
+  const toolChoice = normalizeResponsesToolChoice(body.tool_choice, flatName, request.tools);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   if (typeof body.parallel_tool_calls === 'boolean') request.parallelToolCalls = body.parallel_tool_calls;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
@@ -1093,6 +1125,19 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
 
   for (const item of response.output) {
     if (item.type !== 'function_call') continue;
+    if (item.custom) {
+      // A call to a custom tool goes back as the client defined the tool: its input is the plain text.
+      output.push({
+        type: 'custom_tool_call',
+        id: openAIResponsesCustomToolCallId(item.id),
+        call_id: item.id,
+        name: item.name,
+        ...(item.namespace ? { namespace: item.namespace } : {}),
+        input: customToolInput(item.arguments),
+        status: openAIResponsesItemStatus(terminal, item === last, item.arguments),
+      });
+      continue;
+    }
     output.push({
       type: 'function_call',
       id: openAIResponsesFunctionCallId(item.id),
@@ -1669,16 +1714,20 @@ function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefin
 }
 
 /**
- * A Responses request's function tools, as functions any target can offer.
+ * A Responses request's function and custom tools, as functions any target can offer.
  *
- * - A `namespace` tool's functions become plain functions where the namespace was. Each keeps its own name,
- *   which the client's instructions use, unless a plain function or an earlier namespace has it; then it is
- *   `<namespace>__<name>` (see prefixedToolName). Either way the flat name keeps only what a Chat Completions
- *   or Messages function name may have (see flatFunctionName). `origin` keeps the namespace and the name, so a
- *   call goes back as the client defined the tool.
+ * - A `custom` tool (Codex's `apply_patch`) becomes a function of one string, `input` (see customFunctionTool),
+ *   under its own name as a function name may have it (see flatFunctionName), with `_2`, `_3`, ... when a plain
+ *   function or an earlier custom tool has that name. `origin` marks it custom, so the seller's call goes back as
+ *   a `custom_tool_call` with that string as its input.
+ * - A `namespace` tool's functions and custom tools become plain functions where the namespace was. Each keeps
+ *   its own name, which the client's instructions use, unless a plain function, a custom tool or an earlier
+ *   namespace has it; then it is `<namespace>__<name>` (see prefixedToolName). Either way the flat name keeps only
+ *   what a Chat Completions or Messages function name may have (see flatFunctionName). `origin` keeps the
+ *   namespace and the name, so a call goes back as the client defined the tool.
  * - Built-in tools the provider runs (`web_search`, `file_search`, `code_interpreter`, `image_generation`,
- *   `computer_use_preview`, `mcp`, `local_shell`, ...) and freeform `custom` tools are dropped: a Chat
- *   Completions or Messages seller can run none of them, and an unknown tool type would fail the request.
+ *   `computer_use_preview`, `mcp`, `local_shell`, ...) are dropped: a Chat Completions or Messages seller can
+ *   run none of them, and an unknown tool type would fail the request.
  */
 function normalizeResponsesTools(tools: unknown[], reserved: ReadonlySet<string>): CanonicalFunctionTool[] | undefined {
   const functionTool = (tool: Record<string, unknown>): CanonicalFunctionTool | null => {
@@ -1688,11 +1737,18 @@ function normalizeResponsesTools(tools: unknown[], reserved: ReadonlySet<string>
     return entry;
   };
   const objects = tools.filter((raw): raw is Record<string, unknown> => Boolean(raw) && typeof raw === 'object' && !Array.isArray(raw));
-  // Plain functions keep their names whatever comes first, as do plain functions the history called;
-  // namespaced ones take what is left.
+  // Plain functions keep their names whatever comes first, as do plain functions the history called; custom
+  // tools take theirs next, and namespaced ones take what is left.
   const taken = new Set([...reserved, ...objects
     .filter((tool) => tool.type === 'function' && typeof tool.name === 'string' && tool.name.length > 0)
     .map((tool) => tool.name as string)]);
+  const customNames = new Map<Record<string, unknown>, string>();
+  for (const tool of objects) {
+    if (!customFunctionTool(tool)) continue;
+    const name = unusedName(flatFunctionName(tool.name as string), taken);
+    taken.add(name);
+    customNames.set(tool, name);
+  }
 
   const out: CanonicalFunctionTool[] = [];
   for (const tool of objects) {
@@ -1701,12 +1757,18 @@ function normalizeResponsesTools(tools: unknown[], reserved: ReadonlySet<string>
       out.push(plain);
       continue;
     }
+    const custom = customFunctionTool(tool);
+    if (custom) {
+      out.push({ ...custom, name: customNames.get(tool)!, origin: { name: custom.name, custom: true } });
+      continue;
+    }
     if (tool.type !== 'namespace' || typeof tool.name !== 'string' || tool.name.length === 0 || !Array.isArray(tool.tools)) continue;
     for (const raw of tool.tools) {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-      const inner = functionTool(raw as Record<string, unknown>);
+      const innerCustom = customFunctionTool(raw as Record<string, unknown>);
+      const inner = functionTool(raw as Record<string, unknown>) ?? innerCustom;
       if (!inner) continue;
-      const origin = { namespace: tool.name, name: inner.name };
+      const origin: NamespacedToolName = { namespace: tool.name, name: inner.name, ...(innerCustom ? { custom: true as const } : {}) };
       const own = flatFunctionName(inner.name);
       let name = taken.has(own) ? prefixedToolName(tool.name, inner.name) : own;
       for (let n = 2; taken.has(name); n++) name = prefixedToolName(tool.name, inner.name, `_${n}`);
@@ -1715,6 +1777,52 @@ function normalizeResponsesTools(tools: unknown[], reserved: ReadonlySet<string>
     }
   }
   return out.length > 0 ? out : undefined;
+}
+
+/** The one argument of the function a custom tool becomes: the tool's plain-text input. */
+const CUSTOM_TOOL_INPUT = 'input';
+
+/**
+ * A Responses `custom` tool as a function a Chat Completions or Messages seller can offer: one required string,
+ * `input`, which is the text the tool takes. A custom tool's input may follow a grammar (Lark or a regex) that
+ * the Responses API holds the model to; no function schema can, so the grammar goes in the description for the
+ * model to follow, and the tool checks the input as it does any.
+ */
+function customFunctionTool(tool: Record<string, unknown>): CanonicalFunctionTool | null {
+  if (tool.type !== 'custom' || typeof tool.name !== 'string' || tool.name.length === 0) return null;
+  const format = isPlainObject(tool.format) ? tool.format : undefined;
+  const grammar = format?.type === 'grammar' && typeof format.definition === 'string' && format.definition.length > 0
+    ? format
+    : undefined;
+  const syntax = grammar && typeof grammar.syntax === 'string' && grammar.syntax.length > 0 ? grammar.syntax : 'given';
+  const inputRule = grammar
+    ? `Write the input as raw text that matches this ${syntax} grammar exactly, with nothing around it:\n${grammar.definition as string}`
+    : 'The input is free-form text, passed to the tool as written.';
+  const description = [typeof tool.description === 'string' ? tool.description : '', inputRule]
+    .filter((part) => part.length > 0)
+    .join('\n\n');
+  return {
+    name: tool.name,
+    description,
+    parameters: {
+      type: 'object',
+      properties: {
+        [CUSTOM_TOOL_INPUT]: { type: 'string', description: grammar ? `The tool's input, in the ${syntax} grammar the tool's description gives.` : 'The tool\'s input, as free-form text.' },
+      },
+      required: [CUSTOM_TOOL_INPUT],
+      additionalProperties: false,
+    },
+  };
+}
+
+/** `name`, or the first of `name_2`, `name_3`, ... no tool has, as a function name may have it. */
+function unusedName(name: string, taken: ReadonlySet<string>): string {
+  if (!taken.has(name)) return name;
+  for (let n = 2; ; n++) {
+    const suffix = `_${n}`;
+    const candidate = name.slice(0, MAX_FUNCTION_NAME_LENGTH - suffix.length) + suffix;
+    if (!taken.has(candidate)) return candidate;
+  }
 }
 
 /** The names of the plain functions (no namespace) a Responses request's history called. */
@@ -1731,25 +1839,36 @@ function plainFunctionCallNames(input: unknown): Set<string> {
   return names;
 }
 
-/** The flat name of the function `name` of `namespace` in one request. */
-type FlatToolNamer = (namespace: string, name: string) => string;
+/**
+ * The flat name of the tool `name`, of `namespace` when it has one: a namespace function, or a custom tool
+ * (`custom`) in a namespace or not.
+ */
+type FlatToolNamer = (namespace: string | undefined, name: string, custom?: boolean) => string;
 
 /**
- * Names namespace functions as a request's tools have them. One the request no longer offers (a call in its
- * history) gets a prefixed name no offered tool has, the same each time, so the seller never reads an old call
- * and its result as a call of an unrelated tool offered now.
+ * Names namespace functions and custom tools as a request's tools have them. One the request no longer offers (a
+ * call in its history) gets a name no offered tool has (prefixed with its namespace, if it has one), the same
+ * each time, so the seller never reads an old call and its result as a call of an unrelated tool offered now.
  */
 function flatToolNamer(tools: CanonicalFunctionTool[] | undefined, reserved: ReadonlySet<string>): FlatToolNamer {
   const taken = new Set([...reserved, ...(tools ?? []).map((tool) => tool.name)]);
   const retired = new Map<string, string>();
-  return (namespace, name) => {
-    const tool = tools?.find((candidate) => candidate.origin?.namespace === namespace && candidate.origin.name === name);
+  return (namespace, name, custom = false) => {
+    const tool = tools?.find((candidate) => candidate.origin !== undefined
+      && candidate.origin.namespace === namespace
+      && candidate.origin.name === name
+      && (candidate.origin.custom === true) === custom);
     if (tool) return tool.name;
-    const key = `${namespace}\u0000${name}`;
+    const key = `${custom ? 'custom' : 'function'}\u0000${namespace ?? ''}\u0000${name}`;
     const known = retired.get(key);
     if (known !== undefined) return known;
-    let flat = prefixedToolName(namespace, name);
-    for (let n = 2; taken.has(flat); n++) flat = prefixedToolName(namespace, name, `_${n}`);
+    let flat: string;
+    if (namespace === undefined) {
+      flat = unusedName(flatFunctionName(name), taken);
+    } else {
+      flat = prefixedToolName(namespace, name);
+      for (let n = 2; taken.has(flat); n++) flat = prefixedToolName(namespace, name, `_${n}`);
+    }
     taken.add(flat);
     retired.set(key, flat);
     return flat;
@@ -1840,7 +1959,11 @@ function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | und
   return undefined;
 }
 
-function normalizeResponsesToolChoice(toolChoice: unknown, flatName: FlatToolNamer): CanonicalToolChoice | undefined {
+function normalizeResponsesToolChoice(
+  toolChoice: unknown,
+  flatName: FlatToolNamer,
+  tools: CanonicalFunctionTool[] | undefined,
+): CanonicalToolChoice | undefined {
   if (typeof toolChoice === 'string') {
     if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
     return undefined;
@@ -1853,6 +1976,13 @@ function normalizeResponsesToolChoice(toolChoice: unknown, flatName: FlatToolNam
       ? flatName(choice.namespace, choice.name)
       : choice.name;
     return { type: 'function', name };
+  }
+  // A custom tool (ToolChoiceCustom names no namespace) is the function it became: the top-level one of that
+  // name, else one in a namespace.
+  if (choice.type === 'custom' && typeof choice.name === 'string' && choice.name.length > 0) {
+    const customs = (tools ?? []).filter((tool) => tool.origin?.custom === true && tool.origin.name === choice.name);
+    const tool = customs.find((candidate) => candidate.origin?.namespace === undefined) ?? customs[0];
+    return { type: 'function', name: tool ? tool.name : flatName(undefined, choice.name, true) };
   }
   return undefined;
 }
