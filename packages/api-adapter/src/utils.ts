@@ -133,14 +133,33 @@ export function openAIResponsesFunctionCallId(callId: string): string {
  * stays as it is; one taken already gets the first free `<id>_<n>`, counting from 2. Ids that differ
  * only by an `fc_` prefix, or a made-up id a seller also gave, would otherwise collide.
  */
-export function createUniqueIds(): (id: string) => string {
+export function createUniqueIds(fit: (id: string, suffix: string) => string = (id, suffix) => `${id}${suffix}`): (id: string) => string {
   const taken = new Set<string>();
   return (id) => {
-    let unique = id;
-    for (let n = 2; taken.has(unique); n += 1) unique = `${id}_${n}`;
+    let unique = fit(id, '');
+    for (let n = 2; taken.has(unique); n += 1) unique = fit(id, `_${n}`);
     taken.add(unique);
     return unique;
   };
+}
+
+/** A 32-bit FNV-1a hash of a string's UTF-16 code units, as 8 hex digits. */
+export function fnv1aHex(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193) >>> 0;
+  return hash.toString(16).padStart(8, '0');
+}
+
+/**
+ * `id` with `suffix`, in at most `max` characters (code points): as it is when it fits, else its start, a hash of
+ * the whole id (so two ids that share their start stay apart) and the suffix. The same id always fits the same way.
+ */
+export function fitId(id: string, suffix: string, max: number): string {
+  const whole = `${id}${suffix}`;
+  const chars = Array.from(whole);
+  if (chars.length <= max) return whole;
+  const tail = `_${fnv1aHex(id)}${suffix}`;
+  return Array.from(id).slice(0, Math.max(0, max - tail.length)).join('') + tail;
 }
 
 /**

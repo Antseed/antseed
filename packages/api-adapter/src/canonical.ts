@@ -4,6 +4,8 @@ import {
   adapterThinkingTextFor,
   chatReasoningText,
   createUniqueIds,
+  fitId,
+  fnv1aHex,
   extractReportedUsage,
   hasReasoningText,
   chatFinishReason,
@@ -457,8 +459,10 @@ export function madeUpCallId(prefix: string, responseId: string, index: number):
  * made unique), and each output the id of the earliest call with its client id that no output answered yet.
  * A history whose ids are distinct keeps the ids `render` gives.
  */
-function createCallIdPairing(render: (id: string) => string): { call(id: string): string; output(id: string): string } {
-  const take = createUniqueIds();
+function createCallIdPairing(
+  render: (id: string) => string,
+  take: (id: string) => string = createUniqueIds(),
+): { call(id: string): string; output(id: string): string } {
   const unanswered = new Map<string, string[]>();
   const latest = new Map<string, string>();
   // An output that came before any call with its id: a call with that id later on is the one it answers.
@@ -483,6 +487,9 @@ function createCallIdPairing(render: (id: string) => string): { call(id: string)
     },
   };
 }
+
+/** The longest `call_id` a Responses request takes ("maxLength: 64", Responses create). */
+const RESPONSES_CALL_ID_MAX_LENGTH = 64;
 
 function responseFunctionCallId(id: string): string {
   return id.startsWith('fc_') ? id : `fc_${id}`;
@@ -624,7 +631,9 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   const input: unknown[] = [];
   // Each of the client's calls gets one Responses call_id, the same for the call and its output, and no two
   // become one: `abc` and `fc_abc` would both be `fc_abc`, and a Chat history may reuse an id in a later turn.
-  const callIds = createCallIdPairing(responseFunctionCallId);
+  // A call_id has at most 64 characters (Responses create, `function_call_output.call_id`), and neither a Chat
+  // tool call id nor a Messages tool_use id has a limit: a longer one is cut to fit, with a hash of the whole.
+  const callIds = createCallIdPairing(responseFunctionCallId, createUniqueIds((id, suffix) => fitId(id, suffix, RESPONSES_CALL_ID_MAX_LENGTH)));
 
   for (const item of request.input) {
     if (item.type === 'message') {
@@ -1095,9 +1104,7 @@ function shortenLongToolNames(request: CanonicalLlmRequest): void {
 
 /** A long function name cut to fit, with a hash of the whole name so two that share their start stay apart. */
 function shortToolName(name: string, suffix = ''): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < name.length; i++) hash = Math.imul(hash ^ name.charCodeAt(i), 0x01000193) >>> 0;
-  const tail = `_${hash.toString(16).padStart(8, '0')}${suffix}`;
+  const tail = `_${fnv1aHex(name)}${suffix}`;
   return name.slice(0, MAX_FUNCTION_NAME_LENGTH - tail.length) + tail;
 }
 

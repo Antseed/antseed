@@ -351,3 +351,55 @@ describe('a tool call id a Chat history reuses in a later turn', () => {
       .map((block: Record<string, any>) => block.id ?? block.tool_use_id)).toEqual(['call_a', 'call_a', 'call_b', 'call_b']);
   });
 });
+
+describe('a long tool call id at a Responses seller', () => {
+  /** Responses create, function_call_output.call_id: "minLength: 1, maxLength: 64". */
+  const MAX = 64;
+  const id = (length: number, start = 'call_'): string => (start + 'x'.repeat(length)).slice(0, length);
+  const base = id(61, 'k');
+  const ids = [id(62), id(64, 'call-'), id(100, 'callX'), base, `fc_${base}`];
+
+  const chatRequest = {
+    model: 'example-model',
+    messages: [
+      { role: 'user', content: 'Go' },
+      { role: 'assistant', content: null, tool_calls: ids.map((callId, index) => ({ id: callId, type: 'function', function: { name: `tool_${index}`, arguments: '{}' } })) },
+      ...ids.map((callId, index) => ({ role: 'tool', tool_call_id: callId, content: `result ${index}` })),
+    ],
+  };
+  const messagesRequest = {
+    model: 'example-model',
+    max_tokens: 64,
+    messages: [
+      { role: 'user', content: 'Go' },
+      { role: 'assistant', content: ids.map((callId, index) => ({ type: 'tool_use', id: callId, name: `tool_${index}`, input: {} })) },
+      { role: 'user', content: ids.map((callId, index) => ({ type: 'tool_result', tool_use_id: callId, content: `result ${index}` })) },
+    ],
+  };
+
+  for (const [from, path, request] of [
+    ['openai-chat-completions', '/v1/chat/completions', chatRequest],
+    ['anthropic-messages', '/v1/messages', messagesRequest],
+  ] as const) {
+    it(`fits within 64 characters, from ${from}, each output still naming its call, the same every time`, () => {
+      const sent = sentBody(from, 'openai-responses', path, request);
+      const calls = sent.input.filter((item: Record<string, any>) => item.type === 'function_call');
+      const outputs = sent.input.filter((item: Record<string, any>) => item.type === 'function_call_output');
+      expect(calls).toHaveLength(ids.length);
+      for (const item of [...calls, ...outputs]) {
+        expect(item.call_id.length).toBeLessThanOrEqual(MAX);
+        if (item.id !== undefined) expect(item.id.length).toBeLessThanOrEqual(MAX);
+      }
+      expectDistinct(calls.map((call: Record<string, any>) => call.call_id));
+      expectDistinct(calls.map((call: Record<string, any>) => call.id));
+      // Each output answers the call it answered for the client.
+      calls.forEach((call: Record<string, any>, index: number) => {
+        expect(call.name).toBe(`tool_${index}`);
+        const output = outputs.find((candidate: Record<string, any>) => candidate.call_id === call.call_id);
+        expect(JSON.stringify(output.output)).toContain(`result ${index}`);
+      });
+      // The same request is the same body again, so a seller's prompt cache still matches it.
+      expect(sentBody(from, 'openai-responses', path, request)).toEqual(sent);
+    });
+  }
+});
