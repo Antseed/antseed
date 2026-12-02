@@ -1213,14 +1213,15 @@ const RESPONSES_ERROR_CODES = new Map([
 function createResponsesStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   let sequenceNumber = 0;
   let responseCreated = false;
-  // The answer's message: opened by its first text or refusal, each a content part in the order it first came.
-  let messageStarted = false;
-  let outputStarted = false;
+  // All the answer's text, the response's `output_text`.
   let textBuffer = '';
-  let textContentIndex = 0;
-  let refusalStarted = false;
-  let refusalBuffer = '';
-  let refusalContentIndex = 0;
+  // Each run of text or refusal between tool calls is its own message item, in the order the seller wrote it:
+  // the n-th (from 0) takes the n+1-th message id, and the output_index it had when it opened. Its text and
+  // its refusal are each a content part, in the order they first came.
+  type MessagePartType = 'output_text' | 'refusal';
+  const messages: Array<{ outputIndex: number; text: string; refusal: string; parts: MessagePartType[] }> = [];
+  // A tool call started after the last message opened: the next text or refusal opens a new message.
+  let toolCallSinceMessage = false;
   // Reasoning the model writes before its answer: the first output item, streamed as it comes
   // (a long think would otherwise leave the client's stream silent) and closed when the answer starts.
   let reasoning: 'none' | 'open' | 'closed' = 'none';
@@ -1232,12 +1233,13 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   const createdAt = Math.floor(Date.now() / 1000);
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
   // Each output item takes the next output_index when it first appears, whatever the order: reasoning,
-  // the message and each tool call. A tool call can start before the text.
+  // each message and each tool call. A tool call can start before the text.
   let nextOutputIndex = 0;
-  let messageOutputIndex: number | null = null;
   const toolOutputIndexes = new Map<number, number>();
-  // The item the answer opened or wrote to last, its text or a tool call's index: where a cut at a limit fell.
+  // The item the answer opened or wrote to last, its text (or refusal) or a tool call's index: where a cut at a limit fell.
   let lastWritten: 'text' | number | null = null;
+  // The message the last text or refusal went to, or would open (`messages.length`) when it has none yet.
+  let lastWrittenMessage = 0;
   // The answer has ended, finished or failed: nothing more goes out, keep-alives included.
   let responseEnded = false;
 
@@ -1250,8 +1252,9 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   };
 
   const getResponseId = (): string => responseId || fallbackResponsesId(options.fallbackModel);
-  const getMessageId = (): string => openAIResponsesMessageId(getResponseId());
-  const getMessageOutputIndex = (): number => (messageOutputIndex ??= nextOutputIndex++);
+  const getMessageId = (message: number): string => openAIResponsesMessageId(getResponseId(), message + 1);
+  // The message the next text goes to: the last one, or a new one when there is none or a tool call came after it.
+  const nextTextMessage = (): number => (messages.length === 0 || toolCallSinceMessage ? messages.length : messages.length - 1);
   const getToolOutputIndex = (index: number): number => {
     const existing = toolOutputIndexes.get(index);
     if (existing !== undefined) return existing;
@@ -1274,23 +1277,22 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   // wrote last, or in a tool call whose arguments stop mid-value: those are incomplete, the others whole.
   type ItemStatus = 'completed' | 'incomplete';
   type MessagePart = { type: 'output_text'; text: string; annotations: unknown[] } | { type: 'refusal'; refusal: string };
-  /** The message's parts, in content_index order. */
-  const messageParts = (): MessagePart[] => {
-    const parts: Array<{ index: number; part: MessagePart }> = [];
-    if (outputStarted) parts.push({ index: textContentIndex, part: { type: 'output_text', text: textBuffer, annotations: [] } });
-    if (refusalStarted) parts.push({ index: refusalContentIndex, part: { type: 'refusal', refusal: refusalBuffer } });
-    return parts.sort((a, b) => a.index - b.index).map(({ part }) => part);
-  };
+  /** A message's parts, in content_index order. */
+  const messageParts = (message: { text: string; refusal: string; parts: MessagePartType[] }): MessagePart[] =>
+    message.parts.map((type): MessagePart => (type === 'refusal'
+      ? { type: 'refusal', refusal: message.refusal }
+      : { type: 'output_text', text: message.text, annotations: [] }));
   type AnswerItem =
     | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: MessagePart[]; phase?: 'commentary' }
     | { type: 'function_call'; id: string; call_id: string; name: string; namespace?: string; arguments: string; status: ItemStatus };
   const answerItems = (terminal: { status: ItemStatus }): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
-    if (messageStarted) {
+    for (const [index, message] of messages.entries()) {
+      const writtenLast = lastWritten === 'text' && lastWrittenMessage === index;
       items.push({
-        index: getMessageOutputIndex(),
-        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(terminal, lastWritten === 'text'), content: messageParts(), ...phase },
+        index: message.outputIndex,
+        item: { type: 'message', id: getMessageId(index), role: 'assistant', status: openAIResponsesItemStatus(terminal, writtenLast), content: messageParts(message), ...phase },
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
@@ -1330,47 +1332,41 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     });
   };
 
-  const ensureMessageStarted = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
+  /** The message the next text or refusal goes to, opened when it is new. */
+  const ensureMessage = (emitted: Array<{ event?: string; data: unknown | string }>): number => {
     ensureResponseCreated(emitted, null);
-    if (messageStarted) return;
-    messageStarted = true;
+    const message = nextTextMessage();
+    if (message < messages.length) return message;
+    messages.push({ outputIndex: nextOutputIndex++, text: '', refusal: '', parts: [] });
+    toolCallSinceMessage = false;
     pushEvent(emitted, 'response.output_item.added', {
-      output_index: getMessageOutputIndex(),
+      output_index: messages[message]!.outputIndex,
       item: {
         type: 'message',
-        id: getMessageId(),
+        id: getMessageId(message),
         role: 'assistant',
         status: 'in_progress',
         content: [],
       },
     });
-  };
-  const nextContentIndex = (): number => (outputStarted ? 1 : 0) + (refusalStarted ? 1 : 0);
-
-  const ensureTextOutputStarted = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
-    ensureMessageStarted(emitted);
-    if (outputStarted) return;
-    textContentIndex = nextContentIndex();
-    outputStarted = true;
-    pushEvent(emitted, 'response.content_part.added', {
-      output_index: getMessageOutputIndex(),
-      item_id: getMessageId(),
-      content_index: textContentIndex,
-      part: { type: 'output_text', text: '', annotations: [] },
-    });
+    return message;
   };
 
-  const ensureRefusalStarted = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
-    ensureMessageStarted(emitted);
-    if (refusalStarted) return;
-    refusalContentIndex = nextContentIndex();
-    refusalStarted = true;
+  /** The content_index of a message's text or refusal part, started when it is new; and the message's. */
+  const ensurePart = (emitted: Array<{ event?: string; data: unknown | string }>, type: MessagePartType): { message: number; contentIndex: number } => {
+    const message = ensureMessage(emitted);
+    const parts = messages[message]!.parts;
+    const existing = parts.indexOf(type);
+    if (existing >= 0) return { message, contentIndex: existing };
+    parts.push(type);
+    const contentIndex = parts.length - 1;
     pushEvent(emitted, 'response.content_part.added', {
-      output_index: getMessageOutputIndex(),
-      item_id: getMessageId(),
-      content_index: refusalContentIndex,
-      part: { type: 'refusal', refusal: '' },
+      output_index: messages[message]!.outputIndex,
+      item_id: getMessageId(message),
+      content_index: contentIndex,
+      part: type === 'refusal' ? { type: 'refusal', refusal: '' } : { type: 'output_text', text: '', annotations: [] },
     });
+    return { message, contentIndex };
   };
 
   return {
@@ -1385,18 +1381,25 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 
         if (event.type === 'text_start') {
           lastWritten = 'text';
+          lastWrittenMessage = nextTextMessage();
           continue;
         }
 
         if (event.type === 'text_delta') {
           closeReasoning(emitted);
-          ensureTextOutputStarted(emitted);
+          // Empty text after a tool call opens no message of its own, and adds nothing to the one before the call.
+          if (event.delta.length === 0 && messages.length > 0 && toolCallSinceMessage) continue;
+          const { message, contentIndex } = ensurePart(emitted, 'output_text');
           textBuffer += event.delta;
-          if (event.delta.length > 0) lastWritten = 'text';
+          messages[message]!.text += event.delta;
+          if (event.delta.length > 0) {
+            lastWritten = 'text';
+            lastWrittenMessage = message;
+          }
           pushEvent(emitted, 'response.output_text.delta', {
-            output_index: getMessageOutputIndex(),
-            item_id: getMessageId(),
-            content_index: textContentIndex,
+            output_index: messages[message]!.outputIndex,
+            item_id: getMessageId(message),
+            content_index: contentIndex,
             delta: event.delta,
             logprobs: [],
           });
@@ -1405,13 +1408,18 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 
         if (event.type === 'refusal_delta') {
           closeReasoning(emitted);
-          ensureRefusalStarted(emitted);
-          refusalBuffer += event.delta;
-          if (event.delta.length > 0) lastWritten = 'text';
+          // An empty refusal after a tool call opens no message of its own, as empty text does not.
+          if (event.delta.length === 0 && messages.length > 0 && toolCallSinceMessage) continue;
+          const { message, contentIndex } = ensurePart(emitted, 'refusal');
+          messages[message]!.refusal += event.delta;
+          if (event.delta.length > 0) {
+            lastWritten = 'text';
+            lastWrittenMessage = message;
+          }
           pushEvent(emitted, 'response.refusal.delta', {
-            output_index: getMessageOutputIndex(),
-            item_id: getMessageId(),
-            content_index: refusalContentIndex,
+            output_index: messages[message]!.outputIndex,
+            item_id: getMessageId(message),
+            content_index: contentIndex,
             delta: event.delta,
           });
           continue;
@@ -1422,7 +1430,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           ensureResponseCreated(emitted, null);
           // Only reasoning before the answer has a place before it in the client's history: once text or
           // a tool call has started, more reasoning is dropped.
-          if (reasoning === 'closed' || messageStarted || toolCalls.size > 0) continue;
+          if (reasoning === 'closed' || messages.length > 0 || toolCalls.size > 0) continue;
           if (reasoning === 'none') {
             if (!hasReasoningText(event.delta)) continue;
             reasoning = 'open';
@@ -1451,6 +1459,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             ...(origin?.namespace !== undefined ? { namespace: origin.namespace } : {}),
           };
           toolCalls.set(event.index, toolCall);
+          toolCallSinceMessage = true;
           lastWritten = event.index;
           const itemId = openAIResponsesFunctionCallId(toolCall.id);
           pushEvent(emitted, 'response.output_item.added', {
@@ -1469,6 +1478,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         }
 
         if (event.type === 'tool_call_delta') {
+          if (!toolCalls.has(event.index)) toolCallSinceMessage = true;
           const existing = toolCalls.get(event.index) ?? {
             index: event.index,
             id: `call_${event.index + 1}`,
@@ -1495,12 +1505,11 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           const terminal = responsesTerminalStatus(event.finishReason);
           // The finished message and tool calls, built once for their `.done` events and the final response.
           const finished = answerItems(terminal);
-          const msgId = getMessageId();
           closeReasoning(emitted);
           for (const { index, item } of finished) {
             if (item.type === 'message') {
               for (const [contentIndex, part] of item.content.entries()) {
-                const at = { output_index: index, item_id: msgId, content_index: contentIndex };
+                const at = { output_index: index, item_id: item.id, content_index: contentIndex };
                 if (part.type === 'refusal') {
                   pushEvent(emitted, 'response.refusal.done', { ...at, refusal: part.refusal });
                 } else {

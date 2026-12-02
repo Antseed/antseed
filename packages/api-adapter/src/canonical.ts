@@ -1120,15 +1120,15 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
 }
 
 export function renderCanonicalResponseToOpenAIResponsesBody(response: CanonicalLlmResponse): Record<string, unknown> {
+  type TextItem = Extract<CanonicalOutputItem, { type: 'text' }>;
+  type RefusalItem = Extract<CanonicalOutputItem, { type: 'refusal' }>;
   const output: unknown[] = [];
-  const textItems = response.output
-    .filter((item): item is Extract<CanonicalOutputItem, { type: 'text' }> => item.type === 'text');
-  const text = textItems.map((item) => item.text).join('');
-  const refusal = response.output
-    .filter((item): item is Extract<CanonicalOutputItem, { type: 'refusal' }> => item.type === 'refusal')
+  const text = response.output
+    .filter((item): item is TextItem => item.type === 'text')
     .map((item) => item.text)
     .join('');
-  const phase = textItems.find((item) => item.phase)?.phase;
+  // Text beside a tool call is commentary, as a streamed answer marks it, unless the seller labelled it.
+  const hasToolCalls = response.output.some((item) => item.type === 'function_call');
   // A reply cut at its output limit, or by a content filter, is incomplete, as a Responses seller reports it.
   const terminal = responsesTerminalStatus(response.stopReason);
   // The item the answer was writing when it ended: a cut fell there, or in a tool call whose arguments stop mid-value.
@@ -1138,22 +1138,37 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     output.push(openAIResponsesReasoningItem(response.id, response.reasoning, response.reasoningModel ?? response.model));
   }
 
-  if (text.length > 0 || refusal.length > 0) {
+  // Each run of text or refusal between tool calls is its own message, in the order the seller wrote it, with
+  // its text and its refusal each a content part.
+  let segment: Array<TextItem | RefusalItem> = [];
+  let messages = 0;
+  const closeSegment = (): void => {
+    const segmentText = segment.filter((item) => item.type === 'text').map((item) => item.text).join('');
+    const segmentRefusal = segment.filter((item) => item.type === 'refusal').map((item) => item.text).join('');
+    const phase = segment.find((item): item is TextItem => item.type === 'text' && item.phase !== undefined)?.phase
+      ?? (hasToolCalls ? 'commentary' : undefined);
+    const writtenLast = last !== undefined && segment.includes(last as TextItem | RefusalItem);
+    const textPart = segmentText.length > 0 ? [{ type: 'output_text', text: segmentText, annotations: [] }] : [];
+    const refusalPart = segmentRefusal.length > 0 ? [{ type: 'refusal', refusal: segmentRefusal }] : [];
+    segment = [];
+    if (textPart.length === 0 && refusalPart.length === 0) return;
+    messages += 1;
     output.push({
       type: 'message',
-      id: openAIResponsesMessageId(response.id),
+      id: openAIResponsesMessageId(response.id, messages),
       role: 'assistant',
-      status: openAIResponsesItemStatus(terminal, last?.type === 'text' || last?.type === 'refusal'),
-      content: [
-        ...(text.length > 0 ? [{ type: 'output_text', text, annotations: [] }] : []),
-        ...(refusal.length > 0 ? [{ type: 'refusal', refusal }] : []),
-      ],
+      status: openAIResponsesItemStatus(terminal, writtenLast),
+      content: [...textPart, ...refusalPart],
       ...(phase ? { phase } : {}),
     });
-  }
+  };
 
   for (const item of response.output) {
-    if (item.type !== 'function_call') continue;
+    if (item.type === 'text' || item.type === 'refusal') {
+      segment.push(item);
+      continue;
+    }
+    closeSegment();
     output.push({
       type: 'function_call',
       id: openAIResponsesFunctionCallId(item.id),
@@ -1164,6 +1179,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       status: openAIResponsesItemStatus(terminal, item === last, item.arguments),
     });
   }
+  closeSegment();
 
   return {
     id: response.id,
