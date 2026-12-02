@@ -3754,6 +3754,40 @@ test('pinned proxy request reports when the pinned peer is not discoverable', as
   assert.match(res.body, /It may be offline, not announcing, or temporarily unreachable/)
 })
 
+test('an error the buyer writes itself comes as JSON in the client\'s API error shape', async () => {
+  const pinnedPeerId = 'f'.repeat(40)
+  const messages = { model: 'gpt-5', max_tokens: 64, messages: [{ role: 'user', content: 'Hello' }] }
+  const { cheap } = makeModelSellers()
+
+  // A Messages client pinned to a peer no one can find: { type: 'error', error: { type, message }, request_id }.
+  const pinned = await invokeProxy(makeBuyerProxyWithPeers([cheap]), makeProxyRequest({ path: '/v1/messages', headers: { 'x-antseed-pin-peer': pinnedPeerId }, body: messages }))
+  assert.equal(pinned.statusCode, 502)
+  assert.match(String(pinned.headers['content-type']), /application\/json/)
+  const pinnedBody = JSON.parse(pinned.body)
+  assert.equal(pinnedBody.type, 'error')
+  assert.equal(typeof pinnedBody.request_id, 'string')
+  assert.equal(pinnedBody.error.type, 'api_error')
+  assert.match(pinnedBody.error.message, /is not reachable right now/)
+
+  // A Messages client asking for a model no seller serves: a Messages not_found_error, its code kept.
+  const missing = await invokeProxy(makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter()), makeProxyRequest({ path: '/v1/messages', body: { ...messages, model: 'no-such-model' } }))
+  const missingBody = JSON.parse(missing.body)
+  assert.equal(missingBody.type, 'error', missing.body)
+  assert.equal(typeof missingBody.request_id, 'string')
+  assert.equal(missingBody.error.type, 'not_found_error')
+  assert.equal(missingBody.error.code, 'model_not_found')
+  assert.match(missingBody.error.message, /No policy-allowed peer currently serves model/)
+
+  // A Chat client pinned to a peer no one can find: the OpenAI error object.
+  const chat = await invokeProxy(makeBuyerProxyWithPeers([cheap]), makeProxyRequest({ headers: { 'x-antseed-pin-peer': pinnedPeerId }, body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hello' }] } }))
+  assert.equal(chat.statusCode, 502)
+  assert.match(String(chat.headers['content-type']), /application\/json/)
+  const chatBody = JSON.parse(chat.body)
+  assert.equal('type' in chatBody, false)
+  assert.match(chatBody.error.message, /is not reachable right now/)
+  assert.equal(typeof chatBody.error.type, 'string')
+})
+
 for (const hasOtherSeller of [true, false]) {
   const scenario = hasOtherSeller ? 'the refresh misses it' : 'discovery finds no sellers'
 

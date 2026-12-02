@@ -18,6 +18,17 @@ function reason(message: string, ctx: Partial<typeof CTX> = {}) {
   return classifyFailureReason(ERR, message, { ...CTX, ...ctx });
 }
 
+// The buyer proxy writes its own errors in the client's API shape: an Anthropic SDK shows a Messages error body
+// whole after its status, an OpenAI SDK the error object's message.
+const PINNED_UNREACHABLE_MESSAGES = '502 {"type":"error","error":{"type":"api_error","message":"Pinned peer 1d90f467689d... (seller or routing service) is not reachable right now. It may be offline, not announcing, or temporarily unreachable."},"request_id":"<requestId>"}';
+const MODEL_NOT_FOUND_MESSAGES = '502 {"type":"error","error":{"type":"not_found_error","code":"model_not_found","message":"No policy-allowed peer currently serves model \\"claude-x\\".","param":"model"},"request_id":"<requestId>"}';
+
+test('classifies the buyer-proxy errors a Messages client gets in the Messages error shape', () => {
+  assert.equal(reason(PINNED_UNREACHABLE_MESSAGES), 'seller_unreachable');
+  assert.equal(reason(MODEL_NOT_FOUND_MESSAGES), 'no_seller_available');
+  assert.equal(reason(MODEL_NOT_FOUND_MESSAGES, { peersDiscoveredAtSend: false }), 'no_seller_yet');
+});
+
 test('classifies the real buyer-proxy error strings', () => {
   assert.equal(reason(OUT_OF_CREDITS), 'out_of_credits');
   assert.equal(reason(OUT_OF_CREDITS, { buyerBalanceZero: true, freeSellersKnown: 0 }), 'model_needs_paid');

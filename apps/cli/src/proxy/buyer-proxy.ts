@@ -73,6 +73,7 @@ import {
   VIDEO_JOB_RETIRED_HEADER,
 } from '@antseed/node'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
+import { inClientErrorShape } from './client-error-shape.js'
 import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
   createStreamingAdapter,
@@ -837,20 +838,34 @@ type PeerDispatchResult =
     emptyAnswer?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
+    /** Written by the buyer, not by a seller: it goes to the client in the client's API error shape. */
+    buyerWritten?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
 
+/** A failure the buyer writes itself (see `buyerWritten`). */
 function dispatchFailure(statusCode: number, responseHeaders: Record<string, string>, body: string | Uint8Array): DispatchFailure {
-  return { done: false, statusCode, responseHeaders, responseBody: typeof body === 'string' ? Buffer.from(body) : Buffer.from(body), errorMessage: null }
+  return { done: false, statusCode, responseHeaders, responseBody: typeof body === 'string' ? Buffer.from(body) : Buffer.from(body), errorMessage: null, buyerWritten: true }
 }
 
-function writeDispatchFailure(res: ServerResponse, result: DispatchFailure): void {
+/**
+ * Writes a failure to the client. One the buyer wrote goes in the error shape of the API `request` speaks (see
+ * inClientErrorShape): a Messages client reads `{ type: 'error', error, request_id }`, an OpenAI client `{ error }`.
+ */
+function writeDispatchFailure(res: ServerResponse, result: DispatchFailure, request: SerializedHttpRequest): void {
   if (res.headersSent || res.writableEnded) return
+  // Telemetry classifies the failure by its own text, whatever shape the client gets it in.
   traceFor(res)?.noteFailure(result)
+  const shaped = result.buyerWritten
+    ? inClientErrorShape(detectRequestServiceApiProtocol(request), result.statusCode, result.responseBody, request.requestId)
+    : null
+  const headers = shaped
+    ? { ...Object.fromEntries(Object.entries(result.responseHeaders).filter(([name]) => name.toLowerCase() !== 'content-type')), 'content-type': 'application/json' }
+    : result.responseHeaders
   // A refusal can carry the seller's own headers: never let it name a router.
-  res.writeHead(result.statusCode, withoutRouterHeaders(result.responseHeaders))
-  res.end(result.responseBody)
+  res.writeHead(result.statusCode, withoutRouterHeaders(headers))
+  res.end(shaped ? JSON.stringify(shaped) : result.responseBody)
 }
 
 /** A finished dispatch that routing and seller health count as the seller's answer: not an error, not empty by its shape, not cut off. */
@@ -4783,7 +4798,7 @@ export class BuyerProxy {
         }))
         : dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
           error: { type: 'routing_error', message },
-        })))
+        })), request)
       return
     }
 
@@ -4807,7 +4822,7 @@ export class BuyerProxy {
     if (signal.aborted) return
     writeDispatchFailure(res, lastFailure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
       error: { type: 'routing_error', message: 'No recommended destination could serve this request' },
-    })))
+    })), request)
   }
 
   /**
@@ -5028,7 +5043,7 @@ export class BuyerProxy {
     // No router chose this turn's model.
     if (prepared.conversationId) this._conversations.setLastRouter(prepared.conversationId, null)
     const result = await this._dispatchInference(res, context, prepared.request, prepared.conversationId)
-    if (!result.done) writeDispatchFailure(res, result)
+    if (!result.done) writeDispatchFailure(res, result, prepared.request)
   }
 
   /**
@@ -5869,7 +5884,7 @@ export class BuyerProxy {
       ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, 'lenient', { request: serializedReq })
 
     if (!selectedRoutePlan) {
-      return { done: false, statusCode: 502, responseBody: Buffer.from('No compatible provider route'), responseHeaders: { 'content-type': 'text/plain' }, errorMessage: null }
+      return dispatchFailure(502, { 'content-type': 'text/plain' }, 'No compatible provider route')
     }
 
     // Soft supportedParameters check — only for direct routes, since a
@@ -5968,7 +5983,8 @@ export class BuyerProxy {
         extraAttempt: extraAttempt && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
       })) {
-        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
+        // The seller's own answer (adapted to the client already): never reshaped as one the buyer wrote.
+        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer, buyerWritten: false }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: latencyMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
