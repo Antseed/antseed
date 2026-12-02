@@ -509,3 +509,11 @@ describe('tool state a translation cannot place', () => {
     expectRefused('openai-responses', 'openai-chat-completions', { ...RESPONSES, tools: [{ type: 'web_search' }, { type: 'function', name: 'f', parameters: { type: 'object' } }], tool_choice: { type: 'allowed_tools', mode: 'required', tools: [{ type: 'web_search' }] } }, 'tool_choice');
   });
 });
+
+describe('an Accept header that refuses event streams (AP7)', () => {
+  it('does not ask for one', () => {
+    const prewarm = { ...RESPONSES, prompt_cache_options: { prewarm: true } };
+    const req = { ...request('/v1/responses', prewarm), headers: { 'content-type': 'application/json', accept: 'text/event-stream;q=0, application/json' } };
+    expect(untranslatableRequest('openai-responses', 'anthropic-messages', req)).toBeNull();
+  });
+});

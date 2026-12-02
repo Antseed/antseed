@@ -1,5 +1,5 @@
 import { isRouterOptions, shouldEmitDebugLine, type PeerInfo, type RouterOptions, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
-import { extractRequestBodyFields, nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter'
+import { acceptsEventStream, extractRequestBodyFields, nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter'
 
 function isTruthyDebugValue(value: string | undefined): boolean {
   return ['1', 'true', 'yes', 'on'].includes((value ?? '').trim().toLowerCase())
@@ -221,15 +221,13 @@ export function summarizeErrorResponse(response: SerializedHttpResponse): string
 }
 
 export function requestWantsStreaming(headers: Record<string, string>, body: Uint8Array): boolean {
-  if (getHeader(headers, 'accept').toLowerCase().includes('text/event-stream')) {
-    return true
-  }
-
-  if (!getHeader(headers, 'content-type').toLowerCase().includes('application/json') || body.length === 0) {
-    return false
-  }
-
-  const parsed = parseJsonObject(body)
+  const parsed = getHeader(headers, 'content-type').toLowerCase().includes('application/json') && body.length > 0
+    ? parseJsonObject(body)
+    : null
+  // The body's own `stream` is the client's explicit choice: `false` wins over an Accept header.
+  if (parsed?.stream === false) return false
+  // An Accept header that names event streams with a weight above zero (`q=0` refuses them).
+  if (acceptsEventStream(headers)) return true
   return parsed?.stream === true
 }
 

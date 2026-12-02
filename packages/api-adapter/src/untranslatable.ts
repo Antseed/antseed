@@ -130,11 +130,19 @@ export function requestsResponsesCachePrewarm(body: Record<string, unknown>): bo
 const ZERO_LIMIT_REASON = (param: string): string =>
   `${param} 0 asks for no output; translated to Anthropic Messages it would become a prompt-cache prewarm.`;
 
-/** Whether the client asks for the reply as server-sent events. */
+/**
+ * Whether the client asks for the reply as server-sent events: its Accept header names `text/event-stream` with a
+ * weight above zero (RFC 9110 section 12.4.2: `q=0` means "not acceptable").
+ */
 export function acceptsEventStream(headers: Record<string, string> | undefined): boolean {
   if (!headers) return false;
   return Object.entries(headers).some(([name, value]) => (
-    name.toLowerCase() === 'accept' && typeof value === 'string' && value.toLowerCase().includes('text/event-stream')
+    name.toLowerCase() === 'accept' && typeof value === 'string' && value.split(',').some((range) => {
+      const [type, ...params] = range.split(';').map((part) => part.trim().toLowerCase());
+      if (type !== 'text/event-stream') return false;
+      const weight = params.find((param) => param.startsWith('q='));
+      return weight === undefined || Number(weight.slice(2)) > 0;
+    })
   ));
 }
 

@@ -8238,3 +8238,10 @@ test('routing observations of a stream read the usage its first frame carried (A
   assert.equal(observations[0]!.inputTokens, 100)
   assert.equal(observations[0]!.cachedInputTokens, 80)
 })
+
+test('count_tokens answers 400 for a body that is not JSON (AR37)', async () => {
+  const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: '/tmp/antseed-test', node: { router: null } as any })
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages/count_tokens', rawBody: '{"model":' }))
+  assert.equal(res.statusCode, 400)
+  assert.equal((JSON.parse(res.body) as { error: { type: string } }).error.type, 'invalid_request_error')
+})

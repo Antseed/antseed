@@ -14,6 +14,7 @@ export {
 
 export {
   untranslatableRequest,
+  acceptsEventStream,
   type UntranslatableRequest,
   type UntranslatableRequestOptions,
 } from './untranslatable.js';

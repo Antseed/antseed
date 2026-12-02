@@ -4395,6 +4395,12 @@ export class BuyerProxy {
     // a full inference and answers in a shape the caller cannot read.
     if (method === 'POST' && isCountTokensPath(normalizedPath)) {
       const inputTokens = estimateAnthropicPromptTokens(new Uint8Array(body))
+      if (inputTokens === null) {
+        // As the Messages API answers a body it cannot read: a 400 in its error shape.
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'The request body is not a JSON object.' }, request_id: null }))
+        return
+      }
       log(`count_tokens answered locally: ${inputTokens} tokens`)
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ input_tokens: inputTokens }))
