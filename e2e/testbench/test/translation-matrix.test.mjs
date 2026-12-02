@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { LIVE_SCRIPTS, MAX_TOKENS, PENDING, SCRIPTS, caseFilter, expectations, holdPending, matrixCases } from '../scenarios/features/translation-matrix.mjs';
-import { MOCK_SCRIPTS, MOCK_USAGE } from '../lib/mock.mjs';
+import { LIVE_SCRIPTS, MAX_TOKENS, PENDING, SCRIPTS, askCases, caseFilter, expectations, holdPending, matrixCases } from '../scenarios/features/translation-matrix.mjs';
+import { MOCK_MESSAGES_KEPT, MOCK_SCRIPTS, MOCK_USAGE, startMock } from '../lib/mock.mjs';
 
 const failed = (checks) => checks.filter(([, ok]) => !ok).map(([label]) => label);
 
@@ -19,6 +19,28 @@ describe('translation matrix', () => {
     assert.ok(live.every((entry) => LIVE_SCRIPTS.includes(entry.script)));
     // Every pending entry names a real case.
     for (const id of Object.keys(PENDING)) assert.ok(all.some((entry) => entry.id === id), id);
+  });
+
+  it('finds what the upstream was sent for every case of a run longer than the mock keeps messages for', async () => {
+    const planned = matrixCases();
+    assert.ok(planned.length > MOCK_MESSAGES_KEPT);
+    const mock = await startMock({ models: ['m'] });
+    try {
+      // Every client posts straight to the mock: what matters here is which requests it still holds the messages of.
+      const post = async (prompt, stream) => {
+        const response = await fetch(`${mock.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'm', stream, messages: [{ role: 'user', content: prompt }] }) });
+        await response.text();
+        return {};
+      };
+      const ask = { messages: post, chat: post, responses: post };
+      // A copy, as the testbench's control API returns it.
+      const served = async () => structuredClone(mock.state.requests.filter((entry) => entry.method === 'POST'));
+      const cases = await askCases(planned, { live: false, ask, served });
+      const missing = cases.filter((entry) => !JSON.stringify(entry.upstream?.messages ?? '').includes(`[req:${entry.id}]`)).map((entry) => entry.id);
+      assert.deepEqual(missing, []);
+    } finally {
+      await mock.stop();
+    }
   });
 
   it('selects cases by client, script, mode or id, and refuses a value that names nothing', () => {

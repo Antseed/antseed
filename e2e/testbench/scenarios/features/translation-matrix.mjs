@@ -143,6 +143,29 @@ const isId = (value) => typeof value === 'string' && value.length > 0;
 const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const failure = (error) => ({ error: { name: error?.constructor?.name ?? 'Error', status: error?.status ?? null, message: String(error?.message ?? error).slice(0, 300) } });
 
+/** The request the mock served for a case: the one whose messages carry the case's delivery tag. */
+const upstreamFor = (served, id) => served.find((request) => JSON.stringify(request.messages ?? '').includes(`[req:${id}]`)) ?? null;
+
+/**
+ * Asks every planned case in turn, through `ask[client](prompt, stream, shape)`, and records what the client read
+ * (`seen`) and, on the mock, what the upstream was sent (`upstream`, from `served()`, the mock's POST requests). The
+ * upstream is read right after its case: the mock keeps the messages of only its latest requests (MOCK_MESSAGES_KEPT),
+ * fewer than a full matrix sends.
+ */
+export async function askCases(planned, { live, ask, served, onCase = async () => {} }) {
+  const cases = [];
+  for (const entry of planned) {
+    const shape = shapeOf(entry.script);
+    // A real model gets the question alone; the mock reads the script and the delivery tag from the prompt.
+    const prompt = live ? shape.prompt : `${scriptMarker(entry.script)} [req:${entry.id}] ${shape.prompt}`;
+    const seen = await ask[entry.client](prompt, entry.stream, shape).catch(failure);
+    await onCase(entry, seen);
+    const upstream = live ? null : upstreamFor(await served(), entry.id);
+    cases.push({ ...entry, prompt, seen, upstream });
+  }
+  return cases;
+}
+
 /**
  * Which cases `ANTSEED_TESTBENCH_MATRIX` selects (see the header): a predicate over `{ id, client, script, mode }`.
  * Throws on a value that names nothing, so a typo never runs an empty matrix.
@@ -418,25 +441,15 @@ export async function run(tb) {
   };
 
   // Every request runs before any check: a failed check stops the scenario, and a failing run should record them all.
-  const cases = [];
-  for (const entry of planned) {
-    const shape = shapeOf(entry.script);
-    // A real model gets the question alone; the mock reads the script and the delivery tag from the prompt.
-    const prompt = live ? shape.prompt : `${scriptMarker(entry.script)} [req:${entry.id}] ${shape.prompt}`;
-    const seen = await ask[entry.client](prompt, entry.stream, shape).catch(failure);
-    await tb.event('matrix-case', { id: entry.id, seen });
-    cases.push({ ...entry, prompt, seen });
-  }
+  const served = async () => (await tb.mockRequests(seller.id)).filter((entry) => entry.method === 'POST');
+  const cases = await askCases(planned, { live, ask, served, onCase: (entry, seen) => tb.event('matrix-case', { id: entry.id, seen }) });
   tb.metric('matrixCases', cases.length);
 
-  // What the upstream was sent, from the mock's record: the request that carries the case's tag.
-  const upstreamOf = new Map();
   if (!live) {
-    const served = (await tb.mockRequests(seller.id)).filter((entry) => entry.method === 'POST');
+    const all = await served();
     const { byTag } = await tb.deliveries(seller.id);
-    for (const entry of cases) upstreamOf.set(entry.id, served.find((request) => JSON.stringify(request.messages ?? '').includes(`[req:${entry.id}]`)) ?? null);
-    const missing = cases.filter((entry) => !byTag[entry.id] || !upstreamOf.get(entry.id)).map((entry) => entry.id);
-    tb.check('every case reached the upstream as Chat Completions', missing.length === 0 && served.every((entry) => entry.path === '/v1/chat/completions'), { missing, paths: [...new Set(served.map((entry) => entry.path))] });
+    const missing = cases.filter((entry) => !byTag[entry.id] || !entry.upstream).map((entry) => entry.id);
+    tb.check('every case reached the upstream as Chat Completions', missing.length === 0 && all.every((entry) => entry.path === '/v1/chat/completions'), { missing, paths: [...new Set(all.map((entry) => entry.path))] });
     const streamMismatch = cases.filter((entry) => byTag[entry.id] && byTag[entry.id].stream !== entry.stream).map((entry) => entry.id);
     tb.check('the upstream was asked to stream exactly when the client was', streamMismatch.length === 0, streamMismatch);
   }
@@ -444,7 +457,7 @@ export async function run(tb) {
   const pending = [];
   await runAll([
     ...cases.map((entry) => () => {
-      const upstream = upstreamOf.get(entry.id) ?? null;
+      const { upstream } = entry;
       const { checks, pending: held } = holdPending(entry.id, expectations({ ...entry, live, upstream, model }), { live });
       if (held) pending.push(held);
       const detail = { seen: entry.seen, ...(upstream ? { upstream: { maxTokens: upstream.maxTokens, limitField: upstream.limitField, tools: upstream.tools, responseFormat: upstream.responseFormat, lastMessage: upstream.messages?.at(-1) ?? null } } : {}) };
