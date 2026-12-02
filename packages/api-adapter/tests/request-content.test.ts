@@ -151,6 +151,32 @@ describe('image detail', () => {
     ]);
   });
 
+  it('drop a detail neither OpenAI API defines', () => {
+    const fromChat = translate(CHAT, RESPONSES, {
+      messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png', detail: 'ultra' } }] }],
+    });
+    const fromResponses = translate(RESPONSES, CHAT, {
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/a.png', detail: 'ultra' }] }],
+    });
+
+    expect(fromChat.input).toEqual([
+      { type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/a.png', detail: 'auto' }] },
+    ]);
+    expect(fromResponses.messages).toEqual([
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] },
+    ]);
+  });
+
+  it('carry original, which both OpenAI APIs define', () => {
+    const body = translate(RESPONSES, CHAT, {
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/a.png', detail: 'original' }] }],
+    });
+
+    expect(body.messages).toEqual([
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png', detail: 'original' } }] },
+    ]);
+  });
+
   it('is dropped for a Messages seller, whose image has no detail', () => {
     const body = translate(RESPONSES, MESSAGES, {
       input: [{ type: 'message', role: 'user', content: [{ type: 'input_image', image_url: pngDataUrl, detail: 'low' }] }],

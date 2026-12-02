@@ -115,7 +115,7 @@ export type CanonicalContentPart =
     url?: string;
     mediaType?: string;
     data?: string;
-    /** The OpenAI protocols' `detail` (`auto`, `low`, `high`, ...), copied as the client wrote it; Messages has none. */
+    /** The OpenAI protocols' `detail` (`auto`, `low`, `high` or `original`), kept only when it is one of them; Messages has none. */
     detail?: string;
   }
   | CanonicalPdfFile;
@@ -1329,8 +1329,11 @@ function canonicalPartsFromAnthropicBlocks(blocks: unknown[]): CanonicalContentP
 function canonicalImageFromUrl(url: string, detail?: unknown): CanonicalContentPart {
   const data = url.match(/^data:([^;,]+);base64,(.*)$/);
   const image: CanonicalContentPart = data ? { type: 'image', mediaType: data[1], data: data[2] } : { type: 'image', url };
-  return typeof detail === 'string' && detail.length > 0 ? { ...image, detail } : image;
+  return typeof detail === 'string' && IMAGE_DETAILS.has(detail) ? { ...image, detail } : image;
 }
+
+/** The image `detail` values Chat Completions and Responses both define; any other value neither accepts. */
+const IMAGE_DETAILS: ReadonlySet<string> = new Set(['auto', 'low', 'high', 'original']);
 
 function canonicalImageFromAnthropicSource(source: unknown): CanonicalContentPart | undefined {
   if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
