@@ -616,6 +616,8 @@ describe('transformRequest anthropic to responses', () => {
         },
         required: ['path'],
       },
+      // A Messages tool is non-strict unless it says so; Responses would make it strict without `strict: false`.
+      strict: false,
     }]);
 
     const input = body.input as Array<Record<string, unknown>>;

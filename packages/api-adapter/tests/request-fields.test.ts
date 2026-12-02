@@ -505,3 +505,75 @@ describe('request fidelity between the three APIs', () => {
     expect(body.messages[0].content[0]).toEqual({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBOR' } });
   });
 });
+
+describe('log probabilities toward a Chat Completions seller', () => {
+  it('sends top_logprobs only with logprobs, which Chat requires beside it', () => {
+    const without = translatedBody(RESPONSES, CHAT, { input: 'x', top_logprobs: 3 });
+    expect(without).not.toHaveProperty('top_logprobs');
+    expect(without).not.toHaveProperty('logprobs');
+    const asked = translatedBody(RESPONSES, CHAT, { input: 'x', top_logprobs: 3, include: ['message.output_text.logprobs'] });
+    expect(asked).toMatchObject({ logprobs: true, top_logprobs: 3 });
+  });
+});
+
+describe('a Messages user_id as an OpenAI safety_identifier', () => {
+  const OPENAI_SAFETY_IDENTIFIER_MAX = 128;
+
+  it('sends no safety_identifier longer than the OpenAI APIs take', () => {
+    const userId = `user_${'a'.repeat(64)}_account_${'b'.repeat(36)}_session_${'c'.repeat(36)}`;
+    expect(userId.length).toBeGreaterThan(OPENAI_SAFETY_IDENTIFIER_MAX);
+    for (const to of [CHAT, RESPONSES] as const) {
+      const body = translatedBody(MESSAGES, to, { messages: [{ role: 'user', content: 'x' }], metadata: { user_id: userId } });
+      const identifier = body.safety_identifier as string | undefined;
+      expect(identifier === undefined || identifier.length <= OPENAI_SAFETY_IDENTIFIER_MAX, to).toBe(true);
+    }
+  });
+
+  it('carries a user_id of 128 characters or fewer as it is', () => {
+    const userId = 'u'.repeat(OPENAI_SAFETY_IDENTIFIER_MAX);
+    for (const to of [CHAT, RESPONSES] as const) {
+      const body = translatedBody(MESSAGES, to, { messages: [{ role: 'user', content: 'x' }], metadata: { user_id: userId } });
+      expect(body.safety_identifier, to).toBe(userId);
+    }
+  });
+});
+
+describe('function strictness toward a Responses seller', () => {
+  const parameters = { type: 'object', properties: { city: { type: 'string' } } };
+
+  it('sends strict false for a Chat function or a Messages tool that left strict unset, as both are non-strict by default', () => {
+    const fromChat = translatedBody(CHAT, RESPONSES, { messages: [{ role: 'user', content: 'x' }], tools: [{ type: 'function', function: { name: 'f', parameters } }] });
+    expect(fromChat.tools[0]).toMatchObject({ type: 'function', name: 'f', strict: false });
+    const fromMessages = translatedBody(MESSAGES, RESPONSES, { messages: [{ role: 'user', content: 'x' }], tools: [{ name: 'f', input_schema: parameters }] });
+    expect(fromMessages.tools[0]).toMatchObject({ type: 'function', name: 'f', strict: false });
+  });
+
+  it('keeps a strict true the client set', () => {
+    const strictParameters = { ...parameters, required: ['city'], additionalProperties: false };
+    const fromChat = translatedBody(CHAT, RESPONSES, { messages: [{ role: 'user', content: 'x' }], tools: [{ type: 'function', function: { name: 'f', strict: true, parameters: strictParameters } }] });
+    expect(fromChat.tools[0].strict).toBe(true);
+    const fromMessages = translatedBody(MESSAGES, RESPONSES, { messages: [{ role: 'user', content: 'x' }], tools: [{ name: 'f', strict: true, input_schema: strictParameters }] });
+    expect(fromMessages.tools[0].strict).toBe(true);
+  });
+
+  it('leaves a Responses request to a Responses seller as the client sent it', () => {
+    const body = new TextEncoder().encode(JSON.stringify({ model: 'example-model', input: 'x', tools: [{ type: 'function', name: 'f', parameters }] }));
+    const request = { requestId: 'req-strict', method: 'POST', path: PATHS[RESPONSES]!, headers: { 'content-type': 'application/json' }, body };
+    const result = transformRequest(request, { from: RESPONSES, to: RESPONSES });
+    expect(result!.request.body).toBe(body);
+  });
+});
+
+describe('the deprecated Messages output_format', () => {
+  it('carries output_format as output_config.format is carried, and output_config.format wins over it', () => {
+    const control = { messages: [{ role: 'user', content: 'x' }], output_config: { format: { type: 'json_schema', schema: SCHEMA } } };
+    const deprecated = { messages: [{ role: 'user', content: 'x' }], output_format: { type: 'json_schema', schema: SCHEMA } };
+    expect(translatedBody(MESSAGES, CHAT, deprecated).response_format).toEqual(translatedBody(MESSAGES, CHAT, control).response_format);
+    expect(translatedBody(MESSAGES, CHAT, deprecated).response_format).toBeDefined();
+    expect(translatedBody(MESSAGES, RESPONSES, deprecated).text?.format).toEqual(translatedBody(MESSAGES, RESPONSES, control).text.format);
+    const other = { type: 'object', properties: { other: { type: 'string' } }, required: ['other'], additionalProperties: false };
+    const both = { ...control, output_format: { type: 'json_schema', schema: other } };
+    expect(translatedBody(MESSAGES, CHAT, both).response_format.json_schema.schema).toEqual(SCHEMA);
+    expect(translatedBody(MESSAGES, RESPONSES, both).text.format.schema).toEqual(SCHEMA);
+  });
+});

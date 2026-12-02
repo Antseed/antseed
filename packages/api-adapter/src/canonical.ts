@@ -264,6 +264,8 @@ const OPENAI_METADATA_MAX_KEY_LENGTH = 64;
 const OPENAI_METADATA_MAX_VALUE_LENGTH = 512;
 /** Messages' `metadata.user_id` is at most 512 characters. */
 const MESSAGES_USER_ID_MAX_LENGTH = 512;
+/** The OpenAI APIs' `safety_identifier` is at most 128 characters. */
+const OPENAI_SAFETY_IDENTIFIER_MAX_LENGTH = 128;
 
 /** The metadata entries an OpenAI target takes: string values that fit, in order, up to its limit. */
 function openAIMetadata(metadata: Record<string, unknown> | undefined): Record<string, string> | undefined {
@@ -528,8 +530,11 @@ export function renderCanonicalRequestToOpenAIChatBody(
   if (metadata) body.metadata = metadata;
   assignOpenAIShared(body, request);
   if (request.verbosity !== undefined) body.verbosity = request.verbosity;
-  if (request.logprobs) body.logprobs = true;
-  if (request.topLogprobs !== undefined) body.top_logprobs = request.topLogprobs;
+  // Chat takes top_logprobs only beside `logprobs: true`; a Responses top_logprobs without the logprobs include asks for nothing.
+  if (request.logprobs) {
+    body.logprobs = true;
+    if (request.topLogprobs !== undefined) body.top_logprobs = request.topLogprobs;
+  }
   if (request.user) body.user = request.user;
   // Routes the request to the cache that holds this conversation's prefix.
   // Anthropic clients have no such field, so their per-session `user_id`
@@ -622,7 +627,10 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
 /** The fields both OpenAI APIs name alike: moderation, the safety identifier and the service tier. */
 function assignOpenAIShared(body: Record<string, unknown>, request: CanonicalLlmRequest): void {
   if (request.moderation) body.moderation = request.moderation;
-  if (request.safetyIdentifier) body.safety_identifier = request.safetyIdentifier;
+  // A longer one (a Messages user_id may have 512 characters) is left out, as metadata that does not fit is.
+  if (request.safetyIdentifier && charLength(request.safetyIdentifier) <= OPENAI_SAFETY_IDENTIFIER_MAX_LENGTH) {
+    body.safety_identifier = request.safetyIdentifier;
+  }
   if (request.serviceTier) body.service_tier = request.serviceTier;
 }
 
@@ -827,7 +835,9 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (Array.isArray(body.stop_sequences)) request.stop = body.stop_sequences as string[];
-  const outputFormat = isPlainObject(body.output_config) ? body.output_config.format : undefined;
+  // `output_format` is the deprecated name of `output_config.format`, which wins when both are there.
+  const configFormat = isPlainObject(body.output_config) ? body.output_config.format : undefined;
+  const outputFormat = configFormat !== undefined && configFormat !== null ? configFormat : body.output_format;
   // Only a schema is a Messages format; the OpenAI protocols get it under the default name, with strict unset.
   const responseFormat = isPlainObject(outputFormat) && outputFormat.type === 'json_schema'
     ? canonicalResponseFormat('json_schema', { schema: outputFormat.schema })
@@ -2392,6 +2402,11 @@ function renderCanonicalToolsToOpenAIChat(tools: CanonicalFunctionTool[] | undef
   }));
 }
 
+/**
+ * A request's functions as Responses tools. A function that left `strict` unset is sent with `strict: false`: Chat
+ * Completions and Messages functions are non-strict unless they say so, while Responses makes a function strict
+ * when it leaves `strict` out (the function calling guide: "explicitly set `strict: false`" to opt out).
+ */
 function renderCanonicalToolsToOpenAIResponses(tools: CanonicalFunctionTool[] | undefined): unknown[] | undefined {
   if (!tools || tools.length === 0) return undefined;
   return tools.map((tool) => ({
@@ -2399,7 +2414,7 @@ function renderCanonicalToolsToOpenAIResponses(tools: CanonicalFunctionTool[] | 
     name: tool.name,
     ...(tool.description ? { description: tool.description } : {}),
     parameters: tool.parameters,
-    ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
+    strict: tool.strict ?? false,
   }));
 }
 
