@@ -7,7 +7,6 @@ export const NETWORK: NavItem = {label: 'Network', href: '/network/'};
 export const ECOSYSTEM: NavItem = {label: 'Ecosystem', href: '/ecosystem/'};
 export const LIVE_PRICES: NavItem = {label: 'Live prices', href: 'https://antseedstats.com/network'};
 export const DOCS: NavItem = {label: 'Docs', href: '/docs/'};
-export const GATEWAY: NavItem = {label: 'Set Up Gateway', href: '/docs/quickstart/'};
 
 /** The Providers menu: `description` in the bar's dropdown, `shortDescription` where the phone menu has less room. */
 export const PROVIDERS: readonly ProviderItem[] = [

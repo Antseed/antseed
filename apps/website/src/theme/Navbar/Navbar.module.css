@@ -44,7 +44,6 @@
 }
 /* a phone: the marketing pages' nav on the sections' content line (the rail's edge + 20); the homepage's sits in the hero's frame */
 @media (max-width: 760px) {
-  .actions .barGateway { display: none; }
   .frame .actions .themeSwitch { margin-right: 0; }   /* its margin parts it from the Gateway button, hidden here */
   .frame.page .nav { padding-inline: calc((100% - var(--site-rail)) / 2 + 20px); }
 }
