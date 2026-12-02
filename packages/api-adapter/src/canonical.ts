@@ -301,6 +301,8 @@ function assignToolsAndToolChoice(
 
 export type CanonicalOutputItem =
   | { type: 'text'; text: string; phase?: CanonicalResponseMessagePhase }
+  // The model declined to answer: OpenAI's `refusal` (a Chat message's field, a Responses content part).
+  | { type: 'refusal'; text: string }
   | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string; namespace?: string };
 
 export interface CanonicalLlmResponse {
@@ -914,13 +916,17 @@ export function normalizeOpenAIChatResponseBody(
     ? firstChoice.message as Record<string, unknown>
     : {};
 
-  const text = toStringContent(message.content);
+  // A seller that sends the content as parts sends one answer in pieces: they join as they are, as a
+  // Responses message's parts do, with no separator the model never wrote.
+  const text = Array.isArray(message.content) ? textFromResponsesContent(message.content) : toStringContent(message.content);
   const reasoning = chatReasoningText(message);
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   const output: CanonicalOutputItem[] = [];
   if (text.length > 0) {
     output.push({ type: 'text', text, phase: toolCalls.length > 0 ? 'commentary' : undefined });
   }
+  const refusal = (typeof message.refusal === 'string' ? message.refusal : '') + refusalFromResponsesContent(message.content);
+  if (refusal.length > 0) output.push({ type: 'refusal', text: refusal });
   for (const [index, rawToolCall] of toolCalls.entries()) {
     if (!rawToolCall || typeof rawToolCall !== 'object') continue;
     const toolCall = rawToolCall as Record<string, unknown>;
@@ -964,6 +970,8 @@ export function normalizeOpenAIResponsesResponseBody(
       const text = textFromResponsesContent(item.content);
       const phase = normalizeResponseMessagePhase(item.phase);
       if (text.length > 0) output.push({ type: 'text', text, ...(phase ? { phase } : {}) });
+      const refusal = refusalFromResponsesContent(item.content);
+      if (refusal.length > 0) output.push({ type: 'refusal', text: refusal });
       continue;
     }
     if (item.type === 'function_call') {
@@ -1038,6 +1046,10 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
     .filter((item): item is { type: 'text'; text: string } => item.type === 'text')
     .map((item) => item.text)
     .join('');
+  const refusal = response.output
+    .filter((item): item is Extract<CanonicalOutputItem, { type: 'refusal' }> => item.type === 'refusal')
+    .map((item) => item.text)
+    .join('');
   const toolCalls = response.output
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'function_call' }> => item.type === 'function_call')
     .map((item) => ({
@@ -1056,6 +1068,8 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
       message: {
         role: 'assistant',
         content: text.length > 0 ? text : null,
+        // Every Chat answer message has a refusal, null unless the model refused.
+        refusal: refusal.length > 0 ? refusal : null,
         ...(response.reasoning ? { reasoning_content: response.reasoning } : {}),
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
       },
@@ -1070,6 +1084,10 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
   const textItems = response.output
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'text' }> => item.type === 'text');
   const text = textItems.map((item) => item.text).join('');
+  const refusal = response.output
+    .filter((item): item is Extract<CanonicalOutputItem, { type: 'refusal' }> => item.type === 'refusal')
+    .map((item) => item.text)
+    .join('');
   const phase = textItems.find((item) => item.phase)?.phase;
   // A reply cut at its output limit, or by a content filter, is incomplete, as a Responses seller reports it.
   const terminal = responsesTerminalStatus(response.stopReason);
@@ -1080,13 +1098,16 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     output.push(openAIResponsesReasoningItem(response.id, response.reasoning, response.reasoningModel ?? response.model));
   }
 
-  if (text.length > 0) {
+  if (text.length > 0 || refusal.length > 0) {
     output.push({
       type: 'message',
       id: openAIResponsesMessageId(response.id),
       role: 'assistant',
-      status: openAIResponsesItemStatus(terminal, last?.type === 'text'),
-      content: [{ type: 'output_text', text, annotations: [] }],
+      status: openAIResponsesItemStatus(terminal, last?.type === 'text' || last?.type === 'refusal'),
+      content: [
+        ...(text.length > 0 ? [{ type: 'output_text', text, annotations: [] }] : []),
+        ...(refusal.length > 0 ? [{ type: 'refusal', refusal }] : []),
+      ],
       ...(phase ? { phase } : {}),
     });
   }
@@ -1126,7 +1147,8 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
     content.push({ type: 'thinking', thinking: response.reasoning, signature });
   }
   for (const item of response.output) {
-    if (item.type === 'text') {
+    // Messages has no refusal block: the refusal is the answer's text, and its stop reason says it refused.
+    if (item.type === 'text' || item.type === 'refusal') {
       content.push({ type: 'text', text: item.text });
       continue;
     }
@@ -1145,41 +1167,48 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
     model: response.model,
     content,
     // Never null in a whole Messages answer: one that ended without saying why stopped on its own, or to call its tools.
-    stop_reason: mapFinishReasonToAnthropicStopReason(response.stopReason, content.some((block) => block.type === 'tool_use')),
+    stop_reason: anthropicStopReasonFor(response, content.some((block) => block.type === 'tool_use')),
     stop_sequence: null,
     usage: anthropicUsage(response.usage),
   };
 }
 
-function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
+/** A Chat Completions usage object; the cache split is itemised when the answer read or wrote the cache. */
+export function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
+  const cacheWrites = usage.cacheWriteTokens ?? 0;
   return {
     prompt_tokens: usage.inputTokens,
     completion_tokens: usage.outputTokens,
     total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
+    ...(usage.cachedInputTokens > 0 || cacheWrites > 0
+      ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens, ...(cacheWrites > 0 ? { cache_write_tokens: cacheWrites } : {}) } }
       : {}),
     ...reasoningUsageFields(usage, 'openai-chat-completions'),
   };
 }
 
-function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
+/**
+ * A Responses usage object. Both of its breakdowns are always there, as a Response's usage has them: the cache
+ * reads and writes among the input, and the reasoning among the output, 0 when the seller reported none.
+ */
+export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
   return {
     input_tokens: usage.inputTokens,
+    input_tokens_details: { cached_tokens: usage.cachedInputTokens, cache_write_tokens: usage.cacheWriteTokens ?? 0 },
     output_tokens: usage.outputTokens,
+    output_tokens_details: { reasoning_tokens: usage.reasoningTokens ?? 0 },
     total_tokens: usage.inputTokens + usage.outputTokens,
-    ...(usage.cachedInputTokens > 0
-      ? { input_tokens_details: { cached_tokens: usage.cachedInputTokens } }
-      : {}),
-    ...reasoningUsageFields(usage, 'openai-responses'),
   };
 }
 
-function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
+/** A Messages usage object: its `input_tokens` are the input that neither read nor wrote the cache. */
+export function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
+  const cacheWrites = usage.cacheWriteTokens ?? 0;
   return {
-    input_tokens: usage.freshInputTokens,
+    input_tokens: Math.max(0, usage.freshInputTokens - cacheWrites),
     output_tokens: usage.outputTokens,
     ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
+    ...(cacheWrites > 0 ? { cache_creation_input_tokens: cacheWrites } : {}),
     ...reasoningUsageFields(usage, 'anthropic-messages'),
   };
 }
@@ -1523,8 +1552,23 @@ function textFromResponsesContent(value: unknown): string {
   if (!Array.isArray(value)) return '';
   return value
     .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
-    .map((part) => typeof part.text === 'string' ? part.text : '')
+    .map((part) => part.type !== 'refusal' && typeof part.text === 'string' ? part.text : '')
     .join('');
+}
+
+/** The refusal of one Responses output message: its `refusal` parts, joined as its text parts are. */
+function refusalFromResponsesContent(value: unknown): string {
+  if (!Array.isArray(value)) return '';
+  return value
+    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
+    .map((part) => part.type === 'refusal' && typeof part.refusal === 'string' ? part.refusal : '')
+    .join('');
+}
+
+/** A Messages answer's `stop_reason` when the model refused: a refusal that ended its turn is a `refusal`. */
+function anthropicStopReasonFor(response: CanonicalLlmResponse, hasToolCalls: boolean): string {
+  const stopReason = mapFinishReasonToAnthropicStopReason(response.stopReason, hasToolCalls);
+  return stopReason === 'end_turn' && response.output.some((item) => item.type === 'refusal') ? 'refusal' : stopReason;
 }
 
 /** True when any block in this value carries a `cache_control` marker. */

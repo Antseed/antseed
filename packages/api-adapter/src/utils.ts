@@ -158,6 +158,8 @@ export interface TokenUsage {
 export interface ReportedUsage extends TokenUsage {
   /** Reasoning tokens, a part of `outputTokens`. A reported 0 is kept; absent when the reply itemises none. */
   reasoningTokens?: number;
+  /** Input tokens written to the prompt cache, a part of `freshInputTokens`; absent when the reply reports none. */
+  cacheWriteTokens?: number;
 }
 
 /** Where each API itemises reasoning inside its usage object: `[details, count]`. */
@@ -186,11 +188,27 @@ export type ReasoningUsageProtocol = keyof typeof REASONING_TOKEN_FIELDS;
  */
 export function extractReportedUsage(parsed: Record<string, unknown>, protocol: ReasoningUsageProtocol): ReportedUsage {
   const [detailsField, countField] = REASONING_TOKEN_FIELDS[protocol];
-  const details = usageObjectOf(parsed)[detailsField];
+  const usageObject = usageObjectOf(parsed);
+  const details = usageObject[detailsField];
   const count = details && typeof details === 'object' ? (details as Record<string, unknown>)[countField] : undefined;
-  return typeof count === 'number' && Number.isFinite(count) && count >= 0
-    ? { ...extractUsage(parsed), reasoningTokens: Math.floor(count) }
-    : extractUsage(parsed);
+  const cacheWrites = cacheWriteTokensOf(usageObject, protocol);
+  return {
+    ...extractUsage(parsed),
+    ...(typeof count === 'number' && Number.isFinite(count) && count >= 0 ? { reasoningTokens: Math.floor(count) } : {}),
+    ...(cacheWrites !== undefined ? { cacheWriteTokens: cacheWrites } : {}),
+  };
+}
+
+/**
+ * The input tokens a reply wrote to the prompt cache, where `protocol` reports them: Messages'
+ * `cache_creation_input_tokens`, the OpenAI APIs' `cache_write_tokens` in their input details.
+ */
+function cacheWriteTokensOf(usage: Record<string, unknown>, protocol: ReasoningUsageProtocol): number | undefined {
+  const holder = protocol === 'anthropic-messages' ? usage
+    : usage[protocol === 'openai-responses' ? 'input_tokens_details' : 'prompt_tokens_details'];
+  if (!holder || typeof holder !== 'object') return undefined;
+  const value = (holder as Record<string, unknown>)[protocol === 'anthropic-messages' ? 'cache_creation_input_tokens' : 'cache_write_tokens'];
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
 }
 
 /** The reasoning token count as `protocol` itemises it in a usage object; nothing when the reply reported none. */
@@ -1006,6 +1024,8 @@ export interface ChatStreamCallbacks {
   onChoice?(): void;
   onText(delta: string): void;
   onReasoning?(delta: string): void;
+  /** The model declined to answer: a delta's `refusal`. */
+  onRefusal?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
   /** The stream ended after saying so, with a `finish_reason` or `[DONE]`. */
@@ -1118,11 +1138,13 @@ export function createChatStreamParser(
         }
 
         const textDelta = typeof delta?.content === 'string' ? delta.content : '';
+        const refusalDelta = typeof delta?.refusal === 'string' ? delta.refusal : '';
         const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
-        if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
+        if (textDelta.length > 0 || refusalDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
           callbacks.onText(textDelta);
         }
+        if (refusalDelta.length > 0) callbacks.onRefusal?.(refusalDelta);
 
         for (const tcRaw of deltaToolCalls) {
           if (!tcRaw || typeof tcRaw !== 'object') continue;

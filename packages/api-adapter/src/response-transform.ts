@@ -306,6 +306,7 @@ function buildOpenAIChatStream(body: Record<string, unknown>): Uint8Array {
     pushChunk({ reasoning_content: message.reasoning_content });
   }
   if (typeof message.content === 'string' && message.content.length > 0) pushChunk({ content: message.content });
+  if (typeof message.refusal === 'string' && message.refusal.length > 0) pushChunk({ refusal: message.refusal });
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   for (const [index, call] of toolCalls.entries()) pushChunk({ tool_calls: [{ index, ...asRecord(call) }] });
 
@@ -340,6 +341,15 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
         item: { ...outputItem, status: 'in_progress', content: [] },
       });
       for (const [contentIndex, part] of content.entries()) {
+        if (part.type === 'refusal') {
+          const refusal = typeof part.refusal === 'string' ? part.refusal : '';
+          const at = { output_index: outputIndex, item_id: outputItem.id, content_index: contentIndex };
+          pushEvent('response.content_part.added', { ...at, part: { type: 'refusal', refusal: '' } });
+          pushEvent('response.refusal.delta', { ...at, delta: refusal });
+          pushEvent('response.refusal.done', { ...at, refusal });
+          pushEvent('response.content_part.done', { ...at, part });
+          continue;
+        }
         pushEvent('response.content_part.added', {
           output_index: outputIndex,
           item_id: outputItem.id,
@@ -443,10 +453,20 @@ function normalizeOpenAIError(parsed: Record<string, unknown>): Record<string, u
   };
 }
 
+/**
+ * The seller's headers for a body this adapter wrote: without the ones that described the seller's body (its
+ * type, length and encoding, in any letter case), so none contradicts the new body, with `replacements` set.
+ */
+function rewrittenBodyHeaders(headers: Record<string, string>, replacements: Record<string, string>): Record<string, string> {
+  const stale = new Set(['content-length', 'content-encoding', ...Object.keys(replacements)]);
+  const kept = Object.fromEntries(Object.entries(headers).filter(([name]) => !stale.has(name.toLowerCase())));
+  return { ...kept, ...replacements };
+}
+
 function jsonHeaders(headers: Record<string, string>): Record<string, string> {
-  return { ...headers, 'content-type': 'application/json' };
+  return rewrittenBodyHeaders(headers, { 'content-type': 'application/json' });
 }
 
 function streamHeaders(headers: Record<string, string>): Record<string, string> {
-  return { ...headers, 'content-type': 'text/event-stream', 'cache-control': 'no-cache' };
+  return rewrittenBodyHeaders(headers, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
 }
