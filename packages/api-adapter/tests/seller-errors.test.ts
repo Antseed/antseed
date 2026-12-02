@@ -86,3 +86,31 @@ describe('a seller error on a translated request', () => {
     }
   });
 });
+
+describe('an error a seller sent with a 2xx status', () => {
+  it('gives a Responses seller\'s OpenAI error body its status and message, as a Chat seller\'s gets', () => {
+    for (const to of ['anthropic-messages', 'openai-chat-completions'] as const) {
+      const limited = translate('openai-responses', to, 200, { error: { type: 'requests', code: 'rate_limit_exceeded', message: 'Rate limit reached' } });
+      expect(limited.statusCode, to).toBe(429);
+      expect(JSON.stringify(json(limited)), to).toContain('Rate limit reached');
+      const tooLong = translate('openai-responses', to, 200, { error: { type: 'invalid_request_error', code: 'context_length_exceeded', message: 'Too long' } });
+      expect(tooLong.statusCode, to).toBe(400);
+      expect(JSON.stringify(json(tooLong)), to).toContain('Too long');
+    }
+  });
+
+  it('gives a Messages seller\'s streamed error event the status the Messages API gives its type', () => {
+    const statuses: Record<string, number> = { overloaded_error: 529, rate_limit_error: 429, invalid_request_error: 400 };
+    for (const [type, status] of Object.entries(statuses)) {
+      const sse = [
+        `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 0 } } })}\n\n`,
+        `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type, message: `Seller ${type}` } })}\n\n`,
+      ].join('');
+      for (const to of ['openai-chat-completions', 'openai-responses'] as const) {
+        const result = translate('anthropic-messages', to, 200, sse, { contentType: 'text/event-stream' });
+        expect(result.statusCode, `${type} to ${to}`).toBe(status);
+        expect(json(result).error.message, `${type} to ${to}`).toBe(`Seller ${type}`);
+      }
+    }
+  });
+});

@@ -1,5 +1,5 @@
 import type { ServiceApiProtocol } from './types.js';
-import { answerFailure, isSseFailure, MALFORMED_STREAM_EVENT_MESSAGE, parseJsonSafe, parseSseBuffer, STREAM_CUT_OFF_MESSAGE, type AnswerFailure } from './utils.js';
+import { answerFailure, isSseFailure, messagesErrorFailure, MALFORMED_STREAM_EVENT_MESSAGE, parseJsonSafe, parseSseBuffer, STREAM_CUT_OFF_MESSAGE, type AnswerFailure } from './utils.js';
 
 /**
  * A seller's whole event stream read as the JSON answer it stands for: `answer` when the stream reached its
@@ -16,7 +16,7 @@ import { answerFailure, isSseFailure, MALFORMED_STREAM_EVENT_MESSAGE, parseJsonS
  * - What was streamed as deltas is kept: a Responses terminal record that lists no items gets the items the
  *   stream built.
  */
-export type SseAnswer = { answer: Record<string, unknown> } | { failure: AnswerFailure };
+export type SseAnswer = { answer: Record<string, unknown> } | { failure: AnswerFailure & { statusCode?: number } };
 
 
 export function answerFromSse(protocol: ServiceApiProtocol, text: string): SseAnswer | null {
@@ -34,7 +34,8 @@ export function answerFromSse(protocol: ServiceApiProtocol, text: string): SseAn
       continue;
     }
     const parsed = parseJsonSafe(event.data);
-    if (isSseFailure(event, parsed)) return { failure: answerFailure(parsed) };
+    // A Messages error event has the status its type has in a JSON answer.
+    if (isSseFailure(event, parsed)) return { failure: protocol === 'anthropic-messages' ? messagesErrorFailure(parsed) : answerFailure(parsed) };
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { failure: { message: MALFORMED_STREAM_EVENT_MESSAGE, code: null } };
     const outcome = reader.read(parsed as Record<string, unknown>, event.event);
     if (outcome) return outcome;

@@ -12,7 +12,7 @@ import {
   type ResponsesEcho,
 } from './canonical.js';
 import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
-import { answerFailure, CHAT_FAILED_FINISH_MESSAGE, CHAT_FAILED_FINISH_REASON, encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesEndTurn, responsesFailure, toolArgumentsWhole, type AnswerFailure } from './utils.js';
+import { answerFailure, messagesErrorFailure, CHAT_FAILED_FINISH_MESSAGE, CHAT_FAILED_FINISH_REASON, encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesEndTurn, responsesFailure, toolArgumentsWhole, type AnswerFailure } from './utils.js';
 import { answerFromSse } from './sse-answer.js';
 
 export interface ServiceApiResponseTransformOptions {
@@ -230,37 +230,26 @@ function chatAnswerFailure(body: Record<string, unknown>): AnswerFailure | null 
   return reported ?? { message: CHAT_FAILED_FINISH_MESSAGE, code: null };
 }
 
-/** The status the Messages API gives each error type, for an error body a seller sent with a 2xx. */
-const ANTHROPIC_ERROR_STATUSES: Readonly<Record<string, number>> = {
-  invalid_request_error: 400,
-  authentication_error: 401,
-  billing_error: 402,
-  permission_error: 403,
-  not_found_error: 404,
-  request_too_large: 413,
-  rate_limit_error: 429,
-  api_error: 500,
-  timeout_error: 504,
-  overloaded_error: 529,
-};
-
 /** Why a Messages body is no answer: an error body (`type: 'error'`), or no `content` list. Null for an answer. */
 function messagesAnswerFailure(body: Record<string, unknown>): (AnswerFailure & { statusCode?: number }) | null {
   if (body.type === 'error') {
-    const failure = answerFailure(body);
-    const error = body.error && typeof body.error === 'object' ? body.error as Record<string, unknown> : {};
-    const status = typeof error.type === 'string' ? ANTHROPIC_ERROR_STATUSES[error.type] : undefined;
-    return { ...failure, ...(status !== undefined ? { statusCode: status } : {}) };
+    return messagesErrorFailure(body);
   }
   return Array.isArray(body.content) ? null : { message: NOT_AN_ANSWER_MESSAGE, code: null };
 }
 
-/** Why a Responses body is no finished answer: a job still queued or running, or a body with no `output` list. */
+/**
+ * Why a Responses body is no finished answer: a job still queued or running, or a body with no `output` list. An
+ * OpenAI error object sent with a 2xx is that error, with its code's status, as a Chat seller's is.
+ */
 function responsesNonAnswer(body: Record<string, unknown>): AnswerFailure | null {
   if (body.status === 'queued' || body.status === 'in_progress') {
     return { message: `The upstream answered with a response that is still ${body.status as string}`, code: null };
   }
-  return Array.isArray(body.output) ? null : { message: NOT_AN_ANSWER_MESSAGE, code: null };
+  if (Array.isArray(body.output)) return null;
+  return body.error && typeof body.error === 'object' && !Array.isArray(body.error)
+    ? answerFailure(body)
+    : { message: NOT_AN_ANSWER_MESSAGE, code: null };
 }
 
 /** The answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `finishReasonWithCutToolCall`). */

@@ -1019,6 +1019,33 @@ export function answerFailure(failure: unknown): AnswerFailure {
   };
 }
 
+/** The status the Messages API gives each error type (its errors reference). */
+const ANTHROPIC_ERROR_STATUSES: Readonly<Record<string, number>> = {
+  invalid_request_error: 400,
+  authentication_error: 401,
+  billing_error: 402,
+  permission_error: 403,
+  not_found_error: 404,
+  request_too_large: 413,
+  rate_limit_error: 429,
+  api_error: 500,
+  timeout_error: 504,
+  overloaded_error: 529,
+};
+
+/**
+ * A Messages error (`{ type: 'error', error: { type, message } }`), as a JSON body sent with a 2xx or a stream's
+ * `error` event, with the status the Messages API gives its type: a streamed `overloaded_error` "would normally
+ * correspond to an HTTP 529 in a non-streaming context" (the streaming guide).
+ */
+export function messagesErrorFailure(body: unknown): AnswerFailure & { statusCode?: number } {
+  const failure = answerFailure(body);
+  const record = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
+  const error = record.error && typeof record.error === 'object' ? record.error as Record<string, unknown> : {};
+  const status = typeof error.type === 'string' && Object.hasOwn(ANTHROPIC_ERROR_STATUSES, error.type) ? ANTHROPIC_ERROR_STATUSES[error.type] : undefined;
+  return { ...failure, ...(status !== undefined ? { statusCode: status } : {}) };
+}
+
 /**
  * Why a Responses answer did not finish, or null when it did: its `status` is `failed` (its `error` says why)
  * or `cancelled`. Read from a JSON answer and from a stream's `response.failed` alike.
