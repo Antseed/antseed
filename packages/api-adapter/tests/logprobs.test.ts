@@ -106,3 +106,64 @@ describe('the log probabilities a client asked for', () => {
     expect(responsesOutputLogprobs(responsesEvents.find((e) => e.type === 'response.completed')!.response)).toEqual(LOGPROBS);
   });
 });
+
+describe('log probabilities of a Chat stream that leaks think markup, toward a Responses client', () => {
+  const token = (text: string) => ({ token: text, logprob: -0.5, bytes: [...encoder.encode(text)], top_logprobs: [] });
+  const frames = (tokens: string[]) => [
+    chatFrame({ delta: { role: 'assistant', content: '' } }),
+    ...tokens.map((text) => chatFrame({ delta: { content: text }, logprobs: { content: [token(text)], refusal: null } })),
+    chatFrame({ delta: {}, finish_reason: 'stop' }),
+    'data: [DONE]\n\n',
+  ];
+  // Frame by frame, or all in one chunk, as a seller's bytes may arrive.
+  const translateStream = (sse: string[], whole: boolean) => {
+    const adapter = createStreamingAdapter({ from: CHAT, to: RESPONSES, fallbackModel: 'example-model', includeReasoning: true })!;
+    let out = '';
+    for (const frame of whole ? [sse.join('')] : sse) for (const piece of adapter.adaptChunk({ requestId: 'r', data: encoder.encode(frame), done: false })) out += decoder.decode(piece.data);
+    for (const piece of adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true })) out += decoder.decode(piece.data);
+    return sseEvents(out);
+  };
+  const tokensOf = (logprobs: Array<{ token: string }>) => logprobs.map((entry) => entry.token);
+
+  for (const [name, tokens] of [
+    ['a leading think block', ['<think>', 'plan', '</think>', '\n\n', 'Answer']],
+    ['a lone leading closing tag', ['</think>', '\n\n', 'Answer']],
+  ] as const) {
+    for (const whole of [false, true]) it(`gives the answer text only its own tokens after ${name}${whole ? ', all in one chunk' : ''}`, () => {
+      const events = translateStream(frames([...tokens]), whole);
+      const deltas = events.filter((e) => e.data.type === 'response.output_text.delta');
+      expect(deltas.map((e) => e.data.delta).join('')).toBe('Answer');
+      expect(deltas.flatMap((e) => tokensOf(e.data.logprobs))).toEqual(['Answer']);
+      const done = events.find((e) => e.data.type === 'response.output_text.done')!;
+      expect(tokensOf(done.data.logprobs)).toEqual(['Answer']);
+      const completed = events.find((e) => e.data.type === 'response.completed')!;
+      const part = completed.data.response.output.find((item: Record<string, any>) => item.type === 'message').content[0];
+      expect(tokensOf(part.logprobs)).toEqual(['Answer']);
+    });
+  }
+
+  for (const whole of [false, true]) {
+    it(`keeps the tokens of text held while it could have been a tag${whole ? ', all in one chunk' : ''}`, () => {
+      const events = translateStream(frames(['<', 'b>', ' bold']), whole);
+      const deltas = events.filter((e) => e.data.type === 'response.output_text.delta');
+      expect(deltas.map((e) => e.data.delta).join('')).toBe('<b> bold');
+      expect(deltas.flatMap((e) => tokensOf(e.data.logprobs))).toEqual(['<', 'b>', ' bold']);
+    });
+  }
+});
+
+describe('log probabilities of a whole Chat answer that leaks think markup, toward a Responses client', () => {
+  it('gives the answer text its own tokens only', () => {
+    const token = (text: string) => ({ token: text, logprob: -0.5, bytes: [...encoder.encode(text)], top_logprobs: [] });
+    const body = {
+      id: 'chatcmpl-1', object: 'chat.completion', created: 1, model: 'example-model',
+      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: '<think>plan</think>\n\nAnswer' }, logprobs: { content: ['<think>', 'plan', '</think>', '\n\n', 'Answer'].map(token), refusal: null } }],
+      usage: { prompt_tokens: 1, completion_tokens: 5, total_tokens: 6 },
+    };
+    const out = transformResponse({ requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(body)) }, { from: CHAT, to: RESPONSES, includeReasoning: true });
+    const json = JSON.parse(decoder.decode(out.body)) as Record<string, any>;
+    const part = json.output.find((item: Record<string, any>) => item.type === 'message').content[0];
+    expect(part.text).toBe('Answer');
+    expect(part.logprobs.map((entry: { token: string }) => entry.token)).toEqual(['Answer']);
+  });
+});

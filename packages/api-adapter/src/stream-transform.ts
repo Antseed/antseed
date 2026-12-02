@@ -1,6 +1,6 @@
 import { anthropicUsage, namespacedToolFor, openAIChatUsage, openAIResponsesUsage, reasoningTextOfItem, responsesEchoFields, type NamespacedToolNames } from './canonical.js';
 import { createJsonObjectPrefixReader } from './json-prefix.js';
-import { createLeadingThinkMarkupFilter, type LeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
+import { createLeadingThinkMarkupFilter, createThinkMarkupTokens, type LeadingThinkMarkupFilter, type ThinkMarkupPiece, type ThinkMarkupTokens } from './think-markup.js';
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
   adapterThinkingSignature,
@@ -165,7 +165,9 @@ export function createStreamingAdapter(
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
   // Only a Chat Completions server leaks think markup into the answer; other sellers' text is the answer.
-  const thinkMarkup = options.from === 'openai-chat-completions' ? createLeadingThinkMarkupFilter() : null;
+  const thinkMarkup = options.from === 'openai-chat-completions'
+    ? { filter: createLeadingThinkMarkupFilter(), tokens: createThinkMarkupTokens<TokenLogprob>() }
+    : null;
 
   // A stream ends exactly once, and says how. Normalizers report what the source said: the first ending
   // stands, nothing after it reaches the client, and a source that stopped without one was cut off.
@@ -184,7 +186,7 @@ export function createStreamingAdapter(
         fed.push(event);
         ended = event.type === 'response_done' || event.type === 'response_error';
       }
-      const events = withoutUnparseableToolCalls(withCutToolCall(thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed, options.maxOutputTokens));
+      const events = withoutUnparseableToolCalls(withCutToolCall(thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup.filter, thinkMarkup.tokens) : fed, options.maxOutputTokens));
       return renderer.render(events, chunk);
     },
     // Only a protocol that defines a keep-alive event offers one, so a caller starts no timer for nothing.
@@ -225,23 +227,26 @@ function withoutUnparseableToolCalls(events: CanonicalStreamEvent[]): CanonicalS
  * text becomes reasoning. Text held back while its start could still be a tag is released before a tool call
  * or the end (finished or failed), whichever comes first, so it keeps its place in the answer.
  */
-function withoutLeadingThinkMarkup(events: CanonicalStreamEvent[], filter: LeadingThinkMarkupFilter): CanonicalStreamEvent[] {
+function withoutLeadingThinkMarkup(
+  events: CanonicalStreamEvent[],
+  filter: LeadingThinkMarkupFilter,
+  tokens: ThinkMarkupTokens<TokenLogprob>,
+): CanonicalStreamEvent[] {
   const out: CanonicalStreamEvent[] = [];
-  // The log probabilities of text the filter holds go with the next text it lets out.
-  let logprobs: TokenLogprob[] = [];
   const pushPieces = (pieces: ThinkMarkupPiece[]): void => {
     for (const piece of pieces) {
       if (piece.kind !== 'text') {
         out.push({ type: 'reasoning_delta', delta: piece.text });
         continue;
       }
+      // Only the text's own tokens go with it: never those of markup or reasoning before it (see ThinkMarkupTokens).
+      const logprobs = tokens.take(piece.text.length);
       out.push({ type: 'text_delta', delta: piece.text, ...(logprobs.length > 0 ? { logprobs } : {}) });
-      logprobs = [];
     }
   };
   for (const event of events) {
     if (event.type === 'text_delta') {
-      if (event.logprobs) logprobs = [...logprobs, ...event.logprobs];
+      tokens.push(event.delta, event.logprobs);
       pushPieces(filter.push(event.delta));
       continue;
     }

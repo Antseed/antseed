@@ -11,7 +11,7 @@ import {
   type NamespacedToolNames,
   type ResponsesEcho,
 } from './canonical.js';
-import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
+import { createLeadingThinkMarkupFilter, createThinkMarkupTokens, type ThinkMarkupPiece } from './think-markup.js';
 import { answerFailure, failedAnswerStatus, messagesErrorFailure, plainJsonNumbers, CHAT_FAILED_FINISH_MESSAGE, CHAT_FAILED_FINISH_REASON, encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesEndTurn, responsesFailure, toolArgumentsWhole, type AnswerFailure } from './utils.js';
 import { answerFromSse } from './sse-answer.js';
 
@@ -136,17 +136,22 @@ function withoutLeadingThinkMarkup(response: CanonicalLlmResponse, requestedMode
   if (!response.output.some((item) => item.type === 'text')) return response;
   // The whole answer is here, so nothing waits on a long block: it is decided at the end, whatever its length.
   const filter = createLeadingThinkMarkupFilter({ maxHeldBlockChars: Infinity });
+  // The text keeps the log probabilities of its own tokens, never those of the markup or reasoning before it.
+  const tokens = createThinkMarkupTokens<NonNullable<TextItem['logprobs']>[number]>();
   const output: OutputItem[] = [];
   let thoughts = '';
   let phase: TextItem['phase'];
   const place = (pieces: ThinkMarkupPiece[]): void => {
-    const text = pieces.filter((piece) => piece.kind === 'text').map((piece) => piece.text).join('');
+    const texts = pieces.filter((piece) => piece.kind === 'text');
+    const text = texts.map((piece) => piece.text).join('');
+    const logprobs = texts.flatMap((piece) => tokens.take(piece.text.length));
     thoughts += pieces.filter((piece) => piece.kind === 'reasoning').map((piece) => piece.text).join('');
-    if (text.length > 0) output.push({ type: 'text', text, ...(phase ? { phase } : {}) });
+    if (text.length > 0) output.push({ type: 'text', text, ...(phase ? { phase } : {}), ...(logprobs.length > 0 ? { logprobs } : {}) });
   };
   for (const item of response.output) {
     if (item.type === 'text') {
       phase = item.phase;
+      tokens.push(item.text, item.logprobs);
       place(filter.push(item.text));
       continue;
     }

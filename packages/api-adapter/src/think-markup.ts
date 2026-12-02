@@ -191,3 +191,44 @@ export function createLeadingThinkMarkupFilter(options: LeadingThinkMarkupFilter
     },
   };
 }
+
+/**
+ * The tokens of the text a LeadingThinkMarkupFilter lets out, for log probabilities a seller gives per token
+ * (`logprobs.content`, "The log probabilities of the tokens in the delta"). The filter takes only markup and
+ * reasoning off the start of the text, so each text piece it lets out is the end of the text pushed so far (a
+ * block it gives back whole as text included): its tokens are the ones that end within it. Tokens of the markup
+ * and the reasoning before it go with no text.
+ */
+export interface ThinkMarkupTokens<T> {
+  /** Records a delta's tokens, before the delta is pushed to the filter. */
+  push(delta: string, tokens: T[] | undefined): void;
+  /** The tokens of a text piece of `length` characters the filter let out now. */
+  take(length: number): T[];
+}
+
+export function createThinkMarkupTokens<T extends { token: string }>(): ThinkMarkupTokens<T> {
+  let pushed = 0;
+  let pending: Array<{ start: number; end: number; token: T }> = [];
+  return {
+    push(delta, tokens) {
+      const start = pushed;
+      pushed += delta.length;
+      if (!tokens || tokens.length === 0) return;
+      // Each token covers its own text when the tokens spell the delta; otherwise (bytes of a split character)
+      // every token covers the whole delta.
+      const spelled = tokens.map((entry) => entry.token).join('') === delta;
+      let at = start;
+      for (const token of tokens) {
+        const end = spelled ? at + token.token.length : pushed;
+        pending.push({ start: spelled ? at : start, end, token });
+        at = end;
+      }
+    },
+    take(length) {
+      const from = pushed - length;
+      const taken = pending.filter((entry) => entry.end > from || entry.start >= from).map((entry) => entry.token);
+      pending = [];
+      return taken;
+    },
+  };
+}
