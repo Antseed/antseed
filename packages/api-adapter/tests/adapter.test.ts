@@ -2544,52 +2544,50 @@ describe('cut and filtered replies', () => {
     { stopReason: 'refusal', chat: 'content_filter', responses: 'content_filter' },
   ];
 
-  it('ends a buffered anthropic reply cut at a token limit or stopped by a refusal as the client API names it', () => {
-    for (const { stopReason, chat, responses } of anthropicCases) {
-      const cut = makeAnthropicResponse({
-        body: new TextEncoder().encode(JSON.stringify({
-          id: 'msg_cut',
-          type: 'message',
-          role: 'assistant',
-          model: 'claude-sonnet',
-          content: [{ type: 'text', text: 'Partial' }],
-          stop_reason: stopReason,
-          stop_sequence: null,
-          usage: { input_tokens: 5, output_tokens: 4096 },
-        })),
-      });
-      const chatBody = JSON.parse(new TextDecoder().decode(adaptResponseForTest('anthropic-messages', 'openai-chat-completions', cut, { streamRequested: false }).body));
-      expect(chatBody.choices[0].finish_reason).toBe(chat);
-      const responsesBody = JSON.parse(new TextDecoder().decode(adaptResponseForTest('anthropic-messages', 'openai-responses', cut, { streamRequested: false }).body));
-      expect([responsesBody.status, responsesBody.incomplete_details]).toEqual(['incomplete', { reason: responses }]);
-      expect(responsesBody.output.find((item: { type: string }) => item.type === 'message').status).toBe('incomplete');
-    }
+  it.each(anthropicCases)('ends a buffered anthropic reply that stopped with $stopReason as the client API names it', ({ stopReason, chat, responses }) => {
+    const cut = makeAnthropicResponse({
+      body: new TextEncoder().encode(JSON.stringify({
+        id: 'msg_cut',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-sonnet',
+        content: [{ type: 'text', text: 'Partial' }],
+        stop_reason: stopReason,
+        stop_sequence: null,
+        usage: { input_tokens: 5, output_tokens: 4096 },
+      })),
+    });
+    const chatBody = JSON.parse(new TextDecoder().decode(adaptResponseForTest('anthropic-messages', 'openai-chat-completions', cut, { streamRequested: false }).body));
+    expect(chatBody.choices[0].finish_reason).toBe(chat);
+    const responsesBody = JSON.parse(new TextDecoder().decode(adaptResponseForTest('anthropic-messages', 'openai-responses', cut, { streamRequested: false }).body));
+    expect([responsesBody.status, responsesBody.incomplete_details]).toEqual(['incomplete', { reason: responses }]);
+    expect(responsesBody.output.find((item: { type: string }) => item.type === 'message').status).toBe('incomplete');
+  });
 
+  it('ends a buffered anthropic reply that finished as a completed responses reply', () => {
     const whole = JSON.parse(new TextDecoder().decode(adaptResponseForTest('anthropic-messages', 'openai-responses', makeAnthropicResponse(), { streamRequested: false }).body));
     expect([whole.status, whole.incomplete_details]).toEqual(['completed', null]);
   });
 
-  it('ends a streamed anthropic reply cut at a token limit or stopped by a refusal as the client API names it', () => {
-    for (const { stopReason, chat, responses } of anthropicCases) {
-      const frames = 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_cut","model":"claude","usage":{"input_tokens":5,"output_tokens":0}}}\n\n'
-        + 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
-        + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial"}}\n\n'
-        + `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"${stopReason}"},"usage":{"output_tokens":4096}}\n\n`
-        + 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
-      const sse = (to: ServiceApiProtocol) => {
-        const adapter = createStreamAdapterForTest('anthropic-messages', to, '');
-        const chunks = adapter.adaptChunk({ requestId: 'req-cut', data: new TextEncoder().encode(frames), done: true });
-        return parseSseEvents(chunks.map((chunk) => new TextDecoder().decode(chunk.data)).join('')).filter((event) => event.data.startsWith('{'));
-      };
-      const finishReasons = sse('openai-chat-completions')
-        .flatMap((event) => (JSON.parse(event.data).choices ?? []).map((choice: { finish_reason?: string | null }) => choice.finish_reason))
-        .filter(Boolean);
-      expect(finishReasons).toEqual([chat]);
-      const events = sse('openai-responses');
-      expect(events.some((event) => event.event === 'response.completed')).toBe(false);
-      const response = JSON.parse(events.find((event) => event.event === 'response.incomplete')!.data).response;
-      expect([response.status, response.incomplete_details]).toEqual(['incomplete', { reason: responses }]);
-    }
+  it.each(anthropicCases)('ends a streamed anthropic reply that stopped with $stopReason as the client API names it', ({ stopReason, chat, responses }) => {
+    const frames = 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_cut","model":"claude","usage":{"input_tokens":5,"output_tokens":0}}}\n\n'
+      + 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+      + 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial"}}\n\n'
+      + `event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"${stopReason}"},"usage":{"output_tokens":4096}}\n\n`
+      + 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+    const sse = (to: ServiceApiProtocol) => {
+      const adapter = createStreamAdapterForTest('anthropic-messages', to, '');
+      const chunks = adapter.adaptChunk({ requestId: 'req-cut', data: new TextEncoder().encode(frames), done: true });
+      return parseSseEvents(chunks.map((chunk) => new TextDecoder().decode(chunk.data)).join('')).filter((event) => event.data.startsWith('{'));
+    };
+    const finishReasons = sse('openai-chat-completions')
+      .flatMap((event) => (JSON.parse(event.data).choices ?? []).map((choice: { finish_reason?: string | null }) => choice.finish_reason))
+      .filter(Boolean);
+    expect(finishReasons).toEqual([chat]);
+    const events = sse('openai-responses');
+    expect(events.some((event) => event.event === 'response.completed')).toBe(false);
+    const response = JSON.parse(events.find((event) => event.event === 'response.incomplete')!.data).response;
+    expect([response.status, response.incomplete_details]).toEqual(['incomplete', { reason: responses }]);
   });
 });
 

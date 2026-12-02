@@ -521,7 +521,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             id: responseId,
             model: responseModel,
             // The event says the reply is incomplete, whether its record repeats the status or not.
-            finishReason: responsesFinishReason(type === 'response.incomplete' ? { ...response, status: 'incomplete' } : response, toolCalls.size > 0),
+            finishReason: responsesFinishReason(response, toolCalls.size > 0, type === 'response.incomplete' ? 'incomplete' : response.status),
             usage,
             toolCalls: sortedToolCalls(toolCalls),
           });

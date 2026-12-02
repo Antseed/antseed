@@ -739,9 +739,12 @@ function toolArgumentsWhole(args: unknown): boolean {
   }
 }
 
-/** The canonical finish reason of a Responses reply (a body, or a stream's terminal `response`). */
-export function responsesFinishReason(response: Record<string, unknown>, hasToolCalls: boolean): string {
-  if (response.status === 'incomplete') {
+/**
+ * The canonical finish reason of a Responses reply (a body, or a stream's terminal `response`). `status` is the
+ * reply's own unless the stream's terminal event says it (`response.incomplete`), whether the record repeats it or not.
+ */
+export function responsesFinishReason(response: Record<string, unknown>, hasToolCalls: boolean, status: unknown = response.status): string {
+  if (status === 'incomplete') {
     const details = response.incomplete_details && typeof response.incomplete_details === 'object'
       ? response.incomplete_details as Record<string, unknown>
       : {};
