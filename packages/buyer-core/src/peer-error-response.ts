@@ -252,6 +252,24 @@ function sellerRequestId(body: Record<string, unknown> | null): string | null {
   return typeof requestId === 'string' && requestId.length > 0 ? requestId : null;
 }
 
+/** The Messages API's error types (`ErrorObject` in @anthropic-ai/sdk; the API errors page), by HTTP status. */
+const MESSAGES_ERROR_TYPES = new Set([
+  'invalid_request_error', 'authentication_error', 'billing_error', 'permission_error', 'not_found_error',
+  'conflict_error', 'request_too_large', 'rate_limit_error', 'api_error', 'timeout_error', 'overloaded_error',
+]);
+const MESSAGES_ERROR_TYPE_BY_STATUS: Record<number, string> = {
+  400: 'invalid_request_error', 401: 'authentication_error', 402: 'billing_error', 403: 'permission_error',
+  404: 'not_found_error', 409: 'conflict_error', 413: 'request_too_large', 429: 'rate_limit_error',
+  504: 'timeout_error', 529: 'overloaded_error',
+};
+
+/** The Messages `error.type` of an error of `statusCode` its seller typed `type`: that type when Messages defines it. */
+function messagesErrorType(statusCode: number, type: string): string {
+  if (MESSAGES_ERROR_TYPES.has(type)) return type;
+  // "The API might also use this error type for other 4XX status codes not listed".
+  return MESSAGES_ERROR_TYPE_BY_STATUS[statusCode] ?? (statusCode < 500 ? 'invalid_request_error' : 'api_error');
+}
+
 /**
  * Converts seller failures into a protocol-native peer error while preserving
  * trusted buyer faults, payment control messages, and actionable request errors.
@@ -350,9 +368,13 @@ export function adaptPeerFaultErrorResponse(
     'Antseed is a peer-to-peer network. Try another peer or use Auto routing.',
     `Original Response: ${JSON.stringify({ message: originalMessage, status: response.statusCode })}`,
   ].join('\n');
+  const sellerType = typeof details.error?.type === 'string' ? details.error.type : details.id ?? 'upstream_error';
+  // A Messages client reads `error.type` from a fixed set: the seller's own type, when it is none of them, is its code.
+  const messagesType = requestProtocol === 'anthropic-messages' ? messagesErrorType(response.statusCode, sellerType) : null;
   const error = {
     ...(details.error ?? {}),
-    type: typeof details.error?.type === 'string' ? details.error.type : details.id ?? 'upstream_error',
+    ...(messagesType && messagesType !== sellerType && typeof details.error?.code !== 'string' ? { code: sellerType } : {}),
+    type: messagesType ?? sellerType,
     message,
     antseed_fault: 'peer',
     antseed_pinned: pinned,

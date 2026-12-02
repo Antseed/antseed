@@ -138,6 +138,19 @@ describe('the Messages error shape of a wrapped seller error', () => {
     }
   });
 
+  it('types a wrapped seller error with an error type the Messages API defines, keeping the seller\'s own as its code', () => {
+    // `ErrorObject` in @anthropic-ai/sdk: `error.type` is one of a fixed set, chosen by HTTP status.
+    const rateLimited = wrapped(429, { error: { code: 'upstream_rate_limited', message: 'model-a is rate limited on this seller right now' } });
+    expect(rateLimited.error).toMatchObject({ type: 'rate_limit_error', code: 'upstream_rate_limited' });
+    // The relay's failure names no type: its message is no type either.
+    const relay = wrapped(502, { error: 'Upstream error: terminated' });
+    expect(relay.error).toMatchObject({ type: 'api_error', code: 'Upstream error: terminated' });
+    expect(relay.error.peer_message).toBe('Upstream error: terminated');
+    // A Messages type the seller already gave is kept.
+    expect(wrapped(529, { type: 'error', error: { type: 'overloaded_error', message: 'busy' } }).error.type).toBe('overloaded_error');
+    expect(wrapped(400, { error: { type: 'some_vendor_error', message: 'bad field' } }).error).toMatchObject({ type: 'invalid_request_error', code: 'some_vendor_error' });
+  });
+
   it("keeps the seller's own request_id", () => {
     const body = wrapped(500, { type: 'error', error: { type: 'api_error', message: 'upstream broke' }, request_id: 'req_seller' });
     expect(body.request_id).toBe('req_seller');
