@@ -21,6 +21,7 @@ import {
   type ReportedUsage,
 } from './utils.js';
 import { isAnthropicSupportedJsonSchema } from './anthropic-json-schema.js';
+import { requestsResponsesCachePrewarm } from './untranslatable.js';
 
 export interface CanonicalFunctionTool {
   name: string;
@@ -212,6 +213,11 @@ export interface CanonicalLlmRequest {
   user?: string;
   promptCacheKey?: string;
   cacheBreakpoints?: CanonicalCacheBreakpoints;
+  /**
+   * Prewarm the prompt cache and generate nothing: a Responses `prompt_cache_options.prewarm`. Messages
+   * renders it as `max_tokens: 0`; Chat Completions cannot express it (see `untranslatableRequest`).
+   */
+  cachePrewarm?: boolean;
 }
 
 /** OpenAI's `metadata` holds at most 16 pairs of strings, keys up to 64 characters and values up to 512. */
@@ -523,7 +529,9 @@ function resolveCacheBreakpoints(request: CanonicalLlmRequest): CanonicalCacheBr
   const inputLength = request.input.reduce((total, item) => (
     total + (item.type === 'message' ? textFromCanonicalContent(item.content).length : item.type === 'function_call_output' ? toolOutputText(item.output).length : 0)
   ), 0);
-  if (instructionsLength + inputLength < MIN_SYNTHESIZED_CACHE_CHARS) {
+  // A prewarm (max_tokens 0) is sent only to write the cache, which Messages writes only at a
+  // breakpoint: it always gets one, whatever its length (tool definitions are not counted above).
+  if (!request.cachePrewarm && instructionsLength + inputLength < MIN_SYNTHESIZED_CACHE_CHARS) {
     return { instructions: false, tools: false, inputIndices: [] };
   }
 
@@ -587,9 +595,11 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
       ? [{ type: 'text', text: request.instructions, cache_control: EPHEMERAL_CACHE_CONTROL }]
       : request.instructions;
   }
-  body.max_tokens = typeof request.maxOutputTokens === 'number'
-    ? request.maxOutputTokens
-    : DEFAULT_ANTHROPIC_MAX_TOKENS;
+  body.max_tokens = request.cachePrewarm
+    ? 0
+    : typeof request.maxOutputTokens === 'number'
+      ? request.maxOutputTokens
+      : DEFAULT_ANTHROPIC_MAX_TOKENS;
   // The effort and the format share `output_config`, so both go into one object.
   const outputConfig: Record<string, unknown> = {};
   if (request.reasoningEffort !== undefined) {
@@ -862,6 +872,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   placeInstructionMessages(request, instructionMessages);
 
   if (typeof body.max_output_tokens === 'number') request.maxOutputTokens = body.max_output_tokens;
+  if (requestsResponsesCachePrewarm(body)) request.cachePrewarm = true;
   if (body.reasoning && typeof body.reasoning === 'object' && !Array.isArray(body.reasoning)) {
     const effort = (body.reasoning as Record<string, unknown>).effort;
     if (typeof effort === 'string' && effort.length > 0) {

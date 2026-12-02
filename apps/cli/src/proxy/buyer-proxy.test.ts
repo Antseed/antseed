@@ -303,6 +303,38 @@ test('selected routing service hands auto requests to normal inference and bypas
   assert.equal(dispatched.length, 3)
 })
 
+test('a routed request only a seller of its own API can serve is refused when the router could only pick translated sellers', async () => {
+  const peer = makePeer('a', ['openai'])
+  peer.reputationScore = 90
+  peer.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'gpt-4o': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } } }
+  peer.providerServiceApiProtocols = { openai: { services: { 'gpt-4o': ['openai-chat-completions'] } } }
+  let routingCalls = 0
+  const client: ModelRoutingClientApi = {
+    listModels: listModelsWith(),
+    async selectRoute(_request, _peers, context) {
+      routingCalls += 1
+      const routes = [{ serviceId: 'gpt-4o', peerId: peer.peerId }]
+      context.acceptRecommendations(routes)
+      return routes
+    },
+  }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter(), undefined, undefined, client)
+  setRouter(proxy, { kind: 'router', service: chatRouterSelection('a', 5).service })
+  const dispatched: SerializedHttpRequest[] = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    dispatched.push(request)
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{"choices":[]}') }
+  }
+  const response = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    body: { model: 'antseed', previous_response_id: 'resp_earlier', input: 'and then?' },
+  }))
+  assert.deepEqual(dispatched.map((request) => request.path), [])
+  assert.equal(routingCalls, 0)
+  assert.equal(response.statusCode, 400, response.body)
+  assert.equal(JSON.parse(response.body).error.param, 'previous_response_id')
+})
+
 test('selected routing service failure never silently uses an inference seller', async () => {
   const peer = makeRankedRoutingFixture().peers[0]!
   const client: ModelRoutingClientApi = {

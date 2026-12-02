@@ -73,9 +73,15 @@ export function inferProviderDefaultServiceApiProtocols(providerName: string): S
   return [];
 }
 
+/**
+ * The protocol a request goes to a seller in: its own when the seller speaks it, else the first
+ * fallback the seller speaks. `canTranslateTo`, when given, rules out a fallback the request cannot
+ * be translated to (see `untranslatableRequest`); it is never asked about the request's own protocol.
+ */
 export function selectTargetProtocolForRequest(
   requestProtocol: ServiceApiProtocol | null,
   supportedProtocols: ServiceApiProtocol[],
+  canTranslateTo?: (targetProtocol: ServiceApiProtocol) => boolean,
 ): TargetProtocolSelection | null {
   if (!requestProtocol) return null;
   if (supportedProtocols.includes(requestProtocol)) {
@@ -84,7 +90,7 @@ export function selectTargetProtocolForRequest(
 
   const fallbackProtocols = STANDARD_ADAPTER_FALLBACKS[requestProtocol] ?? [];
   for (const targetProtocol of fallbackProtocols) {
-    if (supportedProtocols.includes(targetProtocol)) {
+    if (supportedProtocols.includes(targetProtocol) && (!canTranslateTo || canTranslateTo(targetProtocol))) {
       return { targetProtocol, requiresTransform: true };
     }
   }

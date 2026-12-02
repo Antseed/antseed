@@ -81,7 +81,8 @@ export function eligibleRouterCandidates(
     const peer = peers.find(candidate => candidate.peerId === offer.peerId)
     if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider !== explicitProvider)) continue
     if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
-    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, 'strict')
+    // A request only a seller of its own API can serve keeps only the sellers that speak it.
+    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, 'strict', { request })
     if (!plan?.serviceId || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
     const rewritten = overrideRoutedModelInBody(request.body, request.headers, plan.serviceId)
     // Check peer policy against the model/provider we would actually send, not the automatic alias.

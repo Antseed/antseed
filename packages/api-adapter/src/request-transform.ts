@@ -18,6 +18,7 @@ import {
   openAIResponsesMessageId,
   parseJsonObject,
 } from './utils.js';
+import { untranslatableRequest } from './untranslatable.js';
 
 export interface ServiceApiRequestTransformResult {
   request: SerializedHttpRequest;
@@ -121,6 +122,8 @@ export function transformRequest(
 
   const render = REQUEST_RENDERERS[options.to];
   if (!render) return null;
+  // Only a seller of the client's own API can serve it; translated it would become a generation.
+  if (untranslatableRequest(options.from, options.to, request, body, { streamRequested })) return null;
   const requestForRender = streamRequested === normalized.stream
     ? normalized
     : { ...normalized, stream: streamRequested };
