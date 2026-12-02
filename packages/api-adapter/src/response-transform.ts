@@ -115,7 +115,7 @@ export function transformResponse(
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = withNamespacedCalls(
     options.includeReasoning === true ? normalized : withoutReasoning,
-    options.to === 'openai-responses' ? options.namespacedTools : undefined,
+    options.namespacedTools,
   );
   const body = render(canonical);
 
@@ -198,14 +198,14 @@ function withCutToolCall(response: CanonicalLlmResponse, maxOutputTokens: number
   return { ...response, stopReason, ...(response.endTurn !== undefined ? { endTurn: responsesEndTurn(calls.length, stopReason) } : {}) };
 }
 
-/** A call to a flattened namespace function as the client defined it: the tool's own name and its namespace. */
+/** A call to a function the seller saw under another name as the client defined it: its own name, and its namespace if any. */
 function withNamespacedCalls(response: CanonicalLlmResponse, namespacedTools: NamespacedToolNames | undefined): CanonicalLlmResponse {
   if (!namespacedTools || Object.keys(namespacedTools).length === 0) return response;
   return {
     ...response,
     output: response.output.map((item) => {
       const origin = item.type === 'function_call' ? namespacedToolFor(namespacedTools, item.name) : undefined;
-      return origin ? { ...item, name: origin.name, namespace: origin.namespace } : item;
+      return origin ? { ...item, name: origin.name, ...(origin.namespace !== undefined ? { namespace: origin.namespace } : {}) } : item;
     }),
   };
 }

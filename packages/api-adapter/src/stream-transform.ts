@@ -1038,7 +1038,8 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
         content_block: {
           type: 'tool_use',
           id: event.id || `toolu_${event.index + 1}`,
-          name: event.name || 'tool',
+          // A tool the seller saw under a shorter name goes back under the client's own.
+          name: namespacedToolFor(options.namespacedTools, event.name)?.name ?? (event.name || 'tool'),
           input: {},
         },
       },
@@ -1447,7 +1448,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             id: event.id || `call_${event.index + 1}`,
             name: origin?.name ?? (event.name || 'tool'),
             arguments: '',
-            ...(origin ? { namespace: origin.namespace } : {}),
+            ...(origin?.namespace !== undefined ? { namespace: origin.namespace } : {}),
           };
           toolCalls.set(event.index, toolCall);
           lastWritten = event.index;

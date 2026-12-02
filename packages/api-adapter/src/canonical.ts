@@ -34,9 +34,13 @@ export interface CanonicalFunctionTool {
   origin?: NamespacedToolName;
 }
 
-/** A function inside a Responses `namespace` tool: Codex groups some tools so and expects calls back with both. */
+/**
+ * The client's own name for a function the seller sees under another: one inside a Responses `namespace` tool
+ * (Codex groups some tools so and expects calls back with both), or a Messages tool whose name is longer than
+ * an OpenAI function name may be (no `namespace`).
+ */
 export interface NamespacedToolName {
-  namespace: string;
+  namespace?: string;
   name: string;
 }
 
@@ -708,7 +712,42 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   if (isPlainObject(body.metadata) && typeof body.metadata.user_id === 'string') request.user = body.metadata.user_id;
   if (request.user === undefined && typeof body.user === 'string') request.user = body.user;
   if (request.user !== undefined) request.promptCacheKey = request.user;
+  shortenLongToolNames(request);
   return request;
+}
+
+/**
+ * Gives each function whose name is longer than an OpenAI function name may be (a Messages tool name may have
+ * 128 characters, an OpenAI one 64) a short name of its own, everywhere the request names it: its tool, the
+ * calls in its history and its tool choice. The tool keeps the client's name as its `origin`, so a seller's
+ * call goes back under it.
+ */
+function shortenLongToolNames(request: CanonicalLlmRequest): void {
+  const long = new Set<string>();
+  for (const tool of request.tools ?? []) if (tool.name.length > MAX_FUNCTION_NAME_LENGTH) long.add(tool.name);
+  for (const item of request.input) if (item.type === 'function_call' && item.name.length > MAX_FUNCTION_NAME_LENGTH) long.add(item.name);
+  if (long.size === 0) return;
+  const taken = new Set([...(request.tools ?? []).map((tool) => tool.name), ...request.input.flatMap((item) => (item.type === 'function_call' ? [item.name] : []))]);
+  const short = new Map<string, string>();
+  for (const name of long) {
+    let candidate = shortToolName(name);
+    for (let n = 2; taken.has(candidate); n++) candidate = shortToolName(name, `_${n}`);
+    taken.add(candidate);
+    short.set(name, candidate);
+  }
+  request.tools = request.tools?.map((tool) => (short.has(tool.name) ? { ...tool, name: short.get(tool.name)!, origin: { name: tool.name } } : tool));
+  request.input = request.input.map((item) => (item.type === 'function_call' && short.has(item.name) ? { ...item, name: short.get(item.name)! } : item));
+  if (request.toolChoice && typeof request.toolChoice === 'object' && short.has(request.toolChoice.name)) {
+    request.toolChoice = { ...request.toolChoice, name: short.get(request.toolChoice.name)! };
+  }
+}
+
+/** A long function name cut to fit, with a hash of the whole name so two that share their start stay apart. */
+function shortToolName(name: string, suffix = ''): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < name.length; i++) hash = Math.imul(hash ^ name.charCodeAt(i), 0x01000193) >>> 0;
+  const tail = `_${hash.toString(16).padStart(8, '0')}${suffix}`;
+  return name.slice(0, MAX_FUNCTION_NAME_LENGTH - tail.length) + tail;
 }
 
 export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): CanonicalLlmRequest {
