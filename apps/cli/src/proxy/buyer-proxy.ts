@@ -1041,6 +1041,20 @@ function buyerFaultStatusCode(faultCode: string | null): number {
 }
 
 /**
+ * Whether a response is Antseed's own 402 `payment_required` body: the buyer's payment flow reads its amounts,
+ * so it reaches the client as the seller sent it (plus the peerId), never translated into another API's error.
+ */
+function isPaymentRequiredResponse(response: SerializedHttpResponse): boolean {
+  if (response.statusCode !== 402) return false
+  try {
+    const parsed = JSON.parse(Buffer.from(response.body).toString('utf-8')) as Record<string, unknown>
+    return parsed?.error === 'payment_required'
+  } catch {
+    return false
+  }
+}
+
+/**
  * Inject the buyer-known peerId into a 402 payment_required JSON body.
  * The seller doesn't include its own peerId (and shouldn't — self-reported
  * identity is untrusted). The buyer proxy knows which peer it connected to,
@@ -6158,6 +6172,7 @@ export class BuyerProxy {
           && !freeTierRefusal
           && adaptResponse
           && responseForClient.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() !== 'buyer'
+          && !isPaymentRequiredResponse(responseForClient)
         ) {
           responseForClient = adaptResponse(responseForClient)
         }
@@ -6303,6 +6318,7 @@ export class BuyerProxy {
           !freeTierRefusal
           && adaptResponse
           && response.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() !== 'buyer'
+          && !isPaymentRequiredResponse(response)
         ) {
           response = adaptResponse(response)
         }

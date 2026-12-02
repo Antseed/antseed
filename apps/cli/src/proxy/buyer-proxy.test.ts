@@ -8152,3 +8152,37 @@ test('lip-synced video creates route only to sellers whose model takes audio_url
   assert.match(JSON.parse(refused.body).error.message, /required parameter\(s\): audio_url/)
   assert.deepEqual(selected, [])
 })
+
+test('a Messages client reached through a translated route gets a seller\'s 402 payment details and the seller\'s peer id (money path)', async () => {
+  const pricing = { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }
+  const seller = {
+    peerId: 'e'.repeat(40),
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    reputationScore: 80,
+    providerPricing: { openai: { defaults: pricing, services: { 'model-a': pricing } } },
+    providerServiceApiProtocols: { openai: { services: { 'model-a': ['openai-chat-completions'] } } },
+  }
+  const proxy = new BuyerProxy({
+    adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+    port: 0,
+    dataDir: '/tmp/antseed-test',
+    node: { router: null } as any,
+  })
+  ;(proxy as any)._getPeers = async () => [seller]
+  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+  const payment = { error: 'payment_required', minBudgetPerRequest: '1000', suggestedAmount: '5000000' }
+  ;(proxy as any)._node.sendRequest = async (_peer: unknown, request: { requestId: string }) => ({
+    requestId: request.requestId, statusCode: 402, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(payment)),
+  })
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    body: { model: 'model-a', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal(res.statusCode, 402)
+  const body = JSON.parse(res.body) as Record<string, unknown>
+  assert.equal(body.error, 'payment_required')
+  assert.equal(body.minBudgetPerRequest, '1000')
+  assert.equal(body.suggestedAmount, '5000000')
+  assert.equal(body.peerId, seller.peerId)
+})
