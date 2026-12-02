@@ -36,6 +36,8 @@
 }
 .small { --button-height: 36px; --button-pad: 13px; --button-font-size: 14px; --button-font: var(--site-font-ui); --button-ink: #fafafa; }
 
+.withIcon { gap: 8px; }
+
 .disabled { opacity: .45; pointer-events: none; }
 
 :global(:root[data-theme='dark']) .primary { box-shadow: inset 0 -2px 1px 0 #3b5e17; }
