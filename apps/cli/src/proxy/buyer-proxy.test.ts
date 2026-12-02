@@ -150,6 +150,13 @@ test('the buyer switches between a model and a routing service without replacing
   const badRequest = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }], routing: { cost_quality_tradeoff: 11 } } }))
   assert.equal(badRequest.statusCode, 400, badRequest.body)
   assert.equal(JSON.parse(badRequest.body).error.code, 'invalid_routing')
+  // A Messages client gets the refusal in the Messages error shape.
+  const badMessages = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', body: { model: 'antseed', max_tokens: 64, messages: [{ role: 'user', content: 'Hello' }], routing: { cost_quality_tradeoff: 11 } } }))
+  assert.equal(badMessages.statusCode, 400, badMessages.body)
+  assert.deepEqual(
+    (({ type, error, request_id }) => ({ type, errorType: error.type, code: error.code, requestId: typeof request_id }))(JSON.parse(badMessages.body)),
+    { type: 'error', errorType: 'invalid_request_error', code: 'invalid_routing', requestId: 'string' },
+  )
   assert.equal(requests.length, 1)
   const routed = await infer()
   assert.equal(routed.statusCode, 200, routed.body)
@@ -734,6 +741,10 @@ test('a pinned router that is offline is reported unreachable, and one with noth
   const empty = await invokeProxy(proxy, makeProxyRequest({ body: { model: `${target.peerId}@alpha-route`, messages: [{ role: 'user', content: 'Hello' }] } }))
   assert.equal(empty.statusCode, 422, empty.body)
   assert.equal(JSON.parse(empty.body).error.code, 'no_eligible_candidates')
+  const emptyMessages = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', body: { model: `${target.peerId}@alpha-route`, max_tokens: 64, messages: [{ role: 'user', content: 'Hello' }] } }))
+  assert.equal(emptyMessages.statusCode, 422, emptyMessages.body)
+  assert.equal(JSON.parse(emptyMessages.body).type, 'error')
+  assert.equal(JSON.parse(emptyMessages.body).error.code, 'no_eligible_candidates')
   assert.equal(calls.routing, 0)
   assert.equal(calls.requests.length, 0)
 })

@@ -4712,13 +4712,15 @@ export class BuyerProxy {
     // Both paths return an inference answer; only the router path buys a recommendation first.
     if (activeSelection && useModelRouter) {
       if (invalidRouting) {
-        sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_routing', message: invalidRouting, param: 'routing' } })
+        writeDispatchFailure(res, dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
+          error: { type: 'invalid_request_error', code: 'invalid_routing', message: invalidRouting, param: 'routing' },
+        })), serializedReq)
         return
       }
       const refusal = await this._routerRefusal(activeSelection, requestPolicy)
       if (refusal) {
         log(`Routing service refused before ranking: ${refusal.error.message}`)
-        sendJson(res, 403, refusal)
+        writeDispatchFailure(res, dispatchFailure(403, { 'content-type': 'application/json' }, JSON.stringify(refusal)), serializedReq)
         return
       }
       await this._dispatchViaModelRouter(res, context, activeSelection)
@@ -4789,7 +4791,9 @@ export class BuyerProxy {
       // Report routing failures rather than silently choosing a model for the user.
       const message = error instanceof Error ? error.message : String(error)
       if (error instanceof InvalidRouterOptionsError) {
-        sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_routing', message, param: 'routing' } })
+        writeDispatchFailure(res, dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
+          error: { type: 'invalid_request_error', code: 'invalid_routing', message, param: 'routing' },
+        })), request)
         return
       }
       writeDispatchFailure(res, error instanceof NoEligibleCandidatesError
