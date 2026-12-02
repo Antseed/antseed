@@ -175,9 +175,11 @@ interface ResponsesStreamEvent {
 }
 
 /**
- * Rebuilds a response from a Responses stream under the rules of the OpenAI SDK's `responses.stream()`: an item or
- * part is added only at the next free index, and every later event names an item and a part that exist. Returns
- * the items as they were opened, the items as they ended, and the closing event.
+ * Rebuilds a completed response from a Responses stream under the rules of the OpenAI SDK's `responses.stream()`:
+ * an item or part is added only at the next free index, and every later event names an item and a part that exist.
+ * It reads only a stream that completed: every item must end `completed`, and the last event must be
+ * `response.completed` (an incomplete or failed stream fails it). Returns the items as they were opened, the items
+ * as they ended, and the closing event.
  */
 function replayResponsesStream(sseText: string): {
   opened: ResponsesStreamItem[];

@@ -1074,3 +1074,24 @@ describe('Messages thinking translated whole for a Responses client', () => {
     expect(translate(true, false)).not.toContain('Check the disk first.');
   });
 });
+
+describe('Messages thinking after an empty text block, translated whole for a Responses client', () => {
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  // Some Messages sellers open an empty text block before the model thinks: it is not the answer starting.
+  const answer = {
+    id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-example',
+    content: [{ type: 'text', text: '' }, { type: 'thinking', thinking: 'Check the disk first.', signature: 'sig' }, { type: 'text', text: 'It is 40% full.' }],
+    stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 5 },
+  };
+
+  it('keeps the thoughts as one reasoning item before the message', () => {
+    const body = JSON.parse(decoder.decode(transformResponse(
+      { requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(answer)) },
+      { from: 'anthropic-messages', to: 'openai-responses', fallbackModel: 'claude-example', includeReasoning: true },
+    )!.body));
+    expect(body.output.map((item: { type: string }) => item.type)).toEqual(['reasoning', 'message']);
+    expect(body.output[0].content).toEqual([{ type: 'reasoning_text', text: 'Check the disk first.' }]);
+    expect(body.output_text).toBe('It is 40% full.');
+  });
+});

@@ -4,7 +4,7 @@ import { createStreamingAdapter } from '../src/stream-transform.js';
 import type { ServiceApiProtocol } from '../src/types.js';
 import { parseSseBuffer } from '../src/utils.js';
 import { createLeadingThinkMarkupFilter, MAX_HELD_BLOCK_CHARS } from '../src/think-markup.js';
-import { translateChatBody, translateChatStream } from './chat-stream-support.js';
+import { sseEvents, translateChatBody, translateChatStream } from './chat-stream-support.js';
 
 // Some chat sellers leak the model's think markup into `content`: a lone closing tag (`</mm:think>`, as one
 // MiniMax-M3 seller sends it, alone or before the answer's text) or a whole `<think>…</think>` block.
@@ -127,6 +127,15 @@ describe('think markup leaked at the start of a chat answer', () => {
 
       const sse = decoder.decode(translateChatBody('openai-responses', chatBody(content), true));
       expect(sse).not.toContain('think>');
+      const completed = sseEvents(sse).find((e) => e.event === 'response.completed')!.data.response as Json;
+      expect(completed.output_text).toBe(text);
+
+      const messagesSse = decoder.decode(translateChatBody('anthropic-messages', chatBody(content), true));
+      expect(messagesSse).not.toContain('think>');
+      const streamedText = sseEvents(messagesSse)
+        .filter((e) => e.event === 'content_block_delta' && e.data.delta.type === 'text_delta')
+        .map((e) => e.data.delta.text).join('');
+      expect(streamedText).toBe(text);
     });
   });
 
