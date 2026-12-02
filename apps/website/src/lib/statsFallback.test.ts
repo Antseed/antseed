@@ -8,10 +8,15 @@ test('live prices and models fall back to the Antscan marketplace', () => {
   assert.equal(antscanFallback('https://antseedstats.com/staking/free'), 'https://antscan.co/view/marketplace');
 });
 
-test('sellers fall back to Antscan sellers, anything else to its home page', () => {
+test('sellers fall back to Antscan sellers', () => {
   assert.equal(antscanFallback('https://antseedstats.com/sellers'), 'https://antscan.co/view/sellers');
-  assert.equal(antscanFallback('https://antseedstats.com'), 'https://antscan.co/');
-  assert.equal(antscanFallback('https://www.antseedstats.com/faq?x=1'), 'https://antscan.co/');
+  assert.equal(antscanFallback('https://www.antseedstats.com/sellers?sort=volume'), 'https://antscan.co/view/sellers');
+});
+
+test('links that name AntSeedStats itself stay (the ecosystem card, the footer)', () => {
+  assert.equal(antscanFallback('https://antseedstats.com'), null);
+  assert.equal(antscanFallback('https://antseedstats.com/'), null);
+  assert.equal(antscanFallback('https://antseedstats.com/faq'), null);
 });
 
 test('other links are left alone', () => {

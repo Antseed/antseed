@@ -1,7 +1,8 @@
 /**
- * The site links to AntSeedStats (run by a community member, not us) for live prices and network stats. When it is down, the same
- * links go to Antscan instead: each page load checks AntSeedStats once, and if it doesn't answer, every link to it on the page,
- * including ones rendered later, is pointed at the closest Antscan page.
+ * The site links to AntSeedStats (run by a community member, not us) for live prices and network stats. When it is down, those
+ * links go to Antscan instead: each page load checks AntSeedStats once, and if it doesn't answer, every link to one of its data
+ * pages, including ones rendered later, is pointed at the closest Antscan page. Links that name AntSeedStats itself (its home page,
+ * as in the ecosystem directory and the footer) stay as they are.
  */
 
 export const STATS_ORIGIN = 'https://antseedstats.com';
@@ -12,7 +13,7 @@ export const STATS_TIMEOUT_MS = 4000;
 
 const ORIGINAL_HREF_ATTR = 'data-stats-href';
 
-/** Antscan's page for an AntSeedStats URL, or null when the URL isn't AntSeedStats. */
+/** Antscan's page for an AntSeedStats data page, or null for any other URL (AntSeedStats' home and other pages included). */
 export function antscanFallback(href: string): string | null {
   let url: URL;
   try {
@@ -31,7 +32,7 @@ export function antscanFallback(href: string): string | null {
     case 'sellers':
       return `${ANTSCAN_ORIGIN}/view/sellers`;
     default:
-      return `${ANTSCAN_ORIGIN}/`;
+      return null;
   }
 }
 
