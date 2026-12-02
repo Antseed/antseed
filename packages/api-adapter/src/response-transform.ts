@@ -55,11 +55,12 @@ export function transformResponse(
   if (!normalize || !render) return null;
 
   const parsed = parseJsonObject(response.body);
-  if (!parsed) return response;
-
+  // A seller's error reaches the client as its own API reports one, as JSON, whether it asked to stream or not:
+  // no stream started, and the error status says so.
   if (response.statusCode >= 400) {
-    return transformErrorResponse(response, parsed, options);
+    return transformErrorResponse(response, parsed ?? plainTextError(response.body), options);
   }
+  if (!parsed) return response;
 
   const read = normalize(parsed, {
     id: fallbackResponseId(response.requestId, options.to),
@@ -160,32 +161,15 @@ function withNamespacedCalls(response: CanonicalLlmResponse, namespacedTools: Na
   };
 }
 
+/** A seller's error in the client's API error shape, as JSON, with the seller's status, message and code. */
 function transformErrorResponse(
   response: SerializedHttpResponse,
   parsed: Record<string, unknown>,
   options: ServiceApiResponseTransformOptions,
 ): SerializedHttpResponse {
-  if (options.to === 'anthropic-messages') {
-    return transformAnthropicErrorResponse(response, parsed, options.streamRequested === true);
-  }
-
-  return transformOpenAICompatibleErrorResponse(response, parsed, options);
-}
-
-function transformAnthropicErrorResponse(
-  response: SerializedHttpResponse,
-  parsed: Record<string, unknown>,
-  streamRequested: boolean,
-): SerializedHttpResponse {
-  const body = { type: 'error', error: { type: 'api_error', message: extractErrorMessage(parsed) } };
-  if (streamRequested) {
-    return {
-      ...response,
-      headers: streamHeaders(response.headers),
-      body: encodeText(`event: error\ndata: ${JSON.stringify(body)}\n\n`),
-    };
-  }
-
+  const body = options.to === 'anthropic-messages'
+    ? { type: 'error', error: { type: anthropicErrorType(response.statusCode), message: extractErrorMessage(parsed) } }
+    : { error: normalizeOpenAIError(parsed) };
   return {
     ...response,
     headers: jsonHeaders(response.headers),
@@ -193,35 +177,30 @@ function transformAnthropicErrorResponse(
   };
 }
 
-function transformOpenAICompatibleErrorResponse(
-  response: SerializedHttpResponse,
-  parsed: Record<string, unknown>,
-  options: ServiceApiResponseTransformOptions,
-): SerializedHttpResponse {
-  const body = { error: normalizeOpenAIError(parsed) };
-  if (options.streamRequested) {
-    return {
-      ...response,
-      headers: streamHeaders(response.headers),
-      body: encodeText(formatOpenAICompatibleErrorStream(options.to, body)),
-    };
-  }
+/** The Messages API's error type for each HTTP status it documents (see its errors reference). */
+const ANTHROPIC_ERROR_TYPES: Readonly<Record<number, string>> = {
+  400: 'invalid_request_error',
+  401: 'authentication_error',
+  402: 'billing_error',
+  403: 'permission_error',
+  404: 'not_found_error',
+  409: 'conflict_error',
+  413: 'request_too_large',
+  429: 'rate_limit_error',
+  500: 'api_error',
+  504: 'timeout_error',
+  529: 'overloaded_error',
+};
 
-  return {
-    ...response,
-    headers: jsonHeaders(response.headers),
-    body: encodeJson(body),
-  };
+/** The error type a Messages client gets for a status: as the Messages API names it, other 4xx as invalid requests, other 5xx as API errors. */
+function anthropicErrorType(statusCode: number): string {
+  return ANTHROPIC_ERROR_TYPES[statusCode] ?? (statusCode < 500 ? 'invalid_request_error' : 'api_error');
 }
 
-function formatOpenAICompatibleErrorStream(
-  targetProtocol: ServiceApiProtocol,
-  body: Record<string, unknown>,
-): string {
-  if (targetProtocol === 'openai-chat-completions') {
-    return `data: ${JSON.stringify(body)}\n\ndata: [DONE]\n\n`;
-  }
-  return `event: error\ndata: ${JSON.stringify(body)}\n\n`;
+/** An error body that is not JSON, read as its message. */
+function plainTextError(body: Uint8Array): Record<string, unknown> {
+  const text = new TextDecoder().decode(body).trim();
+  return text.length > 0 ? { error: { message: text } } : {};
 }
 
 function renderCanonicalResponseStream(

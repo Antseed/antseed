@@ -1,0 +1,74 @@
+import { describe, expect, it } from 'vitest';
+import { json, translate } from './buffered-support.js';
+
+const CHAT_RATE_LIMIT = { error: { message: 'Too many requests', type: 'requests', code: 'rate_limit_exceeded' } };
+const MESSAGES_RATE_LIMIT = { type: 'error', error: { type: 'rate_limit_error', message: 'Too many requests' } };
+
+describe('a seller error on a translated request', () => {
+  const sellers: Array<[ServiceApiProtocol, ServiceApiProtocol, unknown]> = [
+    ['openai-chat-completions', 'anthropic-messages', CHAT_RATE_LIMIT],
+    ['openai-responses', 'anthropic-messages', CHAT_RATE_LIMIT],
+    ['anthropic-messages', 'openai-chat-completions', MESSAGES_RATE_LIMIT],
+    ['openai-responses', 'openai-chat-completions', CHAT_RATE_LIMIT],
+    ['anthropic-messages', 'openai-responses', MESSAGES_RATE_LIMIT],
+    ['openai-chat-completions', 'openai-responses', CHAT_RATE_LIMIT],
+  ];
+
+  it('reaches a client that asked to stream as JSON in its API error shape, never as SSE', () => {
+    for (const [from, to, body] of sellers) {
+      const result = translate(from, to, 429, body, { streamRequested: true });
+      expect(result.statusCode).toBe(429);
+      const error = json(result);
+      if (to === 'anthropic-messages') {
+        expect(error).toEqual({ type: 'error', error: { type: 'rate_limit_error', message: 'Too many requests' } });
+      } else {
+        expect(error.error.message).toBe('Too many requests');
+      }
+    }
+  });
+
+  it('keeps the seller code for an OpenAI client', () => {
+    for (const to of ['openai-chat-completions', 'openai-responses'] as const) {
+      const from = to === 'openai-responses' ? 'openai-chat-completions' : 'openai-responses';
+      for (const streamRequested of [false, true]) {
+        expect(json(translate(from, to, 429, CHAT_RATE_LIMIT, { streamRequested })).error)
+          .toMatchObject({ message: 'Too many requests', code: 'rate_limit_exceeded' });
+      }
+    }
+  });
+
+  it('gives a Messages client the error type of the status, as the Messages API does', () => {
+    const types: Record<number, string> = {
+      400: 'invalid_request_error',
+      401: 'authentication_error',
+      402: 'billing_error',
+      403: 'permission_error',
+      404: 'not_found_error',
+      409: 'conflict_error',
+      413: 'request_too_large',
+      422: 'invalid_request_error',
+      429: 'rate_limit_error',
+      500: 'api_error',
+      502: 'api_error',
+      504: 'timeout_error',
+      529: 'overloaded_error',
+    };
+    for (const [status, type] of Object.entries(types)) {
+      for (const streamRequested of [false, true]) {
+        const result = translate('openai-chat-completions', 'anthropic-messages', Number(status), { error: { message: `seller said ${status}` } }, { streamRequested });
+        expect(result.statusCode).toBe(Number(status));
+        expect(json(result)).toEqual({ type: 'error', error: { type, message: `seller said ${status}` } });
+      }
+    }
+  });
+
+  it('reaches the client as JSON when the seller wrote its error as plain text', () => {
+    for (const streamRequested of [false, true]) {
+      const messages = translate('openai-chat-completions', 'anthropic-messages', 503, 'upstream unavailable', { streamRequested, contentType: 'text/plain' });
+      expect(messages.statusCode).toBe(503);
+      expect(json(messages)).toEqual({ type: 'error', error: { type: 'api_error', message: 'upstream unavailable' } });
+      const chat = translate('anthropic-messages', 'openai-chat-completions', 503, 'upstream unavailable', { streamRequested, contentType: 'text/plain' });
+      expect(json(chat).error.message).toBe('upstream unavailable');
+    }
+  });
+});
