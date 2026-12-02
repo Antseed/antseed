@@ -476,13 +476,20 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   const toolOutputIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
 
-  // The text sent so far, of each content part (`output_index:content_index`) and of the whole answer. A seller
+  // The text sent so far, of each content part (`message:content_index`) and of the whole answer. A seller
   // may send text or arguments only in an event that closes a part, an item or the answer, which repeats what
   // its deltas sent: only the rest goes out.
   const sentParts = new Map<string, string>();
   let sentText = '';
-  // The message the deltas write to, for a delta that names no output_index.
-  let messageOutputIndex = 0;
+  // The answer's messages. An event names its message by item_id, by output_index, by both or by neither, and
+  // a message is found by either name: a seller whose closing events name another index than its deltas still
+  // closes the message they wrote. An event that names no known message belongs to the one the deltas write to,
+  // unless it names that one otherwise.
+  type ResponsesMessage = { key: string; id?: string; outputIndex?: number };
+  const messagesById = new Map<string, ResponsesMessage>();
+  const messagesByIndex = new Map<number, ResponsesMessage>();
+  let messageCount = 0;
+  let currentMessage: ResponsesMessage | undefined;
 
   const toolIndexForOutput = (outputIndex: number): number => {
     const existing = toolOutputIndexes.get(outputIndex);
@@ -503,8 +510,34 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     });
   };
 
-  const partKey = (outputIndex: unknown, contentIndex: unknown): string =>
-    `${typeof outputIndex === 'number' ? outputIndex : messageOutputIndex}:${typeof contentIndex === 'number' ? contentIndex : 0}`;
+  const nameMessage = (message: ResponsesMessage, id: string | undefined, outputIndex: number | undefined): ResponsesMessage => {
+    if (id !== undefined && message.id === undefined && !messagesById.has(id)) {
+      message.id = id;
+      messagesById.set(id, message);
+    }
+    if (outputIndex !== undefined && message.outputIndex === undefined && !messagesByIndex.has(outputIndex)) {
+      message.outputIndex = outputIndex;
+      messagesByIndex.set(outputIndex, message);
+    }
+    return message;
+  };
+
+  /** The message an event names. An added item (`fresh`) is a new message unless one of its names is known. */
+  const messageFor = (rawId: unknown, rawIndex: unknown, fresh = false): ResponsesMessage => {
+    const id = typeof rawId === 'string' && rawId.length > 0 ? rawId : undefined;
+    const outputIndex = typeof rawIndex === 'number' ? rawIndex : undefined;
+    const byIndex = outputIndex !== undefined ? messagesByIndex.get(outputIndex) : undefined;
+    let message = (id !== undefined ? messagesById.get(id) : undefined)
+      ?? (byIndex && (id === undefined || byIndex.id === undefined) ? byIndex : undefined);
+    if (!message && !fresh && currentMessage
+      && (id === undefined || currentMessage.id === undefined)
+      && (outputIndex === undefined || currentMessage.outputIndex === undefined)) message = currentMessage;
+    message ??= { key: String(messageCount++) };
+    return nameMessage(message, id, outputIndex);
+  };
+
+  const partKey = (message: ResponsesMessage, contentIndex: unknown): string =>
+    `${message.key}:${typeof contentIndex === 'number' ? contentIndex : 0}`;
 
   const emitText = (emitted: CanonicalStreamEvent[], key: string, delta: string): void => {
     sentParts.set(key, (sentParts.get(key) ?? '') + delta);
@@ -522,11 +555,11 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     if (rest.length > 0) emitText(emitted, key, rest);
   };
 
-  const reconcileMessage = (emitted: CanonicalStreamEvent[], outputIndex: number, item: Record<string, unknown>): void => {
+  const reconcileMessage = (emitted: CanonicalStreamEvent[], message: ResponsesMessage, item: Record<string, unknown>): void => {
     const content = Array.isArray(item.content) ? item.content : [];
     for (const [contentIndex, part] of content.entries()) {
       const value = objectValue(part);
-      if (value.type === 'output_text') reconcilePart(emitted, partKey(outputIndex, contentIndex), value.text);
+      if (value.type === 'output_text') reconcilePart(emitted, partKey(message, contentIndex), value.text);
     }
   };
 
@@ -574,7 +607,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
       }
     }
     const rest = restOf(texts.join(''), sentText);
-    if (rest.length > 0) emitText(emitted, partKey(undefined, undefined), rest);
+    if (rest.length > 0) emitText(emitted, partKey(messageFor(undefined, undefined), 0), rest);
     for (const [outputIndex, rawItem] of items.entries()) {
       const item = objectValue(rawItem);
       if (item.type === 'function_call') reconcileCall(emitted, outputIndex, item);
@@ -610,14 +643,14 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
 
         if (type === 'response.output_text.delta') {
           emitStart(emitted);
-          if (typeof data.output_index === 'number') messageOutputIndex = data.output_index;
-          if (typeof data.delta === 'string') emitText(emitted, partKey(data.output_index, data.content_index), data.delta);
+          currentMessage = messageFor(data.item_id, data.output_index);
+          if (typeof data.delta === 'string') emitText(emitted, partKey(currentMessage, data.content_index), data.delta);
           continue;
         }
 
         if (type === 'response.output_text.done') {
           emitStart(emitted);
-          reconcilePart(emitted, partKey(data.output_index, data.content_index), data.text);
+          reconcilePart(emitted, partKey(messageFor(data.item_id, data.output_index), data.content_index), data.text);
           continue;
         }
 
@@ -630,14 +663,13 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
 
         if (type === 'response.output_item.done') {
           const item = objectValue(data.item);
-          const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
           if (item.type === 'message') {
             emitStart(emitted);
-            reconcileMessage(emitted, outputIndex, item);
+            reconcileMessage(emitted, messageFor(item.id, data.output_index), item);
           }
           if (item.type === 'function_call') {
             emitStart(emitted);
-            reconcileCall(emitted, outputIndex, item);
+            reconcileCall(emitted, typeof data.output_index === 'number' ? data.output_index : 0, item);
           }
           continue;
         }
@@ -646,7 +678,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           const item = objectValue(data.item);
           if (item.type === 'message') {
             emitStart(emitted);
-            if (typeof data.output_index === 'number') messageOutputIndex = data.output_index;
+            currentMessage = messageFor(item.id, data.output_index, true);
             emitted.push({ type: 'text_start' });
           }
           if (item.type === 'function_call') {

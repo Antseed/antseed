@@ -288,6 +288,63 @@ describe('a Responses seller\'s content that arrives only in its closing events'
     expect(chatAnswer(events).toolCalls).toEqual([{ id: 'call_1', name: 'get_weather', arguments: '{"city":"Paris"}' }]);
   });
 
+  describe('sends text once when the closing events name other indexes than the deltas', () => {
+    const delta = (body: Json, text: string): string => typed('response.output_text.delta', { content_index: 0, ...body, delta: text });
+    const reasoning = { type: 'reasoning', id: 'rs_1', summary: [] };
+    const cases: Array<[string, string[]]> = [
+      ['deltas at output_index 1, then output_item.done with no output_index', [
+        created,
+        delta({ output_index: 1 }, 'Hel'),
+        delta({ output_index: 1 }, 'lo'),
+        typed('response.output_item.done', { item: message('Hello') }),
+        completed([message('Hello')]),
+      ]],
+      ['a reasoning item at 0, deltas with no output_index and no message added, then output_item.done at 1', [
+        created,
+        typed('response.output_item.added', { output_index: 0, item: reasoning }),
+        typed('response.output_item.done', { output_index: 0, item: reasoning }),
+        delta({}, 'Hel'),
+        delta({}, 'lo'),
+        typed('response.output_item.done', { output_index: 1, item: message('Hello') }),
+        completed([reasoning, message('Hello')]),
+      ]],
+      ['deltas that name only their item_id, then output_text.done at output_index 2 with that item_id', [
+        created,
+        delta({ item_id: 'msg_1' }, 'Hel'),
+        delta({ item_id: 'msg_1' }, 'lo'),
+        typed('response.output_text.done', { output_index: 2, item_id: 'msg_1', content_index: 0, text: 'Hello' }),
+        completed([message('Hello')]),
+      ]],
+    ];
+    for (const [name, frames] of cases) {
+      it(name, () => {
+        expect(chatAnswer(translate(RESPONSES, CHAT, frames)).content).toBe('Hello');
+        const { blocks } = messagesAnswer(translate(RESPONSES, MESSAGES, frames));
+        expect(blocks.map((block) => block.text).join('')).toBe('Hello');
+      });
+    }
+
+    it('keeps two messages apart: each one\'s text once, in order', () => {
+      const second = { type: 'message', id: 'msg_2', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'B', annotations: [] }] };
+      const frames = [
+        created,
+        messageAdded,
+        textDelta('A'),
+        textDone('A'),
+        messageDone('A'),
+        typed('response.output_item.added', { output_index: 1, item: { ...second, status: 'in_progress', content: [] } }),
+        typed('response.output_text.delta', { output_index: 1, item_id: 'msg_2', content_index: 0, delta: 'B' }),
+        typed('response.output_text.done', { output_index: 1, item_id: 'msg_2', content_index: 0, text: 'B' }),
+        typed('response.output_item.done', { output_index: 1, item: second }),
+        completed([message('A'), second]),
+      ];
+      expect(chatAnswer(translate(RESPONSES, CHAT, frames)).content).toBe('AB');
+      // A second message only its closing events carry is still sent.
+      const closingOnly = [created, messageAdded, textDelta('A'), textDone('A'), messageDone('A'), typed('response.output_item.done', { output_index: 1, item: second }), completed([message('A'), second])];
+      expect(chatAnswer(translate(RESPONSES, CHAT, closingOnly)).content).toBe('AB');
+    });
+  });
+
   it('gives a Messages client the closing text and call as whole blocks', () => {
     const events = translate(RESPONSES, MESSAGES, [created, messageAdded, textDone('Let me check.'), messageDone('Let me check.'), completed([message('Let me check.'), fnCall('{"city":"Paris"}')])]);
     const { blocks, stopReason } = messagesAnswer(events);
