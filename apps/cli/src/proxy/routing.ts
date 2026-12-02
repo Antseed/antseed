@@ -19,6 +19,7 @@ import {
   type TargetProtocolSelection,
 } from './service-api-adapter.js'
 import { log, normalizePeerId } from './request-utils.js'
+import { serviceModelKey } from '../routing-policy/policy.js'
 
 export type PeerProtocolRoutePlan = {
   provider: string
@@ -154,7 +155,9 @@ function getPeerProviderProtocols(
 const CODING_ONLY_SERVICE_ID = /(?:[-:._\s]+coding[-:._\s]+only|codingonly)$/i
 
 function isRequestedServiceMatch(advertisedService: string, requestedService: string): boolean {
-  if (canonicalModelKey(advertisedService) !== canonicalModelKey(requestedService)) return false
+  // The policy's key, so an AIR that passed the allow list is not swapped for another AIR
+  // whose canonical key happens to be the same (`runware:10@11`, `runware:101@1`).
+  if (serviceModelKey(advertisedService) !== serviceModelKey(requestedService)) return false
   if (CODING_ONLY_SERVICE_ID.test(requestedService)) {
     return advertisedService.trim().toLowerCase() === requestedService.trim().toLowerCase()
   }

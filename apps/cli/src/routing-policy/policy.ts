@@ -14,7 +14,7 @@
  */
 
 import { canonicalModelKey } from '@antseed/node/model-identity'
-import { parsePeerPinnedService } from '../proxy/request-utils.js'
+import { parsePeerPinnedService } from './peer-pin.js'
 
 export const ROUTING_POLICY_HEADER = 'x-antseed-routing-policy'
 /** Shared secret proving the routing policy came from the local gateway. */
@@ -99,10 +99,10 @@ export interface ModelRoute {
 
 /**
  * The service part of a model id: `peer@model` → `model`. It splits with the
- * buyer proxy's own parser (`parsePeerPinnedService`), so policy matching
- * agrees with how the request is routed: only a valid peer id before `@` makes
- * a pin, ignoring case, surrounding spaces and an optional `0x`. A service id
- * that itself contains `@`, such as a Runware AIR (`runware:100@1`), stays whole.
+ * buyer proxy's pin parser (`parsePeerPinnedService` in `./peer-pin.ts`), so
+ * only a valid peer id before `@` makes a pin, ignoring case, surrounding
+ * spaces and an optional `0x`. A service id that itself contains `@`, such as
+ * a Runware AIR (`runware:100@1`), stays whole.
  */
 export function modelServiceId(model: string): string {
   const trimmed = model.trim()
@@ -110,19 +110,26 @@ export function modelServiceId(model: string): string {
 }
 
 /**
- * The key every policy model comparison uses (gateway `allowedModels`, the
- * buyer's allow check, per-model routes), the same canonical key the buyer
- * routes by: a pinned `peer@model` counts as its service, case and cosmetic
- * variants (`GPT-5.6`, `gpt-56`, vendor paths, release dates) collapse. A
- * service id with `@` inside it, such as a Runware AIR
- * (`creator:family@version`), is compared whole, ignoring case: the canonical
- * key drops the `:` and `@` between its fields, so `runware:10@11` and
- * `runware:101@1` would collapse into one key.
+ * The match key of a bare service id (no seller pin), shared by policy
+ * comparison and the buyer's advertised-offer selection (`proxy/routing.ts`),
+ * so a request that passes the policy is dispatched as that same service.
+ * Uses `canonicalModelKey` unless the service id's first `@` is after its first
+ * character; in that case it lowercases the whole id, so punctuation removal
+ * cannot collapse distinct AIR ids such as `runware:10@11` and `runware:101@1`.
+ */
+export function serviceModelKey(service: string): string {
+  const trimmed = service.trim()
+  if (trimmed.indexOf('@') > 0) return trimmed.toLowerCase()
+  return canonicalModelKey(trimmed) || trimmed.toLowerCase()
+}
+
+/**
+ * Returns the model key used by allow lists and per-model routes (gateway
+ * `allowedModels`, the buyer's allow check, `modelRoutes`): the
+ * `serviceModelKey` of the model after removing a valid peer pin.
  */
 export function policyModelKey(model: string): string {
-  const service = modelServiceId(model)
-  if (service.indexOf('@') > 0) return service.toLowerCase()
-  return canonicalModelKey(service) || service.toLowerCase()
+  return serviceModelKey(modelServiceId(model))
 }
 
 /** Whether two model ids name the same model for routing-policy purposes. */

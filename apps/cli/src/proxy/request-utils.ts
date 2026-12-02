@@ -1,5 +1,8 @@
 import { isRouterOptions, shouldEmitDebugLine, type PeerInfo, type RouterOptions, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
 import { extractRequestBodyFields, nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter'
+import { normalizePeerId, parsePeerPinnedService } from '../routing-policy/peer-pin.js'
+
+export { normalizePeerId, parsePeerPinnedService }
 
 function isTruthyDebugValue(value: string | undefined): boolean {
   return ['1', 'true', 'yes', 'on'].includes((value ?? '').trim().toLowerCase())
@@ -19,33 +22,6 @@ export function log(...args: unknown[]): void {
 
 function getHeader(headers: Record<string, string>, name: string): string {
   return headers[name] ?? headers[name.charAt(0).toUpperCase() + name.slice(1)] ?? ''
-}
-
-export function normalizePeerId(value: string): string | null {
-  const trimmed = value.trim().toLowerCase()
-  const withoutPrefix = trimmed.startsWith('0x') ? trimmed.slice(2) : trimmed
-  return /^[0-9a-f]{40}$/.test(withoutPrefix) ? withoutPrefix : null
-}
-
-/**
- * Splits a `<peerId>@<service>` pin. The part before the first `@` must be a
- * peer id (40 hex characters, optional `0x`, case and surrounding spaces
- * ignored); otherwise the value pins no seller and this returns null, so a
- * service id that itself contains `@`, such as a Runware AIR (`runware:100@1`),
- * is not a pin. Routing policy splits model ids with this same parser.
- */
-export function parsePeerPinnedService(value: string): { peerId: string; service: string } | null {
-  const separatorIndex = value.indexOf('@')
-  if (separatorIndex <= 0 || separatorIndex === value.length - 1) {
-    return null
-  }
-
-  const peerId = normalizePeerId(value.slice(0, separatorIndex))
-  const service = value.slice(separatorIndex + 1).trim()
-  if (!peerId || service.length === 0) {
-    return null
-  }
-  return { peerId, service }
 }
 
 export function extractRequestedService(request: SerializedHttpRequest): string | null {

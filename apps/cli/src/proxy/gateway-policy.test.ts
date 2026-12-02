@@ -1403,3 +1403,20 @@ test('a speech request the buyer cannot fund falls back to a free speech seller'
   // The dearest (most trusted) seller refused; the other paid one is skipped; the free one answered.
   assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [dearSpeech.peerId, freeSpeech.peerId])
 })
+
+test('an allowed AIR is never dispatched as a different AIR with the same canonical key (#1911)', async (t) => {
+  const sellingOnly = (seed: string, service: string): PeerInfo => ({
+    ...makePeer(seed, { input: 1, output: 1, trust: 70 }),
+    providerServiceApiProtocols: { openai: { services: { [service]: ['openai-chat-completions'] } } },
+  })
+  const policy = withPolicy({ allowedModels: ['runware:10@11'] })
+
+  const colliding = await startHarness(t, [sellingOnly('c', 'runware:101@1')])
+  const refused = await chat(colliding, policy, 'runware:10@11')
+  assert.notEqual(refused.status, 200)
+  assert.equal(colliding.dispatched.length, 0, 'the disallowed runware:101@1 offer gets no request')
+
+  const exact = await startHarness(t, [sellingOnly('d', 'runware:10@11')])
+  assert.equal((await chat(exact, policy, 'runware:10@11')).status, 200)
+  assert.equal(exact.dispatched[0]?.peerId, 'd'.repeat(40))
+})
