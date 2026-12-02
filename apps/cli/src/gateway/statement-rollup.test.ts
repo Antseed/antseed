@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { test } from 'node:test'
-import { restoreBeforeMigration } from './migration-test-helpers.js'
+import { pick, removeAdditiveMigrations, seeded, tempDir } from './rollup-test-helpers.js'
 import { statementRollupMigrationSql } from './statement-rollup-sql.js'
 import { GatewayStore, type StatementLineRow } from './store.js'
 
@@ -16,27 +13,6 @@ const PEER_A = 'a'.repeat(40)
 const PEER_B = 'b'.repeat(40)
 const ROUTER = 'c'.repeat(40)
 const IDENTITIES = ['default', 'team-a', 'shared']
-
-function tempDir(): { dir: string; cleanup: () => void } {
-  const dir = mkdtempSync(join(tmpdir(), 'antseed-statement-rollup-'))
-  return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
-}
-
-/** A small seeded generator (mulberry32), so a failing workload replays the same. */
-function seeded(seed: number): () => number {
-  let state = seed >>> 0
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0
-    let t = state
-    t = Math.imul(t ^ (t >>> 15), t | 1)
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
-    return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296
-  }
-}
-
-function pick<T>(random: () => number, values: readonly T[]): T {
-  return values[Math.floor(random() * values.length)]!
-}
 
 interface Workload {
   random: () => number
@@ -148,7 +124,7 @@ function assertRollupMatchesLedger(store: GatewayStore, w: Workload): void {
 
 test('the monthly statement rollup answers every statement read exactly as the ledger does', () => {
   for (const seed of [1, 2, 3]) {
-    const { dir, cleanup } = tempDir()
+    const { dir, cleanup } = tempDir('antseed-statement-rollup-')
     const store = new GatewayStore(dir, () => BASE + 8 * HOUR)
     try {
       const w = setUp(store, seed)
@@ -162,7 +138,7 @@ test('the monthly statement rollup answers every statement read exactly as the l
 })
 
 test('a request charged several times counts once per statement line and month', () => {
-  const { dir, cleanup } = tempDir()
+  const { dir, cleanup } = tempDir('antseed-statement-rollup-')
   const store = new GatewayStore(dir, () => BASE + 8 * HOUR)
   try {
     const { key } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
@@ -189,7 +165,7 @@ test('a request charged several times counts once per statement line and month',
 })
 
 test('statements read the rollup: they keep their lines without the ledger rows they came from', () => {
-  const { dir, cleanup } = tempDir()
+  const { dir, cleanup } = tempDir('antseed-statement-rollup-')
   const store = new GatewayStore(dir, () => BASE + 8 * HOUR)
   try {
     const w = setUp(store, 7)
@@ -223,7 +199,7 @@ function forgetRollup(dir: string): void {
 
 test('the backfill rolls up older spend exactly while new spend, outcomes and changes keep arriving', async () => {
   for (const seed of [11, 12, 13]) {
-    const { dir, cleanup } = tempDir()
+    const { dir, cleanup } = tempDir('antseed-statement-rollup-')
     try {
       let store = new GatewayStore(dir, () => BASE + 8 * HOUR)
       const w = setUp(store, seed)
@@ -254,7 +230,7 @@ test('the backfill rolls up older spend exactly while new spend, outcomes and ch
 })
 
 test('a statement backfill stopped early resumes where it left off, reading the ledger until done', async () => {
-  const { dir, cleanup } = tempDir()
+  const { dir, cleanup } = tempDir('antseed-statement-rollup-')
   try {
     let store = new GatewayStore(dir, () => BASE + 8 * HOUR)
     const w = setUp(store, 21)
@@ -280,12 +256,12 @@ test('a statement backfill stopped early resumes where it left off, reading the 
 })
 
 test('the migration takes a database from before it to the backfill, which rolls up its spend', async () => {
-  const { dir, cleanup } = tempDir()
+  const { dir, cleanup } = tempDir('antseed-statement-rollup-')
   try {
     let store = new GatewayStore(dir, () => BASE + 8 * HOUR)
     const w = setUp(store, 31)
     run(store, w, 600, BASE)
-    restoreBeforeMigration(store, statementRollupMigrationSql())
+    removeAdditiveMigrations(store, statementRollupMigrationSql())
     store.close()
 
     store = new GatewayStore(dir, () => BASE + 8 * HOUR)

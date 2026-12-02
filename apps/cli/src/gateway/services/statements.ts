@@ -22,7 +22,7 @@ export const STATEMENT_GRACE_MS = DAY_MS
  * When the chain explorer still cannot list a month's settlements this long after it ends, the statement is
  * issued without them (marked as not read) rather than staying a draft: the purchases are the gateway's own record.
  */
-export const SETTLEMENTS_WAIT_MS = 7 * DAY_MS
+export const ISSUE_WITHOUT_SETTLEMENTS_AFTER_MS = 7 * DAY_MS
 const OUTSIDE_TIMEOUT_MS = 10_000
 /** Settlements read per explorer page, and at most this many pages (50,000 settlements) per statement. */
 const SETTLEMENT_PAGE = 1000
@@ -82,17 +82,16 @@ export interface SettlementRead {
   indexed: Array<{ chainId: number; at: number }>
 }
 
+interface SettlementSource { collection: string; amount: string }
+/** The explorer's settlement volumes: one row per settled channel and transaction. */
+const VOLUME_SOURCE: SettlementSource = { collection: 'settlementVolumes', amount: 'deltaUsdc' }
 /**
- * Where an explorer lists settlements: its settlement volumes, one row per settled channel and transaction, or on
- * an explorer from before them, its per-service rows (three times as many, and missing a settlement that carried
- * no service usage, whose amount they add to the channel's next one).
+ * Per-service settlement rows, on an explorer from before settlement volumes: three times as many, and missing a
+ * settlement that carried no service usage, whose amount they add to the channel's next one.
  */
-const SETTLEMENT_SOURCES = [
-  { collection: 'settlementVolumes', amount: 'deltaUsdc' },
-  { collection: 'settlementServices', amount: 'deltaAmountUsdc' },
-] as const
+const LEGACY_SERVICE_SOURCE: SettlementSource = { collection: 'settlementServices', amount: 'deltaAmountUsdc' }
 
-/** The explorer's schema has no `source` (GraphQL validation names the field it could not query). */
+/** The explorer's schema has no such source (GraphQL validation names the field it could not query). */
 class UnknownSource extends Error {}
 
 /**
@@ -101,17 +100,15 @@ class UnknownSource extends Error {}
  * with how far the explorer had indexed when it answered.
  */
 export async function fetchSettlements(explorerUrl: string, buyer: string, from: number, to: number, fetchImpl: Fetch = fetch): Promise<SettlementRead> {
-  for (const source of SETTLEMENT_SOURCES) {
-    try {
-      return await fetchSettlementsFrom(source, explorerUrl, buyer, from, to, fetchImpl)
-    } catch (error) {
-      if (!(error instanceof UnknownSource) || source === SETTLEMENT_SOURCES.at(-1)) throw error
-    }
+  try {
+    return await fetchSettlementsFrom(VOLUME_SOURCE, explorerUrl, buyer, from, to, fetchImpl)
+  } catch (error) {
+    if (!(error instanceof UnknownSource)) throw error
   }
-  throw new Error('explorer: no settlement source')
+  return fetchSettlementsFrom(LEGACY_SERVICE_SOURCE, explorerUrl, buyer, from, to, fetchImpl)
 }
 
-async function fetchSettlementsFrom(source: typeof SETTLEMENT_SOURCES[number], explorerUrl: string, buyer: string, from: number, to: number,
+async function fetchSettlementsFrom(source: SettlementSource, explorerUrl: string, buyer: string, from: number, to: number,
   fetchImpl: Fetch): Promise<SettlementRead> {
   const merged = new Map<string, Settlement>()
   let indexed: SettlementRead['indexed'] = []
@@ -120,9 +117,9 @@ async function fetchSettlementsFrom(source: typeof SETTLEMENT_SOURCES[number], e
     // The checkpoint is read with the first page, so nothing indexed after it is taken for complete.
     const query = `query ($buyer: String!, $from: Int!, $to: Int!, $after: String) {
       ${after === null ? '_meta { status }' : ''}
-      ${source.collection}(where: { buyer: $buyer, timestamp_gte: $from, timestamp_lt: $to, ${source.amount}_gt: "0" },
+      settlements: ${source.collection}(where: { buyer: $buyer, timestamp_gte: $from, timestamp_lt: $to, ${source.amount}_gt: "0" },
         orderBy: "timestamp", orderDirection: "asc", limit: ${SETTLEMENT_PAGE}, after: $after) {
-        items { txHash seller channelId ${source.amount} timestamp }
+        items { txHash seller channelId amountUsdc: ${source.amount} timestamp }
         pageInfo { hasNextPage endCursor }
       }
     }`
@@ -130,17 +127,21 @@ async function fetchSettlementsFrom(source: typeof SETTLEMENT_SOURCES[number], e
     const response = await fetchWithTimeout(fetchImpl, `${explorerUrl.replace(/\/$/, '')}/graphql`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query, variables }),
     })
-    if (!response.ok) throw new Error(`explorer: HTTP ${response.status}`)
-    const body = await response.json() as {
-      data?: { _meta?: { status?: Record<string, { id?: unknown; block?: { timestamp?: unknown } }> } } & Record<string, { items?: Array<Record<string, unknown>>; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } } | undefined>
+    // A GraphQL server may answer a query it cannot validate with a 400 and the errors.
+    if (!response.ok && response.status !== 400) throw new Error(`explorer: HTTP ${response.status}`)
+    const body = await response.json().catch(() => ({})) as {
+      data?: {
+        _meta?: { status?: Record<string, { id?: unknown; block?: { timestamp?: unknown } }> }
+        settlements?: { items?: Array<Record<string, unknown>>; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } }
+      }
       errors?: Array<{ message?: string }>
     }
-    const result = body.data?.[source.collection]
+    const result = body.data?.settlements
     if (!result) {
-      const message = body.errors?.[0]?.message ?? 'no settlements in the answer'
       const unknown = after === null && body.errors?.some(({ message = '' }) => /Cannot query field|is not defined by type/.test(message)
         && (message.includes(`"${source.collection}"`) || message.includes(`"${source.amount}`)))
-      throw unknown ? new UnknownSource(`explorer: ${message}`) : new Error(`explorer: ${message}`)
+      if (unknown) throw new UnknownSource(`explorer: ${body.errors![0]!.message}`)
+      throw new Error(response.ok ? `explorer: ${body.errors?.[0]?.message ?? 'no settlements in the answer'}` : `explorer: HTTP ${response.status}`)
     }
     if (after === null) {
       indexed = Object.values(body.data?._meta?.status ?? {})
@@ -150,7 +151,7 @@ async function fetchSettlementsFrom(source: typeof SETTLEMENT_SOURCES[number], e
     for (const item of result.items ?? []) {
       const seller = String(item['seller'] ?? '').toLowerCase()
       const txHash = String(item['txHash'] ?? '').toLowerCase()
-      const amount = Number(item[source.amount] ?? 0)
+      const amount = Number(item['amountUsdc'] ?? 0)
       if (!seller || !txHash || !Number.isSafeInteger(amount)) continue
       // One transaction can settle several channels (or services) of a seller; one row per seller and transaction.
       const key = `${seller}:${txHash}`

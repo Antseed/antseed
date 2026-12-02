@@ -76,7 +76,7 @@ export interface WalletRouteOverrides {
   /** A member's wallet credentials (lower-case addresses, when added) and credential count; defaults to auth's credentials table. */
   memberWallets?: (memberId: string) => { wallets: Array<{ id: string; address: string; createdAt: number }>; total: number }
   /** Purchase statements' outside reads (the chain explorer, the buyer's peers), and how long one waits for the explorer. */
-  statements?: Pick<StatementRouteSeams, 'fetchSettlements' | 'peers' | 'settlementsWaitMs'>
+  statements?: Pick<StatementRouteSeams, 'fetchSettlements' | 'peers' | 'settlementsResponseDeadlineMs'>
 }
 
 interface WorkspaceWallet {

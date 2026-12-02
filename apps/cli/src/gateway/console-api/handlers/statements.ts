@@ -14,7 +14,7 @@ import { errorMessage } from '../../errors.js'
 import { listNetworkPeers } from '../../services/network.js'
 import {
   buildStatement, fetchSettlements, periodBounds, periodsSince,
-  SETTLEMENTS_WAIT_MS, statementFunding, statementReference, STATEMENT_GRACE_MS, type SettlementRead,
+  ISSUE_WITHOUT_SETTLEMENTS_AFTER_MS, statementFunding, statementReference, STATEMENT_GRACE_MS, type SettlementRead,
 } from '../../services/statements.js'
 import type { BillingProfileRecord, WorkspaceRecord } from '../../store.js'
 import { usdcToDecimalString } from '../../money.js'
@@ -38,7 +38,7 @@ export interface StatementRouteSeams {
   /** The peer each of the buyer identity's payment channels paid, by channel id. */
   channelPeers?: (identity: string) => Promise<Map<string, string>>
   /** How long a statement waits for the explorer's settlements before it answers without them. */
-  settlementsWaitMs?: number
+  settlementsResponseDeadlineMs?: number
 }
 
 const SETTLEMENTS_TTL_MS = 5 * 60 * 1000
@@ -48,7 +48,7 @@ const SETTLEMENTS_STALE_MS = 60 * 60 * 1000
  * A wallet with many settlements takes the explorer a page a second to list: the statement answers without
  * them after this long (marked pending), and the read goes on, so a later view finds them.
  */
-const SETTLEMENTS_WAIT_FOR_MS = 2_000
+const SETTLEMENTS_RESPONSE_DEADLINE_MS = 2_000
 const PEERS_TTL_MS = 5 * 60 * 1000
 
 function profileView(profile: BillingProfileRecord): BillingProfile {
@@ -161,7 +161,7 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
         ? withDeadlineFallback(() => cache.read(`settlements:${wallet.toLowerCase()}:${period}`, { ttlMs: SETTLEMENTS_TTL_MS, staleWhileRevalidateMs: SETTLEMENTS_STALE_MS },
           () => settlementsOf(explorerUrl, wallet, bounds.from, bounds.to))
           .catch((err: unknown) => { deps.log(`console: settlements not read from ${explorerUrl}: ${errorMessage(err)}`); return null }),
-        seams.settlementsWaitMs ?? SETTLEMENTS_WAIT_FOR_MS, 'pending' as const)
+        seams.settlementsResponseDeadlineMs ?? SETTLEMENTS_RESPONSE_DEADLINE_MS, 'pending' as const)
         : Promise.resolve(null),
       // Settlements name the address paid; the buyer's channels name the peer, which differs for a delegated seller.
       explorerUrl && wallet
@@ -189,7 +189,7 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
     // every outside read answered now (a value cached before a failed refresh is not enough) and covers the month,
     // except the explorer's after a week: then it is issued without settlements, unless they are still loading.
     const final = now >= bounds.to + STATEMENT_GRACE_MS && buyer !== null && channelsKnown && !settlementsPending
-      && (explorerComplete || now >= bounds.to + SETTLEMENTS_WAIT_MS)
+      && (explorerComplete || now >= bounds.to + ISSUE_WITHOUT_SETTLEMENTS_AFTER_MS)
     // A list that may be incomplete or another chain's is never shown as the payments, in a draft or a final statement.
     const settlements = settlementsComplete ? settlementsRead?.value.settlements ?? null : null
     const statement = buildStatement({

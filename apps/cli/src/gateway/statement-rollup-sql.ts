@@ -53,25 +53,31 @@ function keys(alias: string): string[] {
   ]
 }
 
+type Total = typeof TOTALS[number]
+
 /** What spend row `alias` adds (`sign` 1) or takes back (-1), counting its request unless `counted` says not. */
-function totals(alias: string, counted: string, sign: 1 | -1): string[] {
+function totals(alias: string, counted: string, sign: 1 | -1): Record<Total, string> {
   const s = sign === 1 ? '' : '-'
-  return [
-    `${s}(CASE WHEN ${alias}.request_tag IS NULL OR NOT ${counted} THEN 1 ELSE 0 END)`,
-    `${s}${alias}.input_tokens`,
-    `${s}${alias}.cached_input_tokens`,
-    `${s}${alias}.output_tokens`,
-    `${s}(-${alias}.amount_usdc)`,
-  ]
+  return {
+    requests: `${s}(CASE WHEN ${alias}.request_tag IS NULL OR NOT ${counted} THEN 1 ELSE 0 END)`,
+    input_tokens: `${s}${alias}.input_tokens`,
+    cached_input_tokens: `${s}${alias}.cached_input_tokens`,
+    output_tokens: `${s}${alias}.output_tokens`,
+    spent_usdc: `${s}(-${alias}.amount_usdc)`,
+  }
 }
 
-/** `INSERT … SELECT` into the rollup, adding `values` (keys, then totals) to the row of their keys. */
-function upsert(values: string[], tail: string, grouped = false): string {
+/**
+ * `INSERT … SELECT` into the rollup, adding `totals` to the row of `keys`. `tail` (FROM and WHERE) completes the
+ * SELECT; `grouped` sums many source rows per key (GROUP BY the keys' positions).
+ */
+function upsert(keys: string[], totals: Record<Total, string>, tail: string, grouped = false): string {
+  const values = TOTALS.map((column) => grouped ? `SUM(${totals[column]})` : totals[column])
   return `
     INSERT INTO statement_monthly (${KEY_COLUMNS}, ${TOTALS.join(', ')})
-    SELECT ${values.join(', ')}
+    SELECT ${[...keys, ...values].join(', ')}
     ${tail}
-    ${grouped ? 'GROUP BY 1, 2, 3, 4, 5, 6' : ''}
+    ${grouped ? `GROUP BY ${keys.map((_, index) => index + 1).join(', ')}` : ''}
     ON CONFLICT (${KEY_COLUMNS}) DO UPDATE SET
       ${TOTALS.map((column) => `${column} = ${column} + excluded.${column}`).join(',\n      ')};`
 }
@@ -102,11 +108,11 @@ export function statementRollupMigrationSql(): string {
   );
   INSERT INTO statement_rollup_state (id, ledger_from, ledger_cursor) SELECT 1, COALESCE((SELECT MAX(id) FROM ledger_entries), 0), 0;
   CREATE TRIGGER statement_monthly_ledger_insert AFTER INSERT ON ledger_entries WHEN ${PAID('NEW')} AND ${kept('NEW')} BEGIN
-    ${upsert([...keys('NEW'), ...totals('NEW', rolledSibling('NEW'), 1)], 'WHERE true')}
+    ${upsert(keys('NEW'), totals('NEW', rolledSibling('NEW'), 1), 'WHERE true')}
   END;
   CREATE TRIGGER statement_monthly_ledger_update AFTER UPDATE ON ledger_entries WHEN (${CHANGED}) AND ${kept('OLD')} BEGIN
-    ${upsert([...keys('OLD'), ...totals('OLD', rolledSibling('OLD'), -1)], `WHERE ${PAID('OLD')}`)}
-    ${upsert([...keys('NEW'), ...totals('NEW', rolledSibling('NEW'), 1)], `WHERE ${PAID('NEW')}`)}
+    ${upsert(keys('OLD'), totals('OLD', rolledSibling('OLD'), -1), `WHERE ${PAID('OLD')}`)}
+    ${upsert(keys('NEW'), totals('NEW', rolledSibling('NEW'), 1), `WHERE ${PAID('NEW')}`)}
   END;
   `
 }
@@ -118,6 +124,5 @@ export function statementRollupMigrationSql(): string {
  */
 export function statementRollupBackfillSql(): string {
   const rolled = 't.id < b.id OR t.id > (SELECT ledger_from FROM statement_rollup_state WHERE id = 1)'
-  const summed = totals('b', sameLine('b', rolled), 1).map((value) => `SUM(${value})`)
-  return upsert([...keys('b'), ...summed], `FROM ledger_entries b WHERE b.id > ? AND b.id <= ? AND ${PAID('b')}`, true)
+  return upsert(keys('b'), totals('b', sameLine('b', rolled), 1), `FROM ledger_entries b WHERE b.id > ? AND b.id <= ? AND ${PAID('b')}`, true)
 }

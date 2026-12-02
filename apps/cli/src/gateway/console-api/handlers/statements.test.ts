@@ -105,7 +105,7 @@ function setup(): ConsoleRouter {
           indexed: [{ chainId: CHAIN.evmChainId, at: indexedAt }, ...(alsoIndexed ? [{ chainId: 1, at: Date.UTC(2030, 0, 1) }] : [])],
         }
       },
-      settlementsWaitMs: 50,
+      settlementsResponseDeadlineMs: 50,
       peers: async () => new Map([[SELLER_A, { name: 'Northwind', verificationLinks: [{ kind: 'domain' as const, label: 'northwind.example', href: 'https://northwind.example' }] }]]),
     },
   })

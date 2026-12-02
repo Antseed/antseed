@@ -397,7 +397,8 @@ export function StatementPage({ period }: { period: string }) {
 
               <h2 className="gc-statement__heading">Purchases by provider</h2>
               {doc.suppliers.length === 0
-                ? <p className="gc-muted">No paid requests this month.</p>
+                // Settlements paying earlier months add their providers here once read.
+                ? <p className="gc-muted">No paid requests this month.{doc.settlementsPending && ` ${LOADING_SETTLEMENTS}`}</p>
                 : details
                   ? doc.suppliers.map((supplier, index) => <Supplier key={supplier.peerId || index} supplier={supplier} index={index} statement={doc} network={network} txLink={txLink} />)
                   : <SupplierSummary statement={doc} network={network} />}
@@ -444,11 +445,11 @@ export function StatementPage({ period }: { period: string }) {
             </article>
             <div className="gc-inline gc-inline--wrap gc-no-print">
               <Switch checked={details} onChange={showDetails} label="Model details" />
-              <Button leadingIcon={<Icon.download size={14} />} onClick={() => window.print()}>Print or save as PDF</Button>
-              {/* The CSV lists every settlement: not before they are read, or it would look like a month without any. */}
+              {/* A saved copy never updates: not before the settlements are read, or it would look like a month without them. */}
+              <Button leadingIcon={<Icon.download size={14} />} onClick={() => window.print()} disabled={doc.settlementsPending}>Print or save as PDF</Button>
               <Button variant="outline" leadingIcon={<Icon.download size={14} />} onClick={() => downloadCsv(doc, details)} disabled={doc.settlementsPending}>Download CSV</Button>
               {doc.status === 'open' && <Button variant="outline" onClick={() => setEditing(true)}>Billing details</Button>}
-              {doc.settlementsPending && <span className="gc-muted">The CSV is ready once the settlements load.</span>}
+              {doc.settlementsPending && <span className="gc-muted">The PDF and CSV are ready once the settlements load.</span>}
             </div>
           </>
         )}
