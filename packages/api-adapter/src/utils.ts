@@ -881,7 +881,8 @@ export function responsesAnswerFromSse(text: string): Record<string, unknown> | 
       finishedItems.set(data.output_index as number, data.item);
       continue;
     }
-    if (type === 'response.failed') return failed(responsesFailure(asRecord(data.response), 'failed') ?? answerFailure(data));
+    // A failed record says why in its error, as responsesFailure reads it for the status `failed`.
+    if (type === 'response.failed') return failed(answerFailure(asRecord(data.response)));
     if (type === 'response.completed' || type === 'response.incomplete') {
       const response = asRecord(data.response);
       const listed = Array.isArray(response.output) && response.output.length > 0;
