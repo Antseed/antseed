@@ -39,6 +39,7 @@ import {
   deriveSessionKeys,
   generateEphemeralKeyPair,
 } from "./secure-channel.js";
+import { RequestRateLimiter } from "./request-rate-limiter.js";
 
 let _nodeDatachannel: typeof import("node-datachannel") | null = null;
 
@@ -126,6 +127,12 @@ export interface ConnectionManagerOptions {
    * raise it for a seller every buyer reaches through one address (a TLS gateway or forwarder).
    */
   maxInboundConnectionsPerIp?: number;
+  /**
+   * `GET /metadata` requests answered per remote IP per minute; past it the
+   * request gets 429. Loopback clients are not limited. 0 turns the limit off.
+   * Default DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE.
+   */
+  metadataRequestsPerIpPerMinute?: number;
 }
 type InitialWireMessage =
   | {
@@ -583,6 +590,8 @@ export const DEFAULT_MAX_INBOUND_CONNECTIONS = 2048;
  * however many peers are connected.
  */
 const MAX_PENDING_INBOUND_SOCKETS = 256;
+/** Metadata requests one IP gets answered per minute by default; discovery fetches far less often. */
+export const DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE = 60;
 
 /** Manages all peer connections and optional inbound listening. */
 export class ConnectionManager extends EventEmitter {
@@ -595,6 +604,9 @@ export class ConnectionManager extends EventEmitter {
   private _server: net.Server | null = null;
   private _transportMode: TransportMode;
   private _metadataProvider: MetadataProvider | null = null;
+  /** The JSON body served for each metadata document, made once per document instead of once per request. */
+  private _metadataBodies = new WeakMap<object, string>();
+  private _metadataRateLimiter: RequestRateLimiter;
   private _requireSecureTransport: boolean;
   private _acceptInboundAddress: ((remoteAddress: string) => boolean) | null;
   private _ipConnectionCounts = new Map<string, number>();
@@ -614,6 +626,9 @@ export class ConnectionManager extends EventEmitter {
     this._acceptInboundAddress = options?.acceptInboundAddress ?? null;
     this._maxInboundConnections = options?.maxInboundConnections ?? DEFAULT_MAX_INBOUND_CONNECTIONS;
     this._maxInboundConnectionsPerIp = options?.maxInboundConnectionsPerIp ?? DEFAULT_MAX_INBOUND_CONNECTIONS_PER_IP;
+    this._metadataRateLimiter = new RequestRateLimiter(
+      options?.metadataRequestsPerIpPerMinute ?? DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE,
+    );
   }
 
   static async init(iceConfig?: IceConfig, options?: ConnectionManagerOptions): Promise<ConnectionManager> {
@@ -1198,8 +1213,10 @@ export class ConnectionManager extends EventEmitter {
     requestedVersion: number | undefined,
   ): void {
     const url = requestLine.split(" ")[1] ?? "";
+    const ip = socket.remoteAddress ?? "unknown";
     let statusLine: string;
     let body: string;
+    let extraHeaders = "";
 
     if (refused) {
       statusLine = "403 Forbidden";
@@ -1207,6 +1224,10 @@ export class ConnectionManager extends EventEmitter {
     } else if (url !== "/metadata") {
       statusLine = "404 Not Found";
       body = JSON.stringify({ error: "not found" });
+    } else if (!isLoopbackAddress(ip) && !this._metadataRateLimiter.allow(ip)) {
+      statusLine = "429 Too Many Requests";
+      body = JSON.stringify({ error: "too many requests" });
+      extraHeaders = `Retry-After: ${this._metadataRateLimiter.retryAfterSeconds(ip)}\r\n`;
     } else if (!this._metadataProvider) {
       statusLine = "503 Service Unavailable";
       body = JSON.stringify({ error: "metadata not available" });
@@ -1217,7 +1238,12 @@ export class ConnectionManager extends EventEmitter {
         body = JSON.stringify({ error: "metadata not available" });
       } else {
         statusLine = "200 OK";
-        body = JSON.stringify(metadata);
+        let cached = this._metadataBodies.get(metadata);
+        if (cached === undefined) {
+          cached = JSON.stringify(metadata);
+          this._metadataBodies.set(metadata, cached);
+        }
+        body = cached;
       }
     }
 
@@ -1226,6 +1252,7 @@ export class ConnectionManager extends EventEmitter {
       `Content-Type: application/json\r\n` +
       `Content-Length: ${Buffer.byteLength(body)}\r\n` +
       `Date: ${new Date().toUTCString()}\r\n` +
+      extraHeaders +
       `Connection: close\r\n` +
       `\r\n` +
       body,
@@ -1584,4 +1611,8 @@ export class ConnectionManager extends EventEmitter {
       this.emit("error", err);
     }
   }
+}
+
+function isLoopbackAddress(ip: string): boolean {
+  return ip === "::1" || ip.startsWith("127.") || ip.startsWith("::ffff:127.");
 }
