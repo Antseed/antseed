@@ -407,6 +407,28 @@ describe('HttpRelay', () => {
     expect(sentHeaders['x-custom']).toBe('keep-me');
   });
 
+  it('never sends the buyer peer id or any other Antseed header to the upstream', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    const relay = new HttpRelay(makeConfig(), { onResponse: () => {} });
+    await relay.handleRequest(makeRequest({
+      headers: {
+        'content-type': 'application/json',
+        'x-antseed-buyer-peer-id': '<peerId>',
+        'X-Antseed-Channel-Binding': 'binding',
+        'x-antseed-free-tier-delegations': 'delegations',
+        'x-antseed-pin-peer': '<peerId>',
+        'x-custom': 'keep-me',
+      },
+    }));
+
+    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const sentHeaders = opts.headers as Record<string, string>;
+    expect(Object.keys(sentHeaders).filter((name) => name.toLowerCase().startsWith('x-antseed-'))).toEqual([]);
+    expect(sentHeaders['x-custom']).toBe('keep-me');
+    expect(sentHeaders['content-type']).toBe('application/json');
+  });
+
   it('uses tokenProvider when present', async () => {
     fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
 
