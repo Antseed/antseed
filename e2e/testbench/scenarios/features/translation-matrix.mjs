@@ -13,10 +13,15 @@
 // - OpenAI Chat Completions: `finish_reason` stop, length, tool_calls or content_filter; cached tokens in
 //   `usage.prompt_tokens_details.cached_tokens`; structured output in `response_format`
 //   (`{ type: 'json_schema', json_schema: { name, schema, strict } }`, `ResponseFormatJSONSchema` in openai). The
-//   SDK's stream helper throws on a stream that ends with no finish_reason or carries an `error`.
+//   SDK's stream helper throws on a stream that ends with no finish_reason. An OpenAI stream carries a failure as
+//   JSON with an `error`, which the SDK throws as an APIError (`core/streaming` in openai); a passed-through stream
+//   that fails mid-way instead ends with the seller relay's own frame, `event: error` and a plain-text `data` line,
+//   which the SDK cannot parse and throws as a SyntaxError. That frame is a relay defect, so this client is held
+//   only to a throw with no HTTP status.
 // - OpenAI Responses: a reply cut at a limit ends `incomplete` with `incomplete_details.reason` max_output_tokens or
 //   content_filter, an item is in_progress, completed or incomplete
-//   (developers.openai.com/api/reference/resources/responses); a stream that fails ends with `response.failed`.
+//   (developers.openai.com/api/reference/resources/responses); a stream that fails ends with `response.failed`,
+//   whose `error.code` is one of `ResponseError.code` in openai.
 //   Cached tokens in `usage.input_tokens_details.cached_tokens`; structured output in `text.format`
 //   (`{ type: 'json_schema', name, schema, strict }`, developers.openai.com/api/docs/guides/structured-outputs).
 //
@@ -98,6 +103,8 @@ const shapeOf = (script) => ({ prompt: QUESTION, tools: TOOL_SCRIPTS.has(script)
 const MESSAGES_STOP_REASONS = ['end_turn', 'max_tokens', 'stop_sequence', 'tool_use', 'pause_turn', 'refusal'];
 // Every `incomplete_details.reason` the Responses API defines (`Response.IncompleteDetails` in openai).
 const RESPONSES_INCOMPLETE_REASONS = ['max_output_tokens', 'max_messages', 'content_filter', 'steered'];
+// Every `error.code` a Responses answer can carry (`ResponseError.code` in openai).
+const RESPONSES_ERROR_CODES = ['server_error', 'rate_limit_exceeded', 'invalid_prompt', 'data_residency_mismatch', 'bio_policy', 'misalignment_policy_violation', 'vector_store_timeout', 'invalid_image', 'invalid_image_format', 'invalid_base64_image', 'invalid_image_url', 'image_too_large', 'image_too_small', 'image_parse_error', 'image_content_policy_violation', 'invalid_image_mode', 'image_file_too_large', 'unsupported_image_media_type', 'empty_image_file', 'failed_to_download_image', 'image_file_not_found'];
 const WEATHER = { name: SCRIPTED.toolName, description: 'The weather in a city', schema: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } };
 // The structured answer's schema. Strict mode needs every property required and no others allowed.
 const FORECAST = { name: 'forecast', schema: { type: 'object', properties: { city: { type: 'string' }, temperature_c: { type: 'number' } }, required: ['city', 'temperature_c'], additionalProperties: false } };
@@ -218,15 +225,18 @@ export function expectations({ client, script, stream, seen, live = false, upstr
 
   if (script === 'fail' || script === 'no-finish') {
     // An answer that never finished never reads as one.
+    // Mid-stream there is no HTTP status left to fail with: a status means the request failed before its stream.
     if (client === 'responses' && stream) {
-      expect('ends as response.failed, never completed', read && seen.status === 'failed' && Boolean(seen.responseError?.code));
+      expect('ends as response.failed with an error the Responses API defines, never completed', read && seen.status === 'failed'
+        && RESPONSES_ERROR_CODES.includes(seen.responseError?.code) && typeof seen.responseError?.message === 'string' && seen.responseError.message.length > 0);
     } else if (client === 'messages' && stream) {
       // The SDK raises an `event: error` frame as an APIError.
-      expect('the SDK throws the stream\'s error event', threw && seen.error.name === 'APIError');
+      expect('the SDK throws the stream\'s error event', threw && seen.error.name === 'APIError' && seen.error.status === null);
     } else if (!stream) {
       expect('the SDK throws a server error', threw && seen.error.status >= 500);
     } else {
-      expect('the SDK throws', threw);
+      // The relay's plain-text error frame, or a stream with no finish_reason (see the header).
+      expect('the SDK throws mid-stream', threw && seen.error.status === null);
     }
     return checks;
   }
