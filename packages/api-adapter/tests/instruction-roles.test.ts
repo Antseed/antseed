@@ -97,7 +97,7 @@ describe('instructions sent as Chat Completions messages', () => {
     expect(body.instructions).toBe('First rule.\n\nSecond rule.');
     expect(body.input).toEqual([
       userItem('one'),
-      assistantItem('two'),
+      { type: 'message', role: 'assistant', content: 'two' },
       userItem('three'),
     ]);
   });

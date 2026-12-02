@@ -718,7 +718,7 @@ describe('transformRequest anthropic to responses', () => {
     const body = JSON.parse(new TextDecoder().decode(transformed!.request.body)) as Record<string, unknown>;
 
     expect(body.input).toEqual([
-      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'I will search.' }] },
+      { type: 'message', role: 'assistant', content: 'I will search.' },
       {
         type: 'function_call',
         id: 'fc_toolu_1',

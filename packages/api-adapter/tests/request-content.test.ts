@@ -79,3 +79,29 @@ describe('a Responses input item with a role and no type', () => {
   });
 });
 
+describe('assistant history sent to a Responses seller', () => {
+  it('is an input message with the text as its content, as EasyInputMessage declares', () => {
+    const body = translate(CHAT, RESPONSES, {
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Hello.' },
+        { role: 'user', content: 'again' },
+      ],
+    });
+
+    expect((body.input as unknown[])[1]).toEqual({ type: 'message', role: 'assistant', content: 'Hello.' });
+  });
+
+  it('joins the text blocks of a Messages assistant turn into that content', () => {
+    const body = translate(MESSAGES, RESPONSES, {
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: [{ type: 'text', text: 'Checking.' }, { type: 'text', text: 'Done.' }] },
+        { role: 'user', content: 'thanks' },
+      ],
+    });
+
+    expect((body.input as unknown[])[1]).toEqual({ type: 'message', role: 'assistant', content: 'Checking.\nDone.' });
+  });
+});
+

@@ -301,10 +301,14 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
 
   for (const item of request.input) {
     if (item.type === 'message') {
+      // An assistant turn goes back as an EasyInputMessage with its text as the content: the input content
+      // list holds input parts only, and an output message needs an id and a status the request has none of.
       input.push({
         type: 'message',
         role: item.role,
-        content: renderCanonicalContentToOpenAIResponses(item.content, item.role),
+        content: item.role === 'assistant'
+          ? textFromCanonicalContent(item.content)
+          : renderCanonicalContentToOpenAIResponses(item.content),
         ...(item.role === 'assistant' && item.phase ? { phase: item.phase } : {}),
       });
       continue;
@@ -1103,12 +1107,11 @@ function renderCanonicalContentToOpenAIChat(content: CanonicalContentPart[]): st
   return rendered;
 }
 
-function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[], role: 'user' | 'assistant'): unknown[] {
-  const textType = role === 'assistant' ? 'output_text' : 'input_text';
+function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[]): unknown[] {
   const rendered: unknown[] = [];
   for (const part of content) {
     if (part.type === 'text') {
-      if (part.text.length > 0) rendered.push({ type: textType, text: part.text });
+      if (part.text.length > 0) rendered.push({ type: 'input_text', text: part.text });
       continue;
     }
     const url = imageUrlFromCanonicalPart(part);
