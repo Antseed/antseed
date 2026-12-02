@@ -126,6 +126,9 @@ import {
   REQUIRED_PARAMETERS_HEADER,
   resolvePeerRoutePlan,
   selectCandidatePeersForRouting,
+  translationRefusal,
+  untranslatableRequestBody,
+  untranslatableRouteRefusal,
   type CandidatePeerRouteSelection,
   type PeerProtocolRoutePlan,
 } from './routing.js'
@@ -2019,7 +2022,7 @@ export class BuyerProxy {
     const speechCharacters = typeof speechBody?.['input'] === 'string' ? [...speechBody['input']].length : null
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, 'strict', voice)
+        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, 'strict', { voice, request })
       if (!plan?.serviceId) continue
       const offer = findAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
       if (!offer) continue
@@ -4721,6 +4724,16 @@ export class BuyerProxy {
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()))
+      if (candidates.length === 0) {
+        // The router could only have picked sellers that reach the request's API through a translation.
+        const requestProtocol = detectRequestServiceApiProtocol(request)
+        const untranslatable = untranslatableRouteRefusal(peers, request, requestProtocol, null, getExplicitProviderOverride(request), 'strict')
+        if (untranslatable) {
+          log(`Request rejected: only a native seller can serve it (${untranslatable.param})`)
+          sendJson(res, 400, untranslatableRequestBody(requestProtocol, untranslatable))
+          return
+        }
+      }
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
@@ -5118,7 +5131,7 @@ export class BuyerProxy {
         }
       }
       const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
-        selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, 'strict', requestedVoice)
+        selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, 'strict', { voice: requestedVoice, request: serializedReq })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
       const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
@@ -5159,6 +5172,13 @@ export class BuyerProxy {
       const requireVerified = effectivePolicy?.requireVerified === true
       const requireTee = effectivePolicy?.requireTee === true
       if (candidates.length === 0) {
+        // Only a seller of the request's own API can serve it, and the model's sellers reach that API
+        // only through a translation, which would turn it into a generation the client did not ask for.
+        const untranslatable = untranslatableRouteRefusal(discoveredPeers, serializedReq, requestProtocol, requestedService, explicitProvider, 'strict')
+        if (untranslatable) {
+          log(`Request rejected: only a native seller can serve it (${untranslatable.param})`)
+          return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify(untranslatableRequestBody(requestProtocol, untranslatable)))
+        }
         // Every seller of the model was left out only for not offering the voice asked for.
         const voiceVerdicts = verdicts.filter((verdict) => verdict.reasons.includes(UNSUPPORTED_VOICE_REASON))
         if (voiceVerdicts.length > 0 && voiceVerdicts.length === verdicts.length) {
@@ -5182,13 +5202,13 @@ export class BuyerProxy {
         // could and policy ruled it out, the policy answer below is the true one.
         const healthyRouteExists = modelPeers.some((peer) => {
           const plan = modelPlans.get(peer.peerId)
-            ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, 'strict')
+            ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, 'strict', { request: serializedReq })
           return plan?.serviceId != null
             && findMissingRouteParameters(peer, plan, requestedService, routeRequiredParameters).length === 0
         })
         const failingRoutes = healthyRouteExists
           ? []
-          : findFailingServiceRoutes(discoveredPeers, requestProtocol, requestedService, explicitProvider, routeRequiredParameters)
+          : findFailingServiceRoutes(discoveredPeers, requestProtocol, requestedService, explicitProvider, routeRequiredParameters, serializedReq)
         if (failingRoutes.length > 0) {
           const latest = failingRoutes.reduce((a, b) => ((b.health.checkedAt ?? 0) > (a.health.checkedAt ?? 0) ? b : a))
           const sellers = new Set(failingRoutes.map((route) => route.peerId)).size
@@ -5437,7 +5457,7 @@ export class BuyerProxy {
       requestedService,
       explicitProvider,
       'lenient',
-      requestedVoice,
+      { voice: requestedVoice, request: serializedReq },
     )
 
     let hasForcedRefresh = false
@@ -5505,6 +5525,13 @@ export class BuyerProxy {
     }
 
     if (routingPeers.length === 0) {
+      // A pinned seller that speaks the request's API only through a translation cannot take a request
+      // only a seller of that API can serve.
+      const untranslatable = untranslatableRouteRefusal(narrowToPinned(discoveredPeers), serializedReq, requestProtocol, requestedService, explicitProvider, 'lenient')
+      if (untranslatable) {
+        log(`Pinned peer ${pinnedPeerId.slice(0, 12)}... reaches this request's API only through a translation (${untranslatable.param})`)
+        return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify(untranslatableRequestBody(requestProtocol, untranslatable)))
+      }
       const protocolLabel = requestProtocol ? `protocol=${requestProtocol}` : 'protocol=unknown'
       const providerLabel = explicitProvider ? `provider=${explicitProvider}` : 'provider=auto'
       const serviceLabel = requestedService ? `service=${requestedService}` : 'service=none'
@@ -5533,7 +5560,7 @@ export class BuyerProxy {
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
     const selectedPlan = routingPlans.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, 'lenient', requestedVoice)
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, 'lenient', { voice: requestedVoice, request: serializedReq })
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
@@ -5806,7 +5833,7 @@ export class BuyerProxy {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
     const gatewayAutoRoute = gatewayRouted && !pinned
     const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, 'lenient')
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, 'lenient', { request: serializedReq })
 
     if (!selectedRoutePlan) {
       return { done: false, statusCode: 502, responseBody: Buffer.from('No compatible provider route'), responseHeaders: { 'content-type': 'text/plain' }, errorMessage: null }
@@ -5911,6 +5938,13 @@ export class BuyerProxy {
         streamRequested: clientWantsStreaming,
       })
       if (!transformed) {
+        // Routing plans no translated route for such a request; this guards a plan made without it.
+        const untranslatable = translationRefusal(requestForPeer, strategy.from, strategy.to)
+        if (untranslatable) {
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(untranslatableRequestBody(requestProtocol, untranslatable)))
+          return { done: true }
+        }
         res.writeHead(502, { 'content-type': 'text/plain' })
         res.end(`Failed to transform request for ${transformKey}`)
         return { done: true }
