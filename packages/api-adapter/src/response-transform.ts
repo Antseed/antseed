@@ -11,7 +11,7 @@ import {
   type NamespacedToolNames,
 } from './canonical.js';
 import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
-import { encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, reasoningUsageFields, responsesEndTurn, type ReportedUsage } from './utils.js';
+import { chatFinishReason, encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, reasoningUsageFields, responsesEndTurn, type ReportedUsage } from './utils.js';
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -328,7 +328,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
     });
   }
 
-  pushChunk({}, response.stopReason ?? 'stop', {
+  pushChunk({}, chatFinishReason(response.stopReason, toolCallIndex > 0), {
     prompt_tokens: response.usage.inputTokens,
     completion_tokens: response.usage.outputTokens,
     total_tokens: response.usage.inputTokens + response.usage.outputTokens,

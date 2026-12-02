@@ -5,6 +5,7 @@ import {
   chatReasoningText,
   extractReportedUsage,
   hasReasoningText,
+  chatFinishReason,
   mapFinishReasonToAnthropicStopReason,
   openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
@@ -1047,7 +1048,7 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
         ...(response.reasoning ? { reasoning_content: response.reasoning } : {}),
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
       },
-      finish_reason: response.stopReason ?? (toolCalls.length > 0 ? 'tool_calls' : 'stop'),
+      finish_reason: chatFinishReason(response.stopReason, toolCalls.length > 0),
     }],
     usage: openAIChatUsage(response.usage),
   };
@@ -1133,8 +1134,7 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
     model: response.model,
     content,
     // Never null in a whole Messages answer: one that ended without saying why stopped on its own, or to call its tools.
-    stop_reason: mapFinishReasonToAnthropicStopReason(response.stopReason)
-      ?? (content.some((block) => block.type === 'tool_use') ? 'tool_use' : 'end_turn'),
+    stop_reason: mapFinishReasonToAnthropicStopReason(response.stopReason, content.some((block) => block.type === 'tool_use')),
     stop_sequence: null,
     usage: anthropicUsage(response.usage),
   };
