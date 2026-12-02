@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { LIVE_SCRIPTS, MAX_TOKENS, PENDING, SCRIPTS, askCases, caseFilter, expectations, holdPending, matrixCases } from '../scenarios/features/translation-matrix.mjs';
-import { MOCK_MESSAGES_KEPT, MOCK_SCRIPTS, MOCK_USAGE, startMock } from '../lib/mock.mjs';
+import { LIVE_SCRIPTS, MAX_TOKENS, PENDING, SCRIPTS, SELLERS, askCases, caseFilter, chargeChecks, clientErrorShape, expectations as checksOf, holdPending, matrixCases } from '../scenarios/features/translation-matrix.mjs';
+import { MOCK_MESSAGES_KEPT, MOCK_SCRIPTS, MOCK_USAGE, SCRIPTED, SCRIPTS_BY_API, startMock } from '../lib/mock.mjs';
 
 const failed = (checks) => checks.filter(([, ok]) => !ok).map(([label]) => label);
+// A streamed answer the fixtures below describe: its text deltas, as a client read them, add up to its text.
+const expectations = (args) => checksOf(args.stream && !args.seen.error && args.seen.streamedText === undefined ? { ...args, seen: { ...args.seen, streamedText: args.seen.text } } : args);
 
 // Entries of the shape `PENDING` takes, for the tests of how a held check works: the branch itself holds none.
 const HELD = {
@@ -58,7 +60,7 @@ describe('translation matrix', () => {
     assert.deepEqual(ids('structured,json', true), ['messages-json-structured', 'chat-json-structured', 'responses-json-structured']);
     assert.deepEqual(ids('fail', true), []);
     assert.equal(caseFilter('')({ id: 'x' }), true);
-    assert.throws(() => caseFilter('messages,tools'), /names no client, script, mode or case: tools/);
+    assert.throws(() => caseFilter('messages,tools'), /names no client, seller, script, mode or case: tools/);
     assert.throws(() => caseFilter('chat-stream-nope'), /chat-stream-nope/);
     // A stream-only script has no unstreamed case.
     assert.throws(() => caseFilter('chat-json-no-finish'), /chat-json-no-finish/);
@@ -105,18 +107,143 @@ describe('translation matrix', () => {
     assert.deepEqual(failed(expectations({ client: 'chat', script: 'length', stream: true, seen: { ...cut, finishReason: 'stop' }, live: true })), ['finish_reason length']);
   });
 
-  it('holds a failed stream to the error its API reports mid-stream', () => {
-    const thrown = (name, status) => ({ error: { name, status, message: 'stream error' } });
+  it('holds a failed stream to the error its API reports mid-stream, after the text that arrived', () => {
+    const anthropicError = { type: 'error', error: { type: 'api_error', message: 'terminated' } };
+    const openaiError = { type: 'api_error', message: 'terminated' };
+    const thrown = (name, status, body, streamedText = SCRIPTED.partialText, message = 'stream error') => ({ error: { name, status, message, body, streamedText } });
     // Mid-stream, there is no HTTP status: a status means the request failed before the stream began.
-    assert.deepEqual(failed(expectations({ client: 'messages', script: 'fail', stream: true, seen: thrown('APIError', null) })), []);
-    assert.deepEqual(failed(expectations({ client: 'messages', script: 'fail', stream: true, seen: thrown('APIError', 402) })), ['the SDK throws the stream\'s error event']);
-    assert.deepEqual(failed(expectations({ client: 'chat', script: 'no-finish', stream: true, seen: thrown('SyntaxError', null) })), []);
-    assert.deepEqual(failed(expectations({ client: 'chat', script: 'fail', stream: true, seen: thrown('InternalServerError', 500) })), ['the SDK throws mid-stream']);
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'fail', stream: true, seen: thrown('APIError', null, anthropicError) })), []);
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'fail', stream: true, seen: thrown('APIError', 402, anthropicError) })), ['the SDK throws the stream\'s error event']);
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'fail', stream: true, seen: thrown('APIError', null, 'terminated') })), ['the error event in the Messages error shape']);
+    // A refused connection throws with no status too, but before any text arrived.
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'fail', stream: true, seen: thrown('APIError', null, anthropicError, '') })), ['the text before the cut reached the client']);
+    // The seller relay's error event is JSON the openai SDK throws as an APIError; plain text it cannot parse.
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'fail', stream: true, seen: thrown('APIError', null, openaiError) })), []);
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'fail', stream: true, seen: thrown('OpenAIError', null, null, SCRIPTED.partialText, 'Error reading response: malformed server-sent event JSON.') })), ['the SDK throws the stream\'s error event', 'the error event in the OpenAI error shape']);
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'fail', stream: true, seen: thrown('InternalServerError', 500, openaiError) })), ['the SDK throws the stream\'s error event']);
+    // Passed through, a stream with no finish_reason is the SDK's own refusal; translated, the stream's error event.
+    const missingFinish = thrown('OpenAIError', null, null, SCRIPTED.partialText, 'missing finish_reason for choice 0');
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'no-finish', stream: true, seen: missingFinish })), []);
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'no-finish', stream: true, seen: thrown('SyntaxError', null, null) })), ['the SDK refuses a stream with no finish_reason']);
+    assert.deepEqual(failed(expectations({ seller: 'messages', client: 'chat', script: 'no-finish', stream: true, seen: thrown('APIError', null, openaiError) })), []);
+    assert.deepEqual(failed(expectations({ seller: 'messages', client: 'chat', script: 'no-finish', stream: true, seen: missingFinish })), ['the SDK throws the stream\'s error event', 'the error event in the OpenAI error shape']);
     // A Responses failure names one of the API's error codes, with a message.
-    const failedResponse = (error) => ({ status: 'failed', incompleteReason: null, responseError: error, text: '', itemTypes: [], messages: [], calls: [], usage: null });
+    const failedResponse = (error, streamedText = SCRIPTED.partialText) => ({ status: 'failed', incompleteReason: null, responseError: error, text: '', itemTypes: [], messages: [], calls: [], usage: null, streamedText });
     assert.deepEqual(failed(expectations({ client: 'responses', script: 'fail', stream: true, seen: failedResponse({ code: 'server_error', message: 'upstream stream error' }) })), []);
     assert.deepEqual(failed(expectations({ client: 'responses', script: 'fail', stream: true, seen: failedResponse({ code: 'bogus', message: '' }) })), ['ends as response.failed with an error the Responses API defines, never completed']);
     assert.deepEqual(failed(expectations({ client: 'responses', script: 'fail', stream: true, seen: failedResponse({ code: 'server_error', message: '' }) })), ['ends as response.failed with an error the Responses API defines, never completed']);
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'fail', stream: true, seen: failedResponse({ code: 'server_error', message: 'x' }, 'Scripted') })), ['the text before the cut reached the client']);
+    // Unstreamed, a 502 in the client's own error shape.
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'fail', stream: false, seen: thrown('InternalServerError', 502, { ...anthropicError, request_id: null }) })), []);
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'fail', stream: false, seen: thrown('InternalServerError', 503, openaiError) })), ['a 502, in the client\'s API error shape']);
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'fail', stream: false, seen: thrown('InternalServerError', 502, 'Upstream error') })), ['a 502, in the client\'s API error shape']);
+  });
+
+  it('holds an upstream error to its status and the client\'s error shape', () => {
+    const anthropicError = { type: 'error', error: { type: 'rate_limit_error', message: 'Rate limited' } };
+    const openaiError = { message: 'Rate limited', type: 'requests', param: null, code: 'rate_limit_exceeded' };
+    const thrown = (status, body) => ({ error: { name: 'APIError', status, message: 'x', body } });
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'rate-limited', stream: true, seen: thrown(429, anthropicError) })), []);
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'rate-limited', stream: false, seen: thrown(503, anthropicError) })), ['the SDK throws a rate limit (429)']);
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'rate-limited', stream: false, seen: thrown(429, openaiError) })), ['the error body in the client\'s API shape']);
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'server-error', stream: false, seen: thrown(502, openaiError) })), []);
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'server-error', stream: true, seen: thrown(400, openaiError) })), ['the SDK throws a server error (5xx)']);
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'server-error', stream: true, seen: thrown(500, { error: openaiError }) })), ['the error body in the client\'s API shape']);
+    // An answer is no error.
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'server-error', stream: false, seen: { finishReason: 'stop', text: 'x', calls: [] } })), ['the SDK throws a server error (5xx)', 'the error body in the client\'s API shape']);
+    assert.equal(clientErrorShape('messages', { type: 'error', error: { type: 'made_up_error', message: 'x' } }), false);
+  });
+
+  it('holds a streamed answer\'s text deltas to its text', () => {
+    const text = { status: 'completed', incompleteReason: null, text: 'Scripted answer.', itemTypes: ['message'], messages: [{ status: 'completed' }], calls: [], usage: { input_tokens: 10, output_tokens: 8 } };
+    assert.deepEqual(failed(checksOf({ client: 'responses', script: 'text', stream: true, seen: { ...text, streamedText: 'Scripted answer.' } })), []);
+    assert.deepEqual(failed(checksOf({ client: 'responses', script: 'text', stream: true, seen: { ...text, streamedText: 'Scripted answer.Scripted answer.' } })), ['the streamed text deltas add up to the text']);
+    assert.deepEqual(failed(checksOf({ client: 'responses', script: 'text', stream: true, seen: text })), ['the streamed text deltas add up to the text']);
+    // A whole answer has no deltas to check.
+    assert.deepEqual(failed(checksOf({ client: 'responses', script: 'text', stream: false, seen: text })), []);
+  });
+
+  it('holds each case to its seller\'s charge, as the mock\'s ledger says', () => {
+    const line = (cost, input, output) => ({ cost: BigInt(cost), input, cached: 0, output });
+    const whole = { status: 'ok', cost: '18', prompt: 10, completion: 8 };
+    assert.deepEqual(failed(chargeChecks({ delivery: whole, charged: [line(18, 10, 8)] })), []);
+    assert.deepEqual(failed(chargeChecks({ delivery: whole, charged: [line(19, 10, 9)] })), ['charged once, exactly the mock\'s cost for the whole answer']);
+    assert.deepEqual(failed(chargeChecks({ delivery: whole, charged: [line(18, 10, 8), line(0, 0, 0)] })), ['charged once, exactly the mock\'s cost for the whole answer']);
+    assert.deepEqual(failed(chargeChecks({ delivery: whole, charged: [] })), ['charged once, exactly the mock\'s cost for the whole answer']);
+    for (const status of ['disconnect', '429', '500']) {
+      assert.deepEqual(failed(chargeChecks({ delivery: { ...whole, status }, charged: [line(0, 0, 0)] })), []);
+      assert.deepEqual(failed(chargeChecks({ delivery: { ...whole, status }, charged: [line(79, 75, 4)] })), ['charged nothing']);
+    }
+    const unfinished = { ...whole, status: 'no-finish' };
+    assert.deepEqual(failed(chargeChecks({ delivery: unfinished, charged: [line(79, 75, 4)] })), []);
+    // Never the whole answer, never nothing, and at the seller's price.
+    assert.deepEqual(failed(chargeChecks({ delivery: unfinished, charged: [line(18, 10, 8)] })), ['charged once for its prompt and the text that arrived, at the seller\'s price']);
+    assert.deepEqual(failed(chargeChecks({ delivery: unfinished, charged: [line(0, 0, 0)] })), ['charged once for its prompt and the text that arrived, at the seller\'s price']);
+    assert.deepEqual(failed(chargeChecks({ delivery: unfinished, charged: [line(90, 75, 4)] })), ['charged once for its prompt and the text that arrived, at the seller\'s price']);
+    assert.deepEqual(failed(chargeChecks({ delivery: undefined, charged: [] })), ['the mock has a ledger entry for it']);
+    // A Messages stream reports its input and 1 output token at its start: that much is billed if it never ends.
+    for (const status of ['disconnect', 'no-finish']) {
+      const cut = { ...whole, status, stream: true };
+      assert.deepEqual(failed(chargeChecks({ api: 'messages', delivery: cut, charged: [line(11, 10, 1)] })), []);
+      assert.deepEqual(failed(chargeChecks({ api: 'messages', delivery: cut, charged: [line(0, 0, 0)] })), ['charged once for the usage its stream reported before it ended: the prompt and 1 output token']);
+      assert.deepEqual(failed(chargeChecks({ api: 'messages', delivery: { ...cut, stream: false }, charged: [line(0, 0, 0)] })), []);
+    }
+    // A Responses stream reports usage only at its end, and is no Chat answer to estimate.
+    assert.deepEqual(failed(chargeChecks({ api: 'responses', delivery: { ...unfinished, stream: true }, charged: [line(0, 0, 0)] })), []);
+    assert.deepEqual(failed(chargeChecks({ api: 'responses', delivery: { ...unfinished, stream: true }, charged: [line(79, 75, 4)] })), ['charged nothing']);
+  });
+
+  it('runs each seller API\'s scripts against every client, under ids of their own', () => {
+    assert.deepEqual(SELLERS, ['chat', 'messages', 'responses']);
+    const all = matrixCases({ sellers: SELLERS });
+    assert.equal(new Set(all.map((entry) => entry.id)).size, all.length);
+    for (const seller of SELLERS) {
+      const mine = all.filter((entry) => entry.seller === seller);
+      const scripts = SCRIPTS_BY_API[seller];
+      assert.equal(mine.length, 3 * (2 * scripts.filter((script) => !['no-finish', 'compact'].includes(script)).length + scripts.filter((script) => ['no-finish', 'compact'].includes(script)).length));
+      assert.ok(mine.every((entry) => seller === 'chat' ? !entry.id.includes('-seller-') : entry.id.startsWith(`${seller}-seller-`)));
+    }
+    assert.ok(!all.some((entry) => entry.seller === 'responses' && ['think', 'odd-finish'].includes(entry.script)));
+    const ids = (select) => matrixCases({ sellers: SELLERS, select }).map((entry) => entry.id);
+    assert.deepEqual(ids('messages-seller,chat,tool,json'), ['messages-seller-chat-json-tool']);
+    assert.deepEqual(ids('responses-seller-responses-stream-text'), ['responses-seller-responses-stream-text']);
+    assert.throws(() => caseFilter('responses-seller-chat-json-think'), /responses-seller-chat-json-think/);
+    assert.throws(() => caseFilter('router-seller'), /router-seller/);
+  });
+
+  it('holds a passed-through Messages or Responses answer to what its seller wrote, and a translated one to its own API', () => {
+    const toolUse = { id: 'msg_messages-seller-messages-json-capped-tool', model: 'm', stopReason: 'tool_use', text: '', blockTypes: ['tool_use'], calls: [{ id: 'toolu_1', name: 'get_weather', input: {} }], usage: { input_tokens: 10, output_tokens: MAX_TOKENS } };
+    const messages = (seller, seen) => failed(expectations({ seller, client: 'messages', script: 'capped-tool', stream: false, id: 'messages-seller-messages-json-capped-tool', model: 'm', seen }));
+    assert.deepEqual(messages('messages', toolUse), []);
+    assert.deepEqual(messages('messages', { ...toolUse, stopReason: 'max_tokens' }), ['stop_reason tool_use']);
+    assert.deepEqual(messages('messages', { ...toolUse, id: 'msg_rewritten' }), ['the seller\'s id and model']);
+    // Translated from a Responses seller that called the cut call finished, the reply was still cut at its limit.
+    assert.deepEqual(messages('responses', toolUse), ['stop_reason max_tokens']);
+    const chat = { id: 'chatcmpl-x', model: 'm', finishReason: 'length', text: '', calls: [{ id: 'call_1', name: 'get_weather', arguments: '{"city":"Par' }], usage: { prompt_tokens: 10, completion_tokens: MAX_TOKENS } };
+    assert.deepEqual(failed(expectations({ seller: 'messages', client: 'chat', script: 'capped-tool', stream: true, model: 'm', seen: chat })), []);
+    assert.deepEqual(failed(expectations({ seller: 'messages', client: 'chat', script: 'capped-tool', stream: true, model: 'm', seen: { ...chat, finishReason: 'tool_calls' } })), ['finish_reason length']);
+    // A whole Messages answer's cut call is `{}`, whole JSON: nothing shows it was cut, so it reads as its seller said.
+    assert.deepEqual(failed(expectations({ seller: 'messages', client: 'chat', script: 'capped-tool', stream: false, model: 'm', seen: { ...chat, finishReason: 'tool_calls', calls: [{ ...chat.calls[0], arguments: '{}' }] } })), []);
+    assert.deepEqual(failed(expectations({ seller: 'messages', client: 'chat', script: 'odd-finish', stream: false, model: 'm', seen: { ...chat, finishReason: 'stop', text: 'Scripted answer.', calls: [], usage: { prompt_tokens: 10, completion_tokens: 8 } } })), []);
+    const completedCall = { id: 'resp_responses-seller-responses-json-capped-tool', model: 'm', status: 'completed', incompleteReason: null, text: '', itemTypes: ['function_call'], messages: [], calls: [{ id: 'call_scripted_0', name: 'get_weather', status: 'completed', arguments: '{"city":"Par' }], usage: { input_tokens: 10, output_tokens: MAX_TOKENS } };
+    const responses = (seller, seen) => failed(expectations({ seller, client: 'responses', script: 'capped-tool', stream: true, id: 'responses-seller-responses-json-capped-tool', model: 'm', seen }));
+    assert.deepEqual(responses('responses', completedCall), []);
+    assert.deepEqual(responses('messages', completedCall), ['incomplete, incomplete_details.reason max_output_tokens', 'the cut call is an incomplete function_call, never a completed one']);
+  });
+
+  it('checks what a Messages or Responses seller was sent in its own API', () => {
+    const prompt = '[script:structured] [req:x] What is the weather in Paris?';
+    const forecast = { type: 'object', properties: { city: { type: 'string' }, temperature_c: { type: 'number' } }, required: ['city', 'temperature_c'], additionalProperties: false };
+    const seen = { id: 'resp_x', model: 'm', status: 'completed', incompleteReason: null, text: '{"city":"Paris","temperature_c":21}', itemTypes: ['message'], messages: [{ status: 'completed' }], calls: [], usage: { input_tokens: 10, output_tokens: 8 } };
+    const upstream = { maxTokens: MAX_TOKENS, limitField: 'max_output_tokens', prompt, toolsOffered: null, tools: null, format: { name: 'forecast', schema: forecast, strict: true } };
+    const check = (over, seller = 'responses') => failed(expectations({ seller, client: 'responses', script: 'structured', stream: false, id: 'x', model: 'm', prompt, seen, upstream: { ...upstream, ...over } }));
+    assert.deepEqual(check({}), []);
+    assert.deepEqual(check({ limitField: 'max_tokens' }), ['the upstream got the client\'s output limit']);
+    assert.deepEqual(check({ prompt: 'Hello' }), ['the upstream got the prompt as its last user message']);
+    assert.deepEqual(check({ format: { name: 'response', schema: forecast, strict: true } }), ['the upstream was asked for the same JSON schema']);
+    // A Messages request names no schema.
+    assert.deepEqual(check({ limitField: 'max_tokens', format: { name: null, schema: forecast, strict: null } }, 'messages'), []);
+    assert.deepEqual(check({ limitField: 'max_tokens', format: null }, 'messages'), ['the upstream was asked for the same JSON schema']);
   });
 
   it('holds a whole answer with a finish reason outside the Chat Completions set to a finished answer', () => {

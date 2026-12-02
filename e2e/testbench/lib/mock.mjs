@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createPrng, derive } from './prng.mjs';
+import { apiOfPath, errorReply, offeredToolNames, readUpstreamRequest, writeScripted } from './mock-apis.mjs';
 
 const FIXTURE_PNG = join(dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'pixel.png');
 export const MOCK_USAGE = { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 };
@@ -42,13 +43,32 @@ export const SHELL_WRITE_MARKER = '[shell-write]';
  * - `cached`: a whole text answer whose usage reports `SCRIPTED.cachedTokens` of the prompt as cached.
  * - `structured`: a whole answer that is the JSON object `SCRIPTED.structured`, as a model asked for structured
  *   output writes it.
+ * - `rate-limited`: a 429 with `retry-after: 1` and the API's rate limit error. `server-error`: a 500 with the API's
+ *   server error (`errorReply` in lib/mock-apis.mjs).
  *
- * Each recorded request keeps the `response_format` (`responseFormat`) and `tools` it was sent with, and which field
- * carried its output limit (`limitField`: `max_completion_tokens`, `max_tokens` or null).
+ * A seller of another API gets the same replies in its own shapes (lib/mock-apis.mjs): `/v1/messages` answers as
+ * Anthropic Messages and `/v1/responses` (or `/codex/responses`, the Codex backend path of the `openai-responses`
+ * plugin) as OpenAI Responses. `SCRIPTS_BY_API` lists the scripts each API has: leaked think markup is an
+ * OpenAI-compatible server's habit, and a Responses answer has no open finish reason for `odd-finish`.
+ * `[pause:<ms>]` in a prompt waits that long after the first piece of a streamed answer's text.
+ *
+ * Each recorded request keeps its API (`api`), the `response_format` (`responseFormat`, Chat Completions) and `tools`
+ * it was sent with, which field carried its output limit (`limitField`: `max_completion_tokens`, `max_tokens`,
+ * `max_output_tokens` or null), and the same facts in every API's terms: the last user turn's text (`prompt`), the
+ * tools offered as `{ name, schema }` (`toolsOffered`) and the structured output asked for (`format`).
  */
-export const MOCK_SCRIPTS = ['text', 'tool', 'parallel', 'length', 'length-tool', 'capped-tool', 'filter', 'odd-finish', 'fail', 'no-finish', 'compact', 'think', 'cached', 'structured'];
+export const MOCK_SCRIPTS = ['text', 'tool', 'parallel', 'length', 'length-tool', 'capped-tool', 'filter', 'odd-finish', 'fail', 'no-finish', 'compact', 'think', 'cached', 'structured', 'rate-limited', 'server-error'];
+export const SCRIPTS_BY_API = {
+  chat: MOCK_SCRIPTS,
+  messages: MOCK_SCRIPTS.filter((script) => script !== 'think'),
+  responses: MOCK_SCRIPTS.filter((script) => script !== 'think' && script !== 'odd-finish'),
+};
+/** Scripts that answer with an upstream error status before any of an answer. */
+export const ERROR_SCRIPTS = new Set(['rate-limited', 'server-error']);
 export const scriptMarker = (name) => `[script:${name}]`;
+export const pauseMarker = (ms) => `[pause:${ms}]`;
 const SCRIPT = /\[script:([a-z-]+)\]/;
+const PAUSE = /\[pause:(\d{1,6})\]/;
 export const SCRIPTED = {
   text: 'Scripted answer.',
   partialText: 'Scripted answer cut',
@@ -167,8 +187,9 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     return entry;
   };
 
-  async function chat(request, response, body, gone) {
-    const content = JSON.stringify(body.messages ?? '');
+  async function answer(api, response, body, gone) {
+    const read = readUpstreamRequest(api, body);
+    const { content } = read;
     const tagged = content.match(TAG);
     const tag = tagged ? tagged[1] : `untagged-${state.requests.length}`;
     const draw = requestRandom(tag);
@@ -182,7 +203,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     // `[no-usage]` in the prompt stands for an upstream that never reports usage, even when asked.
     const reportsUsage = !content.includes(NO_USAGE_MARKER);
     const text = load ? makeText(completion) : `Hello from ${label} (${body.model}).`;
-    const id = `chatcmpl-${tag}`;
+    const id = { chat: `chatcmpl-${tag}`, messages: `msg_${tag}`, responses: `resp_${tag}` }[api];
     const created = Math.floor(Date.now() / 1000);
     // One Chat Completions stream chunk, for every streamed answer below.
     const dataField = compactSse ? 'data:' : 'data: ';
@@ -192,68 +213,37 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       await sleep(totalMs / 3);
       entry.status = '500';
       response.writeHead(500, { 'content-type': 'application/json' });
-      response.end(JSON.stringify({ error: { message: 'mock upstream internal error', type: 'server_error' } }));
+      response.end(JSON.stringify(api === 'messages' ? { type: 'error', error: { type: 'api_error', message: 'mock upstream internal error' } } : { error: { message: 'mock upstream internal error', type: 'server_error' } }));
       return;
     }
-    const toolNames = (Array.isArray(body.tools) ? body.tools : []).map((tool) => tool?.function?.name).filter((name) => typeof name === 'string');
-    const script = content.match(SCRIPT)?.[1];
-    if (script && MOCK_SCRIPTS.includes(script)) {
+    const toolNames = offeredToolNames(read);
+    const scripted = content.match(SCRIPT)?.[1];
+    // A request to another API than Chat Completions is always scripted: plain text unless it names a script.
+    const script = scripted && MOCK_SCRIPTS.includes(scripted) ? scripted : api !== 'chat' ? 'text' : null;
+    if (script) {
       await sleep(totalMs);
       if (gone()) { entry.status = 'client-gone'; return; }
-      entry.started = true;
       entry.script = script;
-      const cap = Number(body.max_completion_tokens ?? body.max_tokens ?? 0);
+      if (ERROR_SCRIPTS.has(script)) {
+        const { status, headers, body: errorBody } = errorReply(api, script);
+        entry.status = String(status);
+        response.writeHead(status, headers);
+        response.end(JSON.stringify(errorBody));
+        return;
+      }
+      entry.started = true;
+      const cap = Number(read.maxTokens ?? 0);
       const reply = scriptedReply(script, toolNames[0] ?? SCRIPTED.toolName, usageBody, cap);
+      if (!scripted) reply.content = text;
       if (reply.usage.completion_tokens !== completion) {
         entry.completion = reply.usage.completion_tokens;
         entry.cost = String(usageCost(pricing[body.model], { prompt, completion: entry.completion }));
       }
-      if (!stream) {
-        const message = { role: 'assistant', content: reply.content };
-        if (reply.calls.length > 0) message.tool_calls = reply.calls.map(([index, pieces]) => { const { index: _index, ...call } = reply.call(index, pieces.join('')); return call; });
-        const json = JSON.stringify({ id, object: 'chat.completion', created, model: body.model, choices: [{ index: 0, finish_reason: reply.finish ?? 'stop', message }], ...(reportsUsage ? { usage: reply.usage } : {}) });
-        response.writeHead(200, { 'content-type': 'application/json' });
-        if (script === 'fail') {
-          // Part of the body, then the connection drops.
-          response.write(json.slice(0, Math.floor(json.length / 2)));
-          await sleep(50);
-          entry.status = 'disconnect';
-          response.socket?.destroy();
-          return;
-        }
-        response.end(json);
-        entry.status = 'ok';
-        return;
-      }
-      const field = script === 'compact' || compactSse ? 'data:' : 'data: ';
-      const frame = (choices, usageChunk = null) => `${field}${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: body.model, choices, usage: usageChunk })}\n\n`;
-      response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-      response.write(frame([{ index: 0, delta: { role: 'assistant', content: reply.calls.length > 0 ? null : '' }, finish_reason: null }]));
-      if (reply.content !== null) {
-        // In two pieces, so a client reads the text as it streams.
-        const half = Math.ceil(reply.content.length / 2);
-        for (const piece of [reply.content.slice(0, half), reply.content.slice(half)]) response.write(frame([{ index: 0, delta: { content: piece }, finish_reason: null }]));
-      }
-      for (const [index, pieces] of reply.calls) {
-        response.write(frame([{ index: 0, delta: { tool_calls: [reply.call(index, '')] }, finish_reason: null }]));
-        for (const piece of pieces) response.write(frame([{ index: 0, delta: { tool_calls: [{ index, function: { arguments: piece } }] }, finish_reason: null }]));
-      }
-      if (script === 'fail') {
-        // Let the frames so far reach the seller before the connection drops.
-        await sleep(50);
-        entry.status = 'disconnect';
-        response.socket?.destroy();
-        return;
-      }
-      if (script === 'no-finish') {
-        response.end();
-        entry.status = 'no-finish';
-        return;
-      }
-      response.write(frame([{ index: 0, delta: {}, finish_reason: reply.finish }]));
-      if (reportsUsage && body.stream_options?.include_usage === true) response.write(frame([], reply.usage));
-      response.end(`${field}[DONE]\n\n`);
-      entry.status = 'ok';
+      const pauseMs = Number(content.match(PAUSE)?.[1] ?? 0);
+      entry.status = await writeScripted(api, {
+        response, reply, script, id, model: body.model, stream, sleep, pauseMs, reportsUsage,
+        compact: script === 'compact' || compactSse, includeUsage: body.stream_options?.include_usage === true,
+      });
       return;
     }
     if (stream && content.includes(PARALLEL_TOOLS_MARKER) && toolNames.length > 0 && body.messages?.at(-1)?.role === 'user') {
@@ -389,7 +379,15 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       const text = Buffer.concat(chunks).toString('utf8');
       const body = text ? JSON.parse(text) : {};
       const path = (request.url ?? '/').split('?')[0];
-      state.requests.push({ method: request.method, path, model: body.model ?? null, stream: Boolean(body.stream), includeUsage: body.stream_options?.include_usage ?? null, maxTokens: body.max_completion_tokens ?? body.max_tokens ?? null, limitField: limitField(body), responseFormat: body.response_format ?? null, tools: body.tools ?? null, messages: body.messages, at: Date.now() });
+      const api = request.method === 'POST' ? apiOfPath(path) : null;
+      const read = api ? readUpstreamRequest(api, body) : null;
+      state.requests.push({
+        method: request.method, path, api, model: body.model ?? null, stream: Boolean(body.stream), includeUsage: body.stream_options?.include_usage ?? null,
+        maxTokens: read ? read.maxTokens : body.max_completion_tokens ?? body.max_tokens ?? null, limitField: read ? read.limitField : limitField(body),
+        responseFormat: body.response_format ?? null, tools: body.tools ?? null,
+        ...(read ? { prompt: read.prompt ?? null, toolsOffered: read.toolsOffered, format: read.format, system: read.system } : {}),
+        messages: read ? read.messages : body.messages, at: Date.now(),
+      });
       // Only the latest requests keep what the seller was sent (see MOCK_MESSAGES_KEPT).
       delete state.requests[state.requests.length - 1 - MOCK_MESSAGES_KEPT]?.messages;
       if (request.method === 'GET' && path === '/v1/models') {
@@ -400,7 +398,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       if (body.model !== undefined && !known.has(body.model)) {
         return json(404, { error: { message: `The model ${body.model} does not exist`, type: 'invalid_request_error', code: 'model_not_found' } });
       }
-      if (path === '/v1/chat/completions') return await chat(request, response, body, () => gone);
+      if (api) return await answer(api, response, body, () => gone);
       if (path === '/v1/images/generations') {
         if (usage !== 'load' && state.latencyMs > 0) await sleep(state.latencyMs);
         return await image(response, body);

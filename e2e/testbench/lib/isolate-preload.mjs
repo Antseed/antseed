@@ -38,6 +38,21 @@ if (realpathSync(nodeDist) !== realpathSync(fileURLToPath(new URL('../../../pack
   };
 }
 
+// A mock seller whose plugin always calls one vendor origin (the `anthropic` plugin calls the Anthropic API) reaches the
+// testbench mock instead: ANTSEED_TESTBENCH_UPSTREAM_REDIRECTS maps each origin to the mock's URL (lib/config.mjs,
+// bindUpstream). Only fetch is redirected, which is how the relay calls its upstream.
+const redirects = process.env.ANTSEED_TESTBENCH_UPSTREAM_REDIRECTS ? Object.entries(JSON.parse(process.env.ANTSEED_TESTBENCH_UPSTREAM_REDIRECTS)) : [];
+if (redirects.length > 0) {
+  const fetchUpstream = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const redirect = redirects.find(([from]) => url === from || url.startsWith(`${from}/`));
+    if (!redirect) return fetchUpstream(input, init);
+    const target = `${redirect[1]}${url.slice(redirect[0].length)}`;
+    return fetchUpstream(typeof input === 'string' || input instanceof URL ? target : new Request(target, input), init);
+  };
+}
+
 // An sdk-mode worker stops when the supervisor's IPC channel closes. A CLI process has no such channel: it would
 // outlive a killed supervisor, so it stops itself when it is handed to a new parent.
 const parent = process.ppid;

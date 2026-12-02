@@ -4,16 +4,43 @@ import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 export const SUPPORTED_CHAIN_IDS = new Set(['base-mainnet']);
-/** Plugins whose upstream speaks the OpenAI chat API and can be pointed at the testbench mock. */
-export const MOCKABLE_PLUGINS = new Set(['openai', '@antseed/provider-openai']);
+/**
+ * Plugins the testbench mock can stand in for, by the API it answers them in (lib/mock-apis.mjs): OpenAI-compatible
+ * Chat Completions, Anthropic Messages and OpenAI Responses (the `openai-responses` plugin's Codex backend path).
+ * The Messages and Responses sellers run only in mode cli: they reach the mock through the CLI's preload
+ * (lib/isolate-preload.mjs).
+ */
+export const MOCK_API_OF_PLUGIN = {
+  openai: 'chat',
+  '@antseed/provider-openai': 'chat',
+  anthropic: 'messages',
+  '@antseed/provider-anthropic': 'messages',
+  'openai-responses': 'responses',
+  '@antseed/provider-openai-responses': 'responses',
+};
+export const MOCKABLE_PLUGINS = new Set(Object.keys(MOCK_API_OF_PLUGIN));
 export const WORKSPACE_PLUGINS = {
   openai: 'provider-openai',
   '@antseed/provider-openai': 'provider-openai',
   anthropic: 'provider-anthropic',
   '@antseed/provider-anthropic': 'provider-anthropic',
+  'openai-responses': 'provider-openai-responses',
+  '@antseed/provider-openai-responses': 'provider-openai-responses',
   'local-llm': 'provider-local-llm',
   '@antseed/provider-local-llm': 'provider-local-llm',
 };
+/** The Anthropic API origin the `anthropic` plugin always calls, which a mock seller's preload sends to its mock. */
+export const ANTHROPIC_API_ORIGIN = 'https://api.anthropic.com';
+
+/**
+ * A Codex auth file for a mock `openai-responses` seller: an unsigned token that never expires, so the plugin never
+ * refreshes it, and a made-up account. Only the mock reads it.
+ */
+export function mockCodexAuth() {
+  const part = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const accessToken = `${part({ alg: 'none', typ: 'JWT' })}.${part({ exp: 4_102_444_800, 'https://api.openai.com/auth': { chatgpt_account_id: 'testbench-account' } })}.mock`;
+  return { tokens: { access_token: accessToken, account_id: 'testbench-account' } };
+}
 
 const PROVIDER_KEYS = new Set(['plugin', 'baseUrl', 'apiKeyEnv', 'pathRewrite', 'defaults', 'services']);
 const SERVICE_KEYS = new Set(['upstreamModel', 'categories', 'pricing', 'capabilities', 'unitBillingModels', 'freeTier']);
@@ -159,17 +186,32 @@ export function repriceProviders(providers, { provider, defaults, services } = {
  * uses a throwaway key; live mode requires every apiKeyEnv to be set and an HTTPS baseUrl.
  * Returns the seller providers plus the env vars the seller process needs.
  */
-export function bindUpstream(cleaned, { mode, mockUrl, env = process.env }) {
+export function bindUpstream(cleaned, { mode, mockUrl, env = process.env, dataDir = null }) {
   const providers = structuredClone(cleaned.seller.providers);
   const sellerEnv = {};
+  // Files the seller needs before it starts, by path: a mock `openai-responses` seller's Codex auth.
+  const files = {};
   for (const [name, provider] of Object.entries(providers)) {
     if (!WORKSPACE_PLUGINS[provider.plugin]) throw new Error(`Provider "${name}" uses plugin "${provider.plugin}", which the testbench cannot load from this workspace`);
     if (mode === 'mock') {
       if (!MOCKABLE_PLUGINS.has(provider.plugin)) {
-        throw new Error(`Provider "${name}" (${provider.plugin}) has no testbench mock yet; only OpenAI-compatible providers work in mock mode (use --live)`);
+        throw new Error(`Provider "${name}" (${provider.plugin}) has no testbench mock yet; only OpenAI-compatible, anthropic and openai-responses providers work in mock mode (use --live)`);
       }
       if (!mockUrl) throw new Error('mockUrl is required in mock mode');
-      provider.baseUrl = mockUrl;
+      const api = MOCK_API_OF_PLUGIN[provider.plugin];
+      if (api === 'messages') {
+        // The plugin always calls the Anthropic API: the seller's preload sends that origin to the mock.
+        delete provider.baseUrl;
+        sellerEnv.ANTSEED_TESTBENCH_UPSTREAM_REDIRECTS = JSON.stringify({ [ANTHROPIC_API_ORIGIN]: mockUrl });
+      } else {
+        provider.baseUrl = mockUrl;
+      }
+      if (api === 'responses') {
+        if (!dataDir) throw new Error(`Provider "${name}" (${provider.plugin}) needs the seller's data dir for its mock Codex auth`);
+        const authFile = join(dataDir, 'mock-codex-auth.json');
+        files[authFile] = mockCodexAuth();
+        sellerEnv.OPENAI_RESPONSES_AUTH_FILE = authFile;
+      }
       provider.apiKeyEnv = `TESTBENCH_KEY_${name.toUpperCase().replace(/-/g, '_')}`;
       sellerEnv[provider.apiKeyEnv] = 'mock-only';
       delete provider.pathRewrite;
@@ -187,7 +229,7 @@ export function bindUpstream(cleaned, { mode, mockUrl, env = process.env }) {
       throw new Error(`Unknown upstream mode ${mode}`);
     }
   }
-  return { providers, sellerEnv };
+  return { providers, sellerEnv, files };
 }
 
 export function resolveConfigSource({ explicit, env = process.env, worktree }) {

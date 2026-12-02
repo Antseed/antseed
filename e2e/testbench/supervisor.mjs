@@ -9,7 +9,7 @@ import { chmod, copyFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createBuyerRouter } from './lib/buyer-router.mjs';
-import { bindUpstream, listModels, repriceProviders, WORKSPACE_PLUGINS } from './lib/config.mjs';
+import { bindUpstream, listModels, MOCK_API_OF_PLUGIN, repriceProviders, WORKSPACE_PLUGINS } from './lib/config.mjs';
 import { blocksInUse, copyIn, pruneCache, resolveForkBlock, seedFromLegacy, writeBack } from './lib/cache.mjs';
 import { ANVIL_FEE_ARGS, chainReader, prepareChain, prepareLocalChain, selectedReservesReleased } from './lib/chain.mjs';
 import { chainContracts, deployLocalStack, killForge, localGenesisTimestamp } from './lib/local-deploy.mjs';
@@ -739,7 +739,14 @@ async function main() {
       state.mocks.set(seller.id, mock);
       mockUrl = mock.url;
     }
-    const { providers, sellerEnv } = bindUpstream({ seller: { providers: seller.providers } }, { mode: plan.upstream, mockUrl, env: liveEnv });
+    const { providers, sellerEnv, files } = bindUpstream({ seller: { providers: seller.providers } }, { mode: plan.upstream, mockUrl, env: liveEnv, dataDir: paths.seller(seller.id) });
+    if (!cliMode && plan.upstream === 'mock' && Object.values(providers).some((provider) => MOCK_API_OF_PLUGIN[provider.plugin] !== 'chat')) {
+      throw new Error(`Seller ${seller.id}: a mock Messages or Responses seller needs mode cli (its preload reaches the mock)`);
+    }
+    for (const [file, content] of Object.entries(files)) {
+      await mkdir(dirname(file), { recursive: true });
+      await saveJson(file, content);
+    }
     const configPath = join(paths.seller(seller.id), 'config.json');
     const sellerRpc = await chainLink(`seller:${seller.id}`);
     const spec = { id: seller.id, dataDir: paths.seller(seller.id), configPath, bootstrapNodes, payments: { ...paymentsConfig(chainState.chain, sellerRpc, paymentOptions), ...(plan.topology.payments?.minBudgetPerRequestMicros ? { minBudgetPerRequest: plan.topology.payments.minBudgetPerRequestMicros } : {}) }, env: { ...seller.env, ...sellerEnv } };

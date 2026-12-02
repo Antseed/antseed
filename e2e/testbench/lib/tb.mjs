@@ -272,6 +272,16 @@ export function createTestbenchApi({ manifest, control, eventsPath, chain, stric
       }
       return totals;
     },
+    /**
+     * The charges a seller recorded since the run started, in order: one per paid request, from its `Cost recorded`
+     * debug line (cli mode turns debug lines on), with the usage it billed. `cost` is micro-USDC.
+     */
+    async sellerCosts(sellerId) {
+      const file = join(logsDir, `seller-${sellerId}.log`);
+      const text = await readLog(file, logStart[file] ?? 0);
+      return [...text.matchAll(/Cost recorded: .*? cost=(\d+) cumulative=\d+ \(in=(\d+) cached=(\d+) out=(\d+)\)/g)]
+        .map((match) => ({ cost: BigInt(match[1]), input: Number(match[2]), cached: Number(match[3]), output: Number(match[4]) }));
+    },
     async mockRequests(sellerId) {
       return (await control.mockRequests(sellerId)).requests;
     },

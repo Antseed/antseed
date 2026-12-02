@@ -143,8 +143,25 @@ describe('bindUpstream', () => {
     assert.ok(!Object.values(sellerEnv).includes('real'), 'real key never reaches a mock seller');
   });
 
+  it('points a Messages seller at the mock through its preload, and a Responses seller at a mock Codex backend', () => {
+    const config = sanitizeConfig({ seller: { providers: { a: { plugin: 'anthropic', services: { m: {} } }, r: { plugin: 'openai-responses', services: { n: {} } } } } }).cleaned;
+    assert.throws(() => bindUpstream(config, { mode: 'mock', mockUrl: 'http://127.0.0.1:5000' }), /data dir/);
+    const { providers, sellerEnv, files } = bindUpstream(config, { mode: 'mock', mockUrl: 'http://127.0.0.1:5000', dataDir: '/tmp/seller' });
+    // The anthropic plugin always calls the Anthropic API; the redirect sends it to the mock.
+    assert.equal(providers.a.baseUrl, undefined);
+    assert.deepEqual(JSON.parse(sellerEnv.ANTSEED_TESTBENCH_UPSTREAM_REDIRECTS), { 'https://api.anthropic.com': 'http://127.0.0.1:5000' });
+    assert.equal(providers.r.baseUrl, 'http://127.0.0.1:5000');
+    assert.equal(sellerEnv.OPENAI_RESPONSES_AUTH_FILE, '/tmp/seller/mock-codex-auth.json');
+    // The mock Codex token never expires, so the plugin never tries to refresh it.
+    const auth = files['/tmp/seller/mock-codex-auth.json'];
+    const payload = JSON.parse(Buffer.from(auth.tokens.access_token.split('.')[1], 'base64url').toString());
+    assert.ok(payload.exp * 1000 > Date.now() + 10 * 365 * 24 * 3600 * 1000);
+    assert.equal(auth.tokens.account_id, 'testbench-account');
+    assert.equal(sellerEnv[providers.a.apiKeyEnv], 'mock-only');
+  });
+
   it('mock mode refuses plugins without a mock', () => {
-    const config = sanitizeConfig({ seller: { providers: { a: { plugin: 'anthropic', services: { m: {} } } } } }).cleaned;
+    const config = sanitizeConfig({ seller: { providers: { a: { plugin: 'local-llm', services: { m: {} } } } } }).cleaned;
     assert.throws(() => bindUpstream(config, { mode: 'mock', mockUrl: 'http://127.0.0.1:1' }), /no testbench mock yet/);
     const unknown = sanitizeConfig({ seller: { providers: { a: { plugin: 'some-npm-plugin', services: { m: {} } } } } }).cleaned;
     assert.throws(() => bindUpstream(unknown, { mode: 'mock', mockUrl: 'http://127.0.0.1:1' }), /cannot load/);

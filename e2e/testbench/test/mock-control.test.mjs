@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { controlClient, newToken, startControlServer } from '../lib/control.mjs';
-import { MOCK_MESSAGES_KEPT, MOCK_USAGE, SCRIPTED, scriptMarker, startMock } from '../lib/mock.mjs';
+import { MOCK_MESSAGES_KEPT, MOCK_USAGE, SCRIPTED, pauseMarker, scriptMarker, startMock } from '../lib/mock.mjs';
 import { createTestbenchApi, parseSse } from '../lib/tb.mjs';
 
 describe('mock upstream', () => {
@@ -31,6 +31,68 @@ describe('mock upstream', () => {
       assert.equal(missing.status, 404);
       assert.equal((await missing.json()).error.code, 'model_not_found');
       assert.equal(mock.chatCount(), 3);
+    } finally {
+      await mock.stop();
+    }
+  });
+
+  it('answers a scripted request as Anthropic Messages and as OpenAI Responses, whole and streamed', async () => {
+    const mock = await startMock({ models: ['m'], pricing: { m: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } });
+    try {
+      const post = (path, body) => fetch(`${mock.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      const events = (text) => text.split('\n\n').filter(Boolean).map((block) => ({ event: block.match(/^event: ?(.*)$/m)?.[1], data: JSON.parse(block.match(/^data: ?(.*)$/m)[1]) }));
+      const tools = [{ name: 'get_weather', input_schema: { type: 'object' } }];
+      const whole = await (await post('/v1/messages', { model: 'm', max_tokens: 64, tools, messages: [{ role: 'user', content: `${scriptMarker('tool')} [req:mt]` }] })).json();
+      assert.equal(whole.stop_reason, 'tool_use');
+      assert.deepEqual(whole.content, [{ type: 'tool_use', id: 'toolu_scripted_0', name: 'get_weather', input: { city: 'Paris' } }]);
+      assert.deepEqual(whole.usage, { input_tokens: 10, output_tokens: 8, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 });
+      const cached = await (await post('/v1/messages', { model: 'm', max_tokens: 64, messages: [{ role: 'user', content: `${scriptMarker('cached')} [req:mc]` }] })).json();
+      // Messages counts cached input apart from input_tokens.
+      assert.deepEqual([cached.usage.input_tokens, cached.usage.cache_read_input_tokens], [MOCK_USAGE.prompt_tokens - SCRIPTED.cachedTokens, SCRIPTED.cachedTokens]);
+      const stream = events(await (await post('/v1/messages', { model: 'm', max_tokens: 64, stream: true, messages: [{ role: 'user', content: `${scriptMarker('length')} [req:ms]` }] })).text());
+      assert.deepEqual(stream.map((entry) => entry.event), ['message_start', 'content_block_start', 'content_block_delta', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']);
+      assert.equal(stream.filter((entry) => entry.event === 'content_block_delta').map((entry) => entry.data.delta.text).join(''), SCRIPTED.partialText);
+      assert.equal(stream.at(-2).data.delta.stop_reason, 'max_tokens');
+
+      // The Codex backend path of the openai-responses plugin, and the API's own.
+      const responses = events(await (await post('/codex/responses', { model: 'm', max_output_tokens: 64, stream: true, input: `${scriptMarker('filter')} [req:rs]` })).text());
+      assert.equal(responses.at(-1).event, 'response.incomplete');
+      assert.deepEqual(responses.at(-1).data.response.incomplete_details, { reason: 'content_filter' });
+      assert.equal(responses.filter((entry) => entry.event === 'response.output_text.delta').map((entry) => entry.data.delta).join(''), SCRIPTED.partialText);
+      assert.deepEqual(responses.map((entry) => entry.data.sequence_number), responses.map((_, index) => index));
+      const capped = await (await post('/v1/responses', { model: 'm', max_output_tokens: 64, tools: [{ type: 'function', name: 'get_weather', parameters: {} }], input: [{ role: 'user', content: [{ type: 'input_text', text: `${scriptMarker('capped-tool')} [req:rj]` }] }] })).json();
+      // A cut call its seller called finished: completed, with the whole cap as output.
+      assert.equal(capped.status, 'completed');
+      assert.deepEqual(capped.output.map((item) => [item.type, item.status, item.arguments]), [['function_call', 'completed', SCRIPTED.cutToolArguments.join('')]]);
+      assert.equal(capped.usage.output_tokens, 64);
+      assert.equal(mock.deliveries().byTag.rj.cost, '74');
+
+      // Each request is recorded in the same terms whatever its API.
+      const recorded = Object.fromEntries(mock.state.requests.map((entry) => [entry.api, entry]));
+      assert.deepEqual([recorded.messages.limitField, recorded.responses.limitField], ['max_tokens', 'max_output_tokens']);
+      assert.equal(recorded.responses.prompt, `${scriptMarker('capped-tool')} [req:rj]`);
+      assert.deepEqual(recorded.responses.toolsOffered, [{ name: 'get_weather', schema: {} }]);
+    } finally {
+      await mock.stop();
+    }
+  });
+
+  it('answers an upstream error in each API\'s shape, and pauses a stream mid-answer when asked', async () => {
+    const mock = await startMock({ models: ['m'] });
+    try {
+      const post = (path, body) => fetch(`${mock.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      const limited = await post('/v1/messages', { model: 'm', max_tokens: 8, messages: [{ role: 'user', content: `${scriptMarker('rate-limited')} [req:e1]` }] });
+      assert.equal(limited.status, 429);
+      assert.equal(limited.headers.get('retry-after'), '1');
+      assert.deepEqual((await limited.json()).error.type, 'rate_limit_error');
+      const broken = await post('/v1/chat/completions', { model: 'm', messages: [{ role: 'user', content: `${scriptMarker('server-error')} [req:e2]` }] });
+      assert.equal(broken.status, 500);
+      assert.equal((await broken.json()).error.type, 'server_error');
+      assert.deepEqual([mock.deliveries().byTag.e1.status, mock.deliveries().byTag.e2.started], ['429', false]);
+      const started = Date.now();
+      const paused = await (await post('/v1/chat/completions', { model: 'm', stream: true, messages: [{ role: 'user', content: `${scriptMarker('text')} ${pauseMarker(300)} [req:p]` }] })).text();
+      assert.ok(Date.now() - started >= 290);
+      assert.equal(parseSse(paused).content, SCRIPTED.text);
     } finally {
       await mock.stop();
     }
