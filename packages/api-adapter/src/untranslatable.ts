@@ -100,7 +100,7 @@ export function untranslatableRequest(
   const lost = untranslatableFeature(from, to, fields, parts, conversationField, refuse);
   if (lost) return lost;
   if (from === 'openai-responses') {
-    const streamed = options.streamRequested ?? (fields.stream === true || acceptsEventStream(request.headers));
+    const streamed = options.streamRequested ?? clientStreams(fields, request.headers);
     return untranslatableResponsesRequest(fields, to, streamed, refuse);
   }
   if (from === 'openai-chat-completions') {
@@ -129,6 +129,16 @@ export function requestsResponsesCachePrewarm(body: Record<string, unknown>): bo
 
 const ZERO_LIMIT_REASON = (param: string): string =>
   `${param} 0 asks for no output; translated to Anthropic Messages it would become a prompt-cache prewarm.`;
+
+/**
+ * Whether a client asks for its reply streamed: its body's `stream` when it sets it (the one streaming switch the
+ * APIs define, so `stream: false` wins over any Accept header), else an Accept header that asks for server-sent
+ * events. The buyer proxy decides a request's streaming by the same rule.
+ */
+export function clientStreams(body: Record<string, unknown> | null | undefined, headers: Record<string, string> | undefined): boolean {
+  if (body?.stream === false) return false;
+  return body?.stream === true || acceptsEventStream(headers);
+}
 
 /**
  * Whether the client asks for the reply as server-sent events: its Accept header names `text/event-stream` with a
@@ -484,17 +494,27 @@ function untranslatableOutputContract(from: ServiceApiProtocol, fields: Record<s
 /**
  * Whether an OpenAI request's last turn is the assistant's, which Messages would take as a prefill. An
  * instruction message that carries nothing after it is no turn (the translation drops it); one that carries
- * something becomes the user turn to answer.
+ * something becomes the user turn to answer. An empty user turn is dropped as well, so the assistant turn before
+ * it would end the translated request.
  */
 function endsWithAssistantTurn(from: ServiceApiProtocol, fields: Record<string, unknown>): boolean {
   const turns = from === 'openai-chat-completions' ? fields.messages : from === 'openai-responses' ? fields.input : undefined;
   if (!Array.isArray(turns)) return false;
   const items = turns.filter(isRecord);
   let end = items.length;
-  while (end > 0 && (items[end - 1]!.role === 'system' || items[end - 1]!.role === 'developer') && !carriesSomething(items[end - 1]!.content)) end -= 1;
+  // An empty user turn is no turn either: Messages takes no empty text, so the translation has nothing to send for it.
+  while (end > 0 && isEmptyTurn(items[end - 1]!)) end -= 1;
   const last = items[end - 1];
   if (!last || last.role !== 'assistant') return false;
   return last.type === undefined || last.type === null || last.type === 'message';
+}
+
+/** A system, developer or user message that carries nothing. */
+function isEmptyTurn(item: Record<string, unknown>): boolean {
+  const role = item.role;
+  if (role !== 'system' && role !== 'developer' && role !== 'user') return false;
+  if (item.type !== undefined && item.type !== null && item.type !== 'message') return false;
+  return !carriesSomething(item.content);
 }
 
 /** Whether a message's content carries anything: text that is not blank, or any part that is not text. */

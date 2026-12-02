@@ -517,3 +517,41 @@ describe('an Accept header that refuses event streams (AP7)', () => {
     expect(untranslatableRequest('openai-responses', 'anthropic-messages', req)).toBeNull();
   });
 });
+
+describe('a conversation whose last turn is an empty user turn', () => {
+  it('is refused toward Messages, where the assistant turn before it would become a prefill', () => {
+    const chat = { ...CHAT, messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: 'Hello' }, { role: 'user', content: '' }] };
+    const responses = { ...RESPONSES, input: [
+      { role: 'user', content: 'Hi' },
+      { role: 'assistant', content: 'Hello' },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: '' }] },
+    ] };
+    for (const [from, body, param] of [['openai-chat-completions', chat, 'messages'], ['openai-responses', responses, 'input']] as const) {
+      const refusal = untranslatableRequest(from, 'anthropic-messages', request(from === 'openai-responses' ? '/v1/responses' : '/v1/chat/completions', body));
+      const result = translate(from, 'anthropic-messages', request(from === 'openai-responses' ? '/v1/responses' : '/v1/chat/completions', body));
+      // Refused for the assistant ending, or translated with a user turn last: never a prefill.
+      if (refusal) {
+        expect(refusal, from).toMatchObject({ param, code: 'native_protocol_required' });
+        expect(refusal.message, from).toMatch(/ends with an assistant turn/);
+        expect(result, from).toBeNull();
+      } else {
+        const messages = decode(result!.request.body).messages as Array<{ role: string }>;
+        expect(messages.at(-1)?.role, from).toBe('user');
+      }
+    }
+  });
+});
+
+describe('a Responses prewarm sent with stream false', () => {
+  it('is not streamed whatever its Accept header says, so Messages takes it as a prewarm', () => {
+    const prewarm = { ...RESPONSES, stream: false, prompt_cache_options: { prewarm: true } };
+    for (const accept of ['text/event-stream', 'application/json, text/event-stream']) {
+      const req = { ...request('/v1/responses', prewarm), headers: { 'content-type': 'application/json', accept } };
+      expect(untranslatableRequest('openai-responses', 'anthropic-messages', req), accept).toBeNull();
+      const result = transformRequest(req, { from: 'openai-responses', to: 'anthropic-messages' });
+      expect(result, accept).not.toBeNull();
+      expect(result!.streamRequested, accept).toBe(false);
+      expect(decode(result!.request.body), accept).toMatchObject({ max_tokens: 0, stream: false });
+    }
+  });
+});
