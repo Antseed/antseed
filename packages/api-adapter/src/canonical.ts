@@ -352,11 +352,12 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
     if (item.type === 'message') {
       // An assistant turn goes back as an EasyInputMessage with its text as the content: the input content
       // list holds input parts only, and an output message needs an id and a status the request has none of.
+      // Its text parts are one answer (a Messages reply splits at each citation), so they join with nothing between.
       input.push({
         type: 'message',
         role: item.role,
         content: item.role === 'assistant'
-          ? textFromCanonicalContent(item.content)
+          ? item.content.map((part) => (part.type === 'text' ? part.text : '')).join('')
           : renderCanonicalContentToOpenAIResponses(item.content),
         ...(item.role === 'assistant' && item.phase ? { phase: item.phase } : {}),
       });

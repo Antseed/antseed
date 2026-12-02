@@ -92,7 +92,7 @@ describe('assistant history sent to a Responses seller', () => {
     expect((body.input as unknown[])[1]).toEqual({ type: 'message', role: 'assistant', content: 'Hello.' });
   });
 
-  it('joins the text blocks of a Messages assistant turn into that content', () => {
+  it('joins the text blocks of a Messages assistant turn into that content, adding nothing between them', () => {
     const body = translate(MESSAGES, RESPONSES, {
       messages: [
         { role: 'user', content: 'hi' },
@@ -101,7 +101,22 @@ describe('assistant history sent to a Responses seller', () => {
       ],
     });
 
-    expect((body.input as unknown[])[1]).toEqual({ type: 'message', role: 'assistant', content: 'Checking.\nDone.' });
+    expect((body.input as unknown[])[1]).toEqual({ type: 'message', role: 'assistant', content: 'Checking.Done.' });
+  });
+
+  it('keep a Messages assistant turn split by citations as one text', () => {
+    const body = translate(MESSAGES, RESPONSES, {
+      messages: [
+        { role: 'user', content: 'What is the answer?' },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'The answer is ' }, { type: 'text', text: '42' }, { type: 'text', text: '.' }],
+        },
+        { role: 'user', content: 'thanks' },
+      ],
+    });
+
+    expect((body.input as unknown[])[1]).toEqual({ type: 'message', role: 'assistant', content: 'The answer is 42.' });
   });
 });
 
