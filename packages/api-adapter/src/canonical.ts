@@ -1751,6 +1751,11 @@ function normalizeResponsesTools(tools: unknown[], reserved: ReadonlySet<string>
       const inner = functionTool(raw as Record<string, unknown>);
       if (!inner) continue;
       const origin = { namespace: tool.name, name: inner.name };
+      // A Chat or Messages function stands alone, so each one carries what its namespace's description says of it.
+      const description = [tool.description, inner.description]
+        .filter((text): text is string => typeof text === 'string' && text.length > 0)
+        .join('\n\n');
+      if (description.length > 0) inner.description = description;
       const own = flatFunctionName(inner.name);
       let name = taken.has(own) ? prefixedToolName(tool.name, inner.name) : own;
       for (let n = 2; taken.has(name); n++) name = prefixedToolName(tool.name, inner.name, `_${n}`);
