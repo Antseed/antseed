@@ -28,6 +28,9 @@ describe('translation matrix', () => {
     assert.equal(caseFilter('')({ id: 'x' }), true);
     assert.throws(() => caseFilter('messages,tools'), /names no client, script, mode or case: tools/);
     assert.throws(() => caseFilter('chat-stream-nope'), /chat-stream-nope/);
+    // A stream-only script has no unstreamed case.
+    assert.throws(() => caseFilter('chat-json-no-finish'), /chat-json-no-finish/);
+    assert.deepEqual(ids('chat-stream-no-finish'), ['chat-stream-no-finish']);
   });
 
   it('holds a live answer only to what any model produces', () => {

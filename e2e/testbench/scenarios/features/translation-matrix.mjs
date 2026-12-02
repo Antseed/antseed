@@ -114,8 +114,9 @@ export function caseFilter(spec = '') {
   const tokens = spec.split(',').map((token) => token.trim()).filter(Boolean);
   if (tokens.length === 0) return () => true;
   const isCaseId = (token) => {
-    const [, client, script] = token.match(/^([a-z]+)-(?:stream|json)-([a-z-]+)$/) ?? [];
-    return CLIENTS.includes(client) && SCRIPTS.includes(script);
+    const [, client, mode, script] = token.match(/^([a-z]+)-(stream|json)-([a-z-]+)$/) ?? [];
+    // A stream-only script has no unstreamed case.
+    return CLIENTS.includes(client) && SCRIPTS.includes(script) && !(mode === 'json' && STREAM_ONLY.has(script));
   };
   const ids = tokens.filter(isCaseId);
   const clients = tokens.filter((token) => CLIENTS.includes(token));
