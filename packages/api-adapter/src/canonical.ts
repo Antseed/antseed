@@ -1336,8 +1336,9 @@ function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefin
  *
  * - A `namespace` tool's functions become plain functions where the namespace was. Each keeps its own name,
  *   which the client's instructions use, unless a plain function or an earlier namespace has it; then it is
- *   `<namespace>__<name>` (see prefixedToolName). `origin` keeps the namespace, so a call goes back as the
- *   client defined the tool.
+ *   `<namespace>__<name>` (see prefixedToolName). Either way the flat name keeps only what a Chat Completions
+ *   or Messages function name may have (see flatFunctionName). `origin` keeps the namespace and the name, so a
+ *   call goes back as the client defined the tool.
  * - Built-in tools the provider runs (`web_search`, `file_search`, `code_interpreter`, `image_generation`,
  *   `computer_use_preview`, `mcp`, `local_shell`, ...) and freeform `custom` tools are dropped: a Chat
  *   Completions or Messages seller can run none of them, and an unknown tool type would fail the request.
@@ -1369,7 +1370,8 @@ function normalizeResponsesTools(tools: unknown[], reserved: ReadonlySet<string>
       const inner = functionTool(raw as Record<string, unknown>);
       if (!inner) continue;
       const origin = { namespace: tool.name, name: inner.name };
-      let name = taken.has(inner.name) ? prefixedToolName(tool.name, inner.name) : inner.name;
+      const own = flatFunctionName(inner.name);
+      let name = taken.has(own) ? prefixedToolName(tool.name, inner.name) : own;
       for (let n = 2; taken.has(name); n++) name = prefixedToolName(tool.name, inner.name, `_${n}`);
       taken.add(name);
       out.push({ ...inner, name, origin });
@@ -1417,12 +1419,25 @@ function flatToolNamer(tools: CanonicalFunctionTool[] | undefined, reserved: Rea
   };
 }
 
-/** The longest function name Chat Completions and Messages accept. */
+/** The longest function name Chat Completions accepts (Messages takes 128). */
 const MAX_FUNCTION_NAME_LENGTH = 64;
+/** What a Chat Completions or Messages function name may not have: either takes letters, digits, `_` and `-`. */
+const NOT_IN_FUNCTION_NAME = /[^a-zA-Z0-9_-]/g;
 
-/** `<namespace>__<name><suffix>`, with the front cut off when it is longer than a function name may be. */
+/**
+ * A namespace function's own name as a Chat Completions or Messages function may have it: each other character
+ * (Responses allows `.` in it) becomes `_`, and it is cut to 64 characters.
+ */
+function flatFunctionName(name: string): string {
+  return name.replace(NOT_IN_FUNCTION_NAME, '_').slice(0, MAX_FUNCTION_NAME_LENGTH);
+}
+
+/**
+ * `<namespace>__<name><suffix>` as a function name may have it: each character a name can't have becomes `_`
+ * (a namespace's name may have any), and the front is cut off when it is longer than a function name may be.
+ */
 function prefixedToolName(namespace: string, name: string, suffix = ''): string {
-  return `${namespace}__${name}`.slice(-(MAX_FUNCTION_NAME_LENGTH - suffix.length)) + suffix;
+  return `${namespace}__${name}`.replace(NOT_IN_FUNCTION_NAME, '_').slice(-(MAX_FUNCTION_NAME_LENGTH - suffix.length)) + suffix;
 }
 
 function renderCanonicalToolsToAnthropic(

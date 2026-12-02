@@ -129,6 +129,55 @@ describe('Responses tools sent to a chat seller', () => {
     expect(namespacedTools[second!]).toEqual({ namespace: `b${'x'.repeat(70)}`, name: 'search' });
   });
 
+  it('gives a namespace function a flat name Chat Completions and Messages accept, and maps each call back', () => {
+    // Responses lets a namespace function's name have dots and run to 128 characters, and a namespace's name
+    // anything; a Chat Completions function name is letters, digits, `_` and `-`, at most 64, and Messages the same.
+    const valid = /^[a-zA-Z0-9_-]{1,64}$/;
+    const longName = `fetch.${'record'.repeat(15)}`;
+    const tools = [
+      fn('read'),
+      { type: 'namespace', name: 'mcp.server/v1', description: 'Files.', tools: [fn('read')] },
+      { type: 'namespace', name: 'crm', description: 'Customers.', tools: [fn('get.user'), fn(longName)] },
+    ];
+    for (const to of ['openai-chat-completions', 'anthropic-messages'] as const) {
+      const result = transformRequest(
+        { requestId: 'r', method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(request(tools))) },
+        { from: 'openai-responses', to },
+      )!;
+      const body = JSON.parse(decoder.decode(result.request.body)) as Json;
+      const names: string[] = body.tools.map((tool: Json) => (to === 'anthropic-messages' ? tool.name : tool.function.name));
+      expect({ to, invalid: names.filter((name) => !valid.test(name)) }).toEqual({ to, invalid: [] });
+      expect(new Set(names).size).toBe(4);
+      expect(names[0]).toBe('read');
+      expect(names.slice(1).map((name) => result.namespacedTools[name])).toEqual([
+        { namespace: 'mcp.server/v1', name: 'read' },
+        { namespace: 'crm', name: 'get.user' },
+        { namespace: 'crm', name: longName },
+      ]);
+      if (to !== 'openai-chat-completions') continue;
+      // The seller calls the flat names; the client gets each call back under the tool's own name and namespace.
+      const answer = {
+        id: 'chatcmpl-n', object: 'chat.completion', model: 'm',
+        choices: [{
+          index: 0,
+          message: { role: 'assistant', content: null, tool_calls: names.map((name, i) => ({ id: `call_${i}`, type: 'function', function: { name, arguments: '{}' } })) },
+          finish_reason: 'tool_calls',
+        }],
+        usage: { prompt_tokens: 1, completion_tokens: 1 },
+      };
+      const back = JSON.parse(decoder.decode(transformResponse(
+        { requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(answer)) },
+        { from: 'openai-chat-completions', to: 'openai-responses', namespacedTools: result.namespacedTools },
+      )!.body)) as Json;
+      expect(back.output.map((item: Json) => ({ name: item.name, ...(item.namespace ? { namespace: item.namespace } : {}) }))).toEqual([
+        { name: 'read' },
+        { name: 'read', namespace: 'mcp.server/v1' },
+        { name: 'get.user', namespace: 'crm' },
+        { name: longName, namespace: 'crm' },
+      ]);
+    }
+  });
+
   it('maps back a namespace function named like an Object.prototype member', () => {
     const { namespacedTools } = translate(request([{ type: 'namespace', name: 'ns', description: 'Odd.', tools: [fn('__proto__'), fn('constructor')] }]));
     expect(Object.keys(namespacedTools)).toEqual(['__proto__', 'constructor']);
