@@ -2,6 +2,7 @@ import { Contract, Interface, TypedDataEncoder, getBigInt } from 'ethers';
 import type { AbstractSigner, TypedDataDomain } from 'ethers';
 import { BaseEvmClient } from './base-evm-client.js';
 import { debugLog } from '../../utils/debug.js';
+import { formatRpcErrorForLog } from '../rpc-error-log.js';
 
 export interface DepositRelayClientConfig {
   rpcUrl: string;
@@ -172,7 +173,7 @@ export class DepositRelayClient extends BaseEvmClient {
         if (answer > 0n && age <= ETH_PRICE_FEED_MAX_AGE_SECS) return answer;
         debugLog(`[Relayer] ETH/USD feed unusable (answer=${answer}, age=${age}s); using the fallback price`);
       } catch (err) {
-        debugLog(`[Relayer] ETH/USD feed read failed: ${err instanceof Error ? err.message : String(err)}; using the fallback price`);
+        debugLog(`[Relayer] ETH/USD feed read failed: ${formatRpcErrorForLog(err)}; using the fallback price`);
       }
     }
     return FALLBACK_ETH_PRICE_USD_E8;

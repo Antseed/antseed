@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+const debug = vi.hoisted(() => ({ log: vi.fn() }));
+vi.mock('../src/utils/debug.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/utils/debug.js')>(),
+  debugLog: debug.log,
+}));
 import { Interface, JsonRpcProvider, Wallet } from 'ethers';
 import { DepositRelayClient } from '../src/payments/evm/deposit-relay-client.js';
 
@@ -157,6 +162,20 @@ describe('DepositRelayClient.estimateSweepProfit', () => {
     expect(estimate.ethPriceUsdE8).toBe(FALLBACK_USD_E8);
     // 33 Mwei x 165,000 gas x $10,000
     expect(estimate.estGasCostUsdc).toBe(54_450n);
+  });
+
+  it('keeps a keyed RPC URL out of the log when the feed read fails', async () => {
+    const { client, call } = makeEstimatingClient({ feed: { answer: ETH_USD_E8, updatedAt: NOW } });
+    // ethers puts the request URL in the message of an HTTP error.
+    call.mockRejectedValue(new Error('server response 500 (request={ }, response={ }, error=null, info={ "requestUrl": "https://base.example.com/v2/secret-api-key" })'));
+    debug.log.mockClear();
+
+    const estimate = await client.estimateSweepProfit(RELAYER_WALLET, SWEEP_PARAMS);
+
+    expect(estimate.ethPriceUsdE8).toBe(FALLBACK_USD_E8);
+    const logged = debug.log.mock.calls.map((args) => String(args[0])).join('\n');
+    expect(logged).toContain('ETH/USD feed read failed');
+    expect(logged).not.toContain('secret-api-key');
   });
 
   it('uses an ETH price the caller passes over the feed', async () => {
