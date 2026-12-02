@@ -11,7 +11,7 @@ import {
   type NamespacedToolNames,
 } from './canonical.js';
 import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
-import { encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, reasoningUsageFields, responsesEndTurn, responsesFailure, type ReportedUsage } from './utils.js';
+import { encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, reasoningUsageFields, responsesAnswerFromSse, responsesEndTurn, responsesFailure, type ReportedUsage } from './utils.js';
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -57,12 +57,15 @@ export function transformResponse(
   const render = RESPONSE_RENDERERS[options.to];
   if (!normalize || !render) return null;
 
-  const parsed = parseJsonObject(response.body);
+  const json = parseJsonObject(response.body);
   // A seller's error reaches the client as its own API reports one, as JSON, whether it asked to stream or not:
   // no stream started, and the error status says so.
   if (response.statusCode >= 400) {
-    return transformErrorResponse(response, parsed ?? plainTextError(response.body), options);
+    return transformErrorResponse(response, json ?? plainTextError(response.body), options);
   }
+  // A request translated to Responses always streams (see transformRequest). A seller that streamed the answer
+  // to a client that did not ask to stream gives its final Response, which then reads as its JSON answer would.
+  const parsed = json ?? (options.from === 'openai-responses' ? responsesAnswerFromSse(new TextDecoder().decode(response.body)) : null);
   if (!parsed) return response;
 
   // A Responses answer that failed or was cancelled is no answer, whatever its status: the client gets the

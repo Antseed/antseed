@@ -25,6 +25,7 @@ import {
   responsesFailure,
   responsesFinishReason,
   responsesTerminalStatus,
+  STREAM_CUT_OFF_MESSAGE,
   type ReportedUsage,
 } from './utils.js';
 
@@ -95,7 +96,7 @@ const ZERO_USAGE: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputT
 
 const STREAM_CUT_OFF: CanonicalStreamEvent = {
   type: 'response_error',
-  message: 'The upstream ended the stream before the response finished',
+  message: STREAM_CUT_OFF_MESSAGE,
   code: null,
 };
 
