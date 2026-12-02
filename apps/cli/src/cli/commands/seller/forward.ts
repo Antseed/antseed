@@ -35,6 +35,8 @@ export interface TlsForwarderOptions {
   maxConnections?: number
   /** A connection with no bytes either way for this long is closed. Buyers ping every 15 s. */
   idleTimeoutMs?: number
+  /** The address to listen on; every interface when unset. */
+  host?: string
 }
 
 export const DEFAULT_FORWARDER_MAX_CONNECTIONS = 4096
@@ -45,6 +47,7 @@ export function startTlsForwarder(listenPort: number, target: TlsTarget, {
   connect = ({ host, port }) => tls.connect({ host, port, servername: host }),
   maxConnections = DEFAULT_FORWARDER_MAX_CONNECTIONS,
   idleTimeoutMs = DEFAULT_FORWARDER_IDLE_TIMEOUT_MS,
+  host,
 }: TlsForwarderOptions = {}): net.Server {
   const server = net.createServer((client) => {
     const upstream = connect(target)
@@ -61,7 +64,7 @@ export function startTlsForwarder(listenPort: number, target: TlsTarget, {
     client.pipe(upstream).pipe(client)
   })
   server.maxConnections = maxConnections
-  server.listen(listenPort)
+  server.listen(listenPort, host)
   return server
 }
 
