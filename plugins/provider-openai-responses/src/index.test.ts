@@ -464,9 +464,9 @@ describe('provider-openai-responses plugin', () => {
     expect(first).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
     // Stable as the conversation grows.
     expect(await send({ instructions: systemPrompt, input: turn2 })).toBe(first);
-    // A different start of the instructions, or another model, is another session.
+    // Different instructions are another session; another model is the same conversation and keeps its session.
     expect(await send({ instructions: `${systemPrompt} Answer in French.`.replace('terse', 'chatty'), input: turn1 })).not.toBe(first);
-    expect(await send({ model: 'gpt-5.5-mini', instructions: systemPrompt, input: turn1 })).not.toBe(first);
+    expect(await send({ model: 'gpt-5.5-mini', instructions: systemPrompt, input: turn2 })).toBe(first);
     // Another buyer never shares a session, even with the same prompt.
     expect(await send({ instructions: systemPrompt, input: turn1 }, '<peerId-b>')).not.toBe(first);
     // Without instructions, the first message separates conversations.
@@ -494,6 +494,11 @@ describe('provider-openai-responses plugin', () => {
     expect(await send({ tools, instructions: systemPrompt, input: userALater })).toBe(sessionA);
     // The same opening message sent as text parts instead of a string is the same conversation.
     expect(await send({ tools, instructions: systemPrompt, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Which aisle holds the drums?' }] }] })).toBe(sessionA);
+    // An item reference before the first user message doesn't hide it: different first messages, different sessions.
+    const reference = { type: 'item_reference', id: 'msg_shared_context' };
+    const refA = await send({ tools, instructions: systemPrompt, input: [reference, ...userA] });
+    expect(await send({ tools, instructions: systemPrompt, input: [reference, ...userB] })).not.toBe(refA);
+    expect(await send({ tools, instructions: systemPrompt, input: [reference, ...userALater] })).toBe(refA);
     // A changed tool list, or another buyer, is another session.
     expect(await send({ tools: tools.slice(1), instructions: systemPrompt, input: userA })).not.toBe(sessionA);
     expect(await send({ tools, instructions: systemPrompt, input: userA }, '<peerId-b>')).not.toBe(sessionA);

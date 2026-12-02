@@ -361,23 +361,32 @@ function moveInstructionsIntoInput(body: Record<string, unknown>): void {
   body.input = [{ role: 'developer', content: [{ type: 'input_text', text: instructions }] }, ...input];
 }
 
-// The backend keeps one cache per `session_id`, and Codex sends one id per
-// conversation. Without a client id, the conversation's opening stands in for
-// one: the messages before the model's first reply. It never changes as the
-// conversation grows, and it holds the first user message, so two conversations
-// with the same tools and system prompt still get their own sessions (one buyer,
-// such as a gateway, can carry many users). The buyer's peer id goes first, so
-// buyers of one seller never share a session.
+// The backend finds a prompt's cache by the `session_id` header alone. Codex
+// sends one id per session (a conversation and its sub-agents). Without a client
+// id, the conversation's opening stands in for one: everything before the
+// model's first reply (system, developer and user messages, and item
+// references). It never changes as the conversation grows, and it holds the
+// first user message, so conversations of one buyer (a gateway can carry many
+// users) with the same tools and system prompt but different first messages get
+// their own sessions. Two conversations with the same buyer, tools and opening
+// share one. The model is left out: the backend keeps a cache per model within a
+// session, so a conversation that switches model keeps its session. The buyer's
+// peer id goes first, so buyers of one seller never share a session.
 function derivePromptSessionId(body: Record<string, unknown>, buyerPeerId: string): string {
   const input = Array.isArray(body.input) ? body.input : [];
   const opening: string[] = [];
   for (const item of input) {
-    const role = item && typeof item === 'object' ? (item as Record<string, unknown>).role : undefined;
+    if (!item || typeof item !== 'object') break;
+    const { role, type, id, content } = item as Record<string, unknown>;
+    if (type === 'item_reference') {
+      opening.push(`item_reference\n${String(id ?? '')}`);
+      continue;
+    }
     if (role !== 'system' && role !== 'developer' && role !== 'user') break;
-    opening.push(`${role}\n${messageText((item as Record<string, unknown>).content)}`);
+    opening.push(`${role}\n${messageText(content)}`);
   }
   const hex = createHash('sha256')
-    .update(JSON.stringify([buyerPeerId, String(body.model ?? ''), body.tools ?? null, opening]))
+    .update(JSON.stringify([buyerPeerId, body.tools ?? null, opening]))
     .digest('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
