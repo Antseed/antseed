@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- CLI: USDC amounts typed into `buyer withdraw`, `buyer deposit`, `buyer sweep` and `seller stake` are now parsed exactly, without floating point. An amount that is not a plain decimal number (`5,5`, `5abc`, `1e3`), has more than 6 decimals, or rounds to 0 base units is rejected instead of being read as a different amount. `buyer withdraw` now reports a bad amount instead of crashing.
+
 ## 2026-12-02 — CLI 0.1.271, Desktop 0.2.104
 
 ### Packages
