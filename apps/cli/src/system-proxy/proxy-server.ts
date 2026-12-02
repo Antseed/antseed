@@ -764,6 +764,13 @@ export class ConversationSseAdapter {
       }
       const parsed = parseJsonObject(data)
       if (!parsed) continue
+      // A stream that failed ends with an error line, as the buyer proxy writes it for a Chat Completions client.
+      const failure = parsed['error']
+      if (failure && typeof failure === 'object' && !Array.isArray(failure)) {
+        const message = (failure as Record<string, unknown>)['message']
+        out.push(...this.error(typeof message === 'string' && message.length > 0 ? message : 'Buyer proxy returned an error.'))
+        break
+      }
       const delta = extractChatTextDelta(parsed)
       if (delta.length > 0) {
         this.text += delta
@@ -877,6 +884,8 @@ export class ResponsesSseNormalizer {
       out.push(Buffer.from(this.normalizeBlock(block), 'utf8'))
     }
 
+    // At the end no LF can follow a held CR: it ended its line, so the block is read without it.
+    if (done && this.buffer.endsWith('\r')) this.buffer = this.buffer.slice(0, -1)
     if (done && this.buffer.trim().length > 0) {
       out.push(Buffer.from(this.normalizeBlock(this.buffer), 'utf8'))
       this.buffer = ''

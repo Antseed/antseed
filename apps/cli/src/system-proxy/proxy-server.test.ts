@@ -662,6 +662,32 @@ test('ResponsesSseNormalizer: passes a frame it cannot name through unchanged', 
   assert.equal(output, input)
 })
 
+test('ResponsesSseNormalizer: reads the last line of a stream that ends with a CR', () => {
+  const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
+
+  const output = normalizer.feed(Buffer.from('event: response.completed\rdata: [DONE]\r'), true).map((chunk) => chunk.toString('utf8')).join('')
+  assert.equal(output, 'data: [DONE]\n\n')
+})
+
+test('ConversationSseAdapter: ends with the error a translated stream fails with, not as finished', () => {
+  const adapter = new ConversationSseAdapter({
+    conversationId: 'conv-1',
+    parentMessageId: 'parent-1',
+    userMessageId: 'user-1',
+    assistantMessageId: 'assistant-1',
+  })
+  const input = [
+    'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}\n\n',
+    'data: {"error":{"message":"The upstream ended the stream before the response finished","type":"server_error","code":null,"param":null}}\n\n',
+  ].join('')
+
+  const output = adapter.feed(Buffer.from(input), true).map((chunk) => chunk.toString('utf8')).join('')
+  assert.equal(output.includes('finished_successfully'), false, output)
+  assert.ok(output.includes('"error":"The upstream ended the stream before the response finished"'), output)
+  assert.ok(output.endsWith('data: [DONE]\n\n'), output)
+  assert.equal(output.split('data: [DONE]').length - 1, 1, output)
+})
+
 // ── Integration tests ─────────────────────────────────────────────────────────
 // Tests connect directly to the inner TLS server (innerTlsPort), bypassing the
 // CONNECT tunnel. This keeps tests reliable while covering the critical
