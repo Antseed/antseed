@@ -535,7 +535,9 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   for (const rawMessage of messages) {
     if (!rawMessage || typeof rawMessage !== 'object') continue;
     const message = rawMessage as Record<string, unknown>;
-    // The Messages API takes a system message among the turns too; it is an instruction, as in the other protocols.
+    // The Messages API takes a system message among the turns too (mid-conversation system messages); it is an
+    // instruction, as in the other protocols. Only its text is carried: its tool_addition and tool_removal blocks
+    // would change the request's tools, and are dropped.
     if (message.role === 'system') {
       const text = toStringContent(message.content);
       instructionMessages.push({ itemsBefore: request.input.length, content: text.length > 0 ? [{ type: 'text', text }] : [] });
@@ -1075,12 +1077,14 @@ interface InstructionMessage {
 }
 
 /**
- * Both OpenAI protocols can send instructions as messages, anywhere in the
- * conversation. For every target the hub keeps them in one string, in the order
- * sent, at the head of the request: the only place all three protocols can hold
- * them, since Anthropic's `system` has no position among the turns. An
- * instruction added mid-session changes that head, which costs one
- * prompt-cache miss.
+ * All three protocols can send instructions as messages among the turns: the
+ * OpenAI ones anywhere, Messages only after a user turn (its mid-conversation
+ * system messages). For every target the hub keeps them in one string, in the
+ * order sent, at the head of the request, where every protocol takes them
+ * without placement rules. An instruction added mid-session changes that head,
+ * which costs a prompt-cache miss on everything after it; a Messages target
+ * could keep the cached prefix with the instruction left in place, which is a
+ * known follow-up.
  *
  * Instructions that end the request after an assistant turn, or make up all of
  * it, are what the model has to answer. Moved to the head, they would leave no
@@ -1216,7 +1220,7 @@ function renderCanonicalContentToAnthropic(content: CanonicalContentPart[]): Arr
       const source = part.data !== undefined
         ? { type: 'base64', media_type: PDF_MEDIA_TYPE, data: part.data }
         : part.url !== undefined ? { type: 'url', url: part.url } : undefined;
-      // A Messages title holds 1 to 500 characters; a longer filename is left out rather than refused.
+      // A Messages title holds 1 to 500 characters, so a longer filename is left out.
       const title = part.filename !== undefined && part.filename.length <= MAX_ANTHROPIC_DOCUMENT_TITLE ? part.filename : undefined;
       if (source) rendered.push({ type: 'document', source, ...(title ? { title } : {}) });
       continue;
