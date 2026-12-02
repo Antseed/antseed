@@ -1,0 +1,58 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { LIVE_SCRIPTS, PENDING, SCRIPTS, caseFilter, expectations, matrixCases } from '../scenarios/features/translation-matrix.mjs';
+import { MOCK_SCRIPTS } from '../lib/mock.mjs';
+
+const failed = (checks) => checks.filter(([, ok]) => !ok).map(([label]) => label);
+
+describe('translation matrix', () => {
+  it('runs every mock script, and only the live set on a real upstream', () => {
+    assert.deepEqual([...SCRIPTS].sort(), [...MOCK_SCRIPTS].sort());
+    const all = matrixCases();
+    // Three clients, streamed and not, minus the two stream-only scripts unstreamed.
+    assert.equal(all.length, 3 * (2 * SCRIPTS.length - 2));
+    assert.equal(new Set(all.map((entry) => entry.id)).size, all.length);
+    const live = matrixCases({ live: true });
+    assert.equal(live.length, 3 * 2 * LIVE_SCRIPTS.length);
+    assert.ok(live.every((entry) => LIVE_SCRIPTS.includes(entry.script)));
+    // Every pending entry names a real case.
+    for (const id of Object.keys(PENDING)) assert.ok(all.some((entry) => entry.id === id), id);
+  });
+
+  it('selects cases by client, script, mode or id, and refuses a value that names nothing', () => {
+    const ids = (select, live = false) => matrixCases({ live, select }).map((entry) => entry.id);
+    assert.deepEqual(ids('messages,tool,parallel'), ['messages-stream-tool', 'messages-stream-parallel', 'messages-json-tool', 'messages-json-parallel']);
+    assert.deepEqual(ids('chat-json-length, responses,stream,fail'), ['chat-json-length', 'responses-stream-fail']);
+    assert.deepEqual(ids('structured,json', true), ['messages-json-structured', 'chat-json-structured', 'responses-json-structured']);
+    assert.deepEqual(ids('fail', true), []);
+    assert.equal(caseFilter('')({ id: 'x' }), true);
+    assert.throws(() => caseFilter('messages,tools'), /names no client, script, mode or case: tools/);
+    assert.throws(() => caseFilter('chat-stream-nope'), /chat-stream-nope/);
+  });
+
+  it('holds a live answer only to what any model produces', () => {
+    // A real model's parallel calls: its own ids and cities, more than two, with real usage.
+    const calls = [{ id: 'a', name: 'get_weather', input: { city: 'Paris' }, status: 'completed' }, { id: 'b', name: 'get_weather', input: { city: 'Rome' }, status: 'completed' }, { id: 'c', name: 'get_weather', input: { city: 'Roma' }, status: 'completed' }];
+    const parallel = { status: 'completed', incompleteReason: null, text: '', itemTypes: ['function_call'], messages: [], calls, usage: { input_tokens: 80, output_tokens: 40 } };
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'parallel', stream: true, seen: parallel, live: true })), []);
+    // The mock's exact expectations do not hold for it.
+    assert.ok(failed(expectations({ client: 'responses', script: 'parallel', stream: true, seen: parallel })).includes('two function_calls, each with its own id and arguments'));
+    // One call where two were asked for fails live too.
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'parallel', stream: true, seen: { ...parallel, calls: calls.slice(0, 1) }, live: true })), ['two or more completed function_calls, each with its own id and a city']);
+
+    const structured = { stopReason: 'end_turn', text: '{"city":"Paris","temperature_c":14.5}', blockTypes: ['text'], calls: [], usage: { input_tokens: 30, output_tokens: 12 } };
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'structured', stream: false, seen: structured, live: true })), []);
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'structured', stream: false, seen: { ...structured, text: 'It is 14 degrees.' }, live: true })), ['the text is a JSON object of the schema']);
+
+    const cut = { finishReason: 'length', text: 'Paris began as a', calls: [], usage: { prompt_tokens: 20, completion_tokens: 16 } };
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'length', stream: true, seen: cut, live: true })), []);
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'length', stream: true, seen: { ...cut, finishReason: 'stop' }, live: true })), ['finish_reason length']);
+  });
+
+  it('checks what the upstream was sent only against the mock', () => {
+    const seen = { finishReason: 'stop', text: '{"city":"Paris","temperature_c":21}', calls: [], usage: { prompt_tokens: 10, completion_tokens: 8 } };
+    const upstream = { maxTokens: 64, responseFormat: null };
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'structured', stream: false, seen, upstream })), ['the upstream was asked for the same JSON schema']);
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'structured', stream: false, seen, upstream, live: true })), []);
+  });
+});

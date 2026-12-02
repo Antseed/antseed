@@ -7,21 +7,34 @@
 // - Anthropic Messages: `stop_reason` is one of end_turn, max_tokens, stop_sequence, tool_use, pause_turn, refusal
 //   (`StopReason` in @anthropic-ai/sdk); a stream reports a failure as an `event: error` frame, which the SDK throws
 //   (platform.claude.com/docs/en/build-with-claude/streaming, "Error events"); `input_tokens` excludes
-//   `cache_read_input_tokens` (the SDK's `Usage` docs: total input is their sum).
+//   `cache_read_input_tokens` (the SDK's `Usage` docs: total input is their sum). Structured output is asked for
+//   with `output_config.format` (`{ type: 'json_schema', schema }`) and comes back as JSON in a text block
+//   (platform.claude.com/docs/en/build-with-claude/structured-outputs).
 // - OpenAI Chat Completions: `finish_reason` stop, length, tool_calls or content_filter; cached tokens in
-//   `usage.prompt_tokens_details.cached_tokens`. The SDK's stream helper throws on a stream that ends with no
-//   finish_reason or carries an `error`.
+//   `usage.prompt_tokens_details.cached_tokens`; structured output in `response_format`
+//   (`{ type: 'json_schema', json_schema: { name, schema, strict } }`, `ResponseFormatJSONSchema` in openai). The
+//   SDK's stream helper throws on a stream that ends with no finish_reason or carries an `error`.
 // - OpenAI Responses: a reply cut at a limit ends `incomplete` with `incomplete_details.reason` max_output_tokens or
 //   content_filter, an item is in_progress, completed or incomplete
 //   (developers.openai.com/api/reference/resources/responses); a stream that fails ends with `response.failed`.
-//   Cached tokens in `usage.input_tokens_details.cached_tokens`.
+//   Cached tokens in `usage.input_tokens_details.cached_tokens`; structured output in `text.format`
+//   (`{ type: 'json_schema', name, schema, strict }`, developers.openai.com/api/docs/guides/structured-outputs).
+//
+// Live: the cases in `LIVE_SCRIPTS` are behaviours a real model produces too. Each has a prompt a model can act on
+// and checks that hold for any model; the mock adds exact checks (its scripted text, ids and usage, and what the
+// upstream was sent). On a testbench started with `--live`, only those cases run, without the `[script:...]` marker.
+//
+// Selecting cases: `ANTSEED_TESTBENCH_MATRIX` takes a comma-separated list of client names (messages, chat,
+// responses), script names, `stream` or `json`, and whole case ids (`<client>-<stream|json>-<script>`). A case runs
+// when its id is listed, or when it matches one listed value of each kind given: `messages,tool,parallel` runs the
+// Messages tool cases, streamed and not. Unset, every case runs.
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { MOCK_USAGE, SCRIPTED, scriptMarker } from '../../lib/mock.mjs';
 import { runAll } from '../../lib/stress.mjs';
 
 export const meta = {
-  description: 'Translation matrix: Anthropic Messages, OpenAI Chat Completions and OpenAI Responses clients (the real SDKs) against a Chat Completions seller, streamed and not, for a text reply, one and two tool calls, a reply cut at its limit (also mid tool call, and a cut call its seller called finished), a filtered reply, an unknown finish reason, a stream that fails or stops without finishing, compact SSE, leaked think tags and cached usage. Each client reads what its API reference promises, and settlement equals what was signed.',
+  description: 'Translation matrix: Anthropic Messages, OpenAI Chat Completions and OpenAI Responses clients (the real SDKs) against a Chat Completions seller, streamed and not, for a text reply, one and two tool calls, a reply cut at its limit (also mid tool call, and a cut call its seller called finished), a filtered reply, an unknown finish reason, a stream that fails or stops without finishing, compact SSE, leaked think tags, cached usage and structured output. Each client reads what its API reference promises, and settlement equals what was signed. With --live, the cases a real model can produce run against the real upstream.',
   targets: ['local', 'fork'],
   requires: ['mockControl'],
 };
@@ -31,32 +44,108 @@ export const topology = {
   sellers: [{ id: 'seller' }],
 };
 
+export const CLIENTS = ['messages', 'chat', 'responses'];
+export const SCRIPTS = ['text', 'tool', 'parallel', 'length', 'length-tool', 'capped-tool', 'filter', 'odd-finish', 'fail', 'no-finish', 'compact', 'think', 'cached', 'structured'];
+/** Behaviours a real model produces too: the cases that run with `--live` (see the header). */
+export const LIVE_SCRIPTS = ['text', 'tool', 'parallel', 'length', 'structured'];
+
 /**
- * Cases whose expectation depends on a fix that is not on this branch yet. They still run and their outcome is
- * recorded as a `matrix-pending` event, but they are not checks. Remove a case from here once its fix has merged.
- * Each entry: case id (`<client>-<stream|json>-<script>`) -> what it waits for.
+ * Checks whose expectation depends on a fix that is not on this branch yet. They still run and their outcome is
+ * recorded in a `matrix-pending` event, but they are not checks; every other check of the same case is. Remove an
+ * entry once its fix has merged: the `matrixPendingPassing` metric names the cases whose held checks already pass.
+ * Each entry: case id (`<client>-<stream|json>-<script>`) -> { checks: [check labels], waitsFor }.
  */
 export const PENDING = {
-  // A finish_reason outside the Chat Completions set reaches a Messages client unchanged, as a stop_reason
-  // its API does not define.
-  'messages-stream-odd-finish': 'a Messages stop_reason for every finish_reason a seller sends',
-  'messages-json-odd-finish': 'a Messages stop_reason for every finish_reason a seller sends',
+  ...bothModes('messages', 'odd-finish', {
+    // A finish_reason outside the Chat Completions set reaches a Messages client unchanged.
+    checks: ['a stop_reason the Messages API defines'],
+    waitsFor: 'a Messages stop_reason for every finish_reason a seller sends',
+  }),
+  ...bothModes('messages', 'structured', {
+    // `output_config.format` is dropped on the way to a Chat Completions seller, so the model is never asked for it.
+    checks: ['the upstream was asked for the same JSON schema'],
+    waitsFor: 'structured output translated: Messages output_config.format to Chat Completions response_format',
+  }),
+  ...bothModes('responses', 'structured', {
+    // `text.format` is dropped on the way to a Chat Completions seller.
+    checks: ['the upstream was asked for the same JSON schema'],
+    waitsFor: 'structured output translated: Responses text.format to Chat Completions response_format',
+  }),
 };
 
-const CLIENTS = ['messages', 'chat', 'responses'];
-const SCRIPTS = ['text', 'tool', 'parallel', 'length', 'length-tool', 'capped-tool', 'filter', 'odd-finish', 'fail', 'no-finish', 'compact', 'think', 'cached'];
+function bothModes(client, script, entry) {
+  return { [`${client}-stream-${script}`]: entry, [`${client}-json-${script}`]: entry };
+}
+
 // Upstream behaviours that only a stream has.
 const STREAM_ONLY = new Set(['no-finish', 'compact']);
 const TOOL_SCRIPTS = new Set(['tool', 'parallel', 'length-tool', 'capped-tool']);
 const MAX_TOKENS = 64;
+// The smallest `max_output_tokens` the Responses API accepts, small enough that a real model is cut too.
+const CUT_MAX_TOKENS = 16;
+const QUESTION = 'What is the weather in Paris?';
+/** Per script, where it differs from the default: the prompt a real model can act on, tools, structured output, the output limit. */
+const CASE_SHAPE = {
+  text: { prompt: 'In one short sentence: what is the capital of France?' },
+  tool: { prompt: `${QUESTION} Use the get_weather tool.` },
+  parallel: { prompt: 'What is the weather in Paris and in Rome? Call get_weather once for each city, both calls in this one turn.' },
+  length: { prompt: 'Write a long essay on the history of Paris.', maxTokens: CUT_MAX_TOKENS },
+  structured: { prompt: `${QUESTION} Answer with the city and a temperature in degrees Celsius.`, structured: true },
+};
+const shapeOf = (script) => ({ prompt: QUESTION, tools: TOOL_SCRIPTS.has(script), structured: false, maxTokens: MAX_TOKENS, ...CASE_SHAPE[script] });
+
 // Every stop_reason the Messages API defines (`StopReason` in @anthropic-ai/sdk).
 const MESSAGES_STOP_REASONS = ['end_turn', 'max_tokens', 'stop_sequence', 'tool_use', 'pause_turn', 'refusal'];
 // Every `incomplete_details.reason` the Responses API defines (`Response.IncompleteDetails` in openai).
 const RESPONSES_INCOMPLETE_REASONS = ['max_output_tokens', 'max_messages', 'content_filter', 'steered'];
 const WEATHER = { name: SCRIPTED.toolName, description: 'The weather in a city', schema: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } };
+// The structured answer's schema. Strict mode needs every property required and no others allowed.
+const FORECAST = { name: 'forecast', schema: { type: 'object', properties: { city: { type: 'string' }, temperature_c: { type: 'number' } }, required: ['city', 'temperature_c'], additionalProperties: false } };
 
 const parseArgs = (text) => { try { return JSON.parse(text); } catch { return undefined; } };
+const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const failure = (error) => ({ error: { name: error?.constructor?.name ?? 'Error', status: error?.status ?? null, message: String(error?.message ?? error).slice(0, 300) } });
+
+/**
+ * Which cases `ANTSEED_TESTBENCH_MATRIX` selects (see the header): a predicate over `{ id, client, script, mode }`.
+ * Throws on a value that names nothing, so a typo never runs an empty matrix.
+ */
+export function caseFilter(spec = '') {
+  const tokens = spec.split(',').map((token) => token.trim()).filter(Boolean);
+  if (tokens.length === 0) return () => true;
+  const isCaseId = (token) => {
+    const [, client, script] = token.match(/^([a-z]+)-(?:stream|json)-([a-z-]+)$/) ?? [];
+    return CLIENTS.includes(client) && SCRIPTS.includes(script);
+  };
+  const ids = tokens.filter(isCaseId);
+  const clients = tokens.filter((token) => CLIENTS.includes(token));
+  const scripts = tokens.filter((token) => SCRIPTS.includes(token));
+  const modes = tokens.filter((token) => token === 'stream' || token === 'json');
+  const unknown = tokens.filter((token) => ![ids, clients, scripts, modes].some((kind) => kind.includes(token)));
+  if (unknown.length) throw new Error(`ANTSEED_TESTBENCH_MATRIX names no client, script, mode or case: ${unknown.join(', ')}`);
+  const byKind = clients.length + scripts.length + modes.length > 0;
+  return (entry) => ids.includes(entry.id) || (byKind
+    && (clients.length === 0 || clients.includes(entry.client))
+    && (scripts.length === 0 || scripts.includes(entry.script))
+    && (modes.length === 0 || modes.includes(entry.mode)));
+}
+
+/** Every case of a run: all scripts on the mock, only `LIVE_SCRIPTS` on a real upstream, then `select` (see the header). */
+export function matrixCases({ live = false, select = '' } = {}) {
+  const keep = caseFilter(select);
+  const cases = [];
+  for (const client of CLIENTS) {
+    for (const stream of [true, false]) {
+      for (const script of live ? LIVE_SCRIPTS : SCRIPTS) {
+        if (!stream && STREAM_ONLY.has(script)) continue;
+        const mode = stream ? 'stream' : 'json';
+        const entry = { id: `${client}-${mode}-${script}`, client, stream, mode, script };
+        if (keep(entry)) cases.push(entry);
+      }
+    }
+  }
+  return cases;
+}
 
 /** What an Anthropic SDK client read, in a shape every expectation below reads. */
 function seenByMessages(message) {
@@ -96,19 +185,34 @@ function seenByResponses(response) {
 
 /**
  * The checks one case is held to: [label, ok] pairs over what the client read (`seen`), or over the error its SDK
- * threw (`seen.error`).
+ * threw (`seen.error`). With `live`, only the checks that hold for any model; otherwise also the mock's exact ones,
+ * including what the upstream was sent (`upstream`: the mock's record of the request).
  */
-function expectations(client, script, stream, seen) {
+export function expectations({ client, script, stream, seen, live = false, upstream = null }) {
   const threw = Boolean(seen.error);
   const read = !threw;
   const checks = [];
   const expect = (label, ok) => checks.push([label, Boolean(ok)]);
+  const exact = (label, ok) => { if (!live) expect(label, ok); };
   const calls = seen.calls ?? [];
   const wholeCalls = (inputs) => calls.length === inputs.length
     && new Set(calls.map((call) => call.id)).size === inputs.length
     && calls.every((call, index) => call.name === SCRIPTED.toolName && JSON.stringify(call.input) === JSON.stringify(inputs[index]));
+  // Calls any model could make: each to the offered tool with a city, each under its own id.
+  const weatherCalls = (atLeast) => calls.length >= atLeast
+    && new Set(calls.map((call) => call.id)).size === calls.length
+    && calls.every((call) => call.name === SCRIPTED.toolName && isObject(call.input) && typeof call.input.city === 'string');
   const paris = parseArgs(SCRIPTED.toolArguments[0]);
   const rome = parseArgs(SCRIPTED.toolArguments[1]);
+  const shape = shapeOf(script);
+
+  if (upstream && !live) {
+    expect('the upstream got the client\'s output limit', upstream.maxTokens === shape.maxTokens);
+    if (shape.structured) {
+      const format = upstream.responseFormat;
+      expect('the upstream was asked for the same JSON schema', format?.type === 'json_schema' && typeof format.json_schema?.name === 'string' && format.json_schema.name.length > 0 && JSON.stringify(format.json_schema.schema) === JSON.stringify(FORECAST.schema));
+    }
+  }
 
   if (script === 'fail' || script === 'no-finish') {
     // An answer that never finished never reads as one.
@@ -127,33 +231,42 @@ function expectations(client, script, stream, seen) {
   expect('the SDK reads the answer without an error', read);
   if (threw) return checks;
 
+  const structured = script === 'structured' ? parseArgs(seen.text) : undefined;
+  const structuredOk = isObject(structured) && typeof structured.city === 'string' && typeof structured.temperature_c === 'number';
+
   if (client === 'messages') {
-    const stop = { text: 'end_turn', compact: 'end_turn', cached: 'end_turn', think: 'end_turn', tool: 'tool_use', parallel: 'tool_use', length: 'max_tokens', 'length-tool': 'max_tokens', 'capped-tool': 'max_tokens', filter: 'refusal' }[script];
+    const stop = { text: 'end_turn', compact: 'end_turn', cached: 'end_turn', think: 'end_turn', structured: 'end_turn', tool: 'tool_use', parallel: 'tool_use', length: 'max_tokens', 'length-tool': 'max_tokens', 'capped-tool': 'max_tokens', filter: 'refusal' }[script];
     if (stop) expect(`stop_reason ${stop}`, seen.stopReason === stop);
     // Whatever the seller called it, a client gets a stop_reason its API defines.
     if (script === 'odd-finish') expect('a stop_reason the Messages API defines', MESSAGES_STOP_REASONS.includes(seen.stopReason));
-    if (['text', 'compact', 'cached', 'odd-finish'].includes(script)) expect('the whole text', seen.text === SCRIPTED.text);
+    expect('usage with input and output tokens', seen.usage?.input_tokens > 0 && seen.usage?.output_tokens > 0);
+    if (script === 'text') expect('some text', seen.text.length > 0);
+    if (['text', 'compact', 'cached', 'odd-finish'].includes(script)) exact('the whole text', seen.text === SCRIPTED.text);
     if (script === 'think') expect('the text without the leaked think block, and no thinking block unasked', seen.text === SCRIPTED.text && !seen.blockTypes.includes('thinking'));
-    if (script === 'length' || script === 'filter') expect('the text that came before the cut', seen.text === SCRIPTED.partialText);
-    if (script === 'tool') expect('one tool_use block with its input', wholeCalls([paris]));
-    if (script === 'parallel') expect('two tool_use blocks, each with its own id and input', wholeCalls([paris, rome]));
+    if (script === 'length' || script === 'filter') exact('the text that came before the cut', seen.text === SCRIPTED.partialText);
+    if (script === 'tool') { expect('a tool_use block for the offered tool, with a city', weatherCalls(1)); exact('one tool_use block with its input', wholeCalls([paris])); }
+    if (script === 'parallel') { expect('two or more tool_use blocks, each with its own id and a city', weatherCalls(2)); exact('two tool_use blocks, each with its own id and input', wholeCalls([paris, rome])); }
+    if (script === 'structured') { expect('the text is a JSON object of the schema', structuredOk); exact('the seller\'s JSON', seen.text === SCRIPTED.structured); }
     if (script === 'cached') expect('input_tokens without the cached ones, cache_read_input_tokens with them', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens - SCRIPTED.cachedTokens && seen.usage?.cache_read_input_tokens === SCRIPTED.cachedTokens && seen.usage?.output_tokens === MOCK_USAGE.completion_tokens);
-    if (script === 'text') expect('the usage', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.output_tokens === MOCK_USAGE.completion_tokens);
+    if (script === 'text') exact('the usage', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.output_tokens === MOCK_USAGE.completion_tokens);
   }
 
   if (client === 'chat') {
     // Passed through untouched, so a finish_reason is the seller's own, even one a translated client gets corrected.
-    const finish = { text: 'stop', compact: 'stop', cached: 'stop', think: 'stop', tool: 'tool_calls', parallel: 'tool_calls', length: 'length', 'length-tool': 'length', 'capped-tool': 'tool_calls', filter: 'content_filter', 'odd-finish': SCRIPTED.oddFinishReason }[script];
+    const finish = { text: 'stop', compact: 'stop', cached: 'stop', think: 'stop', structured: 'stop', tool: 'tool_calls', parallel: 'tool_calls', length: 'length', 'length-tool': 'length', 'capped-tool': 'tool_calls', filter: 'content_filter', 'odd-finish': SCRIPTED.oddFinishReason }[script];
     expect(`finish_reason ${finish}`, seen.finishReason === finish);
-    if (['text', 'compact', 'cached', 'odd-finish'].includes(script)) expect('the whole text', seen.text === SCRIPTED.text);
+    expect('usage with prompt and completion tokens', seen.usage?.prompt_tokens > 0 && seen.usage?.completion_tokens > 0);
+    if (script === 'text') expect('some text', seen.text.length > 0);
+    if (['text', 'compact', 'cached', 'odd-finish'].includes(script)) exact('the whole text', seen.text === SCRIPTED.text);
     // Passed through untouched: the think markup is the seller's own text.
-    if (script === 'think') expect('the text exactly as the seller wrote it', seen.text === SCRIPTED.thinkText);
-    if (script === 'length' || script === 'filter') expect('the text that came before the cut', seen.text === SCRIPTED.partialText);
-    if (script === 'tool') expect('one tool call with its arguments', wholeCalls([paris]));
-    if (script === 'parallel') expect('two tool calls, each with its own id and arguments', wholeCalls([paris, rome]));
-    if (script === 'length-tool' || script === 'capped-tool') expect('the cut arguments as sent', calls.length === 1 && calls[0].arguments === SCRIPTED.cutToolArguments.join(''));
-    if (script === 'cached') expect('prompt_tokens with cached_tokens inside them', seen.usage?.prompt_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.prompt_tokens_details?.cached_tokens === SCRIPTED.cachedTokens);
-    if (script === 'text') expect('the usage', seen.usage?.prompt_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.completion_tokens === MOCK_USAGE.completion_tokens);
+    if (script === 'think') exact('the text exactly as the seller wrote it', seen.text === SCRIPTED.thinkText);
+    if (script === 'length' || script === 'filter') exact('the text that came before the cut', seen.text === SCRIPTED.partialText);
+    if (script === 'tool') { expect('a tool call to the offered tool, with a city', weatherCalls(1)); exact('one tool call with its arguments', wholeCalls([paris])); }
+    if (script === 'parallel') { expect('two or more tool calls, each with its own id and a city', weatherCalls(2)); exact('two tool calls, each with its own id and arguments', wholeCalls([paris, rome])); }
+    if (script === 'length-tool' || script === 'capped-tool') exact('the cut arguments as sent', calls.length === 1 && calls[0].arguments === SCRIPTED.cutToolArguments.join(''));
+    if (script === 'structured') { expect('the content is a JSON object of the schema', structuredOk); exact('the seller\'s JSON', seen.text === SCRIPTED.structured); }
+    if (script === 'cached') exact('prompt_tokens with cached_tokens inside them', seen.usage?.prompt_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.prompt_tokens_details?.cached_tokens === SCRIPTED.cachedTokens);
+    if (script === 'text') exact('the usage', seen.usage?.prompt_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.completion_tokens === MOCK_USAGE.completion_tokens);
   }
 
   if (client === 'responses') {
@@ -161,14 +274,18 @@ function expectations(client, script, stream, seen) {
     if (reason) expect(`incomplete, incomplete_details.reason ${reason}`, seen.status === 'incomplete' && seen.incompleteReason === reason);
     else if (script === 'odd-finish') expect('a status and reason the Responses API defines', seen.status === 'completed' ? seen.incompleteReason === null : seen.status === 'incomplete' && RESPONSES_INCOMPLETE_REASONS.includes(seen.incompleteReason));
     else expect('completed', seen.status === 'completed' && seen.incompleteReason === null);
-    if (['text', 'compact', 'cached', 'odd-finish'].includes(script)) expect('the whole text', seen.text === SCRIPTED.text);
+    expect('usage with input and output tokens', seen.usage?.input_tokens > 0 && seen.usage?.output_tokens > 0);
+    if (script === 'text') expect('some text', seen.text.length > 0);
+    if (['text', 'compact', 'cached', 'odd-finish'].includes(script)) exact('the whole text', seen.text === SCRIPTED.text);
     if (script === 'think') expect('the text without the leaked think block, and no reasoning item unasked', seen.text === SCRIPTED.text && !seen.itemTypes.includes('reasoning'));
-    if (script === 'length' || script === 'filter') expect('the text that came before the cut, in an incomplete message', seen.text === SCRIPTED.partialText && seen.messages.length === 1 && seen.messages[0].status === 'incomplete');
-    if (script === 'tool') expect('one completed function_call with its arguments', wholeCalls([paris]) && calls.every((call) => call.status === 'completed'));
-    if (script === 'parallel') expect('two completed function_calls, each with its own id and arguments', wholeCalls([paris, rome]) && calls.every((call) => call.status === 'completed'));
+    if (script === 'length') expect('the last message is incomplete', seen.messages.length >= 1 && seen.messages.at(-1).status === 'incomplete');
+    if (script === 'length' || script === 'filter') exact('the text that came before the cut, in an incomplete message', seen.text === SCRIPTED.partialText && seen.messages.length === 1 && seen.messages[0].status === 'incomplete');
+    if (script === 'tool') { expect('a completed function_call to the offered tool, with a city', weatherCalls(1) && calls.every((call) => call.status === 'completed')); exact('one completed function_call with its arguments', wholeCalls([paris])); }
+    if (script === 'parallel') { expect('two or more completed function_calls, each with its own id and a city', weatherCalls(2) && calls.every((call) => call.status === 'completed')); exact('two function_calls, each with its own id and arguments', wholeCalls([paris, rome])); }
     if (script === 'length-tool' || script === 'capped-tool') expect('the cut call is an incomplete function_call, never a completed one', calls.length === 1 && calls[0].status === 'incomplete');
+    if (script === 'structured') { expect('output_text is a JSON object of the schema', structuredOk); exact('the seller\'s JSON', seen.text === SCRIPTED.structured); }
     if (script === 'cached') expect('input_tokens with cached_tokens inside them', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.input_tokens_details?.cached_tokens === SCRIPTED.cachedTokens && seen.usage?.output_tokens === MOCK_USAGE.completion_tokens);
-    if (script === 'text') expect('the usage', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.output_tokens === MOCK_USAGE.completion_tokens);
+    if (script === 'text') exact('the usage', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.output_tokens === MOCK_USAGE.completion_tokens);
   }
   return checks;
 }
@@ -176,28 +293,47 @@ function expectations(client, script, stream, seen) {
 export async function run(tb) {
   const [seller] = tb.sellers;
   const model = seller.models[0];
+  const live = tb.manifest.upstream === 'live';
   // No retries: a failed answer must reach the test as the SDK first saw it.
   const anthropic = new Anthropic({ apiKey: 'testbench', baseURL: tb.proxyUrl, maxRetries: 0 });
   const openai = new OpenAI({ apiKey: 'testbench', baseURL: `${tb.proxyUrl}/v1`, maxRetries: 0 });
 
-  const before = (await tb.mockRequests(seller.id)).filter((entry) => entry.method === 'POST');
-  tb.check('scenario starts on a fresh testbench (no upstream requests)', before.length === 0, before);
+  const select = process.env.ANTSEED_TESTBENCH_MATRIX ?? '';
+  const planned = matrixCases({ live, select });
+  await tb.event('matrix-plan', { live, select, cases: planned.map((entry) => entry.id) });
+  tb.check('the matrix selects at least one case', planned.length > 0, { live, select });
+  if (!live) {
+    const before = (await tb.mockRequests(seller.id)).filter((entry) => entry.method === 'POST');
+    tb.check('scenario starts on a fresh testbench (no upstream requests)', before.length === 0, before);
+  }
 
   const ask = {
-    async messages(prompt, stream, tools) {
-      const params = { model, max_tokens: MAX_TOKENS, messages: [{ role: 'user', content: prompt }], ...(tools ? { tools: [{ name: WEATHER.name, description: WEATHER.description, input_schema: WEATHER.schema }] } : {}) };
+    async messages(prompt, stream, shape) {
+      const params = {
+        model, max_tokens: shape.maxTokens, messages: [{ role: 'user', content: prompt }],
+        ...(shape.tools ? { tools: [{ name: WEATHER.name, description: WEATHER.description, input_schema: WEATHER.schema }] } : {}),
+        ...(shape.structured ? { output_config: { format: { type: 'json_schema', schema: FORECAST.schema } } } : {}),
+      };
       const message = stream ? await anthropic.messages.stream(params).finalMessage() : await anthropic.messages.create(params);
       return seenByMessages(message);
     },
-    async chat(prompt, stream, tools) {
-      const params = { model, max_completion_tokens: MAX_TOKENS, messages: [{ role: 'user', content: prompt }], ...(tools ? { tools: [{ type: 'function', function: { name: WEATHER.name, description: WEATHER.description, parameters: WEATHER.schema } }] } : {}) };
+    async chat(prompt, stream, shape) {
+      const params = {
+        model, max_completion_tokens: shape.maxTokens, messages: [{ role: 'user', content: prompt }],
+        ...(shape.tools ? { tools: [{ type: 'function', function: { name: WEATHER.name, description: WEATHER.description, parameters: WEATHER.schema } }] } : {}),
+        ...(shape.structured ? { response_format: { type: 'json_schema', json_schema: { name: FORECAST.name, schema: FORECAST.schema, strict: true } } } : {}),
+      };
       const completion = stream
         ? await openai.chat.completions.stream({ ...params, stream_options: { include_usage: true } }).finalChatCompletion()
         : await openai.chat.completions.create(params);
       return seenByChat(completion);
     },
-    async responses(prompt, stream, tools) {
-      const params = { model, max_output_tokens: MAX_TOKENS, input: prompt, ...(tools ? { tools: [{ type: 'function', name: WEATHER.name, description: WEATHER.description, parameters: WEATHER.schema, strict: false }] } : {}) };
+    async responses(prompt, stream, shape) {
+      const params = {
+        model, max_output_tokens: shape.maxTokens, input: prompt,
+        ...(shape.tools ? { tools: [{ type: 'function', name: WEATHER.name, description: WEATHER.description, parameters: WEATHER.schema, strict: false }] } : {}),
+        ...(shape.structured ? { text: { format: { type: 'json_schema', name: FORECAST.name, schema: FORECAST.schema, strict: true } } } : {}),
+      };
       const response = stream ? await openai.responses.stream(params).finalResponse() : await openai.responses.create(params);
       return seenByResponses(response);
     },
@@ -205,42 +341,43 @@ export async function run(tb) {
 
   // Every request runs before any check: a failed check stops the scenario, and a failing run should record them all.
   const cases = [];
-  for (const client of CLIENTS) {
-    for (const stream of [true, false]) {
-      for (const script of SCRIPTS) {
-        if (!stream && STREAM_ONLY.has(script)) continue;
-        const id = `${client}-${stream ? 'stream' : 'json'}-${script}`;
-        const prompt = `${scriptMarker(script)} [req:${id}] What is the weather in Paris?`;
-        const seen = await ask[client](prompt, stream, TOOL_SCRIPTS.has(script)).catch(failure);
-        await tb.event('matrix-case', { id, seen });
-        cases.push({ id, client, stream, script, seen });
-      }
-    }
+  for (const entry of planned) {
+    const shape = shapeOf(entry.script);
+    // A real model gets the question alone; the mock reads the script and the delivery tag from the prompt.
+    const prompt = live ? shape.prompt : `${scriptMarker(entry.script)} [req:${entry.id}] ${shape.prompt}`;
+    const seen = await ask[entry.client](prompt, entry.stream, shape).catch(failure);
+    await tb.event('matrix-case', { id: entry.id, seen });
+    cases.push({ ...entry, seen });
   }
   tb.metric('matrixCases', cases.length);
 
-  const served = (await tb.mockRequests(seller.id)).filter((entry) => entry.method === 'POST');
-  const { byTag } = await tb.deliveries(seller.id);
-  const missing = cases.filter((entry) => !byTag[entry.id]).map((entry) => entry.id);
-  tb.check('every case reached the upstream as Chat Completions', missing.length === 0 && served.every((entry) => entry.path === '/v1/chat/completions'), { missing, paths: [...new Set(served.map((entry) => entry.path))] });
-  const streamMismatch = cases.filter((entry) => byTag[entry.id] && byTag[entry.id].stream !== entry.stream).map((entry) => entry.id);
-  tb.check('the upstream was asked to stream exactly when the client was', streamMismatch.length === 0, streamMismatch);
+  // What the upstream was sent, from the mock's record: the request that carries the case's tag.
+  const upstreamOf = new Map();
+  if (!live) {
+    const served = (await tb.mockRequests(seller.id)).filter((entry) => entry.method === 'POST');
+    const { byTag } = await tb.deliveries(seller.id);
+    for (const entry of cases) upstreamOf.set(entry.id, served.find((request) => JSON.stringify(request.messages ?? '').includes(`[req:${entry.id}]`)) ?? null);
+    const missing = cases.filter((entry) => !byTag[entry.id] || !upstreamOf.get(entry.id)).map((entry) => entry.id);
+    tb.check('every case reached the upstream as Chat Completions', missing.length === 0 && served.every((entry) => entry.path === '/v1/chat/completions'), { missing, paths: [...new Set(served.map((entry) => entry.path))] });
+    const streamMismatch = cases.filter((entry) => byTag[entry.id] && byTag[entry.id].stream !== entry.stream).map((entry) => entry.id);
+    tb.check('the upstream was asked to stream exactly when the client was', streamMismatch.length === 0, streamMismatch);
+  }
 
   const pending = [];
   await runAll([
     ...cases.map((entry) => () => {
-      const results = expectations(entry.client, entry.script, entry.stream, entry.seen);
-      const failed = results.filter(([, ok]) => !ok).map(([label]) => label);
-      if (PENDING[entry.id]) {
-        pending.push({ id: entry.id, waitsFor: PENDING[entry.id], passes: failed.length === 0, failed });
-        return;
-      }
-      return runAll(results.map(([label, ok]) => () => tb.check(`${entry.id}: ${label}`, ok, entry.seen)));
+      const upstream = upstreamOf.get(entry.id) ?? null;
+      const results = expectations({ ...entry, live, upstream });
+      const waiting = PENDING[entry.id];
+      const held = waiting ? results.filter(([label]) => waiting.checks.includes(label)) : [];
+      if (held.length) pending.push({ id: entry.id, waitsFor: waiting.waitsFor, passes: held.every(([, ok]) => ok), checks: held.map(([label, ok]) => ({ label, ok })) });
+      const detail = { seen: entry.seen, ...(upstream ? { upstream: { maxTokens: upstream.maxTokens, responseFormat: upstream.responseFormat } } : {}) };
+      return runAll(results.filter((result) => !held.includes(result)).map(([label, ok]) => () => tb.check(`${entry.id}: ${label}`, ok, detail)));
     }),
     async () => {
       await tb.event('matrix-pending', { cases: pending });
       tb.metric('matrixPending', pending.length);
-      // A pending case that passes is ready to become a check: remove it from PENDING.
+      // A pending case whose held checks pass is ready to become a check: remove it from PENDING.
       tb.metric('matrixPendingPassing', pending.filter((entry) => entry.passes).map((entry) => entry.id));
     },
     // The money is judged whatever the clients read: settlement equals what the buyer signed.
