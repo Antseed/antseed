@@ -544,7 +544,7 @@ describe('SellerPaymentManager.handleCloseChannelRequest', () => {
     const node = new AntseedNode({ role: 'seller', dataDir: tempDir });
     node['_sellerPaymentManager'] = manager;
     node['_sellerHandler'] = new SellerRequestHandler({
-      providers: [], sellerPaymentManager: manager, sessionTracker: null,
+      identity: seller, providers: [], sellerPaymentManager: manager, sessionTracker: null,
       channelsClient: manager.channelsClient, announcer: null, emit: () => false,
     });
     const { buyerSide, sellerSide } = connectionPair();

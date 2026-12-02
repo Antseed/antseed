@@ -154,11 +154,8 @@ interface Endpoint {
   refilledAt: number
 }
 
-/** An endpoint's `eth_chainId` answer; `retryAfterMs` from a refused check. */
-interface ChainCheck {
-  result: 'matched' | 'wrong-chain' | 'probe-failed'
-  retryAfterMs?: number | null
-}
+/** What an endpoint's `eth_chainId` answer says about it. */
+type ChainCheck = 'matched' | 'wrong-chain' | 'probe-failed'
 
 interface QueuedCall {
   payload: JsonRpcPayload
@@ -388,11 +385,10 @@ export class ChainRpcProvider extends JsonRpcProvider {
       if (endpoint.openUntil > this.now()) continue
       attempted = true
       await this.pace(endpoint)
+      // A failed check has already backed the endpoint off, once for all the calls that shared it.
       const chain = await this.onExpectedChain(endpoint)
-      if (chain.result !== 'matched') {
-        const wrongChain = chain.result === 'wrong-chain'
-        this.trip(endpoint, wrongChain ? this.backoffMaxMs : chain.retryAfterMs ?? null)
-        const detail = wrongChain ? 'is on another chain' : 'did not answer eth_chainId'
+      if (chain !== 'matched') {
+        const detail = chain === 'wrong-chain' ? 'is on another chain' : 'did not answer eth_chainId'
         lastError = new RpcUnavailableError(`${endpoint.label} ${detail}`, endpoint.openUntil)
         continue
       }
@@ -433,26 +429,33 @@ export class ChainRpcProvider extends JsonRpcProvider {
     throw new RpcUnavailableError(lastError ?? 'The RPC endpoints did not answer.', this.unavailableUntil || this.now())
   }
 
-  /** Whether the endpoint is on the configured chain. Concurrent calls share one check; a match is remembered. */
+  /**
+   * Whether the endpoint is on the configured chain. Concurrent calls share one check, which backs
+   * the endpoint off once when it fails (the longest delay for another chain); a match is remembered.
+   */
   private async onExpectedChain(endpoint: Endpoint): Promise<ChainCheck> {
-    if (endpoint.chainVerified || this.expectedChainId === null) return { result: 'matched' }
+    if (endpoint.chainVerified || this.expectedChainId === null) return 'matched'
     const check = endpoint.chainCheck ??= (async (): Promise<ChainCheck> => {
       this.counters.requests++
+      let retryAfterMs: number | null = null
+      let chain: ChainCheck = 'probe-failed'
       try {
         const response = await this.transport(endpoint.url, JSON.stringify({ jsonrpc: '2.0', id: nextInternalId++, method: 'eth_chainId', params: [] }))
         const result = (response.body as { result?: unknown } | null)?.result
         if (response.status === 429 || isRateLimited(response.body)) this.counters.rateLimited++
-        if (response.status < 200 || response.status >= 300 || typeof result !== 'string') {
-          return { result: 'probe-failed', retryAfterMs: response.retryAfterMs ?? null }
+        retryAfterMs = response.retryAfterMs ?? null
+        if (response.status >= 200 && response.status < 300 && typeof result === 'string') {
+          chain = BigInt(result) === this.expectedChainId ? 'matched' : 'wrong-chain'
         }
-        return { result: BigInt(result) === this.expectedChainId ? 'matched' : 'wrong-chain' }
       } catch {
-        return { result: 'probe-failed' }
+        chain = 'probe-failed'
       }
+      if (chain === 'matched') endpoint.chainVerified = true
+      else this.trip(endpoint, chain === 'wrong-chain' ? this.backoffMaxMs : retryAfterMs)
+      return chain
     })()
     const chain = await check
     if (endpoint.chainCheck === check) endpoint.chainCheck = null
-    if (chain.result === 'matched') endpoint.chainVerified = true
     return chain
   }
 

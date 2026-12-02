@@ -389,3 +389,32 @@ test('a fallback on another chain is skipped for a later one on the configured c
     return true
   })
 })
+
+test('reads that share a failed chain check back the fallback off once', async (t) => {
+  const now = 1_000_000
+  let release!: () => void
+  const probeDone = new Promise<void>((resolve) => { release = resolve })
+  let probes = 0
+  const transport: RpcTransport = async (url, body) => {
+    const request = JSON.parse(body) as { method: string }
+    if (url.includes('primary')) return { status: 503, body: null }
+    if (request.method === 'eth_chainId') {
+      probes++
+      await probeDone
+      return { status: 503, body: null }
+    }
+    throw new Error('a read reached a fallback whose chain check failed')
+  }
+  const provider = new ChainRpcProvider(['https://primary.example.test', 'https://fallback.example.test'], 8453, { transport, now: () => now, random: () => 0, backoffBaseMs: 2_000, batchWindowMs: null })
+  t.after(() => provider.destroy())
+
+  const reads = addresses.slice(0, 4).map((address) => provider.getBalance(address))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  release()
+  const settled = await Promise.allSettled(reads)
+  assert.ok(settled.every((result) => result.status === 'rejected'))
+  assert.equal(probes, 1, 'one shared eth_chainId')
+  const fallback = (provider as unknown as { endpoints: Array<{ openUntil: number; failures: number }> }).endpoints[1]!
+  assert.equal(fallback.failures, 1)
+  assert.equal(fallback.openUntil, now + 1_000, 'the first-failure back-off, not one per waiting read')
+})

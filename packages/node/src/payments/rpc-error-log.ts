@@ -1,6 +1,10 @@
-/** Replace HTTP(S) URLs in diagnostic text using the caller's display policy. */
+/**
+ * Replace HTTP(S) URLs in diagnostic text using the caller's display policy. A URL runs to the next
+ * space, double quote, angle bracket or backtick: an apostrophe is valid in a path, and a key after
+ * it must not survive.
+ */
 export function replaceHttpUrls(text: string, replace: (url: string) => string): string {
-  return text.replace(/\bhttps?:\/\/[^\s"'<>`]+/gi, replace);
+  return text.replace(/\bhttps?:\/\/[^\s"<>`]+/gi, replace);
 }
 
 /** Keep credential-bearing endpoint URLs out of local RPC diagnostics. */
