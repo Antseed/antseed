@@ -216,7 +216,7 @@ describe('a tool call the cap cut, which the seller calls finished', () => {
     expect(bufferedWithCap(answer('{"path":', 200), 600)).toMatchObject({ error: { message: expect.stringMatching(/not valid JSON/) } });
     expect(bufferedWithCap(answer('{"path":', 600), null)).toMatchObject({ error: { message: expect.stringMatching(/not valid JSON/) } });
     expect(streamedWithCap(frames('{"path":"a"}', 600), 600)).toMatchObject({ event: 'response.completed' });
-    expect(streamedWithCap(frames('{"path":', 200), 600)).toMatchObject({ event: 'response.completed' });
+    expect(streamedWithCap(frames('{"path":', 200), 600)).toMatchObject({ event: 'response.failed' });
   });
 });
 

@@ -28,6 +28,8 @@ export interface ServiceApiResponseTransformOptions {
   maxOutputTokens?: number | null;
   /** The fields a Response repeats from its request (see `responseEcho` on transformRequest). */
   responseEcho?: ResponsesEcho;
+  /** Whether a Chat client asked for the usage in its stream (see `includeUsage` on transformRequest). */
+  includeUsage?: boolean;
 }
 
 type ResponseNormalizer = (
@@ -131,7 +133,7 @@ export function transformResponse(
     return {
       ...response,
       headers: streamHeaders(response.headers),
-      body: renderResponseStream(options.to, body),
+      body: renderResponseStream(options.to, body, options),
     };
   }
 
@@ -341,9 +343,9 @@ function plainTextError(body: Uint8Array): Record<string, unknown> {
  * The stream a streaming client gets from a seller's whole answer, built from the JSON answer `body` it would
  * get instead, so both carry the same ids, items, finish reason and usage.
  */
-function renderResponseStream(targetProtocol: ServiceApiProtocol, body: Record<string, unknown>): Uint8Array {
+function renderResponseStream(targetProtocol: ServiceApiProtocol, body: Record<string, unknown>, options: ServiceApiResponseTransformOptions): Uint8Array {
   if (targetProtocol === 'anthropic-messages') return buildAnthropicMessagesStream(body);
-  if (targetProtocol === 'openai-chat-completions') return buildOpenAIChatStream(body);
+  if (targetProtocol === 'openai-chat-completions') return buildOpenAIChatStream(body, options.includeUsage);
   return buildOpenAIResponsesStream(body);
 }
 
@@ -394,7 +396,7 @@ function buildAnthropicMessagesStream(body: Record<string, unknown>): Uint8Array
   return encodeText(chunks.join(''));
 }
 
-function buildOpenAIChatStream(body: Record<string, unknown>): Uint8Array {
+function buildOpenAIChatStream(body: Record<string, unknown>, includeUsage: boolean | undefined): Uint8Array {
   const choice = asRecord(Array.isArray(body.choices) ? body.choices[0] : undefined);
   const message = asRecord(choice.message);
   const chunks: string[] = [];
@@ -411,6 +413,8 @@ function buildOpenAIChatStream(body: Record<string, unknown>): Uint8Array {
       choices: [{ index: 0, delta, finish_reason: finishReason ?? null }],
     };
     if (usage) chunk.usage = usage;
+    // A client that asked for usage gets it in a chunk of its own, and null in every other chunk.
+    else if (includeUsage === true) chunk.usage = null;
     chunks.push(`data: ${JSON.stringify(chunk)}\n\n`);
   };
 
@@ -423,7 +427,14 @@ function buildOpenAIChatStream(body: Record<string, unknown>): Uint8Array {
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   for (const [index, call] of toolCalls.entries()) pushChunk({ tool_calls: [{ index, ...asRecord(call) }] });
 
-  pushChunk({}, choice.finish_reason, body.usage);
+  if (includeUsage === undefined) {
+    pushChunk({}, choice.finish_reason, body.usage);
+  } else {
+    pushChunk({}, choice.finish_reason);
+    if (includeUsage && body.usage) {
+      chunks.push(`data: ${JSON.stringify({ id: body.id, object: 'chat.completion.chunk', created: body.created, model: body.model, choices: [], usage: body.usage })}\n\n`);
+    }
+  }
   chunks.push('data: [DONE]\n\n');
   return encodeText(chunks.join(''));
 }

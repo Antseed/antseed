@@ -1286,7 +1286,8 @@ describe('createStreamingAdapter anthropic to chat', () => {
         .map((event) => (JSON.parse(event.data) as Record<string, unknown>).id);
 
       expect(ids.length).toBeGreaterThanOrEqual(2);
-      expect(new Set(ids)).toEqual(new Set(['chatcmpl-1']));
+      // The request's id, which no other stream has (a timestamp two streams can share).
+      expect(new Set(ids)).toEqual(new Set(['chatcmpl-req-anthropic-chat']));
     } finally {
       dateNow.mockRestore();
     }

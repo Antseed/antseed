@@ -20,6 +20,7 @@ type StreamProtocol = typeof CHAT | typeof MESSAGES | typeof RESPONSES;
 
 /** What the client is told when the stream ended without saying how. */
 const CUT_OFF = 'The upstream ended the stream before the response finished';
+const MALFORMED = 'The upstream sent a stream event that is not JSON';
 /** The frame a seller's relay appends when reading the upstream fails. */
 const RELAY_ERROR_FRAME = 'event: error\ndata: terminated\n\n';
 
@@ -261,9 +262,10 @@ describe.each(PAIRS)('a stream from %s translated to %s', (from, to) => {
     expectToolCallLeftOpen(to, events);
   });
 
+  // The cut frame and the relay's error frame run together into one event whose data is not JSON: a failure.
   it('reports a cut inside a frame, where the relay error frame cannot be read', () => {
     const events = translate(from, to, [...source.text, source.partialFrame, RELAY_ERROR_FRAME]);
-    EXPECT_FAILED[to](events, CUT_OFF);
+    EXPECT_FAILED[to](events, from === RESPONSES ? CUT_OFF : MALFORMED);
     expect(streamedText(to, events)).toBe('The answer is');
   });
 
@@ -628,15 +630,15 @@ describe('an answer cut at a limit, for a Responses client', () => {
   });
 
   it.each(CASES)('reports %s in a stream cut after its stop reason', (_label, from, _body, frames, reason) => {
-    // Without the closing [DONE] or message_stop, and with the relay's error frame where the stream was cut.
+    // Without the closing [DONE] or message_stop: only the end was lost.
     const cut = frames.slice(0, -1);
-    for (const tail of [[], [RELAY_ERROR_FRAME]]) {
-      const events = translate(from, RESPONSES, [...cut, ...tail]);
-      expect(names(events)).not.toContain('response.failed');
-      const final = JSON.parse(events.at(-2)!.data) as Json;
-      expect(final.type).toBe('response.incomplete');
-      expect(final.response.incomplete_details).toEqual({ reason });
-    }
+    const events = translate(from, RESPONSES, cut);
+    expect(names(events)).not.toContain('response.failed');
+    const final = JSON.parse(events.at(-2)!.data) as Json;
+    expect(final.type).toBe('response.incomplete');
+    expect(final.response.incomplete_details).toEqual({ reason });
+    // An error before the stream's end fails it, even after the stop reason: what follows it (the usage) never came.
+    EXPECT_FAILED[RESPONSES](translate(from, RESPONSES, [...cut, RELAY_ERROR_FRAME]), 'terminated');
   });
 
   it.each(CASES)('reports %s when the seller answers a streamed request with JSON', (_label, from, body, _frames, reason) => {
@@ -703,9 +705,10 @@ describe('an answer cut at a limit, for a Responses client', () => {
     const answer = JSON.parse(decoder.decode(transformResponse(response(body), { from: CHAT, to: RESPONSES, fallbackModel: 'm' })!.body)) as Json;
     expect(statuses(answer.output)).toEqual([['call_1', 'incomplete'], ['call_2', 'incomplete']]);
 
-    // An answer that finished on its own says its items are whole, whatever the arguments look like.
-    const finished = JSON.parse(translate(CHAT, RESPONSES, calls('tool_calls')).at(-2)!.data) as Json;
-    expect(statuses(finished.response.output)).toEqual([['call_1', 'completed'], ['call_2', 'completed']]);
+    // An answer that finished on its own with arguments that are not whole JSON holds no call to act on: it failed.
+    const finished = translate(CHAT, RESPONSES, calls('tool_calls'));
+    expect(names(finished)).toContain('response.failed');
+    expect(names(finished)).not.toContain('response.completed');
   });
 
   it('leaves a finished tool call that takes no arguments completed', () => {
@@ -840,23 +843,24 @@ describe('an answer that finished stays finished', () => {
     expectFinished(to, translate(CHAT, to, chatFinished));
   });
 
-  it.each([MESSAGES, RESPONSES] as const)('a Chat stream that failed after its finish_reason to %s', (to) => {
-    expectFinished(to, translate(CHAT, to, [...chatFinished, RELAY_ERROR_FRAME]));
+  // An error before the stream's end fails it, even after its finish_reason: the usage that follows never came.
+  it.each([MESSAGES, RESPONSES] as const)('a Chat stream that failed after its finish_reason, before [DONE], fails, to %s', (to) => {
+    EXPECT_FAILED[to](translate(CHAT, to, [...chatFinished, RELAY_ERROR_FRAME]), 'terminated');
   });
 
-  // [DONE] is the stream's own end marker, so the stream finished. It never said why: a Messages client still gets
-  // a stop reason, which Messages leaves null only in message_start, from what the answer did.
-  it.each([MESSAGES, RESPONSES] as const)('a Chat stream that ends with [DONE] and no finish_reason to %s', (to) => {
-    expectFinished(to, translate(CHAT, to, [...SOURCES[CHAT].text, frame('[DONE]')]));
+  // A Chat answer ends with a finish_reason (C ChatCompletionChunk.Choice.finish_reason): [DONE] without one ends a
+  // stream that never said its answer finished, which was cut.
+  it.each([MESSAGES, RESPONSES] as const)('a Chat stream that ends with [DONE] and no finish_reason is cut, to %s', (to) => {
+    EXPECT_FAILED[to](translate(CHAT, to, [...SOURCES[CHAT].text, frame('[DONE]')]), CUT_OFF);
   });
 
-  it.each([MESSAGES, RESPONSES] as const)('a Chat stream that failed after [DONE] and no finish_reason to %s', (to) => {
-    expectFinished(to, translate(CHAT, to, [...SOURCES[CHAT].text, frame('[DONE]'), RELAY_ERROR_FRAME]));
+  it.each([MESSAGES, RESPONSES] as const)('a Chat stream that failed after [DONE] and no finish_reason is cut, to %s', (to) => {
+    EXPECT_FAILED[to](translate(CHAT, to, [...SOURCES[CHAT].text, frame('[DONE]'), RELAY_ERROR_FRAME]), CUT_OFF);
   });
 
-  it('a Chat stream that calls a tool, then ends with [DONE] and no finish_reason, to a Messages client', () => {
+  it('a Chat stream that calls a tool, then ends with [DONE] and no finish_reason, is cut, to a Messages client', () => {
     const call = chatChunk({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'write', arguments: '{"path":"a"}' } }] });
-    expectFinished(MESSAGES, translate(CHAT, MESSAGES, [...SOURCES[CHAT].text, call, frame('[DONE]')]), 'tool_use');
+    EXPECT_FAILED[MESSAGES](translate(CHAT, MESSAGES, [...SOURCES[CHAT].text, call, frame('[DONE]')]), CUT_OFF);
   });
 
   it('a whole Chat answer with no finish_reason to a Messages client, with or without a tool call', () => {
@@ -881,8 +885,8 @@ describe('an answer that finished stays finished', () => {
     expectFinished(to, translate(MESSAGES, to, messagesFinished));
   });
 
-  it.each([CHAT, RESPONSES] as const)('a Messages stream that failed after its stop_reason to %s', (to) => {
-    expectFinished(to, translate(MESSAGES, to, [...messagesFinished, RELAY_ERROR_FRAME]));
+  it.each([CHAT, RESPONSES] as const)('a Messages stream that failed after its stop_reason, before message_stop, fails, to %s', (to) => {
+    EXPECT_FAILED[to](translate(MESSAGES, to, [...messagesFinished, RELAY_ERROR_FRAME]), 'terminated');
   });
 
   it.each([CHAT, RESPONSES] as const)('a Messages stream that failed after message_stop to %s', (to) => {
@@ -903,7 +907,8 @@ describe('an answer that finished stays finished', () => {
     ['Chat length', CHAT, MESSAGES, chatCutAfter('length'), 'max_tokens'],
   ] as const)('a stream cut after a %s reason keeps it', (_label, from, to, frames, reason) => {
     expectFinished(to, translate(from, to, [...frames]), reason);
-    expectFinished(to, translate(from, to, [...frames, RELAY_ERROR_FRAME]), reason);
+    // An error frame before the end is a failure, not a cut (see above).
+    EXPECT_FAILED[to](translate(from, to, [...frames, RELAY_ERROR_FRAME]), 'terminated');
   });
 
   // A Messages stream may send more than one message_delta. One that only adds usage says nothing about the stop reason.

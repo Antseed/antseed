@@ -1,4 +1,4 @@
-import { anthropicUsage, namespacedToolFor, openAIChatUsage, openAIResponsesUsage, type NamespacedToolNames } from './canonical.js';
+import { anthropicUsage, namespacedToolFor, openAIChatUsage, openAIResponsesUsage, responsesEchoFields, type NamespacedToolNames } from './canonical.js';
 import { createJsonObjectPrefixReader } from './json-prefix.js';
 import { createLeadingThinkMarkupFilter, type LeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
@@ -33,6 +33,8 @@ import {
   responsesFinishReason,
   responsesTerminalStatus,
   STREAM_CUT_OFF_MESSAGE,
+  MALFORMED_STREAM_EVENT_MESSAGE,
+  toolArgumentsWhole,
   type ReportedUsage,
 } from './utils.js';
 
@@ -46,6 +48,14 @@ export interface ServiceApiStreamTransformOptions {
   namespacedTools?: NamespacedToolNames;
   /** The request's output cap (see `maxOutputTokens` on transformRequest). */
   maxOutputTokens?: number | null;
+  /**
+   * For a Chat Completions client: whether it asked for usage (`stream_options.include_usage`, see `includeUsage`
+   * on transformRequest). Asked, the usage comes in a chunk of its own with no choices and is null in every other
+   * chunk; not asked, no chunk has it. Left out, the usage rides on the finish chunk.
+   */
+  includeUsage?: boolean;
+  /** The fields a Response repeats from its request (see `responseEcho` on transformRequest). */
+  responseEcho?: Record<string, unknown>;
 }
 
 interface CanonicalStreamToolCall {
@@ -88,6 +98,10 @@ type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolSt
 
 interface StreamTransformInternals {
   fallbackModel: string | null;
+  /** See `ServiceApiStreamTransformOptions.includeUsage`. */
+  includeUsage?: boolean;
+  /** See `ServiceApiStreamTransformOptions.responseEcho`. */
+  responseEcho: Record<string, unknown>;
   includeReasoning: boolean;
   /** The request's flattened namespace functions: a Responses client gets a call to one under its own name and namespace. */
   namespacedTools: NamespacedToolNames;
@@ -132,10 +146,12 @@ export function createStreamingAdapter(
   const createRenderer = STREAM_RENDERERS[options.to];
   if (!createNormalizer || !createRenderer) return null;
 
-  const internals = {
+  const internals: StreamTransformInternals = {
     fallbackModel: options.fallbackModel ?? null,
     includeReasoning: options.includeReasoning === true,
     namespacedTools: options.namespacedTools ?? {},
+    ...(options.includeUsage !== undefined ? { includeUsage: options.includeUsage } : {}),
+    responseEcho: options.responseEcho ?? {},
   };
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
@@ -159,7 +175,7 @@ export function createStreamingAdapter(
         fed.push(event);
         ended = event.type === 'response_done' || event.type === 'response_error';
       }
-      const events = withCutToolCall(thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed, options.maxOutputTokens);
+      const events = withoutUnparseableToolCalls(withCutToolCall(thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed, options.maxOutputTokens));
       return renderer.render(events, chunk);
     },
     // Only a protocol that defines a keep-alive event offers one, so a caller starts no timer for nothing.
@@ -176,6 +192,22 @@ function withCutToolCall(events: CanonicalStreamEvent[], maxOutputTokens: number
     const finishReason = finishReasonWithCutToolCall(event.finishReason, lastWritten?.arguments, event.usage.outputTokens, maxOutputTokens);
     if (finishReason === event.finishReason) return event;
     return { ...event, finishReason, ...(event.endTurn !== undefined ? { endTurn: responsesEndTurn(event.toolCalls.length, finishReason) } : {}) };
+  });
+}
+
+/** What a client is told when a finished answer's tool call has arguments that are not whole JSON. */
+const INVALID_TOOL_ARGUMENTS_MESSAGE = 'The upstream returned a tool call whose arguments are not valid JSON';
+
+/**
+ * An answer that finished (not cut by a limit or a filter) with a tool call whose arguments are not whole JSON
+ * ends as a failure: such a call is no call a client may act on (Chat's ToolCall.Function.arguments warns the
+ * model may write invalid JSON).
+ */
+function withoutUnparseableToolCalls(events: CanonicalStreamEvent[]): CanonicalStreamEvent[] {
+  return events.map((event) => {
+    if (event.type !== 'response_done' || event.finishReason === 'length' || event.finishReason === 'content_filter') return event;
+    if (event.toolCalls.every((call) => toolArgumentsWhole(call.arguments))) return event;
+    return { type: 'response_error', message: INVALID_TOOL_ARGUMENTS_MESSAGE, code: null };
   });
 }
 
@@ -363,12 +395,15 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
       for (const event of events) {
         if (event.data === '[DONE]') continue;
         const parsed = parseJsonSafe(event.data);
+        // An error before message_stop fails the answer, even after its stop reason: what follows it never came.
         if (isSseFailure(event, parsed)) {
-          // The stop reason comes after the last content: a failure past it can't undo a whole answer.
-          if (finishReason === null) emitted.push(responseError(parsed));
+          emitted.push(responseError(parsed));
           continue;
         }
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          emitted.push({ type: 'response_error', message: MALFORMED_STREAM_EVENT_MESSAGE, code: null });
+          continue;
+        }
         const data = parsed as Record<string, unknown>;
         const type = typeof data.type === 'string' ? data.type : event.event;
 
@@ -820,11 +855,12 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
 function createChatStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   const encoder = new TextEncoder();
   const createdTimestamp = Math.floor(Date.now() / 1000);
-  const fallbackId = `chatcmpl-${createdTimestamp}`;
+  // A stream with no id of its own takes the request's, which no other stream has.
+  let requestId = '';
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
   // No two calls of the answer share an id.
-  const toolCallId = createStreamToolCallIds((index) => `call_${index + 1}`);
+  const toolCallId = createStreamToolCallIds((index) => `call_${safeId(requestId)}_${index + 1}`);
 
   const renderChunk = (
     delta: Record<string, unknown>,
@@ -832,19 +868,33 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
     usage?: Record<string, unknown>,
   ): string => {
     const body: Record<string, unknown> = {
-      id: responseId || fallbackId,
+      id: responseId || `chatcmpl-${requestId}`,
       object: 'chat.completion.chunk',
       model: responseModel,
       created: createdTimestamp,
       choices: [{ index: 0, delta, finish_reason: finishReason ?? null }],
     };
     if (usage) body.usage = usage;
+    // A client that asked for usage gets it in a chunk of its own (C ChatCompletionStreamOptions.include_usage),
+    // and null in every other chunk.
+    else if (options.includeUsage === true) body.usage = null;
     return `data: ${JSON.stringify(body)}\n\n`;
   };
+
+  /** The chunk that carries the usage, with no choices, for a client that asked for it. */
+  const usageChunk = (usage: Record<string, unknown>): string => `data: ${JSON.stringify({
+    id: responseId || `chatcmpl-${requestId}`,
+    object: 'chat.completion.chunk',
+    model: responseModel,
+    created: createdTimestamp,
+    choices: [],
+    usage,
+  })}\n\n`;
 
   return {
     render(events, chunk) {
       const chunks: string[] = [];
+      if (requestId.length === 0) requestId = chunk.requestId;
 
       for (const event of events) {
         if (event.type === 'response_start') {
@@ -889,7 +939,13 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
         }
 
         if (event.type === 'response_done') {
-          chunks.push(renderChunk({}, chatFinishReason(event.finishReason, event.toolCalls.length > 0), openAIChatUsage(event.usage)));
+          const finishReason = chatFinishReason(event.finishReason, event.toolCalls.length > 0);
+          if (options.includeUsage === undefined) {
+            chunks.push(renderChunk({}, finishReason, openAIChatUsage(event.usage)));
+          } else {
+            chunks.push(renderChunk({}, finishReason));
+            if (options.includeUsage) chunks.push(usageChunk(openAIChatUsage(event.usage)));
+          }
           chunks.push('data: [DONE]\n\n');
           continue;
         }
@@ -944,16 +1000,25 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   // Reads the open call's arguments as they come (see forwardToolArguments).
   let openToolReader = createJsonObjectPrefixReader();
   const heldTools = new Map<number, { start: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>; deltas: string[] }>();
-  // No two tool_use blocks of the answer share an id.
-  const toolUseId = createStreamToolCallIds((index) => `toolu_${index + 1}`);
+  // No two tool_use blocks of the answer share an id; one the seller gave none is made from the request's id.
+  let requestId = '';
+  const toolUseId = createStreamToolCallIds((index) => `toolu_${safeId(requestId)}_${index + 1}`);
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
+  // Text the seller sent while a tool call's arguments were not whole yet: a block that stopped takes no delta,
+  // so the text waits until the call's arguments are whole (or the answer ends), then follows it.
+  const heldText: Array<Extract<CanonicalStreamEvent, { type: 'text_delta' | 'refusal_delta' }>> = [];
+  // The open call's arguments read but not sent yet: whitespace before anything else, and a number still being
+  // written, which a partial-JSON reader could misread (`1e` before `-2`).
+  let pendingToolArguments = '';
+  let toolArgumentsInString = false;
+  let toolArgumentsEscape = false;
 
   const closeThinking = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
     if (thinking !== 'open') return;
     thinking = 'closed';
     // A stream with no id of its own still gets a signature no other block has.
-    const answerId = responseId || `${fallbackAnthropicId(options.fallbackModel)}_${Math.random().toString(36).slice(2, 10)}`;
+    const answerId = responseId || fallbackAnthropicId(requestId);
     const signature = adapterThinkingSignature(options.fallbackModel || responseModel, answerId);
     emitted.push({
       event: 'content_block_delta',
@@ -983,7 +1048,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
       data: {
         type: 'message_start',
         message: {
-          id: responseId || fallbackAnthropicId(options.fallbackModel),
+          id: responseId || fallbackAnthropicId(requestId),
           type: 'message',
           role: 'assistant',
           model: responseModel,
@@ -1009,9 +1074,46 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
 
   const closeOpenTool = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
     if (openToolIndex === null) return;
+    // What was held to the end goes out as it is: the arguments were cut there.
+    if (pendingToolArguments.trim().length > 0) emitToolDelta(emitted, openToolIndex, pendingToolArguments);
+    pendingToolArguments = '';
     emitted.push({ event: 'content_block_stop', data: { type: 'content_block_stop', index: toolBlockIndexes.get(openToolIndex) } });
     openToolIndex = null;
     openToolArguments = '';
+  };
+
+  /**
+   * Numbers in exponent form written plainly where that loses nothing (`1e-2` as `0.01`): a partial-JSON reader
+   * may read an exponent as digits. Text inside strings is left as it is.
+   */
+  const plainNumbers = (text: string): string => {
+    let out = '';
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]!;
+      if (toolArgumentsInString) {
+        out += ch;
+        if (toolArgumentsEscape) toolArgumentsEscape = false;
+        else if (ch === '\\') toolArgumentsEscape = true;
+        else if (ch === '"') toolArgumentsInString = false;
+        continue;
+      }
+      if (ch === '"') {
+        toolArgumentsInString = true;
+        out += ch;
+        continue;
+      }
+      if (ch === '-' || (ch >= '0' && ch <= '9')) {
+        let end = i + 1;
+        while (end < text.length && /[-+.eE0-9]/.test(text[end]!)) end++;
+        const token = text.slice(i, end);
+        const plain = /[eE]/.test(token) ? JSON.stringify(Number(token)) : token;
+        out += /[eE]/.test(plain) || plain === 'null' ? token : plain;
+        i = end - 1;
+        continue;
+      }
+      out += ch;
+    }
+    return out;
   };
 
   const emitToolDelta = (emitted: Array<{ event?: string; data: unknown | string }>, index: number, partialJson: string): void => {
@@ -1035,9 +1137,21 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
    */
   const forwardToolArguments = (emitted: Array<{ event?: string; data: unknown | string }>, index: number, delta: string): void => {
     const valid = delta.slice(0, openToolReader.feed(delta));
-    if (valid.length === 0) return;
-    emitToolDelta(emitted, index, valid);
+    pendingToolArguments += valid;
     openToolArguments += valid;
+    // A number still being written waits for its end; whitespace alone waits for what follows it.
+    const token = openToolReader.openToken();
+    const held = token !== null && /^[-0-9]/.test(token) ? token.length : 0;
+    const ready = pendingToolArguments.slice(0, pendingToolArguments.length - held);
+    if (ready.trim().length === 0) return;
+    pendingToolArguments = pendingToolArguments.slice(ready.length);
+    emitToolDelta(emitted, index, plainNumbers(ready));
+  };
+
+  /** Text held while a call's arguments were open goes out once they are whole (or `all`, at the end). */
+  const releaseHeldText = (emitted: Array<{ event?: string; data: unknown | string }>, all: boolean): void => {
+    if (heldText.length === 0 || (!all && openToolIndex !== null && !isWholeObject(openToolArguments))) return;
+    for (const event of heldText.splice(0)) renderText(emitted, event);
   };
 
   const openTool = (emitted: Array<{ event?: string; data: unknown | string }>, event: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>): void => {
@@ -1059,6 +1173,9 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     });
     openToolIndex = event.index;
     openToolArguments = '';
+    pendingToolArguments = '';
+    toolArgumentsInString = false;
+    toolArgumentsEscape = false;
     openToolReader = createJsonObjectPrefixReader();
   };
 
@@ -1073,9 +1190,30 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     }
   };
 
+  /** Messages has no refusal block: a refusal is the answer's text, and its stop reason says it refused. */
+  const renderText = (emitted: Array<{ event?: string; data: unknown | string }>, event: Extract<CanonicalStreamEvent, { type: 'text_delta' | 'refusal_delta' }>): void => {
+    if (event.type === 'refusal_delta') refused = true;
+    startMessage(emitted, null);
+    closeThinking(emitted);
+    releaseHeldTools(emitted, true);
+    closeOpenTool(emitted);
+    if (openTextIndex === null) {
+      openTextIndex = nextBlockIndex++;
+      emitted.push({
+        event: 'content_block_start',
+        data: { type: 'content_block_start', index: openTextIndex, content_block: { type: 'text', text: '' } },
+      });
+    }
+    emitted.push({
+      event: 'content_block_delta',
+      data: { type: 'content_block_delta', index: openTextIndex, delta: { type: 'text_delta', text: event.delta } },
+    });
+  };
+
   return {
     render(events, chunk) {
       const emitted: Array<{ event?: string; data: unknown | string }> = [];
+      if (requestId.length === 0) requestId = chunk.requestId;
 
       for (const event of events) {
         if (event.type === 'response_start') {
@@ -1104,24 +1242,13 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
           continue;
         }
 
-        // Messages has no refusal block: a refusal is the answer's text, and its stop reason says it refused.
         if (event.type === 'text_delta' || event.type === 'refusal_delta') {
-          if (event.type === 'refusal_delta') refused = true;
-          startMessage(emitted, null);
-          closeThinking(emitted);
-          releaseHeldTools(emitted, true);
-          closeOpenTool(emitted);
-          if (openTextIndex === null) {
-            openTextIndex = nextBlockIndex++;
-            emitted.push({
-              event: 'content_block_start',
-              data: { type: 'content_block_start', index: openTextIndex, content_block: { type: 'text', text: '' } },
-            });
+          // Text that comes while a call's arguments are still open waits for them (see heldText).
+          if (heldText.length > 0 || (openToolIndex !== null && !isWholeObject(openToolArguments))) {
+            heldText.push(event);
+            continue;
           }
-          emitted.push({
-            event: 'content_block_delta',
-            data: { type: 'content_block_delta', index: openTextIndex, delta: { type: 'text_delta', text: event.delta } },
-          });
+          renderText(emitted, event);
           continue;
         }
 
@@ -1151,6 +1278,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
           if (event.index !== openToolIndex) continue;
           forwardToolArguments(emitted, event.index, event.argumentsDelta);
           releaseHeldTools(emitted, false);
+          if (heldTools.size === 0) releaseHeldText(emitted, false);
           continue;
         }
 
@@ -1158,6 +1286,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
           startMessage(emitted, null);
           closeThinking(emitted);
           releaseHeldTools(emitted, true);
+          releaseHeldText(emitted, true);
           closeOpenTool(emitted);
           closeText(emitted);
           emitted.push({
@@ -1248,7 +1377,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   // No two calls share a call_id, and no two items an id (`abc` and `fc_abc` would both be item `fc_abc`). A call
   // keeps the ids its first event gave it, so every later event, `.done` ones included, names the same item. A
   // custom tool call's item id starts with `ctc_`, a function call's with `fc_`.
-  const toolCallId = createStreamToolCallIds((index) => `call_${index + 1}`);
+  const toolCallId = createStreamToolCallIds((index) => `call_${safeId(requestId)}_${index + 1}`);
   const takeItemId = createUniqueIds();
   const toolItemIds = new Map<number, string>();
   const toolItemId = (index: number): string => {
@@ -1281,7 +1410,9 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     emitted.push({ event, data: { type: event, sequence_number: sequenceNumber++, ...data } });
   };
 
-  const getResponseId = (): string => responseId || fallbackResponsesId(options.fallbackModel);
+  // A stream with no id of its own takes the request's, which no other stream has.
+  let requestId = '';
+  const getResponseId = (): string => responseId || fallbackResponsesId(requestId);
   const getMessageId = (message: number): string => openAIResponsesMessageId(getResponseId(), message + 1);
   // The message the next text goes to: the last one, or a new one when there is none or a tool call came after it.
   const nextTextMessage = (): number => (messages.length === 0 || toolCallSinceMessage ? messages.length : messages.length - 1);
@@ -1365,6 +1496,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         incomplete_details: null,
         error: null,
         created_at: createdAt,
+        ...responsesEchoFields(options.responseEcho),
         output: [],
         output_text: '',
         usage: openAIResponsesUsage(event?.usage ?? ZERO_USAGE),
@@ -1412,6 +1544,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   return {
     render(events, chunk) {
       const emitted: Array<{ event?: string; data: unknown | string }> = [];
+      if (requestId.length === 0) requestId = chunk.requestId;
 
       for (const event of events) {
         if (event.type === 'response_start') {
@@ -1620,6 +1753,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               ...terminal,
               error: null,
               created_at: createdAt,
+        ...responsesEchoFields(options.responseEcho),
               output: [
                 ...(reasoning === 'none' ? [] : [getReasoningItem()]),
                 ...finished.map(({ item }) => item),
@@ -1645,6 +1779,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               status: 'failed',
               incomplete_details: null,
               created_at: createdAt,
+        ...responsesEchoFields(options.responseEcho),
               error: { code: RESPONSES_ERROR_CODES.get(event.code ?? '') ?? 'server_error', message: event.message },
               output: [],
               output_text: '',
@@ -1677,6 +1812,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           incomplete_details: null,
           error: null,
           created_at: createdAt,
+        ...responsesEchoFields(options.responseEcho),
           output: [],
           output_text: '',
         },
@@ -1738,10 +1874,16 @@ function sortedToolCalls(toolCalls: Map<number, CanonicalStreamToolCall>): Canon
   return [...toolCalls.values()].sort((a, b) => a.index - b.index);
 }
 
-function fallbackAnthropicId(fallbackModel: string | null): string {
-  return fallbackModel ? `msg_${fallbackModel}` : 'msg_stream';
+/** An id for a stream with none of its own, from its request's id, which no other stream has. */
+function fallbackAnthropicId(requestId: string): string {
+  return `msg_${safeId(requestId) || 'stream'}`;
 }
 
-function fallbackResponsesId(fallbackModel: string | null): string {
-  return fallbackModel ? `resp_${fallbackModel}` : 'resp_stream';
+function fallbackResponsesId(requestId: string): string {
+  return `resp_${safeId(requestId) || 'stream'}`;
+}
+
+/** An id as every API takes one: letters, digits, `_` and `-`. */
+function safeId(id: string): string {
+  return id.replace(/[^a-zA-Z0-9_-]/g, '_');
 }

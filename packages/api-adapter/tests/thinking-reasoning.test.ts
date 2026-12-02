@@ -719,7 +719,7 @@ describe('the signature of a thinking block the adapter made', () => {
   });
 
   it('differs for every answer from a seller whose stream has no id, and still goes back to the model', () => {
-    const streamedSignature = (): string => {
+    const streamedSignature = (requestId: string): string => {
       const adapter = createStreamingAdapter({ from: CHAT, to: MESSAGES, fallbackModel: 'example-model', includeReasoning: true })!;
       let sse = '';
       for (const frame of [
@@ -727,14 +727,15 @@ describe('the signature of a thinking block the adapter made', () => {
         `data: ${JSON.stringify({ model: 'seller-label', choices: [{ index: 0, delta: { content: 'Hi' }, finish_reason: 'stop' }] })}\n\n`,
         CHAT_DONE,
       ]) {
-        for (const out of adapter.adaptChunk({ requestId: 'r', data: encoder.encode(frame), done: false })) sse += decoder.decode(out.data);
+        for (const out of adapter.adaptChunk({ requestId, data: encoder.encode(frame), done: false })) sse += decoder.decode(out.data);
       }
       return sseEvents(sse).find((event) => event.delta?.type === 'signature_delta')!.delta!.signature!;
     };
-    const first = streamedSignature();
-    const second = streamedSignature();
-    expect(first).toMatch(/^antseed\.reasoning\.v1:example-model#msg_example-model_[a-z0-9]+$/);
-    expect(second).toMatch(/^antseed\.reasoning\.v1:example-model#msg_example-model_[a-z0-9]+$/);
+    // Each answer's own request id names it: no other answer has it.
+    const first = streamedSignature('req-1');
+    const second = streamedSignature('req-2');
+    expect(first).toBe('antseed.reasoning.v1:example-model#msg_req-1');
+    expect(second).toBe('antseed.reasoning.v1:example-model#msg_req-2');
     expect(first).not.toBe(second);
 
     const assistant = sellerBody(CHAT, {

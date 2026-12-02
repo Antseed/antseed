@@ -1036,6 +1036,9 @@ export const CHAT_FAILED_FINISH_REASON = 'error';
 /** What a client is told when a Chat seller ended its answer with the `error` finish reason and no error of its own. */
 export const CHAT_FAILED_FINISH_MESSAGE = 'The upstream reported that generating the response failed';
 
+/** What a client is told when a seller's stream holds an event whose data is not JSON. */
+export const MALFORMED_STREAM_EVENT_MESSAGE = 'The upstream sent a stream event that is not JSON';
+
 /** What a client is told when a seller's stream stopped before its answer ended. */
 export const STREAM_CUT_OFF_MESSAGE = 'The upstream ended the stream before the response finished';
 
@@ -1051,9 +1054,13 @@ export function isSseFailure(event: ParsedSseEvent, parsed: unknown): boolean {
 }
 
 export function makeStreamingStartResponse(response: SerializedHttpResponse): SerializedHttpResponse {
+  // The seller's headers that described its own body (its type, length and encoding, in any letter case) do not
+  // describe the stream the client gets.
+  const stale = new Set(['content-type', 'content-length', 'content-encoding', 'cache-control']);
+  const kept = Object.fromEntries(Object.entries(response.headers).filter(([name]) => !stale.has(name.toLowerCase())));
   return {
     ...response,
-    headers: { ...response.headers, 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
+    headers: { ...kept, 'content-type': 'text/event-stream', 'cache-control': 'no-cache' },
     body: new Uint8Array(0),
   };
 }
@@ -1163,6 +1170,32 @@ export function createChatStreamParser(
   const slotByIndex = new Map<number, number>();
   const slotById = new Map<string, number>();
   let lastSlot: number | null = null;
+  // Calls the client has been told of: one starts once its name is known (a first delta may carry only its
+  // index), with the arguments that came before it in one delta. A call never named starts at the finish.
+  const startedCalls = new Set<number>();
+  // The stream has ended for the client: finished (at [DONE], or at the end of the data after a finish reason)
+  // or failed. Nothing after it is read.
+  let finished = false;
+  const finish = (): void => {
+    if (finished || failed) return;
+    finished = true;
+    for (const [slot, call] of toolCalls) startCall(slot, call);
+    const sorted = [...toolCalls.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([index, tc]) => ({ index, ...tc }));
+    callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted, lastToolCallIndex: lastWritten });
+  };
+  const fail = (failure: unknown): void => {
+    if (finished || failed) return;
+    failed = true;
+    callbacks.onError(failure);
+  };
+  const startCall = (slot: number, call: { id: string; name: string; arguments: string }): void => {
+    if (startedCalls.has(slot)) return;
+    startedCalls.add(slot);
+    callbacks.onToolCallStart(slot, call.id, call.name);
+    if (call.arguments.length > 0) callbacks.onToolCallDelta(slot, call.id, call.arguments);
+  };
   // The call that last started or got arguments: an empty delta naming a call that is already whole is not it.
   let lastWritten: number | null = null;
   // Once any reasoning is encrypted, the rest of this answer's reasoning is dropped: an encrypted
@@ -1205,17 +1238,28 @@ export function createChatStreamParser(
       rawBuffer = remainder;
 
       for (const event of events) {
-        // [DONE] is the stream's last word: nothing after it is part of the answer.
-        if (sawDoneMarker || event.data === '[DONE]') {
+        // [DONE] is the stream's last word: nothing after it is part of the answer. It ends the answer that
+        // finished then and there, without waiting for the connection to close; one that never said why it
+        // finished was cut.
+        if (sawDoneMarker || finished || failed) continue;
+        if (event.data === '[DONE]') {
           sawDoneMarker = true;
+          flushHeldReasoning();
+          if (finishReason !== null) finish();
+          else fail({ error: { message: STREAM_CUT_OFF_MESSAGE, type: 'server_error' } });
           continue;
         }
         const parsed = parseJsonSafe(event.data);
+        // An error before the stream's end fails the answer, even after its finish reason: what follows it (the
+        // usage, [DONE]) never came.
         if (isSseFailure(event, parsed)) {
-          if (finishReason === null) callbacks.onError(parsed);
+          fail(parsed);
           continue;
         }
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          fail({ error: { message: MALFORMED_STREAM_EVENT_MESSAGE, type: 'server_error' } });
+          continue;
+        }
         const p = parsed as Record<string, unknown>;
 
         if (typeof p.id === 'string' && p.id.length > 0) id = p.id;
@@ -1234,11 +1278,11 @@ export function createChatStreamParser(
 
         if (firstChoice?.finish_reason === CHAT_FAILED_FINISH_REASON && finishReason === null) {
           // Nothing after a failure is part of the answer, as nothing after [DONE] is.
-          callbacks.onError({ error: { message: CHAT_FAILED_FINISH_MESSAGE, type: 'server_error' } });
-          sawDoneMarker = true;
-          failed = true;
+          fail({ error: { message: CHAT_FAILED_FINISH_MESSAGE, type: 'server_error' } });
           continue;
         }
+        // Content a choice sends after it finished is not part of its answer; only the usage that follows is read.
+        if (finishReason !== null) continue;
         if (typeof firstChoice?.finish_reason === 'string' && firstChoice.finish_reason.length > 0) {
           finishReason = firstChoice.finish_reason;
         }
@@ -1265,13 +1309,16 @@ export function createChatStreamParser(
           const incomingId = typeof tc.id === 'string' && tc.id.length > 0 ? tc.id : '';
           const hasIndex = typeof tc.index === 'number' && Number.isFinite(tc.index);
           const rawIdx = hasIndex ? Math.max(0, Math.floor(tc.index as number)) : null;
-          let idx = incomingId ? slotById.get(incomingId) : undefined;
-          if (idx === undefined) {
+          // The index says which call a delta is for (Chat's ToolCall.index): a new index is a new call, whatever
+          // its id. Under an index seen before, or none, a new id is a new call and an id seen before resumes its own.
+          let idx: number | undefined;
+          if (rawIdx !== null && !slotByIndex.has(rawIdx)) {
+            idx = toolCalls.size;
+          } else {
             idx = rawIdx !== null ? slotByIndex.get(rawIdx) : (lastSlot ?? undefined);
             const current = idx !== undefined ? toolCalls.get(idx) : undefined;
-            if (idx === undefined || (incomingId && current?.id && incomingId !== current.id)) {
-              idx = toolCalls.size;
-            }
+            if (incomingId && current?.id && incomingId !== current.id) idx = slotById.get(incomingId) ?? toolCalls.size;
+            if (idx === undefined) idx = (incomingId ? slotById.get(incomingId) : undefined) ?? toolCalls.size;
           }
           if (incomingId) slotById.set(incomingId, idx);
           if (rawIdx !== null) slotByIndex.set(rawIdx, idx);
@@ -1282,18 +1329,13 @@ export function createChatStreamParser(
             ? fn.name : (existing?.name ?? '');
           const argsDelta = typeof fn.arguments === 'string' ? fn.arguments : '';
 
-          if (!existing) {
-            callbacks.onToolCallStart(idx, tcId, tcName);
-          }
+          const call = { id: tcId, name: tcName, arguments: (existing?.arguments ?? '') + argsDelta };
+          toolCalls.set(idx, call);
 
-          toolCalls.set(idx, {
-            id: tcId,
-            name: tcName,
-            arguments: (existing?.arguments ?? '') + argsDelta,
-          });
-
-          if (argsDelta.length > 0) {
-            callbacks.onToolCallDelta(idx, tcId, argsDelta);
+          if (startedCalls.has(idx)) {
+            if (argsDelta.length > 0) callbacks.onToolCallDelta(idx, tcId, argsDelta);
+          } else if (tcName.length > 0) {
+            startCall(idx, call);
           }
           if (!existing || argsDelta.length > 0) lastWritten = idx;
         }
@@ -1301,12 +1343,8 @@ export function createChatStreamParser(
 
       // Thoughts held back at the end go out even when the stream was cut: the client has the rest of them.
       if (done) flushHeldReasoning();
-      if (done && !failed && (finishReason !== null || sawDoneMarker)) {
-        const sorted = [...toolCalls.entries()]
-          .sort((a, b) => a[0] - b[0])
-          .map(([index, tc]) => ({ index, ...tc }));
-        callbacks.onFinish({ id, model, usage, finishReason, toolCalls: sorted, lastToolCallIndex: lastWritten });
-      }
+      // A stream cut after its finish reason lost only what follows it ([DONE], maybe the usage).
+      if (done && finishReason !== null) finish();
     },
   };
 }

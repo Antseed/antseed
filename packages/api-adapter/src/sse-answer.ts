@@ -1,5 +1,5 @@
 import type { ServiceApiProtocol } from './types.js';
-import { answerFailure, isSseFailure, parseJsonSafe, parseSseBuffer, STREAM_CUT_OFF_MESSAGE, type AnswerFailure } from './utils.js';
+import { answerFailure, isSseFailure, MALFORMED_STREAM_EVENT_MESSAGE, parseJsonSafe, parseSseBuffer, STREAM_CUT_OFF_MESSAGE, type AnswerFailure } from './utils.js';
 
 /**
  * A seller's whole event stream read as the JSON answer it stands for: `answer` when the stream reached its
@@ -18,8 +18,6 @@ import { answerFailure, isSseFailure, parseJsonSafe, parseSseBuffer, STREAM_CUT_
  */
 export type SseAnswer = { answer: Record<string, unknown> } | { failure: AnswerFailure };
 
-/** A frame of a stream that is not JSON (`[DONE]` aside) makes the stream unreadable. */
-const MALFORMED_FRAME_MESSAGE = 'The upstream sent a stream event that is not JSON';
 
 export function answerFromSse(protocol: ServiceApiProtocol, text: string): SseAnswer | null {
   if (!looksLikeEventStream(text)) return null;
@@ -37,7 +35,7 @@ export function answerFromSse(protocol: ServiceApiProtocol, text: string): SseAn
     }
     const parsed = parseJsonSafe(event.data);
     if (isSseFailure(event, parsed)) return { failure: answerFailure(parsed) };
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { failure: { message: MALFORMED_FRAME_MESSAGE, code: null } };
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { failure: { message: MALFORMED_STREAM_EVENT_MESSAGE, code: null } };
     const outcome = reader.read(parsed as Record<string, unknown>, event.event);
     if (outcome) return outcome;
     if (reader.done() && protocol === 'anthropic-messages') break;

@@ -11,6 +11,8 @@ export interface JsonObjectPrefixReader {
   feed(text: string): number;
   /** The text read so far is one whole JSON object (whitespace after it aside). */
   whole(): boolean;
+  /** The number or literal still being read at the end of what came so far (its characters end the text), or null. */
+  openToken(): string | null;
 }
 
 type Expect = 'value' | 'key-or-end' | 'key' | 'colon' | 'after-value' | 'value-or-end' | 'done';
@@ -28,7 +30,9 @@ interface ReaderState {
 const WHITESPACE = new Set([' ', '\t', '\n', '\r']);
 const NUMBER_CHARS = /[-+.eE0-9]/;
 const WHOLE_NUMBER = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/;
-const NUMBER_PREFIX = /^-?(0|[1-9]\d*)?(\.\d*)?([eE][+-]?\d*)?$/;
+// What can still become a number (RFC 8259 section 6): a minus alone, an integer part, then a fraction whose dot
+// follows a digit, then an exponent that follows a digit. Not `-.5`, `-e1` or `1.e2`.
+const NUMBER_PREFIX = /^-?(?:(?:0|[1-9]\d*)(?:\.\d*)?|(?:0|[1-9]\d*)(?:\.\d+)?[eE][+-]?\d*)?$/;
 const LITERALS = ['true', 'false', 'null'];
 
 export function createJsonObjectPrefixReader(): JsonObjectPrefixReader {
@@ -164,6 +168,9 @@ export function createJsonObjectPrefixReader(): JsonObjectPrefixReader {
     },
     whole() {
       return !broken && state.token === null && state.string === null && state.expect === 'done';
+    },
+    openToken() {
+      return broken ? null : state.token;
     },
   };
 }

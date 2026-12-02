@@ -51,6 +51,11 @@ export interface ServiceApiRequestTransformResult {
    * which give a translated Response these fields.
    */
   responseEcho?: ResponsesEcho;
+  /**
+   * For a Chat Completions client: whether it asked for the usage (`stream_options.include_usage`). Pass it to
+   * `createStreamingAdapter` and `transformResponse`, which then stream the usage only when it asked.
+   */
+  includeUsage?: boolean;
 }
 
 export interface ServiceApiRequestTransformOptions {
@@ -155,7 +160,14 @@ export function transformRequest(
     namespacedTools: namespacedToolNames(normalized),
     maxOutputTokens: normalized.maxOutputTokens ?? null,
     ...(options.from === 'openai-responses' ? { responseEcho: responsesEchoOf(body) } : {}),
+    ...(options.from === 'openai-chat-completions' ? { includeUsage: chatIncludeUsage(body) } : {}),
   };
+}
+
+/** Whether a Chat Completions request asks for the usage in its stream (`stream_options.include_usage`). */
+function chatIncludeUsage(body: Record<string, unknown>): boolean {
+  const streamOptions = body.stream_options;
+  return Boolean(streamOptions) && typeof streamOptions === 'object' && (streamOptions as Record<string, unknown>).include_usage === true;
 }
 
 /** The fields of a Responses request its Response repeats (see ResponsesEcho), the ones the client set. */
