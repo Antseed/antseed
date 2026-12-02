@@ -86,6 +86,8 @@ export async function launchDesktop({ repo, manifest, reportDir, event = async (
       ANTSEED_DESKTOP_GATEWAY_KEY: gateway.key,
     } });
     const ui = await launchElectron({ desktopDir, env, reportDir, event, trace, instance, title: manifest.name });
+    // The gateway the desktop chats through; its footer shows this origin's host.
+    ui.gatewayUrl = gateway.url;
     const closeUi = ui.close.bind(ui);
     ui.close = async () => {
       try { await closeUi(); } finally { await gateway.stop(); }

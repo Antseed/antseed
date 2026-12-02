@@ -13,8 +13,11 @@ export async function run(tb) {
   const ui = await tb.desktop();
   await ui.screenshot('launched');
 
+  // The footer names the gateway the desktop chats through (`<host> · ready`); the testbench runs that gateway on its buyer.
+  const gatewayStatus = `${new URL(ui.gatewayUrl).host} · ready`;
+  const shown = await ui.page.waitForFunction((expected) => document.body.innerText.includes(expected), gatewayStatus, { timeout: 15_000 }).then(() => true, () => false);
   const status = await ui.text();
-  tb.check('desktop is attached to the testbench proxy', status.includes(`Port: ${new URL(tb.proxyUrl).port}`), status.match(/Port: \d+/)?.[0] ?? 'no port shown');
+  tb.check('desktop chats through the testbench gateway, and it is ready', shown, { expected: gatewayStatus, shown: status.match(/[^\n]* · (?:ready|starting|unreachable)/)?.[0] ?? 'no gateway status shown' });
 
   const prompt = `desktop-chat ${Date.now()}`;
   const chat = await ui.sendChat(prompt);
