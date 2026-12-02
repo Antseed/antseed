@@ -183,3 +183,14 @@ test('narrowedFields names what the levels above did not grant', () => {
   const route = { modelRoutes: { m1: { peerIds: [PEER_A, PEER_B] } } }
   assert.deepEqual(narrowedFields(route, narrowPolicy({ modelRoutes: { m1: { peerIds: [PEER_A], strict: true } } }, route)), ['modelRoutes'])
 })
+
+test('service ids containing @ are matched whole unless the prefix is a peer id (#1911)', () => {
+  // Runware AIRs carry a version after `@`; two different AIRs can share it.
+  const policy = { allowedModels: ['runware:100@1'] }
+  assert.equal(policyAllowsModel(policy, 'civitai:4201@1'), false, 'an allow list entry must not admit another AIR of the same version')
+  assert.equal(policyAllowsModel(policy, `${PEER_A}@civitai:4201@1`), false)
+  assert.equal(policyAllowsModel(policy, 'runware:100@1'), true)
+  assert.equal(policyAllowsModel(policy, `${PEER_A}@runware:100@1`), true, 'a pinned AIR is judged by the whole AIR')
+  assert.equal(sameRoutingModel('runware:100@1', 'civitai:4201@1'), false)
+  assert.equal(findModelRoute({ modelRoutes: { 'runware:100@1': { peerIds: [PEER_A] } } }, 'civitai:4201@1'), null)
+})

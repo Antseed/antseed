@@ -204,8 +204,9 @@ test('allowedModels is enforced by the gateway, including pinned peer@model', as
   try {
     const { secret } = ctx.store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null, routingPolicy: { allowedModels: ['good-model'] } })
     assert.equal((await ctx.send(secret, '/v1/chat/completions', { model: 'good-model' })).status, 200)
-    assert.equal((await ctx.send(secret, '/v1/chat/completions', { model: 'beef@good-model' })).status, 200)
-    const pinned = await ctx.send(secret, '/v1/chat/completions', { model: 'beef@other-model' })
+    const peer = 'beef'.repeat(10)
+    assert.equal((await ctx.send(secret, '/v1/chat/completions', { model: `${peer}@good-model` })).status, 200)
+    const pinned = await ctx.send(secret, '/v1/chat/completions', { model: `${peer}@other-model` })
     assert.equal(pinned.status, 403)
     assert.equal(pinned.body.error.code, 'model_not_allowed')
     assert.equal((await ctx.send(secret, '/v1/messages', { model: 'other-model' })).status, 403)

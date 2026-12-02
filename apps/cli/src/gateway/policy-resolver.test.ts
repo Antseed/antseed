@@ -54,12 +54,14 @@ test('policies narrow from the gateway default through workspace, member, key an
 
 test('allowed models compare the service part of peer@model', () => {
   const policy = { allowedModels: ['deepseek-v4-flash'] }
-  assert.equal(modelServiceId('abc123@deepseek-v4-flash'), 'deepseek-v4-flash')
+  const peer = 'abc123'.padEnd(40, '0')
+  assert.equal(modelServiceId(`${peer}@deepseek-v4-flash`), 'deepseek-v4-flash')
+  assert.equal(modelServiceId('abc123@deepseek-v4-flash'), 'abc123@deepseek-v4-flash', 'only a peer id is a pin prefix')
   assert.equal(modelServiceId('@preset/x'), '@preset/x')
   assert.equal(policyAllowsModel(policy, 'deepseek-v4-flash'), true)
   assert.equal(policyAllowsModel(policy, 'DEEPSEEK-V4-FLASH'), true)
-  assert.equal(policyAllowsModel(policy, 'abc123@deepseek-v4-flash'), true)
-  assert.equal(policyAllowsModel(policy, 'abc123@other-model'), false)
+  assert.equal(policyAllowsModel(policy, `${peer}@deepseek-v4-flash`), true)
+  assert.equal(policyAllowsModel(policy, `${peer}@other-model`), false)
   assert.equal(policyAllowsModel(policy, null), false, 'no model under an allow list fails closed')
   assert.equal(policyAllowsModel({}, null), true)
 })

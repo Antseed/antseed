@@ -10,6 +10,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Website: while AntSeedStats is down, the site's links to it go to Antscan instead. Each page load checks AntSeedStats once, after the page has loaded; if it doesn't answer within 4 seconds, live prices, models and free staking offers open Antscan's marketplace, and the footer's **AntSeedStats** link becomes **Antscan**. The AntSeedStats card in the ecosystem directory stays as it is.
 
+### Fixed
+
+- CLI routing policy (gateway allow lists, the buyer's allow check, per-model routes): a model id is split into `peer@service` only when the part before `@` is a valid peer id, as request routing and the gateway's records already do. A service id that itself contains `@`, such as a Runware AIR (`runware:100@1`), is now matched whole, so an allow list or route for one AIR no longer also matches a different AIR with the same version (#1911).
+
 ## 2026-12-02 — CLI 0.1.271, Desktop 0.2.104
 
 ### Packages

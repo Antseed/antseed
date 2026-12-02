@@ -13,7 +13,7 @@
  * configuration either.
  */
 
-import { canonicalModelKey } from '@antseed/node/model-identity'
+import { canonicalModelKey, parsePinnedModel } from '@antseed/node/model-identity'
 
 export const ROUTING_POLICY_HEADER = 'x-antseed-routing-policy'
 /** Shared secret proving the routing policy came from the local gateway. */
@@ -96,11 +96,14 @@ export interface ModelRoute {
   strict?: boolean
 }
 
-/** The service part of a model id: `peer@model` → `model`. */
+/**
+ * The service part of a model id: `peer@model` → `model`. Only a valid peer id
+ * makes a pin, as `parsePinnedModel` decides everywhere else, so a service id
+ * that itself contains `@` (such as a Runware AIR, `runware:100@1`) stays whole.
+ */
 export function modelServiceId(model: string): string {
   const trimmed = model.trim()
-  const at = trimmed.indexOf('@')
-  return at > 0 ? trimmed.slice(at + 1) : trimmed
+  return parsePinnedModel(trimmed)?.modelId ?? trimmed
 }
 
 /**
