@@ -386,6 +386,26 @@ describe('documents', () => {
     }]);
   });
 
+  it('drop an inline PDF with no data', () => {
+    expect(translate(RESPONSES, MESSAGES, {
+      input: [{
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_file', filename: 'empty.pdf', file_data: 'data:application/pdf;base64,' }, { type: 'input_text', text: 'Read it.' }],
+      }],
+    }).messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'Read it.' }] }]);
+  });
+
+  it('read a Chat file data URL whose scheme is upper case', () => {
+    expect(translate(CHAT, RESPONSES, {
+      messages: [{ role: 'user', content: [{ type: 'file', file: { filename: 'report.pdf', file_data: `DATA:application/pdf;base64,${PDF}` } }] }],
+    }).input).toEqual([{
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_file', filename: 'report.pdf', file_data: pdfDataUrl }],
+    }]);
+  });
+
   it('drop a file sent by id, which only its own provider can resolve', () => {
     expect(translate(RESPONSES, MESSAGES, {
       input: [{ type: 'message', role: 'user', content: [{ type: 'input_file', file_id: 'file-abc' }, { type: 'input_text', text: 'Read it.' }] }],

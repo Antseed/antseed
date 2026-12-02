@@ -1248,7 +1248,7 @@ function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] 
       // Chat Completions takes PDFs only, so its base64 data is a PDF with or without a data URL around it.
       const { file_data: fileData, filename } = block.file as Record<string, unknown>;
       if (typeof fileData !== 'string' || fileData.length === 0) return [];
-      const data = fileData.startsWith('data:') ? pdfDataFromDataUrl(fileData) : fileData;
+      const data = /^data:/i.test(fileData) ? pdfDataFromDataUrl(fileData) : fileData;
       return data !== undefined ? [canonicalPdf({ data }, filename)] : [];
     }
     return [];
@@ -1281,10 +1281,11 @@ function canonicalPdf(source: { data: string } | { url: string }, filename: unkn
   };
 }
 
-/** The base64 data of a `data:application/pdf;base64,` URL, or undefined for any other source. */
+/** The base64 data of a `data:application/pdf;base64,` URL, or undefined for any other source or one with no data. */
 function pdfDataFromDataUrl(url: string): string | undefined {
   const match = /^data:application\/pdf(?:;[^;,]*)*;base64,/i.exec(url.slice(0, 256));
-  return match ? url.slice(match[0].length) : undefined;
+  const data = match ? url.slice(match[0].length) : '';
+  return data.length > 0 ? data : undefined;
 }
 
 function pdfDataUrl(data: string): string {
