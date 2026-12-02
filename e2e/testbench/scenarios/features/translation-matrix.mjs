@@ -68,19 +68,32 @@ export const PENDING = {
     waitsFor: 'a Messages stop_reason for every finish_reason a seller sends',
   }),
   ...bothModes('messages', 'structured', {
-    // `output_config.format` is dropped on the way to a Chat Completions seller, so the model is never asked for it.
-    checks: ['the upstream was asked for the same JSON schema'],
+    // `output_config.format` is dropped on the way to a Chat Completions seller, so the model is never asked for it:
+    // on the mock the upstream check fails, and live a real model answers in free text.
+    checks: ['the upstream was asked for the same JSON schema', 'the text is a JSON object of the schema'],
     waitsFor: 'structured output translated: Messages output_config.format to Chat Completions response_format',
   }),
   ...bothModes('responses', 'structured', {
-    // `text.format` is dropped on the way to a Chat Completions seller.
-    checks: ['the upstream was asked for the same JSON schema'],
+    // `text.format` is dropped on the way to a Chat Completions seller (see Messages above).
+    checks: ['the upstream was asked for the same JSON schema', 'output_text is a JSON object of the schema'],
     waitsFor: 'structured output translated: Responses text.format to Chat Completions response_format',
   }),
   // An unstreamed tool call cut at its limit reaches a Messages client with its partial arguments under a `raw` key.
   'messages-json-length-tool': { checks: ['an input with only keys its seller sent'], waitsFor: 'a cut tool call\'s input is never given a key its seller did not send' },
   'messages-json-capped-tool': { checks: ['an input with only keys its seller sent'], waitsFor: 'a cut tool call\'s input is never given a key its seller did not send' },
 };
+
+/**
+ * Splits one case's checks by `PENDING`: `checks` are the ones that count, and `pending` records the held ones
+ * (null when the case holds none).
+ */
+export function holdPending(id, results, { live = false } = {}) {
+  const waiting = PENDING[id];
+  const held = waiting ? results.filter(([label]) => waiting.checks.includes(label)) : [];
+  const checks = results.filter((result) => !held.includes(result));
+  if (held.length === 0) return { checks, pending: null };
+  return { checks, pending: { id, waitsFor: waiting.waitsFor, passes: held.every(([, ok]) => ok), checks: held.map(([label, ok]) => ({ label, ok })) } };
+}
 
 function bothModes(client, script, entry) {
   return { [`${client}-stream-${script}`]: entry, [`${client}-json-${script}`]: entry };
@@ -428,12 +441,10 @@ export async function run(tb) {
   await runAll([
     ...cases.map((entry) => () => {
       const upstream = upstreamOf.get(entry.id) ?? null;
-      const results = expectations({ ...entry, live, upstream, model });
-      const waiting = PENDING[entry.id];
-      const held = waiting ? results.filter(([label]) => waiting.checks.includes(label)) : [];
-      if (held.length) pending.push({ id: entry.id, waitsFor: waiting.waitsFor, passes: held.every(([, ok]) => ok), checks: held.map(([label, ok]) => ({ label, ok })) });
+      const { checks, pending: held } = holdPending(entry.id, expectations({ ...entry, live, upstream, model }), { live });
+      if (held) pending.push(held);
       const detail = { seen: entry.seen, ...(upstream ? { upstream: { maxTokens: upstream.maxTokens, limitField: upstream.limitField, tools: upstream.tools, responseFormat: upstream.responseFormat, lastMessage: upstream.messages?.at(-1) ?? null } } : {}) };
-      return runAll(results.filter((result) => !held.includes(result)).map(([label, ok]) => () => tb.check(`${entry.id}: ${label}`, ok, detail)));
+      return runAll(checks.map(([label, ok]) => () => tb.check(`${entry.id}: ${label}`, ok, detail)));
     }),
     async () => {
       await tb.event('matrix-pending', { cases: pending });

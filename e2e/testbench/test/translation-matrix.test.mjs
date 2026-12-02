@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { LIVE_SCRIPTS, MAX_TOKENS, PENDING, SCRIPTS, caseFilter, expectations, matrixCases } from '../scenarios/features/translation-matrix.mjs';
+import { LIVE_SCRIPTS, MAX_TOKENS, PENDING, SCRIPTS, caseFilter, expectations, holdPending, matrixCases } from '../scenarios/features/translation-matrix.mjs';
 import { MOCK_SCRIPTS, MOCK_USAGE } from '../lib/mock.mjs';
 
 const failed = (checks) => checks.filter(([, ok]) => !ok).map(([label]) => label);
@@ -136,6 +136,21 @@ describe('translation matrix', () => {
     assert.deepEqual(check({}), []);
     assert.deepEqual(check({ id: 'chatcmpl-rewritten' }), ['the seller\'s id and model']);
     assert.deepEqual(check({ model: 'another-model' }), ['the seller\'s id and model']);
+  });
+
+  it('holds a pending check live too, so a defect it names never fails a live run', () => {
+    // Live, a structured answer the upstream was never asked for is free text: the same defect as on the mock.
+    const messages = { stopReason: 'end_turn', text: 'It is 14 degrees.', blockTypes: ['text'], calls: [], usage: { input_tokens: 30, output_tokens: 12 } };
+    const held = holdPending('messages-json-structured', expectations({ client: 'messages', script: 'structured', stream: false, seen: messages, live: true }), { live: true });
+    assert.deepEqual(failed(held.checks), []);
+    assert.deepEqual(held.pending.checks, [{ label: 'the text is a JSON object of the schema', ok: false }]);
+    const responses = { status: 'completed', incompleteReason: null, text: 'It is 14 degrees.', itemTypes: ['message'], messages: [{ status: 'completed' }], calls: [], usage: { input_tokens: 30, output_tokens: 12 } };
+    for (const id of ['responses-stream-structured', 'responses-json-structured']) {
+      assert.deepEqual(failed(holdPending(id, expectations({ client: 'responses', script: 'structured', stream: id.includes('stream'), seen: responses, live: true }), { live: true }).checks), []);
+    }
+    // A case with nothing pending keeps every check.
+    const chat = expectations({ client: 'chat', script: 'structured', stream: false, seen: { finishReason: 'stop', text: 'It is 14 degrees.', calls: [], usage: { prompt_tokens: 30, completion_tokens: 12 } }, live: true });
+    assert.deepEqual(holdPending('chat-json-structured', chat, { live: true }), { checks: chat, pending: null });
   });
 
   it('checks what the upstream was sent only against the mock', () => {
