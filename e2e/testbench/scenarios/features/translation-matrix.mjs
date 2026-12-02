@@ -85,7 +85,8 @@ function bothModes(client, script, entry) {
 // Upstream behaviours that only a stream has.
 const STREAM_ONLY = new Set(['no-finish', 'compact']);
 const TOOL_SCRIPTS = new Set(['tool', 'parallel', 'length-tool', 'capped-tool']);
-export const MAX_TOKENS = 64;
+// Room for a reasoning model to finish the cases that must not be cut.
+export const MAX_TOKENS = 256;
 // The smallest `max_output_tokens` the Responses API accepts, small enough that a real model is cut too.
 const CUT_MAX_TOKENS = 16;
 const QUESTION = 'What is the weather in Paris?';
@@ -295,7 +296,8 @@ export function expectations({ client, script, stream, seen, live = false, upstr
     if (script === 'text') expect('some text', seen.text.length > 0);
     if (['text', 'compact', 'cached', 'odd-finish'].includes(script)) exact('the whole text', seen.text === SCRIPTED.text);
     if (script === 'think') expect('the text without the leaked think block, and no reasoning item unasked', seen.text === SCRIPTED.text && !seen.itemTypes.includes('reasoning'));
-    if (script === 'length') expect('the last message is incomplete', seen.messages.length >= 1 && seen.messages.at(-1).status === 'incomplete');
+    // A reasoning model can spend its whole limit before it writes a message; one it wrote ends the output, cut.
+    if (script === 'length') expect('the last item, if a message, is incomplete', seen.messages.length === 0 || (seen.itemTypes.at(-1) === 'message' && seen.messages.at(-1).status === 'incomplete'));
     if (script === 'length' || script === 'filter') exact('the text that came before the cut, in an incomplete message', seen.text === SCRIPTED.partialText && seen.messages.length === 1 && seen.messages[0].status === 'incomplete');
     if (script === 'tool') { expect('a completed function_call to the offered tool, with a city', weatherCalls(1) && calls.every((call) => call.status === 'completed')); exact('one completed function_call with its arguments', wholeCalls([paris])); }
     if (script === 'parallel') { expect('two or more completed function_calls, each with its own id and a city', weatherCalls(2) && calls.every((call) => call.status === 'completed')); exact('two function_calls, each with its own id and arguments', wholeCalls([paris, rome])); }

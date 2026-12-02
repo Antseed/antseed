@@ -7,6 +7,8 @@ const failed = (checks) => checks.filter(([, ok]) => !ok).map(([label]) => label
 
 describe('translation matrix', () => {
   it('runs every mock script, and only the live set on a real upstream', () => {
+    // Room for a reasoning model to answer the cases it must not cut.
+    assert.ok(MAX_TOKENS >= 256);
     assert.deepEqual([...SCRIPTS].sort(), [...MOCK_SCRIPTS].sort());
     const all = matrixCases();
     // Three clients, streamed and not, minus the two stream-only scripts unstreamed.
@@ -58,6 +60,16 @@ describe('translation matrix', () => {
     assert.deepEqual(failed(expectations({ client: 'messages', script: 'structured', stream: false, seen: { ...structured, text: '{"city":"Paris","temperature_c":14,"extra":1}' }, live: true })), ['the text is a JSON object of the schema']);
     assert.deepEqual(failed(expectations({ client: 'messages', script: 'structured', stream: false, seen: { ...structured, text: '{"city":"Paris","temperature_c":1e999}' }, live: true })), ['the text is a JSON object of the schema']);
 
+    // A reasoning model can spend its whole limit before it writes any message.
+    const reasoned = { status: 'incomplete', incompleteReason: 'max_output_tokens', text: '', itemTypes: ['reasoning'], messages: [], calls: [], usage: { input_tokens: 20, output_tokens: 16 } };
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'length', stream: true, seen: reasoned, live: true })), []);
+    // When a message was written, it is the last item, and incomplete.
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'length', stream: true, seen: { ...reasoned, text: 'Paris', itemTypes: ['reasoning', 'message'], messages: [{ status: 'incomplete' }] }, live: true })), []);
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'length', stream: true, seen: { ...reasoned, text: 'Paris', itemTypes: ['reasoning', 'message'], messages: [{ status: 'completed' }] }, live: true })), ['the last item, if a message, is incomplete']);
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'length', stream: true, seen: { ...reasoned, text: 'Paris', itemTypes: ['message', 'reasoning'], messages: [{ status: 'incomplete' }] }, live: true })), ['the last item, if a message, is incomplete']);
+    // On the mock, the cut text is still exactly one incomplete message.
+    assert.ok(failed(expectations({ client: 'responses', script: 'length', stream: true, seen: reasoned })).includes('the text that came before the cut, in an incomplete message'));
+
     const cut = { finishReason: 'length', text: 'Paris began as a', calls: [], usage: { prompt_tokens: 20, completion_tokens: 16 } };
     assert.deepEqual(failed(expectations({ client: 'chat', script: 'length', stream: true, seen: cut, live: true })), []);
     assert.deepEqual(failed(expectations({ client: 'chat', script: 'length', stream: true, seen: { ...cut, finishReason: 'stop' }, live: true })), ['finish_reason length']);
@@ -106,7 +118,7 @@ describe('translation matrix', () => {
 
   it('checks what the upstream was sent only against the mock', () => {
     const seen = { finishReason: 'stop', text: '{"city":"Paris","temperature_c":21}', calls: [], usage: { prompt_tokens: 10, completion_tokens: 8 } };
-    const upstream = { maxTokens: 64, responseFormat: null };
+    const upstream = { maxTokens: MAX_TOKENS, responseFormat: null };
     assert.deepEqual(failed(expectations({ client: 'chat', script: 'structured', stream: false, seen, upstream })), ['the upstream was asked for the same JSON schema']);
     assert.deepEqual(failed(expectations({ client: 'chat', script: 'structured', stream: false, seen, upstream, live: true })), []);
   });
