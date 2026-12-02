@@ -153,6 +153,29 @@ describe('translation matrix', () => {
     assert.deepEqual(holdPending('chat-json-structured', chat, { live: true }), { checks: chat, pending: null });
   });
 
+  it('fails a pending entry on the mock once its held checks pass, and names only checks its case makes', () => {
+    // Fixed: an odd finish reason reaches a Messages client as one its API defines.
+    const fixed = { stopReason: 'end_turn', text: 'Scripted answer.', blockTypes: ['text'], calls: [], usage: { input_tokens: 10, output_tokens: 8 } };
+    const results = expectations({ client: 'messages', script: 'odd-finish', stream: false, seen: fixed });
+    const ready = holdPending('messages-json-odd-finish', results);
+    assert.equal(ready.pending.passes, true);
+    assert.deepEqual(failed(ready.checks), ['held checks pass, remove it from PENDING']);
+    // Live, a passing held check proves nothing about the mock's case, and still broken it stays held.
+    assert.deepEqual(failed(holdPending('messages-json-odd-finish', results, { live: true }).checks), []);
+    const broken = holdPending('messages-json-odd-finish', expectations({ client: 'messages', script: 'odd-finish', stream: false, seen: { ...fixed, stopReason: 'vendor_specific_reason' } }));
+    assert.equal(broken.pending.passes, false);
+    assert.deepEqual(failed(broken.checks), []);
+
+    // Every label a PENDING entry holds is a check its case makes on the mock, so no entry is dead.
+    const cases = new Map(matrixCases().map((entry) => [entry.id, entry]));
+    const upstream = { maxTokens: MAX_TOKENS, limitField: 'max_tokens', tools: null, responseFormat: null, messages: [] };
+    for (const [id, entry] of Object.entries(PENDING)) {
+      const { client, script, stream } = cases.get(id);
+      const labels = expectations({ client, script, stream, seen: { text: '', calls: [], blockTypes: [], messages: [], itemTypes: [] }, upstream }).map(([label]) => label);
+      for (const label of entry.checks) assert.ok(labels.includes(label), `${id}: ${label}`);
+    }
+  });
+
   it('checks what the upstream was sent only against the mock', () => {
     const prompt = '[script:structured] [req:chat-json-structured] What is the weather in Paris?';
     const forecast = { type: 'object', properties: { city: { type: 'string' }, temperature_c: { type: 'number' } }, required: ['city', 'temperature_c'], additionalProperties: false };

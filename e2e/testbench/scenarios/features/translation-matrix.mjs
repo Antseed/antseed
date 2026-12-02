@@ -58,7 +58,8 @@ export const LIVE_SCRIPTS = ['text', 'tool', 'parallel', 'length', 'structured']
 /**
  * Checks whose expectation depends on a fix that is not on this branch yet. They still run and their outcome is
  * recorded in a `matrix-pending` event, but they are not checks; every other check of the same case is. Remove an
- * entry once its fix has merged: the `matrixPendingPassing` metric names the cases whose held checks already pass.
+ * entry once its fix has merged: on the mock, a case whose held checks all pass fails until its entry is removed
+ * (`holdPending`), and the `matrixPendingPassing` metric names those cases, live too.
  * Each entry: case id (`<client>-<stream|json>-<script>`) -> { checks: [check labels], waitsFor }.
  */
 export const PENDING = {
@@ -85,14 +86,17 @@ export const PENDING = {
 
 /**
  * Splits one case's checks by `PENDING`: `checks` are the ones that count, and `pending` records the held ones
- * (null when the case holds none).
+ * (null when the case holds none). On the mock, an entry whose held checks all pass has had its fix merged and now
+ * hides the next regression, so `checks` gains a failing one that says to remove it.
  */
 export function holdPending(id, results, { live = false } = {}) {
   const waiting = PENDING[id];
   const held = waiting ? results.filter(([label]) => waiting.checks.includes(label)) : [];
   const checks = results.filter((result) => !held.includes(result));
   if (held.length === 0) return { checks, pending: null };
-  return { checks, pending: { id, waitsFor: waiting.waitsFor, passes: held.every(([, ok]) => ok), checks: held.map(([label, ok]) => ({ label, ok })) } };
+  const passes = held.every(([, ok]) => ok);
+  if (passes && !live) checks.push(['held checks pass, remove it from PENDING', false]);
+  return { checks, pending: { id, waitsFor: waiting.waitsFor, passes, checks: held.map(([label, ok]) => ({ label, ok })) } };
 }
 
 function bothModes(client, script, entry) {
@@ -449,7 +453,8 @@ export async function run(tb) {
     async () => {
       await tb.event('matrix-pending', { cases: pending });
       tb.metric('matrixPending', pending.length);
-      // A pending case whose held checks pass is ready to become a check: remove it from PENDING.
+      // A pending case whose held checks pass is ready to become a check: remove it from PENDING (on the mock, its
+      // case fails until then).
       tb.metric('matrixPendingPassing', pending.filter((entry) => entry.passes).map((entry) => entry.id));
     },
     // The money is judged whatever the clients read: settlement equals what the buyer signed.
