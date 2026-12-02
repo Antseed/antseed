@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- CLI routing policy (gateway allow lists, the buyer's allow check, per-model routes): a model id is split into `peer@service` only when the part before `@` is a valid peer id, as request routing and the gateway's records already do. A service id that itself contains `@`, such as a Runware AIR (`runware:100@1`), is now matched whole, so an allow list or route for one AIR no longer also matches a different AIR with the same version (#1911).
+- CLI routing policy (gateway allow lists, the buyer's allow check, per-model routes): a model id is split into `peer@service` with the buyer proxy's own pin parser, so only a valid peer id before `@` makes a pin, as request routing already does. A service id that itself contains `@`, such as a Runware AIR (`runware:100@1`), is now matched whole, ignoring case, so an allow list or route for one AIR no longer also matches a different AIR, whether it has the same version or the same digits split differently around `@` (#1911).
 
 ## 2026-12-02 — CLI 0.1.271, Desktop 0.2.104
 

@@ -206,12 +206,14 @@ test('allowedModels is enforced by the gateway, including pinned peer@model', as
     assert.equal((await ctx.send(secret, '/v1/chat/completions', { model: 'good-model' })).status, 200)
     const peer = 'beef'.repeat(10)
     assert.equal((await ctx.send(secret, '/v1/chat/completions', { model: `${peer}@good-model` })).status, 200)
+    assert.equal((await ctx.send(secret, '/v1/chat/completions', { model: `0X${peer.toUpperCase()}@good-model` })).status, 200, 'upper-case 0X pin, as the buyer accepts it')
+    assert.equal((await ctx.send(secret, '/v1/chat/completions', { model: `${peer} @good-model` })).status, 200, 'space before @, as the buyer accepts it')
     const pinned = await ctx.send(secret, '/v1/chat/completions', { model: `${peer}@other-model` })
     assert.equal(pinned.status, 403)
     assert.equal(pinned.body.error.code, 'model_not_allowed')
     assert.equal((await ctx.send(secret, '/v1/messages', { model: 'other-model' })).status, 403)
     assert.equal((await ctx.send(secret, '/v1/responses', {})).status, 403, 'no model under an allow list')
-    assert.equal(ctx.buyer.captured.length, 2)
+    assert.equal(ctx.buyer.captured.length, 4)
   } finally {
     await ctx.close()
   }

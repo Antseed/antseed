@@ -27,6 +27,13 @@ export function normalizePeerId(value: string): string | null {
   return /^[0-9a-f]{40}$/.test(withoutPrefix) ? withoutPrefix : null
 }
 
+/**
+ * Splits a `<peerId>@<service>` pin. The part before the first `@` must be a
+ * peer id (40 hex characters, optional `0x`, case and surrounding spaces
+ * ignored); otherwise the value pins no seller and this returns null, so a
+ * service id that itself contains `@`, such as a Runware AIR (`runware:100@1`),
+ * is not a pin. Routing policy splits model ids with this same parser.
+ */
 export function parsePeerPinnedService(value: string): { peerId: string; service: string } | null {
   const separatorIndex = value.indexOf('@')
   if (separatorIndex <= 0 || separatorIndex === value.length - 1) {

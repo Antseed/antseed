@@ -13,7 +13,8 @@
  * configuration either.
  */
 
-import { canonicalModelKey, parsePinnedModel } from '@antseed/node/model-identity'
+import { canonicalModelKey } from '@antseed/node/model-identity'
+import { parsePeerPinnedService } from '../proxy/request-utils.js'
 
 export const ROUTING_POLICY_HEADER = 'x-antseed-routing-policy'
 /** Shared secret proving the routing policy came from the local gateway. */
@@ -97,23 +98,30 @@ export interface ModelRoute {
 }
 
 /**
- * The service part of a model id: `peer@model` → `model`. Only a valid peer id
- * makes a pin, as `parsePinnedModel` decides everywhere else, so a service id
- * that itself contains `@` (such as a Runware AIR, `runware:100@1`) stays whole.
+ * The service part of a model id: `peer@model` → `model`. It splits with the
+ * buyer proxy's own parser (`parsePeerPinnedService`), so policy matching
+ * agrees with how the request is routed: only a valid peer id before `@` makes
+ * a pin, ignoring case, surrounding spaces and an optional `0x`. A service id
+ * that itself contains `@`, such as a Runware AIR (`runware:100@1`), stays whole.
  */
 export function modelServiceId(model: string): string {
   const trimmed = model.trim()
-  return parsePinnedModel(trimmed)?.modelId ?? trimmed
+  return parsePeerPinnedService(trimmed)?.service ?? trimmed
 }
 
 /**
  * The key every policy model comparison uses (gateway `allowedModels`, the
  * buyer's allow check, per-model routes), the same canonical key the buyer
  * routes by: a pinned `peer@model` counts as its service, case and cosmetic
- * variants (`GPT-5.6`, `gpt-56`, vendor paths, release dates) collapse.
+ * variants (`GPT-5.6`, `gpt-56`, vendor paths, release dates) collapse. A
+ * service id with `@` inside it, such as a Runware AIR
+ * (`creator:family@version`), is compared whole, ignoring case: the canonical
+ * key drops the `:` and `@` between its fields, so `runware:10@11` and
+ * `runware:101@1` would collapse into one key.
  */
 export function policyModelKey(model: string): string {
   const service = modelServiceId(model)
+  if (service.indexOf('@') > 0) return service.toLowerCase()
   return canonicalModelKey(service) || service.toLowerCase()
 }
 

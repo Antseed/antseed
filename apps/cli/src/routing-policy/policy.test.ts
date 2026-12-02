@@ -7,6 +7,7 @@ import {
   findModelRoute,
   isRoutingPolicy,
   meaningfulPolicy,
+  modelServiceId,
   narrowPolicy,
   narrowedFields,
   normalizePolicy,
@@ -76,9 +77,16 @@ test('one model matcher: case, cosmetic variants and peer@model pins', () => {
   assert.equal(sameRoutingModel('GPT-5.6-sol', 'gpt-56-sol'), true)
   assert.equal(sameRoutingModel(`${PEER_A}@gpt-5.6-sol`, 'GPT-5.6-SOL'), true)
   assert.equal(sameRoutingModel('gpt-5.6-sol', 'gpt-5.6-sol-pro'), false)
+  assert.equal(modelServiceId(`${PEER_A}@deepseek-v4-flash`), 'deepseek-v4-flash')
+  assert.equal(modelServiceId('abc123@deepseek-v4-flash'), 'abc123@deepseek-v4-flash', 'only a peer id is a pin prefix')
+  assert.equal(modelServiceId('@preset/x'), '@preset/x')
   const policy = { allowedModels: ['DeepSeek-V4-Flash'] }
   assert.equal(policyAllowsModel(policy, 'deepseek-v4-flash'), true)
+  assert.equal(policyAllowsModel(policy, 'DEEPSEEK-V4-FLASH'), true)
   assert.equal(policyAllowsModel(policy, `${PEER_A}@deepseek-v4-flash`), true)
+  assert.equal(policyAllowsModel(policy, `0X${PEER_A.toUpperCase()}@deepseek-v4-flash`), true, 'a pin the buyer accepts: upper-case 0X and hex')
+  assert.equal(policyAllowsModel(policy, `${PEER_A} @deepseek-v4-flash`), true, 'a pin the buyer accepts: space before @')
+  assert.equal(policyAllowsModel(policy, `${PEER_A}@other-model`), false)
   assert.equal(policyAllowsModel(policy, 'other'), false)
   assert.equal(policyAllowsModel(policy, null), false)
   assert.equal(policyAllowsModel({}, null), true)
@@ -192,5 +200,9 @@ test('service ids containing @ are matched whole unless the prefix is a peer id 
   assert.equal(policyAllowsModel(policy, 'runware:100@1'), true)
   assert.equal(policyAllowsModel(policy, `${PEER_A}@runware:100@1`), true, 'a pinned AIR is judged by the whole AIR')
   assert.equal(sameRoutingModel('runware:100@1', 'civitai:4201@1'), false)
+  assert.equal(sameRoutingModel('runware:10@11', 'runware:101@1'), false, 'the @ between family and version is a field boundary')
+  assert.equal(sameRoutingModel('runware:100@12', 'runware:1001@2'), false)
+  assert.equal(sameRoutingModel('RUNWARE:100@1', 'runware:100@1'), true)
+  assert.equal(policyAllowsModel({ allowedModels: ['runware:10@11'] }, 'runware:101@1'), false)
   assert.equal(findModelRoute({ modelRoutes: { 'runware:100@1': { peerIds: [PEER_A] } } }, 'civitai:4201@1'), null)
 })
