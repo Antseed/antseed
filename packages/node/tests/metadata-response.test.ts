@@ -6,9 +6,7 @@ import { ConnectionManager } from '../src/p2p/connection-manager.js';
 function request(manager: ConnectionManager, remoteAddress: string): string {
   let response = '';
   const socket = { remoteAddress, end: (data: string) => { response = data; } } as unknown as Socket;
-  (manager as unknown as {
-    _sendHttpMetadataResponse(socket: Socket, requestLine: string, refused: boolean, requestedVersion: number | undefined): void;
-  })._sendHttpMetadataResponse(socket, 'GET /metadata HTTP/1.1', false, undefined);
+  manager['_sendHttpMetadataResponse'](socket, 'GET /metadata HTTP/1.1', false, undefined);
   return response;
 }
 
@@ -47,6 +45,14 @@ describe('ConnectionManager metadata responses', () => {
     const response = request(manager, '127.0.0.1');
     expect(JSON.parse(body(response))).toEqual({ peerId: 'p', timestamp: 2, signature: 'new' });
     expect(response).toContain(`Content-Length: ${Buffer.byteLength(body(response))}\r\n`);
+  });
+
+  it('does not count a 503 before metadata is ready against the limit', () => {
+    const manager = new ConnectionManager(undefined, { metadataRequestsPerIpPerMinute: 1 });
+    expect(status(request(manager, '203.0.113.5'))).toBe('503 Service Unavailable');
+    manager.setMetadataProvider(() => ({ peerId: 'p', signature: 's' }));
+    expect(status(request(manager, '203.0.113.5'))).toBe('200 OK');
+    expect(status(request(manager, '203.0.113.5'))).toBe('429 Too Many Requests');
   });
 
   it('answers 503 while there is no metadata', () => {

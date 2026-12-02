@@ -29,8 +29,9 @@ export class RequestRateLimiter {
       this._windowStart = now - (now % WINDOW_MS);
       this._counts = new Map();
     }
-    const count = (this._counts.get(key) ?? 0) + 1;
-    if (count === 1 && this._counts.size >= MAX_TRACKED_KEYS) return null;
+    const previousCount = this._counts.get(key);
+    if (previousCount === undefined && this._counts.size >= MAX_TRACKED_KEYS) return null;
+    const count = (previousCount ?? 0) + 1;
     this._counts.set(key, count);
     if (count <= this._perMinute) return null;
     return Math.max(1, Math.ceil((this._windowStart + WINDOW_MS - now) / 1000));

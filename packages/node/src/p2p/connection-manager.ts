@@ -1221,46 +1221,29 @@ export class ConnectionManager extends EventEmitter {
     requestedVersion: number | undefined,
   ): void {
     const url = requestLine.split(" ")[1] ?? "";
-    const ip = socket.remoteAddress ?? "unknown";
-    let statusLine: string;
-    let body: string;
-    let byteLength: number | undefined;
-    let extraHeaders = "";
-    const retryAfter = !refused && url === "/metadata" && !isLoopbackAddress(ip)
-      ? this._metadataRateLimiter.hit(ip)
-      : null;
+    if (refused) return writeJsonResponse(socket, "403 Forbidden", JSON.stringify({ error: INBOUND_REFUSED_MESSAGE }));
+    if (url !== "/metadata") return writeJsonResponse(socket, "404 Not Found", JSON.stringify({ error: "not found" }));
 
-    if (refused) {
-      statusLine = "403 Forbidden";
-      body = JSON.stringify({ error: INBOUND_REFUSED_MESSAGE });
-    } else if (url !== "/metadata") {
-      statusLine = "404 Not Found";
-      body = JSON.stringify({ error: "not found" });
-    } else if (retryAfter !== null) {
-      statusLine = "429 Too Many Requests";
-      body = JSON.stringify({ error: "too many requests" });
-      extraHeaders = `Retry-After: ${retryAfter}\r\n`;
-    } else {
-      const metadata = this._metadataProvider?.(requestedVersion);
-      if (!metadata) {
-        statusLine = "503 Service Unavailable";
-        body = JSON.stringify({ error: "metadata not available" });
-      } else {
-        statusLine = "200 OK";
-        ({ body, byteLength } = this._getMetadataBody(metadata));
-      }
+    // A 503 before the first signed document is ready does not count against the quota.
+    const metadata = this._metadataProvider?.(requestedVersion);
+    if (!metadata) {
+      return writeJsonResponse(socket, "503 Service Unavailable", JSON.stringify({ error: "metadata not available" }));
     }
 
-    socket.end(
-      `HTTP/1.1 ${statusLine}\r\n` +
-      `Content-Type: application/json\r\n` +
-      `Content-Length: ${byteLength ?? Buffer.byteLength(body)}\r\n` +
-      `Date: ${new Date().toUTCString()}\r\n` +
-      extraHeaders +
-      `Connection: close\r\n` +
-      `\r\n` +
-      body,
-    );
+    const ip = socket.remoteAddress ?? "unknown";
+    const retryAfter = isLoopbackAddress(ip) ? null : this._metadataRateLimiter.hit(ip);
+    if (retryAfter !== null) {
+      return writeJsonResponse(
+        socket,
+        "429 Too Many Requests",
+        JSON.stringify({ error: "too many requests" }),
+        undefined,
+        `Retry-After: ${retryAfter}\r\n`,
+      );
+    }
+
+    const { body, byteLength } = this._getMetadataBody(metadata);
+    writeJsonResponse(socket, "200 OK", body, byteLength);
   }
 
   /** Serialized metadata, cached per signed document object; unsigned documents are never cached. */
@@ -1633,4 +1616,24 @@ export class ConnectionManager extends EventEmitter {
 
 function isLoopbackAddress(ip: string): boolean {
   return ip === "::1" || ip.startsWith("127.") || ip.startsWith("::ffff:127.");
+}
+
+/** Writes a complete JSON response to a raw HTTP socket and closes it. */
+function writeJsonResponse(
+  socket: Socket,
+  statusLine: string,
+  body: string,
+  byteLength = Buffer.byteLength(body),
+  extraHeaders = "",
+): void {
+  socket.end(
+    `HTTP/1.1 ${statusLine}\r\n` +
+    `Content-Type: application/json\r\n` +
+    `Content-Length: ${byteLength}\r\n` +
+    `Date: ${new Date().toUTCString()}\r\n` +
+    extraHeaders +
+    `Connection: close\r\n` +
+    `\r\n` +
+    body,
+  );
 }
