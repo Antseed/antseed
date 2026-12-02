@@ -77,6 +77,9 @@ export const PENDING = {
     checks: ['the upstream was asked for the same JSON schema'],
     waitsFor: 'structured output translated: Responses text.format to Chat Completions response_format',
   }),
+  // An unstreamed tool call cut at its limit reaches a Messages client with its partial arguments under a `raw` key.
+  'messages-json-length-tool': { checks: ['an input with only keys its seller sent'], waitsFor: 'a cut tool call\'s input is never given a key its seller did not send' },
+  'messages-json-capped-tool': { checks: ['an input with only keys its seller sent'], waitsFor: 'a cut tool call\'s input is never given a key its seller did not send' },
 };
 
 function bothModes(client, script, entry) {
@@ -288,6 +291,13 @@ export function expectations({ client, script, stream, seen, live = false, upstr
     if (script === 'length' || script === 'filter') exact('the text that came before the cut', seen.text === SCRIPTED.partialText);
     if (script === 'tool') { expect('a tool_use block for the offered tool, with a city', weatherCalls(1)); exact('one tool_use block with its input', wholeCalls([paris])); }
     if (script === 'parallel') { expect('two or more tool_use blocks, each with its own id and a city', weatherCalls(2)); exact('two tool_use blocks, each with its own id and input', wholeCalls([paris, rome])); }
+    if (script === 'length-tool' || script === 'capped-tool') {
+      // A reply cut inside a tool call keeps its incomplete tool_use block
+      // (platform.claude.com/docs/en/build-with-claude/handling-stop-reasons, "Incomplete tool use blocks"). Its
+      // input may be partial, but never holds a key the seller did not send.
+      expect('one tool_use block for the offered tool, under an id', calls.length === 1 && calls[0].name === SCRIPTED.toolName && isId(calls[0].id));
+      exact('an input with only keys its seller sent', calls.length === 1 && isObject(calls[0].input) && Object.keys(calls[0].input).every((key) => Object.hasOwn(WEATHER.schema.properties, key)));
+    }
     if (script === 'structured') { expect('the text is a JSON object of the schema', structuredOk); exact('the seller\'s JSON', seen.text === SCRIPTED.structured); }
     if (script === 'cached') expect('input_tokens without the cached ones, cache_read_input_tokens with them', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens - SCRIPTED.cachedTokens && seen.usage?.cache_read_input_tokens === SCRIPTED.cachedTokens && seen.usage?.output_tokens === MOCK_USAGE.completion_tokens);
     exact('the usage', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens - (script === 'cached' ? SCRIPTED.cachedTokens : 0) && seen.usage?.output_tokens === outputTokens);

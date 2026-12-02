@@ -89,6 +89,20 @@ describe('translation matrix', () => {
     assert.deepEqual(failed(expectations({ client: 'responses', script: 'fail', stream: true, seen: failedResponse({ code: 'server_error', message: '' }) })), ['ends as response.failed with an error the Responses API defines, never completed']);
   });
 
+  it('holds a Messages tool call cut at its limit to the block and the keys its seller sent', () => {
+    const cutCall = { id: 'toolu_1', name: 'get_weather', input: {} };
+    const cut = { stopReason: 'max_tokens', text: '', blockTypes: ['tool_use'], calls: [cutCall], usage: { input_tokens: 10, output_tokens: 8 } };
+    const check = (calls) => failed(expectations({ client: 'messages', script: 'length-tool', stream: true, seen: { ...cut, calls } }));
+    assert.deepEqual(check([cutCall]), []);
+    assert.deepEqual(check([{ ...cutCall, input: { city: 'Par' } }]), []);
+    // The cut block is kept, as the Messages API keeps it.
+    assert.deepEqual(check([]), ['one tool_use block for the offered tool, under an id', 'an input with only keys its seller sent']);
+    assert.deepEqual(check([{ ...cutCall, id: '' }]), ['one tool_use block for the offered tool, under an id']);
+    // A key the seller never sent is invented.
+    assert.deepEqual(check([{ ...cutCall, input: { raw: '{"city":"Par' } }]), ['an input with only keys its seller sent']);
+    assert.deepEqual(check([{ ...cutCall, input: '{"city":"Par' }]), ['an input with only keys its seller sent']);
+  });
+
   it('holds a Responses answer\'s items to their name, id and status', () => {
     const usage = { input_tokens: 10, output_tokens: 8 };
     const cutCall = { id: 'call_scripted_0', name: 'get_weather', status: 'incomplete', arguments: '{"city":"Par', input: undefined };
