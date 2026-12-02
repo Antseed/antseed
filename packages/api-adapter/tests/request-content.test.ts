@@ -12,6 +12,17 @@ const PATHS: Record<string, string> = {
   [MESSAGES]: '/v1/messages',
 };
 
+/** Whether a client request in `from` is refused for a seller that speaks `to`. */
+function refused(from: ServiceApiProtocol, to: ServiceApiProtocol, body: Record<string, unknown>): boolean {
+  return transformRequest({
+    requestId: 'req-request-content',
+    method: 'POST',
+    path: PATHS[from]!,
+    headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'm', max_tokens: 256, ...body })),
+  }, { from, to }) === null;
+}
+
 function translate(
   from: ServiceApiProtocol,
   to: ServiceApiProtocol,
@@ -433,7 +444,7 @@ describe('documents', () => {
     }]);
   });
 
-  it('send a Messages URL PDF to a Responses seller as a file_url, and drop it for a Chat seller', () => {
+  it('send a Messages URL PDF to a Responses seller as a file_url, and refuse it for a Chat seller', () => {
     const document = { type: 'document', source: { type: 'url', url: 'https://example.com/report.pdf' } };
     const request = { messages: [{ role: 'user', content: [document, { type: 'text', text: 'Summarise.' }] }] };
 
@@ -442,7 +453,7 @@ describe('documents', () => {
       role: 'user',
       content: [{ type: 'input_file', file_url: 'https://example.com/report.pdf' }, { type: 'input_text', text: 'Summarise.' }],
     }]);
-    expect(translate(MESSAGES, CHAT, request).messages).toEqual([{ role: 'user', content: 'Summarise.' }]);
+    expect(refused(MESSAGES, CHAT, request)).toBe(true);
   });
 
   it('send an inline Responses or Chat PDF to a Messages seller as a document', () => {
@@ -538,30 +549,24 @@ describe('documents', () => {
     ]);
   });
 
-  it('drop a tool result\'s URL PDF for a Chat seller without adding a user message', () => {
+  it('refuse a tool result\'s URL PDF for a Chat seller, which takes no file by URL', () => {
     const urlPdf = { type: 'document', source: { type: 'url', url: 'https://example.com/report.pdf' } };
-    const body = translate(MESSAGES, CHAT, {
+    expect(refused(MESSAGES, CHAT, {
       messages: [
         { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'fetch', input: {} }] },
         { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: [{ type: 'text', text: 'Fetched.' }, urlPdf] }] },
       ],
-    });
-
-    expect((body.messages as unknown[]).slice(1)).toEqual([
-      { role: 'tool', tool_call_id: 'toolu_1', content: 'Fetched.' },
-    ]);
+    })).toBe(true);
   });
 
-  it('send no user turn for a Messages turn that holds only a URL PDF to a Chat seller', () => {
+  it('refuse a Messages turn that holds only a URL PDF for a Chat seller', () => {
     const urlPdf = { type: 'document', source: { type: 'url', url: 'https://example.com/report.pdf' } };
-    const body = translate(MESSAGES, CHAT, {
+    expect(refused(MESSAGES, CHAT, {
       messages: [
         { role: 'user', content: 'Read the next file.' },
         { role: 'user', content: [urlPdf] },
       ],
-    });
-
-    expect(body.messages).toEqual([{ role: 'user', content: 'Read the next file.' }]);
+    })).toBe(true);
   });
 
 });

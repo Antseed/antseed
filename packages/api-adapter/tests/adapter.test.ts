@@ -567,7 +567,6 @@ describe('transformRequest anthropic to responses', () => {
         max_tokens: 256,
         stream: true,
         system: 'be helpful',
-        stop_sequences: ['END'],
         metadata: { trace: 'abc' },
         user: 'user-123',
         messages: [
@@ -2216,7 +2215,6 @@ describe('transformRequest chat to responses', () => {
         model: 'gpt-4.1',
         messages: [{ role: 'user', content: 'hello' }],
         max_tokens: 64,
-        stop: ['END'],
         metadata: { trace: 'abc' },
         user: 'user-123',
       })),

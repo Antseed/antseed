@@ -374,9 +374,11 @@ describe('instructions sent as Responses input items', () => {
 
   it('add no turn when the ones that end the request carry no text', () => {
     const turns = [userItem('one'), assistantItem('two')];
-    const body = translate(RESPONSES, MESSAGES, { model: 'm', input: [...turns, developerItem(' \n')] });
+    const body = translate(RESPONSES, CHAT, { model: 'm', input: [...turns, developerItem(' \n')] });
 
-    expect(body.messages).toEqual(translate(RESPONSES, MESSAGES, { model: 'm', input: turns }).messages);
+    expect(body.messages).toEqual(translate(RESPONSES, CHAT, { model: 'm', input: turns }).messages);
+    // Toward Messages the request ends with the assistant's turn, which Messages would continue: it is refused.
+    expect(transformRequest(serialize(RESPONSES, { model: 'm', input: [...turns, developerItem(' \n')] }), { from: RESPONSES, to: MESSAGES })).toBeNull();
   });
 
   it('keep the image of one that ends the request, without its blank text', () => {

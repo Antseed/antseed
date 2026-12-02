@@ -327,7 +327,7 @@ describe('Responses reasoning sent back to a chat model', () => {
   });
 
   it('sends no reasoning to an Anthropic seller', () => {
-    const body = toChatMessages([user, REASONING_ITEM, answer], 'anthropic-messages');
+    const body = toChatMessages([user, REASONING_ITEM, answer, user], 'anthropic-messages');
 
     expect(JSON.stringify(body)).not.toContain('Think about the disk.');
   });

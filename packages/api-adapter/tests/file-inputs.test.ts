@@ -41,13 +41,11 @@ describe('a Responses input_file', () => {
     expect(body.messages[0].content[0]).toMatchObject({ type: 'document', source: { type: 'url', url: 'https://example.com/files/report.pdf' } });
   });
 
-  it('by the URL of a PDF reaches a Chat seller, which takes no file by URL, without it', () => {
-    const body = translated(RESPONSES, CHAT, responsesWith({ type: 'input_file', file_url: 'https://example.com/files/report.pdf' }))!;
-    expect(body.messages[0].content).toBe('Read it.');
+  it('by the URL of a PDF is refused toward a Chat seller, which takes no file by URL', () => {
+    expect(translated(RESPONSES, CHAT, responsesWith({ type: 'input_file', file_url: 'https://example.com/files/report.pdf' }))).toBeNull();
   });
 
-  it('by a URL that names no PDF is not sent as one', () => {
-    const body = translated(RESPONSES, MESSAGES, responsesWith({ type: 'input_file', file_url: 'https://example.com/files/notes.docx' }))!;
-    expect(body.messages[0].content).toEqual([{ type: 'text', text: 'Read it.' }]);
+  it('by a URL that names no PDF is refused, never sent without the file', () => {
+    expect(translated(RESPONSES, MESSAGES, responsesWith({ type: 'input_file', file_url: 'https://example.com/files/notes.docx' }))).toBeNull();
   });
 });

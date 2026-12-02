@@ -18,7 +18,7 @@ import {
   openAIResponsesMessageId,
   parseJsonObject,
 } from './utils.js';
-import { untranslatableRequest } from './untranslatable.js';
+import { acceptsEventStream, untranslatableRequest } from './untranslatable.js';
 
 export interface ServiceApiRequestTransformResult {
   request: SerializedHttpRequest;
@@ -105,7 +105,8 @@ export function transformRequest(
   if (!body) return null;
 
   const normalized = normalize(body);
-  const streamRequested = options.streamRequested ?? normalized.stream;
+  // As untranslatableRequest decides it: a client streams by its body or by asking for server-sent events.
+  const streamRequested = options.streamRequested ?? (normalized.stream || acceptsEventStream(request.headers));
   if (options.from === options.to) {
     const repairedBody = options.from === 'openai-responses'
       ? repairLegacyResponsesItemIds(body)

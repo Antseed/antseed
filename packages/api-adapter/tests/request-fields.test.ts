@@ -11,6 +11,20 @@ const PATHS: Record<string, string> = {
   [RESPONSES]: '/v1/responses',
 };
 
+/** Whether a client request in `from` carrying `fields` is refused for a seller that speaks `to`. */
+function refused(from: ServiceApiProtocol, to: ServiceApiProtocol, fields: Record<string, unknown>): boolean {
+  const prompt = from === RESPONSES
+    ? { input: 'List three colours.' }
+    : { messages: [{ role: 'user', content: 'List three colours.' }] };
+  return transformRequest({
+    requestId: 'req-request-fields',
+    method: 'POST',
+    path: PATHS[from]!,
+    headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'example-model', ...(from === MESSAGES ? { max_tokens: 1024 } : {}), ...prompt, ...fields })),
+  }, { from, to }) === null;
+}
+
 /** The request a seller that speaks `to` receives for a client request in `from` carrying `fields`. */
 function translated(
   from: ServiceApiProtocol,
@@ -44,10 +58,10 @@ const SCHEMA = {
 };
 
 describe('stop sequences toward a Responses seller', () => {
-  it('sends no stop field, which Responses does not have, from a Chat Completions or Messages client', () => {
-    expect(translated(CHAT, RESPONSES, { stop: ['END'] })).not.toHaveProperty('stop');
-    expect(translated(CHAT, RESPONSES, { stop: 'END' })).not.toHaveProperty('stop');
-    expect(translated(MESSAGES, RESPONSES, { stop_sequences: ['END'] })).not.toHaveProperty('stop');
+  it('refuses stop sequences, which Responses does not have, from a Chat Completions or Messages client', () => {
+    expect(refused(CHAT, RESPONSES, { stop: ['END'] })).toBe(true);
+    expect(refused(CHAT, RESPONSES, { stop: 'END' })).toBe(true);
+    expect(refused(MESSAGES, RESPONSES, { stop_sequences: ['END'] })).toBe(true);
   });
 
   it('still carries them to the protocols that have them', () => {
@@ -62,8 +76,9 @@ describe('store toward a Responses seller', () => {
     expect(translated(MESSAGES, RESPONSES, {}).store).toBe(false);
   });
 
-  it('sends store false even when a Chat Completions client asked to store its completion', () => {
-    expect(translated(CHAT, RESPONSES, { store: true }).store).toBe(false);
+  it('refuses a Chat Completions client that asked to store its completion, which a translated request never is', () => {
+    expect(refused(CHAT, RESPONSES, { store: true })).toBe(true);
+    expect(translated(CHAT, RESPONSES, { store: false }).store).toBe(false);
   });
 
   it('adds no store field toward the other protocols', () => {
@@ -136,11 +151,10 @@ describe('structured output between the three protocols', () => {
     expect(translated(RESPONSES, CHAT, { text: { format: { type: 'json_object' } } }).response_format).toEqual({ type: 'json_object' });
   });
 
-  it('drops JSON mode toward Messages, which has no schema-less JSON output', () => {
-    expect(translated(CHAT, MESSAGES, { response_format: { type: 'json_object' } })).not.toHaveProperty('output_config');
-    expect(translated(RESPONSES, MESSAGES, { text: { format: { type: 'json_object' } } })).not.toHaveProperty('output_config');
-    expect(translated(CHAT, MESSAGES, { response_format: { type: 'json_object' }, reasoning_effort: 'high' }).output_config)
-      .toEqual({ effort: 'high' });
+  it('refuses JSON mode toward Messages, which has no schema-less JSON output', () => {
+    expect(refused(CHAT, MESSAGES, { response_format: { type: 'json_object' } })).toBe(true);
+    expect(refused(RESPONSES, MESSAGES, { text: { format: { type: 'json_object' } } })).toBe(true);
+    expect(refused(CHAT, MESSAGES, { response_format: { type: 'json_object' }, reasoning_effort: 'high' })).toBe(true);
   });
 
   it('sends no format for plain text or for a json_schema without a schema object', () => {
@@ -166,22 +180,26 @@ describe('structured output toward a Messages seller, only as Anthropic accepts 
     type: 'object', properties, required: Object.keys(properties), additionalProperties: false, ...more,
   });
 
-  it('drops a schema with constraints Anthropic refuses, which OpenAI strict mode accepts, and keeps the effort', () => {
+  /** Whether a Chat Completions and a Responses client that ask for `schema` are each refused toward Messages. */
+  const refusedToMessages = (schema: Record<string, unknown>, strict = true, extra: Record<string, unknown> = {}): boolean[] => [
+    refused(CHAT, MESSAGES, { response_format: { type: 'json_schema', json_schema: { name: 'answer', schema, strict } }, ...extra }),
+    refused(RESPONSES, MESSAGES, { text: { format: { type: 'json_schema', name: 'answer', schema, strict } }, ...extra }),
+  ];
+
+  it('refuses a schema with constraints Anthropic refuses, which OpenAI strict mode accepts', () => {
     const constrained = object({
       score: { type: 'number', minimum: 0, maximum: 10 },
       tags: { type: 'array', items: { type: 'string' }, maxItems: 3 },
     });
-    for (const body of toMessages(constrained, true, { reasoning_effort: 'high', reasoning: { effort: 'high' } })) {
-      expect(body.output_config).toEqual({ effort: 'high' });
-    }
+    expect(refusedToMessages(constrained, true, { reasoning_effort: 'high', reasoning: { effort: 'high' } })).toEqual([true, true]);
   });
 
-  it('drops a non-strict schema whose objects do not set additionalProperties to false', () => {
+  it('refuses a non-strict schema whose objects do not set additionalProperties to false', () => {
     const open = { type: 'object', properties: { colours: { type: 'array', items: { type: 'string' } } } };
-    for (const body of toMessages(open, false)) expect(body).not.toHaveProperty('output_config');
+    expect(refusedToMessages(open, false)).toEqual([true, true]);
   });
 
-  it('drops any schema that uses a keyword outside Anthropic\'s supported subset', () => {
+  it('refuses any schema that uses a keyword outside Anthropic\'s supported subset', () => {
     const word = { type: 'string' };
     for (const [what, schema] of [
       ['minLength', object({ word: { type: 'string', minLength: 1 } })],
@@ -201,17 +219,15 @@ describe('structured output toward a Messages seller, only as Anthropic accepts 
       ['a reference to a missing definition', object({ node: { $ref: '#/$defs/missing' } })],
       ['a pattern', object({ code: { type: 'string', pattern: '^[A-Z]{3}$' } })],
     ] as const) {
-      for (const body of toMessages(schema as Record<string, unknown>)) expect(body, what).not.toHaveProperty('output_config');
+      expect(refusedToMessages(schema as Record<string, unknown>), what).toEqual([true, true]);
     }
   });
 
-  it('drops the format when the conversation ends in an assistant turn, which Anthropic takes as a prefill', () => {
+  it('refuses a format beside a final assistant turn, which Anthropic takes as a prefill', () => {
     const messages = [{ role: 'user', content: 'List three colours.' }, { role: 'assistant', content: '{"colours": [' }];
-    const body = translated(CHAT, MESSAGES, { messages, response_format: { type: 'json_schema', json_schema: { name: 'answer', schema: SCHEMA, strict: true } } });
-    expect(body).not.toHaveProperty('output_config');
+    expect(refused(CHAT, MESSAGES, { messages, response_format: { type: 'json_schema', json_schema: { name: 'answer', schema: SCHEMA, strict: true } } })).toBe(true);
     const input = [{ role: 'user', content: 'List three colours.' }, { role: 'assistant', content: '{"colours": [' }];
-    expect(translated(RESPONSES, MESSAGES, { input, text: { format: { type: 'json_schema', name: 'answer', schema: SCHEMA } } }))
-      .not.toHaveProperty('output_config');
+    expect(refused(RESPONSES, MESSAGES, { input, text: { format: { type: 'json_schema', name: 'answer', schema: SCHEMA } } })).toBe(true);
   });
 
   it('keeps a schema that stays inside the supported subset', () => {
@@ -249,11 +265,9 @@ describe('Anthropic typed tools toward an OpenAI seller', () => {
     expect((body.tools as Array<{ name: string }>).map((tool) => tool.name)).toEqual(['lookup', 'define']);
   });
 
-  it('drops a tool_choice that names a dropped tool', () => {
+  it('refuses a tool_choice that forces a dropped tool', () => {
     for (const to of [CHAT, RESPONSES] as const) {
-      const body = translated(MESSAGES, to, { tools: [...serverTools, custom], tool_choice: { type: 'tool', name: 'web_search' } });
-      expect(body.tools).toHaveLength(1);
-      expect(body).not.toHaveProperty('tool_choice');
+      expect(refused(MESSAGES, to, { tools: [...serverTools, custom], tool_choice: { type: 'tool', name: 'web_search' } })).toBe(true);
     }
   });
 
@@ -262,11 +276,12 @@ describe('Anthropic typed tools toward an OpenAI seller', () => {
       .toEqual({ type: 'function', function: { name: 'lookup' } });
   });
 
-  it('sends no tools and no tool_choice when every tool was typed', () => {
+  it('sends no tools and no tool_choice when every tool was typed, and refuses a forced call to one of them', () => {
     for (const to of [CHAT, RESPONSES] as const) {
-      const body = translated(MESSAGES, to, { tools: serverTools, tool_choice: { type: 'any' } });
+      const body = translated(MESSAGES, to, { tools: serverTools, tool_choice: { type: 'auto' } });
       expect(body).not.toHaveProperty('tools');
       expect(body).not.toHaveProperty('tool_choice');
+      expect(refused(MESSAGES, to, { tools: serverTools, tool_choice: { type: 'any' } })).toBe(true);
     }
   });
 });
