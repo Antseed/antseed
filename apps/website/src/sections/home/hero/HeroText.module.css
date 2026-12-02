@@ -40,6 +40,6 @@
   /* under the install block (its tabs and phone face): the gap the mascot keeps clear of it, then the mascot's height (both set on the
      card, HeroCard.tsx) */
   .content { padding-top: 56px; padding-bottom: calc(var(--hero-phone-mascot-clear) + var(--hero-phone-mascot-height)); }
-  .pill { top: -10px; }
+  .pill { top: -10px; height: auto; min-height: 24px; padding: 4px 12px; border-radius: 12px; text-align: center; }
   .title { height: auto; padding: 12px 0; font-size: 46px; line-height: 50px; white-space: normal; }
 }
