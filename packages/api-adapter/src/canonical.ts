@@ -110,7 +110,34 @@ export function anthropicReasoningEffortFields(effort: string): Record<string, u
 
 export type CanonicalContentPart =
   | { type: 'text'; text: string }
-  | { type: 'image'; url?: string; mediaType?: string; data?: string };
+  | {
+    type: 'image';
+    url?: string;
+    mediaType?: string;
+    data?: string;
+    /** The OpenAI protocols' `detail` (`auto`, `low`, `high` or `original`), kept only when it is one of them; Messages has none. */
+    detail?: string;
+  }
+  | CanonicalPdfFile;
+
+/**
+ * A PDF sent inline (base64 `data`) or, from a Messages client, by `url`: the one file every protocol can
+ * carry (Chat Completions takes PDFs only, and no `file_url`). A file sent by id is dropped, since only the
+ * provider that stored it can resolve it, as is any file a target cannot carry.
+ */
+export interface CanonicalPdfFile {
+  type: 'file';
+  mediaType: 'application/pdf';
+  data?: string;
+  url?: string;
+  /** The client's name for it: a Messages document's `title`, an OpenAI file's `filename`. */
+  filename?: string;
+}
+
+const PDF_MEDIA_TYPE = 'application/pdf';
+/** The OpenAI protocols name an inline file; one from a Messages document without a title goes by this. */
+const DEFAULT_PDF_FILENAME = 'document.pdf';
+const MAX_ANTHROPIC_DOCUMENT_TITLE = 500;
 
 export type CanonicalResponseMessagePhase = 'commentary' | 'final_answer';
 
@@ -124,7 +151,13 @@ export type CanonicalInputItem =
     reasoning?: string;
   }
   | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string; reasoning?: string }
-  | { type: 'function_call_output'; callId: string; output: string };
+  | { type: 'function_call_output'; callId: string; output: CanonicalToolOutput };
+
+/**
+ * A tool result: its text, or its parts when it carries more than text (an image or a file). Messages and Responses
+ * hold the parts in the result; Chat Completions holds only text there (see renderCanonicalRequestToOpenAIChatBody).
+ */
+export type CanonicalToolOutput = string | CanonicalContentPart[];
 
 /**
  * Where a prompt prefix ends and may be cached by the seller's upstream.
@@ -222,7 +255,19 @@ export function renderCanonicalRequestToOpenAIChatBody(
     messages.push({ role: 'system', content: request.instructions });
   }
 
+  // A Chat tool message holds only text. The images and files of a run of tool results follow it in one user
+  // message, since no other message may come between an assistant's tool calls and their results.
+  let toolResultParts: CanonicalContentPart[] = [];
+  // Parts Chat can't take (a file by URL) are dropped, and a user message left with nothing is not sent.
+  const flushToolResultParts = (): void => {
+    if (toolResultParts.length === 0) return;
+    const content = renderCanonicalContentToOpenAIChat(toolResultParts);
+    if (Array.isArray(content) && content.length > 0) messages.push({ role: 'user', content });
+    toolResultParts = [];
+  };
+
   for (const item of request.input) {
+    if (item.type !== 'function_call_output') flushToolResultParts();
     if (item.type === 'message') {
       if (options.groupAssistantToolCallsWithPreviousMessage && item.role === 'assistant') {
         const previous = messages[messages.length - 1];
@@ -234,9 +279,12 @@ export function renderCanonicalRequestToOpenAIChatBody(
           continue;
         }
       }
+      const content = renderCanonicalContentToOpenAIChat(item.content);
+      // A user turn whose every part Chat can't take is not sent; one the client sent empty still is.
+      if (item.role === 'user' && content === '' && item.content.some((part) => part.type !== 'text')) continue;
       messages.push({
         role: item.role,
-        content: renderCanonicalContentToOpenAIChat(item.content),
+        content,
         ...(item.role === 'assistant' && reasoningOf(item) ? { reasoning_content: item.reasoning } : {}),
       });
       continue;
@@ -265,8 +313,10 @@ export function renderCanonicalRequestToOpenAIChatBody(
       });
       continue;
     }
-    messages.push({ role: 'tool', tool_call_id: item.callId, content: item.output });
+    messages.push({ role: 'tool', tool_call_id: item.callId, content: toolOutputText(item.output) });
+    if (typeof item.output !== 'string') toolResultParts.push(...item.output.filter((part) => part.type !== 'text'));
   }
+  flushToolResultParts();
 
   const body: Record<string, unknown> = {
     ...(request.model ? { model: request.model } : {}),
@@ -301,10 +351,15 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
 
   for (const item of request.input) {
     if (item.type === 'message') {
+      // An assistant turn goes back as an EasyInputMessage with its text as the content: the input content
+      // list holds input parts only, and an output message needs an id and a status the request has none of.
+      // Its text parts are one answer (a Messages reply splits at each citation), so they join with nothing between.
       input.push({
         type: 'message',
         role: item.role,
-        content: renderCanonicalContentToOpenAIResponses(item.content, item.role),
+        content: item.role === 'assistant'
+          ? item.content.map((part) => (part.type === 'text' ? part.text : '')).join('')
+          : renderCanonicalContentToOpenAIResponses(item.content),
         ...(item.role === 'assistant' && item.phase ? { phase: item.phase } : {}),
       });
       continue;
@@ -323,7 +378,7 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
     input.push({
       type: 'function_call_output',
       call_id: responseFunctionCallId(item.callId),
-      output: item.output,
+      output: typeof item.output === 'string' ? item.output : renderCanonicalContentToOpenAIResponses(item.output),
     });
   }
 
@@ -372,7 +427,7 @@ function resolveCacheBreakpoints(request: CanonicalLlmRequest): CanonicalCacheBr
 
   const instructionsLength = request.instructions?.length ?? 0;
   const inputLength = request.input.reduce((total, item) => (
-    total + (item.type === 'message' ? textFromCanonicalContent(item.content).length : item.type === 'function_call_output' ? item.output.length : 0)
+    total + (item.type === 'message' ? textFromCanonicalContent(item.content).length : item.type === 'function_call_output' ? toolOutputText(item.output).length : 0)
   ), 0);
   if (instructionsLength + inputLength < MIN_SYNTHESIZED_CACHE_CHARS) {
     return { instructions: false, tools: false, inputIndices: [] };
@@ -422,7 +477,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
       appendBlock('user', {
         type: 'tool_result',
         tool_use_id: item.callId,
-        content: item.output,
+        content: typeof item.output === 'string' ? item.output : renderCanonicalContentToAnthropic(item.output),
       });
     }
     if (breakpoints.inputIndices.includes(index)) markLastBlock();
@@ -471,11 +526,23 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   };
 
   const breakpoints: CanonicalCacheBreakpoints = { instructions: false, tools: false, inputIndices: [] };
+  // The top-level prompt leads; system messages sent among the turns follow it (see placeInstructionMessages).
+  const system = body.system !== undefined ? toStringContent(body.system) : '';
+  if (system.length > 0) request.instructions = system;
 
+  const instructionMessages: InstructionMessage[] = [];
   const messages = Array.isArray(body.messages) ? body.messages : [];
   for (const rawMessage of messages) {
     if (!rawMessage || typeof rawMessage !== 'object') continue;
     const message = rawMessage as Record<string, unknown>;
+    // The Messages API takes a system message among the turns too (mid-conversation system messages); it is an
+    // instruction, as in the other protocols. Only its text is carried: its tool_addition and tool_removal blocks
+    // would change the request's tools, and are dropped.
+    if (message.role === 'system') {
+      const text = toStringContent(message.content);
+      instructionMessages.push({ itemsBefore: request.input.length, content: text.length > 0 ? [{ type: 'text', text }] : [] });
+      continue;
+    }
     const role = message.role === 'assistant' ? 'assistant' : 'user';
 
     if (Array.isArray(message.content)) {
@@ -491,9 +558,8 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
       request.input.push({ type: 'message', role, content: [{ type: 'text', text }] });
     }
   }
+  placeInstructionMessages(request, instructionMessages);
 
-  const instructions = body.system !== undefined ? toStringContent(body.system) : '';
-  if (instructions.length > 0) request.instructions = instructions;
   breakpoints.instructions = hasAnthropicCacheControl(body.system);
   breakpoints.tools = hasAnthropicCacheControl(body.tools);
   if (breakpoints.instructions || breakpoints.tools || breakpoints.inputIndices.length > 0) {
@@ -635,7 +701,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
         request.input.push({
           type: 'function_call_output',
           callId: typeof msg.call_id === 'string' ? msg.call_id : '',
-          output: typeof msg.output === 'string' ? msg.output : '',
+          output: typeof msg.output === 'string' ? msg.output : toolOutputFromParts(canonicalContentFromOpenAIResponses(msg.output)),
         });
         continue;
       }
@@ -667,9 +733,11 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
 
       const role = msg.role === 'assistant' ? 'assistant' : 'user';
       const content = canonicalContentFromOpenAIResponses(msg.content);
-      // Non-message items (reasoning, web_search_call, ...) carry no renderable
-      // text — dropping them avoids injecting empty user messages mid-history.
-      if (type !== 'message' && textFromCanonicalContent(content).length === 0) continue;
+      // An item with a role and no type is a message (EasyInputMessage's `type` is optional), kept when it
+      // carries something, such as only an image. Other non-message items (reasoning, web_search_call, ...)
+      // carry no renderable text — dropping them avoids injecting empty user messages mid-history.
+      if (type === '' && !content.some(carriesContent)) continue;
+      if (type !== 'message' && type !== '' && textFromCanonicalContent(content).length === 0) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
       const turnReasoning = reasoning.take();
       request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? turnReasoning : {}) });
@@ -1013,12 +1081,14 @@ interface InstructionMessage {
 }
 
 /**
- * Both OpenAI protocols can send instructions as messages, anywhere in the
- * conversation. For every target the hub keeps them in one string, in the order
- * sent, at the head of the request: the only place all three protocols can hold
- * them, since Anthropic's `system` has no position among the turns. An
- * instruction added mid-session changes that head, which costs one
- * prompt-cache miss.
+ * All three protocols can send instructions as messages among the turns: the
+ * OpenAI ones anywhere, Messages only after a user turn (its mid-conversation
+ * system messages). For every target the hub keeps them in one string, in the
+ * order sent, at the head of the request, where every protocol takes them
+ * without placement rules. An instruction added mid-session changes that head,
+ * which costs a prompt-cache miss on everything after it; a Messages target
+ * could keep the cached prefix with the instruction left in place, which is a
+ * known follow-up.
  *
  * Instructions that end the request after an assistant turn, or make up all of
  * it, are what the model has to answer. Moved to the head, they would leave no
@@ -1044,9 +1114,11 @@ function isEmptyMessage(item: CanonicalInputItem | undefined): boolean {
   return item?.type === 'message' && !item.content.some(carriesContent);
 }
 
-/** Blank text and an image without a source carry nothing. */
+/** Blank text, and an image or file without a source, carry nothing. */
 function carriesContent(part: CanonicalContentPart): boolean {
-  return part.type === 'text' ? part.text.trim().length > 0 : imageUrlFromCanonicalPart(part) !== undefined;
+  if (part.type === 'text') return part.text.trim().length > 0;
+  if (part.type === 'file') return part.data !== undefined || part.url !== undefined;
+  return imageUrlFromCanonicalPart(part) !== undefined;
 }
 
 function appendInstructions(request: CanonicalLlmRequest, text: string): void {
@@ -1082,31 +1154,61 @@ function textFromCanonicalContent(content: CanonicalContentPart[]): string {
     .join('\n');
 }
 
+function toolOutputText(output: CanonicalToolOutput): string {
+  return typeof output === 'string' ? output : textFromCanonicalContent(output);
+}
+
+/** A tool result's parts, as its text when that is all they carry. */
+function toolOutputFromParts(parts: CanonicalContentPart[]): CanonicalToolOutput {
+  return parts.every((part) => part.type === 'text') ? textFromCanonicalContent(parts) : parts;
+}
+
+/** A Messages tool_result's content: its text, or its parts when it carries images or files. */
+function anthropicToolOutput(content: unknown): CanonicalToolOutput {
+  return Array.isArray(content) ? toolOutputFromParts(canonicalPartsFromAnthropicBlocks(content)) : toStringContent(content);
+}
+
 function renderCanonicalContentToOpenAIChat(content: CanonicalContentPart[]): string | unknown[] {
-  const hasImage = content.some((part) => part.type === 'image');
-  if (!hasImage) return textFromCanonicalContent(content);
   const rendered: unknown[] = [];
+  let carriesMoreThanText = false;
   for (const part of content) {
     if (part.type === 'text') {
       if (part.text.length > 0) rendered.push({ type: 'text', text: part.text });
       continue;
     }
-    const url = imageUrlFromCanonicalPart(part);
-    if (url) rendered.push({ type: 'image_url', image_url: { url } });
-  }
-  return rendered;
-}
-
-function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[], role: 'user' | 'assistant'): unknown[] {
-  const textType = role === 'assistant' ? 'output_text' : 'input_text';
-  const rendered: unknown[] = [];
-  for (const part of content) {
-    if (part.type === 'text') {
-      if (part.text.length > 0) rendered.push({ type: textType, text: part.text });
+    if (part.type === 'file') {
+      // Chat Completions takes a file inline only, never by URL.
+      if (part.data === undefined) continue;
+      rendered.push({ type: 'file', file: { filename: part.filename ?? DEFAULT_PDF_FILENAME, file_data: pdfDataUrl(part.data) } });
+      carriesMoreThanText = true;
       continue;
     }
     const url = imageUrlFromCanonicalPart(part);
-    if (url) rendered.push({ type: 'input_image', image_url: url });
+    if (!url) continue;
+    rendered.push({ type: 'image_url', image_url: { url, ...(part.detail ? { detail: part.detail } : {}) } });
+    carriesMoreThanText = true;
+  }
+  return carriesMoreThanText ? rendered : textFromCanonicalContent(content);
+}
+
+function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[]): unknown[] {
+  const rendered: unknown[] = [];
+  for (const part of content) {
+    if (part.type === 'text') {
+      if (part.text.length > 0) rendered.push({ type: 'input_text', text: part.text });
+      continue;
+    }
+    if (part.type === 'file') {
+      if (part.data !== undefined) {
+        rendered.push({ type: 'input_file', filename: part.filename ?? DEFAULT_PDF_FILENAME, file_data: pdfDataUrl(part.data) });
+      } else if (part.url !== undefined) {
+        rendered.push({ type: 'input_file', ...(part.filename ? { filename: part.filename } : {}), file_url: part.url });
+      }
+      continue;
+    }
+    const url = imageUrlFromCanonicalPart(part);
+    // `detail` is required on a Responses input_image; `auto` is its default.
+    if (url) rendered.push({ type: 'input_image', image_url: url, detail: part.detail ?? 'auto' });
   }
   return rendered;
 }
@@ -1116,6 +1218,15 @@ function renderCanonicalContentToAnthropic(content: CanonicalContentPart[]): Arr
   for (const part of content) {
     if (part.type === 'text') {
       if (part.text.length > 0) rendered.push({ type: 'text', text: part.text });
+      continue;
+    }
+    if (part.type === 'file') {
+      const source = part.data !== undefined
+        ? { type: 'base64', media_type: PDF_MEDIA_TYPE, data: part.data }
+        : part.url !== undefined ? { type: 'url', url: part.url } : undefined;
+      // A Messages title holds 1 to 500 characters, so a longer filename is left out.
+      const title = part.filename !== undefined && part.filename.length <= MAX_ANTHROPIC_DOCUMENT_TITLE ? part.filename : undefined;
+      if (source) rendered.push({ type: 'document', source, ...(title ? { title } : {}) });
       continue;
     }
     if (part.data && part.mediaType) {
@@ -1141,10 +1252,17 @@ function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] 
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
     if (block.type === 'image_url' && block.image_url && typeof block.image_url === 'object') {
-      const url = (block.image_url as Record<string, unknown>).url;
-      return typeof url === 'string' ? [canonicalImageFromUrl(url)] : [];
+      const { url, detail } = block.image_url as Record<string, unknown>;
+      return typeof url === 'string' ? [canonicalImageFromUrl(url, detail)] : [];
     }
-    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url)];
+    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
+    if (block.type === 'file' && block.file && typeof block.file === 'object') {
+      // Chat Completions takes PDFs only, so its base64 data is a PDF with or without a data URL around it.
+      const { file_data: fileData, filename } = block.file as Record<string, unknown>;
+      if (typeof fileData !== 'string' || fileData.length === 0) return [];
+      const data = /^data:/i.test(fileData) ? pdfDataFromDataUrl(fileData) : fileData;
+      return data !== undefined ? [canonicalPdf({ data }, filename)] : [];
+    }
     return [];
   });
 }
@@ -1156,15 +1274,79 @@ function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPa
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
-    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url)];
+    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
+    if (block.type === 'input_file') {
+      // Only an inline PDF: a file by id or URL, or of another type, has no counterpart in every target.
+      const data = typeof block.file_data === 'string' ? pdfDataFromDataUrl(block.file_data) : undefined;
+      return data !== undefined ? [canonicalPdf({ data }, block.filename)] : [];
+    }
     return [];
   });
 }
 
-function canonicalImageFromUrl(url: string): CanonicalContentPart {
-  const data = url.match(/^data:([^;,]+);base64,(.*)$/);
-  return data ? { type: 'image', mediaType: data[1], data: data[2] } : { type: 'image', url };
+function canonicalPdf(source: { data: string } | { url: string }, filename: unknown): CanonicalPdfFile {
+  return {
+    type: 'file',
+    mediaType: PDF_MEDIA_TYPE,
+    ...source,
+    ...(typeof filename === 'string' && filename.length > 0 ? { filename } : {}),
+  };
 }
+
+/** The base64 data of a `data:application/pdf;base64,` URL, or undefined for any other source or one with no data. */
+function pdfDataFromDataUrl(url: string): string | undefined {
+  const match = /^data:application\/pdf(?:;[^;,]*)*;base64,/i.exec(url.slice(0, 256));
+  const data = match ? url.slice(match[0].length) : '';
+  return data.length > 0 ? data : undefined;
+}
+
+function pdfDataUrl(data: string): string {
+  return `data:${PDF_MEDIA_TYPE};base64,${data}`;
+}
+
+/**
+ * The parts of a Messages `document` block: an inline or URL PDF as a file; a plain-text or content
+ * document as its text (and a content document's images). A document by `file_id` is dropped.
+ */
+function canonicalPartsFromAnthropicDocument(block: Record<string, unknown>): CanonicalContentPart[] {
+  const source = block.source;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return [];
+  const src = source as Record<string, unknown>;
+  if (src.type === 'base64' && src.media_type === PDF_MEDIA_TYPE && typeof src.data === 'string' && src.data.length > 0) {
+    return [canonicalPdf({ data: src.data }, block.title)];
+  }
+  if (src.type === 'url' && typeof src.url === 'string' && src.url.length > 0) return [canonicalPdf({ url: src.url }, block.title)];
+  if (src.type === 'text' && typeof src.data === 'string') return src.data.length > 0 ? [{ type: 'text', text: src.data }] : [];
+  if (src.type === 'content') {
+    if (typeof src.content === 'string') return src.content.length > 0 ? [{ type: 'text', text: src.content }] : [];
+    if (Array.isArray(src.content)) return canonicalPartsFromAnthropicBlocks(src.content);
+  }
+  return [];
+}
+
+/** Text, image and document blocks as parts; any other block by its text. */
+function canonicalPartsFromAnthropicBlocks(blocks: unknown[]): CanonicalContentPart[] {
+  return blocks.flatMap((blockRaw): CanonicalContentPart[] => {
+    if (!blockRaw || typeof blockRaw !== 'object') return [];
+    const block = blockRaw as Record<string, unknown>;
+    if (block.type === 'image') {
+      const image = canonicalImageFromAnthropicSource(block.source);
+      return image ? [image] : [];
+    }
+    if (block.type === 'document') return canonicalPartsFromAnthropicDocument(block);
+    const text = toStringContent(block);
+    return text.length > 0 ? [{ type: 'text', text }] : [];
+  });
+}
+
+function canonicalImageFromUrl(url: string, detail?: unknown): CanonicalContentPart {
+  const data = url.match(/^data:([^;,]+);base64,(.*)$/);
+  const image: CanonicalContentPart = data ? { type: 'image', mediaType: data[1], data: data[2] } : { type: 'image', url };
+  return typeof detail === 'string' && IMAGE_DETAILS.has(detail) ? { ...image, detail } : image;
+}
+
+/** The image `detail` values Chat Completions and Responses both define; any other value neither accepts. */
+const IMAGE_DETAILS: ReadonlySet<string> = new Set(['auto', 'low', 'high', 'original']);
 
 function canonicalImageFromAnthropicSource(source: unknown): CanonicalContentPart | undefined {
   if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
@@ -1282,7 +1464,7 @@ function appendAnthropicContentBlocks(
       flushMessage();
       const callId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
       if (callId.length > 0) {
-        input.push({ type: 'function_call_output', callId, output: toStringContent(block.content) });
+        input.push({ type: 'function_call_output', callId, output: anthropicToolOutput(block.content) });
       }
       continue;
     }
@@ -1290,6 +1472,11 @@ function appendAnthropicContentBlocks(
     if (role === 'user' && block.type === 'image') {
       const image = canonicalImageFromAnthropicSource(block.source);
       if (image) contentParts.push(image);
+      continue;
+    }
+
+    if (role === 'user' && block.type === 'document') {
+      contentParts.push(...canonicalPartsFromAnthropicDocument(block));
       continue;
     }
 
