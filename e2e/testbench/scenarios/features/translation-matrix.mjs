@@ -172,6 +172,8 @@ function seenByMessages(message) {
 function seenByChat(completion) {
   const choice = completion.choices?.[0] ?? {};
   return {
+    id: completion.id,
+    model: completion.model,
     finishReason: choice.finish_reason,
     text: choice.message?.content ?? '',
     calls: (choice.message?.tool_calls ?? []).map((call) => ({ id: call.id, name: call.function?.name, arguments: call.function?.arguments, input: parseArgs(call.function?.arguments) })),
@@ -196,9 +198,10 @@ function seenByResponses(response) {
 /**
  * The checks one case is held to: [label, ok] pairs over what the client read (`seen`), or over the error its SDK
  * threw (`seen.error`). With `live`, only the checks that hold for any model; otherwise also the mock's exact ones,
- * including what the upstream was sent (`upstream`: the mock's record of the request).
+ * including what the upstream was sent (`upstream`: the mock's record of the request). `id` is the case id and
+ * `model` the model the client asked for.
  */
-export function expectations({ client, script, stream, seen, live = false, upstream = null }) {
+export function expectations({ client, script, stream, seen, live = false, upstream = null, id = null, model = null }) {
   const threw = Boolean(seen.error);
   const read = !threw;
   const checks = [];
@@ -271,6 +274,8 @@ export function expectations({ client, script, stream, seen, live = false, upstr
 
   if (client === 'chat') {
     // Passed through untouched, so a finish_reason is the seller's own, even one a translated client gets corrected.
+    // The mock names each answer `chatcmpl-<tag>`, and the case id is its tag.
+    exact('the seller\'s id and model', seen.id === `chatcmpl-${id}` && seen.model === model);
     const finish = { text: 'stop', compact: 'stop', cached: 'stop', think: 'stop', structured: 'stop', tool: 'tool_calls', parallel: 'tool_calls', length: 'length', 'length-tool': 'length', 'capped-tool': 'tool_calls', filter: 'content_filter', 'odd-finish': SCRIPTED.oddFinishReason }[script];
     expect(`finish_reason ${finish}`, seen.finishReason === finish);
     expect('usage with prompt and completion tokens', seen.usage?.prompt_tokens > 0 && seen.usage?.completion_tokens > 0);
@@ -392,7 +397,7 @@ export async function run(tb) {
   await runAll([
     ...cases.map((entry) => () => {
       const upstream = upstreamOf.get(entry.id) ?? null;
-      const results = expectations({ ...entry, live, upstream });
+      const results = expectations({ ...entry, live, upstream, model });
       const waiting = PENDING[entry.id];
       const held = waiting ? results.filter(([label]) => waiting.checks.includes(label)) : [];
       if (held.length) pending.push({ id: entry.id, waitsFor: waiting.waitsFor, passes: held.every(([, ok]) => ok), checks: held.map(([label, ok]) => ({ label, ok })) });

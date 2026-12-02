@@ -111,15 +111,23 @@ describe('translation matrix', () => {
     // Live, a real model's usage is its own.
     assert.deepEqual(failed(expectations({ client: 'messages', script: 'tool', stream: true, seen: { ...tool, usage: { input_tokens: 8, output_tokens: 10 } }, live: true })), []);
     // A call its seller called finished at the cap reports the whole cap as output.
-    const capped = { finishReason: 'tool_calls', text: '', calls: [{ id: 'call_scripted_0', name: 'get_weather', arguments: '{"city":"Par' }] };
-    assert.deepEqual(failed(expectations({ client: 'chat', script: 'capped-tool', stream: false, seen: { ...capped, usage: { prompt_tokens: MOCK_USAGE.prompt_tokens, completion_tokens: MAX_TOKENS } } })), []);
-    assert.deepEqual(failed(expectations({ client: 'chat', script: 'capped-tool', stream: false, seen: { ...capped, usage: { prompt_tokens: MOCK_USAGE.prompt_tokens, completion_tokens: MOCK_USAGE.completion_tokens } } })), ['the usage']);
+    const capped = { id: 'chatcmpl-chat-json-capped-tool', model: 'mock-model', finishReason: 'tool_calls', text: '', calls: [{ id: 'call_scripted_0', name: 'get_weather', arguments: '{"city":"Par' }] };
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'capped-tool', stream: false, id: 'chat-json-capped-tool', model: 'mock-model', seen: { ...capped, usage: { prompt_tokens: MOCK_USAGE.prompt_tokens, completion_tokens: MAX_TOKENS } } })), []);
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'capped-tool', stream: false, id: 'chat-json-capped-tool', model: 'mock-model', seen: { ...capped, usage: { prompt_tokens: MOCK_USAGE.prompt_tokens, completion_tokens: MOCK_USAGE.completion_tokens } } })), ['the usage']);
+  });
+
+  it('holds a passed-through Chat Completions answer to the seller\'s own id and model', () => {
+    const seen = { id: 'chatcmpl-chat-json-text', model: 'mock-model', finishReason: 'stop', text: 'Scripted answer.', calls: [], usage: { prompt_tokens: 10, completion_tokens: 8 } };
+    const check = (over) => failed(expectations({ client: 'chat', script: 'text', stream: false, id: 'chat-json-text', model: 'mock-model', seen: { ...seen, ...over } }));
+    assert.deepEqual(check({}), []);
+    assert.deepEqual(check({ id: 'chatcmpl-rewritten' }), ['the seller\'s id and model']);
+    assert.deepEqual(check({ model: 'another-model' }), ['the seller\'s id and model']);
   });
 
   it('checks what the upstream was sent only against the mock', () => {
-    const seen = { finishReason: 'stop', text: '{"city":"Paris","temperature_c":21}', calls: [], usage: { prompt_tokens: 10, completion_tokens: 8 } };
+    const seen = { id: 'chatcmpl-chat-json-structured', model: 'mock-model', finishReason: 'stop', text: '{"city":"Paris","temperature_c":21}', calls: [], usage: { prompt_tokens: 10, completion_tokens: 8 } };
     const upstream = { maxTokens: MAX_TOKENS, responseFormat: null };
-    assert.deepEqual(failed(expectations({ client: 'chat', script: 'structured', stream: false, seen, upstream })), ['the upstream was asked for the same JSON schema']);
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'structured', stream: false, id: 'chat-json-structured', model: 'mock-model', seen, upstream })), ['the upstream was asked for the same JSON schema']);
     assert.deepEqual(failed(expectations({ client: 'chat', script: 'structured', stream: false, seen, upstream, live: true })), []);
   });
 });
