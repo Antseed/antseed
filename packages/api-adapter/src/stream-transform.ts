@@ -169,7 +169,7 @@ function withCutToolCall(events: CanonicalStreamEvent[], maxOutputTokens: number
 /**
  * The answer's text events with any think markup a seller leaked at its start taken out: a leading block's
  * text becomes reasoning. Text held back while its start could still be a tag is released before a tool call
- * or the end, whichever comes first, so it keeps its place in the answer.
+ * or the end (finished or failed), whichever comes first, so it keeps its place in the answer.
  */
 function withoutLeadingThinkMarkup(events: CanonicalStreamEvent[], filter: LeadingThinkMarkupFilter): CanonicalStreamEvent[] {
   const out: CanonicalStreamEvent[] = [];
@@ -187,6 +187,8 @@ function withoutLeadingThinkMarkup(events: CanonicalStreamEvent[], filter: Leadi
     // get a second block at index 0 and a Responses client the items out of order.
     if (event.type === 'tool_call_start') pushPieces(filter.release());
     if (event.type === 'response_done') pushPieces(filter.end(responsesEndTurn(event.toolCalls.length, event.finishReason)));
+    // A stream that failed was cut off: what is held goes out before the failure, an open block as reasoning.
+    if (event.type === 'response_error') pushPieces(filter.end(false));
     out.push(event);
   }
   return out;

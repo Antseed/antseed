@@ -352,3 +352,27 @@ describe('whitespace before an answer starts', () => {
     expect(pieces).toEqual([{ kind: 'text', text: 'Hi' }]);
   });
 });
+
+describe('text held at the start of an answer when the stream is cut', () => {
+  const cut = (to: ServiceApiProtocol, content: string): Array<{ event: string | null; data: string }> => {
+    const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to, fallbackModel: 'example-model', includeReasoning: true })!;
+    const opening = `data: ${JSON.stringify({ id: 'chatcmpl-1', model: 'example-model', choices: [{ index: 0, delta: { role: 'assistant', content }, finish_reason: null }] })}\n\n`;
+    // The seller's connection drops: a final chunk with no finish_reason and no [DONE].
+    const out = [...adapter.adaptChunk({ requestId: 'r', data: encoder.encode(opening), done: false }), ...adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true })];
+    return parseSseBuffer(out.map((chunk) => decoder.decode(chunk.data)).join('')).events;
+  };
+
+  it('reaches a Messages client as the text it was, before the error', () => {
+    const events = cut('anthropic-messages', '<thi');
+    const text = events.filter((e) => e.event === 'content_block_delta').map((e) => JSON.parse(e.data).delta.text ?? '').join('');
+    expect(text).toBe('<thi');
+    expect(events.at(-1)!.event).toBe('error');
+  });
+
+  it('reaches a Responses client as the reasoning it was, before the failure', () => {
+    const events = cut('openai-responses', '<think>Planning the');
+    const reasoning = events.filter((e) => e.event === 'response.reasoning_text.delta').map((e) => JSON.parse(e.data).delta).join('');
+    expect(reasoning).toBe('Planning the');
+    expect(events.at(-1)!.event).toBe('response.failed');
+  });
+});
