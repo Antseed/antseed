@@ -128,6 +128,48 @@ export function openAIResponsesFunctionCallId(callId: string): string {
   return callId.startsWith('fc_') ? callId : `fc_${callId}`;
 }
 
+/**
+ * Hands out the ids of one answer's tool calls or items, so that no two share one. An id not taken yet
+ * stays as it is; one taken already gets the first free `<id>_<n>`, counting from 2. Ids that differ
+ * only by an `fc_` prefix, or a made-up id a seller also gave, would otherwise collide.
+ */
+export function createUniqueIds(): (id: string) => string {
+  const taken = new Set<string>();
+  return (id) => {
+    let unique = id;
+    for (let n = 2; taken.has(unique); n += 1) unique = `${id}_${n}`;
+    taken.add(unique);
+    return unique;
+  };
+}
+
+/**
+ * The ids of one whole answer's tool calls, each distinct: the seller's ids first, in order, then a made-up
+ * `fallback(i)` for a call that came without one, never one a seller's call holds.
+ */
+export function uniqueToolCallIds(ids: string[], fallback: (index: number) => string): string[] {
+  const take = createUniqueIds();
+  const given = ids.map((id) => (id.length > 0 ? take(id) : ''));
+  return given.map((id, index) => (id.length > 0 ? id : take(fallback(index))));
+}
+
+/**
+ * The ids of one streamed answer's tool calls, each distinct, by the call's index: the first id a call
+ * gets is the one every later event of that call names. A call that came without one gets `fallback(index)`.
+ */
+export function createStreamToolCallIds(fallback: (index: number) => string): (index: number, id: string) => string {
+  const take = createUniqueIds();
+  const byIndex = new Map<number, string>();
+  return (index, id) => {
+    let assigned = byIndex.get(index);
+    if (assigned === undefined) {
+      assigned = take(id.length > 0 ? id : fallback(index));
+      byIndex.set(index, assigned);
+    }
+    return assigned;
+  };
+}
+
 export function parseJsonSafe(raw: string): unknown {
   try {
     return JSON.parse(raw) as unknown;

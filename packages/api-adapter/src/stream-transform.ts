@@ -8,6 +8,8 @@ import {
   anthropicStopReasonToCanonical,
   chatFinishReason,
   createChatStreamParser,
+  createStreamToolCallIds,
+  createUniqueIds,
   encodeSseEvents,
   extractReportedUsage,
   hasReasoningText,
@@ -505,8 +507,8 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   let messageCount = 0;
   let currentMessage: ResponsesMessage | undefined;
 
-  // The calls whose id the seller gave (a call_id), by canonical index.
-  const namedCalls = new Set<number>();
+  // The calls whose id the seller gave (a call_id), by canonical index, with that id as the seller wrote it.
+  const namedCalls = new Map<number, string>();
 
   /** One past the highest canonical index in use: a call started without an output index of its own takes it too. */
   const nextToolIndex = (): number => Math.max(-1, ...toolCalls.keys(), ...toolOutputIndexes.values()) + 1;
@@ -523,7 +525,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     const callId = item.call_id ?? item.id;
     const id = responseToolCallId(callId, index);
     const name = typeof item.name === 'string' ? item.name : 'tool';
-    if (typeof callId === 'string' && callId.length > 0) namedCalls.add(index);
+    if (typeof callId === 'string' && callId.length > 0) namedCalls.set(index, callId);
     toolCalls.set(index, { index, id, name, arguments: '' });
     emitted.push({ type: 'tool_call_start', index, id, name });
   };
@@ -612,8 +614,10 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     // item the stream sent (a reasoning item) puts the call at another output index, and it is still one call.
     const callId = item.call_id ?? item.id;
     const named = typeof callId === 'string' && callId.length > 0;
+    // The seller's own call_id decides first: `abc` and `fc_abc` are two calls, though both reach the client as `abc`.
     const sameCall = named
-      ? [...toolCalls.values()].find((call) => call.id === responseToolCallId(callId, call.index))
+      ? [...toolCalls.values()].find((call) => namedCalls.get(call.index) === callId)
+        ?? [...toolCalls.values()].find((call) => !namedCalls.has(call.index) && call.id === responseToolCallId(callId, call.index))
       : undefined;
     let index = sameCall?.index;
     if (index === undefined) {
@@ -814,6 +818,8 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
   const fallbackId = `chatcmpl-${createdTimestamp}`;
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
+  // No two calls of the answer share an id.
+  const toolCallId = createStreamToolCallIds((index) => `call_${index + 1}`);
 
   const renderChunk = (
     delta: Record<string, unknown>,
@@ -862,7 +868,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
           chunks.push(renderChunk({
             tool_calls: [{
               index: event.index,
-              id: event.id || `call_${event.index + 1}`,
+              id: toolCallId(event.index, event.id),
               type: 'function',
               function: { name: event.name || 'tool', arguments: '' },
             }],
@@ -933,6 +939,8 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   // Reads the open call's arguments as they come (see forwardToolArguments).
   let openToolReader = createJsonObjectPrefixReader();
   const heldTools = new Map<number, { start: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>; deltas: string[] }>();
+  // No two tool_use blocks of the answer share an id.
+  const toolUseId = createStreamToolCallIds((index) => `toolu_${index + 1}`);
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
 
@@ -1037,7 +1045,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
         index: blockIndex,
         content_block: {
           type: 'tool_use',
-          id: event.id || `toolu_${event.index + 1}`,
+          id: toolUseId(event.index, event.id),
           // A tool the seller saw under a shorter name goes back under the client's own.
           name: namespacedToolFor(options.namespacedTools, event.name)?.name ?? (event.name || 'tool'),
           input: {},
@@ -1232,6 +1240,19 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   let responseModel = options.fallbackModel ?? 'unknown';
   const createdAt = Math.floor(Date.now() / 1000);
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
+  // No two calls share a call_id, and no two items an id (`abc` and `fc_abc` would both be item `fc_abc`). A call
+  // keeps the ids its first event gave it, so every later event, `.done` ones included, names the same item.
+  const toolCallId = createStreamToolCallIds((index) => `call_${index + 1}`);
+  const takeItemId = createUniqueIds();
+  const toolItemIds = new Map<number, string>();
+  const toolItemId = (index: number): string => {
+    let itemId = toolItemIds.get(index);
+    if (itemId === undefined) {
+      itemId = takeItemId(openAIResponsesFunctionCallId(toolCallId(index, '')));
+      toolItemIds.set(index, itemId);
+    }
+    return itemId;
+  };
   // Each output item takes the next output_index when it first appears, whatever the order: reasoning,
   // each message and each tool call. A tool call can start before the text.
   let nextOutputIndex = 0;
@@ -1299,7 +1320,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       const outputIndex = getToolOutputIndex(toolCall.index);
       items.push({
         index: outputIndex,
-        item: { type: 'function_call', id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, ...namespaceOf(toolCall), arguments: toolCall.arguments, status: openAIResponsesItemStatus(terminal, lastWritten === toolCall.index, toolCall.arguments) },
+        item: { type: 'function_call', id: toolItemId(toolCall.index), call_id: toolCall.id, name: toolCall.name, ...namespaceOf(toolCall), arguments: toolCall.arguments, status: openAIResponsesItemStatus(terminal, lastWritten === toolCall.index, toolCall.arguments) },
       });
     }
     return items.sort((a, b) => a.index - b.index);
@@ -1453,7 +1474,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           const origin = namespacedToolFor(options.namespacedTools, event.name);
           const toolCall: CanonicalStreamToolCall = {
             index: event.index,
-            id: event.id || `call_${event.index + 1}`,
+            id: toolCallId(event.index, event.id),
             name: origin?.name ?? (event.name || 'tool'),
             arguments: '',
             ...(origin?.namespace !== undefined ? { namespace: origin.namespace } : {}),
@@ -1461,7 +1482,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           toolCalls.set(event.index, toolCall);
           toolCallSinceMessage = true;
           lastWritten = event.index;
-          const itemId = openAIResponsesFunctionCallId(toolCall.id);
+          const itemId = toolItemId(event.index);
           pushEvent(emitted, 'response.output_item.added', {
             output_index: getToolOutputIndex(event.index),
             item: {
@@ -1481,7 +1502,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           if (!toolCalls.has(event.index)) toolCallSinceMessage = true;
           const existing = toolCalls.get(event.index) ?? {
             index: event.index,
-            id: `call_${event.index + 1}`,
+            id: toolCallId(event.index, ''),
             name: 'tool',
             arguments: '',
           };
@@ -1490,7 +1511,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           if (event.argumentsDelta.length > 0) lastWritten = event.index;
           pushEvent(emitted, 'response.function_call_arguments.delta', {
             output_index: getToolOutputIndex(event.index),
-            item_id: openAIResponsesFunctionCallId(toolCall.id),
+            item_id: toolItemId(event.index),
             call_id: toolCall.id,
             delta: event.argumentsDelta,
           });
