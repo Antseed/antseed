@@ -156,6 +156,47 @@ describe('a Messages or Chat seller that streamed to a client that did not ask t
     expect(call).toMatchObject({ name: 'get_time', arguments: '{}' });
   });
 
+  const messageStart = (usage: Record<string, unknown>) => event('message_start', {
+    message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [], stop_reason: null, stop_sequence: null, usage },
+  });
+  const textBlock = [
+    event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }),
+    event('content_block_delta', { index: 0, delta: { type: 'text_delta', text: 'Hello' } }),
+    event('content_block_stop', { index: 0 }),
+  ].join('');
+
+  it('a buffered Messages stream keeps the opening input and cache counts its message_delta reports as null', () => {
+    // MessageDeltaUsage types the input and cache counts `number | null`; a null is no count, not a zero.
+    const sse = [
+      messageStart({ input_tokens: 1200, cache_creation_input_tokens: 300, cache_read_input_tokens: 5000, output_tokens: 1 }),
+      textBlock,
+      event('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { input_tokens: null, cache_creation_input_tokens: null, cache_read_input_tokens: null, output_tokens: 42 } }),
+      event('message_stop', {}),
+    ].join('');
+    const chat = sseAnswer('anthropic-messages', 'openai-chat-completions', sse);
+    expect(chat.usage).toMatchObject({ prompt_tokens: 6500, completion_tokens: 42, prompt_tokens_details: { cached_tokens: 5000 } });
+    const responses = sseAnswer('anthropic-messages', 'openai-responses', sse);
+    expect(responses.usage).toMatchObject({ input_tokens: 6500, output_tokens: 42, input_tokens_details: { cached_tokens: 5000, cache_write_tokens: 300 } });
+  });
+
+  it('a buffered Messages stream takes its counts from the last message_delta, as each is cumulative', () => {
+    const sse = [
+      messageStart({ input_tokens: 1200, output_tokens: 1 }),
+      textBlock,
+      event('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 10 } }),
+      event('message_delta', { delta: {}, usage: { output_tokens: 42 } }),
+      event('message_stop', {}),
+    ].join('');
+    const chat = sseAnswer('anthropic-messages', 'openai-chat-completions', sse);
+    expect(chat.usage).toMatchObject({ prompt_tokens: 1200, completion_tokens: 42, total_tokens: 1242 });
+    expect(chat.choices[0].message.content).toBe('Hello');
+    // A stream that reported its stop_reason but sent no message_stop still answered.
+    const unstopped = [messageStart({ input_tokens: 1200, output_tokens: 1 }), textBlock, event('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 10 } })].join('');
+    const answer = sseAnswer('anthropic-messages', 'openai-chat-completions', unstopped);
+    expect(answer.choices[0].message.content).toBe('Hello');
+    expect(answer.usage).toMatchObject({ completion_tokens: 10 });
+  });
+
   it('a buffered Chat stream that repeats a call\'s name in each delta keeps it once', () => {
     const sse = [
       chatFrame({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '' } }] }),

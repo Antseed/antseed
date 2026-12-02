@@ -10,7 +10,8 @@ import { answerFailure, chatReasoningField, ENCRYPTED_REASONING_PREFIX, isSseFai
  * - Only events the stream ended with a blank line count: an event still pending when the text ends is
  *   discarded, never dispatched.
  * - A stream ends at its protocol's terminal event: a Chat choice's `finish_reason` (or `data: [DONE]` after
- *   one), Messages `message_stop` (or a `message_delta` that carries its `stop_reason`), Responses
+ *   one), Messages `message_stop` (or, when the text ends before one, a `message_delta` that carried its
+ *   `stop_reason`), Responses
  *   `response.completed` or `response.incomplete`. Without it the stream was cut, which is a failure.
  * - An event that reports an error, or a frame whose data is not JSON, is a failure.
  * - What was streamed as deltas is kept: a Responses terminal record that lists no items gets the items the
@@ -39,7 +40,9 @@ export function answerFromSse(protocol: ServiceApiProtocol, text: string): SseAn
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { failure: { message: MALFORMED_STREAM_EVENT_MESSAGE, code: null } };
     const outcome = reader.read(parsed as Record<string, unknown>, event.event);
     if (outcome) return outcome;
-    if (reader.done() && protocol === 'anthropic-messages') break;
+    // A Messages stream ends at message_stop: a message_delta with the stop_reason may be followed by more
+    // ("One or more `message_delta` events"), each with the cumulative counts.
+    if (reader.closed?.()) break;
   }
   return reader.done() ? { answer: reader.answer() } : { failure: { message: STREAM_CUT_OFF_MESSAGE, code: null } };
 }
@@ -54,6 +57,8 @@ interface StreamReader {
   /** Reads one event; returns an outcome only when the stream failed or its record ends it with an answer. */
   read(data: Record<string, unknown>, eventName: string | null): SseAnswer | null;
   done(): boolean;
+  /** Whether the stream sent its last event, after which nothing it sends is read. */
+  closed?(): boolean;
   answer(): Record<string, unknown>;
 }
 
@@ -186,14 +191,19 @@ function messagesReader(): StreamReader {
         }
         if (delta.stop_sequence !== undefined) message.stop_sequence = delta.stop_sequence;
         if (delta.stop_details !== undefined) message.stop_details = delta.stop_details;
-        // A message_delta's usage is cumulative: its counts replace the opening ones.
-        if (data.usage && typeof data.usage === 'object') message.usage = { ...asRecord(message.usage), ...asRecord(data.usage) };
+        // A message_delta's usage is cumulative: its counts replace the opening ones. A count it gives as null
+        // (MessageDeltaUsage types the input and cache counts `number | null`) is no count, and the opening one stays.
+        if (data.usage && typeof data.usage === 'object') {
+          const reported = Object.entries(asRecord(data.usage)).filter(([, value]) => value !== null && value !== undefined);
+          message.usage = { ...asRecord(message.usage), ...Object.fromEntries(reported) };
+        }
         return null;
       }
       if (type === 'message_stop') ended = true;
       return null;
     },
     done: () => ended || stopped,
+    closed: () => ended,
     answer() {
       const content = [...blocks.keys()].sort((a, b) => a - b).map((index) => {
         const block = blocks.get(index)!;
