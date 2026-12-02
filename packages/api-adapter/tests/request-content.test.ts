@@ -77,6 +77,14 @@ describe('a Responses input item with a role and no type', () => {
       { role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] },
     ]);
   });
+
+  it('is dropped when it carries nothing a seller can take', () => {
+    for (const empty of [{ role: 'user' }, { role: 'user', content: [{ type: 'input_image', file_id: 'file-1' }] }]) {
+      const body = translate(RESPONSES, CHAT, { input: [{ role: 'user', content: 'hi' }, empty] });
+
+      expect(body.messages).toEqual([{ role: 'user', content: 'hi' }]);
+    }
+  });
 });
 
 describe('assistant history sent to a Responses seller', () => {

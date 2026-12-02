@@ -731,9 +731,10 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
 
       const role = msg.role === 'assistant' ? 'assistant' : 'user';
       const content = canonicalContentFromOpenAIResponses(msg.content);
-      // An item with a role and no type is a message (EasyInputMessage's `type` is optional). Other
-      // non-message items (reasoning, web_search_call, ...) carry no renderable text — dropping them
-      // avoids injecting empty user messages mid-history.
+      // An item with a role and no type is a message (EasyInputMessage's `type` is optional), kept when it
+      // carries something, such as only an image. Other non-message items (reasoning, web_search_call, ...)
+      // carry no renderable text — dropping them avoids injecting empty user messages mid-history.
+      if (type === '' && !content.some(carriesContent)) continue;
       if (type !== 'message' && type !== '' && textFromCanonicalContent(content).length === 0) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
       const turnReasoning = reasoning.take();
