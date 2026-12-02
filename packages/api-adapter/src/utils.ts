@@ -837,6 +837,88 @@ export function extractErrorMessage(parsed: Record<string, unknown>): string {
   return 'Upstream error';
 }
 
+/** Why an answer failed: the seller's message, and its error code or type when it names one. */
+export interface AnswerFailure {
+  message: string;
+  code: string | null;
+}
+
+/** The failure a report describes, in any of the standards: a relay's plain text, or a JSON error or failed answer. */
+export function answerFailure(failure: unknown): AnswerFailure {
+  if (failure === null || typeof failure !== 'object') {
+    return { message: String(failure ?? '') || 'Upstream error', code: null };
+  }
+  const body = failure as Record<string, unknown>;
+  const error = body.error && typeof body.error === 'object' && !Array.isArray(body.error)
+    ? body.error as Record<string, unknown>
+    : {};
+  const code = [error.code, error.type, body.code].find((value) => typeof value === 'string');
+  return { message: extractErrorMessage(body), code: typeof code === 'string' ? code : null };
+}
+
+/**
+ * Why a Responses answer did not finish, or null when it did: its `status` is `failed` (its `error` says why)
+ * or `cancelled`. Read from a JSON answer and from a stream's `response.failed` alike.
+ */
+export function responsesFailure(response: Record<string, unknown>, status: unknown = response.status): AnswerFailure | null {
+  if (status !== 'failed' && status !== 'cancelled') return null;
+  const failure = answerFailure(response);
+  const error = response.error && typeof response.error === 'object' ? response.error as Record<string, unknown> : {};
+  const explained = typeof error.message === 'string' && error.message.length > 0;
+  return !explained && status === 'cancelled' ? { ...failure, message: 'The response was cancelled' } : failure;
+}
+
+/** What a client is told when a seller's stream stopped before its answer ended. */
+export const STREAM_CUT_OFF_MESSAGE = 'The upstream ended the stream before the response finished';
+
+/**
+ * The Response a Responses seller's whole event stream ends with, read as its JSON answer would be: the record
+ * of `response.completed` or `response.incomplete`, with the items the stream finished when the record lists
+ * none. A stream that failed (`response.failed`, an error event) or stopped before its end gives a `failed`
+ * Response saying why (see `responsesFailure`). Null when the text is no Responses stream.
+ */
+export function responsesAnswerFromSse(text: string): Record<string, unknown> | null {
+  const asRecord = (value: unknown): Record<string, unknown> =>
+    value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const failed = (failure: AnswerFailure): Record<string, unknown> => ({ object: 'response', status: 'failed', error: failure });
+  // Keyed by the seller's output_index, which no array is ever indexed with: a huge index would make one.
+  const finishedItems = new Map<number, unknown>();
+  let isResponsesStream = false;
+  // The text is whole: its last event ends with it.
+  for (const event of parseSseBuffer(`${text}\n\n`).events) {
+    if (event.data === '[DONE]') continue;
+    const parsed = parseJsonSafe(event.data);
+    if (isSseFailure(event, parsed)) return failed(answerFailure(parsed));
+    const data = asRecord(parsed);
+    const type = typeof data.type === 'string' ? data.type : event.event;
+    if (!type?.startsWith('response.')) continue;
+    isResponsesStream = true;
+    // Any index orders the item, as a live stream keeps an item whatever its index.
+    if (type === 'response.output_item.done' && Number.isFinite(data.output_index)) {
+      finishedItems.set(data.output_index as number, data.item);
+      continue;
+    }
+    // A failed record says why in its error, as responsesFailure reads it for the status `failed`.
+    if (type === 'response.failed') return failed(answerFailure(asRecord(data.response)));
+    if (type === 'response.completed' || type === 'response.incomplete') {
+      const response = asRecord(data.response);
+      const listed = Array.isArray(response.output) && response.output.length > 0;
+      return {
+        ...response,
+        // The event says the answer is incomplete, whether its record repeats the status or not.
+        status: type === 'response.incomplete' ? 'incomplete' : response.status ?? 'completed',
+        output: listed ? response.output : streamItems(finishedItems),
+      };
+    }
+  }
+  return isResponsesStream ? failed({ message: STREAM_CUT_OFF_MESSAGE, code: null }) : null;
+}
+
+/** The items a stream finished, in output_index order. */
+function streamItems(items: Map<number, unknown>): unknown[] {
+  return [...items.keys()].sort((a, b) => a - b).map((index) => items.get(index)).filter((item) => item && typeof item === 'object');
+}
+
 /**
  * Whether an SSE event reports a failure, in any of the standards: an `event: error` frame (a seller's
  * relay sends plain text, a vendor JSON), an event of type `error`, or a chunk with an `error` field.

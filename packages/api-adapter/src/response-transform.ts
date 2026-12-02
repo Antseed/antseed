@@ -11,7 +11,7 @@ import {
   type NamespacedToolNames,
 } from './canonical.js';
 import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
-import { chatFinishReason, encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, reasoningUsageFields, responsesEndTurn, type ReportedUsage } from './utils.js';
+import { encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesAnswerFromSse, responsesEndTurn, responsesFailure } from './utils.js';
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -31,6 +31,9 @@ type ResponseNormalizer = (
   fallbacks: { id: string; model: string; requestedModel?: string | null },
 ) => CanonicalLlmResponse;
 type ResponseRenderer = (response: CanonicalLlmResponse) => Record<string, unknown>;
+
+/** The status a client gets for a seller's answer that failed: the seller, a gateway to the model, gave no valid answer. */
+const FAILED_ANSWER_STATUS = 502;
 
 const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalizer>> = {
   'anthropic-messages': normalizeAnthropicMessagesResponseBody,
@@ -54,11 +57,26 @@ export function transformResponse(
   const render = RESPONSE_RENDERERS[options.to];
   if (!normalize || !render) return null;
 
-  const parsed = parseJsonObject(response.body);
+  const json = parseJsonObject(response.body);
+  // A seller's error reaches the client as its own API reports one, as JSON, whether it asked to stream or not:
+  // no stream started, and the error status says so.
+  if (response.statusCode >= 400) {
+    return transformErrorResponse(response, json ?? plainTextError(response.body), options);
+  }
+  // A request translated to Responses always streams (see transformRequest). A seller that streamed the answer
+  // to a client that did not ask to stream gives its final Response, which then reads as its JSON answer would.
+  const parsed = json ?? (options.from === 'openai-responses' ? responsesAnswerFromSse(new TextDecoder().decode(response.body)) : null);
   if (!parsed) return response;
 
-  if (response.statusCode >= 400) {
-    return transformErrorResponse(response, parsed, options);
+  // A Responses answer that failed or was cancelled is no answer, whatever its status: the client gets the
+  // failure as an error, as the stream's `response.failed` gives it one.
+  const failure = options.from === 'openai-responses' ? responsesFailure(parsed) : null;
+  if (failure) {
+    return transformErrorResponse(
+      { ...response, statusCode: FAILED_ANSWER_STATUS },
+      { error: { message: failure.message, type: failure.code ?? 'api_error', code: failure.code } },
+      options,
+    );
   }
 
   const read = normalize(parsed, {
@@ -82,7 +100,7 @@ export function transformResponse(
     return {
       ...response,
       headers: streamHeaders(response.headers),
-      body: renderCanonicalResponseStream(options.to, body, canonical),
+      body: renderResponseStream(options.to, body),
     };
   }
 
@@ -161,32 +179,18 @@ function withNamespacedCalls(response: CanonicalLlmResponse, namespacedTools: Na
   };
 }
 
+/**
+ * A seller's error in the client's API error shape, as JSON, with the seller's status, message and code. A
+ * Messages error body has a `request_id`, null here: the seller's request id is no Messages one.
+ */
 function transformErrorResponse(
   response: SerializedHttpResponse,
   parsed: Record<string, unknown>,
   options: ServiceApiResponseTransformOptions,
 ): SerializedHttpResponse {
-  if (options.to === 'anthropic-messages') {
-    return transformAnthropicErrorResponse(response, parsed, options.streamRequested === true);
-  }
-
-  return transformOpenAICompatibleErrorResponse(response, parsed, options);
-}
-
-function transformAnthropicErrorResponse(
-  response: SerializedHttpResponse,
-  parsed: Record<string, unknown>,
-  streamRequested: boolean,
-): SerializedHttpResponse {
-  const body = { type: 'error', error: { type: 'api_error', message: extractErrorMessage(parsed) } };
-  if (streamRequested) {
-    return {
-      ...response,
-      headers: streamHeaders(response.headers),
-      body: encodeText(`event: error\ndata: ${JSON.stringify(body)}\n\n`),
-    };
-  }
-
+  const body = options.to === 'anthropic-messages'
+    ? { type: 'error', error: { type: anthropicErrorType(response.statusCode), message: extractErrorMessage(parsed) }, request_id: null }
+    : { error: normalizeOpenAIError(parsed) };
   return {
     ...response,
     headers: jsonHeaders(response.headers),
@@ -194,69 +198,59 @@ function transformAnthropicErrorResponse(
   };
 }
 
-function transformOpenAICompatibleErrorResponse(
-  response: SerializedHttpResponse,
-  parsed: Record<string, unknown>,
-  options: ServiceApiResponseTransformOptions,
-): SerializedHttpResponse {
-  const body = { error: normalizeOpenAIError(parsed) };
-  if (options.streamRequested) {
-    return {
-      ...response,
-      headers: streamHeaders(response.headers),
-      body: encodeText(formatOpenAICompatibleErrorStream(options.to, body)),
-    };
-  }
+/** The Messages API's error type for each HTTP status it documents (see its errors reference). */
+const ANTHROPIC_ERROR_TYPES: Readonly<Record<number, string>> = {
+  400: 'invalid_request_error',
+  401: 'authentication_error',
+  402: 'billing_error',
+  403: 'permission_error',
+  404: 'not_found_error',
+  409: 'conflict_error',
+  413: 'request_too_large',
+  429: 'rate_limit_error',
+  500: 'api_error',
+  504: 'timeout_error',
+  529: 'overloaded_error',
+};
 
-  return {
-    ...response,
-    headers: jsonHeaders(response.headers),
-    body: encodeJson(body),
-  };
+/** The error type a Messages client gets for a status: as the Messages API names it, other 4xx as invalid requests, other 5xx as API errors. */
+function anthropicErrorType(statusCode: number): string {
+  return ANTHROPIC_ERROR_TYPES[statusCode] ?? (statusCode < 500 ? 'invalid_request_error' : 'api_error');
 }
 
-function formatOpenAICompatibleErrorStream(
-  targetProtocol: ServiceApiProtocol,
-  body: Record<string, unknown>,
-): string {
-  if (targetProtocol === 'openai-chat-completions') {
-    return `data: ${JSON.stringify(body)}\n\ndata: [DONE]\n\n`;
-  }
-  return `event: error\ndata: ${JSON.stringify(body)}\n\n`;
+/** An error body that is not JSON, read as its message. */
+function plainTextError(body: Uint8Array): Record<string, unknown> {
+  const text = new TextDecoder().decode(body).trim();
+  return text.length > 0 ? { error: { message: text } } : {};
 }
 
-function renderCanonicalResponseStream(
-  targetProtocol: ServiceApiProtocol,
-  body: Record<string, unknown>,
-  canonical: CanonicalLlmResponse,
-): Uint8Array {
-  if (targetProtocol === 'anthropic-messages') {
-    return buildAnthropicMessagesStream(body, canonical.usage);
-  }
-  if (targetProtocol === 'openai-chat-completions') {
-    return buildOpenAIChatStream(canonical);
-  }
+/**
+ * The stream a streaming client gets from a seller's whole answer, built from the JSON answer `body` it would
+ * get instead, so both carry the same ids, items, finish reason and usage.
+ */
+function renderResponseStream(targetProtocol: ServiceApiProtocol, body: Record<string, unknown>): Uint8Array {
+  if (targetProtocol === 'anthropic-messages') return buildAnthropicMessagesStream(body);
+  if (targetProtocol === 'openai-chat-completions') return buildOpenAIChatStream(body);
   return buildOpenAIResponsesStream(body);
 }
 
-function buildAnthropicMessagesStream(
-  body: Record<string, unknown>,
-  usage: ReportedUsage,
-): Uint8Array {
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function buildAnthropicMessagesStream(body: Record<string, unknown>): Uint8Array {
   const content = Array.isArray(body.content) ? body.content as Record<string, unknown>[] : [];
+  const usage = asRecord(body.usage);
   const chunks: string[] = [];
   const pushEvent = (event: string, data: unknown): void => {
     chunks.push(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
 
+  // The input counts, cache split included, open the stream; the output and its breakdown come with the end.
+  const { output_tokens_details: _outputDetails, ...inputUsage } = usage;
   pushEvent('message_start', {
     type: 'message_start',
-    message: {
-      ...body,
-      content: [],
-      stop_reason: null,
-      usage: { input_tokens: usage.inputTokens, output_tokens: 0 },
-    },
+    message: { ...body, content: [], stop_reason: null, stop_sequence: null, usage: { ...inputUsage, output_tokens: 0 } },
   });
 
   for (const [index, block] of content.entries()) {
@@ -279,27 +273,28 @@ function buildAnthropicMessagesStream(
 
   pushEvent('message_delta', {
     type: 'message_delta',
-    delta: { stop_reason: body.stop_reason ?? null, stop_sequence: null },
-    // As the Messages API does: the reasoning breakdown comes with the final message_delta.
-    usage: { output_tokens: usage.outputTokens, ...reasoningUsageFields(usage, 'anthropic-messages') },
+    delta: { stop_reason: body.stop_reason ?? null, stop_sequence: body.stop_sequence ?? null },
+    // Cumulative, as the Messages API allows: the answer's own usage, so the stream ends where the JSON answer does.
+    usage,
   });
   pushEvent('message_stop', { type: 'message_stop' });
   return encodeText(chunks.join(''));
 }
 
-function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
+function buildOpenAIChatStream(body: Record<string, unknown>): Uint8Array {
+  const choice = asRecord(Array.isArray(body.choices) ? body.choices[0] : undefined);
+  const message = asRecord(choice.message);
   const chunks: string[] = [];
-  const created = Math.floor(Date.now() / 1000);
   const pushChunk = (
     delta: Record<string, unknown>,
-    finishReason?: string | null,
-    usage?: Record<string, unknown>,
+    finishReason?: unknown,
+    usage?: unknown,
   ): void => {
     const chunk: Record<string, unknown> = {
-      id: response.id,
+      id: body.id,
       object: 'chat.completion.chunk',
-      model: response.model,
-      created,
+      created: body.created,
+      model: body.model,
       choices: [{ index: 0, delta, finish_reason: finishReason ?? null }],
     };
     if (usage) chunk.usage = usage;
@@ -307,33 +302,14 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
   };
 
   pushChunk({ role: 'assistant', content: '' });
-
-  if (response.reasoning) pushChunk({ reasoning_content: response.reasoning });
-  let toolCallIndex = 0;
-  for (const item of response.output) {
-    if (item.type === 'text') {
-      if (item.text.length > 0) pushChunk({ content: item.text });
-      continue;
-    }
-    pushChunk({
-      tool_calls: [{
-        index: toolCallIndex++,
-        id: item.id,
-        type: 'function',
-        function: {
-          name: item.name,
-          arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments),
-        },
-      }],
-    });
+  if (typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0) {
+    pushChunk({ reasoning_content: message.reasoning_content });
   }
+  if (typeof message.content === 'string' && message.content.length > 0) pushChunk({ content: message.content });
+  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  for (const [index, call] of toolCalls.entries()) pushChunk({ tool_calls: [{ index, ...asRecord(call) }] });
 
-  pushChunk({}, chatFinishReason(response.stopReason, toolCallIndex > 0), {
-    prompt_tokens: response.usage.inputTokens,
-    completion_tokens: response.usage.outputTokens,
-    total_tokens: response.usage.inputTokens + response.usage.outputTokens,
-    ...reasoningUsageFields(response.usage, 'openai-chat-completions'),
-  });
+  pushChunk({}, choice.finish_reason, body.usage);
   chunks.push('data: [DONE]\n\n');
   return encodeText(chunks.join(''));
 }
@@ -437,11 +413,14 @@ function fallbackResponseId(requestId: string, targetProtocol: ServiceApiProtoco
   return `chatcmpl-${requestId}`;
 }
 
+/** An OpenAI error object: its `code` and `param` are always there, null when the seller named none. */
 function normalizeOpenAIError(parsed: Record<string, unknown>): Record<string, unknown> {
   const error = parsed.error;
   if (error && typeof error === 'object' && !Array.isArray(error)) {
     const errorPayload = error as Record<string, unknown>;
     return {
+      code: null,
+      param: null,
       ...errorPayload,
       message: typeof errorPayload.message === 'string' ? errorPayload.message : extractErrorMessage(parsed),
       type: typeof errorPayload.type === 'string' ? errorPayload.type : 'api_error',
@@ -456,6 +435,8 @@ function normalizeOpenAIError(parsed: Record<string, unknown>): Record<string, u
   }
 
   return {
+    code: null,
+    param: null,
     ...parsed,
     type,
     message: extractErrorMessage(parsed),

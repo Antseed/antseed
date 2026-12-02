@@ -551,6 +551,32 @@ describe('a Responses stream that ends with response.failed', () => {
   });
 });
 
+describe('a Responses stream whose response.completed record says it failed or was cancelled', () => {
+  const record = (status: string, error: Json | null): Json =>
+    ({ id: 'resp_1', object: 'response', model: 'm', status, error, output: [], usage: null });
+  const RECORDS: Array<[string, Json, string]> = [
+    ['failed', record('failed', { code: 'server_error', message: 'backend failed' }), 'backend failed'],
+    ['cancelled', record('cancelled', null), 'The response was cancelled'],
+  ];
+  const jsonAnswerError = (to: StreamProtocol, response: Json): string => {
+    const answer = transformResponse(
+      { requestId: 'req', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(response)) },
+      { from: RESPONSES, to, fallbackModel: 'm' },
+    )!;
+    expect(answer.statusCode).toBe(502);
+    return (JSON.parse(decoder.decode(answer.body)) as Json).error.message as string;
+  };
+
+  it.each(RECORDS.flatMap(([label, response, message]) => [MESSAGES, CHAT].map((to) => [label, to, response, message] as const)))(
+    'ends a stream whose final record says %s as an error for a %s client, as its JSON answer does',
+    (_label, to, response, message) => {
+      const events = translate(RESPONSES, to, [RESPONSE_CREATED, RESPONSE_TEXT, typed('response.completed', { response })]);
+      EXPECT_FAILED[to](events, message);
+      expect(jsonAnswerError(to, response)).toBe(message);
+    },
+  );
+});
+
 describe('an answer cut at a limit, for a Responses client', () => {
   const chatBody = (finishReason: string): Json => ({
     id: 'chatcmpl-1', object: 'chat.completion', model: 'm',

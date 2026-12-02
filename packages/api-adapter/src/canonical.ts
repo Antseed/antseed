@@ -1177,13 +1177,18 @@ function stringifyToolArguments(args: Record<string, unknown> | string): string 
   return typeof args === 'string' ? args : JSON.stringify(args);
 }
 
+/**
+ * A tool call's arguments as a Messages `tool_use` input, which is the tool's input object. Arguments that are
+ * empty or not a JSON object give an empty object: the call stays a call, and no key the tool never declared
+ * is made up for it.
+ */
 function parseToolArguments(args: Record<string, unknown> | string): Record<string, unknown> {
   if (typeof args !== 'string') return args;
   const parsed = parseJsonSafe(args);
   if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
     return parsed as Record<string, unknown>;
   }
-  return { raw: args };
+  return {};
 }
 
 function modelFromBody(body: Record<string, unknown>): string | null {
@@ -1501,14 +1506,14 @@ function textFromContent(value: unknown): string {
   return String(value);
 }
 
+/** The text of one Responses output message: its parts as they are, joined as the OpenAI SDK's `output_text` joins them. */
 function textFromResponsesContent(value: unknown): string {
   if (typeof value === 'string') return value;
   if (!Array.isArray(value)) return '';
   return value
     .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
     .map((part) => typeof part.text === 'string' ? part.text : '')
-    .filter((text) => text.length > 0)
-    .join('\n');
+    .join('');
 }
 
 /** True when any block in this value carries a `cache_control` marker. */
