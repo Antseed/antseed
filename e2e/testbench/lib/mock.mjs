@@ -21,10 +21,11 @@ export const PARALLEL_TOOLS_MARKER = '[parallel-tools]';
 export const SHELL_WRITE_MARKER = '[shell-write]';
 /**
  * `[script:<name>]` in a chat prompt (`scriptMarker(name)`) answers that request with one scripted reply, streamed or
- * not, whatever the mock's other settings say; `SCRIPTED` holds what the replies say. The translation matrix
- * (`scenarios/features/translation-matrix.mjs`) drives every client API through each one. A tool call names the
- * first tool the request offers, else `get_weather`. Usage is the fixed `MOCK_USAGE`, sent on a stream only when
- * the request asks for it, as elsewhere.
+ * not; `SCRIPTED` holds what the replies say. The translation matrix (`scenarios/features/translation-matrix.mjs`)
+ * drives every client API through each one. A tool call names the first tool the request offers, else
+ * `get_weather`. Of the mock's other settings, `fault500Rate` still applies first (a tagged request can get a 500
+ * instead of its script) and `disconnectRate` does not. Usage is the fixed `MOCK_USAGE`, or under `usage: 'load'`
+ * the request's drawn usage instead, sent on a stream only when the request asks for it, as elsewhere.
  *
  * - `text`: a whole text answer (`SCRIPTED.text`).
  * - `tool`: one tool call, `finish_reason: "tool_calls"`. `parallel`: two calls, at indexes 0 and 1.
@@ -56,7 +57,6 @@ export const SCRIPTED = {
   // Streamed in two pieces; joined they stop mid-value.
   cutToolArguments: ['{"city":', '"Par'],
   thinkText: '<think>Weighing the question.</think>Scripted answer.',
-  thought: 'Weighing the question.',
   oddFinishReason: 'vendor_specific_reason',
   cachedTokens: 4,
   structured: '{"city":"Paris","temperature_c":21}',
