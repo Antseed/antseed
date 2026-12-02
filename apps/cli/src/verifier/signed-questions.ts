@@ -76,7 +76,8 @@ export function assertQuestionsFromSignedBytes(evidence: ProxyAuditEvidenceV1): 
 /**
  * The top-level members a question request may carry besides its thinking setting: what the audit sends and what the
  * buyer proxy writes when it translates the request to Chat Completions, Messages or Responses. None of them is
- * input the model reads or a setting that changes how it answers. Any other member (tools, a response schema, a
+ * input the model reads or a setting that changes how it answers. `store` is accepted only as `false`, the value the
+ * proxy writes toward Responses so the seller's upstream keeps nothing. Any other member (tools, a response schema, a
  * stored prompt, an earlier response, another sampling setting, ...) may be.
  */
 const QUESTION_REQUEST_MEMBERS: ReadonlySet<string> = new Set([
@@ -122,7 +123,7 @@ export function requestIsQuestionBatch(
   const body = parseObject(requestBody)
   if (!body) return false
   for (const [member, value] of Object.entries(body)) {
-    if (QUESTION_REQUEST_MEMBERS.has(member)) continue
+    if (QUESTION_REQUEST_MEMBERS.has(member) || (member === 'store' && value === false)) continue
     // A thinking setting only as discovery sends one, in the request's own API: the questions' declaration is the
     // seller's own (`QUESTIONS_CHECK`).
     if (!isDiscoveryMember(member, value, api)) return false
