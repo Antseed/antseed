@@ -344,7 +344,8 @@ export function untranslatableRequestBody(
   refusal: UntranslatableRequest,
 ): Record<string, unknown> {
   if (requestProtocol === 'anthropic-messages') {
-    return { type: 'error', error: { type: 'invalid_request_error', message: refusal.message } }
+    // `request_id` is required in the Messages error shape (`string | null`).
+    return { type: 'error', error: { type: 'invalid_request_error', message: refusal.message }, request_id: null }
   }
   // The endpoint and the method are not request parameters: OpenAI's error then names none.
   const param = refusal.param === 'path' || refusal.param === 'method' ? null : refusal.param

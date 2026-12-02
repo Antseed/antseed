@@ -641,6 +641,64 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
+  it('collapses a Responses SSE whose fields have no space after the colon', async () => {
+    const authFile = writeAuthFile({
+      tokens: {
+        access_token: makeJwt({}),
+        account_id: 'acct-file',
+      },
+    });
+    // The SSE format makes the space after a field's colon optional.
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        'event:response.output_item.done\r'
+          + 'data:{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hi","annotations":[]}]}}\r\r'
+          + 'event:response.completed\r'
+          + 'data:{"type":"response.completed","response":{"id":"resp_4","object":"response","model":"gpt-5.5","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}\r\r',
+        {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        },
+      ),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const provider = plugin.createProvider({
+      OPENAI_RESPONSES_AUTH_FILE: authFile,
+      ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
+    });
+
+    const response = await provider.handleRequest({
+      requestId: 'req-no-space-stream',
+      method: 'POST',
+      path: '/v1/responses',
+      headers: {
+        'content-type': 'application/json',
+      },
+      body: new TextEncoder().encode(JSON.stringify({
+        model: 'gpt-5.5',
+        input: 'hi',
+        stream: false,
+      })),
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers['content-type']).toBe('application/json');
+    const body = JSON.parse(new TextDecoder().decode(response.body)) as Record<string, unknown>;
+    expect(body.id).toBe('resp_4');
+    expect(body.status).toBe('completed');
+    expect(body.output).toEqual([
+      {
+        type: 'message',
+        id: 'msg_1',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'hi', annotations: [] }],
+      },
+    ]);
+    rmSync(dirname(authFile), { recursive: true, force: true });
+  });
+
   it('collapses failed Responses SSE into a JSON error for non-stream callers', async () => {
     const authFile = writeAuthFile({
       tokens: {

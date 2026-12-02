@@ -399,15 +399,25 @@ function collapseResponsesSseResponse(response: SerializedHttpResponse): Seriali
   };
 }
 
+/**
+ * One SSE line as its field name and value, or null for a comment or a blank line. The space after
+ * the colon is optional: one leading space is dropped from the value (WHATWG HTML, server-sent events).
+ */
+function sseField(line: string): { name: string; value: string } | null {
+  if (line === '' || line.startsWith(':')) return null;
+  const colon = line.indexOf(':');
+  if (colon === -1) return { name: line, value: '' };
+  const value = line.slice(colon + 1);
+  return { name: line.slice(0, colon), value: value.startsWith(' ') ? value.slice(1) : value };
+}
+
 function parseResponsesSse(text: string): { body: Record<string, unknown>; statusCode?: number } | null {
   const outputItems: Array<Record<string, unknown> | undefined> = [];
 
-  for (const block of text.replace(/\r\n/g, '\n').split('\n\n')) {
-    const lines = block.split('\n');
-    const event = lines
-      .find((line) => line.startsWith('event: '))
-      ?.slice('event: '.length)
-      .trim();
+  for (const block of text.replace(/\r\n?/g, '\n').split('\n\n')) {
+    const fields = block.split('\n').map(sseField);
+    // The last `event` field of a block names it.
+    const event = fields.filter((field) => field?.name === 'event').at(-1)?.value.trim();
     // `response.incomplete` ends a stream that hit `max_output_tokens`; it carries
     // the partial answer like `response.completed`.
     if (
@@ -420,9 +430,9 @@ function parseResponsesSse(text: string): { body: Record<string, unknown>; statu
       continue;
     }
 
-    const data = lines
-      .filter((line) => line.startsWith('data: '))
-      .map((line) => line.slice('data: '.length))
+    const data = fields
+      .filter((field) => field?.name === 'data')
+      .map((field) => field!.value)
       .join('\n')
       .trim();
     if (!data || data === '[DONE]') continue;

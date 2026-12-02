@@ -7,6 +7,54 @@ import type { RequestFormat } from './tools.js';
 
 const decoder = new TextDecoder();
 
+interface SseEvent {
+  /** The block's last `event` field, or '' when it has none. */
+  event: string;
+  /** Its `data` fields joined with a line feed. */
+  data: string;
+}
+
+/**
+ * The events of an SSE body (LF line endings), read the way WHATWG HTML's server-sent events
+ * define it: the space after a field's colon is optional (one leading space is dropped), comment
+ * lines are skipped, `data` lines of one block join with a line feed, and a block without data
+ * dispatches nothing.
+ */
+function readSseEvents(text: string): SseEvent[] {
+  const events: SseEvent[] = [];
+  let event = '';
+  let data: string[] = [];
+  const dispatch = () => {
+    if (data.length > 0) events.push({ event, data: data.join('\n') });
+    event = '';
+    data = [];
+  };
+  for (const line of text.split('\n')) {
+    if (line === '') {
+      dispatch();
+      continue;
+    }
+    if (line.startsWith(':')) continue;
+    const colon = line.indexOf(':');
+    const name = colon === -1 ? line : line.slice(0, colon);
+    const raw = colon === -1 ? '' : line.slice(colon + 1);
+    const value = raw.startsWith(' ') ? raw.slice(1) : raw;
+    if (name === 'event') event = value.trim();
+    else if (name === 'data') data.push(value);
+  }
+  dispatch();
+  return events;
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(text.trim()) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Parse OpenAI SSE format into a non-streaming response object.
  *
@@ -25,14 +73,10 @@ function parseOpenAISSE(sseText: string): Record<string, unknown> {
     function: { name: string; arguments: string };
   }[] = [];
 
-  for (const line of sseText.split('\n')) {
-    if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-    let chunk: Record<string, unknown>;
-    try {
-      chunk = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
+  for (const { data } of readSseEvents(sseText)) {
+    if (data.trim() === '[DONE]') continue;
+    const chunk = parseJsonObject(data);
+    if (!chunk) continue;
 
     if (chunk.id) id = chunk.id as string;
     if (chunk.model) model = chunk.model as string;
@@ -103,24 +147,9 @@ function parseAnthropicSSE(sseText: string): Record<string, unknown> {
   // Track in-progress blocks by index
   const blockBuilders: Map<number, Record<string, unknown>> = new Map();
 
-  const lines = sseText.split('\n');
-  let currentEvent = '';
-
-  for (const line of lines) {
-    if (line.startsWith('event: ')) {
-      currentEvent = line.slice(7).trim();
-      continue;
-    }
-    if (!line.startsWith('data: ')) continue;
-
-    let data: Record<string, unknown>;
-    const event = currentEvent;
-    currentEvent = '';
-    try {
-      data = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
+  for (const { event, data: raw } of readSseEvents(sseText)) {
+    const data = parseJsonObject(raw);
+    if (!data) continue;
 
     if (event === 'message_start') {
       const msg = data.message as Record<string, unknown> | undefined;
@@ -194,32 +223,22 @@ function parseOpenAIResponsesSSE(sseText: string): Record<string, unknown> {
   // Track in-progress output items by index
   const builders: Map<number, Record<string, unknown>> = new Map();
 
-  const lines = sseText.split('\n');
-  let currentEvent = '';
-
-  for (const line of lines) {
-    if (line.startsWith('event: ')) {
-      currentEvent = line.slice(7).trim();
-      continue;
-    }
-    if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-
-    let data: Record<string, unknown>;
-    const event = currentEvent;
-    currentEvent = '';
-    try {
-      data = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
+  for (const { event, data: raw } of readSseEvents(sseText)) {
+    if (raw.trim() === '[DONE]') continue;
+    const data = parseJsonObject(raw);
+    if (!data) continue;
 
     if (event === 'response.created' || event === 'response.completed') {
-      if (data.id) id = data.id as string;
-      if (data.model) model = data.model as string;
-      if (data.status) status = data.status as string;
+      // The API nests the response under `response` (ResponseCreatedEvent, ResponseCompletedEvent).
+      const response = data.response && typeof data.response === 'object' && !Array.isArray(data.response)
+        ? data.response as Record<string, unknown>
+        : data;
+      if (response.id) id = response.id as string;
+      if (response.model) model = response.model as string;
+      if (response.status) status = response.status as string;
       // If response.completed has output, use it directly
-      if (event === 'response.completed' && Array.isArray(data.output)) {
-        return data;
+      if (event === 'response.completed' && Array.isArray(response.output)) {
+        return response;
       }
     } else if (event === 'response.output_item.added') {
       const idx = data.output_index as number;
@@ -289,7 +308,7 @@ export function parseSSEResponse(
   // If the body looks like plain JSON (no SSE markers), parse it directly.
   // This handles cases where the provider returns a non-streaming response
   // from a streaming endpoint (e.g. error responses, or testing mocks).
-  if (!text.split('\n').some(l => l.startsWith('data: ') || l.startsWith('event: '))) {
+  if (!text.split('\n').some(l => l.startsWith('data:') || l.startsWith('event:'))) {
     try {
       return JSON.parse(text) as Record<string, unknown>;
     } catch {
