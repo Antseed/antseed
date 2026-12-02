@@ -12,7 +12,7 @@ import {
   type ResponsesEcho,
 } from './canonical.js';
 import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
-import { answerFailure, messagesErrorFailure, plainJsonNumbers, CHAT_FAILED_FINISH_MESSAGE, CHAT_FAILED_FINISH_REASON, encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesEndTurn, responsesFailure, toolArgumentsWhole, type AnswerFailure } from './utils.js';
+import { answerFailure, failedAnswerStatus, messagesErrorFailure, plainJsonNumbers, CHAT_FAILED_FINISH_MESSAGE, CHAT_FAILED_FINISH_REASON, encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesEndTurn, responsesFailure, toolArgumentsWhole, type AnswerFailure } from './utils.js';
 import { answerFromSse } from './sse-answer.js';
 
 export interface ServiceApiResponseTransformOptions {
@@ -37,27 +37,6 @@ type ResponseNormalizer = (
   fallbacks: { id: string; model: string; requestedModel?: string | null },
 ) => CanonicalLlmResponse;
 type ResponseRenderer = (response: CanonicalLlmResponse, options: ServiceApiResponseTransformOptions) => Record<string, unknown>;
-
-/** The status a client gets for a seller's answer that failed: the seller, a gateway to the model, gave no valid answer. */
-const FAILED_ANSWER_STATUS = 502;
-
-/**
- * The Responses error codes (a failed Response's `error.code`) that blame the request, not the model: a client
- * that sends it again gets the same failure, so it gets a 400, which no client retries.
- */
-const REQUEST_FAILURE_CODES: ReadonlySet<string> = new Set([
-  'invalid_prompt', 'context_length_exceeded', 'data_residency_mismatch', 'bio_policy', 'misalignment_policy_violation',
-  'invalid_image', 'invalid_image_format', 'invalid_base64_image', 'invalid_image_url', 'image_too_large',
-  'image_too_small', 'image_parse_error', 'image_content_policy_violation', 'invalid_image_mode',
-  'image_file_too_large', 'unsupported_image_media_type', 'empty_image_file', 'failed_to_download_image',
-  'image_file_not_found',
-]);
-
-/** The status a client gets for a failed Responses answer: a rate limit is a 429, a bad request a 400, any other failure a 502. */
-function failedAnswerStatus(code: string | null): number {
-  if (code === 'rate_limit_exceeded') return 429;
-  return code !== null && REQUEST_FAILURE_CODES.has(code) ? 400 : FAILED_ANSWER_STATUS;
-}
 
 /** The longest message a client gets from an error body that is not JSON (a proxy's HTML page): the rest is cut. */
 const MAX_PLAIN_ERROR_CHARS = 1_000;
@@ -210,7 +189,7 @@ function failedAnswer(
   options: ServiceApiResponseTransformOptions,
 ): SerializedHttpResponse {
   return transformErrorResponse(
-    { ...response, statusCode: failure.statusCode ?? failedAnswerStatus(failure.code) },
+    { ...response, statusCode: failedAnswerStatus(failure) },
     { error: { message: failure.message, code: failure.code, ...(failure.errorType ? { type: failure.errorType } : {}), ...(failure.param !== undefined ? { param: failure.param } : {}) } },
     options,
   );

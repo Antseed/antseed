@@ -372,12 +372,13 @@ describe('the failure a client is told', () => {
   });
 
   // A Messages error's type is one of a fixed set: the source's error passes when it is one of them, a rate limit
-  // under its OpenAI name becomes Anthropic's, and anything else is an api_error.
+  // under its OpenAI name becomes Anthropic's, a failure that blames the request is an invalid_request_error, as the
+  // same answer buffered is, and anything else is an api_error.
   it.each([
     ['a Chat rate_limit_exceeded', CHAT, frame({ error: { message: 'upstream failed', type: 'requests', code: 'rate_limit_exceeded' } }), 'rate_limit_error'],
     ['a Chat rate_limit_error type with a number code', CHAT, frame({ error: { message: 'upstream failed', type: 'rate_limit_error', code: 429 } }), 'rate_limit_error'],
     ['a Chat server_error', CHAT, SOURCES[CHAT].errorEvent, 'api_error'],
-    ['a Chat context_length_exceeded', CHAT, frame({ error: { message: 'upstream failed', type: 'invalid_request_error', code: 'context_length_exceeded' } }), 'api_error'],
+    ['a Chat context_length_exceeded', CHAT, frame({ error: { message: 'upstream failed', type: 'invalid_request_error', code: 'context_length_exceeded' } }), 'invalid_request_error'],
     ['a Responses rate_limit_exceeded', RESPONSES, frame({ type: 'error', code: 'rate_limit_exceeded', message: 'upstream failed', param: null }, 'error'), 'rate_limit_error'],
     ['a Responses server_error', RESPONSES, SOURCES[RESPONSES].errorEvent, 'api_error'],
     ['a code named like a method', CHAT, frame({ error: { message: 'upstream failed', code: 'constructor' } }), 'api_error'],

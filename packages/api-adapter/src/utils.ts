@@ -1167,6 +1167,34 @@ export function answerFailure(failure: unknown): AnswerFailure {
   };
 }
 
+/**
+ * The Responses error codes (a failed Response's `error.code`) that blame the request, not the model: a client
+ * that sends it again gets the same failure, so it gets a 400, which no client retries.
+ */
+export const REQUEST_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'invalid_prompt', 'context_length_exceeded', 'data_residency_mismatch', 'bio_policy', 'misalignment_policy_violation',
+  'invalid_image', 'invalid_image_format', 'invalid_base64_image', 'invalid_image_url', 'image_too_large',
+  'image_too_small', 'image_parse_error', 'image_content_policy_violation', 'invalid_image_mode',
+  'image_file_too_large', 'unsupported_image_media_type', 'empty_image_file', 'failed_to_download_image',
+  'image_file_not_found',
+]);
+
+/** The status a client gets for an answer that failed without blaming the request: the seller gave no valid answer. */
+const FAILED_ANSWER_STATUS = 502;
+
+/**
+ * The status a client gets for a seller's failed answer, buffered or streamed: the status its Messages error type
+ * has, else 429 for a rate limit, 400 for a failure that blames the request (one of REQUEST_FAILURE_CODES, or an
+ * OpenAI error of type `invalid_request_error`), which a client that sends it again gets again, and 502 for any other.
+ */
+export function failedAnswerStatus(failure: AnswerFailure & { statusCode?: number }): number {
+  if (failure.statusCode !== undefined) return failure.statusCode;
+  if (failure.code === 'rate_limit_exceeded') return 429;
+  if (failure.code !== null && REQUEST_FAILURE_CODES.has(failure.code)) return 400;
+  if (failure.code === 'invalid_request_error' || failure.errorType === 'invalid_request_error') return 400;
+  return FAILED_ANSWER_STATUS;
+}
+
 /** The status the Messages API gives each error type (its errors reference). */
 const ANTHROPIC_ERROR_STATUSES: Readonly<Record<string, number>> = {
   invalid_request_error: 400,

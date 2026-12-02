@@ -31,6 +31,7 @@ import {
   finishReasonWithCutToolCall,
   responsesEndTurn,
   responsesFailure,
+  failedAnswerStatus,
   responsesFinishReason,
   responsesTerminalStatus,
   STREAM_CUT_OFF_MESSAGE,
@@ -97,8 +98,9 @@ type CanonicalStreamEvent =
     /** The tool call written last, when the source says (parallel calls can interleave); else the last one. */
     lastToolIndex?: number;
   }
-  // The stream failed before the answer finished. `code` is the upstream's error code or type, if it names one.
-  | { type: 'response_error'; message: string; code: string | null };
+  // The stream failed before the answer finished. `code` is the upstream's error code or type, if it names one,
+  // and `errorType` its error's own type when it gave one beside the code.
+  | { type: 'response_error'; message: string; code: string | null; errorType?: string };
 
 type CanonicalStreamNormalizer = (options: StreamTransformInternals) => ProtocolStreamNormalizer;
 type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolStreamRenderer;
@@ -1042,7 +1044,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
           // Chat Completions has no error event. The OpenAI SDKs raise on a data line with
           // an `error`; a stream that only stopped looks finished to them. The error is OpenAI's error
           // object, whose four fields are always there.
-          const error = { message: event.message, type: event.code ?? 'server_error', code: event.code, param: null };
+          const error = { message: event.message, type: openAIStreamErrorType(event), code: event.code, param: null };
           chunks.push(`data: ${JSON.stringify({ error })}\n\n`);
         }
       }
@@ -1400,7 +1402,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
         }
 
         if (event.type === 'response_error') {
-          const type = ANTHROPIC_ERROR_TYPES.get(event.code ?? '') ?? 'api_error';
+          const type = messagesStreamErrorType(event);
           emitted.push({ event: 'error', data: { type: 'error', error: { type, message: event.message } } });
           // The stream has ended: no keep-alive follows an error.
           messageStopped = true;
@@ -1423,13 +1425,37 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   };
 }
 
-// The Messages error types (a fixed set) a failure in another standard's stream can carry; anything else is an
-// api_error. A rate limit under its OpenAI code is Anthropic's rate_limit_error.
+// The Messages error types (a fixed set) a failure in another standard's stream can carry. A rate limit under its
+// OpenAI code is Anthropic's rate_limit_error.
 const ANTHROPIC_ERROR_TYPES = new Map([
   ...['api_error', 'authentication_error', 'billing_error', 'invalid_request_error', 'not_found_error',
     'overloaded_error', 'permission_error', 'rate_limit_error', 'timeout_error'].map((type) => [type, type] as const),
   ['rate_limit_exceeded', 'rate_limit_error'],
 ]);
+
+type StreamFailure = Extract<CanonicalStreamEvent, { type: 'response_error' }>;
+
+/**
+ * The Messages error type of a streamed failure: the Messages type its code or type names, else the type of the
+ * status the same answer gets buffered (see failedAnswerStatus): `invalid_request_error` for a failure that blames
+ * the request, `rate_limit_error` for a rate limit, `api_error` for any other.
+ */
+function messagesStreamErrorType(failure: StreamFailure): string {
+  const named = ANTHROPIC_ERROR_TYPES.get(failure.code ?? '') ?? ANTHROPIC_ERROR_TYPES.get(failure.errorType ?? '');
+  if (named) return named;
+  const status = failedAnswerStatus(failure);
+  return status === 400 ? 'invalid_request_error' : status === 429 ? 'rate_limit_error' : 'api_error';
+}
+
+/**
+ * The OpenAI error type of a streamed failure: its own type when the seller gave one, else the type of the status
+ * the same answer gets buffered (see failedAnswerStatus), as normalizeOpenAIError gives it.
+ */
+function openAIStreamErrorType(failure: StreamFailure): string {
+  if (failure.errorType) return failure.errorType;
+  const status = failedAnswerStatus(failure);
+  return status === 400 ? 'invalid_request_error' : status === 429 ? 'rate_limit_exceeded' : 'server_error';
+}
 
 // The Responses error codes (a fixed set) that a failure in another standard's stream can mean; anything else is a
 // server_error.

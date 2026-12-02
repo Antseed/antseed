@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { json, translate } from './buffered-support.js';
+import { json, responsesSse, translate } from './buffered-support.js';
+import { createStreamingAdapter } from '../src/stream-transform.js';
+import { parseSseBuffer, REQUEST_FAILURE_CODES } from '../src/utils.js';
 
 describe('a Responses answer that failed or was cancelled', () => {
   const failed = {
@@ -82,5 +84,56 @@ describe('an error body that is not JSON', () => {
 
   it('keeps a short message whole', () => {
     expect(json(translate('openai-responses', 'openai-chat-completions', 502, 'Bad gateway', { contentType: 'text/plain' })).error.message).toBe('Bad gateway');
+  });
+});
+
+describe('a streamed failure that blames the request', () => {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const created = { id: 'resp_1', object: 'response', model: 'example-model', status: 'in_progress', output: [] };
+
+  /** The error a `to` client's stream ends with, for a seller stream in `from` of `sse`. */
+  const streamedError = (from: 'openai-responses' | 'openai-chat-completions', to: 'anthropic-messages' | 'openai-chat-completions', sse: string): Record<string, any> => {
+    const adapter = createStreamingAdapter({ from, to, fallbackModel: 'example-model' })!;
+    const out = adapter.adaptChunk({ requestId: 'r', data: enc.encode(sse), done: true }).map((chunk) => dec.decode(chunk.data)).join('');
+    const errors = parseSseBuffer(out).events.filter((event) => event.data !== '[DONE]').map((event) => JSON.parse(event.data) as Record<string, any>).filter((data) => data.error);
+    expect(errors).toHaveLength(1);
+    return errors[0]!.error;
+  };
+  /** The error a `to` client gets for the same seller answer when it did not ask to stream. */
+  const bufferedError = (from: 'openai-responses' | 'openai-chat-completions', to: 'anthropic-messages' | 'openai-chat-completions', sse: string): Record<string, any> =>
+    json(translate(from, to, 200, sse, { contentType: 'text/event-stream' })).error;
+
+  const responsesFailedWith = (code: string) => responsesSse([
+    ['response.created', { response: created }],
+    ['response.failed', { response: { ...created, status: 'failed', error: { code, message: 'It failed' } } }],
+  ]);
+  const chatErrorFrame = [
+    `data: ${JSON.stringify({ id: 'c1', object: 'chat.completion.chunk', model: 'example-model', choices: [{ index: 0, delta: { role: 'assistant', content: 'Hel' }, finish_reason: null }] })}\n\n`,
+    `data: ${JSON.stringify({ error: { message: 'The prompt is too long', type: 'invalid_request_error', code: null, param: null } })}\n\n`,
+  ].join('');
+
+  it('a streamed failure that blames the request is an invalid_request_error, as buffered', () => {
+    const cases: Array<['openai-responses' | 'openai-chat-completions', string]> = [
+      ...[...REQUEST_FAILURE_CODES].map((code) => ['openai-responses', responsesFailedWith(code)] as ['openai-responses', string]),
+      ['openai-chat-completions', chatErrorFrame],
+    ];
+    for (const [from, sse] of cases) {
+      // A Chat client of a Chat seller gets the seller's own stream.
+      for (const to of (['anthropic-messages', 'openai-chat-completions'] as const).filter((client) => client !== from)) {
+        const streamed = streamedError(from, to, sse);
+        expect({ from, to, sse: sse.slice(-120), type: streamed.type }).toEqual({ from, to, sse: sse.slice(-120), type: 'invalid_request_error' });
+        expect(bufferedError(from, to, sse).type).toBe('invalid_request_error');
+      }
+    }
+  });
+
+  it('a streamed server failure stays an api_error, and a rate limit a rate limit, as buffered', () => {
+    for (const [code, messagesType, chatType] of [['server_error', 'api_error', 'server_error'], ['rate_limit_exceeded', 'rate_limit_error', 'rate_limit_exceeded']] as const) {
+      expect(streamedError('openai-responses', 'anthropic-messages', responsesFailedWith(code)).type).toBe(messagesType);
+      expect(bufferedError('openai-responses', 'anthropic-messages', responsesFailedWith(code)).type).toBe(messagesType);
+      expect(streamedError('openai-responses', 'openai-chat-completions', responsesFailedWith(code)).type).toBe(chatType);
+      expect(bufferedError('openai-responses', 'openai-chat-completions', responsesFailedWith(code)).type).toBe(chatType);
+    }
   });
 });
