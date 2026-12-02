@@ -6,6 +6,7 @@ import {
   extractReportedUsage,
   hasReasoningText,
   mapFinishReasonToAnthropicStopReason,
+  openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
   openAIResponsesMessageId,
   openAIResponsesReasoningItem,
@@ -753,12 +754,12 @@ export function normalizeAnthropicMessagesResponseBody(
     // A `redacted_thinking` block is opaque by design: there is nothing in it to translate.
     if (block.type === 'thinking') {
       // Thoughts after the answer began are dropped, as a stream drops them, never moved ahead of it.
-      if (output.length === 0 && typeof block.thinking === 'string' && hasReasoningText(block.thinking)) thoughts.push(block.thinking);
+      if (!output.some((item) => item.type !== 'text' || item.text.length > 0) && typeof block.thinking === 'string' && hasReasoningText(block.thinking)) thoughts.push(block.thinking);
       continue;
     }
     if (block.type === 'text') {
-      const text = typeof block.text === 'string' ? block.text : '';
-      if (text.length > 0) output.push({ type: 'text', text });
+      // Kept even when empty: an answer cut at a limit can be cut in an empty block. Renderers leave out empty text.
+      output.push({ type: 'text', text: typeof block.text === 'string' ? block.text : '' });
       continue;
     }
     if (block.type === 'tool_use') {
@@ -825,9 +826,9 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
   const text = textItems.map((item) => item.text).join('');
   const phase = textItems.find((item) => item.phase)?.phase;
   // A reply cut at its output limit, or by a content filter, is incomplete, as a Responses seller reports it.
-  // Every item is marked incomplete: which one was cut is not known, and none may pass for finished.
   const terminal = responsesTerminalStatus(response.stopReason);
-  const { status } = terminal;
+  // The item the answer was writing when it ended: a cut fell there, or in a tool call whose arguments stop mid-value.
+  const last = response.output.at(-1);
 
   if (response.reasoning) {
     output.push(openAIResponsesReasoningItem(response.id, response.reasoning, response.reasoningModel ?? response.model));
@@ -838,7 +839,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       type: 'message',
       id: openAIResponsesMessageId(response.id),
       role: 'assistant',
-      status,
+      status: openAIResponsesItemStatus(terminal, last?.type === 'text'),
       content: [{ type: 'output_text', text, annotations: [] }],
       ...(phase ? { phase } : {}),
     });
@@ -852,7 +853,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       call_id: item.id,
       name: item.name,
       arguments: stringifyToolArguments(item.arguments),
-      status,
+      status: openAIResponsesItemStatus(terminal, item === last, item.arguments),
     });
   }
 
