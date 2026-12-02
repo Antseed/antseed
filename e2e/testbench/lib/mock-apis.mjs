@@ -41,13 +41,15 @@ export function readUpstreamRequest(api, body) {
     const format = body.output_config?.format;
     return {
       content: JSON.stringify(body.messages ?? ''),
-      prompt: contentText(messages.findLast((message) => message?.role === 'user')?.content),
+      // A user turn that only returns tool results says nothing new: the prompt is the last one with text.
+      prompt: contentText(messages.findLast((message) => message?.role === 'user' && Boolean(contentText(message.content)))?.content),
       maxTokens: body.max_tokens ?? null,
       limitField: body.max_tokens !== undefined ? 'max_tokens' : null,
       toolsOffered: Array.isArray(body.tools) ? body.tools.map((tool) => ({ name: tool?.name, schema: tool?.input_schema })) : null,
       format: format?.type === 'json_schema' ? { name: null, schema: format.schema, strict: null } : null,
       messages: body.messages,
       system: body.system ?? null,
+      toolHistory: readToolHistory(api, body),
     };
   }
   if (api === 'responses') {
@@ -62,6 +64,7 @@ export function readUpstreamRequest(api, body) {
       format: format?.type === 'json_schema' ? { name: format.name ?? null, schema: format.schema, strict: format.strict ?? null } : null,
       messages: body.input,
       system: body.instructions ?? null,
+      toolHistory: readToolHistory(api, body),
     };
   }
   const messages = Array.isArray(body.messages) ? body.messages : [];
@@ -76,7 +79,36 @@ export function readUpstreamRequest(api, body) {
     format: format?.type === 'json_schema' ? { name: format.json_schema?.name ?? null, schema: format.json_schema?.schema, strict: format.json_schema?.strict ?? null } : null,
     messages: body.messages,
     system: null,
+    toolHistory: readToolHistory(api, body),
   };
+}
+
+/**
+ * The tool calls and tool results a request's history holds, in order, the same way in every API:
+ * `{ kind: 'call', id, name, arguments }` (arguments as a JSON string) and `{ kind: 'result', id, text }`.
+ */
+export function readToolHistory(api, body) {
+  const history = [];
+  const resultText = (content) => typeof content === 'string' ? content : contentText(content) ?? '';
+  if (api === 'messages') {
+    for (const message of Array.isArray(body.messages) ? body.messages : []) {
+      for (const block of Array.isArray(message?.content) ? message.content : []) {
+        if (block?.type === 'tool_use') history.push({ kind: 'call', id: block.id, name: block.name, arguments: JSON.stringify(block.input ?? {}) });
+        if (block?.type === 'tool_result') history.push({ kind: 'result', id: block.tool_use_id, text: resultText(block.content) });
+      }
+    }
+  } else if (api === 'responses') {
+    for (const item of Array.isArray(body.input) ? body.input : []) {
+      if (item?.type === 'function_call') history.push({ kind: 'call', id: item.call_id, name: item.name, arguments: item.arguments });
+      if (item?.type === 'function_call_output') history.push({ kind: 'result', id: item.call_id, text: resultText(item.output) });
+    }
+  } else {
+    for (const message of Array.isArray(body.messages) ? body.messages : []) {
+      for (const call of Array.isArray(message?.tool_calls) ? message.tool_calls : []) history.push({ kind: 'call', id: call.id, name: call.function?.name, arguments: call.function?.arguments });
+      if (message?.role === 'tool') history.push({ kind: 'result', id: message.tool_call_id, text: resultText(message.content) });
+    }
+  }
+  return history;
 }
 
 /** The tool names a request offers, in order. */

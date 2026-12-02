@@ -45,6 +45,8 @@ export const SHELL_WRITE_MARKER = '[shell-write]';
  *   output writes it.
  * - `rate-limited`: a 429 with `retry-after: 1` and the API's rate limit error. `server-error`: a 500 with the API's
  *   server error (`errorReply` in lib/mock-apis.mjs).
+ * - `history`: the text answer, to a request whose history holds a tool call and its result; each request records
+ *   them as `toolHistory` (`readToolHistory` in lib/mock-apis.mjs).
  *
  * A seller of another API gets the same replies in its own shapes (lib/mock-apis.mjs): `/v1/messages` answers as
  * Anthropic Messages and `/v1/responses` (or `/codex/responses`, the Codex backend path of the `openai-responses`
@@ -57,7 +59,7 @@ export const SHELL_WRITE_MARKER = '[shell-write]';
  * `max_output_tokens` or null), and the same facts in every API's terms: the last user turn's text (`prompt`), the
  * tools offered as `{ name, schema }` (`toolsOffered`) and the structured output asked for (`format`).
  */
-export const MOCK_SCRIPTS = ['text', 'tool', 'parallel', 'length', 'length-tool', 'capped-tool', 'filter', 'odd-finish', 'fail', 'no-finish', 'compact', 'think', 'cached', 'structured', 'rate-limited', 'server-error'];
+export const MOCK_SCRIPTS = ['text', 'tool', 'parallel', 'length', 'length-tool', 'capped-tool', 'filter', 'odd-finish', 'fail', 'no-finish', 'compact', 'think', 'cached', 'structured', 'rate-limited', 'server-error', 'history'];
 export const SCRIPTS_BY_API = {
   chat: MOCK_SCRIPTS,
   messages: MOCK_SCRIPTS.filter((script) => script !== 'think'),
@@ -73,6 +75,8 @@ export const SCRIPTED = {
   text: 'Scripted answer.',
   partialText: 'Scripted answer cut',
   toolName: 'get_weather',
+  // The result a `history` request's earlier tool call returned.
+  toolResult: 'Sunny, 21 degrees Celsius.',
   toolArguments: ['{"city":"Paris"}', '{"city":"Rome"}'],
   // Streamed in two pieces; joined they stop mid-value.
   cutToolArguments: ['{"city":', '"Par'],
@@ -387,7 +391,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
         method: request.method, path, api, model: body.model ?? null, stream: Boolean(body.stream), includeUsage: body.stream_options?.include_usage ?? null,
         maxTokens: read ? read.maxTokens : body.max_completion_tokens ?? body.max_tokens ?? null, limitField: read ? read.limitField : limitField(body),
         responseFormat: body.response_format ?? null, tools: body.tools ?? null,
-        ...(read ? { prompt: read.prompt ?? null, toolsOffered: read.toolsOffered, format: read.format, system: read.system } : {}),
+        ...(read ? { prompt: read.prompt ?? null, toolsOffered: read.toolsOffered, format: read.format, system: read.system, toolHistory: read.toolHistory } : {}),
         messages: read ? read.messages : body.messages, at: Date.now(),
       });
       // Only the latest requests keep what the seller was sent (see MOCK_MESSAGES_KEPT).

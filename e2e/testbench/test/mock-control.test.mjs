@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import { controlClient, newToken, startControlServer } from '../lib/control.mjs';
 import { MOCK_MESSAGES_KEPT, MOCK_USAGE, SCRIPTED, pauseMarker, scriptMarker, startMock } from '../lib/mock.mjs';
 import { createTestbenchApi, parseSse } from '../lib/tb.mjs';
+import { readToolHistory, readUpstreamRequest } from '../lib/mock-apis.mjs';
 
 describe('mock upstream', () => {
   it('answers every configured model: models, chat, streaming, images', async () => {
@@ -96,6 +97,17 @@ describe('mock upstream', () => {
     } finally {
       await mock.stop();
     }
+  });
+
+  it('reads a request\'s tool calls and results, and its prompt, the same way in every API', () => {
+    const args = '{"city":"Paris"}';
+    const expected = [{ kind: 'call', id: 'c1', name: 'f', arguments: args }, { kind: 'result', id: 'c1', text: 'Sunny.' }];
+    assert.deepEqual(readToolHistory('chat', { messages: [{ role: 'user', content: 'q' }, { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'f', arguments: args } }] }, { role: 'tool', tool_call_id: 'c1', content: 'Sunny.' }] }), expected);
+    const messages = { messages: [{ role: 'user', content: 'q' }, { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'f', input: { city: 'Paris' } }] }, { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: [{ type: 'text', text: 'Sunny.' }] }] }] };
+    assert.deepEqual(readToolHistory('messages', messages), expected);
+    // The tool results' user turn is not the prompt.
+    assert.equal(readUpstreamRequest('messages', messages).prompt, 'q');
+    assert.deepEqual(readToolHistory('responses', { input: [{ role: 'user', content: 'q' }, { type: 'function_call', call_id: 'c1', name: 'f', arguments: args }, { type: 'function_call_output', call_id: 'c1', output: 'Sunny.' }] }), expected);
   });
 
   it('writes SSE lines with no space after the colon when asked', async () => {

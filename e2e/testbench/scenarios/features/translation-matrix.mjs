@@ -66,7 +66,7 @@ export const topology = {
 export const CLIENTS = ['messages', 'chat', 'responses'];
 /** The APIs a seller can speak; each case's seller is one of them. */
 export const SELLERS = ['chat', 'messages', 'responses'];
-export const SCRIPTS = ['text', 'tool', 'parallel', 'length', 'length-tool', 'capped-tool', 'filter', 'odd-finish', 'fail', 'no-finish', 'compact', 'think', 'cached', 'structured', 'rate-limited', 'server-error'];
+export const SCRIPTS = ['text', 'tool', 'parallel', 'length', 'length-tool', 'capped-tool', 'filter', 'odd-finish', 'fail', 'no-finish', 'compact', 'think', 'cached', 'structured', 'rate-limited', 'server-error', 'history'];
 /** A case's id: `<client>-<stream|json>-<script>`, after `<api>-seller-` unless its seller speaks Chat Completions. */
 export const caseId = ({ seller = 'chat', client, mode, script }) => `${seller === 'chat' ? '' : `${seller}-seller-`}${client}-${mode}-${script}`;
 /** Behaviours a real model produces too: the cases that run with `--live` (see the header). */
@@ -102,7 +102,7 @@ function bothModes(client, script, entry) {
 
 // Upstream behaviours that only a stream has.
 const STREAM_ONLY = new Set(['no-finish', 'compact']);
-const TOOL_SCRIPTS = new Set(['tool', 'parallel', 'length-tool', 'capped-tool']);
+const TOOL_SCRIPTS = new Set(['tool', 'parallel', 'length-tool', 'capped-tool', 'history']);
 // Room for a reasoning model to finish the cases that must not be cut.
 export const MAX_TOKENS = 256;
 // The smallest `max_output_tokens` the Responses API accepts, small enough that a real model is cut too.
@@ -115,8 +115,12 @@ const CASE_SHAPE = {
   parallel: { prompt: 'What is the weather in Paris and in Rome? Call get_weather once for each city, both calls in this one turn.' },
   length: { prompt: 'Write a long essay on the history of Paris.', maxTokens: CUT_MAX_TOKENS },
   structured: { prompt: `${QUESTION} Answer with the city and a temperature in degrees Celsius.`, structured: true },
+  // A second turn: the model called the tool for the question, and its result follows.
+  history: { prompt: `${QUESTION} Use the get_weather tool.`, history: true },
 };
-const shapeOf = (script) => ({ prompt: QUESTION, tools: TOOL_SCRIPTS.has(script), structured: false, maxTokens: MAX_TOKENS, ...CASE_SHAPE[script] });
+const shapeOf = (script) => ({ prompt: QUESTION, tools: TOOL_SCRIPTS.has(script), structured: false, history: false, maxTokens: MAX_TOKENS, ...CASE_SHAPE[script] });
+/** The earlier turn a `history` case sends: one call to the offered tool, with its client API's own id, and its result. */
+const HISTORY_CALL = { messages: 'toolu_history_1', chat: 'call_history_1', responses: 'call_history_1' };
 
 // Every stop_reason the Messages API defines (`StopReason` in @anthropic-ai/sdk).
 // Every `incomplete_details.reason` the Responses API defines (`Response.IncompleteDetails` in openai).
@@ -365,6 +369,14 @@ export function expectations({ seller = 'chat', client, script, stream, seen, li
     }
   }
 
+  if (upstream && !live && shape.history) {
+    // The earlier turn reached the seller whole: the call and its result, paired by one id, in the seller's API.
+    const [call, result, ...rest] = Array.isArray(upstream.toolHistory) ? upstream.toolHistory : [];
+    expect('the upstream got the earlier tool call and its result, paired by one id', rest.length === 0 && call?.kind === 'call' && result?.kind === 'result'
+      && isId(call.id) && call.id === result.id && call.name === WEATHER.name && isDeepStrictEqual(parseArgs(call.arguments), paris) && result.text === SCRIPTED.toolResult);
+    if (native) exact('the upstream got the call\'s own id', call?.id === HISTORY_CALL[client]);
+  }
+
   if (ERROR_SCRIPTS.has(script)) {
     // The upstream's error reaches the client with its status class, as the error its own API writes.
     const rateLimited = script === 'rate-limited';
@@ -428,13 +440,13 @@ export function expectations({ seller = 'chat', client, script, stream, seen, li
   if (client === 'messages') {
     // A finish reason outside the Chat Completions set on a whole answer with no call is a finished answer. Passed
     // through, a Messages seller's own stop reason reaches the client as it wrote it.
-    const stop = { text: 'end_turn', compact: 'end_turn', cached: 'end_turn', think: 'end_turn', structured: 'end_turn', 'odd-finish': 'end_turn', tool: 'tool_use', parallel: 'tool_use', length: 'max_tokens', 'length-tool': 'max_tokens', 'capped-tool': 'max_tokens', filter: 'refusal',
+    const stop = { text: 'end_turn', history: 'end_turn', compact: 'end_turn', cached: 'end_turn', think: 'end_turn', structured: 'end_turn', 'odd-finish': 'end_turn', tool: 'tool_use', parallel: 'tool_use', length: 'max_tokens', 'length-tool': 'max_tokens', 'capped-tool': 'max_tokens', filter: 'refusal',
       ...(native ? { 'capped-tool': 'tool_use', 'odd-finish': SCRIPTED.oddFinishReason } : {}) }[script];
     if (stop) expect(`stop_reason ${stop}`, seen.stopReason === stop);
     if (native) exact('the seller\'s id and model', seen.id === `msg_${id}` && seen.model === model);
     expect('usage with input and output tokens', seen.usage?.input_tokens > 0 && seen.usage?.output_tokens > 0);
     if (script === 'text') expect('some text', seen.text.length > 0);
-    if (['text', 'compact', 'cached', 'odd-finish'].includes(script)) exact('the whole text', seen.text === SCRIPTED.text);
+    if (['text', 'compact', 'cached', 'odd-finish', 'history'].includes(script)) exact('the whole text', seen.text === SCRIPTED.text);
     if (script === 'think') expect('the text without the leaked think block, and no thinking block unasked', seen.text === SCRIPTED.text && !seen.blockTypes.includes('thinking'));
     if (script === 'length' || script === 'filter') exact('the text that came before the cut', seen.text === SCRIPTED.partialText);
     if (script === 'tool') { expect('a tool_use block for the offered tool, with a city', weatherCalls(1)); exact('one tool_use block with its input', wholeCalls([paris])); }
@@ -458,12 +470,12 @@ export function expectations({ seller = 'chat', client, script, stream, seen, li
     if (native) exact('the seller\'s id and model', seen.id === `chatcmpl-${id}` && seen.model === model);
     else expect('an id and the model asked for', isId(seen.id) && (live || seen.model === model));
     const finish = native
-      ? { text: 'stop', compact: 'stop', cached: 'stop', think: 'stop', structured: 'stop', tool: 'tool_calls', parallel: 'tool_calls', length: 'length', 'length-tool': 'length', 'capped-tool': 'tool_calls', filter: 'content_filter', 'odd-finish': SCRIPTED.oddFinishReason }[script]
-      : { text: 'stop', compact: 'stop', cached: 'stop', structured: 'stop', 'odd-finish': 'stop', tool: 'tool_calls', parallel: 'tool_calls', length: 'length', 'length-tool': 'length', 'capped-tool': cutProvable ? 'length' : 'tool_calls', filter: 'content_filter' }[script];
+      ? { text: 'stop', history: 'stop', compact: 'stop', cached: 'stop', think: 'stop', structured: 'stop', tool: 'tool_calls', parallel: 'tool_calls', length: 'length', 'length-tool': 'length', 'capped-tool': 'tool_calls', filter: 'content_filter', 'odd-finish': SCRIPTED.oddFinishReason }[script]
+      : { text: 'stop', history: 'stop', compact: 'stop', cached: 'stop', structured: 'stop', 'odd-finish': 'stop', tool: 'tool_calls', parallel: 'tool_calls', length: 'length', 'length-tool': 'length', 'capped-tool': cutProvable ? 'length' : 'tool_calls', filter: 'content_filter' }[script];
     expect(`finish_reason ${finish}`, seen.finishReason === finish);
     expect('usage with prompt and completion tokens', seen.usage?.prompt_tokens > 0 && seen.usage?.completion_tokens > 0);
     if (script === 'text') expect('some text', seen.text.length > 0);
-    if (['text', 'compact', 'cached', 'odd-finish'].includes(script)) exact('the whole text', seen.text === SCRIPTED.text);
+    if (['text', 'compact', 'cached', 'odd-finish', 'history'].includes(script)) exact('the whole text', seen.text === SCRIPTED.text);
     // Passed through untouched: the think markup is the seller's own text.
     if (script === 'think') exact('the text exactly as the seller wrote it', seen.text === SCRIPTED.thinkText);
     if (script === 'length') exact('the text that came before the cut', seen.text === SCRIPTED.partialText);
@@ -485,7 +497,7 @@ export function expectations({ seller = 'chat', client, script, stream, seen, li
     if (native) exact('the seller\'s id and model', seen.id === `resp_${id}` && seen.model === model);
     expect('usage with input and output tokens', seen.usage?.input_tokens > 0 && seen.usage?.output_tokens > 0);
     if (script === 'text') expect('some text', seen.text.length > 0);
-    if (['text', 'compact', 'cached', 'odd-finish'].includes(script)) exact('the whole text', seen.text === SCRIPTED.text);
+    if (['text', 'compact', 'cached', 'odd-finish', 'history'].includes(script)) exact('the whole text', seen.text === SCRIPTED.text);
     if (script === 'think') expect('the text without the leaked think block, and no reasoning item unasked', seen.text === SCRIPTED.text && !seen.itemTypes.includes('reasoning'));
     // A reasoning model can spend its whole limit before it writes a message; one it wrote ends the output, cut.
     if (script === 'length') expect('the last item, if a message, is incomplete', seen.messages.length === 0 || (seen.itemTypes.at(-1) === 'message' && seen.messages.at(-1).status === 'incomplete'));
@@ -500,7 +512,7 @@ export function expectations({ seller = 'chat', client, script, stream, seen, li
       exact('the cut arguments as sent', calls.length === 1 && calls[0].arguments === cutArguments);
     }
     // A finished answer with text: its message items are finished too.
-    if (['text', 'compact', 'cached', 'think', 'structured', 'odd-finish'].includes(script)) expect('every message is completed', seen.messages.length >= 1 && seen.messages.every((message) => message.status === 'completed'));
+    if (['text', 'compact', 'cached', 'think', 'structured', 'odd-finish', 'history'].includes(script)) expect('every message is completed', seen.messages.length >= 1 && seen.messages.every((message) => message.status === 'completed'));
     if (script === 'structured') { expect('output_text is a JSON object of the schema', structuredOk); exact('the seller\'s JSON', seen.text === SCRIPTED.structured); }
     if (script === 'cached') expect('input_tokens with cached_tokens inside them', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.input_tokens_details?.cached_tokens === SCRIPTED.cachedTokens && seen.usage?.output_tokens === MOCK_USAGE.completion_tokens);
     exact('the usage', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.output_tokens === outputTokens);
@@ -565,8 +577,13 @@ export async function runMatrix(tb, { sellers }) {
 
   const ask = {
     async messages(prompt, stream, shape, model) {
+      const messages = shape.history ? [
+        { role: 'user', content: prompt },
+        { role: 'assistant', content: [{ type: 'tool_use', id: HISTORY_CALL.messages, name: WEATHER.name, input: parseArgs(SCRIPTED.toolArguments[0]) }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: HISTORY_CALL.messages, content: SCRIPTED.toolResult }] },
+      ] : [{ role: 'user', content: prompt }];
       const params = {
-        model, max_tokens: shape.maxTokens, messages: [{ role: 'user', content: prompt }],
+        model, max_tokens: shape.maxTokens, messages,
         ...(shape.tools ? { tools: NATIVE_TOOLS.messages } : {}),
         ...(shape.structured ? { output_config: { format: { type: 'json_schema', schema: FORECAST.schema } } } : {}),
       };
@@ -575,8 +592,13 @@ export async function runMatrix(tb, { sellers }) {
       return { ...seenByMessages(result), streamedText: text };
     },
     async chat(prompt, stream, shape, model) {
+      const messages = shape.history ? [
+        { role: 'user', content: prompt },
+        { role: 'assistant', content: null, tool_calls: [{ id: HISTORY_CALL.chat, type: 'function', function: { name: WEATHER.name, arguments: SCRIPTED.toolArguments[0] } }] },
+        { role: 'tool', tool_call_id: HISTORY_CALL.chat, content: SCRIPTED.toolResult },
+      ] : [{ role: 'user', content: prompt }];
       const params = {
-        model, max_completion_tokens: shape.maxTokens, messages: [{ role: 'user', content: prompt }],
+        model, max_completion_tokens: shape.maxTokens, messages,
         ...(shape.tools ? { tools: CHAT_TOOLS } : {}),
         ...(shape.structured ? { response_format: CHAT_FORMAT } : {}),
       };
@@ -585,8 +607,13 @@ export async function runMatrix(tb, { sellers }) {
       return { ...seenByChat(result), streamedText: text };
     },
     async responses(prompt, stream, shape, model) {
+      const input = shape.history ? [
+        { role: 'user', content: prompt },
+        { type: 'function_call', call_id: HISTORY_CALL.responses, name: WEATHER.name, arguments: SCRIPTED.toolArguments[0] },
+        { type: 'function_call_output', call_id: HISTORY_CALL.responses, output: SCRIPTED.toolResult },
+      ] : prompt;
       const params = {
-        model, max_output_tokens: shape.maxTokens, input: prompt,
+        model, max_output_tokens: shape.maxTokens, input,
         ...(shape.tools ? { tools: NATIVE_TOOLS.responses } : {}),
         ...(shape.structured ? { text: { format: { type: 'json_schema', name: FORECAST.name, schema: FORECAST.schema, strict: true } } } : {}),
       };
