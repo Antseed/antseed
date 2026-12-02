@@ -1538,9 +1538,11 @@ test('connected_app_first_request waits past the window for the final check', as
   assert.deepEqual(events.map((props) => props['outcome']), ['request_seen']);
 });
 
-const settle = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+// The watch tests run on mocked timers and clock, so a busy machine cannot move a poll past the deadline.
+const flushChecks = () => new Promise((resolve) => setImmediate(resolve));
 
-test('first-request watch checks once more at the deadline', async () => {
+test('first-request watch checks once more at the deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
   let requestSent = false;
   let checks = 0;
   let seen = 0;
@@ -1550,16 +1552,21 @@ test('first-request watch checks once more at the deadline', async () => {
     check: async () => { checks += 1; return requestSent; },
     onSeen: () => { seen += 1; },
   });
-  await settle(30); // one regular check ran and found nothing
+  t.mock.timers.tick(25); // one regular check runs and finds nothing
+  await flushChecks();
+  assert.equal(checks, 1);
   requestSent = true; // lands after the last regular check
-  await settle(60);
+  t.mock.timers.tick(15); // the deadline
+  await flushChecks();
+  assert.equal(checks, 2);
   assert.equal(seen, 1);
-  const after = checks;
-  await settle(60);
-  assert.equal(checks, after, 'the watch stops after the request is seen');
+  t.mock.timers.tick(100);
+  await flushChecks();
+  assert.equal(checks, 2, 'the watch stops after the request is seen');
 });
 
-test('first-request watch stops after the deadline check finds nothing', async () => {
+test('first-request watch stops after the deadline check finds nothing', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
   let checks = 0;
   let seen = 0;
   startFirstRequestWatch({
@@ -1568,34 +1575,45 @@ test('first-request watch stops after the deadline check finds nothing', async (
     check: async () => { checks += 1; return false; },
     onSeen: () => { seen += 1; },
   });
-  await settle(60);
-  const after = checks;
-  assert.ok(after >= 2);
-  await settle(50);
-  assert.equal(checks, after);
+  for (let elapsed = 0; elapsed < 30; elapsed += 10) {
+    t.mock.timers.tick(10);
+    await flushChecks();
+  }
+  // The polls at 10 and 20 ms, then the deadline check at 30 ms (the poll due then is skipped).
+  assert.equal(checks, 3);
+  t.mock.timers.tick(100);
+  await flushChecks();
+  assert.equal(checks, 3);
   assert.equal(seen, 0);
 });
 
-test('first-request watch runs the deadline check after one still in flight', async () => {
+test('first-request watch runs the deadline check after one still in flight', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
   let requestSent = false;
   let calls = 0;
   let seen = 0;
+  let finishFirstCheck: (result: boolean) => void = () => {};
   startFirstRequestWatch({
     deadlineMs: Date.now() + 20,
     pollIntervalMs: 10,
     check: async () => {
       calls += 1;
-      const result = requestSent;
-      if (calls === 1) await settle(40); // slow check spans the deadline, saw no request
-      return result;
+      if (calls === 1) return new Promise<boolean>((resolve) => { finishFirstCheck = resolve; });
+      return requestSent;
     },
     onSeen: () => { seen += 1; },
   });
-  await settle(15);
-  requestSent = true;
-  await settle(80);
-  assert.equal(seen, 1);
+  t.mock.timers.tick(10); // the first poll starts a slow check
+  await flushChecks();
+  assert.equal(calls, 1);
+  requestSent = true; // lands while that check is still running
+  t.mock.timers.tick(10); // the deadline: its check waits for the one in flight
+  await flushChecks();
+  assert.equal(calls, 1);
+  finishFirstCheck(false); // the slow check ends, having seen no request
+  await flushChecks();
   assert.equal(calls, 2);
+  assert.equal(seen, 1);
 });
 
 test('runtime_stopped_on_window_close waits for delivery', async (t) => {
