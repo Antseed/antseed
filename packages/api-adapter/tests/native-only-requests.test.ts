@@ -133,6 +133,25 @@ describe('a Responses cache prewarm', () => {
     expect(decode(result!.request.body).max_tokens).toBe(0);
   });
 
+  // Messages rejects max_tokens 0 with stream: true or a tool_choice that forces a tool call.
+  const tools = [{ type: 'function', name: 'f', parameters: { type: 'object' } }];
+  const rejectedWithZero: Array<[string, Record<string, unknown>, string]> = [
+    ['streamed', { ...prewarm, stream: true }, 'stream'],
+    ['forcing a tool call (required)', { ...prewarm, tools, tool_choice: 'required' }, 'tool_choice'],
+    ['forcing a named tool call', { ...prewarm, tools, tool_choice: { type: 'function', name: 'f' } }, 'tool_choice'],
+  ];
+  for (const [label, body, param] of rejectedWithZero) {
+    it(`is not translated to Messages when ${label}, which a max_tokens 0 request may not be`, () => {
+      expect(translate('openai-responses', 'anthropic-messages', request('/v1/responses', body))).toBeNull();
+      expect(untranslatableRequest?.('openai-responses', 'anthropic-messages', request('/v1/responses', body))).toMatchObject({ param });
+    });
+  }
+
+  it('still becomes max_tokens 0 when its tool_choice does not force a call', () => {
+    const body = { ...prewarm, tools, tool_choice: 'auto', stream: false };
+    expect(decode(translate('openai-responses', 'anthropic-messages', request('/v1/responses', body))!.request.body).max_tokens).toBe(0);
+  });
+
   it('nor is a request that asks for no generation (generate: false)', () => {
     for (const to of OTHERS['openai-responses']!) {
       expect(translate('openai-responses', to, request('/v1/responses', { ...RESPONSES, generate: false }))).toBeNull();

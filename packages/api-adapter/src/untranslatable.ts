@@ -37,7 +37,8 @@ const API_NAMES: Partial<Record<ServiceApiProtocol, string>> = {
  *   `prompt`, an `item_reference` input item; a Messages `thread` that continues a stored one.
  * - A request that asks for no output: Responses `generate: false`, and a Responses cache prewarm
  *   (`prompt_cache_options.prewarm`) toward Chat Completions, which has no prewarm. Toward Messages a
- *   prewarm becomes `max_tokens: 0`, the Messages prewarm.
+ *   prewarm becomes `max_tokens: 0`, the Messages prewarm, unless it streams or forces a tool call,
+ *   which Messages refuses with `max_tokens: 0`.
  * - An output limit of zero: an OpenAI one is not a Messages prewarm, and a Messages prewarm
  *   (`max_tokens: 0`) is not an OpenAI generation.
  *
@@ -121,10 +122,23 @@ function untranslatableResponsesRequest(
   if (prewarm && to !== 'anthropic-messages') {
     return refuse('prompt_cache_options.prewarm', `A prompt-cache prewarm generates nothing; the ${API_NAMES[to]} API cannot express it.`);
   }
+  // Messages rejects a max_tokens 0 request that streams or forces a tool call.
+  if (prewarm && body.stream === true) {
+    return refuse('stream', 'A streamed prompt-cache prewarm has no Anthropic Messages form: Messages prewarms only without streaming.');
+  }
+  if (prewarm && forcesToolCall(body.tool_choice)) {
+    return refuse('tool_choice', 'A prompt-cache prewarm that forces a tool call has no Anthropic Messages form.');
+  }
   if (!prewarm && body.max_output_tokens === 0 && to === 'anthropic-messages') {
     return refuse('max_output_tokens', ZERO_LIMIT_REASON('max_output_tokens'));
   }
   return null;
+}
+
+/** A Responses `tool_choice` the Messages renderer turns into `{ type: 'any' }` or `{ type: 'tool' }`. */
+function forcesToolCall(toolChoice: unknown): boolean {
+  if (toolChoice === 'required') return true;
+  return !!toolChoice && typeof toolChoice === 'object' && (toolChoice as Record<string, unknown>).type === 'function';
 }
 
 /** An `item_reference` input item: `{ type: 'item_reference', id }`, whose `type` is optional. */
