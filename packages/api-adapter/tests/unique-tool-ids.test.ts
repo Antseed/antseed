@@ -286,3 +286,68 @@ describe('tool call ids in one translated answer', () => {
     expect(calls[0].call_id).toBe('fc_abc');
   });
 });
+
+function sentBody(from: ServiceApiProtocol, to: ServiceApiProtocol, path: string, body: Record<string, unknown>): Record<string, any> {
+  const transformed = transformRequest({
+    requestId: 'r',
+    method: 'POST',
+    path,
+    headers: { 'content-type': 'application/json', ...(from === 'anthropic-messages' ? { 'anthropic-version': '2023-06-01' } : {}) },
+    body: encoder.encode(JSON.stringify(body)),
+  }, { from, to });
+  return JSON.parse(decoder.decode(transformed!.request.body)) as Record<string, any>;
+}
+
+/** A Chat history of two assistant turns, each calling with `ids[i]` and answered with `results[i]`. */
+function chatHistory(ids: [string, string], results: [string, string] = ['sunny', 'rainy']): Record<string, unknown> {
+  return {
+    model: 'example-model',
+    messages: [
+      { role: 'user', content: 'Weather in Paris, then in Rome?' },
+      { role: 'assistant', content: null, tool_calls: [{ id: ids[0], type: 'function', function: { name: 'get_weather', arguments: '{"city":"Paris"}' } }] },
+      { role: 'tool', tool_call_id: ids[0], content: results[0] },
+      { role: 'assistant', content: null, tool_calls: [{ id: ids[1], type: 'function', function: { name: 'get_weather', arguments: '{"city":"Rome"}' } }] },
+      { role: 'tool', tool_call_id: ids[1], content: results[1] },
+    ],
+  };
+}
+
+describe('a tool call id a Chat history reuses in a later turn', () => {
+  const reused: [string, string] = ['functions.get_weather:0', 'functions.get_weather:0'];
+
+  it('reaches a Responses seller as two calls with distinct ids, each output after the call it answers', () => {
+    const sent = sentBody('openai-chat-completions', 'openai-responses', '/v1/chat/completions', chatHistory(reused));
+    const items = sent.input.filter((item: Record<string, any>) => item.type === 'function_call' || item.type === 'function_call_output');
+    expect(items.map((item: Record<string, any>) => item.type)).toEqual(['function_call', 'function_call_output', 'function_call', 'function_call_output']);
+    const [first, firstOutput, second, secondOutput] = items;
+    expectDistinct([first.call_id, second.call_id]);
+    expectDistinct([first.id, second.id]);
+    expect(firstOutput.call_id).toBe(first.call_id);
+    expect(firstOutput.output).toBe('sunny');
+    expect(secondOutput.call_id).toBe(second.call_id);
+    expect(secondOutput.output).toBe('rainy');
+  });
+
+  it('reaches a Messages seller as two tool_use blocks with distinct ids, each result naming its own call', () => {
+    const sent = sentBody('openai-chat-completions', 'anthropic-messages', '/v1/chat/completions', chatHistory(reused));
+    const blocks = sent.messages.flatMap((message: Record<string, any>) => message.content)
+      .filter((block: Record<string, any>) => block.type === 'tool_use' || block.type === 'tool_result');
+    expect(blocks.map((block: Record<string, any>) => block.type)).toEqual(['tool_use', 'tool_result', 'tool_use', 'tool_result']);
+    const [first, firstResult, second, secondResult] = blocks;
+    expectDistinct([first.id, second.id]);
+    expect(firstResult.tool_use_id).toBe(first.id);
+    expect(JSON.stringify(firstResult.content)).toContain('sunny');
+    expect(secondResult.tool_use_id).toBe(second.id);
+    expect(JSON.stringify(secondResult.content)).toContain('rainy');
+  });
+
+  it('leaves a history with distinct ids as it was', () => {
+    const responses = sentBody('openai-chat-completions', 'openai-responses', '/v1/chat/completions', chatHistory(['call_a', 'call_b']));
+    expect(responses.input.filter((item: Record<string, any>) => item.type !== 'message').map((item: Record<string, any>) => item.call_id))
+      .toEqual(['fc_call_a', 'fc_call_a', 'fc_call_b', 'fc_call_b']);
+    const messages = sentBody('openai-chat-completions', 'anthropic-messages', '/v1/chat/completions', chatHistory(['call_a', 'call_b']));
+    expect(messages.messages.flatMap((message: Record<string, any>) => message.content)
+      .filter((block: Record<string, any>) => block.type === 'tool_use' || block.type === 'tool_result')
+      .map((block: Record<string, any>) => block.id ?? block.tool_use_id)).toEqual(['call_a', 'call_a', 'call_b', 'call_b']);
+  });
+});

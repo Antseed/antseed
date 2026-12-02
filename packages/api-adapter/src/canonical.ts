@@ -449,6 +449,41 @@ export function madeUpCallId(prefix: string, responseId: string, index: number):
   return `${prefix}_${responseId.replace(/[^a-zA-Z0-9_-]/g, '_')}_${index + 1}`;
 }
 
+/**
+ * The ids a request's calls and their outputs get at a target that needs each call's id unique: a Responses
+ * `call_id` is "The unique ID of the function tool call", a Messages `tool_use.id` "A unique identifier for this
+ * particular tool use block". Chat Completions states no such rule for a tool call's id, so a client may reuse
+ * one in a later turn (`functions.get_weather:0`). Each call gets its own id (`render`'s form of the client's,
+ * made unique), and each output the id of the earliest call with its client id that no output answered yet.
+ * A history whose ids are distinct keeps the ids `render` gives.
+ */
+function createCallIdPairing(render: (id: string) => string): { call(id: string): string; output(id: string): string } {
+  const take = createUniqueIds();
+  const unanswered = new Map<string, string[]>();
+  const latest = new Map<string, string>();
+  // An output that came before any call with its id: a call with that id later on is the one it answers.
+  const early = new Map<string, string>();
+  return {
+    call(id) {
+      const answered = early.get(id);
+      early.delete(id);
+      const assigned = answered ?? take(render(id));
+      if (answered === undefined) unanswered.set(id, [...(unanswered.get(id) ?? []), assigned]);
+      latest.set(id, assigned);
+      return assigned;
+    },
+    output(id) {
+      const open = unanswered.get(id)?.shift();
+      if (open !== undefined) return open;
+      const known = latest.get(id) ?? early.get(id);
+      if (known !== undefined) return known;
+      const assigned = take(render(id));
+      early.set(id, assigned);
+      return assigned;
+    },
+  };
+}
+
 function responseFunctionCallId(id: string): string {
   return id.startsWith('fc_') ? id : `fc_${id}`;
 }
@@ -587,18 +622,9 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   options: { includeUser?: boolean } = {},
 ): Record<string, unknown> {
   const input: unknown[] = [];
-  // Each of the client's call ids becomes one Responses call_id, the same for the call and its output, and no
-  // two become one: `abc` and `fc_abc` would both be `fc_abc`.
-  const takeCallId = createUniqueIds();
-  const callIds = new Map<string, string>();
-  const callIdFor = (id: string): string => {
-    let callId = callIds.get(id);
-    if (callId === undefined) {
-      callId = takeCallId(responseFunctionCallId(id));
-      callIds.set(id, callId);
-    }
-    return callId;
-  };
+  // Each of the client's calls gets one Responses call_id, the same for the call and its output, and no two
+  // become one: `abc` and `fc_abc` would both be `fc_abc`, and a Chat history may reuse an id in a later turn.
+  const callIds = createCallIdPairing(responseFunctionCallId);
 
   for (const item of request.input) {
     if (item.type === 'message') {
@@ -616,7 +642,7 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
       continue;
     }
     if (item.type === 'function_call') {
-      const id = callIdFor(item.id);
+      const id = callIds.call(item.id);
       input.push({
         type: 'function_call',
         id,
@@ -628,7 +654,7 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
     }
     input.push({
       type: 'function_call_output',
-      call_id: callIdFor(item.callId),
+      call_id: callIds.output(item.callId),
       output: typeof item.output === 'string' ? item.output : renderCanonicalContentToOpenAIResponses(item.output),
     });
   }
@@ -861,6 +887,8 @@ export function renderCanonicalRequestToAnthropicMessagesBody(source: CanonicalL
   let request = source;
   const messages: Array<{ role: 'user' | 'assistant'; content: unknown[] }> = [];
   const plan = resolveCachePlan(request);
+  // Each call's tool_use id is its own, and each result names the call it answers (see createCallIdPairing).
+  const toolIds = createCallIdPairing(messagesToolId);
 
   const appendBlock = (role: 'user' | 'assistant', block: Record<string, unknown>): void => {
     const previous = messages[messages.length - 1];
@@ -885,14 +913,14 @@ export function renderCanonicalRequestToAnthropicMessagesBody(source: CanonicalL
     } else if (item.type === 'function_call') {
       appendBlock('assistant', {
         type: 'tool_use',
-        id: messagesToolId(item.id),
+        id: toolIds.call(item.id),
         name: item.name,
         input: parseToolArguments(item.arguments),
       });
     } else {
       appendBlock('user', {
         type: 'tool_result',
-        tool_use_id: messagesToolId(item.callId),
+        tool_use_id: toolIds.output(item.callId),
         content: typeof item.output === 'string' ? item.output : renderCanonicalContentToAnthropic(item.output),
       });
     }
