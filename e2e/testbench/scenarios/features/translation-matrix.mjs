@@ -297,7 +297,13 @@ export function expectations({ client, script, stream, seen, live = false, upstr
     if (script === 'length' || script === 'filter') exact('the text that came before the cut, in an incomplete message', seen.text === SCRIPTED.partialText && seen.messages.length === 1 && seen.messages[0].status === 'incomplete');
     if (script === 'tool') { expect('a completed function_call to the offered tool, with a city', weatherCalls(1) && calls.every((call) => call.status === 'completed')); exact('one completed function_call with its arguments', wholeCalls([paris])); }
     if (script === 'parallel') { expect('two or more completed function_calls, each with its own id and a city', weatherCalls(2) && calls.every((call) => call.status === 'completed')); exact('two function_calls, each with its own id and arguments', wholeCalls([paris, rome])); }
-    if (script === 'length-tool' || script === 'capped-tool') expect('the cut call is an incomplete function_call, never a completed one', calls.length === 1 && calls[0].status === 'incomplete');
+    if (script === 'length-tool' || script === 'capped-tool') {
+      expect('the cut call is an incomplete function_call, never a completed one', calls.length === 1 && calls[0].status === 'incomplete');
+      expect('the cut call names the offered tool, under a call_id', calls.length === 1 && calls[0].name === SCRIPTED.toolName && isId(calls[0].id));
+      exact('the cut arguments as sent', calls.length === 1 && calls[0].arguments === SCRIPTED.cutToolArguments.join(''));
+    }
+    // A finished answer with text: its message items are finished too.
+    if (['text', 'compact', 'cached', 'think', 'structured'].includes(script)) expect('every message is completed', seen.messages.length >= 1 && seen.messages.every((message) => message.status === 'completed'));
     if (script === 'structured') { expect('output_text is a JSON object of the schema', structuredOk); exact('the seller\'s JSON', seen.text === SCRIPTED.structured); }
     if (script === 'cached') expect('input_tokens with cached_tokens inside them', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.input_tokens_details?.cached_tokens === SCRIPTED.cachedTokens && seen.usage?.output_tokens === MOCK_USAGE.completion_tokens);
     if (script === 'text') exact('the usage', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.output_tokens === MOCK_USAGE.completion_tokens);

@@ -77,6 +77,20 @@ describe('translation matrix', () => {
     assert.deepEqual(failed(expectations({ client: 'responses', script: 'fail', stream: true, seen: failedResponse({ code: 'server_error', message: '' }) })), ['ends as response.failed with an error the Responses API defines, never completed']);
   });
 
+  it('holds a Responses answer\'s items to their name, id and status', () => {
+    const usage = { input_tokens: 10, output_tokens: 8 };
+    const cutCall = { id: 'call_scripted_0', name: 'get_weather', status: 'incomplete', arguments: '{"city":"Par', input: undefined };
+    const cut = { status: 'incomplete', incompleteReason: 'max_output_tokens', text: '', itemTypes: ['function_call'], messages: [], calls: [cutCall], usage };
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'length-tool', stream: true, seen: cut })), []);
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'capped-tool', stream: false, seen: { ...cut, calls: [{ ...cutCall, name: undefined }] } })), ['the cut call names the offered tool, under a call_id']);
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'length-tool', stream: false, seen: { ...cut, calls: [{ ...cutCall, id: '' }] } })), ['the cut call names the offered tool, under a call_id']);
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'length-tool', stream: false, seen: { ...cut, calls: [{ ...cutCall, arguments: '{}' }] } })), ['the cut arguments as sent']);
+    // A finished answer's message is completed too.
+    const text = { status: 'completed', incompleteReason: null, text: 'Scripted answer.', itemTypes: ['message'], messages: [{ status: 'completed' }], calls: [], usage };
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'text', stream: true, seen: text })), []);
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'text', stream: true, seen: { ...text, messages: [{ status: 'incomplete' }] } })), ['every message is completed']);
+  });
+
   it('checks what the upstream was sent only against the mock', () => {
     const seen = { finishReason: 'stop', text: '{"city":"Paris","temperature_c":21}', calls: [], usage: { prompt_tokens: 10, completion_tokens: 8 } };
     const upstream = { maxTokens: 64, responseFormat: null };
