@@ -1144,8 +1144,13 @@ const RESPONSES_ERROR_CODES = new Map([
 function createResponsesStreamRenderer(options: StreamTransformInternals): ProtocolStreamRenderer {
   let sequenceNumber = 0;
   let responseCreated = false;
-  let outputStarted = false;
+  // All the answer's text, the response's `output_text`.
   let textBuffer = '';
+  // Each run of text between tool calls is its own message item, in the order the seller wrote it: the n-th
+  // (from 0) takes the n+1-th message id, and the output_index it had when it opened.
+  const messages: Array<{ outputIndex: number; text: string }> = [];
+  // A tool call started after the last message opened: the next text opens a new message.
+  let toolCallSinceMessage = false;
   // Reasoning the model writes before its answer: the first output item, streamed as it comes
   // (a long think would otherwise leave the client's stream silent) and closed when the answer starts.
   let reasoning: 'none' | 'open' | 'closed' = 'none';
@@ -1157,12 +1162,13 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   const createdAt = Math.floor(Date.now() / 1000);
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
   // Each output item takes the next output_index when it first appears, whatever the order: reasoning,
-  // the message and each tool call. A tool call can start before the text.
+  // each message and each tool call. A tool call can start before the text.
   let nextOutputIndex = 0;
-  let messageOutputIndex: number | null = null;
   const toolOutputIndexes = new Map<number, number>();
   // The item the answer opened or wrote to last, its text or a tool call's index: where a cut at a limit fell.
   let lastWritten: 'text' | number | null = null;
+  // The message the last text went to, or would open (`messages.length`) when it has none yet.
+  let lastWrittenMessage = 0;
   // The answer has ended, finished or failed: nothing more goes out, keep-alives included.
   let responseEnded = false;
 
@@ -1175,8 +1181,9 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   };
 
   const getResponseId = (): string => responseId || fallbackResponsesId(options.fallbackModel);
-  const getMessageId = (): string => openAIResponsesMessageId(getResponseId());
-  const getMessageOutputIndex = (): number => (messageOutputIndex ??= nextOutputIndex++);
+  const getMessageId = (message: number): string => openAIResponsesMessageId(getResponseId(), message + 1);
+  // The message the next text goes to: the last one, or a new one when there is none or a tool call came after it.
+  const nextTextMessage = (): number => (messages.length === 0 || toolCallSinceMessage ? messages.length : messages.length - 1);
   const getToolOutputIndex = (index: number): number => {
     const existing = toolOutputIndexes.get(index);
     if (existing !== undefined) return existing;
@@ -1204,10 +1211,11 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   const answerItems = (terminal: { status: ItemStatus }): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
-    if (outputStarted) {
+    for (const [message, { outputIndex, text }] of messages.entries()) {
+      const writtenLast = lastWritten === 'text' && lastWrittenMessage === message;
       items.push({
-        index: getMessageOutputIndex(),
-        item: { type: 'message', id: getMessageId(), role: 'assistant', status: openAIResponsesItemStatus(terminal, lastWritten === 'text'), content: [{ type: 'output_text', text: textBuffer, annotations: [] }], ...phase },
+        index: outputIndex,
+        item: { type: 'message', id: getMessageId(message), role: 'assistant', status: openAIResponsesItemStatus(terminal, writtenLast), content: [{ type: 'output_text', text, annotations: [] }], ...phase },
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
@@ -1247,13 +1255,17 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
     });
   };
 
-  const ensureTextOutputStarted = (emitted: Array<{ event?: string; data: unknown | string }>): void => {
+  /** The message text goes to, opened when it is new. */
+  const ensureTextMessage = (emitted: Array<{ event?: string; data: unknown | string }>): number => {
     ensureResponseCreated(emitted, null);
-    if (outputStarted) return;
-    outputStarted = true;
-    const msgId = getMessageId();
+    const message = nextTextMessage();
+    if (message < messages.length) return message;
+    messages.push({ outputIndex: nextOutputIndex++, text: '' });
+    toolCallSinceMessage = false;
+    const msgId = getMessageId(message);
+    const outputIndex = messages[message]!.outputIndex;
     pushEvent(emitted, 'response.output_item.added', {
-      output_index: getMessageOutputIndex(),
+      output_index: outputIndex,
       item: {
         type: 'message',
         id: msgId,
@@ -1263,11 +1275,12 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       },
     });
     pushEvent(emitted, 'response.content_part.added', {
-      output_index: getMessageOutputIndex(),
+      output_index: outputIndex,
       item_id: msgId,
       content_index: 0,
       part: { type: 'output_text', text: '', annotations: [] },
     });
+    return message;
   };
 
   return {
@@ -1282,17 +1295,24 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 
         if (event.type === 'text_start') {
           lastWritten = 'text';
+          lastWrittenMessage = nextTextMessage();
           continue;
         }
 
         if (event.type === 'text_delta') {
           closeReasoning(emitted);
-          ensureTextOutputStarted(emitted);
+          // Empty text after a tool call opens no message of its own, and adds nothing to the one before the call.
+          if (event.delta.length === 0 && messages.length > 0 && toolCallSinceMessage) continue;
+          const message = ensureTextMessage(emitted);
           textBuffer += event.delta;
-          if (event.delta.length > 0) lastWritten = 'text';
+          messages[message]!.text += event.delta;
+          if (event.delta.length > 0) {
+            lastWritten = 'text';
+            lastWrittenMessage = message;
+          }
           pushEvent(emitted, 'response.output_text.delta', {
-            output_index: getMessageOutputIndex(),
-            item_id: getMessageId(),
+            output_index: messages[message]!.outputIndex,
+            item_id: getMessageId(message),
             content_index: 0,
             delta: event.delta,
             logprobs: [],
@@ -1305,7 +1325,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           ensureResponseCreated(emitted, null);
           // Only reasoning before the answer has a place before it in the client's history: once text or
           // a tool call has started, more reasoning is dropped.
-          if (reasoning === 'closed' || outputStarted || toolCalls.size > 0) continue;
+          if (reasoning === 'closed' || messages.length > 0 || toolCalls.size > 0) continue;
           if (reasoning === 'none') {
             if (!hasReasoningText(event.delta)) continue;
             reasoning = 'open';
@@ -1334,6 +1354,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
             ...(origin ? { namespace: origin.namespace } : {}),
           };
           toolCalls.set(event.index, toolCall);
+          toolCallSinceMessage = true;
           lastWritten = event.index;
           const itemId = openAIResponsesFunctionCallId(toolCall.id);
           pushEvent(emitted, 'response.output_item.added', {
@@ -1352,6 +1373,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         }
 
         if (event.type === 'tool_call_delta') {
+          if (!toolCalls.has(event.index)) toolCallSinceMessage = true;
           const existing = toolCalls.get(event.index) ?? {
             index: event.index,
             id: `call_${event.index + 1}`,
@@ -1378,22 +1400,22 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           const terminal = responsesTerminalStatus(event.finishReason);
           // The finished message and tool calls, built once for their `.done` events and the final response.
           const finished = answerItems(terminal);
-          const msgId = getMessageId();
           closeReasoning(emitted);
           for (const { index, item } of finished) {
             if (item.type === 'message') {
+              const part = item.content[0]!;
               pushEvent(emitted, 'response.output_text.done', {
                 output_index: index,
-                item_id: msgId,
+                item_id: item.id,
                 content_index: 0,
-                text: textBuffer,
+                text: part.text,
                 logprobs: [],
               });
               pushEvent(emitted, 'response.content_part.done', {
                 output_index: index,
-                item_id: msgId,
+                item_id: item.id,
                 content_index: 0,
-                part: { type: 'output_text', text: textBuffer, annotations: [] },
+                part,
               });
               pushEvent(emitted, 'response.output_item.done', { output_index: index, item });
               continue;

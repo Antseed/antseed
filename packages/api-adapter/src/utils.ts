@@ -42,8 +42,12 @@ export function encodeText(text: string): Uint8Array {
   return encoder.encode(text);
 }
 
-export function openAIResponsesMessageId(responseId: string): string {
-  return `msg_${responseId}_1`;
+/**
+ * The id of a translated answer's `ordinal`-th message item, counted from 1: each run of text between tool calls
+ * is its own message, and the first keeps the id an answer's one message always had.
+ */
+export function openAIResponsesMessageId(responseId: string, ordinal = 1): string {
+  return `msg_${responseId}_${ordinal}`;
 }
 
 /**
