@@ -1226,6 +1226,9 @@ export class ConnectionManager extends EventEmitter {
     let body: string;
     let byteLength: number | undefined;
     let extraHeaders = "";
+    const retryAfter = !refused && url === "/metadata" && !isLoopbackAddress(ip)
+      ? this._metadataRateLimiter.hit(ip)
+      : null;
 
     if (refused) {
       statusLine = "403 Forbidden";
@@ -1233,10 +1236,10 @@ export class ConnectionManager extends EventEmitter {
     } else if (url !== "/metadata") {
       statusLine = "404 Not Found";
       body = JSON.stringify({ error: "not found" });
-    } else if (!isLoopbackAddress(ip) && !this._metadataRateLimiter.allow(ip)) {
+    } else if (retryAfter !== null) {
       statusLine = "429 Too Many Requests";
       body = JSON.stringify({ error: "too many requests" });
-      extraHeaders = `Retry-After: ${this._metadataRateLimiter.retryAfterSeconds()}\r\n`;
+      extraHeaders = `Retry-After: ${retryAfter}\r\n`;
     } else {
       const metadata = this._metadataProvider?.(requestedVersion);
       if (!metadata) {
@@ -1244,15 +1247,7 @@ export class ConnectionManager extends EventEmitter {
         body = JSON.stringify({ error: "metadata not available" });
       } else {
         statusLine = "200 OK";
-        const signature = (metadata as { signature?: unknown }).signature;
-        let cached = this._metadataBodies.get(metadata);
-        if (cached === undefined || cached.signature !== signature) {
-          const json = JSON.stringify(metadata);
-          cached = { signature: typeof signature === "string" ? signature : "", body: json, byteLength: Buffer.byteLength(json) };
-          if (typeof signature === "string" && signature !== "") this._metadataBodies.set(metadata, cached);
-        }
-        body = cached.body;
-        byteLength = cached.byteLength;
+        ({ body, byteLength } = this._getMetadataBody(metadata));
       }
     }
 
@@ -1266,6 +1261,20 @@ export class ConnectionManager extends EventEmitter {
       `\r\n` +
       body,
     );
+  }
+
+  /** Serialized metadata, cached per signed document object; unsigned documents are never cached. */
+  private _getMetadataBody(metadata: object): { body: string; byteLength: number } {
+    const signature = (metadata as { signature?: unknown }).signature;
+    const cacheable = typeof signature === "string" && signature !== "";
+    if (cacheable) {
+      const cached = this._metadataBodies.get(metadata);
+      if (cached?.signature === signature) return cached;
+    }
+    const body = JSON.stringify(metadata);
+    const byteLength = Buffer.byteLength(body);
+    if (cacheable) this._metadataBodies.set(metadata, { signature, body, byteLength });
+    return { body, byteLength };
   }
 
   private _acceptEncryptedTcpInbound(
