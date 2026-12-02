@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { controlClient, newToken, startControlServer } from '../lib/control.mjs';
-import { MOCK_MESSAGES_KEPT, MOCK_USAGE, startMock } from '../lib/mock.mjs';
+import { MOCK_MESSAGES_KEPT, MOCK_USAGE, SCRIPTED, scriptMarker, startMock } from '../lib/mock.mjs';
 import { createTestbenchApi, parseSse } from '../lib/tb.mjs';
 
 describe('mock upstream', () => {
@@ -80,6 +80,103 @@ describe('mock upstream', () => {
       const fast = Date.now();
       await fetch(`${mock.url}/v1/models`);
       assert.ok(Date.now() - fast < 140);
+    } finally {
+      await mock.stop();
+    }
+  });
+
+  it('answers a scripted prompt with its scripted reply, streamed and not', async () => {
+    const mock = await startMock({ models: ['m'] });
+    const tools = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }];
+    const ask = (script, stream) => fetch(`${mock.url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', stream, ...(stream ? { stream_options: { include_usage: true } } : {}), tools, messages: [{ role: 'user', content: `${scriptMarker(script)} [req:${script}-${stream}] go` }] }),
+    });
+    /** The data of each frame of a stream, `[DONE]` as the string. */
+    const frames = (text) => text.split('\n\n').filter(Boolean).map((block) => {
+      const data = block.replace(/^data: ?/, '');
+      return data === '[DONE]' ? data : JSON.parse(data);
+    });
+    const finishOf = (list) => list.flatMap((frame) => frame.choices ?? []).map((choice) => choice.finish_reason).filter(Boolean);
+    try {
+      const tool = await (await ask('tool', false)).json();
+      assert.equal(tool.choices[0].finish_reason, 'tool_calls');
+      assert.deepEqual(tool.choices[0].message.tool_calls, [{ id: 'call_scripted_0', type: 'function', function: { name: 'lookup', arguments: SCRIPTED.toolArguments[0] } }]);
+
+      const parallel = frames(await (await ask('parallel', true)).text());
+      const indexes = parallel.flatMap((frame) => frame.choices?.[0]?.delta?.tool_calls ?? []).filter((call) => call.id).map((call) => call.index);
+      assert.deepEqual(indexes, [0, 1]);
+      assert.deepEqual(finishOf(parallel), ['tool_calls']);
+
+      const cutTool = frames(await (await ask('length-tool', true)).text());
+      const args = cutTool.flatMap((frame) => frame.choices?.[0]?.delta?.tool_calls ?? []).map((call) => call.function.arguments).join('');
+      assert.equal(args, SCRIPTED.cutToolArguments.join(''));
+      assert.deepEqual(finishOf(cutTool), ['length']);
+
+      const capped = await (await fetch(`${mock.url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'm', max_completion_tokens: 32, tools, messages: [{ role: 'user', content: `${scriptMarker('capped-tool')} [req:capped] go` }] }),
+      })).json();
+      assert.equal(capped.choices[0].finish_reason, 'tool_calls');
+      assert.equal(capped.choices[0].message.tool_calls[0].function.arguments, SCRIPTED.cutToolArguments.join(''));
+      assert.equal(capped.usage.completion_tokens, 32);
+      assert.equal(mock.deliveries().byTag.capped.completion, 32);
+
+      assert.equal((await (await ask('odd-finish', false)).json()).choices[0].finish_reason, SCRIPTED.oddFinishReason);
+      assert.equal((await (await ask('filter', false)).json()).choices[0].finish_reason, 'content_filter');
+      assert.equal((await (await ask('think', false)).json()).choices[0].message.content, SCRIPTED.thinkText);
+      const cached = frames(await (await ask('cached', true)).text());
+      assert.equal(cached.find((frame) => frame.usage)?.usage.prompt_tokens_details.cached_tokens, SCRIPTED.cachedTokens);
+
+      const noFinish = await (await ask('no-finish', true)).text();
+      assert.deepEqual(finishOf(frames(noFinish)), []);
+      assert.ok(!noFinish.includes('[DONE]'), noFinish);
+
+      const compact = (await (await ask('compact', true)).text()).split('\n').filter(Boolean);
+      assert.ok(compact.every((line) => line.startsWith('data:') && !line.startsWith('data: ')), compact.join('\n'));
+      assert.equal(compact.at(-1), 'data:[DONE]');
+
+      // A dropped connection: the reader fails after the text that came before the drop.
+      const failed = await ask('fail', true);
+      const reader = failed.body.getReader();
+      let received = '';
+      await assert.rejects(async () => {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          received += Buffer.from(value).toString('utf8');
+        }
+      });
+      assert.ok(received.includes(SCRIPTED.partialText.slice(0, 5)), received);
+      await assert.rejects((await ask('fail', false)).text());
+
+      // Structured output: the scripted JSON answer, and the request's response_format and output limit on record.
+      const format = { type: 'json_schema', json_schema: { name: 'weather', schema: { type: 'object' }, strict: true } };
+      const structured = await (await fetch(`${mock.url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'm', max_tokens: 40, response_format: format, messages: [{ role: 'user', content: `${scriptMarker('structured')} [req:structured] go` }] }),
+      })).json();
+      assert.equal(structured.choices[0].finish_reason, 'stop');
+      assert.deepEqual(JSON.parse(structured.choices[0].message.content), JSON.parse(SCRIPTED.structured));
+      const asked = mock.state.requests.find((entry) => JSON.stringify(entry.messages).includes('[req:structured]'));
+      assert.deepEqual(asked.responseFormat, format);
+      assert.equal(asked.maxTokens, 40);
+      // Which field carried the limit, and the tools offered, as sent.
+      assert.equal(asked.limitField, 'max_tokens');
+      assert.equal(asked.tools, null);
+      const askedTool = mock.state.requests.find((entry) => JSON.stringify(entry.messages).includes('[req:tool-false]'));
+      assert.equal(askedTool.responseFormat, null);
+      assert.deepEqual(askedTool.tools, tools);
+      assert.equal(askedTool.limitField, null);
+      assert.equal(mock.state.requests.find((entry) => JSON.stringify(entry.messages).includes('[req:capped]')).limitField, 'max_completion_tokens');
+
+      const { byTag } = mock.deliveries();
+      assert.equal(byTag['fail-true'].status, 'disconnect');
+      assert.equal(byTag['no-finish-true'].status, 'no-finish');
+      assert.equal(byTag['tool-false'].script, 'tool');
     } finally {
       await mock.stop();
     }

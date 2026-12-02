@@ -19,6 +19,87 @@ export const PARALLEL_TOOLS_MARKER = '[parallel-tools]';
  * tool result gets the usual text reply.
  */
 export const SHELL_WRITE_MARKER = '[shell-write]';
+/**
+ * `[script:<name>]` in a chat prompt (`scriptMarker(name)`) answers that request with one scripted reply, streamed or
+ * not; `SCRIPTED` holds what the replies say. The translation matrix (`scenarios/features/translation-matrix.mjs`)
+ * drives every client API through each one. A tool call names the first tool the request offers, else
+ * `get_weather`. Of the mock's other settings, `fault500Rate` still applies first (a tagged request can get a 500
+ * instead of its script) and `disconnectRate` does not. Usage is the fixed `MOCK_USAGE`, or under `usage: 'load'`
+ * the request's drawn usage instead, sent on a stream only when the request asks for it, as elsewhere.
+ *
+ * - `text`: a whole text answer (`SCRIPTED.text`).
+ * - `tool`: one tool call, `finish_reason: "tool_calls"`. `parallel`: two calls, at indexes 0 and 1.
+ * - `length`: text cut at the output limit (`finish_reason: "length"`). `length-tool`: a tool call whose arguments
+ *   stop mid-value, `finish_reason: "length"`. `capped-tool`: the same cut call, but called finished
+ *   (`finish_reason: "tool_calls"`), as some sellers do when the output cap cuts a call. Its usage reports the
+ *   request's whole cap (`max_completion_tokens` or `max_tokens`) as completion tokens.
+ * - `filter`: text a content filter stopped (`finish_reason: "content_filter"`). `odd-finish`: a whole text answer
+ *   whose `finish_reason` is `SCRIPTED.oddFinishReason`, a value outside the standard's set.
+ * - `fail`: the connection drops mid-answer, after some text (streamed) or part of the JSON body (not streamed).
+ * - `no-finish` (streamed): some text, then the response ends cleanly with no finish chunk and no `[DONE]`.
+ * - `compact` (streamed): a whole text answer written with no space after `data:`.
+ * - `think`: think markup leaked at the start of the text (`SCRIPTED.thinkText`), then the answer.
+ * - `cached`: a whole text answer whose usage reports `SCRIPTED.cachedTokens` of the prompt as cached.
+ * - `structured`: a whole answer that is the JSON object `SCRIPTED.structured`, as a model asked for structured
+ *   output writes it.
+ *
+ * Each recorded request keeps the `response_format` (`responseFormat`) and `tools` it was sent with, and which field
+ * carried its output limit (`limitField`: `max_completion_tokens`, `max_tokens` or null).
+ */
+export const MOCK_SCRIPTS = ['text', 'tool', 'parallel', 'length', 'length-tool', 'capped-tool', 'filter', 'odd-finish', 'fail', 'no-finish', 'compact', 'think', 'cached', 'structured'];
+export const scriptMarker = (name) => `[script:${name}]`;
+const SCRIPT = /\[script:([a-z-]+)\]/;
+export const SCRIPTED = {
+  text: 'Scripted answer.',
+  partialText: 'Scripted answer cut',
+  toolName: 'get_weather',
+  toolArguments: ['{"city":"Paris"}', '{"city":"Rome"}'],
+  // Streamed in two pieces; joined they stop mid-value.
+  cutToolArguments: ['{"city":', '"Par'],
+  thinkText: '<think>Weighing the question.</think>Scripted answer.',
+  oddFinishReason: 'vendor_specific_reason',
+  cachedTokens: 4,
+  structured: '{"city":"Paris","temperature_c":21}',
+};
+
+/** What a scripted request (see `MOCK_SCRIPTS`) answers: its text, its tool calls as `[index, argument pieces]`, its finish reason and usage. */
+function scriptedReply(script, toolName, usageBody, cap) {
+  const call = (index, args) => ({ index, id: `call_scripted_${index}`, type: 'function', function: { name: toolName, arguments: args } });
+  let usage = usageBody;
+  if (script === 'cached') usage = { ...usageBody, prompt_tokens_details: { cached_tokens: SCRIPTED.cachedTokens } };
+  if (script === 'capped-tool' && cap > 0) usage = { ...usageBody, completion_tokens: cap, total_tokens: usageBody.prompt_tokens + cap };
+  switch (script) {
+    case 'tool':
+      return { usage, finish: 'tool_calls', content: null, calls: [[0, [SCRIPTED.toolArguments[0]]]], call };
+    case 'parallel':
+      return { usage, finish: 'tool_calls', content: null, calls: [[0, [SCRIPTED.toolArguments[0]]], [1, [SCRIPTED.toolArguments[1]]]], call };
+    case 'length':
+      return { usage, finish: 'length', content: SCRIPTED.partialText, calls: [], call };
+    case 'length-tool':
+      return { usage, finish: 'length', content: null, calls: [[0, SCRIPTED.cutToolArguments]], call };
+    case 'capped-tool':
+      return { usage, finish: 'tool_calls', content: null, calls: [[0, SCRIPTED.cutToolArguments]], call };
+    case 'odd-finish':
+      return { usage, finish: SCRIPTED.oddFinishReason, content: SCRIPTED.text, calls: [], call };
+    case 'filter':
+      return { usage, finish: 'content_filter', content: SCRIPTED.partialText, calls: [], call };
+    case 'fail':
+    case 'no-finish':
+      return { usage, finish: null, content: SCRIPTED.partialText, calls: [], call };
+    case 'think':
+      return { usage, finish: 'stop', content: SCRIPTED.thinkText, calls: [], call };
+    case 'structured':
+      return { usage, finish: 'stop', content: SCRIPTED.structured, calls: [], call };
+    default:
+      return { usage, finish: 'stop', content: SCRIPTED.text, calls: [], call };
+  }
+}
+/** The field a Chat Completions request put its output limit in; the newer one wins when both are sent. */
+function limitField(body) {
+  if (body.max_completion_tokens !== undefined) return 'max_completion_tokens';
+  if (body.max_tokens !== undefined) return 'max_tokens';
+  return null;
+}
 const FIXED_IMAGE_INPUT_TOKENS = 10;
 const WORDS = 'the quick brown fox jumps over lazy dogs while seven agents argue about payment channels'.split(' ');
 const TAG = /\[req:([a-z0-9-]+)\]/i;
@@ -115,6 +196,66 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       return;
     }
     const toolNames = (Array.isArray(body.tools) ? body.tools : []).map((tool) => tool?.function?.name).filter((name) => typeof name === 'string');
+    const script = content.match(SCRIPT)?.[1];
+    if (script && MOCK_SCRIPTS.includes(script)) {
+      await sleep(totalMs);
+      if (gone()) { entry.status = 'client-gone'; return; }
+      entry.started = true;
+      entry.script = script;
+      const cap = Number(body.max_completion_tokens ?? body.max_tokens ?? 0);
+      const reply = scriptedReply(script, toolNames[0] ?? SCRIPTED.toolName, usageBody, cap);
+      if (reply.usage.completion_tokens !== completion) {
+        entry.completion = reply.usage.completion_tokens;
+        entry.cost = String(usageCost(pricing[body.model], { prompt, completion: entry.completion }));
+      }
+      if (!stream) {
+        const message = { role: 'assistant', content: reply.content };
+        if (reply.calls.length > 0) message.tool_calls = reply.calls.map(([index, pieces]) => { const { index: _index, ...call } = reply.call(index, pieces.join('')); return call; });
+        const json = JSON.stringify({ id, object: 'chat.completion', created, model: body.model, choices: [{ index: 0, finish_reason: reply.finish ?? 'stop', message }], ...(reportsUsage ? { usage: reply.usage } : {}) });
+        response.writeHead(200, { 'content-type': 'application/json' });
+        if (script === 'fail') {
+          // Part of the body, then the connection drops.
+          response.write(json.slice(0, Math.floor(json.length / 2)));
+          await sleep(50);
+          entry.status = 'disconnect';
+          response.socket?.destroy();
+          return;
+        }
+        response.end(json);
+        entry.status = 'ok';
+        return;
+      }
+      const field = script === 'compact' || compactSse ? 'data:' : 'data: ';
+      const frame = (choices, usageChunk = null) => `${field}${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: body.model, choices, usage: usageChunk })}\n\n`;
+      response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      response.write(frame([{ index: 0, delta: { role: 'assistant', content: reply.calls.length > 0 ? null : '' }, finish_reason: null }]));
+      if (reply.content !== null) {
+        // In two pieces, so a client reads the text as it streams.
+        const half = Math.ceil(reply.content.length / 2);
+        for (const piece of [reply.content.slice(0, half), reply.content.slice(half)]) response.write(frame([{ index: 0, delta: { content: piece }, finish_reason: null }]));
+      }
+      for (const [index, pieces] of reply.calls) {
+        response.write(frame([{ index: 0, delta: { tool_calls: [reply.call(index, '')] }, finish_reason: null }]));
+        for (const piece of pieces) response.write(frame([{ index: 0, delta: { tool_calls: [{ index, function: { arguments: piece } }] }, finish_reason: null }]));
+      }
+      if (script === 'fail') {
+        // Let the frames so far reach the seller before the connection drops.
+        await sleep(50);
+        entry.status = 'disconnect';
+        response.socket?.destroy();
+        return;
+      }
+      if (script === 'no-finish') {
+        response.end();
+        entry.status = 'no-finish';
+        return;
+      }
+      response.write(frame([{ index: 0, delta: {}, finish_reason: reply.finish }]));
+      if (reportsUsage && body.stream_options?.include_usage === true) response.write(frame([], reply.usage));
+      response.end(`${field}[DONE]\n\n`);
+      entry.status = 'ok';
+      return;
+    }
     if (stream && content.includes(PARALLEL_TOOLS_MARKER) && toolNames.length > 0 && body.messages?.at(-1)?.role === 'user') {
       // A read-only tool when one is offered, so a desktop chat runs both calls without an approval prompt.
       const name = toolNames.includes('read') ? 'read' : toolNames[0];
@@ -248,7 +389,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       const text = Buffer.concat(chunks).toString('utf8');
       const body = text ? JSON.parse(text) : {};
       const path = (request.url ?? '/').split('?')[0];
-      state.requests.push({ method: request.method, path, model: body.model ?? null, stream: Boolean(body.stream), includeUsage: body.stream_options?.include_usage ?? null, messages: body.messages, at: Date.now() });
+      state.requests.push({ method: request.method, path, model: body.model ?? null, stream: Boolean(body.stream), includeUsage: body.stream_options?.include_usage ?? null, maxTokens: body.max_completion_tokens ?? body.max_tokens ?? null, limitField: limitField(body), responseFormat: body.response_format ?? null, tools: body.tools ?? null, messages: body.messages, at: Date.now() });
       // Only the latest requests keep what the seller was sent (see MOCK_MESSAGES_KEPT).
       delete state.requests[state.requests.length - 1 - MOCK_MESSAGES_KEPT]?.messages;
       if (request.method === 'GET' && path === '/v1/models') {
