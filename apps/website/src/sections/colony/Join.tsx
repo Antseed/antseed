@@ -1,6 +1,6 @@
 import type {JSX} from 'react';
 import {Actions, Button, Section, SectionHead, Wash} from '../../components';
-import {TELEGRAM_URL} from './config';
+import TelegramButton from './TelegramButton';
 import {useJoinHref} from './useColony';
 import styles from './Join.module.css';
 
@@ -22,7 +22,7 @@ export default function Join(): JSX.Element {
           className={styles.head}>
           <Actions fill reveal className={styles.cta}>
             <Button href={join} size="page">Join the waitlist</Button>
-            {TELEGRAM_URL && <Button href={TELEGRAM_URL} variant="ghost" size="page">Join the local AI Telegram group</Button>}
+            <TelegramButton />
           </Actions>
         </SectionHead>
         <Wash

@@ -45,6 +45,7 @@ import {
   estimateTokensFromBytesSampled,
 } from './payments/pricing.js';
 import { debugLog, debugWarn, isContentFreeLogging } from './utils/debug.js';
+import { formatRpcErrorForLog } from './payments/rpc-error-log.js';
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   DEFAULT_FIRST_SIGN_CAP,
@@ -1962,13 +1963,13 @@ export class SellerRequestHandler {
       const cap = await channelsClient?.getFirstSignCap();
       if (cap != null && cap > 0n) firstSignCap = cap;
     } catch (err) {
-      debugWarn(`[SellerHandler] Failed to read first-sign cap; using ${firstSignCap}: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[SellerHandler] Failed to read first-sign cap; using ${firstSignCap}: ${formatRpcErrorForLog(err)}`);
     }
     try {
       const configured = await channelsClient?.getTopUpSettledThresholdBps();
       if (configured != null && configured > 0n && configured <= 10_000n) thresholdBps = configured;
     } catch (err) {
-      debugWarn(`[SellerHandler] Failed to read top-up threshold; using ${thresholdBps}: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[SellerHandler] Failed to read top-up threshold; using ${thresholdBps}: ${formatRpcErrorForLog(err)}`);
     }
     return computeOneOffChannelPlan(requestCost, firstSignCap, thresholdBps);
   }

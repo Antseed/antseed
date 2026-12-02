@@ -43,7 +43,7 @@ import {
   type StoredCheckRecords,
 } from './audit-checks.js'
 import { AuditNotStarted, type MethodScreen, type SellerAudit, type SellerAuditStart } from './audit-method.js'
-import { asSuppression, needsSellerDiscovery, referenceDiscoveryStrategy, requestCarries, resolveThinking, type ThinkingSetting } from './audit-thinking.js'
+import { asSuppression, needsSellerDiscovery, referenceDiscoveryStrategy, requestApiOf, requestCarries, resolveThinking, type ThinkingSetting } from './audit-thinking.js'
 import { settleAuditVerdict } from './close-call.js'
 import { parsePersistedPeers } from '../proxy/buyer-proxy.js'
 import { auditPriceRejection, type AuditPriceCap } from './audit-price.js'
@@ -1764,7 +1764,7 @@ async function signedDiscoveryRequest(
     const sent = decodeHttpRequest(Buffer.from(preimages.requestBase64, 'base64'))
     const answered = decodeHttpResponse(Buffer.from(preimages.responseBase64, 'base64'))
     const setting: ThinkingSetting = { source: 'discovery', strategy: null, overrides: request.overrides }
-    const carriesSetting = requestCarries(JSON.parse(new TextDecoder().decode(sent.body)), setting)
+    const carriesSetting = requestCarries(JSON.parse(new TextDecoder().decode(sent.body)), setting, requestApiOf(sent.path))
     const reading = readOutput(sent.body, { statusCode: answered.statusCode, body: answered.body })
     return { record: { status: 'verified', carriesSetting, signedPreimages: preimages }, reasoningTokens: reading.reasoningTokens }
   } catch {
