@@ -864,7 +864,8 @@ export function responsesAnswerFromSse(text: string): Record<string, unknown> | 
   const asRecord = (value: unknown): Record<string, unknown> =>
     value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
   const failed = (failure: AnswerFailure): Record<string, unknown> => ({ object: 'response', status: 'failed', error: failure });
-  const finishedItems: unknown[] = [];
+  // Keyed by the seller's output_index, which no array is ever indexed with: a huge index would make one.
+  const finishedItems = new Map<number, unknown>();
   let isResponsesStream = false;
   // The text is whole: its last event ends with it.
   for (const event of parseSseBuffer(`${text}\n\n`).events) {
@@ -875,8 +876,9 @@ export function responsesAnswerFromSse(text: string): Record<string, unknown> | 
     const type = typeof data.type === 'string' ? data.type : event.event;
     if (!type?.startsWith('response.')) continue;
     isResponsesStream = true;
-    if (type === 'response.output_item.done' && typeof data.output_index === 'number' && data.output_index >= 0) {
-      finishedItems[data.output_index] = data.item;
+    // Any index orders the item, as a live stream keeps an item whatever its index.
+    if (type === 'response.output_item.done' && Number.isFinite(data.output_index)) {
+      finishedItems.set(data.output_index as number, data.item);
       continue;
     }
     if (type === 'response.failed') return failed(responsesFailure(asRecord(data.response), 'failed') ?? answerFailure(data));
@@ -887,11 +889,16 @@ export function responsesAnswerFromSse(text: string): Record<string, unknown> | 
         ...response,
         // The event says the answer is incomplete, whether its record repeats the status or not.
         status: type === 'response.incomplete' ? 'incomplete' : response.status ?? 'completed',
-        output: listed ? response.output : finishedItems.filter((item) => item && typeof item === 'object'),
+        output: listed ? response.output : streamItems(finishedItems),
       };
     }
   }
   return isResponsesStream ? failed({ message: STREAM_CUT_OFF_MESSAGE, code: null }) : null;
+}
+
+/** The items a stream finished, in output_index order. */
+function streamItems(items: Map<number, unknown>): unknown[] {
+  return [...items.keys()].sort((a, b) => a - b).map((index) => items.get(index)).filter((item) => item && typeof item === 'object');
 }
 
 /**

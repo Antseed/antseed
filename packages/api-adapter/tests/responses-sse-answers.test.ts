@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { json, responsesSse, translate } from './buffered-support.js';
+import { createStreamingAdapter } from '../src/stream-transform.js';
+import { decoder, encoder, json, responsesSse, translate } from './buffered-support.js';
 
 describe('a Responses seller that streamed to a client that did not ask to stream', () => {
   const message = {
@@ -41,6 +42,44 @@ describe('a Responses seller that streamed to a client that did not ask to strea
     const bare = sse.replace(JSON.stringify({ type: 'response.completed', response: completed }), JSON.stringify({ type: 'response.completed', response: { ...completed, output: [] } }));
     const chat = json(translate('openai-responses', 'openai-chat-completions', 200, bare, { contentType: 'text/event-stream' }));
     expect(chat.choices[0].message.content).toBe('Hello there');
+  });
+
+  const textMessage = (id: string, text: string) => ({ ...message, id, content: [{ type: 'output_text', text, annotations: [] }] });
+
+  it('keeps the stream\'s items in index order whatever indexes the seller sends', () => {
+    const spread = responsesSse([
+      ['response.output_item.done', { output_index: 500000000, item: textMessage('msg_2', 'second') }],
+      ['response.output_item.done', { output_index: 7, item: textMessage('msg_1', 'first') }],
+      ['response.completed', { response: { ...completed, output: [] } }],
+    ]);
+    // A test timeout cannot stop work that blocks the event loop, so the test times it.
+    const started = performance.now();
+    const messages = json(translate('openai-responses', 'anthropic-messages', 200, spread, { contentType: 'text/event-stream' }));
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(messages.content).toEqual([{ type: 'text', text: 'first' }, { type: 'text', text: 'second' }]);
+  });
+
+  it('keeps an item at a fractional index, as a live stream does', () => {
+    const fractional = responsesSse([
+      ['response.created', { response: { ...completed, status: 'in_progress', output: [] } }],
+      ['response.output_item.added', { output_index: 0.5, item: { ...message, status: 'in_progress', content: [] } }],
+      ['response.output_text.delta', { output_index: 0.5, item_id: 'msg_1', content_index: 0, delta: 'Hello there' }],
+      ['response.output_item.done', { output_index: 0.5, item: message }],
+      ['response.completed', { response: { ...completed, output: [] } }],
+    ]);
+    const chat = json(translate('openai-responses', 'openai-chat-completions', 200, fractional, { contentType: 'text/event-stream' }));
+    expect(chat.choices[0].message.content).toBe('Hello there');
+
+    const adapter = createStreamingAdapter({ from: 'openai-responses', to: 'openai-chat-completions', fallbackModel: 'example-model' })!;
+    const streamed = [
+      ...adapter.adaptChunk({ requestId: 'r', data: encoder.encode(fractional), done: false }),
+      ...adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((chunk) => decoder.decode(chunk.data)).join('');
+    const text = streamed.split('\n\n')
+      .filter((block) => block.startsWith('data: {'))
+      .map((block) => JSON.parse(block.slice('data: '.length)).choices?.[0]?.delta?.content ?? '')
+      .join('');
+    expect(text).toBe(chat.choices[0].message.content);
   });
 
   it('gets a cut answer as cut when the stream ended incomplete', () => {
