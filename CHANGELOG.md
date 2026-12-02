@@ -6,6 +6,16 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-02 — CLI 0.1.271
+
+### Packages
+
+- `@antseed/cli@0.1.271`
+
+### Changed
+
+- CLI: buyers verify TEE sellers with `@antseed/antseed-verifier@0.1.13`, which accepts a seller that declares `ANTSEED_BASE_FALLBACK_RPC_URLS` as an encrypted variable. CLI 0.1.270 still used 0.1.12, which refuses such a seller.
+
 ## 2026-12-02 — CLI 0.1.270, Node 0.2.198
 
 ### Packages
