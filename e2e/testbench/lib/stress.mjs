@@ -16,7 +16,7 @@ const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 
 /** Load shape defaults: the stress harness's BASE (e2e/stress/scenarios.mjs), minus what the topology owns. */
 export const LOAD_DEFAULTS = {
-  concurrency: 8, requests: 100, streamRatio: 0.5, abortRatio: 0, imageRatio: 0, imageStreamRatio: 0,
+  concurrency: 8, requests: 100, streamRatio: 0.5, abortRatio: 0, imageRatio: 0, imageStreamRatio: 0, translatedRatio: 0,
   minInTokens: 1000, maxInTokens: 20_000, restart: null,
 };
 
@@ -126,18 +126,31 @@ async function imageRequest({ proxyUrl, model, load }, index, results, { tag, ra
   return record;
 }
 
+/**
+ * The client APIs a load can speak to a Chat Completions seller: Chat itself, and Messages and Responses, which the
+ * buyer proxy translates. Each says how a streamed answer ends whole and where a whole answer keeps its answer.
+ */
+const LOAD_APIS = {
+  chat: { path: '/v1/chat/completions', headers: {}, body: (model, stream, content) => ({ model, stream, max_tokens: 4096, messages: [{ role: 'user', content }] }), ended: (buffer) => buffer.includes('[DONE]'), answered: (parsed) => Array.isArray(parsed.choices) },
+  messages: { path: '/v1/messages', headers: { 'anthropic-version': '2023-06-01' }, body: (model, stream, content) => ({ model, stream, max_tokens: 4096, messages: [{ role: 'user', content }] }), ended: (buffer) => /^event: ?message_stop$/m.test(buffer), answered: (parsed) => parsed.type === 'message' && Array.isArray(parsed.content) },
+  responses: { path: '/v1/responses', headers: {}, body: (model, stream, content) => ({ model, stream, max_output_tokens: 4096, input: content }), ended: (buffer) => /^event: ?response\.completed$/m.test(buffer), answered: (parsed) => parsed.object === 'response' && parsed.status === 'completed' },
+};
+
 async function chatRequest({ proxyUrl, model, load }, index, results, { tag, random }) {
   const stream = random() < load.streamRatio;
   const abort = random() < load.abortRatio;
   const inTokens = Math.floor(load.minInTokens + random() * (load.maxInTokens - load.minInTokens));
+  // Drawn only when the load translates, so seeds recorded without it keep their meaning.
+  const apiName = load.translatedRatio > 0 && random() < load.translatedRatio ? (random() < 0.5 ? 'messages' : 'responses') : 'chat';
+  const api = LOAD_APIS[apiName];
   const filler = 'lorem ipsum dolor sit amet '.repeat(Math.ceil((inTokens * 4) / 27)).slice(0, inTokens * 4);
-  const body = { model, stream, max_tokens: 4096, messages: [{ role: 'user', content: `[req:${tag}] ${filler}` }] };
+  const body = api.body(model, stream, `[req:${tag}] ${filler}`);
   const started = Date.now();
   const controller = new AbortController();
-  const record = { i: index, tag, stream, abort, start: started };
+  const record = { i: index, tag, stream, abort, ...(apiName !== 'chat' ? { api: apiName } : {}), start: started };
   results.push(record);
   try {
-    const response = await fetch(`${proxyUrl}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: controller.signal });
+    const response = await fetch(`${proxyUrl}${api.path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...api.headers }, body: JSON.stringify(body), signal: controller.signal });
     record.status = response.status;
     record.provider = response.headers.get('x-antseed-provider');
     record.costHeader = response.headers.get('x-antseed-estimated-cost-usd');
@@ -160,7 +173,7 @@ async function chatRequest({ proxyUrl, model, load }, index, results, { tag, ran
         if (chunks >= abortAfter) { controller.abort(); record.clientAborted = true; break; }
       }
       if (!record.clientAborted) {
-        record.sawDone = buffer.includes('[DONE]');
+        record.sawDone = api.ended(buffer);
         record.sawUsage = /"usage":\{/.test(buffer);
         if (/"error"/.test(buffer) && !record.sawDone) record.error = `stream-error:${buffer.slice(buffer.lastIndexOf('"error"'), buffer.lastIndexOf('"error"') + 80)}`;
         else if (!record.sawDone) record.error = 'stream-truncated';
@@ -171,7 +184,7 @@ async function chatRequest({ proxyUrl, model, load }, index, results, { tag, ran
       record.clientAborted = true;
     } else {
       const text = await response.text();
-      try { const parsed = JSON.parse(text); record.usage = parsed.usage; if (!parsed.choices) record.error = classifyError(200, text); } catch { record.error = '200:non-json'; }
+      try { const parsed = JSON.parse(text); record.usage = parsed.usage; if (!api.answered(parsed)) record.error = classifyError(200, text); } catch { record.error = '200:non-json'; }
     }
   } catch (error) {
     if (!record.clientAborted) record.error = `fetch:${error.cause?.code ?? error.name ?? error.message}`;
@@ -183,7 +196,8 @@ async function chatRequest({ proxyUrl, model, load }, index, results, { tag, ran
 /**
  * Concurrent paid traffic through the buyer proxy: `concurrency` workers send `requests` tagged requests
  * (`[req:TAG]`, so the mock ledger can say what was delivered), a `streamRatio` share streamed, an `abortRatio`
- * share abandoned by the client, an `imageRatio` share as image generations (an `imageStreamRatio` share of them
+ * share abandoned by the client, a `translatedRatio` share of the chat requests sent as Anthropic Messages or OpenAI
+ * Responses (half each), which the buyer proxy translates for a Chat Completions seller, an `imageRatio` share as image generations (an `imageStreamRatio` share of them
  * streamed as OpenAI's image events, with 0 to 3 partial previews). `restart` ({ atFraction, run })
  * pauses new requests while `run()` restarts a peer once that share of the load is done; requests already in
  * flight finish or fail on their own. With `when` (a promise) in place of `atFraction`, the restart starts once it
