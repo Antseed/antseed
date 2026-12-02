@@ -20,6 +20,7 @@
     "@antseed/router-local": "workspace:*"
   },
   "devDependencies": {
+    "@anthropic-ai/sdk": "0.73.0",
     "@types/node": "^20.11.0",
     "ethers": "^6.13.0",
     "openai": "^7.45.1",
