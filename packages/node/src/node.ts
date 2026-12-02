@@ -370,6 +370,8 @@ export interface NodeConfig {
   maxInboundConnections?: number;
   /** Seller only: inbound sockets from one IP at once (raise it behind a TLS gateway or forwarder). Default 64. */
   maxInboundConnectionsPerIp?: number;
+  /** Seller only: `GET /metadata` requests answered per IP per minute (raise it behind a TLS gateway or forwarder; 0 = no limit). Default 60. */
+  metadataRequestsPerIpPerMinute?: number;
   /**
    * Seller only: announce each provider by an ID (see announcedProviderId)
    * instead of its plugin name, so buyers do not learn the plugin. Off by
@@ -2264,6 +2266,7 @@ export class AntseedNode extends EventEmitter {
       ...(this._config.acceptInboundAddress ? { acceptInboundAddress: this._config.acceptInboundAddress } : {}),
       ...(this._config.maxInboundConnections !== undefined ? { maxInboundConnections: this._config.maxInboundConnections } : {}),
       ...(this._config.maxInboundConnectionsPerIp !== undefined ? { maxInboundConnectionsPerIp: this._config.maxInboundConnectionsPerIp } : {}),
+      ...(this._config.metadataRequestsPerIpPerMinute !== undefined ? { metadataRequestsPerIpPerMinute: this._config.metadataRequestsPerIpPerMinute } : {}),
     });
     const inboundIdleTimeoutMs = this._config.inboundIdleTimeoutMs ?? DEFAULT_INBOUND_IDLE_TIMEOUT_MS;
     if (inboundIdleTimeoutMs > 0) {

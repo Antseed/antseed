@@ -500,6 +500,15 @@ function mergeSellerConfig(
   defaults: AntseedConfig['seller'],
   value: unknown
 ): AntseedConfig['seller'] {
+  // Kept as given when supplied so validation reports a malformed value (e.g. "0") instead of
+  // silently falling back to the default limit.
+  const configuredMetadataLimit = isRecord(value) ? value['metadataRequestsPerIpPerMinute'] : undefined;
+  const metadataLimit = configuredMetadataLimit !== undefined
+    ? { metadataRequestsPerIpPerMinute: configuredMetadataLimit as number }
+    : typeof defaults.metadataRequestsPerIpPerMinute === 'number'
+      ? { metadataRequestsPerIpPerMinute: defaults.metadataRequestsPerIpPerMinute }
+      : {};
+
   if (!isRecord(value)) {
     return {
       reserveFloor: defaults.reserveFloor,
@@ -511,6 +520,7 @@ function mergeSellerConfig(
       ...(defaults.blockedBuyers ? { blockedBuyers: [...defaults.blockedBuyers] } : {}),
       ...(typeof defaults.maxInboundConnections === 'number' ? { maxInboundConnections: defaults.maxInboundConnections } : {}),
       ...(typeof defaults.maxInboundConnectionsPerIp === 'number' ? { maxInboundConnectionsPerIp: defaults.maxInboundConnectionsPerIp } : {}),
+      ...metadataLimit,
       ...(typeof defaults.announceProviderIds === 'boolean' ? { announceProviderIds: defaults.announceProviderIds } : {}),
       ...(typeof defaults.inboundIdleTimeoutMs === 'number' ? { inboundIdleTimeoutMs: defaults.inboundIdleTimeoutMs } : {}),
       ...(defaults.agentDir ? { agentDir: defaults.agentDir } : {}),
@@ -561,6 +571,7 @@ function mergeSellerConfig(
       : typeof defaults.maxInboundConnectionsPerIp === 'number'
         ? { maxInboundConnectionsPerIp: defaults.maxInboundConnectionsPerIp }
         : {}),
+    ...metadataLimit,
     ...(typeof value['announceProviderIds'] === 'boolean'
       ? { announceProviderIds: value['announceProviderIds'] }
       : typeof defaults.announceProviderIds === 'boolean'
