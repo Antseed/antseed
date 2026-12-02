@@ -125,9 +125,39 @@ describe('translation matrix', () => {
   });
 
   it('checks what the upstream was sent only against the mock', () => {
+    const prompt = '[script:structured] [req:chat-json-structured] What is the weather in Paris?';
+    const forecast = { type: 'object', properties: { city: { type: 'string' }, temperature_c: { type: 'number' } }, required: ['city', 'temperature_c'], additionalProperties: false };
+    const format = { type: 'json_schema', json_schema: { name: 'forecast', schema: forecast, strict: true } };
     const seen = { id: 'chatcmpl-chat-json-structured', model: 'mock-model', finishReason: 'stop', text: '{"city":"Paris","temperature_c":21}', calls: [], usage: { prompt_tokens: 10, completion_tokens: 8 } };
-    const upstream = { maxTokens: MAX_TOKENS, responseFormat: null };
-    assert.deepEqual(failed(expectations({ client: 'chat', script: 'structured', stream: false, id: 'chat-json-structured', model: 'mock-model', seen, upstream })), ['the upstream was asked for the same JSON schema']);
-    assert.deepEqual(failed(expectations({ client: 'chat', script: 'structured', stream: false, seen, upstream, live: true })), []);
+    const upstream = { maxTokens: MAX_TOKENS, limitField: 'max_completion_tokens', tools: null, responseFormat: format, messages: [{ role: 'user', content: prompt }] };
+    const chat = (over, extra = {}) => failed(expectations({ client: 'chat', script: 'structured', stream: false, id: 'chat-json-structured', model: 'mock-model', prompt, seen, upstream: { ...upstream, ...over }, ...extra }));
+    assert.deepEqual(chat({}), []);
+    assert.deepEqual(chat({ responseFormat: null }), ['the upstream was asked for the same JSON schema']);
+    assert.deepEqual(chat({ responseFormat: null }, { live: true }), []);
+    // Passed through: the same schema under the same name and strictness, the same limit field, no tools added.
+    assert.deepEqual(chat({ responseFormat: { ...format, json_schema: { ...format.json_schema, strict: false } } }), ['the upstream was asked for the same JSON schema']);
+    assert.deepEqual(chat({ limitField: 'max_tokens' }), ['the upstream got max_completion_tokens and the tools as sent']);
+    assert.deepEqual(chat({ tools: [] }), ['the upstream got max_completion_tokens and the tools as sent']);
+    assert.deepEqual(chat({ messages: [{ role: 'user', content: 'What is the weather in Paris?' }] }), ['the upstream got the prompt as its last user message']);
+
+    // A translated request keeps the offered tool and the prompt, in parts or not.
+    const weather = { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] };
+    const toolPrompt = '[script:tool] [req:messages-json-tool] What is the weather in Paris? Use the get_weather tool.';
+    const tool = { stopReason: 'tool_use', text: '', blockTypes: ['tool_use'], calls: [{ id: 'toolu_1', name: 'get_weather', input: { city: 'Paris' } }], usage: { input_tokens: 10, output_tokens: 8 } };
+    const offered = [{ type: 'function', function: { name: 'get_weather', description: 'The weather in a city', parameters: { required: ['city'], properties: { city: { type: 'string' } }, type: 'object' } } }];
+    const toolUpstream = { maxTokens: MAX_TOKENS, limitField: 'max_tokens', tools: offered, responseFormat: null, messages: [{ role: 'user', content: [{ type: 'text', text: toolPrompt }] }] };
+    const messages = (over) => failed(expectations({ client: 'messages', script: 'tool', stream: false, prompt: toolPrompt, seen: tool, upstream: { ...toolUpstream, ...over } }));
+    assert.deepEqual(messages({}), []);
+    assert.deepEqual(messages({ tools: null }), ['the upstream was offered the one tool as sent']);
+    assert.deepEqual(messages({ tools: [{ ...offered[0], function: { ...offered[0].function, name: 'lookup' } }] }), ['the upstream was offered the one tool as sent']);
+    assert.deepEqual(messages({ tools: [{ ...offered[0], function: { ...offered[0].function, parameters: { type: 'object' } } }] }), ['the upstream was offered the one tool as sent']);
+    assert.deepEqual(messages({ messages: [{ role: 'user', content: [{ type: 'text', text: 'Hello' }] }] }), ['the upstream got the prompt as its last user message']);
+
+    // A Responses schema keeps its name and strictness.
+    const structured = { status: 'completed', incompleteReason: null, text: '{"city":"Paris","temperature_c":21}', itemTypes: ['message'], messages: [{ status: 'completed' }], calls: [], usage: { input_tokens: 10, output_tokens: 8 } };
+    const responses = (responseFormat) => failed(expectations({ client: 'responses', script: 'structured', stream: false, prompt, seen: structured, upstream: { ...upstream, limitField: 'max_tokens', responseFormat } }));
+    assert.deepEqual(responses(format), []);
+    assert.deepEqual(responses({ ...format, json_schema: { ...format.json_schema, name: 'response' } }), ['the upstream was asked for the same JSON schema']);
+    assert.deepEqual(responses({ ...format, json_schema: { ...format.json_schema, strict: false } }), ['the upstream was asked for the same JSON schema']);
   });
 });

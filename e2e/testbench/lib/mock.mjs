@@ -40,7 +40,10 @@ export const SHELL_WRITE_MARKER = '[shell-write]';
  * - `think`: think markup leaked at the start of the text (`SCRIPTED.thinkText`), then the answer.
  * - `cached`: a whole text answer whose usage reports `SCRIPTED.cachedTokens` of the prompt as cached.
  * - `structured`: a whole answer that is the JSON object `SCRIPTED.structured`, as a model asked for structured
- *   output writes it. Each recorded request keeps the `response_format` it was sent with (`responseFormat`).
+ *   output writes it.
+ *
+ * Each recorded request keeps the `response_format` (`responseFormat`) and `tools` it was sent with, and which field
+ * carried its output limit (`limitField`: `max_completion_tokens`, `max_tokens` or null).
  */
 export const MOCK_SCRIPTS = ['text', 'tool', 'parallel', 'length', 'length-tool', 'capped-tool', 'filter', 'odd-finish', 'fail', 'no-finish', 'compact', 'think', 'cached', 'structured'];
 export const scriptMarker = (name) => `[script:${name}]`;
@@ -90,6 +93,12 @@ function scriptedReply(script, toolName, usageBody, cap) {
     default:
       return { usage, finish: 'stop', content: SCRIPTED.text, calls: [], call };
   }
+}
+/** The field a Chat Completions request put its output limit in; the newer one wins when both are sent. */
+function limitField(body) {
+  if (body.max_completion_tokens !== undefined) return 'max_completion_tokens';
+  if (body.max_tokens !== undefined) return 'max_tokens';
+  return null;
 }
 const FIXED_IMAGE_INPUT_TOKENS = 10;
 const WORDS = 'the quick brown fox jumps over lazy dogs while seven agents argue about payment channels'.split(' ');
@@ -374,7 +383,7 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       const text = Buffer.concat(chunks).toString('utf8');
       const body = text ? JSON.parse(text) : {};
       const path = (request.url ?? '/').split('?')[0];
-      state.requests.push({ method: request.method, path, model: body.model ?? null, stream: Boolean(body.stream), includeUsage: body.stream_options?.include_usage ?? null, maxTokens: body.max_completion_tokens ?? body.max_tokens ?? null, responseFormat: body.response_format ?? null, messages: body.messages, at: Date.now() });
+      state.requests.push({ method: request.method, path, model: body.model ?? null, stream: Boolean(body.stream), includeUsage: body.stream_options?.include_usage ?? null, maxTokens: body.max_completion_tokens ?? body.max_tokens ?? null, limitField: limitField(body), responseFormat: body.response_format ?? null, tools: body.tools ?? null, messages: body.messages, at: Date.now() });
       if (request.method === 'GET' && path === '/v1/models') {
         if (state.latencyMs > 0) await sleep(state.latencyMs);
         return json(200, { object: 'list', data: models.map((id) => ({ id, object: 'model', owned_by: 'antseed-testbench' })) });

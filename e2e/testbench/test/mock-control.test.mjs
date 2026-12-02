@@ -148,7 +148,14 @@ describe('mock upstream', () => {
       const asked = mock.state.requests.find((entry) => JSON.stringify(entry.messages).includes('[req:structured]'));
       assert.deepEqual(asked.responseFormat, format);
       assert.equal(asked.maxTokens, 40);
-      assert.equal(mock.state.requests.find((entry) => JSON.stringify(entry.messages).includes('[req:tool-false]')).responseFormat, null);
+      // Which field carried the limit, and the tools offered, as sent.
+      assert.equal(asked.limitField, 'max_tokens');
+      assert.equal(asked.tools, null);
+      const askedTool = mock.state.requests.find((entry) => JSON.stringify(entry.messages).includes('[req:tool-false]'));
+      assert.equal(askedTool.responseFormat, null);
+      assert.deepEqual(askedTool.tools, tools);
+      assert.equal(askedTool.limitField, null);
+      assert.equal(mock.state.requests.find((entry) => JSON.stringify(entry.messages).includes('[req:capped]')).limitField, 'max_completion_tokens');
 
       const { byTag } = mock.deliveries();
       assert.equal(byTag['fail-true'].status, 'disconnect');

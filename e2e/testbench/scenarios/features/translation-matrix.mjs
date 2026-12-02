@@ -33,6 +33,7 @@
 // responses), script names, `stream` or `json`, and whole case ids (`<client>-<stream|json>-<script>`). A case runs
 // when its id is listed, or when it matches one listed value of each kind given: `messages,tool,parallel` runs the
 // Messages tool cases, streamed and not. Unset, every case runs.
+import { isDeepStrictEqual } from 'node:util';
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { MOCK_USAGE, SCRIPTED, scriptMarker } from '../../lib/mock.mjs';
@@ -110,7 +111,14 @@ const WEATHER = { name: SCRIPTED.toolName, description: 'The weather in a city',
 // The structured answer's schema. Strict mode needs every property required and no others allowed.
 const FORECAST = { name: 'forecast', schema: { type: 'object', properties: { city: { type: 'string' }, temperature_c: { type: 'number' } }, required: ['city', 'temperature_c'], additionalProperties: false } };
 
+// What a Chat Completions client sends (see `run`), which the seller must get unchanged.
+const CHAT_TOOLS = [{ type: 'function', function: { name: WEATHER.name, description: WEATHER.description, parameters: WEATHER.schema } }];
+const CHAT_FORMAT = { type: 'json_schema', json_schema: { name: FORECAST.name, schema: FORECAST.schema, strict: true } };
+
 const parseArgs = (text) => { try { return JSON.parse(text); } catch { return undefined; } };
+/** The text of a Chat Completions message's content: a string, or its text parts joined. */
+const textOf = (content) => typeof content === 'string' ? content
+  : Array.isArray(content) ? content.filter((part) => part?.type === 'text').map((part) => part.text).join('') : undefined;
 const isId = (value) => typeof value === 'string' && value.length > 0;
 const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const failure = (error) => ({ error: { name: error?.constructor?.name ?? 'Error', status: error?.status ?? null, message: String(error?.message ?? error).slice(0, 300) } });
@@ -198,10 +206,10 @@ function seenByResponses(response) {
 /**
  * The checks one case is held to: [label, ok] pairs over what the client read (`seen`), or over the error its SDK
  * threw (`seen.error`). With `live`, only the checks that hold for any model; otherwise also the mock's exact ones,
- * including what the upstream was sent (`upstream`: the mock's record of the request). `id` is the case id and
- * `model` the model the client asked for.
+ * including what the upstream was sent (`upstream`: the mock's record of the request). `id` is the case id, `model`
+ * the model the client asked for and `prompt` the text it sent.
  */
-export function expectations({ client, script, stream, seen, live = false, upstream = null, id = null, model = null }) {
+export function expectations({ client, script, stream, seen, live = false, upstream = null, id = null, model = null, prompt = null }) {
   const threw = Boolean(seen.error);
   const read = !threw;
   const checks = [];
@@ -221,9 +229,22 @@ export function expectations({ client, script, stream, seen, live = false, upstr
 
   if (upstream && !live) {
     expect('the upstream got the client\'s output limit', upstream.maxTokens === shape.maxTokens);
+    const lastUser = (upstream.messages ?? []).findLast((message) => message?.role === 'user');
+    expect('the upstream got the prompt as its last user message', typeof prompt === 'string' && textOf(lastUser?.content) === prompt);
+    if (shape.tools) {
+      const [tool, ...others] = Array.isArray(upstream.tools) ? upstream.tools : [];
+      expect('the upstream was offered the one tool as sent', others.length === 0 && tool?.type === 'function' && tool.function?.name === WEATHER.name && isDeepStrictEqual(tool.function.parameters, WEATHER.schema));
+    }
+    // Passed through: the limit in the field the client used, and the tools exactly as sent (none when none were).
+    if (client === 'chat') expect('the upstream got max_completion_tokens and the tools as sent', upstream.limitField === 'max_completion_tokens' && isDeepStrictEqual(upstream.tools, shape.tools ? CHAT_TOOLS : null));
     if (shape.structured) {
       const format = upstream.responseFormat;
-      expect('the upstream was asked for the same JSON schema', format?.type === 'json_schema' && typeof format.json_schema?.name === 'string' && format.json_schema.name.length > 0 && JSON.stringify(format.json_schema.schema) === JSON.stringify(FORECAST.schema));
+      // Messages names no schema; Chat Completions and Responses name it and ask for strict mode.
+      const named = client === 'messages'
+        ? typeof format?.json_schema?.name === 'string' && format.json_schema.name.length > 0
+        : format?.json_schema?.name === FORECAST.name && format.json_schema.strict === true;
+      expect('the upstream was asked for the same JSON schema', format?.type === 'json_schema' && named && isDeepStrictEqual(format.json_schema.schema, FORECAST.schema)
+        && (client !== 'chat' || isDeepStrictEqual(format, CHAT_FORMAT)));
     }
   }
 
@@ -350,8 +371,8 @@ export async function run(tb) {
     async chat(prompt, stream, shape) {
       const params = {
         model, max_completion_tokens: shape.maxTokens, messages: [{ role: 'user', content: prompt }],
-        ...(shape.tools ? { tools: [{ type: 'function', function: { name: WEATHER.name, description: WEATHER.description, parameters: WEATHER.schema } }] } : {}),
-        ...(shape.structured ? { response_format: { type: 'json_schema', json_schema: { name: FORECAST.name, schema: FORECAST.schema, strict: true } } } : {}),
+        ...(shape.tools ? { tools: CHAT_TOOLS } : {}),
+        ...(shape.structured ? { response_format: CHAT_FORMAT } : {}),
       };
       const completion = stream
         ? await openai.chat.completions.stream({ ...params, stream_options: { include_usage: true } }).finalChatCompletion()
@@ -377,7 +398,7 @@ export async function run(tb) {
     const prompt = live ? shape.prompt : `${scriptMarker(entry.script)} [req:${entry.id}] ${shape.prompt}`;
     const seen = await ask[entry.client](prompt, entry.stream, shape).catch(failure);
     await tb.event('matrix-case', { id: entry.id, seen });
-    cases.push({ ...entry, seen });
+    cases.push({ ...entry, prompt, seen });
   }
   tb.metric('matrixCases', cases.length);
 
@@ -401,7 +422,7 @@ export async function run(tb) {
       const waiting = PENDING[entry.id];
       const held = waiting ? results.filter(([label]) => waiting.checks.includes(label)) : [];
       if (held.length) pending.push({ id: entry.id, waitsFor: waiting.waitsFor, passes: held.every(([, ok]) => ok), checks: held.map(([label, ok]) => ({ label, ok })) });
-      const detail = { seen: entry.seen, ...(upstream ? { upstream: { maxTokens: upstream.maxTokens, responseFormat: upstream.responseFormat } } : {}) };
+      const detail = { seen: entry.seen, ...(upstream ? { upstream: { maxTokens: upstream.maxTokens, limitField: upstream.limitField, tools: upstream.tools, responseFormat: upstream.responseFormat, lastMessage: upstream.messages?.at(-1) ?? null } } : {}) };
       return runAll(results.filter((result) => !held.includes(result)).map(([label, ok]) => () => tb.check(`${entry.id}: ${label}`, ok, detail)));
     }),
     async () => {
