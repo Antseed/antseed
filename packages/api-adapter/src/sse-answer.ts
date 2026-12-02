@@ -1,5 +1,5 @@
 import type { ServiceApiProtocol } from './types.js';
-import { answerFailure, isSseFailure, messagesErrorFailure, MALFORMED_STREAM_EVENT_MESSAGE, parseJsonSafe, parseSseBuffer, STREAM_CUT_OFF_MESSAGE, type AnswerFailure } from './utils.js';
+import { answerFailure, chatReasoningField, ENCRYPTED_REASONING_PREFIX, isSseFailure, messagesErrorFailure, MALFORMED_STREAM_EVENT_MESSAGE, parseJsonSafe, parseSseBuffer, STREAM_CUT_OFF_MESSAGE, type AnswerFailure } from './utils.js';
 
 /**
  * A seller's whole event stream read as the JSON answer it stands for: `answer` when the stream reached its
@@ -67,6 +67,8 @@ function chatReader(): StreamReader {
   let content = '';
   let refusal = '';
   let reasoning = '';
+  // Once reasoning is encrypted, the rest of the answer's reasoning is dropped, as the live stream drops it.
+  let reasoningEncrypted = false;
   let sawContent = false;
   const calls = new Map<number, { id?: string; type: string; function: { name: string; arguments: string } }>();
   let finishReason: string | null = null;
@@ -90,8 +92,20 @@ function chatReader(): StreamReader {
       if (Array.isArray(logprobs.refusal)) refusalLogprobs.push(...logprobs.refusal);
       if (typeof delta.content === 'string') { content += delta.content; sawContent = true; }
       if (typeof delta.refusal === 'string') refusal += delta.refusal;
-      for (const field of ['reasoning_content', 'reasoning']) {
-        if (typeof delta[field] === 'string') reasoning += delta[field] as string;
+      // One reasoning field, as a JSON answer and the live stream read it (see chatReasoningText): a server that
+      // sends both sends the same text twice. An encrypted reasoning item is no text.
+      if (!reasoningEncrypted) {
+        if (delta.reasoning_encrypted === true) {
+          reasoningEncrypted = true;
+        } else {
+          const from = Math.max(0, reasoning.length - ENCRYPTED_REASONING_PREFIX.length + 1);
+          reasoning += chatReasoningField(delta);
+          const marker = reasoning.indexOf(ENCRYPTED_REASONING_PREFIX, from);
+          if (marker >= 0) {
+            reasoning = reasoning.slice(0, marker);
+            reasoningEncrypted = true;
+          }
+        }
       }
       for (const raw of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
         const call = asRecord(raw);
@@ -99,7 +113,9 @@ function chatReader(): StreamReader {
         const fn = asRecord(call.function);
         const entry = calls.get(index) ?? { type: 'function', function: { name: '', arguments: '' } };
         if (typeof call.id === 'string' && call.id.length > 0 && entry.id === undefined) entry.id = call.id;
-        if (typeof fn.name === 'string') entry.function.name += fn.name;
+        // A name a delta repeats replaces the one before, as the openai SDK's accumulator takes it: only the
+        // arguments come in pieces.
+        if (typeof fn.name === 'string' && fn.name.length > 0) entry.function.name = fn.name;
         if (typeof fn.arguments === 'string') entry.function.arguments += fn.arguments;
         calls.set(index, entry);
       }
@@ -182,7 +198,11 @@ function messagesReader(): StreamReader {
       const content = [...blocks.keys()].sort((a, b) => a - b).map((index) => {
         const block = blocks.get(index)!;
         const json = partialJson.get(index);
-        if (json === undefined) return block;
+        // A call with no input streams none (the streaming guide's first delta is `partial_json: ""`): its input
+        // is the object its block opened with, as the Anthropic SDK parses only input that arrived.
+        if (json === undefined || json.trim().length === 0) {
+          return block.type === 'tool_use' && !(block.input && typeof block.input === 'object' && !Array.isArray(block.input)) ? { ...block, input: {} } : block;
+        }
         const input = parseJsonSafe(json);
         // Input that is not a whole object stays text, so a reader can see it is not a call to act on.
         return { ...block, input: input && typeof input === 'object' && !Array.isArray(input) ? input : json };

@@ -969,13 +969,14 @@ export function chatReasoningText(message: Record<string, unknown>): string {
   return isEncryptedReasoning(message, field) ? '' : field;
 }
 
-function chatReasoningField(message: Record<string, unknown>): string {
+/** The text of a Chat message or delta's one reasoning field: `reasoning_content`, else `reasoning`. */
+export function chatReasoningField(message: Record<string, unknown>): string {
   if (typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0) return message.reasoning_content;
   return typeof message.reasoning === 'string' ? message.reasoning : '';
 }
 
 /** How a relay marks an encrypted reasoning item it passes in a chat reasoning field. */
-const ENCRYPTED_REASONING_PREFIX = '__ENCRYPTED_REASONING__';
+export const ENCRYPTED_REASONING_PREFIX = '__ENCRYPTED_REASONING__';
 
 /**
  * Whether a chat message or delta's reasoning `field` holds an encrypted reasoning item instead of
