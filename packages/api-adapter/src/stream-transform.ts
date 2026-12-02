@@ -519,6 +519,13 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         // A Responses seller ends a reply cut at its output limit with `response.incomplete` instead.
         if (type === 'response.completed' || type === 'response.incomplete') {
           const response = objectValue(data.response);
+          // A final record that says failed or cancelled is no answer, as the same answer buffered is not
+          // (see responsesAnswerFromSse). `response.incomplete` stays incomplete whatever its record says.
+          const failure = type === 'response.completed' ? responsesFailure(response) : null;
+          if (failure) {
+            emitted.push({ type: 'response_error', ...failure });
+            continue;
+          }
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
           usage = mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses'));
