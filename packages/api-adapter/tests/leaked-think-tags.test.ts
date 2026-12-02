@@ -319,6 +319,35 @@ describe('a long think block that does not close', () => {
     expect(events.filter((e) => e.event === 'response.output_text.delta')).toEqual([]);
   });
 
+  it('still reaches the client as text when it is longer than the hold bound and the answer finished, streamed and buffered', () => {
+    const chunk = 'y'.repeat(1000);
+    const content = `<think>${chunk.repeat(40)}`;
+    // The text a client got, told by its length and start so a failure stays readable.
+    const seen = (text: string | undefined): { length: number; start: string } => ({ length: text?.length ?? 0, start: (text ?? '').slice(0, 10) });
+    const whole = seen(content);
+    const frames = [frame({ role: 'assistant' }), frame({ content: '<think>' }), ...Array.from({ length: 40 }, () => frame({ content: chunk })), frame({}, 'stop')];
+    for (const includeReasoning of [false, true]) {
+      const responses = translateChatStream('openai-responses', frames, includeReasoning);
+      const final = responses.find((e) => e.event === 'response.completed')!.data.response as Json;
+      const streamed = responses.filter((e) => e.event === 'response.output_text.delta').map((e) => e.data.delta).join('');
+      expect({ includeReasoning, streamed: seen(streamed), final: seen(final.output_text) }).toEqual({ includeReasoning, streamed: whole, final: whole });
+
+      const messages = translateChatStream('anthropic-messages', frames, includeReasoning);
+      const text = messages.filter((e) => e.event === 'content_block_delta' && e.data.delta.type === 'text_delta').map((e) => e.data.delta.text).join('');
+      expect({ includeReasoning, text: seen(text) }).toEqual({ includeReasoning, text: whole });
+      expect(messages.find((e) => e.event === 'message_delta')!.data.delta.stop_reason).toBe('end_turn');
+    }
+
+    const body = chatBody(content);
+    const responses = JSON.parse(decoder.decode(translateChatBody('openai-responses', body, false, false))) as Json;
+    expect(seen(responses.output_text)).toEqual(whole);
+    const messages = JSON.parse(decoder.decode(translateChatBody('anthropic-messages', body, false, false))) as Json;
+    expect(messages.content.map((block: Json) => ({ type: block.type, ...seen(block.text) }))).toEqual([{ type: 'text', ...whole }]);
+    const sse = translateChatBody('openai-responses', body, true, false);
+    const completed = parseSseBuffer(decoder.decode(sse)).events.find((e) => e.event === 'response.completed')!;
+    expect(seen((JSON.parse(completed.data) as Json).response.output_text)).toEqual(whole);
+  });
+
   it('reads each delta once: a block of many small deltas is not rescanned from its start', () => {
     const filter = createLeadingThinkMarkupFilter();
     const pieces = [...filter.push('<think>')];

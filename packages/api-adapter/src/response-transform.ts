@@ -104,7 +104,8 @@ function withoutLeadingThinkMarkup(response: CanonicalLlmResponse, requestedMode
   type OutputItem = CanonicalLlmResponse['output'][number];
   type TextItem = Extract<OutputItem, { type: 'text' }>;
   if (!response.output.some((item) => item.type === 'text')) return response;
-  const filter = createLeadingThinkMarkupFilter();
+  // The whole answer is here, so nothing waits on a long block: it is decided at the end, whatever its length.
+  const filter = createLeadingThinkMarkupFilter({ maxHeldBlockChars: Infinity });
   const output: OutputItem[] = [];
   let thoughts = '';
   let phase: TextItem['phase'];

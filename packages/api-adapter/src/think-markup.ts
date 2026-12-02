@@ -25,7 +25,9 @@ export interface LeadingThinkMarkupFilter {
   /**
    * What is still held when the answer ends. A block that never closed is reasoning when the turn went on
    * (`turnEnded` false: the answer was cut off, or called a tool); in an answer that finished there, it was the
-   * answer's own text (`<think> is the tag…`) and comes back whole, opening tag included.
+   * answer's own text (`<think> is the tag…`) and comes back whole, opening tag included. That holds for a block
+   * the hold bound already streamed as reasoning too: all of it comes back as text, so the answer reaches every
+   * client, and a client that takes reasoning sees it twice.
    */
   end(turnEnded: boolean): ThinkMarkupPiece[];
 }
@@ -39,8 +41,17 @@ const WHITESPACE = /\s/;
  */
 export const MAX_HELD_BLOCK_CHARS = 32_768;
 
+export interface LeadingThinkMarkupFilterOptions {
+  /**
+   * How much of an open block is held before it streams as reasoning (default `MAX_HELD_BLOCK_CHARS`). A whole
+   * answer read at once passes `Infinity`: nothing waits on it, so it decides at the end whatever the length.
+   */
+  maxHeldBlockChars?: number;
+}
+
 /** Strips a leading think block or a lone closing think tag from an answer's text, streamed delta by delta. */
-export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
+export function createLeadingThinkMarkupFilter(options: LeadingThinkMarkupFilterOptions = {}): LeadingThinkMarkupFilter {
+  const maxHeldBlockChars = options.maxHeldBlockChars ?? MAX_HELD_BLOCK_CHARS;
   // start: still deciding whether the text opens with a tag. block: inside a leading <tag>…</tag>, held whole
   // until it closes or a tool call settles it. thinking: a block a tool call settled as reasoning, still open.
   // afterTag: a tag was dropped; whitespace after it is dropped too. text: the rest passes as it comes.
@@ -53,6 +64,9 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
   let searched = 0;
   // At the start, how much of `held` is known whitespace: each delta is read once, not the start again.
   let leadingWhitespace = 0;
+  // A block the hold bound settled as reasoning, opening tag first: everything sent of it, given back as text if
+  // the answer finishes with it still open. A tool call settles a block as thinking for good, and drops this.
+  let settledByBound: string[] | null = null;
 
   const afterTag = (rest: string, pieces: ThinkMarkupPiece[]): void => {
     state = 'afterTag';
@@ -72,18 +86,24 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       held = '';
       searched = 0;
       blockOpening = '';
+      settledByBound = null;
       if (reasoning.length > 0) pieces.push({ kind: 'reasoning', text: reasoning });
       afterTag(rest, pieces);
       return;
     }
-    if (state === 'block' && held.length <= MAX_HELD_BLOCK_CHARS) return;
+    if (state === 'block' && held.length <= maxHeldBlockChars) return;
     if (state === 'block') {
       state = 'thinking';
+      settledByBound = [blockOpening];
       blockOpening = '';
     }
     // Settled as reasoning: it streams, holding back only what could be the start of the closing tag.
     const keep = partialSuffixLength(held, closeTag);
-    if (held.length > keep) pieces.push({ kind: 'reasoning', text: held.slice(0, held.length - keep) });
+    if (held.length > keep) {
+      const reasoning = held.slice(0, held.length - keep);
+      settledByBound?.push(reasoning);
+      pieces.push({ kind: 'reasoning', text: reasoning });
+    }
     held = held.slice(held.length - keep);
     searched = held.length;
   };
@@ -92,7 +112,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
     while (leadingWhitespace < held.length && WHITESPACE.test(held[leadingWhitespace]!)) leadingWhitespace++;
     const start = held.slice(leadingWhitespace);
     // Whitespace past the bound is the answer's own: the start is decided, and it goes out as text.
-    if (start.length === 0 && held.length > MAX_HELD_BLOCK_CHARS) {
+    if (start.length === 0 && held.length > maxHeldBlockChars) {
       state = 'text';
       pieces.push({ kind: 'text', text: held });
       held = '';
@@ -141,6 +161,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       return pieces;
     },
     release() {
+      settledByBound = null;
       if (state === 'block') {
         state = 'thinking';
         blockOpening = '';
@@ -158,12 +179,13 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
     },
     end(turnEnded) {
       const open = state === 'block' || state === 'thinking';
-      const asText = state === 'block' && turnEnded;
-      const rest = asText ? blockOpening + held : held;
+      const asText = (state === 'block' || settledByBound !== null) && turnEnded;
+      const rest = !asText ? held : state === 'block' ? blockOpening + held : settledByBound!.join('') + held;
       held = '';
       searched = 0;
       leadingWhitespace = 0;
       blockOpening = '';
+      settledByBound = null;
       if (rest.length === 0) return [];
       return [{ kind: open && !asText ? 'reasoning' : 'text', text: rest }];
     },
