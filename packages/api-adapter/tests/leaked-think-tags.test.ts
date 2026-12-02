@@ -3,7 +3,7 @@ import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter } from '../src/stream-transform.js';
 import type { ServiceApiProtocol } from '../src/types.js';
 import { parseSseBuffer } from '../src/utils.js';
-import { createLeadingThinkMarkupFilter } from '../src/think-markup.js';
+import { createLeadingThinkMarkupFilter, MAX_HELD_BLOCK_CHARS } from '../src/think-markup.js';
 import { translateChatBody, translateChatStream } from './chat-stream-support.js';
 
 // Some chat sellers leak the model's think markup into `content`: a lone closing tag (`</mm:think>`, as one
@@ -330,4 +330,25 @@ describe('a long think block that does not close', () => {
     expect(pieces.filter((p) => p.kind === 'text').map((p) => p.text).join('')).toBe('Done.');
   });
 
+});
+
+describe('whitespace before an answer starts', () => {
+  it('is held only up to a bound, then passes as text, and the start is decided', () => {
+    const filter = createLeadingThinkMarkupFilter();
+    const pieces = [];
+    for (let i = 0; i < MAX_HELD_BLOCK_CHARS; i++) pieces.push(...filter.push(i % 2 === 0 ? ' ' : '\n'));
+    // Up to the bound, whitespace may still come before a tag, so it is held.
+    expect(pieces).toEqual([]);
+    pieces.push(...filter.push(' '));
+    expect(pieces.map((p) => p.kind)).toEqual(['text']);
+    expect(pieces[0]!.text.length).toBe(MAX_HELD_BLOCK_CHARS + 1);
+    // Past the bound the answer has started: a tag now is its text.
+    expect(filter.push('</think>Hi')).toEqual([{ kind: 'text', text: '</think>Hi' }]);
+  });
+
+  it('still lets a tag after a little whitespace be stripped', () => {
+    const filter = createLeadingThinkMarkupFilter();
+    const pieces = [...filter.push(' '), ...filter.push('\n'), ...filter.push('</think>'), ...filter.push('Hi'), ...filter.end(true)];
+    expect(pieces).toEqual([{ kind: 'text', text: 'Hi' }]);
+  });
 });

@@ -31,6 +31,7 @@ export interface LeadingThinkMarkupFilter {
 }
 
 const LEADING_WHITESPACE = /^\s*/;
+const WHITESPACE = /\s/;
 
 /**
  * How much of an open block is held before it is settled as reasoning. A leaked block this long is the model
@@ -50,6 +51,8 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
   let blockOpening = '';
   // How much of `held` has been searched for the closing tag: each delta is read once, not the block again.
   let searched = 0;
+  // At the start, how much of `held` is known whitespace: each delta is read once, not the start again.
+  let leadingWhitespace = 0;
 
   const afterTag = (rest: string, pieces: ThinkMarkupPiece[]): void => {
     state = 'afterTag';
@@ -86,11 +89,21 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
   };
 
   const atStart = (pieces: ThinkMarkupPiece[]): void => {
-    const start = held.slice(held.match(LEADING_WHITESPACE)![0].length);
+    while (leadingWhitespace < held.length && WHITESPACE.test(held[leadingWhitespace]!)) leadingWhitespace++;
+    const start = held.slice(leadingWhitespace);
+    // Whitespace past the bound is the answer's own: the start is decided, and it goes out as text.
+    if (start.length === 0 && held.length > MAX_HELD_BLOCK_CHARS) {
+      state = 'text';
+      pieces.push({ kind: 'text', text: held });
+      held = '';
+      leadingWhitespace = 0;
+      return;
+    }
     for (const tag of THINK_TAGS) {
       if (start.startsWith(`</${tag}>`)) {
         held = '';
         searched = 0;
+        leadingWhitespace = 0;
         afterTag(start.slice(tag.length + 3), pieces);
         return;
       }
@@ -100,6 +113,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
         blockOpening = held.slice(0, held.length - start.length + tag.length + 2);
         held = start.slice(tag.length + 2);
         searched = 0;
+        leadingWhitespace = 0;
         inBlock(pieces);
         return;
       }
@@ -109,6 +123,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
     pieces.push({ kind: 'text', text: held });
     held = '';
     searched = 0;
+    leadingWhitespace = 0;
   };
 
   return {
@@ -138,6 +153,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       const text = held;
       held = '';
       searched = 0;
+      leadingWhitespace = 0;
       return [{ kind: 'text', text }];
     },
     end(turnEnded) {
@@ -146,6 +162,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       const rest = asText ? blockOpening + held : held;
       held = '';
       searched = 0;
+      leadingWhitespace = 0;
       blockOpening = '';
       if (rest.length === 0) return [];
       return [{ kind: open && !asText ? 'reasoning' : 'text', text: rest }];
