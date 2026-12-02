@@ -140,3 +140,60 @@ describe('text after a tool call, from a Chat seller, for a Responses client', (
     ]);
   });
 });
+
+describe('a refusal beside a tool call, from a Chat seller, for a Responses client', () => {
+  const REFUSAL = "I can't run that.";
+  const parts = (item: Json): Json[] => item.content.map((part: Json) => (part.type === 'refusal'
+    ? { type: 'refusal', refusal: part.refusal }
+    : { type: part.type, text: part.text }));
+
+  it('stays a refusal part of the message before the call in a buffered answer, the call its own item', () => {
+    const body = json(translate('openai-chat-completions', RESPONSES, 200, {
+      id: 'chatcmpl-seg', object: 'chat.completion', created: 1, model: 'example-model',
+      choices: [{
+        index: 0,
+        message: {
+          role: 'assistant',
+          content: 'Checking the file.',
+          refusal: REFUSAL,
+          tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read', arguments: JSON.stringify(TOOL_INPUT) } }],
+        },
+        finish_reason: 'tool_calls',
+      }],
+      usage: { prompt_tokens: 5, completion_tokens: 9, total_tokens: 14 },
+    }));
+    expect(body.output.map((item: Json) => [item.type, item.id])).toEqual([
+      ['message', 'msg_chatcmpl-seg_1'],
+      ['function_call', 'fc_call_1'],
+    ]);
+    expect(parts(body.output[0])).toEqual([
+      { type: 'output_text', text: 'Checking the file.' },
+      { type: 'refusal', refusal: REFUSAL },
+    ]);
+    expect(body.output[1]).toMatchObject({ call_id: 'call_1', name: 'read', arguments: JSON.stringify(TOOL_INPUT), status: 'completed' });
+    expect(body.output_text).toBe('Checking the file.');
+  });
+
+  it('opens its own message after the call in a stream, its refusal part at content_index 0', () => {
+    const events = translateChatStream(RESPONSES, [
+      chatFrame({ role: 'assistant', content: 'Checking the file.' }),
+      chatFrame({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'read', arguments: JSON.stringify(TOOL_INPUT) } }] }),
+      chatFrame({ refusal: REFUSAL }),
+      chatFrame({}, 'tool_calls'),
+    ]);
+    const added = events.filter((e) => e.event === 'response.output_item.added').map((e) => [e.data.output_index, e.data.item.id]);
+    expect(added).toEqual([[0, 'msg_chatcmpl-seg_1'], [1, 'fc_call_1'], [2, 'msg_chatcmpl-seg_2']]);
+    const refusalDeltas = events.filter((e) => e.event === 'response.refusal.delta').map((e) => [e.data.output_index, e.data.item_id, e.data.content_index, e.data.delta]);
+    expect(refusalDeltas).toEqual([[2, 'msg_chatcmpl-seg_2', 0, REFUSAL]]);
+    const refusalDone = events.filter((e) => e.event === 'response.refusal.done').map((e) => [e.data.output_index, e.data.item_id, e.data.content_index, e.data.refusal]);
+    expect(refusalDone).toEqual([[2, 'msg_chatcmpl-seg_2', 0, REFUSAL]]);
+    const output = finalResponse(events).output;
+    expect(output.map((item: Json) => [item.type, item.id, item.status])).toEqual([
+      ['message', 'msg_chatcmpl-seg_1', 'completed'],
+      ['function_call', 'fc_call_1', 'completed'],
+      ['message', 'msg_chatcmpl-seg_2', 'completed'],
+    ]);
+    expect(parts(output[0])).toEqual([{ type: 'output_text', text: 'Checking the file.' }]);
+    expect(parts(output[2])).toEqual([{ type: 'refusal', refusal: REFUSAL }]);
+  });
+});
