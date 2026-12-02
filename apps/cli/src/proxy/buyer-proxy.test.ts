@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { invokeProxy, makeProxyRequest, makeProxyResponse } from './proxy-test-support.js'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
@@ -4706,11 +4706,35 @@ test('a chat model\'s reasoning reaches a streaming Responses client only when i
   assert.doesNotMatch(await streamed(), /reasoning_text|antseed\.reasoning/)
 })
 
+/**
+ * Moves a mocked clock (see `underMockedClock`) `ms` milliseconds, one at a time, letting promises and I/O
+ * callbacks run before each step: a mocked tick runs a timer set inside a timer only on the next tick.
+ */
+async function advanceMockedClock(t: TestContext, ms: number): Promise<void> {
+  for (let i = 0; i < ms; i++) {
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    t.mock.timers.tick(1)
+  }
+}
+
+/**
+ * Runs `run` under a mocked clock that moves 1 ms after each turn of the event loop until `run` settles, so a
+ * test of timing reads exact times however busy the machine running the tests is. The clock stays mocked
+ * (`advanceMockedClock` moves it on) until the test ends.
+ */
+async function underMockedClock<T>(t: TestContext, run: () => Promise<T>, limitMs = 60_000): Promise<T> {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 0 })
+  let settled = false
+  const result = run().finally(() => { settled = true })
+  for (let elapsed = 0; !settled && elapsed < limitMs; elapsed++) await advanceMockedClock(t, 1)
+  return result
+}
+
 for (const client of [
   { protocol: 'Responses', path: '/v1/responses', body: { model: 'model-a', stream: true, input: 'Write the file.' }, keepAlive: 'response.in_progress', end: 'response.completed' },
   { protocol: 'Messages', path: '/v1/messages', body: { model: 'model-a', stream: true, max_tokens: 1024, messages: [{ role: 'user', content: 'Write the file.' }] }, keepAlive: 'ping', end: 'message_stop' },
 ]) {
-  test(`a translated ${client.protocol} stream stays alive while a chat seller is silent before a whole tool call`, async () => {
+  test(`a translated ${client.protocol} stream stays alive while a chat seller is silent before a whole tool call`, async (t) => {
     // A client that gives up on a stream silent for longer than this, as Codex does after its idle timeout.
     const clientIdleTimeoutMs = 300
     const silenceMs = 700
@@ -4744,23 +4768,25 @@ for (const client of [
       writes.push(Date.now())
       return write(chunk)
     }
-    await (proxy as any)._handleRequest(makeProxyRequest({ path: client.path, headers: { 'x-antseed-pin-peer': peer.peerId }, body: client.body }), res)
+    await underMockedClock(t, () => (proxy as any)._handleRequest(makeProxyRequest({ path: client.path, headers: { 'x-antseed-pin-peer': peer.peerId }, body: client.body }), res))
 
     assert.equal(res.statusCode, 200)
     const longestSilence = Math.max(...writes.slice(1).map((at, i) => at - writes[i]!))
     assert.ok(longestSilence < clientIdleTimeoutMs, `the client saw ${longestSilence} ms without a byte, past its ${clientIdleTimeoutMs} ms idle timeout`)
+    // The clock is exact: the 700 ms silence got a keep-alive every 100 ms, so the client never waited longer.
+    assert.equal(longestSilence, 100)
     const names = res.body.split('\n').filter((line) => line.startsWith('event: ')).map((line) => line.slice('event: '.length))
     assert.ok(names.includes(client.keepAlive), `a ${client.keepAlive} event kept the stream alive`)
     assert.equal(names.at(-1), client.end)
     assert.match(res.body, /a\.txt/)
     // Nothing is written once the answer ended.
     const ended = writes.length
-    await new Promise((resolve) => setTimeout(resolve, 250))
+    await advanceMockedClock(t, 250)
     assert.equal(writes.length, ended)
   })
 }
 
-test('a translated stream whose seller sends its opening event with the headers stays alive through the pause after it', async () => {
+test('a translated stream whose seller sends its opening event with the headers stays alive through the pause after it', async (t) => {
   const clientIdleTimeoutMs = 300
   const peer = makePeer('a', ['anthropic'])
   peer.providerServiceApiProtocols = { anthropic: { services: { 'model-a': ['anthropic-messages'] } } }
@@ -4794,11 +4820,11 @@ test('a translated stream whose seller sends its opening event with the headers 
     writes.push(Date.now())
     return write(chunk)
   }
-  await (proxy as any)._handleRequest(makeProxyRequest({
+  await underMockedClock(t, () => (proxy as any)._handleRequest(makeProxyRequest({
     path: '/v1/responses',
     headers: { 'x-antseed-pin-peer': peer.peerId },
     body: { model: 'model-a', stream: true, input: 'hi' },
-  }), res)
+  }), res))
 
   assert.equal(res.statusCode, 200)
   const names = res.body.split('\n').filter((line) => line.startsWith('event: ')).map((line) => line.slice('event: '.length))
