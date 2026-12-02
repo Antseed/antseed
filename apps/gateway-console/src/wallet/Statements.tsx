@@ -445,8 +445,10 @@ export function StatementPage({ period }: { period: string }) {
             <div className="gc-inline gc-inline--wrap gc-no-print">
               <Switch checked={details} onChange={showDetails} label="Model details" />
               <Button leadingIcon={<Icon.download size={14} />} onClick={() => window.print()}>Print or save as PDF</Button>
-              <Button variant="outline" leadingIcon={<Icon.download size={14} />} onClick={() => downloadCsv(doc, details)}>Download CSV</Button>
+              {/* The CSV lists every settlement: not before they are read, or it would look like a month without any. */}
+              <Button variant="outline" leadingIcon={<Icon.download size={14} />} onClick={() => downloadCsv(doc, details)} disabled={doc.settlementsPending}>Download CSV</Button>
               {doc.status === 'open' && <Button variant="outline" onClick={() => setEditing(true)}>Billing details</Button>}
+              {doc.settlementsPending && <span className="gc-muted">The CSV is ready once the settlements load.</span>}
             </div>
           </>
         )}

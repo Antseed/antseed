@@ -11,6 +11,7 @@ import {
   LIMIT_PERIODS,
   NO_BUDGET_LIMITS,
   fullLimits,
+  periodResetsAt,
   periodStart,
   type BudgetLimits,
   type BudgetPeriod,
@@ -600,14 +601,28 @@ function median(values: number[]): number | null {
 
 /** Whether `epochMs` is the first millisecond of a UTC month (the statement rollup's granularity). */
 function isMonthStart(epochMs: number): boolean {
-  const date = new Date(epochMs)
-  return Number.isSafeInteger(epochMs) && Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1) === epochMs
+  return Number.isSafeInteger(epochMs) && periodStart('monthly', epochMs) === epochMs
 }
 
-/** The first millisecond of the UTC month after the one of `epochMs`. */
-function nextMonth(epochMs: number): number {
-  const date = new Date(epochMs)
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1)
+/**
+ * Runs a rollup backfill one chunk at a time until `step` reports it done,
+ * yielding to the event loop between chunks like `pruneRequests`. Chunks are
+ * sized to take about `BACKFILL_CHUNK_MS` each unless `chunkSize` fixes them.
+ * Resolves true once done; false when `shouldStop` ended it early.
+ */
+async function runBackfillChunks(options: { chunkSize?: number; shouldStop?: () => boolean }, step: (size: number) => boolean): Promise<boolean> {
+  const fixed = options.chunkSize === undefined ? null : Math.max(1, options.chunkSize)
+  let chunkSize = fixed ?? BACKFILL_FIRST_CHUNK
+  for (;;) {
+    const startedAt = performance.now()
+    if (step(chunkSize)) return true
+    if (fixed === null) {
+      const took = Math.max(1, performance.now() - startedAt)
+      chunkSize = Math.min(BACKFILL_MAX_CHUNK, Math.max(BACKFILL_MIN_CHUNK, Math.round(chunkSize * Math.min(1.5, BACKFILL_CHUNK_MS / took))))
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    if (options.shouldStop?.()) return false
+  }
 }
 
 /**
@@ -626,7 +641,7 @@ export class GatewayStore {
   /** Once true, stays true: every row recorded before the rollup existed has been rolled up. */
   private _rollupReady = false
   /** Tests compare the rollups with the log: true reads usage and statements from the log and the ledger, as before the rollups. */
-  private _usageFromLog = false
+  private _skipRollups = false
   /** Once true, stays true: every ledger row recorded before the statement rollup existed has been rolled up. */
   private _statementRollupReady = false
   /** Hours before this hold no rollup row that is all zeros (swept by `runMaintenance`). */
@@ -1353,35 +1368,31 @@ export class GatewayStore {
   }
 
   private _readsRollup(): boolean {
-    return !this._usageFromLog && this.usageRollupReady()
+    return !this._skipRollups && this.usageRollupReady()
   }
 
   /** @internal Runs `read` with usage and statements read from the request log and the ledger (tests compare them with the rollups). */
-  usageFromLog<T>(read: () => T): T {
-    this._usageFromLog = true
+  withoutRollups<T>(read: () => T): T {
+    this._skipRollups = true
     try {
       return read()
     } finally {
-      this._usageFromLog = false
+      this._skipRollups = false
     }
   }
 
   /**
    * Rolls up the rows recorded before the rollup existed (its triggers keep
-   * every later one), one chunk per transaction, yielding to the event loop
-   * between chunks like `pruneRequests`. Chunks are sized to take about
-   * `BACKFILL_CHUNK_MS` each unless `chunkSize` fixes them. Each chunk moves
+   * every later one), one chunk per transaction (`runBackfillChunks`). Each chunk moves
    * the backfill's cursor in the same transaction, so a row is never counted
    * twice, also across restarts and several processes. Resolves true once
    * done; false when `shouldStop` ended it early (the next run resumes there).
    */
   async backfillUsageRollup(options: { chunkSize?: number; shouldStop?: () => boolean } = {}): Promise<boolean> {
-    const fixed = options.chunkSize === undefined ? null : Math.max(1, options.chunkSize)
-    let chunkSize = fixed ?? BACKFILL_FIRST_CHUNK
     const rollRequests = this._stmt(usageRollupRequestBackfillSql())
     const rollLedger = this._stmt(usageRollupLedgerBackfillSql())
     const chunkEnd = this._stmt('SELECT started_at FROM gateway_requests WHERE started_at >= ? AND started_at < ? ORDER BY started_at LIMIT 1 OFFSET ?').pluck()
-    const step = this._db.transaction((): boolean => {
+    const step = this._db.transaction((chunkSize: number): boolean => {
       const state = this._rollupState()
       if (state.ledger_cursor < state.ledger_from) {
         const end = Math.min(state.ledger_cursor + chunkSize, state.ledger_from)
@@ -1399,19 +1410,9 @@ export class GatewayStore {
       }
       return true
     })
-    for (;;) {
-      const startedAt = performance.now()
-      if (step.immediate()) {
-        this._rollupReady = true
-        return true
-      }
-      if (fixed === null) {
-        const took = Math.max(1, performance.now() - startedAt)
-        chunkSize = Math.min(BACKFILL_MAX_CHUNK, Math.max(BACKFILL_MIN_CHUNK, Math.round(chunkSize * Math.min(1.5, BACKFILL_CHUNK_MS / took))))
-      }
-      await new Promise<void>((resolve) => setImmediate(resolve))
-      if (options.shouldStop?.()) return false
-    }
+    const done = await runBackfillChunks(options, (chunkSize) => step.immediate(chunkSize))
+    if (done) this._rollupReady = true
+    return done
   }
 
   // ── Statement rollup ────────────────────────────────────────────────────
@@ -1429,22 +1430,19 @@ export class GatewayStore {
   }
 
   private _readsStatementRollup(): boolean {
-    return !this._usageFromLog && this.statementRollupReady()
+    return !this._skipRollups && this.statementRollupReady()
   }
 
   /**
    * Rolls up the ledger rows recorded before the statement rollup existed (its
    * triggers keep every later one), like `backfillUsageRollup`: one chunk per
-   * transaction with the cursor moved in it, sized to take about
-   * `BACKFILL_CHUNK_MS` unless `chunkSize` fixes it, yielding to the event loop
-   * between chunks. Resolves true once done; false when `shouldStop` ended it
-   * early (the next run resumes there).
+   * transaction with the cursor moved in it (`runBackfillChunks`). Resolves
+   * true once done; false when `shouldStop` ended it early (the next run
+   * resumes there).
    */
   async backfillStatementRollup(options: { chunkSize?: number; shouldStop?: () => boolean } = {}): Promise<boolean> {
-    const fixed = options.chunkSize === undefined ? null : Math.max(1, options.chunkSize)
-    let chunkSize = fixed ?? BACKFILL_FIRST_CHUNK
     const roll = this._stmt(statementRollupBackfillSql())
-    const step = this._db.transaction((): boolean => {
+    const step = this._db.transaction((chunkSize: number): boolean => {
       const state = this._statementRollupState()
       if (state.ledger_cursor >= state.ledger_from) return true
       const end = Math.min(state.ledger_cursor + chunkSize, state.ledger_from)
@@ -1452,19 +1450,9 @@ export class GatewayStore {
       this._stmt('UPDATE statement_rollup_state SET ledger_cursor = ? WHERE id = 1').run(end)
       return false
     })
-    for (;;) {
-      const startedAt = performance.now()
-      if (step.immediate()) {
-        this._statementRollupReady = true
-        return true
-      }
-      if (fixed === null) {
-        const took = Math.max(1, performance.now() - startedAt)
-        chunkSize = Math.min(BACKFILL_MAX_CHUNK, Math.max(BACKFILL_MIN_CHUNK, Math.round(chunkSize * Math.min(1.5, BACKFILL_CHUNK_MS / took))))
-      }
-      await new Promise<void>((resolve) => setImmediate(resolve))
-      if (options.shouldStop?.()) return false
-    }
+    const done = await runBackfillChunks(options, (chunkSize) => step.immediate(chunkSize))
+    if (done) this._statementRollupReady = true
+    return done
   }
 
   /**
@@ -2552,7 +2540,7 @@ export class GatewayStore {
    * complete; other bounds read the ledger.
    */
   statementLines(workspaceId: string, from: number, to: number): StatementLineRow[] {
-    const rows = (this._readsStatementRollup() && isMonthStart(from) && nextMonth(from) === to
+    const rows = (this._readsStatementRollup() && isMonthStart(from) && periodResetsAt('monthly', from) === to
       ? this._stmt(`
         SELECT NULLIF(seller_peer_id, '') AS seller_peer_id, NULLIF(service, '') AS service, routing_fee, SUM(requests) AS requests,
           SUM(input_tokens) AS input_tokens, SUM(cached_input_tokens) AS cached_input_tokens, SUM(output_tokens) AS output_tokens,

@@ -9,6 +9,7 @@
 import type { AntsChainConfig } from '@antseed/ants'
 import { DEFAULT_BUYER_IDENTITY } from '@antseed/node'
 import { ChainReadCache } from '../../../proxy/chain-read-cache.js'
+import { withDeadlineFallback } from '../../deadline.js'
 import { errorMessage } from '../../errors.js'
 import { listNetworkPeers } from '../../services/network.js'
 import {
@@ -49,17 +50,6 @@ const SETTLEMENTS_STALE_MS = 60 * 60 * 1000
  */
 const SETTLEMENTS_WAIT_FOR_MS = 2_000
 const PEERS_TTL_MS = 5 * 60 * 1000
-
-/** `read`'s answer if it comes within `ms`, else `fallback`; the read goes on either way. */
-async function within<T, F>(read: Promise<T>, ms: number, fallback: F): Promise<T | F> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const waited = new Promise<F>((resolve) => { timer = setTimeout(() => resolve(fallback), ms) })
-  try {
-    return await Promise.race([read, waited])
-  } finally {
-    clearTimeout(timer)
-  }
-}
 
 function profileView(profile: BillingProfileRecord): BillingProfile {
   return {
@@ -168,7 +158,7 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
     const wallet = await seams.walletAddress(identity).catch(() => null)
     const [settlementsAnswer, channelsRead, peerMap] = await Promise.all([
       explorerUrl && wallet
-        ? within(cache.read(`settlements:${wallet.toLowerCase()}:${period}`, { ttlMs: SETTLEMENTS_TTL_MS, staleWhileRevalidateMs: SETTLEMENTS_STALE_MS },
+        ? withDeadlineFallback(() => cache.read(`settlements:${wallet.toLowerCase()}:${period}`, { ttlMs: SETTLEMENTS_TTL_MS, staleWhileRevalidateMs: SETTLEMENTS_STALE_MS },
           () => settlementsOf(explorerUrl, wallet, bounds.from, bounds.to))
           .catch((err: unknown) => { deps.log(`console: settlements not read from ${explorerUrl}: ${errorMessage(err)}`); return null }),
         seams.settlementsWaitMs ?? SETTLEMENTS_WAIT_FOR_MS, 'pending' as const)
@@ -183,8 +173,7 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
     ])
     const settlementsRead = settlementsAnswer === 'pending' ? null : settlementsAnswer
     // Still loading: no answer yet, or an older list shown while a new one loads (a failed load is `stale` instead).
-    const settlementsPending = settlementsAnswer === 'pending'
-      || (settlementsRead !== null && !settlementsRead.stale && now - settlementsRead.fetchedAt >= SETTLEMENTS_TTL_MS)
+    const settlementsPending = settlementsAnswer === 'pending' || settlementsRead?.revalidating === true
     // The explorer answers from its index: its rows are this chain's only when it indexes this chain alone (the
     // settlements carry no chain), and settlements after its checkpoint are not listed yet.
     const indexed = settlementsRead?.value.indexed ?? []

@@ -9,6 +9,7 @@ import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUT
 import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-utils.js'
 import { GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, meaningfulPolicy, narrowPolicy, policyAllowsModel, type RoutingPolicy } from '../routing-policy/policy.js'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
+import { withDeadlineFallback } from './deadline.js'
 import { errorMessage } from './errors.js'
 import { isClientCredentialHeader } from '../proxy/credential-headers.js'
 import { isBrowserContextHeader } from '../proxy/local-request-guard.js'
@@ -791,13 +792,7 @@ export class GatewayServer {
 
   /** The buyer's live address for an identity, or null when it fails or takes longer than `timeoutMs`. */
   private async _liveIdentityAddress(buyerIdentity: string, timeoutMs: number): Promise<string | null> {
-    let timer: ReturnType<typeof setTimeout> | null = null
-    const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs) })
-    try {
-      return await Promise.race([this._options.identityAddress(buyerIdentity).catch(() => null), timeout])
-    } finally {
-      if (timer) clearTimeout(timer)
-    }
+    return withDeadlineFallback(() => this._options.identityAddress(buyerIdentity).catch(() => null), timeoutMs, null)
   }
 
   /**

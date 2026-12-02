@@ -40,9 +40,11 @@ let ledgerSeq = 0
 /** The buyer's payment channels (`GET /_antseed/channels`), and whether reading them fails. */
 let channels: Array<Record<string, unknown>> = []
 let channelsDown = false
-/** The month the explorer is asked for, and how long it takes to answer. */
+/** The month the explorer is asked for; it answers once `explorerGate` resolves, when set. */
 let explorerMonth = [OCT, NOV]
-let explorerDelayMs = 0
+let explorerGate: Promise<void> | null = null
+/** Runs while the route resolves the workspace wallet (to move the clock meanwhile). */
+let resolvingWallet: (() => void) | null = null
 
 before(async () => {
   dir = mkdtempSync(join(tmpdir(), 'antseed-statements-'))
@@ -83,14 +85,14 @@ function setup(): ConsoleRouter {
   registerWalletRoutes(router, fakeDeps(store, () => now), {
     buyer: buyer.client,
     requireWorkspaceAccess: fakeRequireWorkspaceAccess,
-    walletAddress: async () => WALLET,
+    walletAddress: async () => { resolvingWallet?.(); return WALLET },
     resolveChain: async () => CHAIN,
     verifyDeposit: async (_chain, txHash, wallet) => {
       return txHash === LATE_DEPOSIT ? { txHash, wallet, kind: 'transfer', creditedUsdc: 20_000_000, feeUsdc: 0, blockNumber: 4, blockTime: OCT + 50_000, sources: [] } : null
     },
     statements: {
       fetchSettlements: async (url, buyerAddress, from, to): Promise<SettlementRead> => {
-        if (explorerDelayMs) await new Promise((resolve) => setTimeout(resolve, explorerDelayMs))
+        await explorerGate
         if (explorerDown) throw new Error('explorer unreachable')
         assert.equal(url, 'https://explorer.test')
         assert.equal(buyerAddress, WALLET)
@@ -346,23 +348,34 @@ test('a week after the month, a statement the explorer still cannot list settlem
   assert.equal(later.settlementsSource, null, 'kept as issued once the explorer answers again')
 })
 
+/** An explorer that answers when the returned function is called. */
+function holdExplorer(): () => Promise<void> {
+  let open!: () => void
+  explorerGate = new Promise((resolve) => { open = resolve })
+  return async () => {
+    open()
+    explorerGate = null
+    // The cache records the answer once the read's continuations have run.
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+}
+
 test('a statement does not wait for a slow explorer: a draft without settlements at once, never issued, then the settlements once read', async () => {
   const router = setup()
   const path = `/workspaces/${workspaceId}/statements/2026-05`
   store.setBillingProfile(workspaceId, PROFILE)
   now = Date.UTC(2026, 5, 3)
   explorerMonth = [Date.UTC(2026, 4, 1), Date.UTC(2026, 5, 1)]
-  explorerDelayMs = 300
+  const answer = holdExplorer()
   try {
-    const startedAt = Date.now()
     const waiting = await call(router, 'GET', path, admin()) as PurchaseStatement
-    assert.ok(Date.now() - startedAt < 250, `answered before the explorer (${Date.now() - startedAt} ms)`)
     assert.equal(waiting.status, 'open', 'not issued while its settlements are loading, though the month is over')
     assert.equal(waiting.settlementsPending, true)
     assert.equal(waiting.settlementsSource, null)
+    assert.ok(waiting.suppliers.every((supplier) => supplier.settlements === null))
     assert.equal(store.getStatement(workspaceId, '2026-05'), null)
     // The read went on; the next view finds it.
-    await new Promise((resolve) => setTimeout(resolve, 400))
+    await answer()
     const read = await call(router, 'GET', path, admin()) as PurchaseStatement
     assert.equal(read.status, 'final')
     assert.equal(read.settlementsPending, undefined)
@@ -370,7 +383,35 @@ test('a statement does not wait for a slow explorer: a draft without settlements
     assert.ok(read.suppliers.some((supplier) => supplier.settlements?.length))
   } finally {
     explorerMonth = [OCT, NOV]
-    explorerDelayMs = 0
+    explorerGate = null
+  }
+})
+
+test('a settlement list that expires while the statement is built is shown as loading, never issued', async () => {
+  const router = setup()
+  const path = `/workspaces/${workspaceId}/statements/2026-04`
+  const readAt = Date.UTC(2026, 4, 3)
+  explorerMonth = [Date.UTC(2026, 3, 1), Date.UTC(2026, 4, 1)]
+  store.deleteBillingProfile(workspaceId)
+  try {
+    now = readAt
+    assert.equal((await call(router, 'GET', path, admin()) as PurchaseStatement).status, 'open', 'a draft without billing details; its list is cached')
+    store.setBillingProfile(workspaceId, PROFILE)
+    // The route starts a moment before the list's TTL ends and reads it a moment after.
+    now = readAt + 5 * 60 * 1000 - 1
+    resolvingWallet = () => { now += 2 }
+    const answer = holdExplorer()
+    const expiring = await call(router, 'GET', path, admin()) as PurchaseStatement
+    resolvingWallet = null
+    assert.equal(expiring.status, 'open')
+    assert.equal(expiring.settlementsPending, true)
+    assert.equal(store.getStatement(workspaceId, '2026-04'), null)
+    await answer()
+    assert.equal((await call(router, 'GET', path, admin()) as PurchaseStatement).status, 'final', 'issued from the refreshed list')
+  } finally {
+    explorerMonth = [OCT, NOV]
+    explorerGate = null
+    resolvingWallet = null
   }
 })
 

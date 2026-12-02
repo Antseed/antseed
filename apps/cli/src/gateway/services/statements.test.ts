@@ -41,6 +41,32 @@ test('settlements are read page by page and merged per seller and transaction', 
   await assert.rejects(fetchSettlements('https://explorer.test', '0xb', 0, 1, async () => response({ errors: [{ message: 'bad query' }] })), /bad query/)
 })
 
+test('an explorer from before settlement volumes is read from its per-service settlements', async () => {
+  const asked: string[] = []
+  const settlements = await fetchSettlements('https://explorer.test', '0xBUYER', 1_000, 2_500, async (_input, init) => {
+    const { query } = JSON.parse(String(init?.body)) as { query: string }
+    asked.push(query.includes('settlementVolumes') ? 'volumes' : 'services')
+    if (query.includes('settlementVolumes')) return response({ errors: [{ message: 'Cannot query field "settlementVolumes" on type "Query".' }] })
+    assert.match(query, /settlementServices\(where: \{ buyer: \$buyer, timestamp_gte: \$from, timestamp_lt: \$to, deltaAmountUsdc_gt: "0" \}/)
+    return response({ data: {
+      _meta: { status: { base: { id: 8453, block: { number: 5, timestamp: 3 } } } },
+      settlementServices: { items: [
+        { txHash: '0xaa', seller: '0xs1', channelId: '0xc1', deltaAmountUsdc: '60', timestamp: 10 },
+        { txHash: '0xaa', seller: '0xs1', channelId: '0xc1', deltaAmountUsdc: '40', timestamp: 10 }, // the same settlement's other service
+      ], pageInfo: { hasNextPage: false, endCursor: null } },
+    } })
+  })
+  assert.deepEqual(asked, ['volumes', 'services'])
+  assert.deepEqual(settlements.settlements, [{ seller: '0xs1', channelId: '0xc1', txHash: '0xaa', time: 10_000, amountUsdc: 100 }])
+  // Any other error is the explorer's answer, not a reason to ask the older schema.
+  asked.length = 0
+  await assert.rejects(fetchSettlements('https://explorer.test', '0xb', 0, 1, async (_input, init) => {
+    asked.push(String(init?.body).includes('settlementVolumes') ? 'volumes' : 'services')
+    return response({ errors: [{ message: 'timeout reading settlementVolumes' }] })
+  }), /timeout/)
+  assert.deepEqual(asked, ['volumes'])
+})
+
 test('a seller paid this month for an earlier month\'s purchases is listed with its settlement and no purchases', () => {
   const seller = '4d'.repeat(20)
   const statement = buildStatement({

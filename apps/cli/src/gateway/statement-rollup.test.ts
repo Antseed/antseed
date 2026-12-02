@@ -3,9 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import Database from 'better-sqlite3'
+import { restoreBeforeMigration } from './migration-test-helpers.js'
 import { statementRollupMigrationSql } from './statement-rollup-sql.js'
-import { MIGRATIONS } from './store-migrations.js'
 import { GatewayStore, type StatementLineRow } from './store.js'
 
 const NO_LIMITS = { daily: null, weekly: null, monthly: null, total: null }
@@ -133,7 +132,7 @@ function assertRollupMatchesLedger(store: GatewayStore, w: Workload): void {
   for (const workspace of w.workspaces) {
     for (let month = 0; month + 1 < MONTHS.length; month += 1) {
       const fromRollup = sorted(store.statementLines(workspace, MONTHS[month]!, MONTHS[month + 1]!))
-      assert.deepEqual(fromRollup, sorted(store.usageFromLog(() => store.statementLines(workspace, MONTHS[month]!, MONTHS[month + 1]!))),
+      assert.deepEqual(fromRollup, sorted(store.withoutRollups(() => store.statementLines(workspace, MONTHS[month]!, MONTHS[month + 1]!))),
         `statement lines of ${workspace} in ${new Date(MONTHS[month]!).toISOString().slice(0, 7)}`)
       lines += fromRollup.length
     }
@@ -141,7 +140,7 @@ function assertRollupMatchesLedger(store: GatewayStore, w: Workload): void {
   assert.ok(lines > 0, 'the workload bought something')
   for (const identity of IDENTITIES) {
     for (const before of MONTHS) {
-      assert.deepEqual(store.workspacesSpendingFrom(identity, before).sort(), store.usageFromLog(() => store.workspacesSpendingFrom(identity, before)).sort(),
+      assert.deepEqual(store.workspacesSpendingFrom(identity, before).sort(), store.withoutRollups(() => store.workspacesSpendingFrom(identity, before)).sort(),
         `workspaces paying from ${identity} before ${new Date(before).toISOString()}`)
     }
   }
@@ -268,7 +267,7 @@ test('a statement backfill stopped early resumes where it left off, reading the 
     assert.equal(store.statementRollupReady(), false)
     const workspace = w.workspaces[0]!
     assert.deepEqual(sorted(store.statementLines(workspace, MONTHS[1]!, MONTHS[2]!)),
-      sorted(store.usageFromLog(() => store.statementLines(workspace, MONTHS[1]!, MONTHS[2]!))), 'a partial rollup is never read')
+      sorted(store.withoutRollups(() => store.statementLines(workspace, MONTHS[1]!, MONTHS[2]!))), 'a partial rollup is never read')
     run(store, w, 50, BASE)
     store.close()
     store = new GatewayStore(dir, () => BASE + 8 * HOUR)
@@ -286,19 +285,7 @@ test('the migration takes a database from before it to the backfill, which rolls
     let store = new GatewayStore(dir, () => BASE + 8 * HOUR)
     const w = setUp(store, 31)
     run(store, w, 600, BASE)
-    // What migration 20 created, and the version: as a gateway from before it left the database.
-    const migration = MIGRATIONS.indexOf(statementRollupMigrationSql())
-    assert.equal(migration, MIGRATIONS.length - 1)
-    const scratch = new Database(':memory:')
-    for (const sql of MIGRATIONS.slice(0, migration)) scratch.exec(sql)
-    const older = new Set((scratch.prepare("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").pluck().all() as string[]))
-    scratch.exec(MIGRATIONS[migration]!)
-    const added = scratch.prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").all() as Array<{ type: string; name: string }>
-    scratch.close()
-    for (const type of ['trigger', 'table']) {
-      for (const object of added.filter((candidate) => candidate.type === type && !older.has(candidate.name))) store.database.exec(`DROP ${type} "${object.name}"`)
-    }
-    store.database.pragma(`user_version = ${migration}`)
+    restoreBeforeMigration(store, statementRollupMigrationSql())
     store.close()
 
     store = new GatewayStore(dir, () => BASE + 8 * HOUR)
