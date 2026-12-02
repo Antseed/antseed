@@ -178,14 +178,17 @@ function withNamespacedCalls(response: CanonicalLlmResponse, namespacedTools: Na
   };
 }
 
-/** A seller's error in the client's API error shape, as JSON, with the seller's status, message and code. */
+/**
+ * A seller's error in the client's API error shape, as JSON, with the seller's status, message and code. A
+ * Messages error body has a `request_id`, null here: the seller's request id is no Messages one.
+ */
 function transformErrorResponse(
   response: SerializedHttpResponse,
   parsed: Record<string, unknown>,
   options: ServiceApiResponseTransformOptions,
 ): SerializedHttpResponse {
   const body = options.to === 'anthropic-messages'
-    ? { type: 'error', error: { type: anthropicErrorType(response.statusCode), message: extractErrorMessage(parsed) } }
+    ? { type: 'error', error: { type: anthropicErrorType(response.statusCode), message: extractErrorMessage(parsed) }, request_id: null }
     : { error: normalizeOpenAIError(parsed) };
   return {
     ...response,
@@ -408,11 +411,14 @@ function fallbackResponseId(requestId: string, targetProtocol: ServiceApiProtoco
   return `chatcmpl-${requestId}`;
 }
 
+/** An OpenAI error object: its `code` and `param` are always there, null when the seller named none. */
 function normalizeOpenAIError(parsed: Record<string, unknown>): Record<string, unknown> {
   const error = parsed.error;
   if (error && typeof error === 'object' && !Array.isArray(error)) {
     const errorPayload = error as Record<string, unknown>;
     return {
+      code: null,
+      param: null,
       ...errorPayload,
       message: typeof errorPayload.message === 'string' ? errorPayload.message : extractErrorMessage(parsed),
       type: typeof errorPayload.type === 'string' ? errorPayload.type : 'api_error',
@@ -427,6 +433,8 @@ function normalizeOpenAIError(parsed: Record<string, unknown>): Record<string, u
   }
 
   return {
+    code: null,
+    param: null,
     ...parsed,
     type,
     message: extractErrorMessage(parsed),

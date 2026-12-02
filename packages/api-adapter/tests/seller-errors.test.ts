@@ -21,10 +21,23 @@ describe('a seller error on a translated request', () => {
       expect(result.statusCode).toBe(429);
       const error = json(result);
       if (to === 'anthropic-messages') {
-        expect(error).toEqual({ type: 'error', error: { type: 'rate_limit_error', message: 'Too many requests' } });
+        expect(error).toEqual({ type: 'error', error: { type: 'rate_limit_error', message: 'Too many requests' }, request_id: null });
       } else {
         expect(error.error.message).toBe('Too many requests');
       }
+    }
+  });
+
+  it("reaches a client in its API's full error shape", () => {
+    for (const streamRequested of [false, true]) {
+      // An OpenAI error object always has its code and param, null when there is none.
+      expect(json(translate('anthropic-messages', 'openai-chat-completions', 429, MESSAGES_RATE_LIMIT, { streamRequested })))
+        .toEqual({ error: { type: 'rate_limit_error', message: 'Too many requests', code: null, param: null } });
+      expect(json(translate('openai-chat-completions', 'openai-responses', 429, CHAT_RATE_LIMIT, { streamRequested })))
+        .toEqual({ error: { type: 'requests', message: 'Too many requests', code: 'rate_limit_exceeded', param: null } });
+      // A Messages error body always has its request_id, null when there is none.
+      expect(json(translate('openai-chat-completions', 'anthropic-messages', 429, CHAT_RATE_LIMIT, { streamRequested })))
+        .toEqual({ type: 'error', error: { type: 'rate_limit_error', message: 'Too many requests' }, request_id: null });
     }
   });
 
@@ -58,7 +71,7 @@ describe('a seller error on a translated request', () => {
       for (const streamRequested of [false, true]) {
         const result = translate('openai-chat-completions', 'anthropic-messages', Number(status), { error: { message: `seller said ${status}` } }, { streamRequested });
         expect(result.statusCode).toBe(Number(status));
-        expect(json(result)).toEqual({ type: 'error', error: { type, message: `seller said ${status}` } });
+        expect(json(result)).toEqual({ type: 'error', error: { type, message: `seller said ${status}` }, request_id: null });
       }
     }
   });
@@ -67,7 +80,7 @@ describe('a seller error on a translated request', () => {
     for (const streamRequested of [false, true]) {
       const messages = translate('openai-chat-completions', 'anthropic-messages', 503, 'upstream unavailable', { streamRequested, contentType: 'text/plain' });
       expect(messages.statusCode).toBe(503);
-      expect(json(messages)).toEqual({ type: 'error', error: { type: 'api_error', message: 'upstream unavailable' } });
+      expect(json(messages)).toEqual({ type: 'error', error: { type: 'api_error', message: 'upstream unavailable' }, request_id: null });
       const chat = translate('anthropic-messages', 'openai-chat-completions', 503, 'upstream unavailable', { streamRequested, contentType: 'text/plain' });
       expect(json(chat).error.message).toBe('upstream unavailable');
     }

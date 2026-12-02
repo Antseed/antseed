@@ -869,6 +869,7 @@ describe('transformResponse', () => {
     expect(body).toEqual({
       type: 'error',
       error: { type: 'rate_limit_error', message: 'Rate limit exceeded' },
+      request_id: null,
     });
   });
 
@@ -2156,6 +2157,8 @@ describe('transformResponse chat to responses', () => {
     expect(body.error).toEqual({
       message: 'Rate limit exceeded',
       type: 'rate_limit_error',
+      code: null,
+      param: null,
     });
   });
 
@@ -2173,7 +2176,7 @@ describe('transformResponse chat to responses', () => {
     expect(result.statusCode).toBe(429);
     expect(result.headers['content-type']).toBe('application/json');
     expect(JSON.parse(new TextDecoder().decode(result.body))).toEqual({
-      error: { message: 'Rate limit exceeded', type: 'rate_limit_error' },
+      error: { message: 'Rate limit exceeded', type: 'rate_limit_error', code: null, param: null },
     });
   });
 });
@@ -2482,6 +2485,7 @@ describe('transformResponse responses to anthropic', () => {
         type: 'rate_limit_error',
         message: 'Rate limit exceeded',
       },
+      request_id: null,
     });
   });
 });
