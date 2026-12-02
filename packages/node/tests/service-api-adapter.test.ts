@@ -821,10 +821,12 @@ describe('transformResponse chat to responses', () => {
     expect(body.error).toEqual({
       message: 'Rate limit exceeded',
       type: 'rate_limit_error',
+      code: null,
+      param: null,
     });
   });
 
-  it('returns SSE error frames when streamRequested is true', () => {
+  it('returns the error as JSON when streamRequested is true', () => {
     const errorResponse = makeOpenAIResponse({
       statusCode: 429,
       headers: { 'content-type': 'application/json' },
@@ -836,12 +838,10 @@ describe('transformResponse chat to responses', () => {
       streamRequested: true,
     });
     expect(result.statusCode).toBe(429);
-    expect(result.headers['content-type']).toBe('text/event-stream');
-    expect(result.headers['cache-control']).toBe('no-cache');
-    const text = new TextDecoder().decode(result.body);
-    expect(text).toContain('event: error');
-    expect(text).toContain('"message":"Rate limit exceeded"');
-    expect(text).toContain('"type":"rate_limit_error"');
+    expect(result.headers['content-type']).toBe('application/json');
+    expect(JSON.parse(new TextDecoder().decode(result.body))).toEqual({
+      error: { message: 'Rate limit exceeded', type: 'rate_limit_error', code: null, param: null },
+    });
   });
 });
 
