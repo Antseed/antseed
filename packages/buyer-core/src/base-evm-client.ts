@@ -211,11 +211,17 @@ export class StaggeredFallbackProvider extends FallbackProvider {
     return this._chainId;
   }
 
+  /**
+   * The chain the backend's endpoint answers for. A backend built with a static network answers
+   * `getNetwork()` from its configuration without asking, so a JSON-RPC backend is asked directly.
+   */
   private _backendChainId(provider: AbstractProvider): Promise<bigint> {
     this._backendChainIds ??= new Map();
     let chainId = this._backendChainIds.get(provider);
     if (!chainId) {
-      const read = provider.getNetwork().then((network) => network.chainId);
+      const read = provider instanceof JsonRpcProvider
+        ? provider.send('eth_chainId', []).then((id: string) => getBigInt(id))
+        : provider.getNetwork().then((network) => network.chainId);
       read.catch(() => { if (this._backendChainIds?.get(provider) === read) this._backendChainIds.delete(provider); });
       this._backendChainIds.set(provider, read);
       chainId = read;

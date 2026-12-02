@@ -3,8 +3,8 @@
 .image { display: block; width: 95.3464px; height: 33px; max-width: none; }
 /* the logo file is black: lifted to the dark theme's ink */
 :global(:root[data-theme='dark']) .image { filter: invert(.93); }
-/* a touch screen: a 44 tall touch area */
+/* a touch screen: a 44 tall touch area, which stops short of the search beside it */
 @media (max-width: 1079px) {
   .logo { position: relative; }
-  .logo::after { content: ''; position: absolute; inset: -6px -4px; }
+  .logo::after { content: ''; position: absolute; inset: -6px var(--nav-action-reach, -4px) -6px -4px; }
 }

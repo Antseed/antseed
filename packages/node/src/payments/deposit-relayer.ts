@@ -6,6 +6,7 @@ import type { SweepMux } from '../p2p/sweep-mux.js';
 import { DepositRelayClient } from './evm/deposit-relay-client.js';
 import { RECEIVE_WITH_AUTHORIZATION_TYPES, makeUsdcDomain } from './evm/signatures.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
+import { formatRpcErrorForLog } from './rpc-error-log.js';
 
 export interface DepositRelayerConfig {
   rpcUrl: string;
@@ -138,8 +139,7 @@ export class DepositRelayer {
           minProfitUsdc: this._config.minProfitBaseUnits ?? DEFAULT_MIN_PROFIT,
         });
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        debugLog(`[Relayer] Simulation failed for nonce ${payload.nonce.slice(0, 10)}...: ${message}`);
+        debugLog(`[Relayer] Simulation failed for nonce ${payload.nonce.slice(0, 10)}...: ${formatRpcErrorForLog(err)}`);
         this._seenNonces.delete(nonceKey);
         this._sendReceipt(mux, payload, 'rejected', undefined, 'simulation failed');
         return 'rejected';
@@ -161,8 +161,7 @@ export class DepositRelayer {
       return 'submitted';
     } catch (err) {
       // Losing the submission race (nonce consumed by another relayer) is normal.
-      const message = err instanceof Error ? err.message : String(err);
-      debugLog(`[Relayer] Sweep submission failed for nonce ${payload.nonce.slice(0, 10)}...: ${message}`);
+      debugLog(`[Relayer] Sweep submission failed for nonce ${payload.nonce.slice(0, 10)}...: ${formatRpcErrorForLog(err)}`);
       this._sendReceipt(mux, payload, 'rejected', undefined, 'submission failed');
       return 'rejected';
     } finally {
