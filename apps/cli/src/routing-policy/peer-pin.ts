@@ -3,10 +3,15 @@
  * dependencies, so policy consumers don't load the proxy's request utilities.
  */
 
+/** A peer id's comparison form: trimmed, lower-case, without `0x`. Does not validate. */
+export function peerIdKey(value: string): string {
+  return value.trim().toLowerCase().replace(/^0x/, '')
+}
+
+/** A valid peer id (40 hex characters) in its comparison form, or null. */
 export function normalizePeerId(value: string): string | null {
-  const trimmed = value.trim().toLowerCase()
-  const withoutPrefix = trimmed.startsWith('0x') ? trimmed.slice(2) : trimmed
-  return /^[0-9a-f]{40}$/.test(withoutPrefix) ? withoutPrefix : null
+  const key = peerIdKey(value)
+  return /^[0-9a-f]{40}$/.test(key) ? key : null
 }
 
 /**

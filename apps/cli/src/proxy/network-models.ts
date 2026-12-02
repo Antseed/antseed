@@ -13,14 +13,14 @@ import {
   modelRouteTotalPrice,
   normalizedModelReputationScore,
   rankModelRoutes,
-  selectLowestPricedCanonicalOffers,
+  selectLowestPricedNetworkServiceOffer,
   type CatalogServiceCapabilities,
   type CatalogServiceProtocol,
   type NetworkServiceOffer,
   type ModelRoutingPreferences,
   type PeerInfo,
 } from '@antseed/node'
-import { preferredModelDisplayName } from '@antseed/node/model-identity'
+import { CODING_ONLY_SUFFIX_RE, canonicalModelKey, preferredModelDisplayName } from '@antseed/node/model-identity'
 import { freeTierProgramForService, isPricedService, type FreeTierProgram } from '@antseed/node/free-tier-program'
 import type { RoutingProtocol, ServiceHealth, ServicePerformance } from '@antseed/node'
 import type { RouterOptionSpec } from '@antseed/router-core'
@@ -309,17 +309,19 @@ export function buildNetworkModels(
   const allOffers = offerFilter ? discoveredOffers.filter(offerFilter) : discoveredOffers
   const offersByPeerModel = new Map<string, NetworkServiceOffer[]>()
   for (const offer of allOffers) {
+    if (!canonicalModelKey(offer.serviceId)) continue
     const key = serviceModelKey(offer.serviceId)
-    if (!key) continue
     const peerModelKey = `${offer.peerId}\u0000${key}`
     const duplicateOffers = offersByPeerModel.get(peerModelKey) ?? []
     duplicateOffers.push(offer)
     offersByPeerModel.set(peerModelKey, duplicateOffers)
   }
 
-  const selectedOffers = new Set(selectLowestPricedCanonicalOffers(allOffers))
   for (const duplicateOffers of offersByPeerModel.values()) {
-    const offer = duplicateOffers.find((candidate) => selectedOffers.has(candidate))
+    // One winner per seller and service key, so two AIRs a seller offers both stay
+    // listed: offers not limited to coding first, then the cheapest.
+    const unrestricted = duplicateOffers.filter((candidate) => !CODING_ONLY_SUFFIX_RE.test(candidate.serviceId))
+    const offer = selectLowestPricedNetworkServiceOffer(unrestricted.length > 0 ? unrestricted : duplicateOffers)
     if (!offer) continue
     const key = serviceModelKey(offer.serviceId)
     if (!key) continue
@@ -350,7 +352,11 @@ export function buildNetworkModels(
       byModelKey.set(key, entry)
     }
     for (const duplicate of duplicateOffers) {
-      entry.aliases.push(normalizedModelAlias(duplicate.serviceId), key)
+      // Only aliases that resolve to this entry: the punctuation-normalized
+      // spelling of an AIR (`runware-10-11`) no longer matches `runware:10@11`.
+      const alias = normalizedModelAlias(duplicate.serviceId)
+      if (serviceModelKey(alias) === key) entry.aliases.push(alias)
+      entry.aliases.push(key)
     }
     // Text wins over image, image over decision, so a canonically merged
     // model stays routable for the most general client.

@@ -21,7 +21,7 @@ import {
 
 const SECRET = 'f'.repeat(64)
 
-function makePeer(seed: string, opts: { input: number; output: number; trust: number; cached?: number; capabilities?: string[] }): PeerInfo {
+function makePeer(seed: string, opts: { input: number; output: number; trust: number; cached?: number; capabilities?: string[]; serviceId?: string }): PeerInfo {
   return {
     peerId: seed.repeat(40) as PeerInfo['peerId'],
     lastSeen: Date.now(),
@@ -33,7 +33,7 @@ function makePeer(seed: string, opts: { input: number; output: number; trust: nu
       inputUsdPerMillion: opts.input, outputUsdPerMillion: opts.output,
       ...(opts.cached !== undefined ? { cachedInputUsdPerMillion: opts.cached } : {}),
     } } },
-    providerServiceApiProtocols: { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } },
+    providerServiceApiProtocols: { openai: { services: { [opts.serviceId ?? 'gpt-5']: ['openai-chat-completions'] } } },
   }
 }
 
@@ -1405,29 +1405,21 @@ test('a speech request the buyer cannot fund falls back to a free speech seller'
 })
 
 test('an allowed AIR is never dispatched as a different AIR with the same canonical key (#1911)', async (t) => {
-  const sellingOnly = (seed: string, service: string): PeerInfo => ({
-    ...makePeer(seed, { input: 1, output: 1, trust: 70 }),
-    providerServiceApiProtocols: { openai: { services: { [service]: ['openai-chat-completions'] } } },
-  })
   const policy = withPolicy({ allowedModels: ['runware:10@11'] })
 
-  const colliding = await startHarness(t, [sellingOnly('c', 'runware:101@1')])
+  const colliding = await startHarness(t, [makePeer('c', { input: 1, output: 1, trust: 70, serviceId: 'runware:101@1' })])
   const refused = await chat(colliding, policy, 'runware:10@11')
   assert.notEqual(refused.status, 200)
   assert.equal(colliding.dispatched.length, 0, 'the disallowed runware:101@1 offer gets no request')
 
-  const exact = await startHarness(t, [sellingOnly('d', 'runware:10@11')])
+  const exact = await startHarness(t, [makePeer('d', { input: 1, output: 1, trust: 70, serviceId: 'runware:10@11' })])
   assert.equal((await chat(exact, policy, 'runware:10@11')).status, 200)
   assert.equal(exact.dispatched[0]?.peerId, 'd'.repeat(40))
 })
 
 test('two AIRs with the same canonical key are listed, looked up and routed separately (#1911)', async (t) => {
-  const selling = (seed: string, service: string): PeerInfo => ({
-    ...makePeer(seed, { input: 1, output: 1, trust: 70 }),
-    providerServiceApiProtocols: { openai: { services: { [service]: ['openai-chat-completions'] } } },
-  })
-  const first = selling('e', 'runware:10@11')
-  const second = selling('f', 'runware:101@1')
+  const first = makePeer('e', { input: 1, output: 1, trust: 70, serviceId: 'runware:10@11' })
+  const second = makePeer('f', { input: 1, output: 1, trust: 70, serviceId: 'runware:101@1' })
   const h = await startHarness(t, [first, second])
 
   const listed = await fetch(`${h.url}/v1/models`)
@@ -1444,5 +1436,27 @@ test('two AIRs with the same canonical key are listed, looked up and routed sepa
     assert.equal(((await detail.json()) as { id: string }).id, service)
     assert.equal((await chat(h, {}, service)).status, 200)
     assert.equal(h.dispatched.at(-1)?.peerId, peer.peerId, `${service} is sent to its own seller`)
+  }
+})
+
+test('one seller offering two AIRs with the same canonical key lists both, and every listed alias resolves (#1911)', async (t) => {
+  const both = makePeer('g', { input: 1, output: 1, trust: 70, serviceId: 'runware:10@11' })
+  both.providerServiceApiProtocols = { openai: { services: {
+    'runware:10@11': ['openai-chat-completions'],
+    'runware:101@1': ['openai-chat-completions'],
+  } } }
+  const h = await startHarness(t, [both])
+
+  const listed = await fetch(`${h.url}/v1/models`)
+  assert.equal(listed.status, 200)
+  const body = await listed.json() as { data: Array<{ id: string; aliases: string[]; peers: Array<{ peerId: string }> }> }
+  assert.deepEqual(body.data.map((model) => model.id).sort(), ['runware:101@1', 'runware:10@11'])
+  for (const model of body.data) {
+    assert.deepEqual(model.peers.map((peer) => peer.peerId), [both.peerId])
+    for (const name of [model.id, ...model.aliases]) {
+      const detail = await fetch(`${h.url}/v1/models/${encodeURIComponent(name)}`)
+      assert.equal(detail.status, 200, `${name} resolves`)
+      assert.equal(((await detail.json()) as { id: string }).id, model.id, `${name} resolves to ${model.id}`)
+    }
   }
 })

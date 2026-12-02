@@ -14,7 +14,7 @@
  */
 
 import { canonicalModelKey } from '@antseed/node/model-identity'
-import { parsePeerPinnedService } from './peer-pin.js'
+import { parsePeerPinnedService, peerIdKey as normalizePeerId } from './peer-pin.js'
 
 export const ROUTING_POLICY_HEADER = 'x-antseed-routing-policy'
 /** Shared secret proving the routing policy came from the local gateway. */
@@ -151,9 +151,7 @@ export function findModelRoute(policy: RoutingPolicy | null | undefined, model: 
   return null
 }
 
-export function normalizePeerId(peerId: string): string {
-  return peerId.trim().toLowerCase().replace(/^0x/, '')
-}
+export { normalizePeerId }
 
 function normalizeList(values: string[] | undefined): string[] | undefined {
   if (values === undefined) return undefined
