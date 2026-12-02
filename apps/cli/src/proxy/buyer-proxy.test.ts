@@ -7646,6 +7646,51 @@ test('an empty answer is retried on one more seller, and counts against the empt
   assert.equal(sellerHealthOf(proxy, pricier, clock.now()).successes, 1)
 })
 
+test('a Messages compaction answer is an answer: it is not sent to a second seller, and does not count against the first', async () => {
+  // On-demand compaction "returns the block alone with stop_reason compaction"; streamed, the block arrives whole.
+  const block = { type: 'compaction', content: 'Summary of the conversation.', signature: 'sig' }
+  const compactionAnswer = { id: 'msg_1', type: 'message', role: 'assistant', model: 'gpt-5', content: [block], stop_reason: 'compaction', stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } }
+  const sse = [
+    { type: 'message_start', message: { ...compactionAnswer, content: [], stop_reason: null } },
+    { type: 'content_block_start', index: 0, content_block: block },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'compaction', stop_sequence: null }, usage: { output_tokens: 0 } },
+    { type: 'message_stop' },
+  ].map((event) => Buffer.from(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`))
+  for (const stream of [false, true]) {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['anthropic-messages'] } } }
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      attempts.push(peer.peerId)
+      return jsonResponse(request.requestId, 200, compactionAnswer)
+    }
+    ;(proxy as any)._node.sendRequestStream = async (
+      peer: PeerInfo,
+      request: { requestId: string },
+      callbacks: { onResponseStart: (...args: unknown[]) => void; onResponseChunk: (chunk: unknown) => void },
+    ) => {
+      attempts.push(peer.peerId)
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      for (const data of sse) callbacks.onResponseChunk({ requestId: request.requestId, data, done: false })
+      callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }
+    }
+
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/messages',
+      body: { model: 'gpt-5', max_tokens: 4096, stream, messages: [{ role: 'user', content: 'Hello' }], compaction: { type: 'summarize' } },
+    }))
+    assert.equal(res.statusCode, 200, `stream ${stream}: ${res.body}`)
+    assert.match(res.body, /Summary of the conversation/, `stream ${stream}`)
+    assert.deepEqual(attempts, [cheap.peerId], `stream ${stream}: the compaction is not sent again`)
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0, `stream ${stream}: no failure is recorded`)
+  }
+})
+
 test('an empty answer a content filter stopped is retried on the next seller, whatever API the client speaks', async () => {
   // The seller speaks Chat Completions: a Messages or Responses client gets its answer translated, where a
   // filtered stop reads as a refusal or an incomplete reply. The emptiness is the seller's, judged on its reply.

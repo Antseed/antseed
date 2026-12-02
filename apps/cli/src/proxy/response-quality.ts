@@ -49,6 +49,9 @@ class AnswerContent {
     const type = block['type']
     if (type === 'tool_use' || type === 'server_tool_use' || type === 'input_json_delta') this.answered = true
     if ((type === 'text' || type === 'text_delta') && hasText(block['text'])) this.answered = true
+    // A compaction summary is the answer to a compaction request ("Claude returns a summary in place of a reply"):
+    // the whole block, or its one `compaction_delta`. A failed compaction's block holds null, which answers nothing.
+    if ((type === 'compaction' || type === 'compaction_delta') && hasText(block['content'])) this.answered = true
   }
 
   /**

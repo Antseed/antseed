@@ -181,3 +181,33 @@ test('a Messages answer that filled the model\'s context window is cut, not empt
   assert.equal(isEmptyAnswer(SSE_TYPE, stream), false)
   assert.equal(streamAnswerState(SSE_TYPE, stream), 'answered')
 })
+
+test('a Messages compaction answer, whole or streamed, is an answer; a compaction that produced no summary is not', () => {
+  // On-demand compaction "returns the block alone with stop_reason compaction"; streamed, the block arrives whole
+  // in its content_block_start, with no content_block_delta.
+  const block = { type: 'compaction', content: 'Summary of the conversation.', signature: 's' }
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ type: 'message', content: [block], stop_reason: 'compaction' })), false)
+  const onDemand = sse(
+    { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', content: [], stop_reason: null } },
+    { type: 'content_block_start', index: 0, content_block: block },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'compaction' } },
+    { type: 'message_stop' },
+  )
+  assert.equal(isEmptyAnswer(SSE_TYPE, onDemand), false)
+  assert.equal(streamAnswerState(SSE_TYPE, onDemand), 'answered')
+  // Threshold compaction streams its summary in one compaction_delta.
+  const threshold = sse(
+    { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', content: [], stop_reason: null } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'compaction', content: null } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'compaction_delta', content: 'Summary of the conversation.' } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'compaction' } },
+    { type: 'message_stop' },
+  )
+  assert.equal(isEmptyAnswer(SSE_TYPE, threshold), false)
+  assert.equal(streamAnswerState(SSE_TYPE, threshold), 'answered')
+  // A summarization that ended otherwise is "a 200 with empty content", and a failed one's block holds null.
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ type: 'message', content: [], stop_reason: 'end_turn' })), true)
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ type: 'message', content: [{ type: 'compaction', content: null }], stop_reason: 'end_turn' })), true)
+})
