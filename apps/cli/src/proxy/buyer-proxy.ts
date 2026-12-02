@@ -968,6 +968,8 @@ function adaptBuyerFaultErrorResponse(
           type: ANTSEED_BUYER_FAULT_ERROR_CODE,
           message: reason ? `${message} (${reason})` : message,
         },
+        // Required in the Messages error shape (`request_id: string | null`).
+        request_id: null,
       }
     : {
         error: {
@@ -5064,20 +5066,28 @@ export class BuyerProxy {
         + '  • Model name prefix:    <peerId>@<model>\n'
         + '  • Session pin:          antseed buyer connection set --peer <peerId>\n'
         + 'Discover peers with:       antseed network browse'
-      return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify({
-        error: {
-          type: 'missing_routing_target',
-          code: 'missing_routing_target',
-          message: errorMessage,
-          param: 'model',
-          help: {
-            perRequestHeader: 'x-antseed-pin-peer: <peerId>',
-            modelPrefix: '<peerId>@<model>',
-            sessionPin: 'antseed buyer connection set --peer <peerId>',
-            discoverPeers: 'antseed network browse',
-          },
-        },
-      }))
+      const help = {
+        perRequestHeader: 'x-antseed-pin-peer: <peerId>',
+        modelPrefix: '<peerId>@<model>',
+        sessionPin: 'antseed buyer connection set --peer <peerId>',
+        discoverPeers: 'antseed network browse',
+      }
+      // A Messages client gets the Messages error shape, whose `error.type` is one of a fixed set.
+      return dispatchFailure(400, { 'content-type': 'application/json' }, JSON.stringify(requestProtocol === 'anthropic-messages'
+        ? {
+            type: 'error',
+            error: { type: 'invalid_request_error', code: 'missing_routing_target', message: errorMessage, help },
+            request_id: null,
+          }
+        : {
+            error: {
+              type: 'missing_routing_target',
+              code: 'missing_routing_target',
+              message: errorMessage,
+              param: 'model',
+              help,
+            },
+          }))
     }
 
     if (requestPolicy && !policyAllowsModel(this._effectivePolicy(requestPolicy), requestedService)) {
@@ -6193,9 +6203,11 @@ export class BuyerProxy {
           streamTiming = { firstTokenMs: firstFrameAt - startTime, streamMs: finishedAt - firstFrameAt, outputTokens: telemetry.usage.outputTokens, streamed: true }
         }
         const responseFault = responseFaultAttribution(responseForClient)
+        // The seller's own answer as well as the client's: translated to the Messages error shape, a seller's
+        // `model_not_found` loses its `code`.
         const modelNotFound = !streamed
           && !isControlPlaneServicesPath(requestForPeer.path)
-          && isModelNotFoundResponse(responseForClient)
+          && (isModelNotFoundResponse(responseForClient) || isModelNotFoundResponse(response))
         if (modelNotFound) {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
@@ -6318,8 +6330,10 @@ export class BuyerProxy {
           })
         }
         const responseFault = responseFaultAttribution(response)
+        // The seller's own answer as well as the client's: translated to the Messages error shape, a seller's
+        // `model_not_found` loses its `code`.
         const modelNotFound = !isControlPlaneServicesPath(requestForPeer.path)
-          && isModelNotFoundResponse(response)
+          && (isModelNotFoundResponse(response) || isModelNotFoundResponse(upstreamResponse))
         if (modelNotFound) {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }

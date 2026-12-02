@@ -122,6 +122,27 @@ test('a Messages batch is answered in the Messages error shape and never becomes
   const body = JSON.parse(res.body) as { type: string; error: { type: string; message: string } }
   assert.equal(body.type, 'error')
   assert.equal(body.error.type, 'invalid_request_error')
+  // ErrorResponse in the Anthropic API: `request_id: string | null` is a required field.
+  assert.ok('request_id' in body, res.body)
+})
+
+test('a Messages request with neither a model nor a pin is told so in the Messages error shape', async () => {
+  const chatSeller = makeSeller('a', 'openai', 'openai-chat-completions')
+  const { proxy, dispatched } = makeProxy([chatSeller])
+  // A real batch body: its model sits in each request, not at the top.
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages/batches',
+    headers: { 'anthropic-version': '2023-06-01' },
+    body: { requests: [{ custom_id: 'one', params: { model: 'model-a', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] } }] },
+  }))
+  assert.deepEqual(dispatched, [])
+  assert.equal(res.statusCode, 400, res.body)
+  const body = JSON.parse(res.body) as { type: string; error: { type: string; code: string; message: string }; request_id: unknown }
+  assert.equal(body.type, 'error')
+  assert.equal(body.error.type, 'invalid_request_error')
+  assert.equal(body.error.code, 'missing_routing_target')
+  assert.match(body.error.message, /No model or peer was specified/)
+  assert.equal(body.request_id, null)
 })
 
 test('Claude Code\'s /v1/messages?beta=true still reaches a chat seller through translation', async () => {

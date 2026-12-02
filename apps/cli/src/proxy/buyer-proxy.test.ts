@@ -3911,6 +3911,53 @@ test('model-only routing moves past a seller whose cached catalog still lists a 
   assert.equal(JSON.parse(res.body).peerId, serving.peerId)
 })
 
+test('a translated request moves past a seller that answers model_not_found in its own API shape', async () => {
+  // A Messages client routed to Chat sellers: the stale seller's OpenAI-shaped
+  // model_not_found is translated to the Messages error shape, which has no
+  // `code`, so it must be recognised before translation.
+  const stale = makePeer('a', ['openai'])
+  stale.reputationScore = 95
+  stale.providerServiceApiProtocols = {
+    openai: { services: { 'gpt-5': ['openai-chat-completions'] } },
+  }
+  const serving = makePeer('b', ['openai'])
+  serving.reputationScore = 80
+  serving.providerServiceApiProtocols = {
+    openai: { services: { 'gpt-5': ['openai-chat-completions'] } },
+  }
+  const proxy = makeBuyerProxyWithPeers([stale, serving], [stale, serving], permissiveRouter())
+  ;(proxy as any)._refreshPeersNow = async () => {}
+  const attempts: string[] = []
+  const notFound: Array<[string, string]> = []
+  const onModelNotFound = (proxy as any)._onModelNotFound.bind(proxy)
+  ;(proxy as any)._onModelNotFound = (peerId: string, service: string) => {
+    notFound.push([peerId, service])
+    return onModelNotFound(peerId, service)
+  }
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    const notServed = peer.peerId === stale.peerId
+    return {
+      requestId: request.requestId,
+      statusCode: notServed ? 400 : 200,
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify(notServed
+        ? { error: { message: 'Service "gpt-5" is not served by this peer.', type: 'invalid_request_error', code: 'model_not_found' } }
+        : { id: 'chatcmpl-1', object: 'chat.completion', created: 1, model: 'gpt-5', choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }] })),
+    }
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    body: { model: 'gpt-5', max_tokens: 64, messages: [{ role: 'user', content: 'hello' }] },
+  }))
+
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(notFound, [[stale.peerId, 'gpt-5']])
+  assert.deepEqual(attempts, [stale.peerId, serving.peerId])
+  assert.equal(JSON.parse(res.body).type, 'message')
+})
+
 test('pinned proxy request rewrites a canonical alias to the advertised service id', async () => {
   const pinnedPeer = makePeer('a', ['openai'])
   pinnedPeer.providerServiceApiProtocols = {
@@ -4015,6 +4062,30 @@ test('pinned proxy request enforces buyer routing policy', async () => {
   assert.equal(res.statusCode, 502)
   assert.match(res.body, /outside your buyer routing policy/)
   assert.match(res.body, /pricing\/reputation limits/)
+})
+
+test('a buyer-attributed failure on a Messages request carries the request_id the Messages error shape requires', async () => {
+  const peer = makePeer('a', ['anthropic'])
+  peer.providerServiceApiProtocols = { anthropic: { services: { 'model-a': ['anthropic-messages'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], { allowsPeerForPolicy: () => true, onResult: () => {} })
+  ;(proxy as any)._cachedPeers = [peer]
+  ;(proxy as any)._node.sendRequest = async () => {
+    throw buyerFault('Buyer has insufficient deposits', 'buyer-deposits-insufficient')
+  }
+
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { 'x-antseed-pin-peer': peer.peerId },
+    body: { model: 'model-a', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+
+  assert.equal(res.statusCode, 503)
+  const body = JSON.parse(res.body) as Record<string, unknown>
+  assert.equal(body.type, 'error')
+  assert.equal((body.error as { type: string }).type, ANTSEED_BUYER_FAULT_ERROR_CODE)
+  // ErrorResponse in the Anthropic API: `request_id: string | null` is a required field.
+  assert.ok('request_id' in body, res.body)
+  assert.equal(body.request_id, null)
 })
 
 test('a buyer-attributed failure returns 503 and never blames the peer', async () => {
