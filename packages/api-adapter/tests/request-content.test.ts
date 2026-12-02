@@ -685,3 +685,17 @@ describe('tool call ids toward a Messages seller', () => {
     expect(toolIds(body).map((entry) => entry.id)).toEqual(['call_abc-1', 'call_abc-1']);
   });
 });
+
+describe('a cache breakpoint on an empty text part toward a Chat Completions seller', () => {
+  it('sends no message with an empty content list, which Chat refuses (content parts: minItems 1)', () => {
+    const body = translate(RESPONSES, CHAT, {
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: '', prompt_cache_breakpoint: { mode: 'explicit' } }] },
+        { type: 'message', role: 'user', content: 'hi' },
+      ],
+    });
+    const messages = body.messages as Array<Record<string, unknown>>;
+    expect(messages.filter((message) => Array.isArray(message.content) && message.content.length === 0)).toEqual([]);
+    expect(messages.at(-1)).toEqual({ role: 'user', content: 'hi' });
+  });
+});

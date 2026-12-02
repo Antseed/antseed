@@ -2092,7 +2092,8 @@ function renderCanonicalContentToOpenAIChat(content: CanonicalContentPart[]): st
     rendered.push({ type: 'image_url', image_url: { url, ...(part.detail ? { detail: part.detail } : {}) }, ...openAIPromptCacheBreakpoint(part) });
     carriesMoreThanText = true;
   }
-  return carriesMoreThanText ? rendered : textFromCanonicalContent(content);
+  // A content list has at least one part ("minItems: 1"): a breakpoint on empty text alone leaves the content text.
+  return carriesMoreThanText && rendered.length > 0 ? rendered : textFromCanonicalContent(content);
 }
 
 function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[]): unknown[] {
