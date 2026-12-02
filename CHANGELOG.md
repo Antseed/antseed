@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Contracts: security audit reports now live in `packages/contracts/audits/`, starting with the Sherlock collaborative audit (2026-08-12) and the Zokyo audit of the Diem staking contract (2026-05-14).
+
 ### Changed
 
 - Website: while AntSeedStats is down, the site's links to it go to Antscan instead. Each page load checks AntSeedStats once, after the page has loaded; if it doesn't answer within 4 seconds, live prices, models and free staking offers open Antscan's marketplace, and the footer's **AntSeedStats** link becomes **Antscan**. The AntSeedStats card in the ecosystem directory stays as it is.
