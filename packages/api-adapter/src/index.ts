@@ -13,6 +13,11 @@ export {
 } from './request-transform.js';
 
 export {
+  untranslatableRequest,
+  type UntranslatableRequest,
+} from './untranslatable.js';
+
+export {
   transformResponse,
   type ServiceApiResponseTransformOptions,
 } from './response-transform.js';

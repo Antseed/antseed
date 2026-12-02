@@ -1,0 +1,145 @@
+import type { SerializedHttpRequest, ServiceApiProtocol } from './types.js';
+import { parseJsonObject } from './utils.js';
+
+/**
+ * Why a request can only go to a seller that speaks the client's own API. `param` names the request
+ * field it depends on, or `path` / `method` when the endpoint itself is not the generation.
+ */
+export interface UntranslatableRequest {
+  param: string;
+  code: 'native_protocol_required';
+  message: string;
+}
+
+/** The one endpoint of each API that a translation turns into a generation of another. */
+const GENERATION_PATHS: Partial<Record<ServiceApiProtocol, string>> = {
+  'anthropic-messages': '/v1/messages',
+  'openai-chat-completions': '/v1/chat/completions',
+  'openai-responses': '/v1/responses',
+};
+
+const API_NAMES: Partial<Record<ServiceApiProtocol, string>> = {
+  'anthropic-messages': 'Anthropic Messages',
+  'openai-chat-completions': 'OpenAI Chat Completions',
+  'openai-responses': 'OpenAI Responses',
+};
+
+/**
+ * Why `request`, sent to the `from` API, cannot be translated into a generation of the `to` API, or null
+ * when it can (or when `from` and `to` are the same: a native request is never judged). Such a request
+ * goes only to a seller that speaks `from`; translated, it would become a paid generation the client did
+ * not ask for. `transformRequest` returns null for it.
+ *
+ * - An endpoint other than the generation (`/v1/responses/input_tokens`, `/v1/responses/compact`,
+ *   `/v1/messages/batches`, a stored chat completion), or another method than POST on it. The query
+ *   string does not count: Claude Code posts `/v1/messages?beta=true`.
+ * - State the client's provider holds: Responses `previous_response_id`, `conversation`, a stored
+ *   `prompt`, an `item_reference` input item; a Messages `thread` that continues a stored one.
+ * - A request that asks for no output: Responses `generate: false`, and a Responses cache prewarm
+ *   (`prompt_cache_options.prewarm`) toward Chat Completions, which has no prewarm. Toward Messages a
+ *   prewarm becomes `max_tokens: 0`, the Messages prewarm.
+ * - An output limit of zero: an OpenAI one is not a Messages prewarm, and a Messages prewarm
+ *   (`max_tokens: 0`) is not an OpenAI generation.
+ *
+ * Pass `body` when the request body is already parsed, so it is not parsed again.
+ */
+export function untranslatableRequest(
+  from: ServiceApiProtocol,
+  to: ServiceApiProtocol,
+  request: Pick<SerializedHttpRequest, 'path'> & Partial<Pick<SerializedHttpRequest, 'method' | 'body'>>,
+  body?: Record<string, unknown> | null,
+): UntranslatableRequest | null {
+  if (from === to) return null;
+  const generationPath = GENERATION_PATHS[from];
+  if (!generationPath || !GENERATION_PATHS[to]) return null;
+  const refuse = (param: string, reason: string): UntranslatableRequest => ({
+    param,
+    code: 'native_protocol_required',
+    message: `${reason} Only a seller that serves the ${API_NAMES[from]} API itself can answer it, not one reached through the ${API_NAMES[to]} API.`,
+  });
+
+  const path = (request.path.split('?')[0] ?? '').trim().toLowerCase().replace(/\/+$/, '');
+  if (path !== generationPath) {
+    return refuse('path', `${request.path.split('?')[0]} is not the ${API_NAMES[from]} generation endpoint (POST ${generationPath}).`);
+  }
+  if (request.method !== undefined && request.method.toUpperCase() !== 'POST') {
+    return refuse('method', `${request.method.toUpperCase()} ${generationPath} does not generate a reply.`);
+  }
+
+  const fields = body !== undefined ? body : request.body ? parseJsonObject(request.body) : null;
+  if (!fields) return null;
+  if (from === 'openai-responses') return untranslatableResponsesRequest(fields, to, refuse);
+  if (from === 'openai-chat-completions') {
+    const limit = typeof fields.max_completion_tokens === 'number' ? 'max_completion_tokens'
+      : typeof fields.max_tokens === 'number' ? 'max_tokens'
+        : null;
+    if (limit && fields[limit] === 0 && to === 'anthropic-messages') return refuse(limit, ZERO_LIMIT_REASON(limit));
+    return null;
+  }
+  if (from === 'anthropic-messages') {
+    if (continuesThread(fields.thread)) {
+      return refuse('thread', 'The request continues a message thread its provider stores.');
+    }
+    if (fields.max_tokens === 0) {
+      return refuse('max_tokens', 'max_tokens 0 prewarms the prompt cache without generating; the OpenAI APIs cannot express it.');
+    }
+  }
+  return null;
+}
+
+/** Whether a Responses request asks to prewarm the prompt cache without generating. */
+export function requestsResponsesCachePrewarm(body: Record<string, unknown>): boolean {
+  const options = body.prompt_cache_options;
+  return !!options && typeof options === 'object' && (options as Record<string, unknown>).prewarm === true;
+}
+
+const ZERO_LIMIT_REASON = (param: string): string =>
+  `${param} 0 asks for no output; translated to Anthropic Messages it would become a prompt-cache prewarm.`;
+
+function untranslatableResponsesRequest(
+  body: Record<string, unknown>,
+  to: ServiceApiProtocol,
+  refuse: (param: string, reason: string) => UntranslatableRequest,
+): UntranslatableRequest | null {
+  if (typeof body.previous_response_id === 'string' && body.previous_response_id.length > 0) {
+    return refuse('previous_response_id', 'The request continues a response its provider stores.');
+  }
+  if (body.conversation !== undefined && body.conversation !== null) {
+    return refuse('conversation', 'The request adds to a conversation its provider stores.');
+  }
+  if (body.prompt !== undefined && body.prompt !== null) {
+    return refuse('prompt', 'The request uses a prompt template its provider stores.');
+  }
+  if (Array.isArray(body.input) && body.input.some(isItemReference)) {
+    return refuse('input', 'The request input refers to an item its provider stores (item_reference).');
+  }
+  if (body.generate === false) {
+    return refuse('generate', 'generate: false prepares request state without generating.');
+  }
+  const prewarm = requestsResponsesCachePrewarm(body);
+  // Messages prewarms with max_tokens 0 (see renderCanonicalRequestToAnthropicMessagesBody).
+  if (prewarm && to !== 'anthropic-messages') {
+    return refuse('prompt_cache_options.prewarm', `A prompt-cache prewarm generates nothing; the ${API_NAMES[to]} API cannot express it.`);
+  }
+  if (!prewarm && body.max_output_tokens === 0 && to === 'anthropic-messages') {
+    return refuse('max_output_tokens', ZERO_LIMIT_REASON('max_output_tokens'));
+  }
+  return null;
+}
+
+/** An `item_reference` input item: `{ type: 'item_reference', id }`, whose `type` is optional. */
+function isItemReference(item: unknown): boolean {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  const record = item as Record<string, unknown>;
+  if (record.type === 'item_reference') return true;
+  return (record.type === undefined || record.type === null)
+    && record.role === undefined
+    && typeof record.id === 'string';
+}
+
+/** A Messages `thread` that continues a stored one. A `create` carries the whole conversation. */
+function continuesThread(thread: unknown): boolean {
+  if (!thread || typeof thread !== 'object' || Array.isArray(thread)) return false;
+  const record = thread as Record<string, unknown>;
+  return record.type === 'continue' || record.previous_message_id !== undefined;
+}

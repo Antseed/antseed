@@ -19,6 +19,7 @@ import {
   toStringContent,
   type ReportedUsage,
 } from './utils.js';
+import { requestsResponsesCachePrewarm } from './untranslatable.js';
 
 export interface CanonicalFunctionTool {
   name: string;
@@ -162,6 +163,11 @@ export interface CanonicalLlmRequest {
   user?: string;
   promptCacheKey?: string;
   cacheBreakpoints?: CanonicalCacheBreakpoints;
+  /**
+   * Prewarm the prompt cache and generate nothing: a Responses `prompt_cache_options.prewarm`. Messages
+   * renders it as `max_tokens: 0`; Chat Completions cannot express it (see `untranslatableRequest`).
+   */
+  cachePrewarm?: boolean;
 }
 
 function assignToolsAndToolChoice(
@@ -438,9 +444,11 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
       ? [{ type: 'text', text: request.instructions, cache_control: EPHEMERAL_CACHE_CONTROL }]
       : request.instructions;
   }
-  body.max_tokens = typeof request.maxOutputTokens === 'number'
-    ? request.maxOutputTokens
-    : DEFAULT_ANTHROPIC_MAX_TOKENS;
+  body.max_tokens = request.cachePrewarm
+    ? 0
+    : typeof request.maxOutputTokens === 'number'
+      ? request.maxOutputTokens
+      : DEFAULT_ANTHROPIC_MAX_TOKENS;
   if (request.reasoningEffort !== undefined) Object.assign(body, anthropicReasoningEffortFields(request.reasoningEffort));
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
@@ -678,6 +686,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   placeInstructionMessages(request, instructionMessages);
 
   if (typeof body.max_output_tokens === 'number') request.maxOutputTokens = body.max_output_tokens;
+  if (requestsResponsesCachePrewarm(body)) request.cachePrewarm = true;
   if (body.reasoning && typeof body.reasoning === 'object' && !Array.isArray(body.reasoning)) {
     const effort = (body.reasoning as Record<string, unknown>).effort;
     if (typeof effort === 'string' && effort.length > 0) {
