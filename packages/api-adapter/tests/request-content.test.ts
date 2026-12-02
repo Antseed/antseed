@@ -67,3 +67,15 @@ describe('system messages inside a Messages request', () => {
   });
 });
 
+describe('a Responses input item with a role and no type', () => {
+  it('is a message, kept when it carries only an image', () => {
+    const body = translate(RESPONSES, CHAT, {
+      input: [{ role: 'user', content: [{ type: 'input_image', image_url: 'https://example.com/a.png' }] }],
+    });
+
+    expect(body.messages).toEqual([
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/a.png' } }] },
+    ]);
+  });
+});
+
