@@ -113,3 +113,33 @@ describe('video job holds', () => {
     expect(JSON.parse(new TextDecoder().decode(adapted.body)).error.antseed_fault).toBe('peer');
   });
 });
+
+describe('the Messages error shape of a wrapped seller error', () => {
+  // ErrorResponse in the Anthropic API: `{ type: 'error', error, request_id: string | null }`, request_id required.
+  const answer = (statusCode: number, body: Record<string, unknown>) => ({
+    requestId: 'r1',
+    statusCode,
+    headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify(body)),
+  });
+  const wrapped = (statusCode: number, body: Record<string, unknown>) =>
+    JSON.parse(new TextDecoder().decode(adaptPeerFaultErrorResponse(answer(statusCode, body), 'anthropic-messages', { peerId: 'a'.repeat(40) }).body));
+
+  it('carries request_id for a seller failure, the self health answer and a free-tier refusal', () => {
+    const failure = wrapped(500, { type: 'error', error: { type: 'api_error', message: 'upstream broke' } });
+    const health = wrapped(503, { error: {
+      type: 'seller_self_health_failing', code: 'seller_self_health_failing', service: 'model-a',
+      service_health: { status: 'failing', reason: 'timeout', consecutiveFailures: 3, failingSince: Date.UTC(2026, 9, 30) },
+    } });
+    const freeTier = wrapped(429, { error: { code: 'free_tier_exhausted', message: 'limit' }, limitedBy: 'requests', limit: 40, windowMs: 86_400_000, retryAfterSeconds: 60 });
+    for (const [name, body] of Object.entries({ failure, health, freeTier })) {
+      expect(body.type, name).toBe('error');
+      expect('request_id' in body, name).toBe(true);
+    }
+  });
+
+  it("keeps the seller's own request_id", () => {
+    const body = wrapped(500, { type: 'error', error: { type: 'api_error', message: 'upstream broke' }, request_id: 'req_seller' });
+    expect(body.request_id).toBe('req_seller');
+  });
+});

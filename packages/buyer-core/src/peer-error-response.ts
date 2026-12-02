@@ -239,6 +239,15 @@ function isUserActionablePeerError(response: SerializedHttpResponse, errorId: st
 }
 
 /**
+ * The `request_id` of a Messages error body (ErrorResponse: `request_id: string | null`, required): the
+ * seller's own when its body names one, else null.
+ */
+function sellerRequestId(body: Record<string, unknown> | null): string | null {
+  const requestId = body?.['request_id'];
+  return typeof requestId === 'string' && requestId.length > 0 ? requestId : null;
+}
+
+/**
  * Converts seller failures into a protocol-native peer error while preserving
  * trusted buyer faults, payment control messages, and actionable request errors.
  */
@@ -280,7 +289,7 @@ export function adaptPeerFaultErrorResponse(
     // to the message (as for OpenRouter), so the limit survives into the error text.
     const raw = JSON.stringify({ error, free_tier: limit });
     const body = requestProtocol === 'anthropic-messages'
-      ? { type: 'error', error, free_tier: limit }
+      ? { type: 'error', error, request_id: sellerRequestId(details.body), free_tier: limit }
       : { error: { ...error, metadata: { raw } }, free_tier: limit };
     return {
       ...response,
@@ -312,7 +321,7 @@ export function adaptPeerFaultErrorResponse(
         antseed_pinned: pinned,
         peer_status: response.statusCode,
       };
-      const body = requestProtocol === 'anthropic-messages' ? { type: 'error', error } : { error };
+      const body = requestProtocol === 'anthropic-messages' ? { type: 'error', error, request_id: sellerRequestId(details.body) } : { error };
       return {
         ...response,
         headers: { ...headers, 'content-type': 'application/json' },
@@ -346,7 +355,7 @@ export function adaptPeerFaultErrorResponse(
     peer_status: response.statusCode,
   };
   const body = requestProtocol === 'anthropic-messages'
-    ? { type: 'error', error }
+    ? { type: 'error', error, request_id: sellerRequestId(details.body) }
     : { error };
 
   return {
