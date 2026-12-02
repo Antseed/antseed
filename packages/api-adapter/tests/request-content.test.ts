@@ -37,6 +37,7 @@ const anthropicImage = { type: 'image', source: { type: 'base64', media_type: 'i
 const anthropicPdf = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: PDF } };
 
 describe('system messages inside a Messages request', () => {
+  // Messages itself takes a system message only after a user turn; one sent first is still read as an instruction.
   const request = {
     messages: [
       { role: 'system', content: 'Answer in French.' },
@@ -48,6 +49,37 @@ describe('system messages inside a Messages request', () => {
     expect(translate(MESSAGES, CHAT, request).messages).toEqual([
       { role: 'system', content: 'Answer in French.' },
       { role: 'user', content: 'hi' },
+    ]);
+  });
+
+  it('move to the head when they follow the last user turn, as Messages places them', () => {
+    const request = {
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'system', content: 'Answer in French.' },
+      ],
+    };
+
+    expect(translate(MESSAGES, CHAT, request).messages).toEqual([
+      { role: 'system', content: 'Answer in French.' },
+      { role: 'user', content: 'hi' },
+    ]);
+    const responses = translate(MESSAGES, RESPONSES, request);
+    expect(responses.instructions).toBe('Answer in French.');
+    expect(responses.input).toEqual([{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hi' }] }]);
+  });
+
+  it('stay the turn to answer when they end the request after an assistant turn', () => {
+    expect(translate(MESSAGES, CHAT, {
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Hello.' },
+        { role: 'system', content: 'Now answer in French.' },
+      ],
+    }).messages).toEqual([
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'Hello.' },
+      { role: 'user', content: 'Now answer in French.' },
     ]);
   });
 
@@ -64,6 +96,20 @@ describe('system messages inside a Messages request', () => {
 
     expect(body.instructions).toBe('Be brief.\n\nAnswer in French.');
     expect((body.input as Array<Record<string, unknown>>).map((item) => item.role)).toEqual(['user', 'assistant', 'user']);
+  });
+});
+
+describe('instruction placement', () => {
+  it('moves a Chat system message to the head after a user turn that carries only a file', () => {
+    const body = translate(CHAT, MESSAGES, {
+      messages: [
+        { role: 'user', content: [{ type: 'file', file: { filename: 'report.pdf', file_data: pdfDataUrl } }] },
+        { role: 'system', content: 'Be brief.' },
+      ],
+    });
+
+    expect(body.system).toBe('Be brief.');
+    expect(body.messages).toEqual([{ role: 'user', content: [{ ...anthropicPdf, title: 'report.pdf' }] }]);
   });
 });
 
@@ -262,6 +308,35 @@ describe('tool results that carry images', () => {
     ]);
   });
 
+  it('send the images of every tool result in the run to a Chat seller in one user message after the last tool message', () => {
+    const secondImage = { type: 'image', source: { type: 'url', url: 'https://example.com/second.png' } };
+    const body = translate(MESSAGES, CHAT, {
+      messages: [
+        messagesWithImageResult.messages[0],
+        messagesWithImageResult.messages[1],
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'toolu_1', content: [{ type: 'text', text: 'First.' }, anthropicImage] },
+            { type: 'tool_result', tool_use_id: 'toolu_2', content: [{ type: 'text', text: 'Second.' }, secondImage] },
+          ],
+        },
+      ],
+    });
+
+    expect((body.messages as unknown[]).slice(2)).toEqual([
+      { role: 'tool', tool_call_id: 'toolu_1', content: 'First.' },
+      { role: 'tool', tool_call_id: 'toolu_2', content: 'Second.' },
+      {
+        role: 'user',
+        content: [
+          { type: 'image_url', image_url: { url: pngDataUrl } },
+          { type: 'image_url', image_url: { url: 'https://example.com/second.png' } },
+        ],
+      },
+    ]);
+  });
+
   it('send the images of a Responses function_call_output to a Chat seller after the tool message', () => {
     const body = translate(RESPONSES, CHAT, {
       input: [
@@ -351,6 +426,10 @@ describe('documents', () => {
       role: 'user',
       content: [{ type: 'input_file', filename: 'document.pdf', file_data: pdfDataUrl }],
     }]);
+    expect(translate(MESSAGES, CHAT, { messages: [{ role: 'user', content: [anthropicPdf] }] }).messages).toEqual([{
+      role: 'user',
+      content: [{ type: 'file', file: { filename: 'document.pdf', file_data: pdfDataUrl } }],
+    }]);
   });
 
   it('send a Messages URL PDF to a Responses seller as a file_url, and drop it for a Chat seller', () => {
@@ -400,6 +479,12 @@ describe('documents', () => {
       role: 'user',
       content: [{ type: 'file', file: { filename: 'report.pdf', file_data: pdfDataUrl } }],
     }]);
+  });
+
+  it('read Chat file data without a data URL around it as a PDF, the only file type Chat takes', () => {
+    expect(translate(CHAT, MESSAGES, {
+      messages: [{ role: 'user', content: [{ type: 'file', file: { filename: 'report.pdf', file_data: PDF } }] }],
+    }).messages).toEqual([{ role: 'user', content: [{ ...anthropicPdf, title: 'report.pdf' }] }]);
   });
 
   it('drop an inline PDF with no data', () => {
@@ -492,5 +577,64 @@ describe('documents', () => {
     expect(translate(MESSAGES, RESPONSES, { messages: [{ role: 'user', content: [document, { type: 'text', text: 'Read it.' }] }] }).input).toEqual([
       { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Read it.' }] },
     ]);
+  });
+});
+
+describe('a request to a seller of its own protocol', () => {
+  const passthroughBodies: Array<[ServiceApiProtocol, Record<string, unknown>]> = [
+    [MESSAGES, {
+      model: 'm',
+      max_tokens: 256,
+      system: 'Be brief.',
+      messages: [
+        { role: 'user', content: [{ type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'Notes.' } }, anthropicPdf] },
+        { role: 'system', content: [{ type: 'text', text: 'Answer in French.' }] },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'fetch', input: {} }] },
+        {
+          role: 'user',
+          content: [{
+            type: 'tool_result',
+            tool_use_id: 'toolu_1',
+            content: [anthropicImage, { type: 'document', source: { type: 'url', url: 'https://example.com/report.pdf' } }],
+          }],
+        },
+      ],
+    }],
+    [CHAT, {
+      model: 'm',
+      messages: [
+        { role: 'developer', content: 'Be brief.' },
+        {
+          role: 'user',
+          content: [
+            { type: 'file', file: { filename: 'report.pdf', file_data: pdfDataUrl } },
+            { type: 'image_url', image_url: { url: pngDataUrl, detail: 'original' } },
+          ],
+        },
+        { role: 'system', content: 'Answer in French.' },
+      ],
+    }],
+    [RESPONSES, {
+      model: 'm',
+      input: [
+        { role: 'user', content: [{ type: 'input_file', filename: 'report.pdf', file_data: pdfDataUrl }] },
+        { role: 'developer', content: 'Answer in French.' },
+        { type: 'function_call', call_id: 'call_1', name: 'screenshot', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_1', output: [{ type: 'input_image', image_url: pngDataUrl, detail: 'ultra' }] },
+      ],
+    }],
+  ];
+
+  it.each(passthroughBodies)('passes a %s request with system messages, documents and tool-result images byte for byte', (protocol, body) => {
+    const bytes = new TextEncoder().encode(JSON.stringify(body));
+    const request: SerializedHttpRequest = {
+      requestId: 'req-passthrough',
+      method: 'POST',
+      path: PATHS[protocol]!,
+      headers: { 'content-type': 'application/json' },
+      body: bytes,
+    };
+
+    expect(transformRequest(request, { from: protocol, to: protocol })!.request.body).toEqual(bytes);
   });
 });
