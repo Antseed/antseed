@@ -68,6 +68,11 @@ describe('stop sequences toward a Responses seller', () => {
     expect(translated(MESSAGES, CHAT, { stop_sequences: ['END'] }).stop).toEqual(['END']);
     expect(translated(CHAT, MESSAGES, { stop: 'END' }).stop_sequences).toEqual(['END']);
   });
+
+  it('sends a Chat Completions seller no stop list for an empty Messages stop_sequences, as Chat takes a list of 1 to 4', () => {
+    expect('stop' in translated(MESSAGES, CHAT, { stop_sequences: [] })).toBe(false);
+    expect(translated(MESSAGES, CHAT, { stop_sequences: ['END'] }).stop).toEqual(['END']);
+  });
 });
 
 describe('store toward a Responses seller', () => {

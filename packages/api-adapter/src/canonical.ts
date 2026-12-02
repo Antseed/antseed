@@ -599,7 +599,8 @@ export function renderCanonicalRequestToOpenAIChatBody(
   if (request.reasoningEffort !== undefined) body.reasoning_effort = request.reasoningEffort;
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
-  if (request.stop !== undefined) body.stop = request.stop;
+  // Chat's `stop` list has 1 to 4 items ("minItems: 1"): an empty list (a Messages `stop_sequences: []`) asks for no stop.
+  if (request.stop !== undefined && !(Array.isArray(request.stop) && request.stop.length === 0)) body.stop = request.stop;
   const responseFormat = openAIChatResponseFormat(request.responseFormat);
   if (responseFormat) body.response_format = responseFormat;
   const tools = renderCanonicalToolsToOpenAIChat(request.tools);
