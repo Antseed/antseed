@@ -29,7 +29,12 @@ test('Anthropic messages and streams', () => {
   assert.equal(isEmptyAnswer(JSON_TYPE, json({ type: 'message', content: [{ type: 'text', text: '' }], stop_reason: 'end_turn' })), true)
   assert.equal(isEmptyAnswer(JSON_TYPE, json({ type: 'message', content: [{ type: 'tool_use', id: 'x' }], stop_reason: 'tool_use' })), false)
   assert.equal(isEmptyAnswer(SSE_TYPE, sse({ type: 'message_start' }, { type: 'content_block_delta', delta: { type: 'text_delta', text: 'hi' } })), false)
-  assert.equal(isEmptyAnswer(SSE_TYPE, sse({ type: 'message_start' }, { type: 'message_delta', delta: { stop_reason: 'end_turn' } })), false, 'unrecognised: no content events at all')
+  // A Messages stream is recognised by its events: one that opens and ends its message with no content block in
+  // between had nothing in it, as the same message sent as one JSON body has nothing.
+  assert.equal(isEmptyAnswer(SSE_TYPE, sse({ type: 'message_start' }, { type: 'message_delta', delta: { stop_reason: 'end_turn' } })), true, 'a Messages stream with no content block is empty')
+  // One its output cap cut is not judged, and a refusal is an answer.
+  assert.equal(isEmptyAnswer(SSE_TYPE, sse({ type: 'message_start' }, { type: 'message_delta', delta: { stop_reason: 'max_tokens' } })), false)
+  assert.equal(isEmptyAnswer(SSE_TYPE, sse({ type: 'message_start' }, { type: 'message_delta', delta: { stop_reason: 'refusal' } })), false)
 })
 
 test('OpenAI Responses', () => {
@@ -96,7 +101,9 @@ test('what a client got from a stream: a whole answer, an empty one, no events, 
   // One that opens its message and ends it with no content block in between had nothing in it.
   const emptyMessage = sse({ type: 'message_start', message: { type: 'message', content: [] } }, { type: 'message_delta', delta: { stop_reason: 'end_turn' } }, { type: 'message_stop' })
   assert.equal(streamAnswerState(SSE_TYPE, emptyMessage), 'empty')
-  assert.equal(isEmptyAnswer(SSE_TYPE, emptyMessage), false, 'routing and seller health still do not judge it')
+  // Routing and seller health judge it as they judge the same message sent as one JSON body.
+  assert.equal(isEmptyAnswer(SSE_TYPE, emptyMessage), true, 'an empty Messages stream is an empty answer')
+  assert.equal(isEmptyAnswer('application/json', Buffer.from(JSON.stringify({ type: 'message', content: [], stop_reason: 'end_turn' }))), true)
   const output = { type: 'response.output_text.delta', delta: 'hi' }
   assert.equal(streamAnswerState(SSE_TYPE, sse(output, { type: 'response.completed', response: { status: 'completed', output: [] } })), 'answered')
   assert.equal(streamAnswerState(SSE_TYPE, sse(output)), 'unfinished')

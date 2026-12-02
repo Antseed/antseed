@@ -8334,3 +8334,42 @@ for (const accept of ['text/event-stream', 'application/json, text/event-stream'
     assert.equal(sent[0]?.stream, false)
   })
 }
+
+test('an automatically chosen Messages seller that streams a message with no content block counts against that seller', async () => {
+  // A Messages stream opens its message with empty content and fills it with content blocks; one that ends with
+  // none is an empty answer, as the same message sent as one JSON body is.
+  const event = (data: Record<string, unknown>) => Buffer.from(`event: ${data.type as string}\ndata: ${JSON.stringify(data)}\n\n`)
+  const emptyMessage = [
+    event({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'gpt-5', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } }),
+    event({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 3 } }),
+    event({ type: 'message_stop' }),
+  ]
+  const clients = [
+    { api: 'messages', path: '/v1/messages', body: { model: 'gpt-5', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'Hello' }] } },
+    { api: 'chat', path: '/v1/chat/completions', body: { model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'Hello' }] } },
+  ]
+  for (const client of clients) {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['anthropic-messages'] } } }
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: {
+      onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void
+      onResponseChunk: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void
+    }) => {
+      attempts.push(peer.peerId)
+      const headers = { 'content-type': 'text/event-stream' }
+      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      for (const [index, data] of emptyMessage.entries()) callbacks.onResponseChunk({ requestId: request.requestId, data, done: index === emptyMessage.length - 1 })
+      // The node returns the whole stream it forwarded as the response's body.
+      return { requestId: request.requestId, statusCode: 200, headers, body: Buffer.concat(emptyMessage) }
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: client.path, headers: { accept: 'text/event-stream' }, body: client.body }))
+    assert.equal(res.statusCode, 200, `${client.api}: ${res.body}`)
+    assert.deepEqual(attempts, [cheap.peerId], `${client.api}: a stream already sent is not retried`)
+    const health = sellerHealthOf(proxy, cheap, clock.now())
+    assert.equal(health?.successes ?? 0, 0, `${client.api}: the empty message is no success`)
+    assert.equal(health?.failures, 1, `${client.api}: the empty message counts against the seller`)
+  }
+})

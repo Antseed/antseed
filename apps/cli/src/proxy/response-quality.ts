@@ -157,16 +157,6 @@ function completeSseEventData(text: string): string[] {
 }
 
 /**
- * What a client got from an SSE stream, to tell a whole answer from one that is
- * not. For answer attribution only, never for routing or seller health:
- * `empty` (recognised, with no text, refusal or tool call), `no_events` (no
- * complete event with a JSON payload at all), `unfinished` (content, but no
- * complete end event: a finish or stop reason, `[DONE]`, Anthropic's
- * `message_stop` or the Responses API's last event) or `answered`. A stream
- * too long to read, or in a format this does not recognise, counts as
- * `answered`.
- */
-/**
  * Whether a body is an event stream: its content type says so, or it names none and its first line is an SSE
  * field or comment.
  */
@@ -176,6 +166,16 @@ function isEventStream(contentType: string | undefined, body: Uint8Array): boole
   return /^(?::|data:|event:|id:|retry:)/.test(start)
 }
 
+/**
+ * What a client got from an SSE stream, to tell a whole answer from one that is
+ * not: `empty` (recognised, with no text, refusal or tool call), `no_events` (no
+ * complete event with a JSON payload at all), `unfinished` (content, but no
+ * complete end event: a finish or stop reason, `[DONE]`, Anthropic's
+ * `message_stop` or the Responses API's last event) or `answered`. A stream
+ * too long to read, or in a format this does not recognise, counts as
+ * `answered`. Routing and seller health read only `unfinished` from it (a seller's
+ * stream that stopped before its end); emptiness is theirs to judge with isEmptyAnswer.
+ */
 export function streamAnswerState(contentType: string | undefined, body: Uint8Array): 'answered' | 'empty' | 'no_events' | 'unfinished' {
   if (body.length > MAX_INSPECTED_ANSWER_BYTES || !isEventStream(contentType, body)) return 'answered'
   const content = new AnswerContent()
@@ -221,7 +221,12 @@ export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array)
       if (!payload || payload === '[DONE]') continue
       try {
         const event = asObject(JSON.parse(payload))
-        if (event) content.feed(event)
+        if (!event) continue
+        // An Anthropic message stream is recognised by its events, as streamAnswerState recognises it: one that opens
+        // its message (with empty content) and ends it with no content block is empty, as the same message sent
+        // as one JSON body is.
+        if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) content.recognised = true
+        content.feed(event)
       } catch {
         // A partial or non-JSON event: judge on the rest.
       }
