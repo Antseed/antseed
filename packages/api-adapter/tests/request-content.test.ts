@@ -145,3 +145,105 @@ describe('image detail', () => {
   });
 });
 
+describe('tool results that carry images', () => {
+  const messagesWithImageResult = {
+    messages: [
+      { role: 'user', content: 'Take two screenshots.' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'toolu_1', name: 'screenshot', input: {} },
+          { type: 'tool_use', id: 'toolu_2', name: 'screenshot', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'toolu_1', content: 'no window' },
+          { type: 'tool_result', tool_use_id: 'toolu_2', content: [{ type: 'text', text: 'Here it is.' }, anthropicImage] },
+        ],
+      },
+    ],
+  };
+
+  it('keep the image in a Responses function_call_output', () => {
+    const body = translate(MESSAGES, RESPONSES, messagesWithImageResult);
+    const outputs = (body.input as Array<Record<string, unknown>>).filter((item) => item.type === 'function_call_output');
+
+    expect(outputs).toEqual([
+      { type: 'function_call_output', call_id: 'fc_toolu_1', output: 'no window' },
+      {
+        type: 'function_call_output',
+        call_id: 'fc_toolu_2',
+        output: [
+          { type: 'input_text', text: 'Here it is.' },
+          { type: 'input_image', image_url: pngDataUrl, detail: 'auto' },
+        ],
+      },
+    ]);
+  });
+
+  it('keep the image of a Responses function_call_output in a Messages tool_result', () => {
+    const body = translate(RESPONSES, MESSAGES, {
+      input: [
+        { type: 'message', role: 'user', content: 'Take a screenshot.' },
+        { type: 'function_call', call_id: 'call_1', name: 'screenshot', arguments: '{}' },
+        {
+          type: 'function_call_output',
+          call_id: 'call_1',
+          output: [{ type: 'input_text', text: 'Here it is.' }, { type: 'input_image', image_url: pngDataUrl, detail: 'low' }],
+        },
+      ],
+    });
+    const messages = body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+
+    expect(messages.at(-1)).toEqual({
+      role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: 'call_1', content: [{ type: 'text', text: 'Here it is.' }, anthropicImage] }],
+    });
+  });
+
+  it('send the text to a Chat tool message and the images in one user message after the run of tool messages', () => {
+    const body = translate(MESSAGES, CHAT, messagesWithImageResult);
+
+    expect((body.messages as unknown[]).slice(2)).toEqual([
+      { role: 'tool', tool_call_id: 'toolu_1', content: 'no window' },
+      { role: 'tool', tool_call_id: 'toolu_2', content: 'Here it is.' },
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: pngDataUrl } }] },
+    ]);
+  });
+
+  it('send the images of a Responses function_call_output to a Chat seller after the tool message', () => {
+    const body = translate(RESPONSES, CHAT, {
+      input: [
+        { type: 'function_call', call_id: 'call_1', name: 'screenshot', arguments: '{}' },
+        {
+          type: 'function_call_output',
+          call_id: 'call_1',
+          output: [{ type: 'input_image', image_url: 'https://example.com/shot.png', detail: 'high' }],
+        },
+        { type: 'message', role: 'user', content: 'What do you see?' },
+      ],
+    });
+
+    expect((body.messages as unknown[]).slice(1)).toEqual([
+      { role: 'tool', tool_call_id: 'call_1', content: '' },
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/shot.png', detail: 'high' } }] },
+      { role: 'user', content: 'What do you see?' },
+    ]);
+  });
+
+  it('stay plain text when they carry only text', () => {
+    const body = translate(RESPONSES, MESSAGES, {
+      input: [
+        { type: 'function_call', call_id: 'call_1', name: 'read', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_1', output: [{ type: 'input_text', text: 'a' }, { type: 'input_text', text: 'b' }] },
+      ],
+    });
+
+    expect((body.messages as Array<{ content: unknown[] }>).at(-1)!.content).toEqual([
+      { type: 'tool_result', tool_use_id: 'call_1', content: 'a\nb' },
+    ]);
+  });
+});
+
