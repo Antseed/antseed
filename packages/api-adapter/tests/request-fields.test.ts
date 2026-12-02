@@ -156,6 +156,80 @@ describe('structured output between the three protocols', () => {
   });
 });
 
+describe('structured output toward a Messages seller, only as Anthropic accepts it', () => {
+  /** The Messages request for a Chat Completions and a Responses client that ask for `schema`. */
+  const toMessages = (schema: Record<string, unknown>, strict = true, extra: Record<string, unknown> = {}): Record<string, unknown>[] => [
+    translated(CHAT, MESSAGES, { response_format: { type: 'json_schema', json_schema: { name: 'answer', schema, strict } }, ...extra }),
+    translated(RESPONSES, MESSAGES, { text: { format: { type: 'json_schema', name: 'answer', schema, strict } }, ...extra }),
+  ];
+  const object = (properties: Record<string, unknown>, more: Record<string, unknown> = {}): Record<string, unknown> => ({
+    type: 'object', properties, required: Object.keys(properties), additionalProperties: false, ...more,
+  });
+
+  it('drops a schema with constraints Anthropic refuses, which OpenAI strict mode accepts, and keeps the effort', () => {
+    const constrained = object({
+      score: { type: 'number', minimum: 0, maximum: 10 },
+      tags: { type: 'array', items: { type: 'string' }, maxItems: 3 },
+    });
+    for (const body of toMessages(constrained, true, { reasoning_effort: 'high', reasoning: { effort: 'high' } })) {
+      expect(body.output_config).toEqual({ effort: 'high' });
+    }
+  });
+
+  it('drops a non-strict schema whose objects do not set additionalProperties to false', () => {
+    const open = { type: 'object', properties: { colours: { type: 'array', items: { type: 'string' } } } };
+    for (const body of toMessages(open, false)) expect(body).not.toHaveProperty('output_config');
+  });
+
+  it('drops any schema that uses a keyword outside Anthropic\'s supported subset', () => {
+    const word = { type: 'string' };
+    for (const [what, schema] of [
+      ['minLength', object({ word: { type: 'string', minLength: 1 } })],
+      ['multipleOf', object({ n: { type: 'integer', multipleOf: 2 } })],
+      ['minItems above 1', object({ list: { type: 'array', items: word, minItems: 2 } })],
+      ['oneOf', object({ v: { oneOf: [word, { type: 'number' }] } })],
+      ['not', object({ v: { not: word } })],
+      ['anyOf beside type', object({ v: { type: 'string', anyOf: [word, { type: 'number' }] } })],
+      ['allOf with conflicting types', object({ v: { allOf: [word, { type: 'number' }] } })],
+      ['additionalProperties as a schema', { ...object({ word }), additionalProperties: word }],
+      ['a nested object without additionalProperties false', object({ inner: { type: 'object', properties: { word } } })],
+      ['an unsupported string format', object({ when: { type: 'string', format: 'iso-week' } })],
+      ['an object in an enum', object({ v: { enum: [{ a: 1 }] } })],
+      ['a recursive schema', object({ node: { $ref: '#/$defs/node' } }, { $defs: { node: object({ child: { $ref: '#/$defs/node' } }) } })],
+      ['a reference to the root', object({ node: { $ref: '#' } })],
+      ['an external reference', object({ node: { $ref: 'https://example.com/schema.json' } })],
+      ['a reference to a missing definition', object({ node: { $ref: '#/$defs/missing' } })],
+      ['a pattern', object({ code: { type: 'string', pattern: '^[A-Z]{3}$' } })],
+    ] as const) {
+      for (const body of toMessages(schema as Record<string, unknown>)) expect(body, what).not.toHaveProperty('output_config');
+    }
+  });
+
+  it('drops the format when the conversation ends in an assistant turn, which Anthropic takes as a prefill', () => {
+    const messages = [{ role: 'user', content: 'List three colours.' }, { role: 'assistant', content: '{"colours": [' }];
+    const body = translated(CHAT, MESSAGES, { messages, response_format: { type: 'json_schema', json_schema: { name: 'answer', schema: SCHEMA, strict: true } } });
+    expect(body).not.toHaveProperty('output_config');
+    const input = [{ role: 'user', content: 'List three colours.' }, { role: 'assistant', content: '{"colours": [' }];
+    expect(translated(RESPONSES, MESSAGES, { input, text: { format: { type: 'json_schema', name: 'answer', schema: SCHEMA } } }))
+      .not.toHaveProperty('output_config');
+  });
+
+  it('keeps a schema that stays inside the supported subset', () => {
+    const colour = { type: 'string', enum: ['red', 'green', 'blue'], description: 'A colour' };
+    const schema = object({
+      colours: { type: 'array', items: { $ref: '#/$defs/colour' }, minItems: 1 },
+      kind: { const: 'palette', title: 'Kind' },
+      note: { anyOf: [{ type: 'string' }, { type: 'null' }], description: 'An optional note' },
+      when: { type: 'string', format: 'date-time' },
+      size: { type: ['integer', 'null'], default: null },
+      both: { allOf: [object({ a: { type: 'string' } })] },
+    }, { title: 'Palette', $defs: { colour }, definitions: { unused: { type: 'boolean' } } });
+    for (const body of toMessages(schema)) {
+      expect(body.output_config).toEqual({ format: { type: 'json_schema', schema } });
+    }
+  });
+});
+
 describe('Anthropic typed tools toward an OpenAI seller', () => {
   const custom = { name: 'lookup', description: 'Look up a word', input_schema: { type: 'object', properties: { word: { type: 'string' } } } };
   const typedCustom = { type: 'custom', name: 'define', input_schema: { type: 'object', properties: {} } };

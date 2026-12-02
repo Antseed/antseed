@@ -19,6 +19,7 @@ import {
   toStringContent,
   type ReportedUsage,
 } from './utils.js';
+import { isAnthropicSupportedJsonSchema } from './anthropic-json-schema.js';
 
 export interface CanonicalFunctionTool {
   name: string;
@@ -539,7 +540,13 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
     Object.assign(body, effortFields);
     if (isPlainObject(effortConfig)) Object.assign(outputConfig, effortConfig);
   }
-  if (request.responseFormat?.type === 'json_schema') {
+  // Only a schema Anthropic accepts, and never with a prefilled assistant turn, which Anthropic does not take
+  // beside a format: either would turn an answerable request into a 400, so the format is dropped instead.
+  if (
+    request.responseFormat?.type === 'json_schema'
+    && messages[messages.length - 1]?.role !== 'assistant'
+    && isAnthropicSupportedJsonSchema(request.responseFormat.schema)
+  ) {
     outputConfig.format = { type: 'json_schema', schema: request.responseFormat.schema };
   }
   if (Object.keys(outputConfig).length > 0) body.output_config = outputConfig;
