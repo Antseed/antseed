@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { controlClient, newToken, startControlServer } from '../lib/control.mjs';
-import { MOCK_USAGE, startMock } from '../lib/mock.mjs';
+import { MOCK_MESSAGES_KEPT, MOCK_USAGE, startMock } from '../lib/mock.mjs';
 import { createTestbenchApi, parseSse } from '../lib/tb.mjs';
 
 describe('mock upstream', () => {
@@ -49,6 +49,22 @@ describe('mock upstream', () => {
       assert.equal(parsed.done, true);
       assert.match(parsed.content, /Hello from/);
       assert.deepEqual(parsed.usage, MOCK_USAGE);
+    } finally {
+      await mock.stop();
+    }
+  });
+
+  it('keeps the messages of only the latest requests, so a long run does not hold every prompt', async () => {
+    const mock = await startMock({ models: ['m'] });
+    try {
+      const total = MOCK_MESSAGES_KEPT + 3;
+      for (let i = 0; i < total; i += 1) {
+        await (await fetch(`${mock.url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: `turn ${i}` }] }) })).json();
+      }
+      const requests = mock.state.requests;
+      assert.equal(requests.length, total);
+      assert.deepEqual(requests.slice(0, 3).map((entry) => 'messages' in entry), [false, false, false]);
+      assert.deepEqual(requests.slice(3).map((entry) => entry.messages?.[0]?.content), Array.from({ length: MOCK_MESSAGES_KEPT }, (_, i) => `turn ${i + 3}`));
     } finally {
       await mock.stop();
     }

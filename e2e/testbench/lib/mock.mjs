@@ -63,6 +63,12 @@ export function usageCost(price = {}, { prompt = 0, completion = 0, images = 0 }
  *
  * `compactSse` writes SSE lines with no space after the colon (`data:{...}`), which the standard allows.
  */
+/**
+ * How many of the latest requests keep their `messages` in the request log: enough for a scenario to read what the
+ * seller was sent, without holding every prompt of a long or stress run.
+ */
+export const MOCK_MESSAGES_KEPT = 32;
+
 export async function startMock({ models, label = 'mock', latencyMs = 0, usage = 'fixed', latencyRangeMs = [50, 3000], outTokens = [100, 4000], fault500Rate = 0, disconnectRate = 0, compactSse = false, pricing = {}, random = Math.random }) {
   const png = await readFile(FIXTURE_PNG);
   const state = { latencyMs, faults: { fault500Rate, disconnectRate }, requests: [], deliveries: new Map(), active: 0, maxActive: 0 };
@@ -243,6 +249,8 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
       const body = text ? JSON.parse(text) : {};
       const path = (request.url ?? '/').split('?')[0];
       state.requests.push({ method: request.method, path, model: body.model ?? null, stream: Boolean(body.stream), includeUsage: body.stream_options?.include_usage ?? null, messages: body.messages, at: Date.now() });
+      // Only the latest requests keep what the seller was sent (see MOCK_MESSAGES_KEPT).
+      delete state.requests[state.requests.length - 1 - MOCK_MESSAGES_KEPT]?.messages;
       if (request.method === 'GET' && path === '/v1/models') {
         if (state.latencyMs > 0) await sleep(state.latencyMs);
         return json(200, { object: 'list', data: models.map((id) => ({ id, object: 'model', owned_by: 'antseed-testbench' })) });
