@@ -117,7 +117,26 @@ export type CanonicalContentPart =
     data?: string;
     /** The OpenAI protocols' `detail` (`auto`, `low`, `high`, ...), copied as the client wrote it; Messages has none. */
     detail?: string;
-  };
+  }
+  | CanonicalPdfFile;
+
+/**
+ * A PDF sent inline (base64 `data`) or, from a Messages client, by `url`: the one file every protocol can
+ * carry (Chat Completions takes PDFs only, and no `file_url`). A file sent by id is dropped, since only the
+ * provider that stored it can resolve it, as is any file a target cannot carry.
+ */
+export interface CanonicalPdfFile {
+  type: 'file';
+  mediaType: 'application/pdf';
+  data?: string;
+  url?: string;
+  /** The client's name for it: a Messages document's `title`, an OpenAI file's `filename`. */
+  filename?: string;
+}
+
+const PDF_MEDIA_TYPE = 'application/pdf';
+/** The OpenAI protocols name an inline file; one from a Messages document without a title goes by this. */
+const DEFAULT_PDF_FILENAME = 'document.pdf';
 
 export type CanonicalResponseMessagePhase = 'commentary' | 'final_answer';
 
@@ -134,7 +153,7 @@ export type CanonicalInputItem =
   | { type: 'function_call_output'; callId: string; output: CanonicalToolOutput };
 
 /**
- * A tool result: its text, or its parts when it carries more than text (an image). Messages and Responses
+ * A tool result: its text, or its parts when it carries more than text (an image or a file). Messages and Responses
  * hold the parts in the result; Chat Completions holds only text there (see renderCanonicalRequestToOpenAIChatBody).
  */
 export type CanonicalToolOutput = string | CanonicalContentPart[];
@@ -235,7 +254,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
     messages.push({ role: 'system', content: request.instructions });
   }
 
-  // A Chat tool message holds only text. The images of a run of tool results follow it in one user
+  // A Chat tool message holds only text. The images and files of a run of tool results follow it in one user
   // message, since no other message may come between an assistant's tool calls and their results.
   let toolResultParts: CanonicalContentPart[] = [];
   const flushToolResultParts = (): void => {
@@ -1079,9 +1098,11 @@ function isEmptyMessage(item: CanonicalInputItem | undefined): boolean {
   return item?.type === 'message' && !item.content.some(carriesContent);
 }
 
-/** Blank text and an image without a source carry nothing. */
+/** Blank text, and an image or file without a source, carry nothing. */
 function carriesContent(part: CanonicalContentPart): boolean {
-  return part.type === 'text' ? part.text.trim().length > 0 : imageUrlFromCanonicalPart(part) !== undefined;
+  if (part.type === 'text') return part.text.trim().length > 0;
+  if (part.type === 'file') return part.data !== undefined || part.url !== undefined;
+  return imageUrlFromCanonicalPart(part) !== undefined;
 }
 
 function appendInstructions(request: CanonicalLlmRequest, text: string): void {
@@ -1126,35 +1147,32 @@ function toolOutputFromParts(parts: CanonicalContentPart[]): CanonicalToolOutput
   return parts.every((part) => part.type === 'text') ? textFromCanonicalContent(parts) : parts;
 }
 
-/** A Messages tool_result's content: its text, or its text and images when it has any. */
+/** A Messages tool_result's content: its text, or its parts when it carries images or files. */
 function anthropicToolOutput(content: unknown): CanonicalToolOutput {
-  if (!Array.isArray(content)) return toStringContent(content);
-  const parts = content.flatMap((blockRaw): CanonicalContentPart[] => {
-    if (!blockRaw || typeof blockRaw !== 'object') return [];
-    const block = blockRaw as Record<string, unknown>;
-    if (block.type === 'image') {
-      const image = canonicalImageFromAnthropicSource(block.source);
-      return image ? [image] : [];
-    }
-    const text = toStringContent(block);
-    return text.length > 0 ? [{ type: 'text', text }] : [];
-  });
-  return toolOutputFromParts(parts);
+  return Array.isArray(content) ? toolOutputFromParts(canonicalPartsFromAnthropicBlocks(content)) : toStringContent(content);
 }
 
 function renderCanonicalContentToOpenAIChat(content: CanonicalContentPart[]): string | unknown[] {
-  const hasImage = content.some((part) => part.type === 'image');
-  if (!hasImage) return textFromCanonicalContent(content);
   const rendered: unknown[] = [];
+  let carriesMoreThanText = false;
   for (const part of content) {
     if (part.type === 'text') {
       if (part.text.length > 0) rendered.push({ type: 'text', text: part.text });
       continue;
     }
+    if (part.type === 'file') {
+      // Chat Completions takes a file inline only, never by URL.
+      if (part.data === undefined) continue;
+      rendered.push({ type: 'file', file: { filename: part.filename ?? DEFAULT_PDF_FILENAME, file_data: pdfDataUrl(part.data) } });
+      carriesMoreThanText = true;
+      continue;
+    }
     const url = imageUrlFromCanonicalPart(part);
-    if (url) rendered.push({ type: 'image_url', image_url: { url, ...(part.detail ? { detail: part.detail } : {}) } });
+    if (!url) continue;
+    rendered.push({ type: 'image_url', image_url: { url, ...(part.detail ? { detail: part.detail } : {}) } });
+    carriesMoreThanText = true;
   }
-  return rendered;
+  return carriesMoreThanText ? rendered : textFromCanonicalContent(content);
 }
 
 function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[]): unknown[] {
@@ -1162,6 +1180,14 @@ function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[]
   for (const part of content) {
     if (part.type === 'text') {
       if (part.text.length > 0) rendered.push({ type: 'input_text', text: part.text });
+      continue;
+    }
+    if (part.type === 'file') {
+      if (part.data !== undefined) {
+        rendered.push({ type: 'input_file', filename: part.filename ?? DEFAULT_PDF_FILENAME, file_data: pdfDataUrl(part.data) });
+      } else if (part.url !== undefined) {
+        rendered.push({ type: 'input_file', ...(part.filename ? { filename: part.filename } : {}), file_url: part.url });
+      }
       continue;
     }
     const url = imageUrlFromCanonicalPart(part);
@@ -1176,6 +1202,13 @@ function renderCanonicalContentToAnthropic(content: CanonicalContentPart[]): Arr
   for (const part of content) {
     if (part.type === 'text') {
       if (part.text.length > 0) rendered.push({ type: 'text', text: part.text });
+      continue;
+    }
+    if (part.type === 'file') {
+      const source = part.data !== undefined
+        ? { type: 'base64', media_type: PDF_MEDIA_TYPE, data: part.data }
+        : part.url !== undefined ? { type: 'url', url: part.url } : undefined;
+      if (source) rendered.push({ type: 'document', source, ...(part.filename ? { title: part.filename } : {}) });
       continue;
     }
     if (part.data && part.mediaType) {
@@ -1205,6 +1238,13 @@ function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] 
       return typeof url === 'string' ? [canonicalImageFromUrl(url, detail)] : [];
     }
     if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
+    if (block.type === 'file' && block.file && typeof block.file === 'object') {
+      // Chat Completions takes PDFs only, so its base64 data is a PDF with or without a data URL around it.
+      const { file_data: fileData, filename } = block.file as Record<string, unknown>;
+      if (typeof fileData !== 'string' || fileData.length === 0) return [];
+      const data = fileData.startsWith('data:') ? pdfDataFromDataUrl(fileData) : fileData;
+      return data !== undefined ? [canonicalPdf({ data }, filename)] : [];
+    }
     return [];
   });
 }
@@ -1217,7 +1257,66 @@ function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPa
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
     if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
+    if (block.type === 'input_file') {
+      // Only an inline PDF: a file by id or URL, or of another type, has no counterpart in every target.
+      const data = typeof block.file_data === 'string' ? pdfDataFromDataUrl(block.file_data) : undefined;
+      return data !== undefined ? [canonicalPdf({ data }, block.filename)] : [];
+    }
     return [];
+  });
+}
+
+function canonicalPdf(source: { data: string } | { url: string }, filename: unknown): CanonicalPdfFile {
+  return {
+    type: 'file',
+    mediaType: PDF_MEDIA_TYPE,
+    ...source,
+    ...(typeof filename === 'string' && filename.length > 0 ? { filename } : {}),
+  };
+}
+
+/** The base64 data of a `data:application/pdf;base64,` URL, or undefined for any other source. */
+function pdfDataFromDataUrl(url: string): string | undefined {
+  const match = /^data:application\/pdf(?:;[^;,]*)*;base64,/i.exec(url.slice(0, 256));
+  return match ? url.slice(match[0].length) : undefined;
+}
+
+function pdfDataUrl(data: string): string {
+  return `data:${PDF_MEDIA_TYPE};base64,${data}`;
+}
+
+/**
+ * The parts of a Messages `document` block: an inline or URL PDF as a file; a plain-text or content
+ * document as its text (and a content document's images). A document by `file_id` is dropped.
+ */
+function canonicalPartsFromAnthropicDocument(block: Record<string, unknown>): CanonicalContentPart[] {
+  const source = block.source;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return [];
+  const src = source as Record<string, unknown>;
+  if (src.type === 'base64' && src.media_type === PDF_MEDIA_TYPE && typeof src.data === 'string' && src.data.length > 0) {
+    return [canonicalPdf({ data: src.data }, block.title)];
+  }
+  if (src.type === 'url' && typeof src.url === 'string' && src.url.length > 0) return [canonicalPdf({ url: src.url }, block.title)];
+  if (src.type === 'text' && typeof src.data === 'string') return src.data.length > 0 ? [{ type: 'text', text: src.data }] : [];
+  if (src.type === 'content') {
+    if (typeof src.content === 'string') return src.content.length > 0 ? [{ type: 'text', text: src.content }] : [];
+    if (Array.isArray(src.content)) return canonicalPartsFromAnthropicBlocks(src.content);
+  }
+  return [];
+}
+
+/** Text, image and document blocks as parts; any other block by its text. */
+function canonicalPartsFromAnthropicBlocks(blocks: unknown[]): CanonicalContentPart[] {
+  return blocks.flatMap((blockRaw): CanonicalContentPart[] => {
+    if (!blockRaw || typeof blockRaw !== 'object') return [];
+    const block = blockRaw as Record<string, unknown>;
+    if (block.type === 'image') {
+      const image = canonicalImageFromAnthropicSource(block.source);
+      return image ? [image] : [];
+    }
+    if (block.type === 'document') return canonicalPartsFromAnthropicDocument(block);
+    const text = toStringContent(block);
+    return text.length > 0 ? [{ type: 'text', text }] : [];
   });
 }
 
@@ -1351,6 +1450,11 @@ function appendAnthropicContentBlocks(
     if (role === 'user' && block.type === 'image') {
       const image = canonicalImageFromAnthropicSource(block.source);
       if (image) contentParts.push(image);
+      continue;
+    }
+
+    if (role === 'user' && block.type === 'document') {
+      contentParts.push(...canonicalPartsFromAnthropicDocument(block));
       continue;
     }
 

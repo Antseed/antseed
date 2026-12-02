@@ -247,3 +247,147 @@ describe('tool results that carry images', () => {
   });
 });
 
+describe('documents', () => {
+  it('send a Messages plain-text document as text', () => {
+    const document = { type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'The grass is green.' } };
+    const request = { messages: [{ role: 'user', content: [document, { type: 'text', text: 'What colour?' }] }] };
+
+    expect(translate(MESSAGES, CHAT, request).messages).toEqual([
+      { role: 'user', content: 'The grass is green.\nWhat colour?' },
+    ]);
+    expect(translate(MESSAGES, RESPONSES, request).input).toEqual([{
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text: 'The grass is green.' }, { type: 'input_text', text: 'What colour?' }],
+    }]);
+  });
+
+  it('send a Messages content document as its text and images', () => {
+    const document = { type: 'document', source: { type: 'content', content: [{ type: 'text', text: 'Page one.' }, anthropicImage] } };
+
+    expect(translate(MESSAGES, RESPONSES, { messages: [{ role: 'user', content: [document] }] }).input).toEqual([{
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_text', text: 'Page one.' }, { type: 'input_image', image_url: pngDataUrl, detail: 'auto' }],
+    }]);
+    const stringDocument = { type: 'document', source: { type: 'content', content: 'Just text.' } };
+    expect(translate(MESSAGES, CHAT, { messages: [{ role: 'user', content: [stringDocument] }] }).messages).toEqual([
+      { role: 'user', content: 'Just text.' },
+    ]);
+  });
+
+  it('send an inline Messages PDF as a Responses input_file and a Chat file part', () => {
+    const request = { messages: [{ role: 'user', content: [{ ...anthropicPdf, title: 'report.pdf' }, { type: 'text', text: 'Summarise.' }] }] };
+
+    expect(translate(MESSAGES, RESPONSES, request).input).toEqual([{
+      type: 'message',
+      role: 'user',
+      content: [
+        { type: 'input_file', filename: 'report.pdf', file_data: pdfDataUrl },
+        { type: 'input_text', text: 'Summarise.' },
+      ],
+    }]);
+    expect(translate(MESSAGES, CHAT, request).messages).toEqual([{
+      role: 'user',
+      content: [
+        { type: 'file', file: { filename: 'report.pdf', file_data: pdfDataUrl } },
+        { type: 'text', text: 'Summarise.' },
+      ],
+    }]);
+  });
+
+  it('name an inline PDF without a title document.pdf for the OpenAI protocols', () => {
+    expect(translate(MESSAGES, RESPONSES, { messages: [{ role: 'user', content: [anthropicPdf] }] }).input).toEqual([{
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_file', filename: 'document.pdf', file_data: pdfDataUrl }],
+    }]);
+  });
+
+  it('send a Messages URL PDF to a Responses seller as a file_url, and drop it for a Chat seller', () => {
+    const document = { type: 'document', source: { type: 'url', url: 'https://example.com/report.pdf' } };
+    const request = { messages: [{ role: 'user', content: [document, { type: 'text', text: 'Summarise.' }] }] };
+
+    expect(translate(MESSAGES, RESPONSES, request).input).toEqual([{
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_file', file_url: 'https://example.com/report.pdf' }, { type: 'input_text', text: 'Summarise.' }],
+    }]);
+    expect(translate(MESSAGES, CHAT, request).messages).toEqual([{ role: 'user', content: 'Summarise.' }]);
+  });
+
+  it('send an inline Responses or Chat PDF to a Messages seller as a document', () => {
+    const fromResponses = translate(RESPONSES, MESSAGES, {
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_file', filename: 'report.pdf', file_data: pdfDataUrl }] }],
+    });
+    const fromChat = translate(CHAT, MESSAGES, {
+      messages: [{ role: 'user', content: [{ type: 'file', file: { filename: 'report.pdf', file_data: pdfDataUrl } }] }],
+    });
+
+    for (const body of [fromResponses, fromChat]) {
+      expect(body.messages).toEqual([{ role: 'user', content: [{ ...anthropicPdf, title: 'report.pdf' }] }]);
+    }
+  });
+
+  it('carry an inline PDF between Chat and Responses', () => {
+    expect(translate(CHAT, RESPONSES, {
+      messages: [{ role: 'user', content: [{ type: 'file', file: { filename: 'report.pdf', file_data: pdfDataUrl } }] }],
+    }).input).toEqual([{
+      type: 'message',
+      role: 'user',
+      content: [{ type: 'input_file', filename: 'report.pdf', file_data: pdfDataUrl }],
+    }]);
+    expect(translate(RESPONSES, CHAT, {
+      input: [{ role: 'user', content: [{ type: 'input_file', filename: 'report.pdf', file_data: pdfDataUrl }] }],
+    }).messages).toEqual([{
+      role: 'user',
+      content: [{ type: 'file', file: { filename: 'report.pdf', file_data: pdfDataUrl } }],
+    }]);
+  });
+
+  it('drop a file sent by id, which only its own provider can resolve', () => {
+    expect(translate(RESPONSES, MESSAGES, {
+      input: [{ type: 'message', role: 'user', content: [{ type: 'input_file', file_id: 'file-abc' }, { type: 'input_text', text: 'Read it.' }] }],
+    }).messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'Read it.' }] }]);
+    expect(translate(CHAT, RESPONSES, {
+      messages: [{ role: 'user', content: [{ type: 'file', file: { file_id: 'file-abc' } }, { type: 'text', text: 'Read it.' }] }],
+    }).input).toEqual([{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Read it.' }] }]);
+  });
+
+  it('keep a PDF in a Messages tool_result for a Responses seller', () => {
+    const body = translate(MESSAGES, RESPONSES, {
+      messages: [
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'fetch', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: [anthropicPdf] }] },
+      ],
+    });
+
+    expect((body.input as unknown[]).at(-1)).toEqual({
+      type: 'function_call_output',
+      call_id: 'fc_toolu_1',
+      output: [{ type: 'input_file', filename: 'document.pdf', file_data: pdfDataUrl }],
+    });
+  });
+
+  it('send a PDF in a Messages tool_result to a Chat seller in the user message after the tool results', () => {
+    const body = translate(MESSAGES, CHAT, {
+      messages: [
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'fetch', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: [{ type: 'text', text: 'Fetched.' }, anthropicPdf] }] },
+      ],
+    });
+
+    expect((body.messages as unknown[]).slice(1)).toEqual([
+      { role: 'tool', tool_call_id: 'toolu_1', content: 'Fetched.' },
+      { role: 'user', content: [{ type: 'file', file: { filename: 'document.pdf', file_data: pdfDataUrl } }] },
+    ]);
+  });
+
+  it('drop a Messages document sent by file id', () => {
+    const document = { type: 'document', source: { type: 'file', file_id: 'file_abc' } };
+
+    expect(translate(MESSAGES, RESPONSES, { messages: [{ role: 'user', content: [document, { type: 'text', text: 'Read it.' }] }] }).input).toEqual([
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Read it.' }] },
+    ]);
+  });
+});
