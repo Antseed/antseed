@@ -188,7 +188,11 @@ export function customToolInput(args: Record<string, unknown> | string): string 
     if (typeof input === 'string') return input;
     return Object.keys(parsed).length > 0 ? JSON.stringify(parsed) : '';
   }
-  return typeof args === 'string' ? customToolInputSoFar(args) : '';
+  if (typeof args !== 'string') return '';
+  // A JSON string is the input itself; arguments that are not a JSON object at all are the input as written
+  // (a seller that wrote the custom tool's raw text). Only an object cut before it closed is read so far.
+  if (typeof parsed === 'string' && parsed !== args) return parsed;
+  return /^\s*\{/.test(args) ? customToolInputSoFar(args) : args;
 }
 
 const CUSTOM_INPUT_OPENING = /^\s*\{\s*"input"\s*:\s*"/;

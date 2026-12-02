@@ -499,3 +499,13 @@ describe('a conversation that is not the list its API requires', () => {
     expectRefused('openai-responses', 'anthropic-messages', { model: 'gpt-x', input: 42 }, 'input');
   });
 });
+
+describe('tool state a translation cannot place', () => {
+  it('refuses a function_call_output that names no call this request holds (AR15a)', () => {
+    expectRefused('openai-responses', 'openai-chat-completions', { ...RESPONSES, input: [{ role: 'user', content: 'go' }, { type: 'function_call_output', name: 'f', output: 'done' }] }, 'input');
+  });
+
+  it('refuses allowed_tools that require a call but allow only hosted tools (AR6a)', () => {
+    expectRefused('openai-responses', 'openai-chat-completions', { ...RESPONSES, tools: [{ type: 'web_search' }, { type: 'function', name: 'f', parameters: { type: 'object' } }], tool_choice: { type: 'allowed_tools', mode: 'required', tools: [{ type: 'web_search' }] } }, 'tool_choice');
+  });
+});

@@ -316,7 +316,8 @@ describe('tool results that carry images', () => {
     expect((body.messages as unknown[]).slice(2)).toEqual([
       { role: 'tool', tool_call_id: 'toolu_1', content: 'no window' },
       { role: 'tool', tool_call_id: 'toolu_2', content: 'Here it is.' },
-      { role: 'user', content: [{ type: 'image_url', image_url: { url: pngDataUrl } }] },
+      // Each result's images are led by a line naming its call, so parallel results stay apart.
+      { role: 'user', content: [{ type: 'text', text: 'The result of tool call toolu_2:' }, { type: 'image_url', image_url: { url: pngDataUrl } }] },
     ]);
   });
 
@@ -342,7 +343,9 @@ describe('tool results that carry images', () => {
       {
         role: 'user',
         content: [
+          { type: 'text', text: 'The result of tool call toolu_1:' },
           { type: 'image_url', image_url: { url: pngDataUrl } },
+          { type: 'text', text: 'The result of tool call toolu_2:' },
           { type: 'image_url', image_url: { url: 'https://example.com/second.png' } },
         ],
       },
@@ -364,7 +367,7 @@ describe('tool results that carry images', () => {
 
     expect((body.messages as unknown[]).slice(1)).toEqual([
       { role: 'tool', tool_call_id: 'call_1', content: '' },
-      { role: 'user', content: [{ type: 'image_url', image_url: { url: 'https://example.com/shot.png', detail: 'high' } }] },
+      { role: 'user', content: [{ type: 'text', text: 'The result of tool call call_1:' }, { type: 'image_url', image_url: { url: 'https://example.com/shot.png', detail: 'high' } }] },
       { role: 'user', content: 'What do you see?' },
     ]);
   });
@@ -545,7 +548,7 @@ describe('documents', () => {
 
     expect((body.messages as unknown[]).slice(1)).toEqual([
       { role: 'tool', tool_call_id: 'toolu_1', content: 'Fetched.' },
-      { role: 'user', content: [{ type: 'file', file: { filename: 'document.pdf', file_data: pdfDataUrl } }] },
+      { role: 'user', content: [{ type: 'text', text: 'The result of tool call toolu_1:' }, { type: 'file', file: { filename: 'document.pdf', file_data: pdfDataUrl } }] },
     ]);
   });
 

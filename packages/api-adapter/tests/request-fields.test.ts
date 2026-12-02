@@ -369,3 +369,139 @@ describe('a request in the seller\'s own protocol', () => {
     }
   });
 });
+
+/** The request a seller that speaks `to` receives for a whole client body in `from`. */
+function translatedBody(from: ServiceApiProtocol, to: ServiceApiProtocol, body: Record<string, unknown>): Record<string, any> {
+  const result = transformRequest({
+    requestId: 'req-request-fields', method: 'POST', path: PATHS[from]!, headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'example-model', ...(from === MESSAGES ? { max_tokens: 1024 } : {}), ...body })),
+  }, { from, to });
+  expect(result).not.toBeNull();
+  return JSON.parse(new TextDecoder().decode(result!.request.body)) as Record<string, any>;
+}
+
+describe('request fidelity between the three APIs', () => {
+  const fn = (name: string) => ({ type: 'function', function: { name, parameters: { type: 'object', properties: {} } } });
+  const rfn = (name: string) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } });
+
+  it('carries allowed_tools between the OpenAI APIs, and offers Messages only the allowed tools (AR1)', () => {
+    const chat = { messages: [{ role: 'user', content: 'go' }], tools: [fn('read'), fn('write')], tool_choice: { type: 'allowed_tools', allowed_tools: { mode: 'required', tools: [{ type: 'function', function: { name: 'read' } }] } } };
+    const responses = translatedBody(CHAT, RESPONSES, chat);
+    expect(responses.tool_choice).toEqual({ type: 'allowed_tools', mode: 'required', tools: [{ type: 'function', name: 'read' }] });
+    const messages = translatedBody(CHAT, MESSAGES, chat);
+    expect(messages.tools.map((tool: { name: string }) => tool.name)).toEqual(['read']);
+    expect(messages.tool_choice).toEqual({ type: 'any' });
+    const back = translatedBody(RESPONSES, CHAT, { input: 'go', tools: [rfn('read'), rfn('write')], tool_choice: { type: 'allowed_tools', mode: 'auto', tools: [{ type: 'function', name: 'write' }] } });
+    expect(back.tool_choice).toEqual({ type: 'allowed_tools', allowed_tools: { mode: 'auto', tools: [{ type: 'function', function: { name: 'write' } }] } });
+  });
+
+  it('carries moderation and safety_identifier between the OpenAI APIs, and a Messages user_id as safety_identifier (AR3)', () => {
+    const moderation = { model: 'omni-moderation-latest' };
+    expect(translatedBody(CHAT, RESPONSES, { messages: [{ role: 'user', content: 'x' }], moderation, safety_identifier: 'u1' })).toMatchObject({ moderation, safety_identifier: 'u1' });
+    expect(translatedBody(RESPONSES, CHAT, { input: 'x', moderation, safety_identifier: 'u1' })).toMatchObject({ moderation, safety_identifier: 'u1' });
+    expect(translatedBody(MESSAGES, RESPONSES, { messages: [{ role: 'user', content: 'x' }], metadata: { user_id: 'u2' } })).toMatchObject({ safety_identifier: 'u2', prompt_cache_key: 'u2' });
+    expect(translatedBody(RESPONSES, MESSAGES, { input: 'x', safety_identifier: 'u3' }).metadata).toEqual({ user_id: 'u3' });
+  });
+
+  it('carries strict and gives Messages an object schema (AR11)', () => {
+    const chat = translatedBody(RESPONSES, CHAT, { input: 'x', tools: [{ type: 'function', name: 'f', strict: true, parameters: { type: 'object', properties: {}, additionalProperties: false } }] });
+    expect(chat.tools[0].function.strict).toBe(true);
+    const messages = translatedBody(CHAT, MESSAGES, { messages: [{ role: 'user', content: 'x' }], tools: [{ type: 'function', function: { name: 'f', strict: true, parameters: {} } }] });
+    expect(messages.tools[0]).toMatchObject({ strict: true, input_schema: { type: 'object' } });
+  });
+
+  it('translates the legacy functions, function_call and function role (AR12)', () => {
+    const body = translatedBody(CHAT, RESPONSES, {
+      messages: [
+        { role: 'user', content: 'weather?' },
+        { role: 'assistant', content: null, function_call: { name: 'weather', arguments: '{"city":"Oslo"}' } },
+        { role: 'function', name: 'weather', content: 'cold' },
+      ],
+      functions: [{ name: 'weather', parameters: { type: 'object', properties: { city: { type: 'string' } } } }],
+      function_call: { name: 'weather' },
+    });
+    expect(body.tools.map((tool: { name: string }) => tool.name)).toEqual(['weather']);
+    expect(body.tool_choice).toEqual({ type: 'function', name: 'weather' });
+    const call = body.input.find((item: { type: string }) => item.type === 'function_call');
+    const output = body.input.find((item: { type: string }) => item.type === 'function_call_output');
+    expect(call).toMatchObject({ name: 'weather', arguments: '{"city":"Oslo"}' });
+    expect(output).toMatchObject({ call_id: call.call_id, output: 'cold' });
+  });
+
+  it('marks a tool result that is an error, and keeps a search result\'s source (AR13)', () => {
+    const body = translatedBody(MESSAGES, CHAT, {
+      messages: [
+        { role: 'user', content: 'go' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'f', input: {} }] },
+        { role: 'user', content: [
+          { type: 'tool_result', tool_use_id: 'toolu_1', is_error: true, content: 'boom' },
+          { type: 'search_result', source: 'https://example.com/a', title: 'A', content: [{ type: 'text', text: 'Fact.' }] },
+        ] },
+      ],
+    });
+    const tool = body.messages.find((m: { role: string }) => m.role === 'tool');
+    expect(tool.content).toMatch(/error/i);
+    expect(tool.content).toContain('boom');
+    expect(JSON.stringify(body.messages)).toContain('https://example.com/a');
+  });
+
+  it('names the call each tool result image belongs to (AR14)', () => {
+    const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBOR' } };
+    const body = translatedBody(MESSAGES, CHAT, {
+      messages: [
+        { role: 'user', content: 'go' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'shot', input: {} }, { type: 'tool_use', id: 'toolu_2', name: 'shot', input: {} }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: [image] }, { type: 'tool_result', tool_use_id: 'toolu_2', content: [image] }] },
+      ],
+    });
+    const user = body.messages.at(-1);
+    const texts = user.content.filter((part: { type: string }) => part.type === 'text').map((part: { text: string }) => part.text).join(' ');
+    expect(texts).toContain('toolu_1');
+    expect(texts).toContain('toolu_2');
+  });
+
+  it('pairs a name-only function_call_output with its call (AR15a)', () => {
+    const body = translatedBody(RESPONSES, CHAT, { input: [
+      { role: 'user', content: 'go' },
+      { type: 'function_call', call_id: 'call_7', name: 'f', arguments: '{}' },
+      { type: 'function_call_output', name: 'f', output: 'done' },
+    ] });
+    expect(body.messages.find((m: { role: string }) => m.role === 'tool').tool_call_id).toBe('call_7');
+  });
+
+  it('keeps refusals in the history (AR16)', () => {
+    const chat = translatedBody(CHAT, MESSAGES, { messages: [{ role: 'user', content: 'x' }, { role: 'assistant', content: null, refusal: 'I cannot.' }, { role: 'user', content: 'ok' }] });
+    expect(JSON.stringify(chat.messages)).toContain('I cannot.');
+    const responses = translatedBody(RESPONSES, CHAT, { input: [{ role: 'user', content: 'x' }, { role: 'assistant', content: [{ type: 'refusal', refusal: 'No way.' }] }, { role: 'user', content: 'ok' }] });
+    expect(JSON.stringify(responses.messages)).toContain('No way.');
+  });
+
+  it('joins one assistant answer\'s parts with nothing between, and puts no image in assistant Chat content (AR17, AR18)', () => {
+    const body = translatedBody(RESPONSES, CHAT, { input: [
+      { role: 'user', content: 'x' },
+      { role: 'assistant', content: [{ type: 'output_text', text: 'Hel' }, { type: 'output_text', text: 'lo' }, { type: 'input_image', image_url: 'https://example.com/a.png' }] },
+      { role: 'user', content: 'y' },
+    ] });
+    expect(body.messages[1]).toMatchObject({ role: 'assistant', content: 'Hello' });
+  });
+
+  it('gives Messages a user turn for a Responses request that holds only instructions (AR22c)', () => {
+    const body = translatedBody(RESPONSES, MESSAGES, { instructions: 'Say hi.' });
+    expect(body.messages.length).toBeGreaterThan(0);
+    expect(body.messages[0].role).toBe('user');
+  });
+
+  it('carries verbosity, service_tier and log probabilities between the OpenAI APIs (AR29a, AR28a)', () => {
+    const responses = translatedBody(CHAT, RESPONSES, { messages: [{ role: 'user', content: 'x' }], verbosity: 'low', service_tier: 'flex', logprobs: true, top_logprobs: 2 });
+    expect(responses).toMatchObject({ text: { verbosity: 'low' }, service_tier: 'flex', top_logprobs: 2, include: ['message.output_text.logprobs'] });
+    const chat = translatedBody(RESPONSES, CHAT, { input: 'x', text: { verbosity: 'high' }, service_tier: 'priority', include: ['message.output_text.logprobs'], top_logprobs: 3 });
+    expect(chat).toMatchObject({ verbosity: 'high', service_tier: 'priority', logprobs: true, top_logprobs: 3 });
+  });
+
+  it('counts metadata lengths in characters, and reads a data URL with parameters (AR39, FA13a)', () => {
+    const emoji = '😀'.repeat(64);
+    expect(translatedBody(RESPONSES, CHAT, { input: 'x', metadata: { [emoji]: 'v' } }).metadata).toEqual({ [emoji]: 'v' });
+    const body = translatedBody(CHAT, MESSAGES, { messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;name=a.png;base64,iVBOR' } }] }] });
+    expect(body.messages[0].content[0]).toEqual({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBOR' } });
+  });
+});

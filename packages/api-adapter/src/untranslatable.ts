@@ -243,6 +243,26 @@ function isStoredFilePart(part: Record<string, unknown>): boolean {
   return part.type === 'container_upload';
 }
 
+/**
+ * The type of a Responses tool output that names only its tool (call_id is optional) and that no earlier call of
+ * that tool in the request is waiting for, or null. The translation pairs each such output with that call.
+ */
+function unansweredNameOnlyOutput(items: Record<string, unknown>[]): string | null {
+  const open: Array<{ name: unknown; namespace: unknown }> = [];
+  for (const item of items) {
+    if (item.type === 'function_call' || item.type === 'custom_tool_call') {
+      open.push({ name: item.name, namespace: item.namespace });
+      continue;
+    }
+    if (item.type !== 'function_call_output' && item.type !== 'custom_tool_call_output') continue;
+    if (typeof item.call_id === 'string' && item.call_id.length > 0) continue;
+    const index = open.map((call) => call.name === item.name && (call.namespace ?? null) === (item.namespace ?? null)).lastIndexOf(true);
+    if (index === -1) return item.type;
+    open.splice(index, 1);
+  }
+  return null;
+}
+
 /** Responses items for a call a hosted tool made on the provider: its results exist only there. */
 // A `web_search_call` holds only the search it ran; what it found is in the answer that follows, so it is not here.
 const HOSTED_CALL_ITEMS: ReadonlySet<string> = new Set([
@@ -315,6 +335,11 @@ function untranslatableFeature(
   const forced = forcedHostedTool(from, fields, tools);
   if (forced) return refuse('tool_choice', forced);
 
+  if (from === 'openai-responses' && Array.isArray(fields.input)) {
+    const orphan = unansweredNameOnlyOutput(fields.input.filter(isRecord));
+    if (orphan) return refuse(conversationField, `A ${orphan} names no call_id and answers no call of its tool in this request.`);
+  }
+
   for (const part of parts) {
     const type = part.type;
     if (from === 'openai-responses' && typeof type === 'string' && HOSTED_CALL_ITEMS.has(type)) {
@@ -378,8 +403,17 @@ function forcedHostedTool(from: ServiceApiProtocol, fields: Record<string, unkno
     return 'The request forces a tool call, and every tool it offers is one only its provider runs.';
   }
   if (!isRecord(choice)) return null;
+  // Allowed tools that require a call, none of which the client defines: the call would be to a hosted tool.
+  if (choice.type === 'allowed_tools') {
+    const settings = from === 'openai-chat-completions' && isRecord(choice.allowed_tools) ? choice.allowed_tools : choice;
+    const allowed = Array.isArray(settings.tools) ? settings.tools.filter(isRecord) : [];
+    if (settings.mode === 'required' && !allowed.some((tool) => isClientTool(from, tool))) {
+      return 'The request requires a call to one of its allowed tools, and each is one only its provider runs.';
+    }
+    return null;
+  }
   if (from === 'openai-responses') {
-    if (choice.type === 'function' || choice.type === 'custom' || choice.type === 'allowed_tools') return null;
+    if (choice.type === 'function' || choice.type === 'custom') return null;
     return typeof choice.type === 'string' ? `The request forces the ${choice.type} tool, which only its provider runs.` : null;
   }
   if (from === 'anthropic-messages' && choice.type === 'tool' && typeof choice.name === 'string') {

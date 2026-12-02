@@ -50,7 +50,8 @@ describe('Responses tools sent to a chat seller', () => {
     expect(chat.tools.find((tool: Json) => tool.function.name === 'spawn_agent')).toEqual({
       type: 'function',
       // The namespace's description has no field of its own in Chat: it comes first in each of its functions'.
-      function: { name: 'spawn_agent', description: 'Tools for spawning and managing sub-agents.\n\nDoes spawn_agent.', parameters: { type: 'object', properties: {} } },
+      // The client's strict flag is kept, as every API has one.
+      function: { name: 'spawn_agent', description: 'Tools for spawning and managing sub-agents.\n\nDoes spawn_agent.', parameters: { type: 'object', properties: {} }, strict: false },
     });
     expect(chat.tools.find((tool: Json) => tool.function.name === 'exec_command').function.description).toBe('Does exec_command.');
     expect(chat.tool_choice).toBe('auto');

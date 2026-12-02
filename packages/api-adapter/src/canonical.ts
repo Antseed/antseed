@@ -32,6 +32,8 @@ export interface CanonicalFunctionTool {
   name: string;
   description?: string;
   parameters: Record<string, unknown>;
+  /** Whether the model must keep to the schema exactly (`strict` in every API). */
+  strict?: boolean;
   /**
    * The Responses tool this function stands for, when it is not a plain function: one inside a `namespace`
    * tool, or a `custom` tool. `name` is the flat name a target without namespaces or custom tools sees (see
@@ -71,7 +73,9 @@ export type CanonicalToolChoice =
   | 'auto'
   | 'none'
   | 'required'
-  | { type: 'function'; name: string };
+  | { type: 'function'; name: string }
+  /** Only `names` may be called: `auto` may answer without calling one, `required` must call one (OpenAI's allowed_tools). */
+  | { type: 'allowed_tools'; mode: 'auto' | 'required'; names: string[] };
 
 // Anthropic requires max_tokens; the OpenAI protocols treat it as optional.
 export const DEFAULT_ANTHROPIC_MAX_TOKENS = 16_384;
@@ -231,6 +235,27 @@ export interface CanonicalLlmRequest {
    * renders it as `max_tokens: 0`; Chat Completions cannot express it (see `untranslatableRequest`).
    */
   cachePrewarm?: boolean;
+  /** The OpenAI APIs' `moderation` settings, carried between them as the client sent them. */
+  moderation?: Record<string, unknown>;
+  /** A stable id of the client's end user (OpenAI's `safety_identifier`; a Messages `metadata.user_id`). */
+  safetyIdentifier?: string;
+  /** How long the answer should be (Chat's `verbosity`, Responses' `text.verbosity`). */
+  verbosity?: string;
+  /** The OpenAI APIs' `service_tier`. */
+  serviceTier?: string;
+  /** The answer's log probabilities were asked for (Chat's `logprobs`, Responses' `include`), with this many alternatives. */
+  logprobs?: boolean;
+  topLogprobs?: number;
+}
+
+/** The Responses `include` value that asks for the answer's log probabilities. */
+const RESPONSES_LOGPROBS_INCLUDE = 'message.output_text.logprobs';
+
+/** A string's length in characters (code points), as the APIs count their limits. */
+function charLength(text: string): number {
+  let count = 0;
+  for (const _ of text) count++;
+  return count;
 }
 
 /** OpenAI's `metadata` holds at most 16 pairs of strings, keys up to 64 characters and values up to 512. */
@@ -245,9 +270,9 @@ function openAIMetadata(metadata: Record<string, unknown> | undefined): Record<s
   if (!metadata) return undefined;
   const entries = Object.entries(metadata)
     .filter((entry): entry is [string, string] => (
-      entry[0].length <= OPENAI_METADATA_MAX_KEY_LENGTH
+      charLength(entry[0]) <= OPENAI_METADATA_MAX_KEY_LENGTH
       && typeof entry[1] === 'string'
-      && entry[1].length <= OPENAI_METADATA_MAX_VALUE_LENGTH
+      && charLength(entry[1]) <= OPENAI_METADATA_MAX_VALUE_LENGTH
     ))
     .slice(0, OPENAI_METADATA_MAX_ENTRIES);
   return entries.length > 0 ? Object.fromEntries(entries) : undefined;
@@ -265,6 +290,7 @@ function openAIChatResponseFormat(format: CanonicalResponseFormat | undefined): 
  */
 function openAIResponsesText(request: CanonicalLlmRequest): Record<string, unknown> | undefined {
   const text: Record<string, unknown> = {};
+  if (request.verbosity !== undefined) text.verbosity = request.verbosity;
   const format = request.responseFormat;
   if (format) text.format = format.type === 'json_object' ? { type: 'json_object' } : { type: 'json_schema', ...openAIJsonSchema(format) };
   return Object.keys(text).length > 0 ? text : undefined;
@@ -415,7 +441,8 @@ export function renderCanonicalRequestToOpenAIChatBody(
   }
 
   // A Chat tool message holds only text. The images and files of a run of tool results follow it in one user
-  // message, since no other message may come between an assistant's tool calls and their results.
+  // message, since no other message may come between an assistant's tool calls and their results. Each result's
+  // parts are led by a line naming its call, so parallel results stay apart.
   let toolResultParts: CanonicalContentPart[] = [];
   // Parts Chat can't take (a file by URL) are dropped, and a user message left with nothing is not sent.
   const flushToolResultParts = (): void => {
@@ -430,7 +457,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
     if (item.type === 'message') {
       if (options.groupAssistantToolCallsWithPreviousMessage && item.role === 'assistant') {
         const previous = messages[messages.length - 1];
-        const text = textFromCanonicalContent(item.content);
+        const text = assistantText(item.content);
         if (isAssistantMessageWithToolCalls(previous)) {
           const existingContent = typeof previous.content === 'string' ? previous.content : '';
           previous.content = existingContent.length > 0 && text.length > 0 ? `${existingContent}\n${text}` : existingContent || text;
@@ -438,7 +465,8 @@ export function renderCanonicalRequestToOpenAIChatBody(
           continue;
         }
       }
-      const content = renderCanonicalContentToOpenAIChat(item.content);
+      // An assistant message holds text (and refusal) only: its text parts are one answer, joined as they are.
+      const content = item.role === 'assistant' ? assistantText(item.content) : renderCanonicalContentToOpenAIChat(item.content);
       // A user turn whose every part Chat can't take is not sent; one the client sent empty still is.
       if (item.role === 'user' && content === '' && item.content.some((part) => part.type !== 'text')) continue;
       messages.push({
@@ -473,7 +501,8 @@ export function renderCanonicalRequestToOpenAIChatBody(
       continue;
     }
     messages.push({ role: 'tool', tool_call_id: item.callId, content: toolOutputText(item.output) });
-    if (typeof item.output !== 'string') toolResultParts.push(...item.output.filter((part) => part.type !== 'text'));
+    const media = typeof item.output === 'string' ? [] : item.output.filter((part) => part.type !== 'text');
+    if (media.length > 0) toolResultParts.push({ type: 'text', text: `The result of tool call ${item.callId}:` }, ...media);
   }
   flushToolResultParts();
 
@@ -497,6 +526,10 @@ export function renderCanonicalRequestToOpenAIChatBody(
   assignToolsAndToolChoice(body, tools, toolChoice, request.parallelToolCalls);
   const metadata = openAIMetadata(request.metadata);
   if (metadata) body.metadata = metadata;
+  assignOpenAIShared(body, request);
+  if (request.verbosity !== undefined) body.verbosity = request.verbosity;
+  if (request.logprobs) body.logprobs = true;
+  if (request.topLogprobs !== undefined) body.top_logprobs = request.topLogprobs;
   if (request.user) body.user = request.user;
   // Routes the request to the cache that holds this conversation's prefix.
   // Anthropic clients have no such field, so their per-session `user_id`
@@ -578,9 +611,24 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   // A Messages client's metadata never reaches here: its normalizer keeps only `user_id`, as `user`.
   const metadata = openAIMetadata(request.metadata);
   if (metadata) body.metadata = metadata;
+  assignOpenAIShared(body, request);
+  if (request.logprobs) body.include = [RESPONSES_LOGPROBS_INCLUDE];
+  if (request.topLogprobs !== undefined) body.top_logprobs = request.topLogprobs;
   if (options.includeUser !== false && request.user) body.user = request.user;
   if (request.promptCacheKey) body.prompt_cache_key = request.promptCacheKey;
   return body;
+}
+
+/** The fields both OpenAI APIs name alike: moderation, the safety identifier and the service tier. */
+function assignOpenAIShared(body: Record<string, unknown>, request: CanonicalLlmRequest): void {
+  if (request.moderation) body.moderation = request.moderation;
+  if (request.safetyIdentifier) body.safety_identifier = request.safetyIdentifier;
+  if (request.serviceTier) body.service_tier = request.serviceTier;
+}
+
+/** An assistant turn's text for Chat Completions: its text parts, one answer, joined with nothing between them. */
+function assistantText(content: CanonicalContentPart[]): string {
+  return content.filter((part): part is Extract<CanonicalContentPart, { type: 'text' }> => part.type === 'text').map((part) => part.text).join('');
 }
 
 const EPHEMERAL_CACHE_CONTROL = { type: 'ephemeral' } as const;
@@ -625,7 +673,8 @@ function resolveCacheBreakpoints(request: CanonicalLlmRequest): CanonicalCacheBr
   };
 }
 
-export function renderCanonicalRequestToAnthropicMessagesBody(request: CanonicalLlmRequest): Record<string, unknown> {
+export function renderCanonicalRequestToAnthropicMessagesBody(source: CanonicalLlmRequest): Record<string, unknown> {
+  let request = source;
   const messages: Array<{ role: 'user' | 'assistant'; content: unknown[] }> = [];
   const breakpoints = resolveCacheBreakpoints(request);
 
@@ -666,6 +715,12 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
     if (breakpoints.inputIndices.includes(index)) markLastBlock();
   }
 
+  // A request that is only instructions (a Responses `instructions` with no input) has them as its one turn:
+  // Messages answers a user turn, and a request without one is refused.
+  if (messages.length === 0 && request.instructions !== undefined && request.instructions.trim().length > 0) {
+    messages.push({ role: 'user', content: [{ type: 'text', text: request.instructions }] });
+    request = { ...request, instructions: undefined };
+  }
   const body: Record<string, unknown> = {
     ...(request.model ? { model: request.model } : {}),
     messages,
@@ -701,7 +756,10 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop_sequences = Array.isArray(request.stop) ? request.stop : [request.stop];
-  const tools = renderCanonicalToolsToAnthropic(request.tools);
+  // Allowed tools are the only tools a Messages seller is offered.
+  const choice = request.toolChoice;
+  const allowed = typeof choice === 'object' && choice.type === 'allowed_tools' ? new Set(choice.names) : null;
+  const tools = renderCanonicalToolsToAnthropic(allowed ? request.tools?.filter((tool) => allowed.has(tool.name)) : request.tools);
   if (tools) {
     if (breakpoints.tools) {
       const lastTool = tools[tools.length - 1];
@@ -711,7 +769,8 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
   const toolChoice = renderCanonicalToolChoiceToAnthropic(request.toolChoice, request.parallelToolCalls);
   assignToolsAndToolChoice(body, tools, toolChoice);
   // Messages metadata has one field, `user_id`; the client's other metadata has no place there.
-  if (request.user && request.user.length <= MESSAGES_USER_ID_MAX_LENGTH) body.metadata = { user_id: request.user };
+  const userId = request.user ?? request.safetyIdentifier;
+  if (userId && charLength(userId) <= MESSAGES_USER_ID_MAX_LENGTH) body.metadata = { user_id: userId };
   return body;
 }
 
@@ -778,13 +837,17 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   if (tools) request.tools = tools;
   const toolChoice = normalizeAnthropicToolChoice(body.tool_choice);
   // A choice of a tool that was dropped (a typed tool, see normalizeAnthropicTools) would name no tool the seller has.
-  if (toolChoice !== undefined && (typeof toolChoice === 'string' || tools?.some((tool) => tool.name === toolChoice.name))) {
+  if (toolChoice !== undefined && (typeof toolChoice === 'string' || (toolChoice.type === 'function' && tools?.some((tool) => tool.name === toolChoice.name)))) {
     request.toolChoice = toolChoice;
   }
   // Messages says "one tool call at a time" on its tool_choice; the other standards, with parallel_tool_calls.
   if ((body.tool_choice as Record<string, unknown> | null | undefined)?.disable_parallel_tool_use === true) request.parallelToolCalls = false;
   // Messages metadata has only `user_id`, which is the OpenAI protocols' `user`: nothing else in it is carried.
-  if (isPlainObject(body.metadata) && typeof body.metadata.user_id === 'string') request.user = body.metadata.user_id;
+  if (isPlainObject(body.metadata) && typeof body.metadata.user_id === 'string') {
+    request.user = body.metadata.user_id;
+    // The Messages user id identifies the end user, as the OpenAI APIs' safety_identifier does.
+    request.safetyIdentifier = body.metadata.user_id;
+  }
   if (request.user === undefined && typeof body.user === 'string') request.user = body.user;
   if (request.user !== undefined) request.promptCacheKey = request.user;
   shortenLongToolNames(request);
@@ -812,8 +875,9 @@ function shortenLongToolNames(request: CanonicalLlmRequest): void {
   }
   request.tools = request.tools?.map((tool) => (short.has(tool.name) ? { ...tool, name: short.get(tool.name)!, origin: { name: tool.name } } : tool));
   request.input = request.input.map((item) => (item.type === 'function_call' && short.has(item.name) ? { ...item, name: short.get(item.name)! } : item));
-  if (request.toolChoice && typeof request.toolChoice === 'object' && short.has(request.toolChoice.name)) {
-    request.toolChoice = { ...request.toolChoice, name: short.get(request.toolChoice.name)! };
+  const choice = request.toolChoice;
+  if (choice && typeof choice === 'object' && choice.type === 'function' && short.has(choice.name)) {
+    request.toolChoice = { ...choice, name: short.get(choice.name)! };
   }
 }
 
@@ -834,10 +898,32 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
 
   const instructionMessages: InstructionMessage[] = [];
   const messages = Array.isArray(body.messages) ? body.messages : [];
+  // The legacy `function_call` turns carry no id: each gets one here, and a `function` message answers the
+  // latest call of its name that has no answer yet.
+  const legacyCalls: Array<{ id: string; name: string; answered: boolean }> = [];
   for (const raw of messages) {
     if (!raw || typeof raw !== 'object') continue;
     const msg = raw as Record<string, unknown>;
     const role = typeof msg.role === 'string' ? msg.role : '';
+
+    if (role === 'function') {
+      const name = typeof msg.name === 'string' ? msg.name : '';
+      const call = [...legacyCalls].reverse().find((candidate) => !candidate.answered && candidate.name === name);
+      if (call) call.answered = true;
+      request.input.push({ type: 'function_call_output', callId: call?.id ?? `call_legacy_${name}`, output: textFromContent(msg.content) });
+      continue;
+    }
+
+    if (role === 'assistant' && !Array.isArray(msg.tool_calls) && isPlainObject(msg.function_call)) {
+      const text = textFromContent(msg.content) + (typeof msg.refusal === 'string' ? msg.refusal : '');
+      if (text.length > 0) request.input.push({ type: 'message', role: 'assistant', content: [{ type: 'text', text }] });
+      const fn = msg.function_call;
+      const name = typeof fn.name === 'string' ? fn.name : '';
+      const id = `call_legacy_${legacyCalls.length + 1}`;
+      legacyCalls.push({ id, name, answered: false });
+      request.input.push({ type: 'function_call', id, name, arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {}) });
+      continue;
+    }
 
     if (isInstructionRole(role)) {
       instructionMessages.push({ itemsBefore: request.input.length, content: canonicalContentFromOpenAIChat(msg.content) });
@@ -855,7 +941,7 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
     }
 
     if (role === 'assistant' && Array.isArray(msg.tool_calls)) {
-      const text = textFromContent(msg.content);
+      const text = textFromContent(msg.content) + (typeof msg.refusal === 'string' ? msg.refusal : '');
       if (text.length > 0) request.input.push({ type: 'message', role: 'assistant', content: [{ type: 'text', text }] });
       for (const [index, rawToolCall] of (msg.tool_calls as unknown[]).entries()) {
         if (!rawToolCall || typeof rawToolCall !== 'object') continue;
@@ -874,7 +960,10 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
     }
 
     if (role === 'user' || role === 'assistant') {
-      request.input.push({ type: 'message', role, content: canonicalContentFromOpenAIChat(msg.content) });
+      const content = canonicalContentFromOpenAIChat(msg.content);
+      // An assistant's refusal in the history stays in the conversation as what it said.
+      if (role === 'assistant' && typeof msg.refusal === 'string' && msg.refusal.length > 0) content.push({ type: 'text', text: msg.refusal });
+      request.input.push({ type: 'message', role, content });
     }
   }
   placeInstructionMessages(request, instructionMessages);
@@ -893,7 +982,9 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
     if (responseFormat) request.responseFormat = responseFormat;
   }
   if (Array.isArray(body.tools)) request.tools = normalizeChatTools(body.tools);
-  const toolChoice = normalizeChatToolChoice(body.tool_choice);
+  // The legacy `functions` are plain functions, offered when the request has no `tools`.
+  else if (Array.isArray(body.functions)) request.tools = normalizeChatTools(body.functions.map((fn) => ({ type: 'function', function: fn })));
+  const toolChoice = normalizeChatToolChoice(body.tool_choice !== undefined ? body.tool_choice : legacyFunctionChoice(body.function_call));
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   if (typeof body.parallel_tool_calls === 'boolean') request.parallelToolCalls = body.parallel_tool_calls;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
@@ -903,7 +994,25 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
   if (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.length > 0) {
     request.promptCacheKey = body.prompt_cache_key;
   }
+  readOpenAIShared(request, body);
+  if (typeof body.verbosity === 'string') request.verbosity = body.verbosity;
+  if (body.logprobs === true) request.logprobs = true;
+  if (typeof body.top_logprobs === 'number') request.topLogprobs = body.top_logprobs;
   return request;
+}
+
+/** The fields both OpenAI APIs name alike (see assignOpenAIShared). */
+function readOpenAIShared(request: CanonicalLlmRequest, body: Record<string, unknown>): void {
+  if (isPlainObject(body.moderation)) request.moderation = body.moderation;
+  if (typeof body.safety_identifier === 'string' && body.safety_identifier.length > 0) request.safetyIdentifier = body.safety_identifier;
+  if (typeof body.service_tier === 'string' && body.service_tier.length > 0) request.serviceTier = body.service_tier;
+}
+
+/** The legacy `function_call` choice as the `tool_choice` it stands for. */
+function legacyFunctionChoice(choice: unknown): unknown {
+  if (choice === 'auto' || choice === 'none') return choice;
+  if (isPlainObject(choice) && typeof choice.name === 'string') return { type: 'function', function: { name: choice.name } };
+  return undefined;
 }
 
 export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown>): CanonicalLlmRequest {
@@ -939,11 +1048,12 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       // Any other item without a role (a tool output, a built-in tool call) ends the reasoning's turn.
       if (type !== 'function_call' && type !== 'custom_tool_call' && typeof msg.role !== 'string') reasoning.take();
 
-      // A custom tool's output is a tool result like a function's.
+      // A custom tool's output is a tool result like a function's. One that names only its tool (call_id is
+      // optional) answers the latest call of that name that has no answer yet.
       if (type === 'function_call_output' || type === 'custom_tool_call_output') {
         request.input.push({
           type: 'function_call_output',
-          callId: typeof msg.call_id === 'string' ? msg.call_id : '',
+          callId: typeof msg.call_id === 'string' && msg.call_id.length > 0 ? msg.call_id : callIdByName(request.input, msg.name, msg.namespace, flatName),
           output: typeof msg.output === 'string' ? msg.output : toolOutputFromParts(canonicalContentFromOpenAIResponses(msg.output)),
         });
         continue;
@@ -1029,7 +1139,23 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   if (typeof body.prompt_cache_key === 'string' && body.prompt_cache_key.length > 0) {
     request.promptCacheKey = body.prompt_cache_key;
   }
+  readOpenAIShared(request, body);
+  if (isPlainObject(body.text) && typeof body.text.verbosity === 'string') request.verbosity = body.text.verbosity;
+  if (Array.isArray(body.include) && body.include.includes(RESPONSES_LOGPROBS_INCLUDE)) request.logprobs = true;
+  if (typeof body.top_logprobs === 'number') request.topLogprobs = body.top_logprobs;
   return request;
+}
+
+/** The id of the latest call to the tool `name` (in `namespace`) that no output answers yet, or ''. */
+function callIdByName(input: CanonicalInputItem[], name: unknown, namespace: unknown, flatName: FlatToolNamer): string {
+  if (typeof name !== 'string' || name.length === 0) return '';
+  const flat = typeof namespace === 'string' && namespace.length > 0 ? flatName(namespace, name) : name;
+  const answered = new Set(input.flatMap((item) => (item.type === 'function_call_output' ? [item.callId] : [])));
+  for (let i = input.length - 1; i >= 0; i--) {
+    const item = input[i]!;
+    if (item.type === 'function_call' && item.name === flat && !answered.has(item.id)) return item.id;
+  }
+  return '';
 }
 
 export function normalizeOpenAIChatResponseBody(
@@ -1684,7 +1810,7 @@ function renderCanonicalContentToAnthropic(content: CanonicalContentPart[]): Arr
         ? { type: 'base64', media_type: PDF_MEDIA_TYPE, data: part.data }
         : part.url !== undefined ? { type: 'url', url: part.url } : undefined;
       // A Messages title holds 1 to 500 characters, so a longer filename is left out.
-      const title = part.filename !== undefined && part.filename.length <= MAX_ANTHROPIC_DOCUMENT_TITLE ? part.filename : undefined;
+      const title = part.filename !== undefined && charLength(part.filename) <= MAX_ANTHROPIC_DOCUMENT_TITLE ? part.filename : undefined;
       if (source) rendered.push({ type: 'document', source, ...(title ? { title } : {}) });
       continue;
     }
@@ -1710,6 +1836,8 @@ function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] 
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
+    // A refusal in the history stays in the conversation as what the assistant said.
+    if (block.type === 'refusal' && typeof block.refusal === 'string') return block.refusal.length > 0 ? [{ type: 'text', text: block.refusal }] : [];
     if (block.type === 'image_url' && block.image_url && typeof block.image_url === 'object') {
       const { url, detail } = block.image_url as Record<string, unknown>;
       return typeof url === 'string' ? [canonicalImageFromUrl(url, detail)] : [];
@@ -1733,6 +1861,8 @@ function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPa
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
+    // A refusal in the history stays in the conversation as what the assistant said.
+    if (block.type === 'refusal' && typeof block.refusal === 'string') return block.refusal.length > 0 ? [{ type: 'text', text: block.refusal }] : [];
     if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
     if (block.type === 'input_file') {
       // Only a PDF, inline or by URL: a file of another type has no counterpart in every target, and one by id
@@ -1799,11 +1929,26 @@ function canonicalPartsFromAnthropicDocument(block: Record<string, unknown>): Ca
   return [];
 }
 
-/** Text, image and document blocks as parts; any other block by its text. */
+/** What a tool's result says when the tool reported an error (a Messages `is_error`). */
+const TOOL_ERROR_PREFIX = 'The tool reported an error:';
+
+function asToolError(output: CanonicalToolOutput): CanonicalToolOutput {
+  return typeof output === 'string' ? `${TOOL_ERROR_PREFIX} ${output}` : [{ type: 'text', text: TOOL_ERROR_PREFIX }, ...output];
+}
+
+/** Text, image and document blocks as parts; a search result as its title, source and text; any other block by its text. */
 function canonicalPartsFromAnthropicBlocks(blocks: unknown[]): CanonicalContentPart[] {
   return blocks.flatMap((blockRaw): CanonicalContentPart[] => {
     if (!blockRaw || typeof blockRaw !== 'object') return [];
     const block = blockRaw as Record<string, unknown>;
+    if (block.type === 'search_result') {
+      const text = [
+        typeof block.title === 'string' ? block.title : '',
+        typeof block.source === 'string' ? `Source: ${block.source}` : '',
+        toStringContent(block.content),
+      ].filter((line) => line.length > 0).join('\n');
+      return text.length > 0 ? [{ type: 'text', text }] : [];
+    }
     if (block.type === 'image') {
       const image = canonicalImageFromAnthropicSource(block.source);
       return image ? [image] : [];
@@ -1815,7 +1960,8 @@ function canonicalPartsFromAnthropicBlocks(blocks: unknown[]): CanonicalContentP
 }
 
 function canonicalImageFromUrl(url: string, detail?: unknown): CanonicalContentPart {
-  const data = url.match(/^data:([^;,]+);base64,(.*)$/);
+  // A data URL may carry parameters before `;base64` (`data:image/png;name=a.png;base64,...`).
+  const data = url.match(/^data:([^;,]+)(?:;[^;,]*)*?;base64,(.*)$/s);
   const image: CanonicalContentPart = data ? { type: 'image', mediaType: data[1], data: data[2] } : { type: 'image', url };
   return typeof detail === 'string' && IMAGE_DETAILS.has(detail) ? { ...image, detail } : image;
 }
@@ -1954,8 +2100,15 @@ function appendAnthropicContentBlocks(
       flushMessage();
       const callId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
       if (callId.length > 0) {
-        input.push({ type: 'function_call_output', callId, output: anthropicToolOutput(block.content) });
+        const output = anthropicToolOutput(block.content);
+        // The other APIs have no error flag on a tool's result: the result says it in its text.
+        input.push({ type: 'function_call_output', callId, output: block.is_error === true ? asToolError(output) : output });
       }
+      continue;
+    }
+
+    if (role === 'user' && block.type === 'search_result') {
+      contentParts.push(...canonicalPartsFromAnthropicBlocks([block]));
       continue;
     }
 
@@ -2002,6 +2155,7 @@ function normalizeAnthropicTools(toolsRaw: unknown): CanonicalFunctionTool[] | u
       parameters: toolParameters(tool.input_schema),
     };
     if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
+    if (typeof tool.strict === 'boolean') entry.strict = tool.strict;
     out.push(entry);
   }
   return out.length > 0 ? out : undefined;
@@ -2017,6 +2171,7 @@ function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefin
     if (typeof fn.name !== 'string' || fn.name.length === 0) continue;
     const entry: CanonicalFunctionTool = { name: fn.name, parameters: toolParameters(fn.parameters) };
     if (typeof fn.description === 'string' && fn.description.length > 0) entry.description = fn.description;
+    if (typeof fn.strict === 'boolean') entry.strict = fn.strict;
     out.push(entry);
   }
   return out.length > 0 ? out : undefined;
@@ -2043,6 +2198,7 @@ function normalizeResponsesTools(tools: unknown[], reserved: ReadonlySet<string>
     if (tool.type !== 'function' || typeof tool.name !== 'string' || tool.name.length === 0) return null;
     const entry: CanonicalFunctionTool = { name: tool.name, parameters: toolParameters(tool.parameters) };
     if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
+    if (typeof tool.strict === 'boolean') entry.strict = tool.strict;
     return entry;
   };
   const objects = tools.filter((raw): raw is Record<string, unknown> => Boolean(raw) && typeof raw === 'object' && !Array.isArray(raw));
@@ -2217,7 +2373,9 @@ function renderCanonicalToolsToAnthropic(
   return tools.map((tool) => ({
     name: tool.name,
     ...(tool.description ? { description: tool.description } : {}),
-    input_schema: tool.parameters,
+    // A Messages input schema is an object schema; an OpenAI function may leave its `type` out (`parameters: {}`).
+    input_schema: tool.parameters.type === undefined ? { type: 'object', ...tool.parameters } : tool.parameters,
+    ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
   }));
 }
 
@@ -2229,6 +2387,7 @@ function renderCanonicalToolsToOpenAIChat(tools: CanonicalFunctionTool[] | undef
       name: tool.name,
       ...(tool.description ? { description: tool.description } : {}),
       parameters: tool.parameters,
+      ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
     },
   }));
 }
@@ -2240,6 +2399,7 @@ function renderCanonicalToolsToOpenAIResponses(tools: CanonicalFunctionTool[] | 
     name: tool.name,
     ...(tool.description ? { description: tool.description } : {}),
     parameters: tool.parameters,
+    ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
   }));
 }
 
@@ -2270,6 +2430,15 @@ function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | und
     const fn = choice.function as Record<string, unknown>;
     if (typeof fn.name === 'string') return { type: 'function', name: fn.name };
   }
+  if (choice.type === 'allowed_tools' && isPlainObject(choice.allowed_tools)) {
+    const { mode, tools } = choice.allowed_tools;
+    const names = (Array.isArray(tools) ? tools : []).flatMap((tool) => {
+      if (!isPlainObject(tool)) return [];
+      const named = isPlainObject(tool.function) ? tool.function : isPlainObject(tool.custom) ? tool.custom : tool;
+      return typeof named.name === 'string' ? [named.name] : [];
+    });
+    return { type: 'allowed_tools', mode: mode === 'required' ? 'required' : 'auto', names };
+  }
   return undefined;
 }
 
@@ -2298,6 +2467,19 @@ function normalizeResponsesToolChoice(
     const tool = customs.find((candidate) => candidate.origin?.namespace === undefined) ?? customs[0];
     return { type: 'function', name: tool ? tool.name : flatName(undefined, choice.name, true) };
   }
+  if (choice.type === 'allowed_tools') {
+    // Each allowed tool by the flat name it has here; a hosted tool has none and is left out.
+    const names = (Array.isArray(choice.tools) ? choice.tools : []).flatMap((tool) => {
+      if (!isPlainObject(tool) || typeof tool.name !== 'string') return [];
+      if (tool.type === 'function') return [typeof tool.namespace === 'string' && tool.namespace.length > 0 ? flatName(tool.namespace, tool.name) : tool.name];
+      if (tool.type === 'custom') {
+        const custom = (tools ?? []).find((candidate) => candidate.origin?.custom === true && candidate.origin.name === tool.name);
+        return [custom ? custom.name : flatName(undefined, tool.name, true)];
+      }
+      return [];
+    });
+    return { type: 'allowed_tools', mode: choice.mode === 'required' ? 'required' : 'auto', names };
+  }
   return undefined;
 }
 
@@ -2306,6 +2488,8 @@ function renderCanonicalToolChoiceToAnthropic(toolChoice: CanonicalToolChoice | 
   if (toolChoice === 'required') choice = { type: 'any' };
   else if (toolChoice === 'auto' || toolChoice === 'none') choice = { type: toolChoice };
   else if (toolChoice?.type === 'function') choice = { type: 'tool', name: toolChoice.name };
+  // Messages has no allowed tools: the seller is offered only those (see the renderer), and must call one or may.
+  else if (toolChoice?.type === 'allowed_tools') choice = { type: toolChoice.mode === 'required' ? 'any' : 'auto' };
   // `parallel_tool_calls: false` is Messages' `disable_parallel_tool_use`, which every tool_choice but `none` takes.
   if (parallelToolCalls !== false) return choice;
   if (choice?.type === 'none') return choice;
@@ -2317,6 +2501,9 @@ function renderCanonicalToolChoiceToOpenAIChat(toolChoice: CanonicalToolChoice |
   if (toolChoice?.type === 'function') {
     return { type: 'function', function: { name: toolChoice.name } };
   }
+  if (toolChoice?.type === 'allowed_tools') {
+    return { type: 'allowed_tools', allowed_tools: { mode: toolChoice.mode, tools: toolChoice.names.map((name) => ({ type: 'function', function: { name } })) } };
+  }
   return undefined;
 }
 
@@ -2324,6 +2511,9 @@ function renderCanonicalToolChoiceToOpenAIResponses(toolChoice: CanonicalToolCho
   if (typeof toolChoice === 'string') return toolChoice;
   if (toolChoice?.type === 'function') {
     return { type: 'function', name: toolChoice.name };
+  }
+  if (toolChoice?.type === 'allowed_tools') {
+    return { type: 'allowed_tools', mode: toolChoice.mode, tools: toolChoice.names.map((name) => ({ type: 'function', name })) };
   }
   return undefined;
 }
