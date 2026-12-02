@@ -491,12 +491,27 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   let messageCount = 0;
   let currentMessage: ResponsesMessage | undefined;
 
+  // The calls whose id the seller gave (a call_id), by canonical index.
+  const namedCalls = new Set<number>();
+
+  /** One past the highest canonical index in use: a call started without an output index of its own takes it too. */
+  const nextToolIndex = (): number => Math.max(-1, ...toolCalls.keys(), ...toolOutputIndexes.values()) + 1;
+
   const toolIndexForOutput = (outputIndex: number): number => {
     const existing = toolOutputIndexes.get(outputIndex);
     if (existing !== undefined) return existing;
-    const next = toolOutputIndexes.size;
+    const next = nextToolIndex();
     toolOutputIndexes.set(outputIndex, next);
     return next;
+  };
+
+  const startCall = (emitted: CanonicalStreamEvent[], index: number, item: Record<string, unknown>): void => {
+    const callId = item.call_id ?? item.id;
+    const id = responseToolCallId(callId, index);
+    const name = typeof item.name === 'string' ? item.name : 'tool';
+    if (typeof callId === 'string' && callId.length > 0) namedCalls.add(index);
+    toolCalls.set(index, { index, id, name, arguments: '' });
+    emitted.push({ type: 'tool_call_start', index, id, name });
   };
 
   const emitStart = (emitted: CanonicalStreamEvent[]): void => {
@@ -568,16 +583,24 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     // A call the stream already started is found by its call_id first: a final response that leaves out an
     // item the stream sent (a reasoning item) puts the call at another output index, and it is still one call.
     const callId = item.call_id ?? item.id;
-    const sameCall = typeof callId === 'string' && callId.length > 0
+    const named = typeof callId === 'string' && callId.length > 0;
+    const sameCall = named
       ? [...toolCalls.values()].find((call) => call.id === responseToolCallId(callId, call.index))
       : undefined;
-    let index = sameCall?.index ?? toolOutputIndexes.get(outputIndex);
-    if (index === undefined || !toolCalls.has(index)) {
-      index = toolIndexForOutput(outputIndex);
-      const id = responseToolCallId(item.call_id ?? item.id, index);
-      const name = typeof item.name === 'string' ? item.name : 'tool';
-      toolCalls.set(index, { index, id, name, arguments: '' });
-      emitted.push({ type: 'tool_call_start', index, id, name });
+    let index = sameCall?.index;
+    if (index === undefined) {
+      const atOutput = toolOutputIndexes.get(outputIndex);
+      // The call at this output index is another one when both have a call_id of their own: this one is new, and
+      // takes a fresh index without moving the other's.
+      if (atOutput !== undefined && toolCalls.has(atOutput) && named && namedCalls.has(atOutput)) {
+        index = nextToolIndex();
+        startCall(emitted, index, item);
+      } else if (atOutput !== undefined && toolCalls.has(atOutput)) {
+        index = atOutput;
+      } else {
+        index = toolIndexForOutput(outputIndex);
+        startCall(emitted, index, item);
+      }
     }
     reconcileArguments(emitted, index, item.arguments);
   };
@@ -684,11 +707,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           if (item.type === 'function_call') {
             emitStart(emitted);
             const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
-            const index = toolIndexForOutput(outputIndex);
-            const id = responseToolCallId(item.call_id ?? item.id, index);
-            const name = typeof item.name === 'string' ? item.name : 'tool';
-            toolCalls.set(index, { index, id, name, arguments: '' });
-            emitted.push({ type: 'tool_call_start', index, id, name });
+            startCall(emitted, toolIndexForOutput(outputIndex), item);
           }
           continue;
         }

@@ -288,6 +288,25 @@ describe('a Responses seller\'s content that arrives only in its closing events'
     expect(chatAnswer(events).toolCalls).toEqual([{ id: 'call_1', name: 'get_weather', arguments: '{"city":"Paris"}' }]);
   });
 
+  it('starts a call only the final response carries as its own call, though it takes a streamed call\'s output index', () => {
+    // The stream put a reasoning item first; the final response leaves it out, so call_2 sits where call_1 streamed.
+    const reasoning = { type: 'reasoning', id: 'rs_1', summary: [] };
+    const first = (args: string, status = 'completed'): Json => ({ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'first', arguments: args, status });
+    const second = { type: 'function_call', id: 'fc_2', call_id: 'call_2', name: 'second', arguments: '{"b":2}', status: 'completed' };
+    for (const firstArgs of ['{"a":1}', '']) {
+      const events = translate(RESPONSES, CHAT, [
+        created,
+        typed('response.output_item.added', { output_index: 0, item: reasoning }),
+        typed('response.output_item.done', { output_index: 0, item: reasoning }),
+        typed('response.output_item.added', { output_index: 1, item: first('', 'in_progress') }),
+        typed('response.output_item.done', { output_index: 1, item: first(firstArgs) }),
+        completed([first(firstArgs), second]),
+      ]);
+      expect(chatAnswer(events).toolCalls, `first call's arguments ${JSON.stringify(firstArgs)}`)
+        .toEqual([{ id: 'call_1', name: 'first', arguments: firstArgs }, { id: 'call_2', name: 'second', arguments: '{"b":2}' }]);
+    }
+  });
+
   describe('sends text once when the closing events name other indexes than the deltas', () => {
     const delta = (body: Json, text: string): string => typed('response.output_text.delta', { content_index: 0, ...body, delta: text });
     const reasoning = { type: 'reasoning', id: 'rs_1', summary: [] };
