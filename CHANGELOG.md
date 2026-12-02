@@ -12,7 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- CLI routing policy and buyer offer selection: a model id is split into `peer@service` with the buyer proxy's own pin parser, so only a valid peer id before `@` makes a pin, as request routing already does. A service id that itself contains `@`, such as a Runware AIR (`runware:100@1`), is now matched whole, ignoring case, by both the allow list and per-model route checks and the buyer's choice of a seller's offer, so an allow list or route for one AIR no longer also matches a different AIR, and a request for one AIR is no longer sent to a seller that only offers a different AIR with the same canonical key, such as `runware:10@11` and `runware:101@1` (#1911).
+- CLI routing policy, buyer offer selection and the buyer's model list: a model id is split into `peer@service` with the buyer proxy's own pin parser, so only a valid peer id before `@` makes a pin, as request routing already does. A service id that itself contains `@`, such as a Runware AIR (`runware:100@1`), is now matched whole, ignoring case, by the allow list and per-model route checks, by the buyer's choice of a seller's offer, and by `/v1/models` and `/v1/models/<id>`. An allow list or route for one AIR no longer also matches a different AIR, a request for one AIR is no longer sent to a seller that only offers a different AIR with the same canonical key (such as `runware:10@11` and `runware:101@1`), and two such AIRs on the network are both listed, each with its own record (#1911).
 
 ## 2026-12-02 — CLI 0.1.271, Desktop 0.2.104
 

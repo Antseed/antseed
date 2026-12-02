@@ -72,7 +72,6 @@ import {
   VIDEO_JOB_RETIRED_HEADER,
 } from '@antseed/node'
 import { encodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection, type ServedSelection } from './route-selection.js'
-import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
@@ -91,7 +90,6 @@ import {
   summarizeRequestShape,
   summarizeErrorResponse,
   requestWantsStreaming,
-  parsePeerPinnedService,
   rewritePeerPinnedServiceInBody,
   substituteRoutedModelAlias,
   overrideRoutedModelInBody,
@@ -100,10 +98,10 @@ import {
   SYSTEM_ROUTED_MODEL_HEADER,
   BUYER_IDENTITY_HEADER,
   MAX_VIDEO_COST_HEADER,
-  normalizePeerId,
   takeRoutingOptions,
   type RequestRoutingOptions,
 } from './request-utils.js'
+import { normalizePeerId, parsePeerPinnedService } from '../routing-policy/peer-pin.js'
 import { BuyerIdentityLoader } from '../buyer-identities/loader.js'
 import { createReferencePriceSource, type ReferencePriceSource } from './reference-prices.js'
 import {
@@ -194,6 +192,7 @@ import {
   normalizePeerId as normalizePolicyPeerId,
   policyAllowsModel,
   policyModelKey,
+  serviceModelKey,
   type RoutingPolicy,
 } from '../routing-policy/policy.js'
 import {
@@ -212,7 +211,8 @@ import {
 
 // Re-export for backward compatibility (used by tests and other consumers)
 export { selectCandidatePeersForRouting, type CandidatePeerRouteSelection } from './routing.js'
-export { parsePeerPinnedService, rewritePeerPinnedServiceInBody, substituteRoutedModelAlias, ROUTED_MODEL_ALIAS } from './request-utils.js'
+export { parsePeerPinnedService } from '../routing-policy/peer-pin.js'
+export { rewritePeerPinnedServiceInBody, substituteRoutedModelAlias, ROUTED_MODEL_ALIAS } from './request-utils.js'
 
 export { BUYER_SHUTDOWN_DRAIN_MS, BUYER_SHUTDOWN_DEADLINE_MS } from '../shutdown-timeouts.js'
 
@@ -4121,7 +4121,7 @@ export class BuyerProxy {
       for (const offer of offers) {
         const peer = peerById.get(offer.peerId)
         if (!peer) continue
-        const key = canonicalModelKey(offer.serviceId)
+        const key = serviceModelKey(offer.serviceId)
         const sellers = sellersByModel.get(key)
         if (!sellers) sellersByModel.set(key, new Set([peer]))
         else sellers.add(peer)
@@ -4132,7 +4132,7 @@ export class BuyerProxy {
     const openChannelsOnce = (): Set<string> | null => (openChannels === undefined ? (openChannels = this._openChannelPeers(undefined)) : openChannels)
     const routable = new Map<string, Set<string>>()
     const routableSellers = (serviceId: string, policy: RoutingPolicy): Set<string> => {
-      const key = canonicalModelKey(serviceId)
+      const key = serviceModelKey(serviceId)
       let sellers = routable.get(key)
       if (!sellers) {
         sellers = this._routableChatSellers([...(sellersByModel.get(key) ?? [])], serviceId, policy, openChannelsOnce)
@@ -4171,8 +4171,8 @@ export class BuyerProxy {
       } catch {
         modelId = modelIdRaw.trim()
       }
-      const modelKey = canonicalModelKey(modelId)
-      const model = models.find((entry) => canonicalModelKey(entry.id) === modelKey)
+      const modelKey = serviceModelKey(modelId)
+      const model = models.find((entry) => serviceModelKey(entry.id) === modelKey)
       if (!model) {
         res.writeHead(404, responseHeaders)
         res.end(JSON.stringify({

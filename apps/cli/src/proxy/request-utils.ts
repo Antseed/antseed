@@ -1,8 +1,6 @@
 import { isRouterOptions, shouldEmitDebugLine, type PeerInfo, type RouterOptions, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
 import { extractRequestBodyFields, nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter'
-import { normalizePeerId, parsePeerPinnedService } from '../routing-policy/peer-pin.js'
-
-export { normalizePeerId, parsePeerPinnedService }
+import { parsePeerPinnedService } from '../routing-policy/peer-pin.js'
 
 function isTruthyDebugValue(value: string | undefined): boolean {
   return ['1', 'true', 'yes', 'on'].includes((value ?? '').trim().toLowerCase())

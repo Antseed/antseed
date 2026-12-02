@@ -18,7 +18,8 @@ import {
   type ServiceApiProtocol,
   type TargetProtocolSelection,
 } from './service-api-adapter.js'
-import { log, normalizePeerId } from './request-utils.js'
+import { log } from './request-utils.js'
+import { normalizePeerId } from '../routing-policy/peer-pin.js'
 import { serviceModelKey } from '../routing-policy/policy.js'
 
 export type PeerProtocolRoutePlan = {
@@ -69,7 +70,7 @@ export function findMissingRequiredParameters(
     .find((key) => key.toLowerCase() === provider.toLowerCase())
   const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
   const serviceKey = services
-    ? Object.keys(services).find((key) => isRequestedServiceMatch(key, service))
+    ? Object.keys(services).find(matchRequestedService(service))
     : undefined
   const announced = serviceKey ? services?.[serviceKey]?.supportedParameters : undefined
   if (!announced) return [...requiredParameters]
@@ -114,9 +115,7 @@ function getPeerProviderProtocols(
   ).providerServiceApiProtocols?.[provider]?.services
   if (fromMetadata) {
     if (normalizedRequestedService) {
-      const directMatchKey = Object.keys(fromMetadata).find(
-        (key) => isRequestedServiceMatch(key, normalizedRequestedService),
-      )
+      const directMatchKey = Object.keys(fromMetadata).find(matchRequestedService(normalizedRequestedService))
       if (directMatchKey && fromMetadata[directMatchKey]?.length) {
         log(
           `Service match: peer ${peer.peerId.slice(0, 8)} provider=${provider} service="${normalizedRequestedService}" `
@@ -154,14 +153,20 @@ function getPeerProviderProtocols(
 // substitute them for an unrestricted request unless they were asked for by name.
 const CODING_ONLY_SERVICE_ID = /(?:[-:._\s]+coding[-:._\s]+only|codingonly)$/i
 
-function isRequestedServiceMatch(advertisedService: string, requestedService: string): boolean {
-  // The policy's key, so an AIR that passed the allow list is not swapped for another AIR
-  // whose canonical key happens to be the same (`runware:10@11`, `runware:101@1`).
-  if (serviceModelKey(advertisedService) !== serviceModelKey(requestedService)) return false
-  if (CODING_ONLY_SERVICE_ID.test(requestedService)) {
-    return advertisedService.trim().toLowerCase() === requestedService.trim().toLowerCase()
+/**
+ * Whether an advertised service is the requested one, built once per scan. It
+ * compares with the policy's `serviceModelKey`, so an AIR that passed the allow
+ * list is not swapped for another AIR whose canonical key happens to be the
+ * same (`runware:10@11`, `runware:101@1`).
+ */
+function matchRequestedService(requestedService: string): (advertisedService: string) => boolean {
+  const key = serviceModelKey(requestedService)
+  const exact = CODING_ONLY_SERVICE_ID.test(requestedService) ? requestedService.trim().toLowerCase() : null
+  return (advertisedService) => {
+    if (serviceModelKey(advertisedService) !== key) return false
+    if (exact !== null) return advertisedService.trim().toLowerCase() === exact
+    return !CODING_ONLY_SERVICE_ID.test(advertisedService)
   }
-  return !CODING_ONLY_SERVICE_ID.test(advertisedService)
 }
 
 export function findAdvertisedServiceOffer(
@@ -174,13 +179,14 @@ export function findAdvertisedServiceOffer(
   const requestedKey = canonicalModelKey(requestedService)
   if (!requestedKey) return null
   const wantedProvider = provider.toLowerCase()
+  const isRequested = matchRequestedService(requestedService)
   // Only the matching services are built: a seller announces hundreds, and
   // route planning asks for one of them per seller, per model.
   const offers = buildNetworkServiceOffers([peer], {
     includeFailing,
     modelKey: requestedKey,
     only: (offerProvider, serviceId) => offerProvider.toLowerCase() === wantedProvider
-      && isRequestedServiceMatch(serviceId, requestedService),
+      && isRequested(serviceId),
   })
   if (CODING_ONLY_SERVICE_ID.test(requestedService)) {
     return offers[0] ?? null
@@ -196,9 +202,10 @@ export function findAdvertisedServiceOffer(
 export function findAdvertisedServiceProtocols(peers: PeerInfo[], requestedService: string, includeFailing = false): string[] {
   const requestedKey = canonicalModelKey(requestedService)
   if (!requestedKey) return []
+  const isRequested = matchRequestedService(requestedService)
   const protocols = new Set<string>()
   for (const offer of buildNetworkServiceOffers(peers, { includeFailing })) {
-    if (!isRequestedServiceMatch(offer.serviceId, requestedService)) continue
+    if (!isRequested(offer.serviceId)) continue
     for (const protocol of offer.protocols) protocols.add(protocol)
     if (offer.protocol) protocols.add(offer.protocol)
   }
@@ -256,9 +263,10 @@ export function findFailingServiceOffers(
   explicitProvider: string | null = null,
 ): NetworkServiceOffer[] {
   if (!canonicalModelKey(requestedService)) return []
+  const isRequested = matchRequestedService(requestedService)
   return buildNetworkServiceOffers(peers, { includeFailing: true }).filter((offer) => (
     offer.health?.status === 'failing'
-    && isRequestedServiceMatch(offer.serviceId, requestedService)
+    && isRequested(offer.serviceId)
     && (!explicitProvider || offer.provider.toLowerCase() === explicitProvider)
   ))
 }

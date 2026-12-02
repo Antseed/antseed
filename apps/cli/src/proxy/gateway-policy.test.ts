@@ -1420,3 +1420,29 @@ test('an allowed AIR is never dispatched as a different AIR with the same canoni
   assert.equal((await chat(exact, policy, 'runware:10@11')).status, 200)
   assert.equal(exact.dispatched[0]?.peerId, 'd'.repeat(40))
 })
+
+test('two AIRs with the same canonical key are listed, looked up and routed separately (#1911)', async (t) => {
+  const selling = (seed: string, service: string): PeerInfo => ({
+    ...makePeer(seed, { input: 1, output: 1, trust: 70 }),
+    providerServiceApiProtocols: { openai: { services: { [service]: ['openai-chat-completions'] } } },
+  })
+  const first = selling('e', 'runware:10@11')
+  const second = selling('f', 'runware:101@1')
+  const h = await startHarness(t, [first, second])
+
+  const listed = await fetch(`${h.url}/v1/models`)
+  assert.equal(listed.status, 200)
+  const body = await listed.json() as { data: Array<{ id: string; peers: Array<{ peerId: string }> }> }
+  assert.deepEqual(
+    body.data.map((model) => [model.id, model.peers.map((peer) => peer.peerId)]).sort(),
+    [['runware:101@1', [second.peerId]], ['runware:10@11', [first.peerId]]],
+  )
+
+  for (const [service, peer] of [['runware:10@11', first], ['runware:101@1', second]] as const) {
+    const detail = await fetch(`${h.url}/v1/models/${encodeURIComponent(service)}`)
+    assert.equal(detail.status, 200)
+    assert.equal(((await detail.json()) as { id: string }).id, service)
+    assert.equal((await chat(h, {}, service)).status, 200)
+    assert.equal(h.dispatched.at(-1)?.peerId, peer.peerId, `${service} is sent to its own seller`)
+  }
+})

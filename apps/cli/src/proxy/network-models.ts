@@ -20,13 +20,14 @@ import {
   type ModelRoutingPreferences,
   type PeerInfo,
 } from '@antseed/node'
-import { canonicalModelKey, preferredModelDisplayName } from '@antseed/node/model-identity'
+import { preferredModelDisplayName } from '@antseed/node/model-identity'
 import { freeTierProgramForService, isPricedService, type FreeTierProgram } from '@antseed/node/free-tier-program'
 import type { RoutingProtocol, ServiceHealth, ServicePerformance } from '@antseed/node'
 import type { RouterOptionSpec } from '@antseed/router-core'
 import type { RetailPrice, RetailPriceMap } from '@antseed/node/retail-prices'
 import { TEE_VERIFIER_ID, type TeeScope } from '@antseed/node/tee-status'
 import { videoOfferPrice } from './video-price.js'
+import { serviceModelKey } from '../routing-policy/policy.js'
 
 export { effectiveModelReputationScore } from '@antseed/node'
 
@@ -308,7 +309,7 @@ export function buildNetworkModels(
   const allOffers = offerFilter ? discoveredOffers.filter(offerFilter) : discoveredOffers
   const offersByPeerModel = new Map<string, NetworkServiceOffer[]>()
   for (const offer of allOffers) {
-    const key = canonicalModelKey(offer.serviceId)
+    const key = serviceModelKey(offer.serviceId)
     if (!key) continue
     const peerModelKey = `${offer.peerId}\u0000${key}`
     const duplicateOffers = offersByPeerModel.get(peerModelKey) ?? []
@@ -320,7 +321,7 @@ export function buildNetworkModels(
   for (const duplicateOffers of offersByPeerModel.values()) {
     const offer = duplicateOffers.find((candidate) => selectedOffers.has(candidate))
     if (!offer) continue
-    const key = canonicalModelKey(offer.serviceId)
+    const key = serviceModelKey(offer.serviceId)
     if (!key) continue
     let entry = byModelKey.get(key)
     if (!entry) {

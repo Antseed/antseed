@@ -13,6 +13,7 @@ import {
 import { parseBootstrapList, toBootstrapConfig } from '@antseed/node/discovery';
 import { parsePersistedPeers } from '../../../proxy/buyer-proxy.js';
 import { buildPaymentsConfig } from './chain-config-helper.js';
+import { normalizePeerId } from '../../../routing-policy/peer-pin.js';
 import { resolveEffectiveBuyerConfig } from '../../../config/effective.js';
 import {
   collectServiceTags,
@@ -62,12 +63,6 @@ async function loadPeersFromBuyerDaemon(dataDir: string): Promise<PeerInfo[] | n
   } catch {
     return null;
   }
-}
-
-function normalizePeerId(raw: string): string | null {
-  const cleaned = raw.trim().replace(/^0x/i, '').toLowerCase();
-  if (!/^[0-9a-f]{40}$/.test(cleaned)) return null;
-  return cleaned;
 }
 
 function sellerAddressForPeer(peer: PeerInfo): string {
