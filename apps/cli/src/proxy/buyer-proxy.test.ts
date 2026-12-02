@@ -7646,6 +7646,38 @@ test('an empty answer is retried on one more seller, and counts against the empt
   assert.equal(sellerHealthOf(proxy, pricier, clock.now()).successes, 1)
 })
 
+test('a translated request whose seller connection fails gets the error in the client\'s API shape, buffered or streamed', async () => {
+  const cases = [
+    { client: 'messages', seller: 'openai-chat-completions', path: '/v1/messages', body: { model: 'gpt-5', max_tokens: 64, messages: [{ role: 'user', content: 'Hello' }] } },
+    { client: 'chat', seller: 'anthropic-messages', path: '/v1/chat/completions', body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hello' }] } },
+  ] as const
+  for (const { client, seller, path, body } of cases) {
+    for (const stream of [false, true]) {
+      const label = `${client} client, ${seller} seller, stream ${stream}`
+      const { cheap } = makeModelSellers()
+      cheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': [seller] } } }
+      const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter())
+      const fail = async () => { throw new Error('connection reset by peer') }
+      ;(proxy as any)._node.sendRequest = fail
+      ;(proxy as any)._node.sendRequestStream = fail
+      const res = await invokeProxy(proxy, makeProxyRequest({ path, body: { ...body, stream } }))
+      assert.equal(res.statusCode, 502, label)
+      const error = JSON.parse(res.body)
+      if (client === 'messages') {
+        // The Messages error shape: { type: 'error', error: { type, message }, request_id }.
+        assert.equal(error.type, 'error', label)
+        assert.equal(typeof error.request_id, 'string', label)
+        assert.equal(typeof error.error.type, 'string', label)
+        assert.match(error.error.message, /connection reset by peer/, label)
+      } else {
+        assert.equal('type' in error, false, label)
+        assert.equal(typeof error.error.message, 'string', label)
+        assert.match(error.error.message, /connection reset by peer/, label)
+      }
+    }
+  }
+})
+
 test('a Messages compaction answer is an answer: it is not sent to a second seller, and does not count against the first', async () => {
   // On-demand compaction "returns the block alone with stop_reason compaction"; streamed, the block arrives whole.
   const block = { type: 'compaction', content: 'Summary of the conversation.', signature: 'sig' }

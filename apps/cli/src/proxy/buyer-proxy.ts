@@ -6505,12 +6505,14 @@ export class BuyerProxy {
         }
       }
 
-      const peerResponse = adaptPeerResponse({
+      // The buyer writes this failure itself, and it goes back as a dispatch failure that is never translated: it
+      // is written in the client's API shape, whatever API a translated request's seller speaks.
+      const peerResponse = adaptPeerFaultErrorResponse({
         requestId: requestForPeer.requestId,
         statusCode: 502,
         headers: { 'content-type': 'text/plain' },
         body: Buffer.from(message),
-      })
+      }, requestProtocol, { pinned, peerId: selectedPeer.peerId, requestId: requestForPeer.requestId })
       return {
         done: false,
         statusCode: peerResponse.statusCode,

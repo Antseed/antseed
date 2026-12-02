@@ -142,4 +142,13 @@ describe('the Messages error shape of a wrapped seller error', () => {
     const body = wrapped(500, { type: 'error', error: { type: 'api_error', message: 'upstream broke' }, request_id: 'req_seller' });
     expect(body.request_id).toBe('req_seller');
   });
+
+  it('names the request the buyer gives for a failure no seller body carries, and never over the seller\'s own', () => {
+    const plain = { requestId: 'r1', statusCode: 502, headers: { 'content-type': 'text/plain' }, body: new TextEncoder().encode('connection reset by peer') };
+    const body = JSON.parse(new TextDecoder().decode(adaptPeerFaultErrorResponse(plain, 'anthropic-messages', { requestId: 'req_buyer' }).body));
+    expect(body).toMatchObject({ type: 'error', request_id: 'req_buyer' });
+    expect(body.error.message).toMatch(/connection reset by peer/);
+    const seller = adaptPeerFaultErrorResponse(answer(500, { type: 'error', error: { type: 'api_error', message: 'x' }, request_id: 'req_seller' }), 'anthropic-messages', { requestId: 'req_buyer' });
+    expect(JSON.parse(new TextDecoder().decode(seller.body)).request_id).toBe('req_seller');
+  });
 });

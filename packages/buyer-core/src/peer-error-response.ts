@@ -35,6 +35,11 @@ export interface AdaptPeerFaultErrorOptions {
   pinned?: boolean;
   /** The seller that answered; named in a free-tier limit so clients can link to its pool. */
   peerId?: string;
+  /**
+   * The request's id, as a Messages error's `request_id` when the body names none of the seller's: for a failure
+   * the buyer writes itself (the seller could not be reached), which no seller body carries.
+   */
+  requestId?: string;
 }
 
 /** Error id of a seller's free-tier 429. */
@@ -355,7 +360,7 @@ export function adaptPeerFaultErrorResponse(
     peer_status: response.statusCode,
   };
   const body = requestProtocol === 'anthropic-messages'
-    ? { type: 'error', error, request_id: sellerRequestId(details.body) }
+    ? { type: 'error', error, request_id: sellerRequestId(details.body) ?? options?.requestId ?? null }
     : { error };
 
   return {
