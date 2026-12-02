@@ -382,6 +382,11 @@ function untranslatableFeature(
   if (from === 'anthropic-messages' && fields.container !== undefined && fields.container !== null) {
     return refuse('container', 'The request uses a code execution container its provider keeps.');
   }
+  // On-demand compaction: "Claude returns a summary in place of a reply" (a `compaction` block), which no other
+  // API can give; translated, the request would get a reply instead.
+  if (from === 'anthropic-messages' && fields.compaction !== undefined && fields.compaction !== null) {
+    return refuse('compaction', 'The request asks for a compaction summary in place of a reply, which only the Anthropic Messages API gives.');
+  }
   const cacheOptions = isRecord(fields.prompt_cache_options) ? fields.prompt_cache_options : undefined;
   if (typeof cacheOptions?.comparison_response_id === 'string' && cacheOptions.comparison_response_id.length > 0) {
     return refuse('prompt_cache_options.comparison_response_id', 'The request compares its cache with a response its provider stores.');
@@ -398,6 +403,11 @@ function untranslatableFeature(
       return refuse('modalities', 'The request asks for an audio answer, which only Chat Completions gives.');
     }
     if (fields.audio !== undefined && fields.audio !== null) return refuse('audio', 'The request asks for an audio answer, which only Chat Completions gives.');
+    // "Chat Completions search models always search before responding" (the web search guide): translated, the
+    // answer would come from the model's memory, with no search.
+    if (fields.web_search_options !== undefined && fields.web_search_options !== null) {
+      return refuse('web_search_options', 'The request asks for a web search before the answer, which only a Chat Completions search model runs.');
+    }
     const messages = Array.isArray(fields.messages) ? fields.messages.filter(isRecord) : [];
     if (messages.some((message) => message.role === 'assistant' && message.audio !== undefined && message.audio !== null)) {
       return refuse('messages', 'The history holds an audio answer, which no other API can carry.');

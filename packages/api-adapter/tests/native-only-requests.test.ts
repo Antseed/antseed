@@ -568,3 +568,19 @@ describe('a Responses prewarm sent with stream false', () => {
     }
   });
 });
+
+describe('a request whose answer only a seller of its own API gives', () => {
+  it('refuses a Chat Completions web_search_options, a search Chat search models always run before answering', () => {
+    const body = { ...CHAT, web_search_options: { search_context_size: 'high' } };
+    for (const to of OTHERS['openai-chat-completions']!) expectRefused('openai-chat-completions', to, body, 'web_search_options');
+    // A Chat seller takes it as it is.
+    expect(untranslatableRequest('openai-chat-completions', 'openai-chat-completions', request('/v1/chat/completions', body))).toBeNull();
+    for (const to of OTHERS['openai-chat-completions']!) expectTranslated('openai-chat-completions', to, { ...CHAT, web_search_options: null });
+  });
+
+  it('refuses a Messages compaction request, which asks for a summary in place of a reply', () => {
+    const body = { ...MESSAGES, compaction: { type: 'summarize' } };
+    for (const to of OTHERS['anthropic-messages']!) expectRefused('anthropic-messages', to, body, 'compaction');
+    for (const to of OTHERS['anthropic-messages']!) expectTranslated('anthropic-messages', to, { ...MESSAGES, compaction: null });
+  });
+});
