@@ -36,10 +36,30 @@ export interface StatementRouteSeams {
   peers?: () => Promise<Map<string, { name: string | null; verificationLinks: StatementSupplier['verificationLinks'] }>>
   /** The peer each of the buyer identity's payment channels paid, by channel id. */
   channelPeers?: (identity: string) => Promise<Map<string, string>>
+  /** How long a statement waits for the explorer's settlements before it answers without them. */
+  settlementsWaitMs?: number
 }
 
 const SETTLEMENTS_TTL_MS = 5 * 60 * 1000
+/** A read older than its TTL is shown in a draft while a new one loads (never issued): it may be this old. */
+const SETTLEMENTS_STALE_MS = 60 * 60 * 1000
+/**
+ * A wallet with many settlements takes the explorer a page a second to list: the statement answers without
+ * them after this long (marked pending), and the read goes on, so a later view finds them.
+ */
+const SETTLEMENTS_WAIT_FOR_MS = 2_000
 const PEERS_TTL_MS = 5 * 60 * 1000
+
+/** `read`'s answer if it comes within `ms`, else `fallback`; the read goes on either way. */
+async function within<T, F>(read: Promise<T>, ms: number, fallback: F): Promise<T | F> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const waited = new Promise<F>((resolve) => { timer = setTimeout(() => resolve(fallback), ms) })
+  try {
+    return await Promise.race([read, waited])
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 function profileView(profile: BillingProfileRecord): BillingProfile {
   return {
@@ -146,10 +166,12 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
     const explorerUrl = chain.explorerApiUrl?.trim() || null
     const identity = ws.buyerIdentity || DEFAULT_BUYER_IDENTITY
     const wallet = await seams.walletAddress(identity).catch(() => null)
-    const [settlementsRead, channelsRead, peerMap] = await Promise.all([
+    const [settlementsAnswer, channelsRead, peerMap] = await Promise.all([
       explorerUrl && wallet
-        ? cache.read(`settlements:${wallet.toLowerCase()}:${period}`, { ttlMs: SETTLEMENTS_TTL_MS }, () => settlementsOf(explorerUrl, wallet, bounds.from, bounds.to))
-          .catch((err: unknown) => { deps.log(`console: settlements not read from ${explorerUrl}: ${errorMessage(err)}`); return null })
+        ? within(cache.read(`settlements:${wallet.toLowerCase()}:${period}`, { ttlMs: SETTLEMENTS_TTL_MS, staleWhileRevalidateMs: SETTLEMENTS_STALE_MS },
+          () => settlementsOf(explorerUrl, wallet, bounds.from, bounds.to))
+          .catch((err: unknown) => { deps.log(`console: settlements not read from ${explorerUrl}: ${errorMessage(err)}`); return null }),
+        seams.settlementsWaitMs ?? SETTLEMENTS_WAIT_FOR_MS, 'pending' as const)
         : Promise.resolve(null),
       // Settlements name the address paid; the buyer's channels name the peer, which differs for a delegated seller.
       explorerUrl && wallet
@@ -159,6 +181,10 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
       cache.read('peers', { ttlMs: PEERS_TTL_MS }, peers).then((read) => read.value).catch(() => new Map()),
       synced,
     ])
+    const settlementsRead = settlementsAnswer === 'pending' ? null : settlementsAnswer
+    // Still loading: no answer yet, or an older list shown while a new one loads (a failed load is `stale` instead).
+    const settlementsPending = settlementsAnswer === 'pending'
+      || (settlementsRead !== null && !settlementsRead.stale && now - settlementsRead.fetchedAt >= SETTLEMENTS_TTL_MS)
     // The explorer answers from its index: its rows are this chain's only when it indexes this chain alone (the
     // settlements carry no chain), and settlements after its checkpoint are not listed yet.
     const indexed = settlementsRead?.value.indexed ?? []
@@ -172,8 +198,8 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
     const buyer = deps.store.getBillingProfile(ws.id)
     // Final once the month is over (plus a day for late spend reports and settlements), the buyer is named, and
     // every outside read answered now (a value cached before a failed refresh is not enough) and covers the month,
-    // except the explorer's after a week: then it is issued without settlements.
-    const final = now >= bounds.to + STATEMENT_GRACE_MS && buyer !== null && channelsKnown
+    // except the explorer's after a week: then it is issued without settlements, unless they are still loading.
+    const final = now >= bounds.to + STATEMENT_GRACE_MS && buyer !== null && channelsKnown && !settlementsPending
       && (explorerComplete || now >= bounds.to + SETTLEMENTS_WAIT_MS)
     // A list that may be incomplete or another chain's is never shown as the payments, in a draft or a final statement.
     const settlements = settlementsComplete ? settlementsRead?.value.settlements ?? null : null
@@ -188,12 +214,12 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
       channelPeers: channelsRead?.value ?? new Map(),
       settlementsSource: settlements ? explorerUrl : null,
       // Any spend by another workspace up to the month's end: a settlement can pay for purchases of earlier months.
-      sharedWallet: deps.store.workspacesSpendingFrom(ws.buyerIdentity || DEFAULT_BUYER_IDENTITY, 0, bounds.to)
+      sharedWallet: deps.store.workspacesSpendingFrom(ws.buyerIdentity || DEFAULT_BUYER_IDENTITY, bounds.to)
         .filter((id) => id !== ws.id).length,
       status: final ? 'final' : 'open',
       now,
     })
-    if (!final) return statement
+    if (!final) return settlementsPending ? { ...statement, settlementsPending: true } : statement
     // Another request may have issued it meanwhile; the one kept first wins.
     const saved = deps.store.saveStatement(ws.id, period, now, JSON.stringify(statement))
     if (saved.issuedAt === now) audit(deps, request, 'statement.issue', { kind: 'workspace', id: ws.id, label: ws.name }, { period, reference: statement.reference })

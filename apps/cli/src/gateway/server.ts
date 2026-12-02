@@ -310,7 +310,7 @@ export class GatewayServer {
     })
     this._port = (this._server.address() as AddressInfo).port
     this._maintain()
-    this._backfillUsageRollup()
+    this._backfillRollups()
     void this.pruneRequestLog()
     this._retentionTimer = setInterval(() => {
       this._maintain()
@@ -330,23 +330,33 @@ export class GatewayServer {
   }
 
   /**
-   * Rolls up usage recorded before the hourly rollup existed, in the
-   * background, one chunk per event-loop turn; usage reads use the request log
-   * and the ledger until it is done. Stops with the gateway (the next start
-   * resumes it), then applies the retention it held back.
+   * Rolls up usage and spend recorded before the hourly usage and monthly
+   * statement rollups existed, in the background, one chunk per event-loop
+   * turn; usage pages and statements read the request log and the ledger until
+   * each is done. Stops with the gateway (the next start resumes it), then
+   * applies the retention the usage rollup held back.
    */
-  private _backfillUsageRollup(): void {
+  private _backfillRollups(): void {
     const store = this._options.store
-    if (this._backfilling || store.usageRollupReady()) return
-    const startedAt = Date.now()
-    this._log('gateway is rolling up the usage recorded so far; usage pages read the request log until it is done')
-    this._backfilling = store.backfillUsageRollup({ shouldStop: () => this._server === null })
-      .then((done) => {
-        if (!done) return
+    if (this._backfilling || (store.usageRollupReady() && store.statementRollupReady())) return
+    const shouldStop = () => this._server === null
+    this._backfilling = (async () => {
+      if (!store.usageRollupReady()) {
+        const startedAt = Date.now()
+        this._log('gateway is rolling up the usage recorded so far; usage pages read the request log until it is done')
+        if (!await store.backfillUsageRollup({ shouldStop })) return
         this._log(`gateway rolled up the usage recorded so far in ${Math.round((Date.now() - startedAt) / 1000)} s`)
         void this.pruneRequestLog()
-      }, (error: unknown) => {
-        this._log(`gateway could not roll up usage: ${errorMessage(error)}`)
+      }
+      if (!store.statementRollupReady()) {
+        const startedAt = Date.now()
+        this._log('gateway is rolling up the spend recorded so far for purchase statements; statements read the ledger until it is done')
+        if (!await store.backfillStatementRollup({ shouldStop })) return
+        this._log(`gateway rolled up the spend recorded so far for purchase statements in ${Math.round((Date.now() - startedAt) / 1000)} s`)
+      }
+    })()
+      .catch((error: unknown) => {
+        this._log(`gateway could not roll up usage and spend: ${errorMessage(error)}`)
       })
       .finally(() => { this._backfilling = null })
   }

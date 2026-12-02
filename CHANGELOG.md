@@ -10,6 +10,12 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Website: while AntSeedStats is down, the site's links to it go to Antscan instead. Each page load checks AntSeedStats once, after the page has loaded; if it doesn't answer within 4 seconds, live prices, models and free staking offers open Antscan's marketplace, and the footer's **AntSeedStats** link becomes **Antscan**. The AntSeedStats card in the ecosystem directory stays as it is.
 
+### Fixed
+
+- Gateway: the Wallet & Funding page and purchase statements load at once on a gateway with a long spend history, and no longer stall the gateway while they load. Statements read a monthly rollup of spend, kept as it is recorded (spend recorded before the upgrade is rolled up in the background after the first start; until then statements read the ledger as before).
+- Gateway console: a statement no longer waits for the chain explorer to list a busy month's settlements. It shows the purchases at once and the settlements as soon as they are read; it is not issued while they are loading.
+- Gateway: statement settlements are read from the explorer's per-settlement records, one per channel and transaction. Its per-service records missed a settlement that carried no service usage and added its amount to the channel's next settlement, and were three times as many to page through.
+
 ## 2026-12-02 — CLI 0.1.271, Desktop 0.2.104
 
 ### Packages

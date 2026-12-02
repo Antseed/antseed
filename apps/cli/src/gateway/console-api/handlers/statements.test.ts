@@ -40,6 +40,9 @@ let ledgerSeq = 0
 /** The buyer's payment channels (`GET /_antseed/channels`), and whether reading them fails. */
 let channels: Array<Record<string, unknown>> = []
 let channelsDown = false
+/** The month the explorer is asked for, and how long it takes to answer. */
+let explorerMonth = [OCT, NOV]
+let explorerDelayMs = 0
 
 before(async () => {
   dir = mkdtempSync(join(tmpdir(), 'antseed-statements-'))
@@ -87,10 +90,11 @@ function setup(): ConsoleRouter {
     },
     statements: {
       fetchSettlements: async (url, buyerAddress, from, to): Promise<SettlementRead> => {
+        if (explorerDelayMs) await new Promise((resolve) => setTimeout(resolve, explorerDelayMs))
         if (explorerDown) throw new Error('explorer unreachable')
         assert.equal(url, 'https://explorer.test')
         assert.equal(buyerAddress, WALLET)
-        assert.deepEqual([from, to], [OCT, NOV])
+        assert.deepEqual([from, to], explorerMonth)
         return {
           settlements: [
             { seller: `0x${SELLER_A}`, channelId: null, txHash: `0x${'f1'.repeat(32)}`, time: OCT + 10_000, amountUsdc: 4_000_000 },
@@ -99,6 +103,7 @@ function setup(): ConsoleRouter {
           indexed: [{ chainId: CHAIN.evmChainId, at: indexedAt }, ...(alsoIndexed ? [{ chainId: 1, at: Date.UTC(2030, 0, 1) }] : [])],
         }
       },
+      settlementsWaitMs: 50,
       peers: async () => new Map([[SELLER_A, { name: 'Northwind', verificationLinks: [{ kind: 'domain' as const, label: 'northwind.example', href: 'https://northwind.example' }] }]]),
     },
   })
@@ -207,6 +212,13 @@ test('a month is not final on a settlement list cached before the explorer went 
   explorerDown = true
   const stale = await call(router, 'GET', path, admin()) as PurchaseStatement
   assert.equal(stale.status, 'open')
+  assert.equal(stale.settlementsPending, true, 'the earlier list is shown while a new read runs, and never issued')
+  assert.equal(store.getStatement(workspaceId, '2026-10'), null)
+  await new Promise((resolve) => setImmediate(resolve))
+  const failed = await call(router, 'GET', path, admin()) as PurchaseStatement
+  assert.equal(failed.status, 'open')
+  assert.equal(failed.settlementsPending, undefined)
+  assert.equal(failed.settlementsSource, null, 'once the new read failed, the earlier list is not shown as the payments')
   assert.equal(store.getStatement(workspaceId, '2026-10'), null)
   explorerDown = false
 })
@@ -332,6 +344,34 @@ test('a week after the month, a statement the explorer still cannot list settlem
   assert.ok(issued.suppliers.every((supplier) => supplier.settlements === null))
   const later = await call(setup(), 'GET', path, admin()) as PurchaseStatement
   assert.equal(later.settlementsSource, null, 'kept as issued once the explorer answers again')
+})
+
+test('a statement does not wait for a slow explorer: a draft without settlements at once, never issued, then the settlements once read', async () => {
+  const router = setup()
+  const path = `/workspaces/${workspaceId}/statements/2026-05`
+  store.setBillingProfile(workspaceId, PROFILE)
+  now = Date.UTC(2026, 5, 3)
+  explorerMonth = [Date.UTC(2026, 4, 1), Date.UTC(2026, 5, 1)]
+  explorerDelayMs = 300
+  try {
+    const startedAt = Date.now()
+    const waiting = await call(router, 'GET', path, admin()) as PurchaseStatement
+    assert.ok(Date.now() - startedAt < 250, `answered before the explorer (${Date.now() - startedAt} ms)`)
+    assert.equal(waiting.status, 'open', 'not issued while its settlements are loading, though the month is over')
+    assert.equal(waiting.settlementsPending, true)
+    assert.equal(waiting.settlementsSource, null)
+    assert.equal(store.getStatement(workspaceId, '2026-05'), null)
+    // The read went on; the next view finds it.
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    const read = await call(router, 'GET', path, admin()) as PurchaseStatement
+    assert.equal(read.status, 'final')
+    assert.equal(read.settlementsPending, undefined)
+    assert.equal(read.settlementsSource, 'https://explorer.test')
+    assert.ok(read.suppliers.some((supplier) => supplier.settlements?.length))
+  } finally {
+    explorerMonth = [OCT, NOV]
+    explorerDelayMs = 0
+  }
 })
 
 test('periods: malformed is a 400, a month not started yet a 404', async () => {

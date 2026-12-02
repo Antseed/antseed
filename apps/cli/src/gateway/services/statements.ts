@@ -85,7 +85,10 @@ export interface SettlementRead {
 /**
  * Settlements that paid sellers from `buyer`'s credits in [from, to), from
  * the explorer's GraphQL index (Antscan), one row per seller and transaction,
- * with how far the explorer had indexed when it answered.
+ * with how far the explorer had indexed when it answered. Read from its
+ * settlement volumes, one row per settled channel and transaction (its
+ * per-service rows are three times as many, and miss a settlement that
+ * carried no service usage, adding its amount to the channel's next one).
  */
 export async function fetchSettlements(explorerUrl: string, buyer: string, from: number, to: number, fetchImpl: Fetch = fetch): Promise<SettlementRead> {
   const merged = new Map<string, Settlement>()
@@ -95,9 +98,9 @@ export async function fetchSettlements(explorerUrl: string, buyer: string, from:
     // The checkpoint is read with the first page, so nothing indexed after it is taken for complete.
     const query = `query ($buyer: String!, $from: Int!, $to: Int!, $after: String) {
       ${after === null ? '_meta { status }' : ''}
-      settlementServices(where: { buyer: $buyer, timestamp_gte: $from, timestamp_lt: $to, deltaAmountUsdc_gt: "0" },
+      settlementVolumes(where: { buyer: $buyer, timestamp_gte: $from, timestamp_lt: $to, deltaUsdc_gt: "0" },
         orderBy: "timestamp", orderDirection: "asc", limit: ${SETTLEMENT_PAGE}, after: $after) {
-        items { txHash seller channelId deltaAmountUsdc timestamp }
+        items { txHash seller channelId deltaUsdc timestamp }
         pageInfo { hasNextPage endCursor }
       }
     }`
@@ -107,10 +110,10 @@ export async function fetchSettlements(explorerUrl: string, buyer: string, from:
     })
     if (!response.ok) throw new Error(`explorer: HTTP ${response.status}`)
     const body = await response.json() as {
-      data?: { _meta?: { status?: Record<string, { id?: unknown; block?: { timestamp?: unknown } }> }; settlementServices?: { items?: Array<Record<string, unknown>>; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } } }
+      data?: { _meta?: { status?: Record<string, { id?: unknown; block?: { timestamp?: unknown } }> }; settlementVolumes?: { items?: Array<Record<string, unknown>>; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } } }
       errors?: Array<{ message?: string }>
     }
-    const result = body.data?.settlementServices
+    const result = body.data?.settlementVolumes
     if (!result) throw new Error(`explorer: ${body.errors?.[0]?.message ?? 'no settlements in the answer'}`)
     if (after === null) {
       indexed = Object.values(body.data?._meta?.status ?? {})
@@ -120,9 +123,9 @@ export async function fetchSettlements(explorerUrl: string, buyer: string, from:
     for (const item of result.items ?? []) {
       const seller = String(item['seller'] ?? '').toLowerCase()
       const txHash = String(item['txHash'] ?? '').toLowerCase()
-      const amount = Number(item['deltaAmountUsdc'] ?? 0)
+      const amount = Number(item['deltaUsdc'] ?? 0)
       if (!seller || !txHash || !Number.isSafeInteger(amount)) continue
-      // A settlement is split per service; one row per seller and transaction.
+      // One transaction can settle several channels of a seller; one row per seller and transaction.
       const key = `${seller}:${txHash}`
       const known = merged.get(key)
       if (known) known.amountUsdc += amount

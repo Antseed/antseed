@@ -528,6 +528,8 @@ export interface PurchaseStatement {
   funding: { deposits: Array<{ txHash: string; reference: string; kind: DepositConfirmation['kind']; time: number; amount: Usdc }>; total: Usdc; relayFees: Usdc; asOf: number }
   /** Where the payment records came from: the chain explorer, or null when they could not be read (each supplier's `settlements` is then null). */
   settlementsSource: string | null
+  /** True on a draft answered while the explorer is still listing the month's settlements (none shown yet, or an earlier read's): ask again shortly. */
+  settlementsPending?: boolean
   /**
    * How many other workspaces paid from the same wallet by the month's end (not named: a reader may not see them).
    * Settlements are the wallet's: with a shared wallet a seller's settlements also pay the other workspaces' purchases.

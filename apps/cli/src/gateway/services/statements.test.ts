@@ -16,18 +16,19 @@ test('periods are UTC calendar months', () => {
 test('settlements are read page by page and merged per seller and transaction', async () => {
   const pages = [
     { items: [
-      { txHash: '0xAA', seller: '0xS1', channelId: '0xC1', deltaAmountUsdc: '100', timestamp: 10 },
-      { txHash: '0xaa', seller: '0xs1', deltaAmountUsdc: '50', timestamp: 10 }, // the same settlement, another service
+      { txHash: '0xAA', seller: '0xS1', channelId: '0xC1', deltaUsdc: '100', timestamp: 10 },
+      { txHash: '0xaa', seller: '0xs1', channelId: '0xc2', deltaUsdc: '50', timestamp: 10 }, // the same transaction settled another channel
     ], pageInfo: { hasNextPage: true, endCursor: 'c1' } },
-    { items: [{ txHash: '0xbb', seller: '0xs2', deltaAmountUsdc: '7', timestamp: 20 }], pageInfo: { hasNextPage: false, endCursor: null } },
+    { items: [{ txHash: '0xbb', seller: '0xs2', deltaUsdc: '7', timestamp: 20 }], pageInfo: { hasNextPage: false, endCursor: null } },
   ]
   const asked: Array<Record<string, unknown>> = []
   const settlements = await fetchSettlements('https://explorer.test/', '0xBUYER', 1_000, 2_500, async (input, init) => {
     assert.equal(String(input), 'https://explorer.test/graphql')
-    const { variables } = JSON.parse(String(init?.body)) as { variables: Record<string, unknown> }
+    const { query, variables } = JSON.parse(String(init?.body)) as { query: string; variables: Record<string, unknown> }
+    assert.match(query, /settlementVolumes\(where: \{ buyer: \$buyer, timestamp_gte: \$from, timestamp_lt: \$to, deltaUsdc_gt: "0" \}/)
     asked.push(variables)
     const meta = asked.length === 1 ? { _meta: { status: { base: { id: 8453, block: { number: 5, timestamp: 3 } } } } } : {}
-    return response({ data: { ...meta, settlementServices: pages[asked.length - 1] } })
+    return response({ data: { ...meta, settlementVolumes: pages[asked.length - 1] } })
   })
   assert.deepEqual(asked.map((variables) => [variables['buyer'], variables['from'], variables['to'], variables['after']]), [['0xbuyer', 1, 3, null], ['0xbuyer', 1, 3, 'c1']])
   assert.deepEqual(settlements, {
