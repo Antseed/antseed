@@ -159,3 +159,18 @@ test('a request that asks for no output is priced for none (AP14)', async () => 
   assert.equal(shape({ input: 'x', max_output_tokens: 100 }).outputTokens, 100)
   assert.equal(shape({ messages: [], max_completion_tokens: 50, max_tokens: 0 }).outputTokens, 50)
 })
+
+test('a Messages answer that filled the model\'s context window is cut, not empty', () => {
+  const thinking = { type: 'thinking', thinking: 'Working through it.', signature: 'sig' }
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ type: 'message', content: [thinking], stop_reason: 'model_context_window_exceeded' })), false)
+  const stream = sse(
+    { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', content: [], stop_reason: null } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Working through it.' } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'model_context_window_exceeded' } },
+    { type: 'message_stop' },
+  )
+  assert.equal(isEmptyAnswer(SSE_TYPE, stream), false)
+  assert.equal(streamAnswerState(SSE_TYPE, stream), 'answered')
+})

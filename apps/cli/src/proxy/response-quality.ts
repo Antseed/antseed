@@ -64,7 +64,8 @@ class AnswerContent {
   }
 
   stopReason(reason: unknown): void {
-    if (reason === 'max_tokens' || reason === 'length' || reason === 'max_output_tokens') this.truncated = true
+    // A Messages answer that filled the model's context window is cut too ("Treat the response as truncated").
+    if (reason === 'max_tokens' || reason === 'length' || reason === 'max_output_tokens' || reason === 'model_context_window_exceeded') this.truncated = true
     // A refusal is the model's answer, even when it carries no text.
     if (reason === 'refusal') this.answered = true
   }
