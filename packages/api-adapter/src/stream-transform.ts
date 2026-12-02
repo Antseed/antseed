@@ -393,8 +393,10 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
             const name = typeof block.name === 'string' ? block.name : 'tool';
             toolCalls.set(index, { index, id, name, arguments: '' });
             emitted.push({ type: 'tool_call_start', index, id, name });
-            const input = objectValue(block.input);
-            if (Object.keys(input).length > 0) startInputs.set(blockIndex, JSON.stringify(input));
+            // An empty object too: a call with no parameters starts with `input: {}`, and its arguments are `{}`.
+            if (block.input !== null && typeof block.input === 'object' && !Array.isArray(block.input)) {
+              startInputs.set(blockIndex, JSON.stringify(block.input));
+            }
           }
           continue;
         }

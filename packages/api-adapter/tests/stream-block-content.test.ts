@@ -115,6 +115,26 @@ describe('a Messages seller\'s content that arrives in content_block_start', () 
     }
   });
 
+  it('a Messages seller\'s tool call with no input reaches Chat and Responses clients as {}', () => {
+    // The documented shape of a call with no parameters: the start's `input: {}`, then one empty fragment.
+    const frames = [
+      start,
+      typed('content_block_start', { index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'get_time', input: {} } }),
+      typed('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: '' } }),
+      typed('content_block_stop', { index: 0 }),
+      ...end('tool_use'),
+    ];
+    expect(chatAnswer(translate(MESSAGES, CHAT, frames)).toolCalls).toEqual([{ id: 'toolu_1', name: 'get_time', arguments: '{}' }]);
+
+    const events = translate(MESSAGES, RESPONSES, frames);
+    const argumentsDone = events.find((e) => e.data.type === 'response.function_call_arguments.done')!.data;
+    expect(argumentsDone.arguments).toBe('{}');
+    const itemDone = events.find((e) => e.data.type === 'response.output_item.done' && e.data.item.type === 'function_call')!.data;
+    expect(itemDone.item.arguments).toBe('{}');
+    const completed = events.find((e) => e.data.type === 'response.completed')!.data.response;
+    expect(completed.output.map((item: Json) => [item.type, item.arguments])).toEqual([['function_call', '{}']]);
+  });
+
   it('takes the streamed input over the start input when input_json_delta follows, never both', () => {
     const events = translate(MESSAGES, CHAT, [
       start,
