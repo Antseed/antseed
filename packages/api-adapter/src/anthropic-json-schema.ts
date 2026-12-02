@@ -134,3 +134,74 @@ export function isAnthropicSupportedJsonSchema(root: Schema): boolean {
   // Definitions nothing references are sent too, so they must be supported as well.
   return supported(root, true) && [...definitions.keys()].every(definitionSupported);
 }
+
+/**
+ * Anthropic's explicit limits on every request with `output_config.format` or `strict: true` (structured outputs,
+ * schema complexity limits): at most 20 strict tools, 24 optional parameters ("each parameter not listed in
+ * `required`") and 16 parameters with union types ("`anyOf` or type arrays"), counted across all strict schemas.
+ */
+export const ANTHROPIC_STRICT_LIMITS = { strictTools: 20, optionalParameters: 24, unionParameters: 16 } as const;
+
+/** What a strict schema counts toward Anthropic's limits on optional and union-typed parameters. */
+export interface AnthropicStrictSchemaCost {
+  optionalParameters: number;
+  unionParameters: number;
+}
+
+/**
+ * The optional and union-typed parameters of a schema, counted at every depth (nested objects, array items,
+ * `anyOf` and `allOf` branches and definitions), so the count is never below the one Anthropic makes.
+ */
+export function anthropicStrictSchemaCost(root: Schema): AnthropicStrictSchemaCost {
+  const cost = { optionalParameters: 0, unionParameters: 0 };
+  const seen = new Set<Schema>();
+  const visit = (schema: unknown): void => {
+    if (!isSchema(schema) || seen.has(schema)) return;
+    seen.add(schema);
+    if (Array.isArray(schema.anyOf) || Array.isArray(schema.type)) cost.unionParameters += 1;
+    const properties = isSchema(schema.properties) ? schema.properties : {};
+    const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+    for (const [name, property] of Object.entries(properties)) {
+      if (!required.has(name)) cost.optionalParameters += 1;
+      visit(property);
+    }
+    visit(schema.items);
+    for (const keyword of ['anyOf', 'allOf'] as const) {
+      const branches = schema[keyword];
+      if (Array.isArray(branches)) branches.forEach(visit);
+    }
+    for (const keyword of DEFINITION_KEYWORDS) {
+      const defs = schema[keyword];
+      if (isSchema(defs)) Object.values(defs).forEach(visit);
+    }
+  };
+  visit(root);
+  return cost;
+}
+
+/**
+ * Whether a schema makes every property of each of its objects required, as OpenAI's strict mode demands ("All
+ * fields in `properties` must be marked as `required`"; the function calling guide). Anthropic's strict tools
+ * allow optional parameters, so a Messages strict tool may have some.
+ */
+export function requiresEveryProperty(root: Schema): boolean {
+  const seen = new Set<Schema>();
+  const visit = (schema: unknown): boolean => {
+    if (!isSchema(schema) || seen.has(schema)) return true;
+    seen.add(schema);
+    const properties = isSchema(schema.properties) ? schema.properties : {};
+    const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+    if (Object.keys(properties).some((name) => !required.has(name))) return false;
+    if (!Object.values(properties).every(visit) || !visit(schema.items)) return false;
+    for (const keyword of ['anyOf', 'allOf'] as const) {
+      const branches = schema[keyword];
+      if (Array.isArray(branches) && !branches.every(visit)) return false;
+    }
+    for (const keyword of DEFINITION_KEYWORDS) {
+      const defs = schema[keyword];
+      if (isSchema(defs) && !Object.values(defs).every(visit)) return false;
+    }
+    return true;
+  };
+  return visit(root);
+}

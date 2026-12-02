@@ -406,8 +406,11 @@ describe('request fidelity between the three APIs', () => {
   it('carries strict and gives Messages an object schema (AR11)', () => {
     const chat = translatedBody(RESPONSES, CHAT, { input: 'x', tools: [{ type: 'function', name: 'f', strict: true, parameters: { type: 'object', properties: {}, additionalProperties: false } }] });
     expect(chat.tools[0].function.strict).toBe(true);
-    const messages = translatedBody(CHAT, MESSAGES, { messages: [{ role: 'user', content: 'x' }], tools: [{ type: 'function', function: { name: 'f', strict: true, parameters: {} } }] });
-    expect(messages.tools[0]).toMatchObject({ strict: true, input_schema: { type: 'object' } });
+    const messages = translatedBody(CHAT, MESSAGES, { messages: [{ role: 'user', content: 'x' }], tools: [{ type: 'function', function: { name: 'f', strict: true, parameters: { properties: {}, additionalProperties: false } } }] });
+    expect(messages.tools[0]).toMatchObject({ strict: true, input_schema: { type: 'object', properties: {}, additionalProperties: false } });
+    // Anthropic's strict tools need `additionalProperties: false` on every object, so a schema without it goes as a plain tool.
+    const open = translatedBody(CHAT, MESSAGES, { messages: [{ role: 'user', content: 'x' }], tools: [{ type: 'function', function: { name: 'f', strict: true, parameters: {} } }] });
+    expect(open.tools[0]).toEqual({ name: 'f', input_schema: { type: 'object' } });
   });
 
   it('translates the legacy functions, function_call and function role (AR12)', () => {
@@ -713,5 +716,70 @@ describe('prompt-cache breakpoints and options', () => {
     const messages = translatedBody(CHAT, MESSAGES, { messages: [...turns, { role: 'user', content: 'Last' }], prompt_cache_options: { mode: 'explicit' } });
     const marked = messages.messages.flatMap((message: { content: Array<Record<string, unknown>> }) => message.content.filter((block) => block.cache_control !== undefined).map((block) => block.text));
     expect(marked).toEqual(['Question 2', 'Question 3', 'Question 4', 'Question 5']);
+  });
+});
+
+describe('strict tools between the APIs, as each API takes them', () => {
+  const supported = { type: 'object', properties: { city: { type: 'string' } }, required: ['city'], additionalProperties: false };
+  const chatTool = (name: string, parameters: Record<string, unknown>) => ({ type: 'function', function: { name, strict: true, parameters } });
+  const responsesTool = (name: string, parameters: Record<string, unknown>) => ({ type: 'function', name, strict: true, parameters });
+
+  it('sends a strict tool to Messages as strict only when Anthropic accepts its schema and the request stays within the strict-tool limits', () => {
+    // Numerical and string constraints are outside the schema subset Anthropic's strict tools take.
+    const constrained = {
+      type: 'object',
+      properties: { days: { type: 'integer', minimum: 1, maximum: 14 }, city: { type: 'string', pattern: '^[A-Z]' } },
+      required: ['days', 'city'],
+      additionalProperties: false,
+    };
+    for (const [from, body] of [
+      [CHAT, { messages: [{ role: 'user', content: 'x' }], tools: [chatTool('forecast', constrained), chatTool('weather', supported)] }],
+      [RESPONSES, { input: 'x', tools: [responsesTool('forecast', constrained), responsesTool('weather', supported)] }],
+    ] as const) {
+      const messages = translatedBody(from, MESSAGES, body);
+      expect(messages.tools[0].name).toBe('forecast');
+      expect(messages.tools[0]).not.toHaveProperty('strict');
+      expect(messages.tools[0].input_schema).toEqual(constrained);
+      expect(messages.tools[1]).toMatchObject({ name: 'weather', strict: true });
+    }
+
+    // At most 20 strict tools a request: the ones past the limit go as plain tools.
+    const many = Array.from({ length: 21 }, (_, i) => chatTool(`tool_${i}`, supported));
+    const tools = translatedBody(CHAT, MESSAGES, { messages: [{ role: 'user', content: 'x' }], tools: many }).tools;
+    expect(tools.filter((tool: Record<string, unknown>) => tool.strict === true)).toHaveLength(20);
+    expect(tools[20]).not.toHaveProperty('strict');
+
+    // At most 24 optional parameters across the strict schemas.
+    const optional = (count: number) => ({
+      type: 'object',
+      properties: Object.fromEntries(Array.from({ length: count }, (_, i) => [`p${i}`, { type: 'string' }])),
+      additionalProperties: false,
+    });
+    const optionalTools = translatedBody(CHAT, MESSAGES, { messages: [{ role: 'user', content: 'x' }], tools: [chatTool('a', optional(20)), chatTool('b', optional(5))] }).tools;
+    expect(optionalTools[0]).toMatchObject({ name: 'a', strict: true });
+    expect(optionalTools[1]).not.toHaveProperty('strict');
+
+    // At most 16 parameters with union types across the strict schemas.
+    const unions = (count: number) => ({
+      type: 'object',
+      properties: Object.fromEntries(Array.from({ length: count }, (_, i) => [`u${i}`, { type: ['string', 'null'] }])),
+      required: Array.from({ length: count }, (_, i) => `u${i}`),
+      additionalProperties: false,
+    });
+    const unionTools = translatedBody(CHAT, MESSAGES, { messages: [{ role: 'user', content: 'x' }], tools: [chatTool('a', unions(10)), chatTool('b', unions(7))] }).tools;
+    expect(unionTools[0]).toMatchObject({ name: 'a', strict: true });
+    expect(unionTools[1]).not.toHaveProperty('strict');
+  });
+
+  it('a Messages strict tool with optional properties is sent to Chat Completions and Responses with strict false', () => {
+    const optionalUnit = { type: 'object', properties: { city: { type: 'string' }, unit: { type: 'string', enum: ['c', 'f'] } }, required: ['city'], additionalProperties: false };
+    const body = { messages: [{ role: 'user', content: 'x' }], tools: [{ name: 'weather', strict: true, input_schema: optionalUnit }, { name: 'time', strict: true, input_schema: supported }] };
+    const chat = translatedBody(MESSAGES, CHAT, body);
+    expect(chat.tools[0].function.strict).toBe(false);
+    expect(chat.tools[0].function.parameters).toEqual(optionalUnit);
+    expect(chat.tools[1].function.strict).toBe(true);
+    const responses = translatedBody(MESSAGES, RESPONSES, body);
+    expect(responses.tools[0].strict === false).toBe(true);
+    expect(responses.tools[1].strict).toBe(true);
   });
 });

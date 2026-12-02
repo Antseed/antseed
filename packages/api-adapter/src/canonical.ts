@@ -30,7 +30,12 @@ import {
   type ReportedUsage,
   type TokenLogprob,
 } from './utils.js';
-import { isAnthropicSupportedJsonSchema } from './anthropic-json-schema.js';
+import {
+  ANTHROPIC_STRICT_LIMITS,
+  anthropicStrictSchemaCost,
+  isAnthropicSupportedJsonSchema,
+  requiresEveryProperty,
+} from './anthropic-json-schema.js';
 import { isPdfFileUrl } from './data-url.js';
 import { requestsResponsesCachePrewarm } from './untranslatable.js';
 
@@ -922,12 +927,14 @@ export function renderCanonicalRequestToAnthropicMessagesBody(source: CanonicalL
   }
   // Only a schema Anthropic accepts, and never with a prefilled assistant turn, which Anthropic does not take
   // beside a format: either would turn an answerable request into a 400, so the format is dropped instead.
+  let formatSchema: Record<string, unknown> | undefined;
   if (
     request.responseFormat?.type === 'json_schema'
     && messages[messages.length - 1]?.role !== 'assistant'
     && isAnthropicSupportedJsonSchema(request.responseFormat.schema)
   ) {
-    outputConfig.format = { type: 'json_schema', schema: request.responseFormat.schema };
+    formatSchema = request.responseFormat.schema;
+    outputConfig.format = { type: 'json_schema', schema: formatSchema };
   }
   if (Object.keys(outputConfig).length > 0) body.output_config = outputConfig;
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
@@ -936,7 +943,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(source: CanonicalL
   // Allowed tools are the only tools a Messages seller is offered.
   const choice = request.toolChoice;
   const allowed = typeof choice === 'object' && choice.type === 'allowed_tools' ? new Set(choice.names) : null;
-  const tools = renderCanonicalToolsToAnthropic(allowed ? request.tools?.filter((tool) => allowed.has(tool.name)) : request.tools);
+  const tools = renderCanonicalToolsToAnthropic(allowed ? request.tools?.filter((tool) => allowed.has(tool.name)) : request.tools, formatSchema);
   if (tools && plan.tools) {
     const lastTool = tools[tools.length - 1];
     if (lastTool) lastTool.cache_control = plan.tools.control;
@@ -2453,7 +2460,8 @@ function normalizeAnthropicTools(toolsRaw: unknown): CanonicalFunctionTool[] | u
       parameters: toolParameters(tool.input_schema),
     };
     if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
-    if (typeof tool.strict === 'boolean') entry.strict = tool.strict;
+    // A strict Messages tool may leave parameters optional, which OpenAI's strict mode refuses: it goes non-strict.
+    if (typeof tool.strict === 'boolean') entry.strict = tool.strict && requiresEveryProperty(entry.parameters);
     out.push(entry);
   }
   return out.length > 0 ? out : undefined;
@@ -2709,17 +2717,45 @@ function prefixedToolName(namespace: string, name: string, suffix = ''): string 
   return `${namespace}__${name}`.replace(NOT_IN_FUNCTION_NAME, '_').slice(-(MAX_FUNCTION_NAME_LENGTH - suffix.length)) + suffix;
 }
 
+/**
+ * A request's functions as Messages tools. A strict function stays strict only when Anthropic takes it so: its
+ * schema keeps to the subset strict tools share with structured outputs ("If you use an unsupported feature,
+ * you'll receive a 400 error"), and it fits, after the output format's schema and the strict tools before it,
+ * within the limits on strict tools, optional parameters and union-typed parameters. Any other goes as a plain
+ * tool, which Messages tools are unless they say otherwise.
+ */
 function renderCanonicalToolsToAnthropic(
   tools: CanonicalFunctionTool[] | undefined,
+  formatSchema?: Record<string, unknown>,
 ): Array<Record<string, unknown>> | undefined {
   if (!tools || tools.length === 0) return undefined;
-  return tools.map((tool) => ({
-    name: tool.name,
-    ...(tool.description ? { description: tool.description } : {}),
+  const used = { strictTools: 0, ...(formatSchema ? anthropicStrictSchemaCost(formatSchema) : { optionalParameters: 0, unionParameters: 0 }) };
+  return tools.map((tool) => {
     // A Messages input schema is an object schema; an OpenAI function may leave its `type` out (`parameters: {}`).
-    input_schema: tool.parameters.type === undefined ? { type: 'object', ...tool.parameters } : tool.parameters,
-    ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
-  }));
+    const inputSchema = tool.parameters.type === undefined ? { type: 'object', ...tool.parameters } : tool.parameters;
+    let strict = tool.strict;
+    if (strict === true) {
+      const cost = isAnthropicSupportedJsonSchema(inputSchema) ? anthropicStrictSchemaCost(inputSchema) : undefined;
+      if (
+        cost
+        && used.strictTools + 1 <= ANTHROPIC_STRICT_LIMITS.strictTools
+        && used.optionalParameters + cost.optionalParameters <= ANTHROPIC_STRICT_LIMITS.optionalParameters
+        && used.unionParameters + cost.unionParameters <= ANTHROPIC_STRICT_LIMITS.unionParameters
+      ) {
+        used.strictTools += 1;
+        used.optionalParameters += cost.optionalParameters;
+        used.unionParameters += cost.unionParameters;
+      } else {
+        strict = undefined;
+      }
+    }
+    return {
+      name: tool.name,
+      ...(tool.description ? { description: tool.description } : {}),
+      input_schema: inputSchema,
+      ...(strict !== undefined ? { strict } : {}),
+    };
+  });
 }
 
 function renderCanonicalToolsToOpenAIChat(tools: CanonicalFunctionTool[] | undefined): unknown[] | undefined {
