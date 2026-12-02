@@ -550,6 +550,13 @@ export function validateConfig(config: AntseedConfig): string[] {
     errors.push('seller.maxInboundConnectionsPerIp must be an integer >= 1');
   }
 
+  if (
+    config.seller.metadataRequestsPerIpPerMinute !== undefined &&
+    (!Number.isInteger(config.seller.metadataRequestsPerIpPerMinute) || config.seller.metadataRequestsPerIpPerMinute < 0)
+  ) {
+    errors.push('seller.metadataRequestsPerIpPerMinute must be an integer >= 0');
+  }
+
   if (config.seller.announceProviderIds !== undefined && typeof config.seller.announceProviderIds !== 'boolean') {
     errors.push('seller.announceProviderIds must be a boolean');
   }

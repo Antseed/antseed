@@ -160,8 +160,9 @@ It carries buyers' TCP connections over TLS to the gateway and announces the sel
 at its own address. It sees only ciphertext: buyers verify the seller's signed metadata and
 attestation and run their encrypted session end to end with the CVM. In the seller config, set
 `seller.publicAddress` to the forwarder's `<ip>:6882`, and raise
-`seller.maxInboundConnectionsPerIp` (default 64), since every buyer arrives from the gateway's
-address. For the same reason `seller.restrictedCountries` sees the gateway's location, not the
+`seller.maxInboundConnectionsPerIp` (default 64) and `seller.metadataRequestsPerIpPerMinute`
+(default 60, 0 turns it off), since every buyer arrives from the gateway's address and they all
+share those limits. For the same reason `seller.restrictedCountries` sees the gateway's location, not the
 buyer's.
 
 ## Run a TEE seller on Google Confidential Space
