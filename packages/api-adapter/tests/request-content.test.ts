@@ -370,6 +370,14 @@ describe('documents', () => {
     }
   });
 
+  it('send a filename longer than the 500 characters of a Messages title as a document without a title', () => {
+    const body = translate(CHAT, MESSAGES, {
+      messages: [{ role: 'user', content: [{ type: 'file', file: { filename: `${'a'.repeat(600)}.pdf`, file_data: pdfDataUrl } }] }],
+    });
+
+    expect(body.messages).toEqual([{ role: 'user', content: [anthropicPdf] }]);
+  });
+
   it('carry an inline PDF between Chat and Responses', () => {
     expect(translate(CHAT, RESPONSES, {
       messages: [{ role: 'user', content: [{ type: 'file', file: { filename: 'report.pdf', file_data: pdfDataUrl } }] }],

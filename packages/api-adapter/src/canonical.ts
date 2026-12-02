@@ -137,6 +137,7 @@ export interface CanonicalPdfFile {
 const PDF_MEDIA_TYPE = 'application/pdf';
 /** The OpenAI protocols name an inline file; one from a Messages document without a title goes by this. */
 const DEFAULT_PDF_FILENAME = 'document.pdf';
+const MAX_ANTHROPIC_DOCUMENT_TITLE = 500;
 
 export type CanonicalResponseMessagePhase = 'commentary' | 'final_answer';
 
@@ -1214,7 +1215,9 @@ function renderCanonicalContentToAnthropic(content: CanonicalContentPart[]): Arr
       const source = part.data !== undefined
         ? { type: 'base64', media_type: PDF_MEDIA_TYPE, data: part.data }
         : part.url !== undefined ? { type: 'url', url: part.url } : undefined;
-      if (source) rendered.push({ type: 'document', source, ...(part.filename ? { title: part.filename } : {}) });
+      // A Messages title holds 1 to 500 characters; a longer filename is left out rather than refused.
+      const title = part.filename !== undefined && part.filename.length <= MAX_ANTHROPIC_DOCUMENT_TITLE ? part.filename : undefined;
+      if (source) rendered.push({ type: 'document', source, ...(title ? { title } : {}) });
       continue;
     }
     if (part.data && part.mediaType) {
