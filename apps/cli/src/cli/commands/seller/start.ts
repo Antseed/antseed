@@ -318,13 +318,15 @@ export async function resolveSellerPaymentsAfterRpcProbe(input: {
   settlementEnv: boolean | null
   rpcUrls: readonly string[]
   pricedServiceIds: readonly string[]
-  probe?: (rpcUrls: readonly string[]) => Promise<boolean>
+  /** The chain an answering RPC must be on. */
+  expectedChainId?: number | undefined
+  probe?: (rpcUrls: readonly string[], options: { expectedChainId?: number }) => Promise<boolean>
 }): Promise<{ paymentsEnabled: boolean; rpcReachable: boolean | null }> {
-  const { paymentsEnabled, settlementEnv, rpcUrls, pricedServiceIds, probe = probeRpcUrls } = input
+  const { paymentsEnabled, settlementEnv, rpcUrls, pricedServiceIds, expectedChainId, probe = probeRpcUrls } = input
   if (!paymentsEnabled || settlementEnv !== null || rpcUrls.length === 0) {
     return { paymentsEnabled, rpcReachable: null }
   }
-  if (await probe(rpcUrls)) return { paymentsEnabled: true, rpcReachable: true }
+  if (await probe(rpcUrls, expectedChainId === undefined ? {} : { expectedChainId })) return { paymentsEnabled: true, rpcReachable: true }
   return { paymentsEnabled: pricedServiceIds.length > 0, rpcReachable: false }
 }
 
@@ -781,7 +783,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         settlementEnv,
         rpcUrls,
         pricedServiceIds,
-        probe: (urls) => probeRpcUrls(urls, { ...(evmChainId ? { expectedChainId: evmChainId } : {}) }),
+        expectedChainId: evmChainId,
       })
       const paymentsEnabled = rpcProbe.paymentsEnabled
       if (rpcProbe.rpcReachable === false && !paymentsEnabled) {
