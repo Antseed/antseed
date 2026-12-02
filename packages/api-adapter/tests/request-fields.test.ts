@@ -577,3 +577,16 @@ describe('the deprecated Messages output_format', () => {
     expect(translatedBody(MESSAGES, RESPONSES, both).text.format.schema).toEqual(SCHEMA);
   });
 });
+
+describe('the service tier toward a Chat Completions seller', () => {
+  it('does not send the Responses-only ultrafast service tier to Chat Completions', () => {
+    const chat = translatedBody(RESPONSES, CHAT, { input: 'x', service_tier: 'ultrafast' });
+    expect(chat).not.toHaveProperty('service_tier');
+    // Every tier Chat Completions names still goes through as the client wrote it.
+    for (const tier of ['auto', 'default', 'flex', 'scale', 'priority', 'fast']) {
+      expect(translatedBody(RESPONSES, CHAT, { input: 'x', service_tier: tier }).service_tier).toBe(tier);
+    }
+    // A Responses seller takes it.
+    expect(translatedBody(CHAT, RESPONSES, { messages: [{ role: 'user', content: 'x' }], service_tier: 'fast' }).service_tier).toBe('fast');
+  });
+});

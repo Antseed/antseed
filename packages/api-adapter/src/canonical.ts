@@ -542,6 +542,8 @@ export function renderCanonicalRequestToOpenAIChatBody(
   const metadata = openAIMetadata(request.metadata);
   if (metadata) body.metadata = metadata;
   assignOpenAIShared(body, request);
+  // A tier Chat Completions does not name is left out, and the seller runs the request on its default tier.
+  if (request.serviceTier && RESPONSES_ONLY_SERVICE_TIERS.has(request.serviceTier)) delete body.service_tier;
   if (request.verbosity !== undefined) body.verbosity = request.verbosity;
   // Chat takes top_logprobs only beside `logprobs: true`; a Responses top_logprobs without the logprobs include asks for nothing.
   if (request.logprobs) {
@@ -646,6 +648,12 @@ function assignOpenAIShared(body: Record<string, unknown>, request: CanonicalLlm
   }
   if (request.serviceTier) body.service_tier = request.serviceTier;
 }
+
+/**
+ * Service tiers only the Responses API names: Chat Completions' `service_tier` is `auto`, `default`, `flex`,
+ * `scale`, `priority` or `fast`, and the Responses `ServiceTier` adds `ultrafast` (openai SDK types).
+ */
+const RESPONSES_ONLY_SERVICE_TIERS: ReadonlySet<string> = new Set(['ultrafast']);
 
 /** An assistant turn's text for Chat Completions: its text parts, one answer, joined with nothing between them. */
 function assistantText(content: CanonicalContentPart[]): string {
