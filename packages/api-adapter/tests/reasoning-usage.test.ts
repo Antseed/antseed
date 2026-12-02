@@ -93,7 +93,11 @@ function translatedJsonUsage(from: ServiceApiProtocol, to: ServiceApiProtocol, r
     requestId: 'req-reasoning-usage', statusCode: 200, headers: { 'content-type': 'application/json' },
     body: encoder.encode(JSON.stringify(sellerJson(from, reasoning))),
   }, { from, to });
-  return (JSON.parse(decoder.decode(answer!.body)) as { usage: unknown }).usage;
+  const usage = (JSON.parse(decoder.decode(answer!.body)) as { usage: Record<string, unknown> }).usage;
+  if (to !== MESSAGES) return usage;
+  // A whole Messages answer's usage has every field the API types it with; the ones no seller reported are null.
+  expect(usage).toMatchObject({ cache_creation: null, server_tool_use: null, service_tier: null });
+  return Object.fromEntries(Object.entries(usage).filter(([, value]) => value !== null));
 }
 
 /** The last usage a client of `protocol` reads in a stream of that protocol. */

@@ -9,6 +9,7 @@ import {
   namespacedToolFor,
   type CanonicalLlmResponse,
   type NamespacedToolNames,
+  type ResponsesEcho,
 } from './canonical.js';
 import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
 import { answerFailure, CHAT_FAILED_FINISH_MESSAGE, CHAT_FAILED_FINISH_REASON, encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesEndTurn, responsesFailure, toolArgumentsWhole, type AnswerFailure } from './utils.js';
@@ -25,13 +26,15 @@ export interface ServiceApiResponseTransformOptions {
   namespacedTools?: NamespacedToolNames;
   /** The request's output cap (see `maxOutputTokens` on transformRequest). */
   maxOutputTokens?: number | null;
+  /** The fields a Response repeats from its request (see `responseEcho` on transformRequest). */
+  responseEcho?: ResponsesEcho;
 }
 
 type ResponseNormalizer = (
   body: Record<string, unknown>,
   fallbacks: { id: string; model: string; requestedModel?: string | null },
 ) => CanonicalLlmResponse;
-type ResponseRenderer = (response: CanonicalLlmResponse) => Record<string, unknown>;
+type ResponseRenderer = (response: CanonicalLlmResponse, options: ServiceApiResponseTransformOptions) => Record<string, unknown>;
 
 /** The status a client gets for a seller's answer that failed: the seller, a gateway to the model, gave no valid answer. */
 const FAILED_ANSWER_STATUS = 502;
@@ -64,9 +67,9 @@ const RESPONSE_NORMALIZERS: Partial<Record<ServiceApiProtocol, ResponseNormalize
 };
 
 const RESPONSE_RENDERERS: Partial<Record<ServiceApiProtocol, ResponseRenderer>> = {
-  'anthropic-messages': renderCanonicalResponseToAnthropicMessagesBody,
-  'openai-chat-completions': renderCanonicalResponseToOpenAIChatBody,
-  'openai-responses': renderCanonicalResponseToOpenAIResponsesBody,
+  'anthropic-messages': (response) => renderCanonicalResponseToAnthropicMessagesBody(response),
+  'openai-chat-completions': (response) => renderCanonicalResponseToOpenAIChatBody(response),
+  'openai-responses': (response, options) => renderCanonicalResponseToOpenAIResponsesBody(response, options.responseEcho),
 };
 
 export function transformResponse(
@@ -122,7 +125,7 @@ export function transformResponse(
     options.includeReasoning === true ? normalized : withoutReasoning,
     options.namespacedTools,
   );
-  const body = render(canonical);
+  const body = render(canonical, options);
 
   if (options.streamRequested) {
     return {
@@ -166,7 +169,8 @@ function withoutLeadingThinkMarkup(response: CanonicalLlmResponse, requestedMode
       place(filter.push(item.text));
       continue;
     }
-    if (item.type === 'function_call') place(filter.release());
+    // Held text settles before anything else the answer holds: a tool call or a refusal.
+    place(filter.release());
     output.push(item);
   }
   const toolCalls = response.output.filter((item) => item.type === 'function_call').length;
@@ -527,6 +531,14 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
 
     if (outputItem.type === 'reasoning') {
       pushEvent('response.output_item.added', { output_index: outputIndex, item: { ...outputItem, content: [] } });
+      // The reasoning's text streams as a live answer streams it, part by part.
+      const parts = Array.isArray(outputItem.content) ? outputItem.content as Record<string, unknown>[] : [];
+      for (const [contentIndex, part] of parts.entries()) {
+        if (part.type !== 'reasoning_text' || typeof part.text !== 'string') continue;
+        const at = { output_index: outputIndex, item_id: outputItem.id, content_index: contentIndex };
+        pushEvent('response.reasoning_text.delta', { ...at, delta: part.text });
+        pushEvent('response.reasoning_text.done', { ...at, text: part.text });
+      }
       pushEvent('response.output_item.done', { output_index: outputIndex, item: outputItem });
     }
   }

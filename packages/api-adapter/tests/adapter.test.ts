@@ -981,7 +981,8 @@ describe('createStreamingAdapter chat to anthropic', () => {
     }, { streamRequested: false, fallbackModel: 'claude-sonnet' });
 
     expect(streamed).toEqual({ input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 50 });
-    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual(streamed);
+    // The whole answer's usage adds the fields only a whole Messages answer types, null here.
+    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual({ ...streamed, cache_creation_input_tokens: null, cache_creation: null, server_tool_use: null, service_tier: null });
   });
 
   it('does not invent input tokens in message_delta when the chat stream reports no usage', () => {
@@ -2429,6 +2430,7 @@ describe('transformResponse responses to anthropic', () => {
       input_tokens: 3000,
       output_tokens: 42,
       cache_read_input_tokens: 34_500_000,
+      cache_creation_input_tokens: null, cache_creation: null, server_tool_use: null, service_tier: null,
     });
   });
 
@@ -2566,7 +2568,10 @@ describe('cut and filtered replies', () => {
     expect(chatBody.choices[0].finish_reason).toBe(chat);
     const responsesBody = JSON.parse(new TextDecoder().decode(adaptResponseForTest('anthropic-messages', 'openai-responses', cut, { streamRequested: false }).body));
     expect([responsesBody.status, responsesBody.incomplete_details]).toEqual(['incomplete', { reason: responses }]);
-    expect(responsesBody.output.find((item: { type: string }) => item.type === 'message').status).toBe('incomplete');
+    const message = responsesBody.output.find((item: { type: string }) => item.type === 'message');
+    // A refusal's partial output is discarded (Anthropic's refusals guide): no message is left of it.
+    if (stopReason === 'refusal') expect(message).toBeUndefined();
+    else expect(message.status).toBe('incomplete');
   });
 
   it('ends a buffered anthropic reply that finished as a completed responses reply', () => {
@@ -3116,7 +3121,8 @@ describe('createStreamingAdapter responses to anthropic', () => {
     }, { streamRequested: false, fallbackModel: 'claude-sonnet' });
 
     expect(streamed).toEqual({ input_tokens: 0, output_tokens: 7, cache_read_input_tokens: 50 });
-    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual(streamed);
+    // The whole answer's usage adds the fields only a whole Messages answer types, null here.
+    expect((JSON.parse(new TextDecoder().decode(nonStreamed.body)) as { usage: unknown }).usage).toEqual({ ...streamed, cache_creation_input_tokens: null, cache_creation: null, server_tool_use: null, service_tier: null });
   });
 
   it('takes the input split from response.completed when response.created also carried usage', () => {

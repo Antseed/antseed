@@ -9,6 +9,7 @@ import {
   namespacedToolNames,
   type CanonicalLlmRequest,
   type NamespacedToolNames,
+  type ResponsesEcho,
 } from './canonical.js';
 import {
   encodeJson,
@@ -44,6 +45,12 @@ export interface ServiceApiRequestTransformResult {
    * answer that used all of it and whose last tool call stops mid-value was cut, whatever the seller says.
    */
   maxOutputTokens: number | null;
+  /**
+   * For a Responses client, the fields a Response repeats from its request (its tools, tool_choice,
+   * instructions, ...), as the client sent them. Pass it to `createStreamingAdapter` and `transformResponse`,
+   * which give a translated Response these fields.
+   */
+  responseEcho?: ResponsesEcho;
 }
 
 export interface ServiceApiRequestTransformOptions {
@@ -147,7 +154,15 @@ export function transformRequest(
     includeReasoning: requestsReasoningState(options.from, body),
     namespacedTools: namespacedToolNames(normalized),
     maxOutputTokens: normalized.maxOutputTokens ?? null,
+    ...(options.from === 'openai-responses' ? { responseEcho: responsesEchoOf(body) } : {}),
   };
+}
+
+/** The fields of a Responses request its Response repeats (see ResponsesEcho), the ones the client set. */
+const RESPONSES_ECHO_FIELDS = ['instructions', 'metadata', 'temperature', 'top_p', 'tools', 'tool_choice', 'parallel_tool_calls'] as const;
+
+function responsesEchoOf(body: Record<string, unknown>): ResponsesEcho {
+  return Object.fromEntries(RESPONSES_ECHO_FIELDS.flatMap((field) => (body[field] !== undefined && body[field] !== null ? [[field, body[field]]] : [])));
 }
 
 function requestsReasoningState(from: ServiceApiProtocol, body: Record<string, unknown>): boolean {

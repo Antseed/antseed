@@ -277,6 +277,8 @@ export interface ReportedUsage extends TokenUsage {
   reasoningTokens?: number;
   /** Input tokens written to the prompt cache, a part of `freshInputTokens`; absent when the reply reports none. */
   cacheWriteTokens?: number;
+  /** The reply reported no usage at all: its counts are zeros nobody measured, which a client is not told. */
+  unreported?: true;
 }
 
 /** Where each API itemises reasoning inside its usage object: `[details, count]`. */
@@ -313,6 +315,7 @@ export function extractReportedUsage(parsed: Record<string, unknown>, protocol: 
     ...extractUsage(parsed),
     ...(typeof count === 'number' && Number.isFinite(count) && count >= 0 ? { reasoningTokens: Math.floor(count) } : {}),
     ...(cacheWrites !== undefined ? { cacheWriteTokens: cacheWrites } : {}),
+    ...(Object.keys(usageObject).length === 0 ? { unreported: true as const } : {}),
   };
 }
 

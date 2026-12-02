@@ -93,6 +93,7 @@ describe('cache writes reach the client', () => {
     expect(json(translate(RESPONSES, MESSAGES, 200, answer)).usage).toEqual({
       input_tokens: 10, cache_read_input_tokens: 100, cache_creation_input_tokens: 900, output_tokens: 5,
       output_tokens_details: { thinking_tokens: 0 },
+      cache_creation: null, server_tool_use: null, service_tier: null,
     });
   });
 });

@@ -312,8 +312,22 @@ function assignToolsAndToolChoice(
   if (parallelToolCalls !== undefined) body.parallel_tool_calls = parallelToolCalls;
 }
 
+/** A URL the answer cites, over the characters `startIndex` to `endIndex` of its text item. */
+export interface CanonicalUrlCitation {
+  startIndex: number;
+  endIndex: number;
+  title: string;
+  url: string;
+}
+
+/**
+ * The Responses fields a Response repeats from the request it answers (its `tools`, `tool_choice`, ...), as the
+ * client sent them. A translated answer takes them from here; without them each gets the API's default.
+ */
+export type ResponsesEcho = Record<string, unknown>;
+
 export type CanonicalOutputItem =
-  | { type: 'text'; text: string; phase?: CanonicalResponseMessagePhase }
+  | { type: 'text'; text: string; phase?: CanonicalResponseMessagePhase; annotations?: CanonicalUrlCitation[] }
   // The model declined to answer: OpenAI's `refusal` (a Chat message's field, a Responses content part).
   | { type: 'refusal'; text: string }
   | {
@@ -337,6 +351,30 @@ export interface CanonicalLlmResponse {
   /** The model the reasoning's tag names: the one the request asked for, else the seller's label. */
   reasoningModel?: string;
   usage: ReportedUsage;
+  /** When the seller created the answer, in Unix seconds, when it said. */
+  created?: number;
+}
+
+/** The Unix seconds a source answer names, when it names a whole number of them. */
+function createdAt(value: unknown): { created?: number } {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? { created: value } : {};
+}
+
+/** The URL citations of an OpenAI text, Chat's (`{ url_citation: {...} }`) or Responses' (flat), moved by `offset` characters. */
+function canonicalUrlCitations(annotations: unknown, offset = 0): CanonicalUrlCitation[] {
+  if (!Array.isArray(annotations)) return [];
+  return annotations.flatMap((raw): CanonicalUrlCitation[] => {
+    if (!isPlainObject(raw) || raw.type !== 'url_citation') return [];
+    const fields = isPlainObject(raw.url_citation) ? raw.url_citation : raw;
+    const { start_index: start, end_index: end, title, url } = fields;
+    if (typeof start !== 'number' || typeof end !== 'number' || typeof url !== 'string') return [];
+    return [{ startIndex: start + offset, endIndex: end + offset, title: typeof title === 'string' ? title : '', url }];
+  });
+}
+
+function withAnnotations(item: CanonicalOutputItem, citations: CanonicalUrlCitation[]): CanonicalOutputItem {
+  if (item.type !== 'text' || citations.length === 0) return item;
+  return { ...item, annotations: [...(item.annotations ?? []), ...citations] };
 }
 
 /**
@@ -1015,7 +1053,7 @@ export function normalizeOpenAIChatResponseBody(
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   const output: CanonicalOutputItem[] = [];
   if (text.length > 0) {
-    output.push({ type: 'text', text, phase: toolCalls.length > 0 ? 'commentary' : undefined });
+    output.push(withAnnotations({ type: 'text', text, phase: toolCalls.length > 0 ? 'commentary' : undefined }, canonicalUrlCitations(message.annotations)));
   }
   const refusal = (typeof message.refusal === 'string' ? message.refusal : '') + refusalFromResponsesContent(message.content);
   if (refusal.length > 0) output.push({ type: 'refusal', text: refusal });
@@ -1054,29 +1092,52 @@ export function normalizeOpenAIChatResponseBody(
     endTurn: responsesEndTurn(output.filter((item) => item.type === 'function_call').length, stopReason),
     ...(hasReasoningText(reasoning) ? { reasoning, reasoningModel: fallbacks.requestedModel || model } : {}),
     usage,
+    ...createdAt(body.created),
   };
 }
 
 export function normalizeOpenAIResponsesResponseBody(
   body: Record<string, unknown>,
-  fallbacks: { id: string; model: string },
+  fallbacks: { id: string; model: string; requestedModel?: string | null },
 ): CanonicalLlmResponse {
   const id = typeof body.id === 'string' && body.id.length > 0 ? body.id : fallbacks.id;
   const model = typeof body.model === 'string' && body.model.length > 0 ? body.model : fallbacks.model;
   const output: CanonicalOutputItem[] = [];
 
   const items = Array.isArray(body.output) ? body.output : [];
+  const thoughts: string[] = [];
   // A call the seller marks incomplete was cut, whatever the answer's status says.
   let cutCall = false;
   for (const itemRaw of items) {
     if (!itemRaw || typeof itemRaw !== 'object') continue;
     const item = itemRaw as Record<string, unknown>;
+    if (item.type === 'reasoning') {
+      // The seller's own reasoning: its full text when it gives it, else its summary.
+      const text = reasoningTextOfItem(item);
+      if (hasReasoningText(text)) thoughts.push(text);
+      continue;
+    }
     if (item.type === 'message') {
-      const text = textFromResponsesContent(item.content);
+      // Each part in the order the seller wrote it: adjacent text parts are one text, a refusal between them its own.
       const phase = normalizeResponseMessagePhase(item.phase);
-      if (text.length > 0) output.push({ type: 'text', text, ...(phase ? { phase } : {}) });
-      const refusal = refusalFromResponsesContent(item.content);
-      if (refusal.length > 0) output.push({ type: 'refusal', text: refusal });
+      let current: CanonicalOutputItem | undefined;
+      for (const part of Array.isArray(item.content) ? item.content : typeof item.content === 'string' ? [{ type: 'output_text', text: item.content }] : []) {
+        if (!isPlainObject(part)) continue;
+        if (part.type === 'refusal') {
+          if (typeof part.refusal !== 'string' || part.refusal.length === 0) continue;
+          if (current?.type === 'refusal') current.text += part.refusal;
+          else output.push(current = { type: 'refusal', text: part.refusal });
+          continue;
+        }
+        if (typeof part.text !== 'string') continue;
+        if (current?.type === 'text') {
+          const merged = withAnnotations({ ...current, text: current.text + part.text }, canonicalUrlCitations(part.annotations, current.text.length));
+          output[output.length - 1] = merged;
+          current = merged;
+        } else if (part.text.length > 0) {
+          output.push(current = withAnnotations({ type: 'text', text: part.text, ...(phase ? { phase } : {}) }, canonicalUrlCitations(part.annotations)));
+        }
+      }
       continue;
     }
     if (item.type === 'function_call') {
@@ -1097,7 +1158,26 @@ export function normalizeOpenAIResponsesResponseBody(
   const stopReason = cutCall
     ? 'length'
     : responsesFinishReason(body, output.some((item) => item.type === 'function_call'));
-  return { id, model, output, stopReason, usage };
+  const reasoning = thoughts.join('\n');
+  return {
+    id,
+    model,
+    output,
+    stopReason,
+    ...(reasoning.length > 0 ? { reasoning, reasoningModel: fallbacks.requestedModel || model } : {}),
+    usage,
+    ...createdAt(body.created_at),
+  };
+}
+
+/** A Responses reasoning item's text: its `reasoning_text` content, else its summary. */
+function reasoningTextOfItem(item: Record<string, unknown>): string {
+  const texts = (value: unknown, type: string): string => (Array.isArray(value) ? value : [])
+    .filter((part): part is Record<string, unknown> => isPlainObject(part) && part.type === type && typeof part.text === 'string')
+    .map((part) => part.text as string)
+    .join('');
+  const content = texts(item.content, 'reasoning_text');
+  return content.length > 0 ? content : texts(item.summary, 'summary_text');
 }
 
 export function normalizeAnthropicMessagesResponseBody(
@@ -1140,6 +1220,12 @@ export function normalizeAnthropicMessagesResponseBody(
   const usage = extractReportedUsage(body, 'anthropic-messages');
   const stopReason = anthropicStopReasonToCanonical(body.stop_reason);
   const reasoning = thoughts.join('\n');
+  // A refusal's partial output is to be discarded (Anthropic's refusals guide); its explanation is the refusal.
+  if (body.stop_reason === 'refusal') {
+    const details = isPlainObject(body.stop_details) ? body.stop_details : {};
+    output.splice(0, output.length);
+    if (typeof details.explanation === 'string' && details.explanation.length > 0) output.push({ type: 'refusal', text: details.explanation });
+  }
   return {
     id,
     model,
@@ -1169,12 +1255,22 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
       type: 'function',
       function: { name: item.name, arguments: stringifyToolArguments(item.arguments) },
     }));
+  // The text items join into one content, so each one's citations move by the text before it.
+  const annotations: unknown[] = [];
+  let offset = 0;
+  for (const item of response.output) {
+    if (item.type !== 'text') continue;
+    for (const citation of item.annotations ?? []) {
+      annotations.push({ type: 'url_citation', url_citation: { start_index: citation.startIndex + offset, end_index: citation.endIndex + offset, title: citation.title, url: citation.url } });
+    }
+    offset += item.text.length;
+  }
 
   return {
     id: response.id,
     object: 'chat.completion',
     model: response.model,
-    created: Math.floor(Date.now() / 1000),
+    created: response.created ?? Math.floor(Date.now() / 1000),
     choices: [{
       index: 0,
       message: {
@@ -1182,16 +1278,19 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
         content: text.length > 0 ? text : null,
         // Every Chat answer message has a refusal, null unless the model refused.
         refusal: refusal.length > 0 ? refusal : null,
+        ...(annotations.length > 0 ? { annotations } : {}),
         ...(response.reasoning ? { reasoning_content: response.reasoning } : {}),
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
       },
       finish_reason: chatFinishReason(response.stopReason, toolCalls.length > 0),
+      // Every Chat choice has its log probabilities, null when none were asked for.
+      logprobs: null,
     }],
-    usage: openAIChatUsage(response.usage),
+    ...(response.usage.unreported ? {} : { usage: openAIChatUsage(response.usage) }),
   };
 }
 
-export function renderCanonicalResponseToOpenAIResponsesBody(response: CanonicalLlmResponse): Record<string, unknown> {
+export function renderCanonicalResponseToOpenAIResponsesBody(response: CanonicalLlmResponse, echo: ResponsesEcho = {}): Record<string, unknown> {
   type TextItem = Extract<CanonicalOutputItem, { type: 'text' }>;
   type RefusalItem = Extract<CanonicalOutputItem, { type: 'refusal' }>;
   const output: unknown[] = [];
@@ -1216,11 +1315,20 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
   let messages = 0;
   const closeSegment = (): void => {
     const segmentText = segment.filter((item) => item.type === 'text').map((item) => item.text).join('');
+    const segmentCitations: unknown[] = [];
+    let offset = 0;
+    for (const item of segment) {
+      if (item.type !== 'text') continue;
+      for (const citation of item.annotations ?? []) {
+        segmentCitations.push({ type: 'url_citation', start_index: citation.startIndex + offset, end_index: citation.endIndex + offset, title: citation.title, url: citation.url });
+      }
+      offset += item.text.length;
+    }
     const segmentRefusal = segment.filter((item) => item.type === 'refusal').map((item) => item.text).join('');
     const phase = segment.find((item): item is TextItem => item.type === 'text' && item.phase !== undefined)?.phase
       ?? (hasToolCalls ? 'commentary' : undefined);
     const writtenLast = last !== undefined && segment.includes(last as TextItem | RefusalItem);
-    const textPart = segmentText.length > 0 ? [{ type: 'output_text', text: segmentText, annotations: [] }] : [];
+    const textPart = segmentText.length > 0 ? [{ type: 'output_text', text: segmentText, annotations: segmentCitations }] : [];
     const refusalPart = segmentRefusal.length > 0 ? [{ type: 'refusal', refusal: segmentRefusal }] : [];
     segment = [];
     if (textPart.length === 0 && refusalPart.length === 0) return;
@@ -1280,11 +1388,28 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     ...terminal,
     // Every Response has an error, null unless it failed.
     error: null,
-    created_at: Math.floor(Date.now() / 1000),
+    created_at: response.created ?? Math.floor(Date.now() / 1000),
+    ...responsesEchoFields(echo),
     output,
     output_text: text,
     ...(response.endTurn !== undefined ? { end_turn: response.endTurn } : {}),
-    usage: openAIResponsesUsage(response.usage),
+    ...(response.usage.unreported ? {} : { usage: openAIResponsesUsage(response.usage) }),
+  };
+}
+
+/**
+ * The fields every Response repeats from its request, as the client sent them (see ResponsesEcho), each with
+ * the API's default when the request left it out.
+ */
+export function responsesEchoFields(echo: ResponsesEcho): Record<string, unknown> {
+  return {
+    instructions: echo.instructions ?? null,
+    metadata: echo.metadata ?? {},
+    temperature: echo.temperature ?? null,
+    top_p: echo.top_p ?? null,
+    tools: echo.tools ?? [],
+    tool_choice: echo.tool_choice ?? 'auto',
+    parallel_tool_calls: echo.parallel_tool_calls ?? true,
   };
 }
 
@@ -1323,7 +1448,22 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
     // Never null in a whole Messages answer: one that ended without saying why stopped on its own, or to call its tools.
     stop_reason: anthropicStopReasonFor(response, content.some((block) => block.type === 'tool_use')),
     stop_sequence: null,
-    usage: anthropicUsage(response.usage),
+    usage: anthropicMessageUsage(response.usage),
+  };
+}
+
+/**
+ * The usage of a whole Messages answer, with every field the Messages API types it with: a count the seller
+ * did not report, and a breakdown no other API has, are null.
+ */
+function anthropicMessageUsage(usage: ReportedUsage): Record<string, unknown> {
+  return {
+    cache_creation_input_tokens: null,
+    cache_read_input_tokens: null,
+    ...anthropicUsage(usage),
+    cache_creation: null,
+    server_tool_use: null,
+    service_tier: null,
   };
 }
 

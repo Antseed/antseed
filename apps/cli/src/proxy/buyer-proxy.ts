@@ -5982,6 +5982,7 @@ export class BuyerProxy {
         includeReasoning: transformed.includeReasoning,
         namespacedTools: transformed.namespacedTools,
         maxOutputTokens: transformed.maxOutputTokens,
+        ...(transformed.responseEcho ? { responseEcho: transformed.responseEcho } : {}),
       }
       adaptResponse = (response: SerializedHttpResponse) =>
         transformResponse(response, { ...answerTranslation, streamRequested: transformed.streamRequested }) ?? response

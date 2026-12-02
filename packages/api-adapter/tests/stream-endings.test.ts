@@ -492,7 +492,8 @@ describe('a Responses stream that ends with response.incomplete', () => {
     const answer = notStreamed(reason, MESSAGES);
     expect(answer.stop_reason).toBe(stopReason);
     expect(delta.delta.stop_reason).toBe(answer.stop_reason);
-    expect(delta.usage).toMatchObject(answer.usage);
+    // The counts match; a whole answer's usage also has the fields only it types (null here).
+    expect(delta.usage).toMatchObject({ input_tokens: answer.usage.input_tokens, output_tokens: answer.usage.output_tokens });
   });
 
   it.each([
