@@ -1195,14 +1195,14 @@ function textFromContent(value: unknown): string {
   return String(value);
 }
 
+/** The text of one Responses output message: its parts as they are, joined as the OpenAI SDK's `output_text` joins them. */
 function textFromResponsesContent(value: unknown): string {
   if (typeof value === 'string') return value;
   if (!Array.isArray(value)) return '';
   return value
     .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
     .map((part) => typeof part.text === 'string' ? part.text : '')
-    .filter((text) => text.length > 0)
-    .join('\n');
+    .join('');
 }
 
 /** True when any block in this value carries a `cache_control` marker. */
