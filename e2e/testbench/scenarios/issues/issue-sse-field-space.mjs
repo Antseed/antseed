@@ -29,6 +29,19 @@ function translatedFrames(text) {
     });
 }
 
+/** A `data:` line's JSON (the one space after the colon is optional), or undefined when it is not JSON, like `[DONE]`. */
+function dataJson(line) {
+  if (!line.startsWith('data:')) return undefined;
+  try {
+    return JSON.parse(line.slice(5).replace(/^ /, ''));
+  } catch {
+    return undefined;
+  }
+}
+
+/** A chunk with a usage object: the one the seller rewrites with its price (`usage: null` passes untouched). */
+const isUsageEvent = (event) => event?.usage !== null && typeof event?.usage === 'object';
+
 const everyFrameNamed = (frames) => frames.length > 0 && frames.every(({ name, event }) => typeof name === 'string' && name.length > 0 && name === event.type);
 
 export async function run(tb) {
@@ -48,8 +61,23 @@ export async function run(tb) {
   const replies = [native, messages, responses].map((reply) => ({ status: reply.status, type: reply.headers['content-type'] }));
   tb.check('all three requests were answered with an event stream', replies.every((reply) => reply.status === 200 && reply.type?.includes('text/event-stream')), replies);
 
-  const nativeLines = native.text.split('\n').filter((line) => line.length > 0);
-  tb.check('the upstream wrote its SSE lines with no space after the colon', nativeLines.length > 0 && nativeLines.every((line) => line.startsWith('data:') && !line.startsWith('data: ')), native.text.slice(0, 300));
+  const nativeLines = native.text.split('\n').filter((line) => line.length > 0).map((line) => ({ line, event: dataJson(line) }));
+  tb.check('every line a Chat Completions client read is a data line', nativeLines.length > 0 && nativeLines.every(({ line }) => line.startsWith('data:')), native.text.slice(0, 300));
+  // The seller rewrites each usage event to carry its own price, and writes that line with the space; the same
+  // event either way. Every other line passes as the upstream wrote it.
+  const usageLines = nativeLines.filter(({ event }) => isUsageEvent(event));
+  const passedLines = nativeLines.filter(({ event }) => !isUsageEvent(event));
+  const compact = ({ line }) => line.startsWith('data:') && !line.startsWith('data: ');
+  tb.check(
+    'the upstream wrote its SSE lines with no space after the colon, and they pass as written',
+    passedLines.every(compact) && passedLines.some((entry) => compact(entry) && typeof entry.event?.choices?.[0]?.delta?.content === 'string' && entry.event.choices[0].delta.content.length > 0),
+    passedLines.map(({ line }) => line.slice(0, 120)),
+  );
+  tb.check(
+    'the usage line carries the seller\'s price as its estimated cost',
+    usageLines.length === 1 && usageLines[0].event.usage.estimated_cost === Number(cost) / 1e6,
+    { usageLines: usageLines.map(({ line }) => line), costMicroUsdc: String(cost) },
+  );
   const nativeAnswer = parseSse(native.text);
   tb.check('a Chat Completions client got the whole answer as written', nativeAnswer.content === answer && nativeAnswer.done && nativeAnswer.usage?.total_tokens === MOCK_USAGE.total_tokens, nativeAnswer);
   const upstream = await served();
