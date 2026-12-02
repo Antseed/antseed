@@ -590,3 +590,128 @@ describe('the service tier toward a Chat Completions seller', () => {
     expect(translatedBody(CHAT, RESPONSES, { messages: [{ role: 'user', content: 'x' }], service_tier: 'fast' }).service_tier).toBe('fast');
   });
 });
+
+describe('prompt-cache breakpoints and options', () => {
+  const breakpoint = { mode: 'explicit' };
+  const longBreakpoint = { mode: 'explicit', ttl: '12h' };
+  const cacheFields = { prompt_cache_options: { mode: 'explicit', ttl: '30m' }, prompt_cache_retention: '24h' };
+
+  it('keeps prompt-cache breakpoints, prompt_cache_options and prompt_cache_retention between Chat Completions and Responses', () => {
+    const responses = translatedBody(CHAT, RESPONSES, {
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: 'You are a careful assistant.', prompt_cache_breakpoint: breakpoint }] },
+        { role: 'user', content: [{ type: 'text', text: 'Here is the manual.', prompt_cache_breakpoint: longBreakpoint }, { type: 'text', text: 'What does it say?' }] },
+      ],
+      ...cacheFields,
+    });
+    // Top-level instructions take no breakpoint, so the system prompt that carries one is a developer message.
+    expect(responses).not.toHaveProperty('instructions');
+    expect(responses.input).toEqual([
+      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'You are a careful assistant.', prompt_cache_breakpoint: breakpoint }] },
+      {
+        type: 'message',
+        role: 'user',
+        content: [
+          { type: 'input_text', text: 'Here is the manual.', prompt_cache_breakpoint: longBreakpoint },
+          { type: 'input_text', text: 'What does it say?' },
+        ],
+      },
+    ]);
+    expect(responses).toMatchObject(cacheFields);
+
+    const chat = translatedBody(RESPONSES, CHAT, {
+      input: [
+        { role: 'developer', content: [{ type: 'input_text', text: 'You are a careful assistant.', prompt_cache_breakpoint: breakpoint }] },
+        { role: 'user', content: [{ type: 'input_text', text: 'Here is the manual.', prompt_cache_breakpoint: longBreakpoint }, { type: 'input_text', text: 'What does it say?' }] },
+      ],
+      ...cacheFields,
+    });
+    expect(chat.messages).toEqual([
+      { role: 'system', content: [{ type: 'text', text: 'You are a careful assistant.', prompt_cache_breakpoint: breakpoint }] },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Here is the manual.', prompt_cache_breakpoint: longBreakpoint },
+          { type: 'text', text: 'What does it say?' },
+        ],
+      },
+    ]);
+    expect(chat).toMatchObject(cacheFields);
+  });
+
+  it('sends a request without breakpoints as before: its instructions top-level and its text as one string', () => {
+    const responses = translatedBody(CHAT, RESPONSES, { messages: [{ role: 'system', content: 'Be brief.' }, { role: 'user', content: 'Hi' }] });
+    expect(responses.instructions).toBe('Be brief.');
+    const chat = translatedBody(RESPONSES, CHAT, { instructions: 'Be brief.', input: [{ role: 'user', content: [{ type: 'input_text', text: 'Hi' }] }] });
+    expect(chat.messages).toEqual([{ role: 'system', content: 'Be brief.' }, { role: 'user', content: 'Hi' }]);
+  });
+
+  const system = 'You are a careful assistant who reads the manual first. '.repeat(100);
+  const manual = 'The manual explains every switch of the machine in detail. '.repeat(100);
+
+  it('an OpenAI request in explicit cache mode with no breakpoints writes no cache_control to Messages', () => {
+    const fromChat = { messages: [{ role: 'system', content: system }, { role: 'user', content: manual }], prompt_cache_options: { mode: 'explicit' } };
+    const fromResponses = { instructions: system, input: manual, prompt_cache_options: { mode: 'explicit' } };
+    expect(system.length + manual.length).toBeGreaterThan(7_000);
+    for (const [from, body] of [[CHAT, fromChat], [RESPONSES, fromResponses]] as const) {
+      const messages = translatedBody(from, MESSAGES, body);
+      expect(JSON.stringify(messages)).not.toContain('cache_control');
+      // The same request in the default implicit mode still gets the breakpoints the seller caches by.
+      const { prompt_cache_options: _options, ...implicit } = body;
+      expect(JSON.stringify(translatedBody(from, MESSAGES, implicit))).toContain('cache_control');
+    }
+  });
+
+  it('an OpenAI request\'s explicit breakpoints become cache_control on the same Messages blocks', () => {
+    const shortSystem = 'You are a careful assistant who reads the manual first. '.repeat(10);
+    const shortManual = 'The manual explains every switch of the machine in detail. '.repeat(80);
+    expect(shortSystem.length + shortManual.length).toBeLessThan(6_000);
+    const fromChat = (text: string, options?: Record<string, unknown>) => ({
+      messages: [
+        { role: 'system', content: [{ type: 'text', text: shortSystem, prompt_cache_breakpoint: breakpoint }] },
+        { role: 'user', content: [{ type: 'text', text, prompt_cache_breakpoint: { mode: 'explicit', ttl: '30m' } }, { type: 'text', text: 'What does it say?' }] },
+      ],
+      ...(options ? { prompt_cache_options: options } : {}),
+    });
+    const fromResponses = (text: string, options?: Record<string, unknown>) => ({
+      input: [
+        { role: 'developer', content: [{ type: 'input_text', text: shortSystem, prompt_cache_breakpoint: breakpoint }] },
+        { role: 'user', content: [{ type: 'input_text', text, prompt_cache_breakpoint: { mode: 'explicit', ttl: '30m' } }, { type: 'input_text', text: 'What does it say?' }] },
+      ],
+      ...(options ? { prompt_cache_options: options } : {}),
+    });
+    for (const [from, body] of [[CHAT, fromChat], [RESPONSES, fromResponses]] as const) {
+      const messages = translatedBody(from, MESSAGES, body(shortManual, { mode: 'explicit' }));
+      // A 30m or 12h lifetime is longer than Messages' default five minutes, so it asks for Messages' 1h; and a
+      // longer lifetime must come first in Messages, so the system prompt's breakpoint before it gets 1h too.
+      expect(messages.system).toEqual([{ type: 'text', text: shortSystem, cache_control: { type: 'ephemeral', ttl: '1h' } }]);
+      expect(messages.messages).toEqual([{
+        role: 'user',
+        content: [
+          { type: 'text', text: shortManual, cache_control: { type: 'ephemeral', ttl: '1h' } },
+          { type: 'text', text: 'What does it say?' },
+        ],
+      }]);
+      expect(messages).not.toHaveProperty('prompt_cache_options');
+      // The same request in the default implicit mode keeps them.
+      const implicit = translatedBody(from, MESSAGES, body(shortManual));
+      expect(implicit.system).toEqual(messages.system);
+      expect(implicit.messages).toEqual(messages.messages);
+
+      // In implicit mode a prompt long enough to cache gets the turn that ends it cached too, where OpenAI places
+      // its implicit breakpoint.
+      const long = translatedBody(from, MESSAGES, body(manual));
+      expect(long.messages[0].content[1]).toEqual({ type: 'text', text: 'What does it say?', cache_control: { type: 'ephemeral' } });
+    }
+  });
+
+  it('writes at most the latest four explicit breakpoints to Messages, as OpenAI does', () => {
+    const turns = Array.from({ length: 6 }, (_, i) => [
+      { role: 'user', content: [{ type: 'text', text: `Question ${i}`, prompt_cache_breakpoint: breakpoint }] },
+      { role: 'assistant', content: `Answer ${i}` },
+    ]).flat();
+    const messages = translatedBody(CHAT, MESSAGES, { messages: [...turns, { role: 'user', content: 'Last' }], prompt_cache_options: { mode: 'explicit' } });
+    const marked = messages.messages.flatMap((message: { content: Array<Record<string, unknown>> }) => message.content.filter((block) => block.cache_control !== undefined).map((block) => block.text));
+    expect(marked).toEqual(['Question 2', 'Question 3', 'Question 4', 'Question 5']);
+  });
+});

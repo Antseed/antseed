@@ -134,8 +134,17 @@ export function anthropicReasoningEffortFields(effort: string): Record<string, u
   return { output_config: { effort: effort === OPENAI_LOWEST_EFFORT ? MESSAGES_LOWEST_EFFORT : effort } };
 }
 
+/**
+ * An OpenAI explicit prompt-cache breakpoint (`prompt_cache_breakpoint`, mode `explicit`): the reusable prefix
+ * ends after the part that carries it. `ttl` is its own minimum lifetime (`30m` or `12h`); without it, the
+ * request's `prompt_cache_options.ttl` applies.
+ */
+export interface CanonicalPromptCacheBreakpoint {
+  ttl?: string;
+}
+
 export type CanonicalContentPart =
-  | { type: 'text'; text: string }
+  | { type: 'text'; text: string; cacheBreakpoint?: CanonicalPromptCacheBreakpoint }
   | {
     type: 'image';
     url?: string;
@@ -143,6 +152,7 @@ export type CanonicalContentPart =
     data?: string;
     /** The OpenAI protocols' `detail` (`auto`, `low`, `high` or `original`), kept only when it is one of them; Messages has none. */
     detail?: string;
+    cacheBreakpoint?: CanonicalPromptCacheBreakpoint;
   }
   | CanonicalPdfFile;
 
@@ -158,6 +168,7 @@ export interface CanonicalPdfFile {
   url?: string;
   /** The client's name for it: a Messages document's `title`, an OpenAI file's `filename`. */
   filename?: string;
+  cacheBreakpoint?: CanonicalPromptCacheBreakpoint;
 }
 
 const PDF_MEDIA_TYPE = 'application/pdf';
@@ -186,13 +197,11 @@ export type CanonicalInputItem =
 export type CanonicalToolOutput = string | CanonicalContentPart[];
 
 /**
- * Where a prompt prefix ends and may be cached by the seller's upstream.
- *
- * Only Anthropic expresses this in the request (`cache_control` markers); the
- * OpenAI protocols cache prefixes automatically. Carrying the positions
- * through canonical form lets an Anthropic client's own breakpoints survive a
- * round trip, and lets a request that arrived without any get a standard set
- * on the way out to an Anthropic seller — which otherwise caches nothing.
+ * Where a Messages client's prompt prefix ends and may be cached by the seller's upstream (its `cache_control`
+ * markers). Carrying the positions through canonical form lets an Anthropic client's own breakpoints survive a
+ * round trip. An OpenAI client's explicit breakpoints are carried on their parts instead (see
+ * CanonicalPromptCacheBreakpoint), and a request that arrived without any gets a standard set on the way out to
+ * an Anthropic seller, which otherwise caches nothing (see resolveCachePlan).
  */
 export interface CanonicalCacheBreakpoints {
   /** End the cacheable prefix after the system prompt. */
@@ -241,6 +250,15 @@ export interface CanonicalLlmRequest {
    * renders it as `max_tokens: 0`; Chat Completions cannot express it (see `untranslatableRequest`).
    */
   cachePrewarm?: boolean;
+  /**
+   * The explicit breakpoints of the instructions (see CanonicalPromptCacheBreakpoint), each at the character
+   * offset in `instructions` where the part that carried it ends, in order.
+   */
+  instructionBreakpoints?: Array<CanonicalPromptCacheBreakpoint & { end: number }>;
+  /** The OpenAI APIs' `prompt_cache_options`: `mode` (`implicit` or `explicit`) and the request's `ttl`. */
+  promptCacheOptions?: { mode?: string; ttl?: string };
+  /** The OpenAI APIs' `prompt_cache_retention` (`in_memory` or `24h`), which Messages has no form for. */
+  promptCacheRetention?: string;
   /** The OpenAI APIs' `moderation` settings, carried between them as the client sent them. */
   moderation?: Record<string, unknown>;
   /** A stable id of the client's end user (OpenAI's `safety_identifier`; a Messages `metadata.user_id`). */
@@ -452,7 +470,8 @@ export function renderCanonicalRequestToOpenAIChatBody(
   const messages: unknown[] = [];
   const reasoningOf = (item: { reasoning?: string }): string | undefined => (options.reasoningContent ? item.reasoning : undefined);
   if (request.instructions !== undefined && request.instructions.length > 0) {
-    messages.push({ role: 'system', content: request.instructions });
+    const parts = instructionParts(request);
+    messages.push({ role: 'system', content: parts ? renderCanonicalContentToOpenAIChat(parts) : request.instructions });
   }
 
   // A Chat tool message holds only text. The images and files of a run of tool results follow it in one user
@@ -609,10 +628,14 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
     });
   }
 
+  // Top-level instructions take no breakpoint (the prompt caching guide), so instructions that carry one lead the
+  // input as a developer message, where the guide puts reusable instructions.
+  const parts = instructionParts(request);
+  if (parts) input.unshift({ type: 'message', role: 'developer', content: renderCanonicalContentToOpenAIResponses(parts) });
   const body: Record<string, unknown> = {
     ...(request.model ? { model: request.model } : {}),
     input,
-    ...(request.instructions !== undefined ? { instructions: request.instructions } : {}),
+    ...(request.instructions !== undefined && !parts ? { instructions: request.instructions } : {}),
     stream: request.stream,
     // A translated request carries its whole conversation and never refers back to a stored response, so
     // nothing is kept on the seller's upstream for it.
@@ -639,7 +662,7 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   return body;
 }
 
-/** The fields both OpenAI APIs name alike: moderation, the safety identifier and the service tier. */
+/** The fields both OpenAI APIs name alike: moderation, the safety identifier, the service tier and prompt caching. */
 function assignOpenAIShared(body: Record<string, unknown>, request: CanonicalLlmRequest): void {
   if (request.moderation) body.moderation = request.moderation;
   // A longer one (a Messages user_id may have 512 characters) is left out, as metadata that does not fit is.
@@ -647,6 +670,8 @@ function assignOpenAIShared(body: Record<string, unknown>, request: CanonicalLlm
     body.safety_identifier = request.safetyIdentifier;
   }
   if (request.serviceTier) body.service_tier = request.serviceTier;
+  if (request.promptCacheOptions) body.prompt_cache_options = { ...request.promptCacheOptions };
+  if (request.promptCacheRetention) body.prompt_cache_retention = request.promptCacheRetention;
 }
 
 /**
@@ -670,18 +695,85 @@ const EPHEMERAL_CACHE_CONTROL = { type: 'ephemeral' } as const;
  */
 const MIN_SYNTHESIZED_CACHE_CHARS = 6_000;
 
+/** A Messages `cache_control`: the default five-minute lifetime, or the one-hour one. */
+type AnthropicCacheControl = { type: 'ephemeral'; ttl?: '1h' };
+
+const ONE_HOUR_CACHE_CONTROL: AnthropicCacheControl = { type: 'ephemeral', ttl: '1h' };
+
 /**
- * Breakpoints to render for an Anthropic seller. A request that carried its
- * own is reproduced verbatim — the client knows its prompt best. One that
- * carried none (every OpenAI-protocol client, which never declares them) gets
- * the standard pair: after the tools + system preamble, and after the last
- * turn, so the next turn reads back everything before its own input.
+ * The Messages cache_control for an OpenAI breakpoint lifetime. Messages has five minutes (its default) and one
+ * hour; an OpenAI lifetime (`30m`, `12h`) is a minimum, so it asks for the hour.
  */
-function resolveCacheBreakpoints(request: CanonicalLlmRequest): CanonicalCacheBreakpoints {
+function anthropicCacheControl(ttl: string | undefined): AnthropicCacheControl {
+  return ttl !== undefined ? ONE_HOUR_CACHE_CONTROL : EPHEMERAL_CACHE_CONTROL;
+}
+
+/** A cache_control to place, held by reference so the order rule (see orderCacheLifetimes) can lengthen it. */
+interface CacheMarker {
+  control: AnthropicCacheControl;
+}
+
+/** Where a request to an Anthropic seller ends its cacheable prefixes, and with which lifetime. */
+interface AnthropicCachePlan {
+  /** Markers in the system prompt, at the character offset where each prefix ends. */
+  instructions: Array<CacheMarker & { end: number }>;
+  /** A marker after the tool definitions. */
+  tools?: CacheMarker;
+  /** Markers after the input items at these indices. */
+  inputIndices: Map<number, CacheMarker>;
+  /** Markers on the blocks these parts become (an OpenAI client's explicit breakpoints). */
+  parts: Map<CanonicalContentPart, CacheMarker>;
+}
+
+/** OpenAI writes up to four breakpoints a request: the latest four explicit ones, or three and its implicit one. */
+const OPENAI_MAX_CACHE_WRITES = 4;
+
+/**
+ * Breakpoints to render for an Anthropic seller. A request that carried its own Messages breakpoints is
+ * reproduced verbatim: the client knows its prompt best. An OpenAI request's explicit breakpoints
+ * (`prompt_cache_breakpoint`) go on the blocks their parts become, the latest four in `explicit` mode, or the
+ * latest three and one at the end of the request (OpenAI's implicit breakpoint) in the default `implicit` mode.
+ * One that carried none gets the standard pair in `implicit` mode (after the tools + system preamble, and after
+ * the last turn, so the next turn reads back everything before its own input), and none in `explicit` mode:
+ * "If there are no explicit breakpoints, the request does not use prompt caching" (prompt_cache_options.mode).
+ */
+function resolveCachePlan(request: CanonicalLlmRequest): AnthropicCachePlan {
+  const plan: AnthropicCachePlan = { instructions: [], inputIndices: new Map(), parts: new Map() };
   const declared = request.cacheBreakpoints;
   if (declared && (declared.instructions || declared.tools || declared.inputIndices.length > 0)) {
-    return declared;
+    if (declared.instructions && request.instructions !== undefined) {
+      plan.instructions.push({ end: request.instructions.length, control: EPHEMERAL_CACHE_CONTROL });
+    }
+    if (declared.tools) plan.tools = { control: EPHEMERAL_CACHE_CONTROL };
+    for (const index of declared.inputIndices) plan.inputIndices.set(index, { control: EPHEMERAL_CACHE_CONTROL });
+    return plan;
   }
+
+  const requestTtl = request.promptCacheOptions?.ttl;
+  const explicitMode = request.promptCacheOptions?.mode === 'explicit';
+  const explicit: Array<{ end: number } | { part: CanonicalContentPart }> = [];
+  const ttlOf = new Map<object, string | undefined>();
+  for (const breakpoint of request.instructionBreakpoints ?? []) {
+    const entry = { end: breakpoint.end };
+    ttlOf.set(entry, breakpoint.ttl ?? requestTtl);
+    explicit.push(entry);
+  }
+  for (const item of request.input) {
+    if (item.type !== 'message') continue;
+    for (const part of item.content) {
+      if (!part.cacheBreakpoint || !rendersAnthropicBlock(part)) continue;
+      const entry = { part };
+      ttlOf.set(entry, part.cacheBreakpoint.ttl ?? requestTtl);
+      explicit.push(entry);
+    }
+  }
+  const kept = explicit.slice(-(explicitMode ? OPENAI_MAX_CACHE_WRITES : OPENAI_MAX_CACHE_WRITES - 1));
+  for (const entry of kept) {
+    const marker = { control: anthropicCacheControl(ttlOf.get(entry)) };
+    if ('part' in entry) plan.parts.set(entry.part, marker);
+    else plan.instructions.push({ ...marker, end: entry.end });
+  }
+  if (explicitMode) return orderCacheLifetimes(request, plan);
 
   const instructionsLength = request.instructions?.length ?? 0;
   const inputLength = request.input.reduce((total, item) => (
@@ -689,23 +781,81 @@ function resolveCacheBreakpoints(request: CanonicalLlmRequest): CanonicalCacheBr
   ), 0);
   // A prewarm (max_tokens 0) is sent only to write the cache, which Messages writes only at a
   // breakpoint: it always gets one, whatever its length (tool definitions are not counted above).
-  if (!request.cachePrewarm && instructionsLength + inputLength < MIN_SYNTHESIZED_CACHE_CHARS) {
-    return { instructions: false, tools: false, inputIndices: [] };
-  }
+  if (!request.cachePrewarm && instructionsLength + inputLength < MIN_SYNTHESIZED_CACHE_CHARS) return orderCacheLifetimes(request, plan);
 
-  return {
-    // Tools sit before the system prompt in Anthropic's prefix order, so one
-    // marker after the system prompt already covers both.
-    instructions: instructionsLength > 0,
-    tools: instructionsLength === 0 && (request.tools?.length ?? 0) > 0,
-    inputIndices: request.input.length > 0 ? [request.input.length - 1] : [],
-  };
+  const last = request.input.length - 1;
+  if (kept.length > 0) {
+    if (last >= 0) plan.inputIndices.set(last, { control: anthropicCacheControl(requestTtl) });
+    return orderCacheLifetimes(request, plan);
+  }
+  // Tools sit before the system prompt in Anthropic's prefix order, so one
+  // marker after the system prompt already covers both.
+  if (instructionsLength > 0) plan.instructions.push({ end: instructionsLength, control: anthropicCacheControl(requestTtl) });
+  else if ((request.tools?.length ?? 0) > 0) plan.tools = { control: anthropicCacheControl(requestTtl) };
+  if (last >= 0) plan.inputIndices.set(last, { control: anthropicCacheControl(requestTtl) });
+  return orderCacheLifetimes(request, plan);
+}
+
+/**
+ * Messages requires a longer-lived cache entry to come before a shorter one: "a 1-hour cache entry must appear
+ * before any 5-minute cache entries" (prompt caching, mixing TTLs). Each marker before a one-hour marker gets the
+ * hour too, in Messages' prefix order: tools, system, then the messages.
+ */
+function orderCacheLifetimes(request: CanonicalLlmRequest, plan: AnthropicCachePlan): AnthropicCachePlan {
+  const ordered: CacheMarker[] = [
+    ...(plan.tools ? [plan.tools] : []),
+    ...[...plan.instructions].sort((a, b) => a.end - b.end),
+  ];
+  for (const [index, item] of request.input.entries()) {
+    if (item.type === 'message') {
+      for (const part of item.content) {
+        const marker = plan.parts.get(part);
+        if (marker) ordered.push(marker);
+      }
+    }
+    const marker = plan.inputIndices.get(index);
+    if (marker) ordered.push(marker);
+  }
+  let laterHour = false;
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const marker = ordered[i]!;
+    if (marker.control.ttl === '1h') laterHour = true;
+    else if (laterHour) marker.control = ONE_HOUR_CACHE_CONTROL;
+  }
+  return plan;
+}
+
+/** Whether a part becomes a Messages block (see renderCanonicalContentToAnthropic), which can carry a cache_control. */
+function rendersAnthropicBlock(part: CanonicalContentPart): boolean {
+  if (part.type === 'text') return part.text.length > 0;
+  if (part.type === 'file') return part.data !== undefined || part.url !== undefined;
+  return Boolean(part.data && part.mediaType) || Boolean(part.url);
+}
+
+/**
+ * The system prompt as Messages text blocks, split where its cache markers are, each block that ends at one
+ * carrying it; the plain string when it has none.
+ */
+function anthropicSystem(instructions: string, markers: AnthropicCachePlan['instructions']): string | Array<Record<string, unknown>> {
+  if (markers.length === 0) return instructions;
+  const blocks: Array<Record<string, unknown>> = [];
+  let start = 0;
+  for (const { end, control } of [...markers].sort((a, b) => a.end - b.end)) {
+    if (end > start && end <= instructions.length) {
+      blocks.push({ type: 'text', text: instructions.slice(start, end), cache_control: control });
+      start = end;
+    } else if (end === start && blocks.length > 0) {
+      blocks[blocks.length - 1]!.cache_control = control;
+    }
+  }
+  if (start < instructions.length) blocks.push({ type: 'text', text: instructions.slice(start) });
+  return blocks;
 }
 
 export function renderCanonicalRequestToAnthropicMessagesBody(source: CanonicalLlmRequest): Record<string, unknown> {
   let request = source;
   const messages: Array<{ role: 'user' | 'assistant'; content: unknown[] }> = [];
-  const breakpoints = resolveCacheBreakpoints(request);
+  const plan = resolveCachePlan(request);
 
   const appendBlock = (role: 'user' | 'assistant', block: Record<string, unknown>): void => {
     const previous = messages[messages.length - 1];
@@ -716,17 +866,17 @@ export function renderCanonicalRequestToAnthropicMessagesBody(source: CanonicalL
     messages.push({ role, content: [block] });
   };
 
-  const markLastBlock = (): void => {
+  const markLastBlock = (control: AnthropicCacheControl): void => {
     const lastMessage = messages[messages.length - 1];
     const lastBlock = lastMessage?.content[lastMessage.content.length - 1];
     if (lastBlock && typeof lastBlock === 'object') {
-      (lastBlock as Record<string, unknown>).cache_control = EPHEMERAL_CACHE_CONTROL;
+      (lastBlock as Record<string, unknown>).cache_control = control;
     }
   };
 
   for (const [index, item] of request.input.entries()) {
     if (item.type === 'message') {
-      for (const part of renderCanonicalContentToAnthropic(item.content)) appendBlock(item.role, part);
+      for (const part of renderCanonicalContentToAnthropic(item.content, plan.parts)) appendBlock(item.role, part);
     } else if (item.type === 'function_call') {
       appendBlock('assistant', {
         type: 'tool_use',
@@ -741,13 +891,15 @@ export function renderCanonicalRequestToAnthropicMessagesBody(source: CanonicalL
         content: typeof item.output === 'string' ? item.output : renderCanonicalContentToAnthropic(item.output),
       });
     }
-    if (breakpoints.inputIndices.includes(index)) markLastBlock();
+    const marker = plan.inputIndices.get(index);
+    if (marker) markLastBlock(marker.control);
   }
 
   // A request that is only instructions (a Responses `instructions` with no input) has them as its one turn:
   // Messages answers a user turn, and a request without one is refused.
   if (messages.length === 0 && request.instructions !== undefined && request.instructions.trim().length > 0) {
-    messages.push({ role: 'user', content: [{ type: 'text', text: request.instructions }] });
+    const system = anthropicSystem(request.instructions, plan.instructions);
+    messages.push({ role: 'user', content: typeof system === 'string' ? [{ type: 'text', text: system }] : system });
     request = { ...request, instructions: undefined };
   }
   const body: Record<string, unknown> = {
@@ -755,11 +907,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(source: CanonicalL
     messages,
     stream: request.stream,
   };
-  if (request.instructions !== undefined) {
-    body.system = breakpoints.instructions
-      ? [{ type: 'text', text: request.instructions, cache_control: EPHEMERAL_CACHE_CONTROL }]
-      : request.instructions;
-  }
+  if (request.instructions !== undefined) body.system = anthropicSystem(request.instructions, plan.instructions);
   body.max_tokens = request.cachePrewarm
     ? 0
     : typeof request.maxOutputTokens === 'number'
@@ -789,11 +937,9 @@ export function renderCanonicalRequestToAnthropicMessagesBody(source: CanonicalL
   const choice = request.toolChoice;
   const allowed = typeof choice === 'object' && choice.type === 'allowed_tools' ? new Set(choice.names) : null;
   const tools = renderCanonicalToolsToAnthropic(allowed ? request.tools?.filter((tool) => allowed.has(tool.name)) : request.tools);
-  if (tools) {
-    if (breakpoints.tools) {
-      const lastTool = tools[tools.length - 1];
-      if (lastTool) lastTool.cache_control = EPHEMERAL_CACHE_CONTROL;
-    }
+  if (tools && plan.tools) {
+    const lastTool = tools[tools.length - 1];
+    if (lastTool) lastTool.cache_control = plan.tools.control;
   }
   const toolChoice = renderCanonicalToolChoiceToAnthropic(request.toolChoice, request.parallelToolCalls);
   assignToolsAndToolChoice(body, tools, toolChoice);
@@ -1055,6 +1201,19 @@ function readOpenAIShared(request: CanonicalLlmRequest, body: Record<string, unk
   if (isPlainObject(body.moderation)) request.moderation = body.moderation;
   if (typeof body.safety_identifier === 'string' && body.safety_identifier.length > 0) request.safetyIdentifier = body.safety_identifier;
   if (typeof body.service_tier === 'string' && body.service_tier.length > 0) request.serviceTier = body.service_tier;
+  // Both APIs take `mode` and `ttl`; a Responses prewarm is read on its own (cachePrewarm), and a comparison
+  // response id refers to a response its provider stores (see untranslatableRequest).
+  if (isPlainObject(body.prompt_cache_options)) {
+    const { mode, ttl } = body.prompt_cache_options;
+    const options = {
+      ...(typeof mode === 'string' && mode.length > 0 ? { mode } : {}),
+      ...(typeof ttl === 'string' && ttl.length > 0 ? { ttl } : {}),
+    };
+    if (Object.keys(options).length > 0) request.promptCacheOptions = options;
+  }
+  if (typeof body.prompt_cache_retention === 'string' && body.prompt_cache_retention.length > 0) {
+    request.promptCacheRetention = body.prompt_cache_retention;
+  }
 }
 
 /** The legacy `function_call` choice as the `tool_choice` it stands for. */
@@ -1748,7 +1907,7 @@ function placeInstructionMessages(request: CanonicalLlmRequest, messages: Instru
   const answerable = last?.type === 'function_call_output' || (last?.type === 'message' && last.role === 'user');
   for (const { itemsBefore, content } of messages) {
     if (itemsBefore < end || answerable) {
-      appendInstructions(request, textFromCanonicalContent(content));
+      appendInstructionParts(request, content);
       continue;
     }
     const turn = content.filter(carriesContent);
@@ -1770,6 +1929,47 @@ function carriesContent(part: CanonicalContentPart): boolean {
 function appendInstructions(request: CanonicalLlmRequest, text: string): void {
   if (text.trim().length === 0) return;
   request.instructions = request.instructions !== undefined ? `${request.instructions}\n\n${text}` : text;
+}
+
+/**
+ * Appends an instruction message's text (see textFromCanonicalContent), keeping each explicit prompt-cache
+ * breakpoint of its text parts at the offset in the instructions where its part ends.
+ */
+function appendInstructionParts(request: CanonicalLlmRequest, content: CanonicalContentPart[]): void {
+  const text = textFromCanonicalContent(content);
+  if (text.trim().length === 0) return;
+  const breakpoints: Array<CanonicalPromptCacheBreakpoint & { end: number }> = [];
+  let offset = request.instructions !== undefined ? request.instructions.length + 2 : 0;
+  let first = true;
+  for (const part of content) {
+    if (part.type !== 'text' || part.text.length === 0) continue;
+    // The parts join with a newline between them.
+    if (!first) offset += 1;
+    first = false;
+    offset += part.text.length;
+    if (part.cacheBreakpoint) breakpoints.push({ ...part.cacheBreakpoint, end: offset });
+  }
+  appendInstructions(request, text);
+  if (breakpoints.length > 0) request.instructionBreakpoints = [...(request.instructionBreakpoints ?? []), ...breakpoints];
+}
+
+/**
+ * The instructions as text parts that end where their explicit breakpoints are, each such part carrying its
+ * breakpoint; undefined when they carry none, and are sent as one string.
+ */
+function instructionParts(request: CanonicalLlmRequest): Array<Extract<CanonicalContentPart, { type: 'text' }>> | undefined {
+  const instructions = request.instructions;
+  const breakpoints = request.instructionBreakpoints;
+  if (instructions === undefined || !breakpoints || breakpoints.length === 0) return undefined;
+  const parts: Array<Extract<CanonicalContentPart, { type: 'text' }>> = [];
+  let start = 0;
+  for (const { end, ...breakpoint } of breakpoints) {
+    if (end <= start || end > instructions.length) continue;
+    parts.push({ type: 'text', text: instructions.slice(start, end), cacheBreakpoint: breakpoint });
+    start = end;
+  }
+  if (start < instructions.length) parts.push({ type: 'text', text: instructions.slice(start) });
+  return parts;
 }
 
 function normalizeResponseMessagePhase(value: unknown): CanonicalResponseMessagePhase | undefined {
@@ -1818,20 +2018,22 @@ function renderCanonicalContentToOpenAIChat(content: CanonicalContentPart[]): st
   const rendered: unknown[] = [];
   let carriesMoreThanText = false;
   for (const part of content) {
+    // A breakpoint is a field of its part, so content that carries one is sent as parts.
+    if (part.cacheBreakpoint) carriesMoreThanText = true;
     if (part.type === 'text') {
-      if (part.text.length > 0) rendered.push({ type: 'text', text: part.text });
+      if (part.text.length > 0) rendered.push({ type: 'text', text: part.text, ...openAIPromptCacheBreakpoint(part) });
       continue;
     }
     if (part.type === 'file') {
       // Chat Completions takes a file inline only, never by URL.
       if (part.data === undefined) continue;
-      rendered.push({ type: 'file', file: { filename: part.filename ?? DEFAULT_PDF_FILENAME, file_data: pdfDataUrl(part.data) } });
+      rendered.push({ type: 'file', file: { filename: part.filename ?? DEFAULT_PDF_FILENAME, file_data: pdfDataUrl(part.data) }, ...openAIPromptCacheBreakpoint(part) });
       carriesMoreThanText = true;
       continue;
     }
     const url = imageUrlFromCanonicalPart(part);
     if (!url) continue;
-    rendered.push({ type: 'image_url', image_url: { url, ...(part.detail ? { detail: part.detail } : {}) } });
+    rendered.push({ type: 'image_url', image_url: { url, ...(part.detail ? { detail: part.detail } : {}) }, ...openAIPromptCacheBreakpoint(part) });
     carriesMoreThanText = true;
   }
   return carriesMoreThanText ? rendered : textFromCanonicalContent(content);
@@ -1841,27 +2043,36 @@ function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[]
   const rendered: unknown[] = [];
   for (const part of content) {
     if (part.type === 'text') {
-      if (part.text.length > 0) rendered.push({ type: 'input_text', text: part.text });
+      if (part.text.length > 0) rendered.push({ type: 'input_text', text: part.text, ...openAIPromptCacheBreakpoint(part) });
       continue;
     }
     if (part.type === 'file') {
       if (part.data !== undefined) {
-        rendered.push({ type: 'input_file', filename: part.filename ?? DEFAULT_PDF_FILENAME, file_data: pdfDataUrl(part.data) });
+        rendered.push({ type: 'input_file', filename: part.filename ?? DEFAULT_PDF_FILENAME, file_data: pdfDataUrl(part.data), ...openAIPromptCacheBreakpoint(part) });
       } else if (part.url !== undefined) {
-        rendered.push({ type: 'input_file', ...(part.filename ? { filename: part.filename } : {}), file_url: part.url });
+        rendered.push({ type: 'input_file', ...(part.filename ? { filename: part.filename } : {}), file_url: part.url, ...openAIPromptCacheBreakpoint(part) });
       }
       continue;
     }
     const url = imageUrlFromCanonicalPart(part);
     // `detail` is required on a Responses input_image; `auto` is its default.
-    if (url) rendered.push({ type: 'input_image', image_url: url, detail: part.detail ?? 'auto' });
+    if (url) rendered.push({ type: 'input_image', image_url: url, detail: part.detail ?? 'auto', ...openAIPromptCacheBreakpoint(part) });
   }
   return rendered;
 }
 
-function renderCanonicalContentToAnthropic(content: CanonicalContentPart[]): Array<Record<string, unknown>> {
+function renderCanonicalContentToAnthropic(
+  content: CanonicalContentPart[],
+  markers?: ReadonlyMap<CanonicalContentPart, CacheMarker>,
+): Array<Record<string, unknown>> {
   const rendered: Array<Record<string, unknown>> = [];
   for (const part of content) {
+    const marker = markers?.get(part);
+    if (marker && rendersAnthropicBlock(part)) {
+      const [block] = renderCanonicalContentToAnthropic([part]);
+      rendered.push({ ...block, cache_control: marker.control });
+      continue;
+    }
     if (part.type === 'text') {
       if (part.text.length > 0) rendered.push({ type: 'text', text: part.text });
       continue;
@@ -1896,23 +2107,44 @@ function canonicalContentFromOpenAIChat(value: unknown): CanonicalContentPart[] 
   return value.flatMap((part): CanonicalContentPart[] => {
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
-    if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
-    // A refusal in the history stays in the conversation as what the assistant said.
-    if (block.type === 'refusal' && typeof block.refusal === 'string') return block.refusal.length > 0 ? [{ type: 'text', text: block.refusal }] : [];
-    if (block.type === 'image_url' && block.image_url && typeof block.image_url === 'object') {
-      const { url, detail } = block.image_url as Record<string, unknown>;
-      return typeof url === 'string' ? [canonicalImageFromUrl(url, detail)] : [];
-    }
-    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
-    if (block.type === 'file' && block.file && typeof block.file === 'object') {
-      // Chat Completions takes PDFs only, so its base64 data is a PDF with or without a data URL around it.
-      const { file_data: fileData, filename } = block.file as Record<string, unknown>;
-      if (typeof fileData !== 'string' || fileData.length === 0) return [];
-      const data = /^data:/i.test(fileData) ? pdfDataFromDataUrl(fileData) : fileData;
-      return data !== undefined ? [canonicalPdf({ data }, filename)] : [];
-    }
-    return [];
+    return canonicalPartOfOpenAIChat(block).map((canonical) => ({ ...canonical, ...promptCacheBreakpointOf(block) }));
   });
+}
+
+function canonicalPartOfOpenAIChat(block: Record<string, unknown>): CanonicalContentPart[] {
+  if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
+  // A refusal in the history stays in the conversation as what the assistant said.
+  if (block.type === 'refusal' && typeof block.refusal === 'string') return block.refusal.length > 0 ? [{ type: 'text', text: block.refusal }] : [];
+  if (block.type === 'image_url' && block.image_url && typeof block.image_url === 'object') {
+    const { url, detail } = block.image_url as Record<string, unknown>;
+    return typeof url === 'string' ? [canonicalImageFromUrl(url, detail)] : [];
+  }
+  if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
+  if (block.type === 'file' && block.file && typeof block.file === 'object') {
+    // Chat Completions takes PDFs only, so its base64 data is a PDF with or without a data URL around it.
+    const { file_data: fileData, filename } = block.file as Record<string, unknown>;
+    if (typeof fileData !== 'string' || fileData.length === 0) return [];
+    const data = /^data:/i.test(fileData) ? pdfDataFromDataUrl(fileData) : fileData;
+    return data !== undefined ? [canonicalPdf({ data }, filename)] : [];
+  }
+  return [];
+}
+
+/**
+ * An OpenAI content part's explicit prompt-cache breakpoint (`prompt_cache_breakpoint`), as the field its
+ * canonical part carries it in. Both OpenAI APIs define it alike on their text, image and file parts.
+ */
+function promptCacheBreakpointOf(block: Record<string, unknown>): { cacheBreakpoint?: CanonicalPromptCacheBreakpoint } {
+  const breakpoint = block.prompt_cache_breakpoint;
+  if (!isPlainObject(breakpoint)) return {};
+  return { cacheBreakpoint: typeof breakpoint.ttl === 'string' && breakpoint.ttl.length > 0 ? { ttl: breakpoint.ttl } : {} };
+}
+
+/** A canonical part's breakpoint as both OpenAI APIs write it on a content part, or nothing. */
+function openAIPromptCacheBreakpoint(part: CanonicalContentPart): Record<string, unknown> {
+  const breakpoint = part.cacheBreakpoint;
+  if (!breakpoint) return {};
+  return { prompt_cache_breakpoint: { mode: 'explicit', ...(breakpoint.ttl !== undefined ? { ttl: breakpoint.ttl } : {}) } };
 }
 
 function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPart[] {
@@ -1921,20 +2153,24 @@ function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPa
   return value.flatMap((part): CanonicalContentPart[] => {
     if (!part || typeof part !== 'object') return [];
     const block = part as Record<string, unknown>;
-    if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
-    // A refusal in the history stays in the conversation as what the assistant said.
-    if (block.type === 'refusal' && typeof block.refusal === 'string') return block.refusal.length > 0 ? [{ type: 'text', text: block.refusal }] : [];
-    if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
-    if (block.type === 'input_file') {
-      // Only a PDF, inline or by URL: a file of another type has no counterpart in every target, and one by id
-      // is not translated at all (see untranslatable.ts).
-      const data = typeof block.file_data === 'string' ? pdfDataFromFileData(block.file_data) : undefined;
-      if (data !== undefined) return [canonicalPdf({ data }, block.filename)];
-      if (typeof block.file_url === 'string' && isPdfFileUrl(block.file_url, block.filename)) return [canonicalPdf({ url: block.file_url }, block.filename)];
-      return [];
-    }
-    return [];
+    return canonicalPartOfOpenAIResponses(block).map((canonical) => ({ ...canonical, ...promptCacheBreakpointOf(block) }));
   });
+}
+
+function canonicalPartOfOpenAIResponses(block: Record<string, unknown>): CanonicalContentPart[] {
+  if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
+  // A refusal in the history stays in the conversation as what the assistant said.
+  if (block.type === 'refusal' && typeof block.refusal === 'string') return block.refusal.length > 0 ? [{ type: 'text', text: block.refusal }] : [];
+  if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
+  if (block.type === 'input_file') {
+    // Only a PDF, inline or by URL: a file of another type has no counterpart in every target, and one by id
+    // is not translated at all (see untranslatable.ts).
+    const data = typeof block.file_data === 'string' ? pdfDataFromFileData(block.file_data) : undefined;
+    if (data !== undefined) return [canonicalPdf({ data }, block.filename)];
+    if (typeof block.file_url === 'string' && isPdfFileUrl(block.file_url, block.filename)) return [canonicalPdf({ url: block.file_url }, block.filename)];
+    return [];
+  }
+  return [];
 }
 
 function canonicalPdf(source: { data: string } | { url: string }, filename: unknown): CanonicalPdfFile {
