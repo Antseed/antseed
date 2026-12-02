@@ -162,7 +162,8 @@ export function usageCost(price = {}, { prompt = 0, completion = 0, images = 0 }
  * `random` only seeds the mock: each request draws from its own stream keyed by tag and attempt, so what a request
  * gets does not depend on the order concurrent requests arrive in. The ledger records the drawn `latencyMs`.
  *
- * `compactSse` writes SSE lines with no space after the colon (`data:{...}`), which the standard allows.
+ * `compactSse` writes SSE lines with no space after the colon (`data:{...}`), which the standard allows. `emptyAnswers`
+ * answers every unscripted request with no text (with its usage), as an upstream that answers empty does.
  */
 /**
  * How many of the latest requests keep their `messages` in the request log: enough for a scenario to read what the
@@ -170,7 +171,7 @@ export function usageCost(price = {}, { prompt = 0, completion = 0, images = 0 }
  */
 export const MOCK_MESSAGES_KEPT = 32;
 
-export async function startMock({ models, label = 'mock', latencyMs = 0, usage = 'fixed', latencyRangeMs = [50, 3000], outTokens = [100, 4000], fault500Rate = 0, disconnectRate = 0, compactSse = false, pricing = {}, random = Math.random }) {
+export async function startMock({ models, label = 'mock', latencyMs = 0, usage = 'fixed', latencyRangeMs = [50, 3000], outTokens = [100, 4000], fault500Rate = 0, disconnectRate = 0, compactSse = false, emptyAnswers = false, pricing = {}, random = Math.random }) {
   const png = await readFile(FIXTURE_PNG);
   const state = { latencyMs, faults: { fault500Rate, disconnectRate }, requests: [], deliveries: new Map(), active: 0, maxActive: 0 };
   const known = new Set(models);
@@ -202,7 +203,8 @@ export async function startMock({ models, label = 'mock', latencyMs = 0, usage =
     const usageBody = { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion };
     // `[no-usage]` in the prompt stands for an upstream that never reports usage, even when asked.
     const reportsUsage = !content.includes(NO_USAGE_MARKER);
-    const text = load ? makeText(completion) : `Hello from ${label} (${body.model}).`;
+    // `emptyAnswers`: every unscripted answer holds no text, as an upstream that answers empty does.
+    const text = emptyAnswers ? '' : load ? makeText(completion) : `Hello from ${label} (${body.model}).`;
     const id = { chat: `chatcmpl-${tag}`, messages: `msg_${tag}`, responses: `resp_${tag}` }[api];
     const created = Math.floor(Date.now() / 1000);
     // One Chat Completions stream chunk, for every streamed answer below.
