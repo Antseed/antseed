@@ -127,7 +127,6 @@ async function fetchSettlementsFrom(source: SettlementSource, explorerUrl: strin
     const response = await fetchWithTimeout(fetchImpl, `${explorerUrl.replace(/\/$/, '')}/graphql`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query, variables }),
     })
-    // A GraphQL server may answer a query it cannot validate with a 400 and the errors.
     if (!response.ok && response.status !== 400) throw new Error(`explorer: HTTP ${response.status}`)
     const body = await response.json().catch(() => ({})) as {
       data?: {
@@ -136,13 +135,15 @@ async function fetchSettlementsFrom(source: SettlementSource, explorerUrl: strin
       }
       errors?: Array<{ message?: string }>
     }
+    const firstMessage = body.errors?.[0]?.message
+    // A schema without this source: GraphQL validation names the field, with a 200 or a 400.
+    const unknownSource = after === null && body.errors?.some(({ message = '' }) => /Cannot query field|is not defined by type/.test(message)
+      && (message.includes(`"${source.collection}"`) || message.includes(`"${source.amount}`)))
+    if (unknownSource) throw new UnknownSource(`explorer: ${firstMessage}`)
+    // Any other 400 is a failed read, whatever its body holds.
+    if (!response.ok) throw new Error(`explorer: HTTP ${response.status}`)
     const result = body.data?.settlements
-    if (!result) {
-      const unknown = after === null && body.errors?.some(({ message = '' }) => /Cannot query field|is not defined by type/.test(message)
-        && (message.includes(`"${source.collection}"`) || message.includes(`"${source.amount}`)))
-      if (unknown) throw new UnknownSource(`explorer: ${body.errors![0]!.message}`)
-      throw new Error(response.ok ? `explorer: ${body.errors?.[0]?.message ?? 'no settlements in the answer'}` : `explorer: HTTP ${response.status}`)
-    }
+    if (!result) throw new Error(`explorer: ${firstMessage ?? 'no settlements in the answer'}`)
     if (after === null) {
       indexed = Object.values(body.data?._meta?.status ?? {})
         .map((chain) => ({ chainId: Number(chain?.id), at: Number(chain?.block?.timestamp) * 1000 }))

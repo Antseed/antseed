@@ -67,6 +67,8 @@ test('an explorer from before settlement volumes is read from its per-service se
   for (const [status, body, error] of [
     [200, { errors: [{ message: 'timeout reading settlementVolumes' }] }, /timeout/],
     [400, { errors: [{ message: 'Variable "$buyer" got invalid value' }] }, /HTTP 400/],
+    // A failed answer is never a list, even with one in it.
+    [400, { data: { settlements: { items: [], pageInfo: { hasNextPage: false } } }, errors: [{ message: 'rate limited' }] }, /HTTP 400/],
     [500, { errors: [{ message: 'Cannot query field "settlementVolumes" on type "Query".' }] }, /HTTP 500/],
   ] as const) {
     const asked: string[] = []

@@ -37,18 +37,19 @@ export interface StatementRouteSeams {
   peers?: () => Promise<Map<string, { name: string | null; verificationLinks: StatementSupplier['verificationLinks'] }>>
   /** The peer each of the buyer identity's payment channels paid, by channel id. */
   channelPeers?: (identity: string) => Promise<Map<string, string>>
-  /** How long a statement waits for the explorer's settlements before it answers without them. */
-  settlementsResponseDeadlineMs?: number
+  /** How long a statement waits for the explorer's settlements and the deposit check before it answers without them. */
+  responseDeadlineMs?: number
 }
 
 const SETTLEMENTS_TTL_MS = 5 * 60 * 1000
 /** A read older than its TTL is shown in a draft while a new one loads (never issued): it may be this old. */
 const SETTLEMENTS_STALE_MS = 60 * 60 * 1000
 /**
- * A wallet with many settlements takes the explorer a page a second to list: the statement answers without
- * them after this long (marked pending), and the read goes on, so a later view finds them.
+ * A wallet with many settlements takes the explorer a page a second to list, and a deposit backlog takes a receipt
+ * check each: the statement answers without them after this long (settlements marked pending, funding as stored),
+ * and the reads go on, so a later view finds them.
  */
-const SETTLEMENTS_RESPONSE_DEADLINE_MS = 2_000
+const RESPONSE_DEADLINE_MS = 2_000
 const PEERS_TTL_MS = 5 * 60 * 1000
 
 function profileView(profile: BillingProfileRecord): BillingProfile {
@@ -85,6 +86,30 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
       .map((channel) => [channel.channelId.toLowerCase(), channel.peerId.toLowerCase().replace(/^0x/, '')]),
   ))
   const cache = new ChainReadCache({ now: deps.now, errorRetryMs: 30_000 })
+  const responseDeadline = seams.responseDeadlineMs ?? RESPONSE_DEADLINE_MS
+
+  // One deposit check per workspace at a time: a console polling a draft joins the running one.
+  const syncing = new Map<string, Promise<unknown>>()
+  const syncDeposits = (ws: WorkspaceRecord): Promise<unknown> => {
+    let running = syncing.get(ws.id)
+    if (!running) {
+      running = seams.syncDeposits(ws)
+        .catch((err: unknown) => { deps.log(`console: deposits not synced: ${errorMessage(err)}`) })
+        .finally(() => syncing.delete(ws.id))
+      syncing.set(ws.id, running)
+    }
+    const joined = running
+    return withDeadlineFallback(() => joined, responseDeadline, null)
+  }
+
+  /** The explorer's settlements of `wallet` in the month, or 'pending' while they take longer than the deadline. */
+  const readSettlements = (explorerUrl: string | null, wallet: string | null, period: string, bounds: { from: number; to: number }) => {
+    if (!explorerUrl || !wallet) return Promise.resolve(null)
+    return withDeadlineFallback(() => cache.read(`settlements:${wallet.toLowerCase()}:${period}`, { ttlMs: SETTLEMENTS_TTL_MS, staleWhileRevalidateMs: SETTLEMENTS_STALE_MS },
+      () => settlementsOf(explorerUrl, wallet, bounds.from, bounds.to))
+      .catch((err: unknown) => { deps.log(`console: settlements not read from ${explorerUrl}: ${errorMessage(err)}`); return null }),
+    responseDeadline, 'pending' as const)
+  }
 
   const workspace = (request: ConsoleRequest) => {
     const id = request.params['id'] ?? ''
@@ -145,7 +170,7 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
     if (!bounds) throw new ConsoleError(400, 'invalid_period', 'period must be a month, e.g. 2026-10.')
     const now = deps.now()
     if (bounds.from > now) throw new ConsoleError(404, 'not_found', 'That month has not started yet.')
-    const synced = seams.syncDeposits(ws).catch((err: unknown) => { deps.log(`console: deposits not synced: ${errorMessage(err)}`); return false })
+    const synced = syncDeposits(ws)
     const kept = deps.store.getStatement(ws.id, period)
     if (kept) {
       await synced
@@ -157,12 +182,7 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
     const identity = ws.buyerIdentity || DEFAULT_BUYER_IDENTITY
     const wallet = await seams.walletAddress(identity).catch(() => null)
     const [settlementsAnswer, channelsRead, peerMap] = await Promise.all([
-      explorerUrl && wallet
-        ? withDeadlineFallback(() => cache.read(`settlements:${wallet.toLowerCase()}:${period}`, { ttlMs: SETTLEMENTS_TTL_MS, staleWhileRevalidateMs: SETTLEMENTS_STALE_MS },
-          () => settlementsOf(explorerUrl, wallet, bounds.from, bounds.to))
-          .catch((err: unknown) => { deps.log(`console: settlements not read from ${explorerUrl}: ${errorMessage(err)}`); return null }),
-        seams.settlementsResponseDeadlineMs ?? SETTLEMENTS_RESPONSE_DEADLINE_MS, 'pending' as const)
-        : Promise.resolve(null),
+      readSettlements(explorerUrl, wallet, period, bounds),
       // Settlements name the address paid; the buyer's channels name the peer, which differs for a delegated seller.
       explorerUrl && wallet
         ? cache.read(`channel-peers:${identity}`, { ttlMs: SETTLEMENTS_TTL_MS }, () => channelPeers(identity))

@@ -20,7 +20,7 @@ import {
   type SpendLimits,
 } from './limits.js'
 import { splitPinnedModel } from './pinned-model.js'
-import { statementRollupBackfillSql } from './statement-rollup-sql.js'
+import { paidStatementSpendSql, statementRollupBackfillSql, statementServiceSql } from './statement-rollup-sql.js'
 import { MIGRATIONS } from './store-migrations.js'
 import { HOUR_MS as ROLLUP_HOUR_MS, USAGE_TOTALS, usageRollupLedgerBackfillSql, usageRollupRequestBackfillSql } from './usage-rollup-sql.js'
 import { parseServedSelection, type ServedSelection } from '../proxy/route-selection.js'
@@ -2551,12 +2551,12 @@ export class GatewayStore {
         HAVING SUM(spent_usdc) > 0
       `).all(workspaceId, from)
       : this._stmt(`
-        SELECT seller_peer_id, CASE WHEN routing_fee = 1 THEN model ELSE COALESCE(served_model, model) END AS service, routing_fee, COUNT(DISTINCT COALESCE(request_tag, external_ref)) AS requests,
-          SUM(input_tokens) AS input_tokens, SUM(cached_input_tokens) AS cached_input_tokens, SUM(output_tokens) AS output_tokens,
-          -SUM(amount_usdc) AS spent
-        FROM ledger_entries
-        WHERE kind = 'spend' AND workspace_id = ? AND created_at >= ? AND created_at < ? AND amount_usdc < 0
-        GROUP BY seller_peer_id, service, routing_fee
+        SELECT l.seller_peer_id, ${statementServiceSql('l')} AS service, l.routing_fee, COUNT(DISTINCT COALESCE(l.request_tag, l.external_ref)) AS requests,
+          SUM(l.input_tokens) AS input_tokens, SUM(l.cached_input_tokens) AS cached_input_tokens, SUM(l.output_tokens) AS output_tokens,
+          -SUM(l.amount_usdc) AS spent
+        FROM ledger_entries l
+        WHERE ${paidStatementSpendSql('l')} AND l.workspace_id = ? AND l.created_at >= ? AND l.created_at < ?
+        GROUP BY l.seller_peer_id, service, l.routing_fee
       `).all(workspaceId, from, to)) as Array<Record<string, unknown>>
     return rows.map((row) => ({
       sellerPeerId: row['seller_peer_id'] as string | null,
@@ -2576,8 +2576,8 @@ export class GatewayStore {
       return this._stmt(`SELECT DISTINCT workspace_id FROM statement_monthly
         WHERE buyer_identity = ? AND month_start < ? AND spent_usdc > 0 AND workspace_id <> ''`).pluck().all(buyerIdentity, before) as string[]
     }
-    return this._stmt(`SELECT DISTINCT workspace_id FROM ledger_entries
-      WHERE kind = 'spend' AND buyer_identity = ? AND created_at < ? AND amount_usdc < 0 AND workspace_id IS NOT NULL`)
+    return this._stmt(`SELECT DISTINCT l.workspace_id FROM ledger_entries l
+      WHERE ${paidStatementSpendSql('l')} AND l.buyer_identity = ? AND l.created_at < ? AND l.workspace_id IS NOT NULL`)
       .pluck().all(buyerIdentity, before) as string[]
   }
 

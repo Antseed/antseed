@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { NO_BUDGET_LIMITS } from './limits.js'
 import { pick, removeAdditiveMigrations, seeded, tempDir } from './rollup-test-helpers.js'
 import { statementRollupMigrationSql } from './statement-rollup-sql.js'
 import { GatewayStore, type StatementLineRow } from './store.js'
 
-const NO_LIMITS = { daily: null, weekly: null, monthly: null, total: null }
 const HOUR = 3_600_000
 /** Four hours before a month ends: requests and their spend fall on both sides of it. */
 const BASE = Date.UTC(2026, 0, 31, 20)
@@ -28,9 +28,9 @@ function setUp(store: GatewayStore, seed: number): Workload {
   const team = store.createWorkspace({ name: 'Team', buyerIdentity: 'team-a' })
   const other = store.createWorkspace({ name: 'Other', buyerIdentity: 'shared' })
   const keys = [
-    store.createKey({ label: 'one', limits: NO_LIMITS, expiresAt: null }).key.id,
-    store.createKey({ label: 'team', workspaceId: team.id, limits: NO_LIMITS, expiresAt: null }).key.id,
-    store.createKey({ label: 'other', workspaceId: other.id, limits: NO_LIMITS, expiresAt: null }).key.id,
+    store.createKey({ label: 'one', limits: NO_BUDGET_LIMITS, expiresAt: null }).key.id,
+    store.createKey({ label: 'team', workspaceId: team.id, limits: NO_BUDGET_LIMITS, expiresAt: null }).key.id,
+    store.createKey({ label: 'other', workspaceId: other.id, limits: NO_BUDGET_LIMITS, expiresAt: null }).key.id,
   ]
   const workspaces = [...new Set(keys.map((keyId) => store.getKey(keyId)!.workspaceId!))]
   return { random: seeded(seed), keys, workspaces, open: [], started: [], next: 0 }
@@ -141,7 +141,7 @@ test('a request charged several times counts once per statement line and month',
   const { dir, cleanup } = tempDir('antseed-statement-rollup-')
   const store = new GatewayStore(dir, () => BASE + 8 * HOUR)
   try {
-    const { key } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
+    const { key } = store.createKey({ label: 'k', limits: NO_BUDGET_LIMITS, expiresAt: null })
     const workspaceId = store.getKey(key.id)!.workspaceId!
     store.startRequest({ tag: 'gw_1', keyId: key.id, buyerIdentity: 'default', method: 'POST', path: '/v1/videos', model: 'video', startedAt: BASE })
     const charge = (ref: string, createdAt: number) => store.recordLedgerEntry({
@@ -187,16 +187,6 @@ test('statements read the rollup: they keep their lines without the ledger rows 
   }
 })
 
-/** Puts a rolled-up database back to how migration 20 finds an older one: every ledger row so far waits for the backfill. */
-function forgetRollup(dir: string): void {
-  const store = new GatewayStore(dir)
-  store.database.exec(`
-    DELETE FROM statement_monthly;
-    UPDATE statement_rollup_state SET ledger_from = COALESCE((SELECT MAX(id) FROM ledger_entries), 0), ledger_cursor = 0;
-  `)
-  store.close()
-}
-
 test('the backfill rolls up older spend exactly while new spend, outcomes and changes keep arriving', async () => {
   for (const seed of [11, 12, 13]) {
     const { dir, cleanup } = tempDir('antseed-statement-rollup-')
@@ -204,8 +194,8 @@ test('the backfill rolls up older spend exactly while new spend, outcomes and ch
       let store = new GatewayStore(dir, () => BASE + 8 * HOUR)
       const w = setUp(store, seed)
       run(store, w, 900, BASE)
+      removeAdditiveMigrations(store, statementRollupMigrationSql())
       store.close()
-      forgetRollup(dir)
       store = new GatewayStore(dir, () => BASE + 8 * HOUR)
       assert.equal(store.statementRollupReady(), false)
       // Between chunks: older requests get their served model, more charges arrive for them, and rows on both sides of the cursor change.
@@ -235,8 +225,8 @@ test('a statement backfill stopped early resumes where it left off, reading the 
     let store = new GatewayStore(dir, () => BASE + 8 * HOUR)
     const w = setUp(store, 21)
     run(store, w, 500, BASE)
+    removeAdditiveMigrations(store, statementRollupMigrationSql())
     store.close()
-    forgetRollup(dir)
     store = new GatewayStore(dir, () => BASE + 8 * HOUR)
     let calls = 0
     assert.equal(await store.backfillStatementRollup({ chunkSize: 10, shouldStop: () => ++calls >= 5 }), false)

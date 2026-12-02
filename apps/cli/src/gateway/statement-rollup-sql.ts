@@ -23,9 +23,13 @@
 /** The first millisecond of the UTC month of `time` (epoch ms). */
 const MONTH = (time: string) => `CAST(strftime('%s', ${time} / 1000, 'unixepoch', 'start of month') AS INTEGER) * 1000`
 
-const SERVICE = (alias: string) => `CASE WHEN ${alias}.routing_fee = 1 THEN ${alias}.model ELSE COALESCE(${alias}.served_model, ${alias}.model) END`
+/** The service a statement lists ledger row `alias` under (migration 20's rule; a new rule is a new expression). */
+export const statementServiceSql = (alias: string) => `CASE WHEN ${alias}.routing_fee = 1 THEN ${alias}.model ELSE COALESCE(${alias}.served_model, ${alias}.model) END`
+const SERVICE = statementServiceSql
 
-const PAID = (alias: string) => `${alias}.kind = 'spend' AND ${alias}.amount_usdc < 0`
+/** Whether ledger row `alias` is paid spend, which statements list (migration 20's rule, like `statementServiceSql`). */
+export const paidStatementSpendSql = (alias: string) => `${alias}.kind = 'spend' AND ${alias}.amount_usdc < 0`
+const PAID = paidStatementSpendSql
 
 const KEY_COLUMNS = 'month_start, workspace_id, buyer_identity, seller_peer_id, service, routing_fee'
 const TOTALS = ['requests', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'spent_usdc'] as const

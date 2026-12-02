@@ -43,6 +43,8 @@ let channelsDown = false
 /** The month the explorer is asked for; it answers once `explorerGate` resolves, when set. */
 let explorerMonth = [OCT, NOV]
 let explorerGate: Promise<void> | null = null
+/** Deposit checks wait for this, when set. */
+let depositGate: Promise<void> | null = null
 /** Runs while the route resolves the workspace wallet (to move the clock meanwhile). */
 let resolvingWallet: (() => void) | null = null
 
@@ -88,6 +90,7 @@ function setup(): ConsoleRouter {
     walletAddress: async () => { resolvingWallet?.(); return WALLET },
     resolveChain: async () => CHAIN,
     verifyDeposit: async (_chain, txHash, wallet) => {
+      await depositGate
       return txHash === LATE_DEPOSIT ? { txHash, wallet, kind: 'transfer', creditedUsdc: 20_000_000, feeUsdc: 0, blockNumber: 4, blockTime: OCT + 50_000, sources: [] } : null
     },
     statements: {
@@ -105,7 +108,7 @@ function setup(): ConsoleRouter {
           indexed: [{ chainId: CHAIN.evmChainId, at: indexedAt }, ...(alsoIndexed ? [{ chainId: 1, at: Date.UTC(2030, 0, 1) }] : [])],
         }
       },
-      settlementsResponseDeadlineMs: 50,
+      responseDeadlineMs: 50,
       peers: async () => new Map([[SELLER_A, { name: 'Northwind', verificationLinks: [{ kind: 'domain' as const, label: 'northwind.example', href: 'https://northwind.example' }] }]]),
     },
   })
@@ -412,6 +415,37 @@ test('a settlement list that expires while the statement is built is shown as lo
     explorerMonth = [OCT, NOV]
     explorerGate = null
     resolvingWallet = null
+  }
+})
+
+test('a deposit check that takes long holds neither the statement nor its settlements', async () => {
+  const router = setup()
+  const path = `/workspaces/${workspaceId}/statements/2026-03`
+  store.setBillingProfile(workspaceId, PROFILE)
+  now = Date.UTC(2026, 3, 3)
+  explorerMonth = [Date.UTC(2026, 2, 1), Date.UTC(2026, 3, 1)]
+  const recorded = history
+  history = [`0x${'e5'.repeat(32)}`]
+  const historyReads = () => buyer.requests.filter((req) => req.url.startsWith('/_antseed/deposits/history')).length
+  const readsBefore = historyReads()
+  let releaseDeposits!: () => void
+  depositGate = new Promise((resolve) => { releaseDeposits = resolve })
+  const answer = holdExplorer()
+  try {
+    const waiting = await call(router, 'GET', path, admin()) as PurchaseStatement
+    assert.equal(waiting.settlementsPending, true)
+    await answer()
+    // The console's next poll: the settlements are read, the deposit check still runs (joined, not started again).
+    const read = await call(router, 'GET', path, admin()) as PurchaseStatement
+    assert.equal(read.settlementsPending, undefined)
+    assert.equal(read.status, 'final')
+    assert.equal(historyReads() - readsBefore, 1, 'one deposit check for both views')
+  } finally {
+    releaseDeposits()
+    depositGate = null
+    history = recorded
+    explorerMonth = [OCT, NOV]
+    explorerGate = null
   }
 })
 
