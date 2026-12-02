@@ -408,6 +408,9 @@ function untranslatableFeature(
     const contract = untranslatableOutputContract(from, fields);
     if (contract) return refuse(contract[0], contract[1]);
   }
+  if (from === 'anthropic-messages' && endsWithMessagesPrefill(fields)) {
+    return refuse('messages', 'The request ends with an assistant turn, a prefill the Anthropic Messages API continues; the other APIs would answer after it instead.');
+  }
 
   return untranslatableSampling(from, to, fields, refuse);
 }
@@ -507,6 +510,18 @@ function endsWithAssistantTurn(from: ServiceApiProtocol, fields: Record<string, 
   const last = items[end - 1];
   if (!last || last.role !== 'assistant') return false;
   return last.type === undefined || last.type === null || last.type === 'message';
+}
+
+/**
+ * Whether a Messages request ends with a prefill: an assistant turn put last, the start of the answer the model
+ * continues ("Prefilling Claude's response"). An assistant turn that ends in its tool calls is no prefill: it waits
+ * for their results.
+ */
+function endsWithMessagesPrefill(fields: Record<string, unknown>): boolean {
+  const messages = Array.isArray(fields.messages) ? fields.messages : [];
+  const last = messages[messages.length - 1];
+  if (!isRecord(last) || last.role !== 'assistant') return false;
+  return !(Array.isArray(last.content) && last.content.some((block) => isRecord(block) && block.type === 'tool_use'));
 }
 
 /** A system, developer or user message that carries nothing. */

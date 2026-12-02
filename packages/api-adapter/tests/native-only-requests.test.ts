@@ -427,6 +427,19 @@ describe('an output contract Messages cannot keep', () => {
     expectRefused('openai-responses', 'anthropic-messages', { ...RESPONSES, input: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: 'Hello' }] }, 'input');
     expectTranslated('openai-chat-completions', 'openai-responses', { ...CHAT, messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: 'Hello' }] });
   });
+
+  it('refuses a Messages request that ends with a prefill toward Chat Completions and Responses', () => {
+    // A Messages prefill is the start of the answer, which the model continues; the OpenAI APIs would take it as a
+    // finished assistant turn and answer after it.
+    const prefill = { ...MESSAGES, messages: [{ role: 'user', content: 'Give me a JSON object with a name.' }, { role: 'assistant', content: '{"name": "' }] };
+    const blocks = { ...MESSAGES, messages: [{ role: 'user', content: 'Go on.' }, { role: 'assistant', content: [{ type: 'text', text: 'Once upon' }] }] };
+    for (const to of OTHERS['anthropic-messages']!) {
+      expectRefused('anthropic-messages', to, prefill, 'messages');
+      expectRefused('anthropic-messages', to, blocks, 'messages');
+      // The same conversation ending with a user turn still translates.
+      expectTranslated('anthropic-messages', to, { ...MESSAGES, messages: [...prefill.messages, { role: 'user', content: 'Thanks.' }] });
+    }
+  });
 });
 
 describe('media the target cannot carry', () => {
