@@ -129,7 +129,8 @@ export interface ConnectionManagerOptions {
   maxInboundConnectionsPerIp?: number;
   /**
    * `GET /metadata` requests answered per remote IP per minute; past it the
-   * request gets 429. Loopback clients are not limited. 0 turns the limit off.
+   * request gets 429. Loopback clients are not limited. 0 turns the limit off;
+   * raise it for a seller every buyer reaches through one address.
    * Default DEFAULT_METADATA_REQUESTS_PER_IP_PER_MINUTE.
    */
   metadataRequestsPerIpPerMinute?: number;
@@ -604,8 +605,8 @@ export class ConnectionManager extends EventEmitter {
   private _server: net.Server | null = null;
   private _transportMode: TransportMode;
   private _metadataProvider: MetadataProvider | null = null;
-  /** The JSON body served for each metadata document, made once per document instead of once per request. */
-  private _metadataBodies = new WeakMap<object, string>();
+  /** The response body served for each signed metadata document, made once per signature instead of once per request. */
+  private _metadataBodies = new WeakMap<object, { signature: string; body: string; byteLength: number }>();
   private _metadataRateLimiter: RequestRateLimiter;
   private _requireSecureTransport: boolean;
   private _acceptInboundAddress: ((remoteAddress: string) => boolean) | null;
@@ -665,6 +666,13 @@ export class ConnectionManager extends EventEmitter {
     return this._listenPort;
   }
 
+  /**
+   * Serves `GET /metadata`. The response body is cached per returned object
+   * and its `signature`: returning the same object with the same signature
+   * reuses the body, and re-signing an object (or returning a new one)
+   * serializes it again. An object without a signature is serialized on
+   * every request.
+   */
   setMetadataProvider(provider: MetadataProvider): void {
     this._metadataProvider = provider;
   }
@@ -1216,6 +1224,7 @@ export class ConnectionManager extends EventEmitter {
     const ip = socket.remoteAddress ?? "unknown";
     let statusLine: string;
     let body: string;
+    let byteLength: number | undefined;
     let extraHeaders = "";
 
     if (refused) {
@@ -1227,30 +1236,30 @@ export class ConnectionManager extends EventEmitter {
     } else if (!isLoopbackAddress(ip) && !this._metadataRateLimiter.allow(ip)) {
       statusLine = "429 Too Many Requests";
       body = JSON.stringify({ error: "too many requests" });
-      extraHeaders = `Retry-After: ${this._metadataRateLimiter.retryAfterSeconds(ip)}\r\n`;
-    } else if (!this._metadataProvider) {
-      statusLine = "503 Service Unavailable";
-      body = JSON.stringify({ error: "metadata not available" });
+      extraHeaders = `Retry-After: ${this._metadataRateLimiter.retryAfterSeconds()}\r\n`;
     } else {
-      const metadata = this._metadataProvider(requestedVersion);
+      const metadata = this._metadataProvider?.(requestedVersion);
       if (!metadata) {
         statusLine = "503 Service Unavailable";
         body = JSON.stringify({ error: "metadata not available" });
       } else {
         statusLine = "200 OK";
+        const signature = (metadata as { signature?: unknown }).signature;
         let cached = this._metadataBodies.get(metadata);
-        if (cached === undefined) {
-          cached = JSON.stringify(metadata);
-          this._metadataBodies.set(metadata, cached);
+        if (cached === undefined || cached.signature !== signature) {
+          const json = JSON.stringify(metadata);
+          cached = { signature: typeof signature === "string" ? signature : "", body: json, byteLength: Buffer.byteLength(json) };
+          if (typeof signature === "string" && signature !== "") this._metadataBodies.set(metadata, cached);
         }
-        body = cached;
+        body = cached.body;
+        byteLength = cached.byteLength;
       }
     }
 
     socket.end(
       `HTTP/1.1 ${statusLine}\r\n` +
       `Content-Type: application/json\r\n` +
-      `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+      `Content-Length: ${byteLength ?? Buffer.byteLength(body)}\r\n` +
       `Date: ${new Date().toUTCString()}\r\n` +
       extraHeaders +
       `Connection: close\r\n` +

@@ -952,6 +952,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       if (maxInboundConnectionsPerIp !== undefined) {
         console.log(chalk.dim(`  max inbound connections per IP: ${maxInboundConnectionsPerIp}`))
       }
+      const metadataRequestsPerIpPerMinute = effectiveSellerConfig.metadataRequestsPerIpPerMinute
+      if (metadataRequestsPerIpPerMinute !== undefined) {
+        console.log(chalk.dim(`  metadata requests per IP per minute: ${metadataRequestsPerIpPerMinute || 'no limit'}`))
+      }
       const announceProviderIds = effectiveSellerConfig.announceProviderIds === true
       if (announceProviderIds) {
         console.log(chalk.dim('  providers announced by ID'))
@@ -1028,6 +1032,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         ...(blockedBuyers.length > 0 ? { blockedBuyers } : {}),
         ...(maxInboundConnections !== undefined ? { maxInboundConnections } : {}),
         ...(maxInboundConnectionsPerIp !== undefined ? { maxInboundConnectionsPerIp } : {}),
+        ...(metadataRequestsPerIpPerMinute !== undefined ? { metadataRequestsPerIpPerMinute } : {}),
         ...(announceProviderIds ? { announceProviderIds } : {}),
         ...(inboundIdleTimeoutMs !== undefined ? { inboundIdleTimeoutMs } : {}),
         ...(sellerFreeTier ? { freeTier: sellerFreeTier } : {}),

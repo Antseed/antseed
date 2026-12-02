@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
-- `@antseed/node`: a seller builds its `GET /metadata` response once per metadata update instead of on every request, and answers each remote address up to 60 metadata requests a minute (`429` with `Retry-After` past that; local clients are not limited). `ConnectionManagerOptions.metadataRequestsPerIpPerMinute` changes the limit, and 0 turns it off.
+- `@antseed/node`: a seller builds its `GET /metadata` response once per metadata update instead of on every request, and answers each remote address up to 60 metadata requests a minute (`429` with `Retry-After` past that; local clients are not limited). A seller that every buyer reaches through one address (a TLS gateway or forwarder) should raise it: `seller.metadataRequestsPerIpPerMinute` in the CLI config, or `metadataRequestsPerIpPerMinute` in `NodeConfig`; 0 turns it off. Buyers treat a `429` as a skipped round, not a failed endpoint, so they don't back off from the seller.
 - Website: while AntSeedStats is down, the site's links to it go to Antscan instead. Each page load checks AntSeedStats once, after the page has loaded; if it doesn't answer within 4 seconds, live prices, models and free staking offers open Antscan's marketplace, and the footer's **AntSeedStats** link becomes **Antscan**. The AntSeedStats card in the ecosystem directory stays as it is.
 
 ## 2026-12-02 — CLI 0.1.271, Desktop 0.2.104

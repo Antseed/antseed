@@ -1,9 +1,17 @@
+const WINDOW_MS = 60_000;
+
+/** Keys tracked in one window at most; past it new keys are let through untracked. */
+export const MAX_TRACKED_KEYS = 10_000;
+
 /**
- * Counts requests per key (a remote address) in fixed one-minute windows.
- * `allow` returns false once a key has used up its window.
+ * Counts requests per key (a remote address) in fixed one-minute windows
+ * shared by all keys. `allow` returns false once a key has used up the
+ * current window. The counts are dropped as a whole when a window ends, so
+ * each call does constant work and the table never exceeds MAX_TRACKED_KEYS.
  */
 export class RequestRateLimiter {
-  private readonly _windows = new Map<string, { start: number; count: number }>();
+  private _counts = new Map<string, number>();
+  private _windowStart = -Infinity;
 
   constructor(
     private readonly _perMinute: number,
@@ -13,26 +21,18 @@ export class RequestRateLimiter {
   allow(key: string): boolean {
     if (!(this._perMinute > 0) || !Number.isFinite(this._perMinute)) return true;
     const now = this._now();
-    const window = this._windows.get(key);
-    if (!window || now - window.start >= 60_000) {
-      if (this._windows.size >= 10_000) this._prune(now);
-      this._windows.set(key, { start: now, count: 1 });
-      return true;
+    if (now - this._windowStart >= WINDOW_MS) {
+      this._windowStart = now - (now % WINDOW_MS);
+      this._counts = new Map();
     }
-    window.count += 1;
-    return window.count <= this._perMinute;
+    const count = (this._counts.get(key) ?? 0) + 1;
+    if (count === 1 && this._counts.size >= MAX_TRACKED_KEYS) return true;
+    this._counts.set(key, count);
+    return count <= this._perMinute;
   }
 
-  /** Seconds until `key`'s window resets (at least 1). */
-  retryAfterSeconds(key: string): number {
-    const window = this._windows.get(key);
-    if (!window) return 1;
-    return Math.max(1, Math.ceil((window.start + 60_000 - this._now()) / 1000));
-  }
-
-  private _prune(now: number): void {
-    for (const [key, window] of this._windows) {
-      if (now - window.start >= 60_000) this._windows.delete(key);
-    }
+  /** Seconds until the current window ends (at least 1). */
+  retryAfterSeconds(): number {
+    return Math.max(1, Math.ceil((this._windowStart + WINDOW_MS - this._now()) / 1000));
   }
 }

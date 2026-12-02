@@ -511,6 +511,7 @@ function mergeSellerConfig(
       ...(defaults.blockedBuyers ? { blockedBuyers: [...defaults.blockedBuyers] } : {}),
       ...(typeof defaults.maxInboundConnections === 'number' ? { maxInboundConnections: defaults.maxInboundConnections } : {}),
       ...(typeof defaults.maxInboundConnectionsPerIp === 'number' ? { maxInboundConnectionsPerIp: defaults.maxInboundConnectionsPerIp } : {}),
+      ...(typeof defaults.metadataRequestsPerIpPerMinute === 'number' ? { metadataRequestsPerIpPerMinute: defaults.metadataRequestsPerIpPerMinute } : {}),
       ...(typeof defaults.announceProviderIds === 'boolean' ? { announceProviderIds: defaults.announceProviderIds } : {}),
       ...(typeof defaults.inboundIdleTimeoutMs === 'number' ? { inboundIdleTimeoutMs: defaults.inboundIdleTimeoutMs } : {}),
       ...(defaults.agentDir ? { agentDir: defaults.agentDir } : {}),
@@ -560,6 +561,11 @@ function mergeSellerConfig(
       ? { maxInboundConnectionsPerIp: value['maxInboundConnectionsPerIp'] }
       : typeof defaults.maxInboundConnectionsPerIp === 'number'
         ? { maxInboundConnectionsPerIp: defaults.maxInboundConnectionsPerIp }
+        : {}),
+    ...(typeof value['metadataRequestsPerIpPerMinute'] === 'number'
+      ? { metadataRequestsPerIpPerMinute: value['metadataRequestsPerIpPerMinute'] }
+      : typeof defaults.metadataRequestsPerIpPerMinute === 'number'
+        ? { metadataRequestsPerIpPerMinute: defaults.metadataRequestsPerIpPerMinute }
         : {}),
     ...(typeof value['announceProviderIds'] === 'boolean'
       ? { announceProviderIds: value['announceProviderIds'] }
