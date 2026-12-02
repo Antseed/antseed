@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Website: links to AntSeedStats (live prices, the network explorer and the rest) go to Antscan while AntSeedStats is down. Each page load checks AntSeedStats once; if it doesn't answer within 4 seconds, live prices and models open Antscan's marketplace, sellers open its sellers view, and other pages its home page.
+
 ## 2026-12-02 — CLI 0.1.271, Desktop 0.2.104
 
 ### Packages
