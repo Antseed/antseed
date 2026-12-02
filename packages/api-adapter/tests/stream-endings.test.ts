@@ -361,9 +361,33 @@ describe('the failure a client is told', () => {
   it.each([
     [MESSAGES, CHAT, 'overloaded_error'],
     [RESPONSES, CHAT, 'server_error'],
-  ] as const)('keeps the error type of a %s stream for a Chat client', (from, to, type) => {
+  ] as const)('keeps the error type of a %s stream for a Chat client, in an error object with code and param', (from, to, type) => {
+    // OpenAI's error object always has all four fields: code and param are null when there is none.
     const [error] = jsonFrames(translate(from, to, [SOURCES[from].errorEvent])).filter((chunk) => chunk.error);
-    expect(error).toEqual({ error: { message: 'upstream failed', type } });
+    expect(error).toEqual({ error: { message: 'upstream failed', type, code: type, param: null } });
+  });
+
+  // A Messages error's type is one of a fixed set: the source's error passes when it is one of them, a rate limit
+  // under its OpenAI name becomes Anthropic's, and anything else is an api_error.
+  it.each([
+    ['a Chat rate_limit_exceeded', CHAT, frame({ error: { message: 'upstream failed', type: 'requests', code: 'rate_limit_exceeded' } }), 'rate_limit_error'],
+    ['a Chat rate_limit_error type with a number code', CHAT, frame({ error: { message: 'upstream failed', type: 'rate_limit_error', code: 429 } }), 'rate_limit_error'],
+    ['a Chat server_error', CHAT, SOURCES[CHAT].errorEvent, 'api_error'],
+    ['a Chat context_length_exceeded', CHAT, frame({ error: { message: 'upstream failed', type: 'invalid_request_error', code: 'context_length_exceeded' } }), 'api_error'],
+    ['a Responses rate_limit_exceeded', RESPONSES, frame({ type: 'error', code: 'rate_limit_exceeded', message: 'upstream failed', param: null }, 'error'), 'rate_limit_error'],
+    ['a Responses server_error', RESPONSES, SOURCES[RESPONSES].errorEvent, 'api_error'],
+    ['a code named like a method', CHAT, frame({ error: { message: 'upstream failed', code: 'constructor' } }), 'api_error'],
+  ] as const)('gives a Messages client a Messages error type for %s', (_label, from, errorEvent, type) => {
+    const events = translate(from, MESSAGES, [errorEvent]);
+    expect(JSON.parse(events.at(-1)!.data)).toEqual({ type: 'error', error: { type, message: 'upstream failed' } });
+  });
+
+  it.each([
+    'api_error', 'authentication_error', 'billing_error', 'invalid_request_error', 'not_found_error',
+    'overloaded_error', 'permission_error', 'rate_limit_error', 'timeout_error',
+  ])('keeps the Messages error type %s from a Chat seller for a Messages client', (type) => {
+    const events = translate(CHAT, MESSAGES, [frame({ error: { message: 'upstream failed', type } })]);
+    expect(JSON.parse(events.at(-1)!.data)).toEqual({ type: 'error', error: { type, message: 'upstream failed' } });
   });
 
   // A failed Responses answer's error code is one of a fixed set: the source's code maps onto it.
@@ -381,10 +405,10 @@ describe('the failure a client is told', () => {
 
   it('uses a generic type and code when the upstream names none', () => {
     const [chat] = jsonFrames(translate(MESSAGES, CHAT, [RELAY_ERROR_FRAME])).filter((chunk) => chunk.error);
-    expect(chat).toEqual({ error: { message: 'terminated', type: 'api_error' } });
+    expect(chat).toEqual({ error: { message: 'terminated', type: 'server_error', code: null, param: null } });
     expect(failedResponse(translate(CHAT, RESPONSES, [RELAY_ERROR_FRAME])).error).toEqual({ code: 'server_error', message: 'terminated' });
     const [cutChat] = jsonFrames(translate(MESSAGES, CHAT, SOURCES[MESSAGES].text)).filter((chunk) => chunk.error);
-    expect(cutChat).toEqual({ error: { message: CUT_OFF, type: 'api_error' } });
+    expect(cutChat).toEqual({ error: { message: CUT_OFF, type: 'server_error', code: null, param: null } });
     expect(failedResponse(translate(CHAT, RESPONSES, SOURCES[CHAT].text)).error).toEqual({ code: 'server_error', message: CUT_OFF });
   });
 
@@ -511,7 +535,7 @@ describe('a Responses stream that ends with response.failed', () => {
 
   it('keeps the error code for a Chat client', () => {
     const [chunk] = jsonFrames(translate(RESPONSES, CHAT, [RESPONSE_CREATED, failed])).filter((event) => event.error);
-    expect(chunk).toEqual({ error: { message: 'backend failed', type: 'server_error' } });
+    expect(chunk).toEqual({ error: { message: 'backend failed', type: 'server_error', code: 'server_error', param: null } });
   });
 
   it('reports a failure that names no error', () => {

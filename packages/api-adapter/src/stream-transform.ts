@@ -613,8 +613,10 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
 
         if (event.type === 'response_error') {
           // Chat Completions has no error event. The OpenAI SDKs raise on a data line with
-          // an `error`; a stream that only stopped looks finished to them.
-          chunks.push(`data: ${JSON.stringify({ error: { message: event.message, type: event.code ?? 'api_error' } })}\n\n`);
+          // an `error`; a stream that only stopped looks finished to them. The error is OpenAI's error
+          // object, whose four fields are always there.
+          const error = { message: event.message, type: event.code ?? 'server_error', code: event.code, param: null };
+          chunks.push(`data: ${JSON.stringify({ error })}\n\n`);
         }
       }
 
@@ -874,7 +876,8 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
         }
 
         if (event.type === 'response_error') {
-          emitted.push({ event: 'error', data: { type: 'error', error: { type: 'api_error', message: event.message } } });
+          const type = ANTHROPIC_ERROR_TYPES.get(event.code ?? '') ?? 'api_error';
+          emitted.push({ event: 'error', data: { type: 'error', error: { type, message: event.message } } });
           // The stream has ended: no keep-alive follows an error.
           messageStopped = true;
         }
@@ -895,6 +898,14 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     },
   };
 }
+
+// The Messages error types (a fixed set) a failure in another standard's stream can carry; anything else is an
+// api_error. A rate limit under its OpenAI code is Anthropic's rate_limit_error.
+const ANTHROPIC_ERROR_TYPES = new Map([
+  ...['api_error', 'authentication_error', 'billing_error', 'invalid_request_error', 'not_found_error',
+    'overloaded_error', 'permission_error', 'rate_limit_error', 'timeout_error'].map((type) => [type, type] as const),
+  ['rate_limit_exceeded', 'rate_limit_error'],
+]);
 
 // The Responses error codes (a fixed set) that a failure in another standard's stream can mean; anything else is a
 // server_error.
