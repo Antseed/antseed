@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { LIVE_SCRIPTS, PENDING, SCRIPTS, caseFilter, expectations, matrixCases } from '../scenarios/features/translation-matrix.mjs';
-import { MOCK_SCRIPTS } from '../lib/mock.mjs';
+import { LIVE_SCRIPTS, MAX_TOKENS, PENDING, SCRIPTS, caseFilter, expectations, matrixCases } from '../scenarios/features/translation-matrix.mjs';
+import { MOCK_SCRIPTS, MOCK_USAGE } from '../lib/mock.mjs';
 
 const failed = (checks) => checks.filter(([, ok]) => !ok).map(([label]) => label);
 
@@ -82,13 +82,26 @@ describe('translation matrix', () => {
     const cutCall = { id: 'call_scripted_0', name: 'get_weather', status: 'incomplete', arguments: '{"city":"Par', input: undefined };
     const cut = { status: 'incomplete', incompleteReason: 'max_output_tokens', text: '', itemTypes: ['function_call'], messages: [], calls: [cutCall], usage };
     assert.deepEqual(failed(expectations({ client: 'responses', script: 'length-tool', stream: true, seen: cut })), []);
-    assert.deepEqual(failed(expectations({ client: 'responses', script: 'capped-tool', stream: false, seen: { ...cut, calls: [{ ...cutCall, name: undefined }] } })), ['the cut call names the offered tool, under a call_id']);
+    assert.deepEqual(failed(expectations({ client: 'responses', script: 'capped-tool', stream: false, seen: { ...cut, calls: [{ ...cutCall, name: undefined }], usage: { input_tokens: 10, output_tokens: MAX_TOKENS } } })), ['the cut call names the offered tool, under a call_id']);
     assert.deepEqual(failed(expectations({ client: 'responses', script: 'length-tool', stream: false, seen: { ...cut, calls: [{ ...cutCall, id: '' }] } })), ['the cut call names the offered tool, under a call_id']);
     assert.deepEqual(failed(expectations({ client: 'responses', script: 'length-tool', stream: false, seen: { ...cut, calls: [{ ...cutCall, arguments: '{}' }] } })), ['the cut arguments as sent']);
     // A finished answer's message is completed too.
     const text = { status: 'completed', incompleteReason: null, text: 'Scripted answer.', itemTypes: ['message'], messages: [{ status: 'completed' }], calls: [], usage };
     assert.deepEqual(failed(expectations({ client: 'responses', script: 'text', stream: true, seen: text })), []);
     assert.deepEqual(failed(expectations({ client: 'responses', script: 'text', stream: true, seen: { ...text, messages: [{ status: 'incomplete' }] } })), ['every message is completed']);
+  });
+
+  it('holds every mock answer to the usage the mock reported', () => {
+    const tool = { stopReason: 'tool_use', text: '', blockTypes: ['tool_use'], calls: [{ id: 'toolu_1', name: 'get_weather', input: { city: 'Paris' } }] };
+    const usage = { input_tokens: MOCK_USAGE.prompt_tokens, output_tokens: MOCK_USAGE.completion_tokens };
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'tool', stream: true, seen: { ...tool, usage } })), []);
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'tool', stream: true, seen: { ...tool, usage: { input_tokens: 8, output_tokens: 10 } } })), ['the usage']);
+    // Live, a real model's usage is its own.
+    assert.deepEqual(failed(expectations({ client: 'messages', script: 'tool', stream: true, seen: { ...tool, usage: { input_tokens: 8, output_tokens: 10 } }, live: true })), []);
+    // A call its seller called finished at the cap reports the whole cap as output.
+    const capped = { finishReason: 'tool_calls', text: '', calls: [{ id: 'call_scripted_0', name: 'get_weather', arguments: '{"city":"Par' }] };
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'capped-tool', stream: false, seen: { ...capped, usage: { prompt_tokens: MOCK_USAGE.prompt_tokens, completion_tokens: MAX_TOKENS } } })), []);
+    assert.deepEqual(failed(expectations({ client: 'chat', script: 'capped-tool', stream: false, seen: { ...capped, usage: { prompt_tokens: MOCK_USAGE.prompt_tokens, completion_tokens: MOCK_USAGE.completion_tokens } } })), ['the usage']);
   });
 
   it('checks what the upstream was sent only against the mock', () => {

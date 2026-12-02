@@ -85,7 +85,7 @@ function bothModes(client, script, entry) {
 // Upstream behaviours that only a stream has.
 const STREAM_ONLY = new Set(['no-finish', 'compact']);
 const TOOL_SCRIPTS = new Set(['tool', 'parallel', 'length-tool', 'capped-tool']);
-const MAX_TOKENS = 64;
+export const MAX_TOKENS = 64;
 // The smallest `max_output_tokens` the Responses API accepts, small enough that a real model is cut too.
 const CUT_MAX_TOKENS = 16;
 const QUESTION = 'What is the weather in Paris?';
@@ -243,6 +243,8 @@ export function expectations({ client, script, stream, seen, live = false, upstr
   expect('the SDK reads the answer without an error', read);
   if (threw) return checks;
 
+  // The mock reports `MOCK_USAGE` for every script, except the request's whole cap as output for `capped-tool`.
+  const outputTokens = script === 'capped-tool' ? shape.maxTokens : MOCK_USAGE.completion_tokens;
   const structured = script === 'structured' ? parseArgs(seen.text) : undefined;
   // Exactly the schema's keys (it sets `additionalProperties: false`), and a temperature that is a real number.
   const structuredOk = isObject(structured)
@@ -263,7 +265,7 @@ export function expectations({ client, script, stream, seen, live = false, upstr
     if (script === 'parallel') { expect('two or more tool_use blocks, each with its own id and a city', weatherCalls(2)); exact('two tool_use blocks, each with its own id and input', wholeCalls([paris, rome])); }
     if (script === 'structured') { expect('the text is a JSON object of the schema', structuredOk); exact('the seller\'s JSON', seen.text === SCRIPTED.structured); }
     if (script === 'cached') expect('input_tokens without the cached ones, cache_read_input_tokens with them', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens - SCRIPTED.cachedTokens && seen.usage?.cache_read_input_tokens === SCRIPTED.cachedTokens && seen.usage?.output_tokens === MOCK_USAGE.completion_tokens);
-    if (script === 'text') exact('the usage', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.output_tokens === MOCK_USAGE.completion_tokens);
+    exact('the usage', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens - (script === 'cached' ? SCRIPTED.cachedTokens : 0) && seen.usage?.output_tokens === outputTokens);
   }
 
   if (client === 'chat') {
@@ -281,7 +283,7 @@ export function expectations({ client, script, stream, seen, live = false, upstr
     if (script === 'length-tool' || script === 'capped-tool') exact('the cut arguments as sent', calls.length === 1 && calls[0].arguments === SCRIPTED.cutToolArguments.join(''));
     if (script === 'structured') { expect('the content is a JSON object of the schema', structuredOk); exact('the seller\'s JSON', seen.text === SCRIPTED.structured); }
     if (script === 'cached') exact('prompt_tokens with cached_tokens inside them', seen.usage?.prompt_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.prompt_tokens_details?.cached_tokens === SCRIPTED.cachedTokens);
-    if (script === 'text') exact('the usage', seen.usage?.prompt_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.completion_tokens === MOCK_USAGE.completion_tokens);
+    exact('the usage', seen.usage?.prompt_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.completion_tokens === outputTokens);
   }
 
   if (client === 'responses') {
@@ -306,7 +308,7 @@ export function expectations({ client, script, stream, seen, live = false, upstr
     if (['text', 'compact', 'cached', 'think', 'structured'].includes(script)) expect('every message is completed', seen.messages.length >= 1 && seen.messages.every((message) => message.status === 'completed'));
     if (script === 'structured') { expect('output_text is a JSON object of the schema', structuredOk); exact('the seller\'s JSON', seen.text === SCRIPTED.structured); }
     if (script === 'cached') expect('input_tokens with cached_tokens inside them', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.input_tokens_details?.cached_tokens === SCRIPTED.cachedTokens && seen.usage?.output_tokens === MOCK_USAGE.completion_tokens);
-    if (script === 'text') exact('the usage', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.output_tokens === MOCK_USAGE.completion_tokens);
+    exact('the usage', seen.usage?.input_tokens === MOCK_USAGE.prompt_tokens && seen.usage?.output_tokens === outputTokens);
   }
   return checks;
 }
