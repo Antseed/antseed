@@ -17,6 +17,8 @@ enum EngineWitness {
         let binary: String
         /// `components.text`: the tokenizer, template and special-token files.
         let text: String
+        /// The engine runs `serve --confidential` (`"confidential": true`, bound by `components.preparation`).
+        var confidential = false
     }
 
     /// What `GET /v1/execution/witness` reads.
@@ -58,7 +60,8 @@ enum EngineWitness {
             guard let witness = object["witness"] as? String, let path = object["path"] as? String, isPath(path),
                   let engine = components?["engine"] as? String, let binary = components?["binary"] as? String,
                   let text = components?["text"] as? String, [witness, engine, binary, text].allSatisfy(isDigest) else { return nil }
-            return .known(Known(witness: witness, path: path, engine: engine, binary: binary, text: text))
+            return .known(Known(witness: witness, path: path, engine: engine, binary: binary, text: text,
+                                confidential: object["confidential"] as? Bool == true))
         }
         guard state == "unknown", let reason = object["reason"] as? String else { return nil }
         return .unknown(reason: reason, feature: object["feature"] as? String)

@@ -92,22 +92,21 @@ enum Protection {
         let sip: Bool
         let debuggerDenied: Bool
         let keyAppBound: Bool
-
-        /// False while decrypted prompts leave this app for the TensorFold engine:
-        /// they reach it over an owner-only Unix socket, not the network, but the
-        /// app's protections don't cover that process, so the Mac's owner can read
-        /// its memory. Set true only once inference runs in the app.
-        static let promptsStayInApp = false
+        /// Decrypted prompts leave this app for the TensorFold engine over an owner-only Unix socket. True
+        /// when that engine is protected like the app: signed by this app's team with the hardened runtime
+        /// (checked on its file and on its process at every connection), and running `serve --confidential`,
+        /// as its execution witness reports. Until a model loads with such a witness, false.
+        var engineConfidential = false
 
         /// What pools and buyers that require attestation accept.
-        var hardened: Bool { Self.promptsStayInApp && identity.teamId != nil && identity.hardenedRuntime && sip && debuggerDenied && keyAppBound }
+        var hardened: Bool { engineConfidential && identity.teamId != nil && identity.hardenedRuntime && sip && debuggerDenied && keyAppBound }
 
         /// One line for the window.
         var summary: String {
-            if hardened { return "Prompts protected: signed app, SIP on, key in the Secure Enclave" }
+            if hardened { return "Prompts protected: signed app and engine, confidential engine, SIP on, key in the Secure Enclave" }
             if identity.teamId != nil && !sip { return "System Integrity Protection is off: not serving" }
             if identity.teamId == nil { return "Development build: prompts are not protected from this Mac's owner" }
-            if !Self.promptsStayInApp { return "Prompts pass through the TensorFold engine: not protected from this Mac's owner" }
+            if !engineConfidential { return "The engine isn't running confidential yet: prompts are not protected from this Mac's owner" }
             if !keyAppBound { return "Key not bound to this app: prompts are not protected" }
             return "Debugger protection is off: prompts are not protected"
         }
@@ -178,8 +177,8 @@ enum Protection {
             "sip": report.sip,
             "hardenedRuntime": report.identity.hardenedRuntime,
             // Pools and buyers derive "hardened" from these flags, so a worker whose
-            // prompts reach a process that doesn't deny debuggers can't report this.
-            "debuggerDenied": report.debuggerDenied && Report.promptsStayInApp,
+            // prompts reach an engine that isn't protected like the app can't report this.
+            "debuggerDenied": report.debuggerDenied && report.engineConfidential,
             "keyAppBound": report.keyAppBound,
             "os": osVersion,
             "serial": device.serial ?? NSNull(),

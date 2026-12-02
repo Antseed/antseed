@@ -24,6 +24,26 @@ final class EngineCodeTests: XCTestCase {
         XCTAssertNoThrow(try EngineCode.verifyFile(script, requirement: nil), "a development build checks nothing")
     }
 
+    func testTheEngineMustCarryTheHardenedRuntime() throws {
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try "#!/bin/sh\n".write(to: script, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: script) }
+        func sign(_ options: [String]) throws -> SecStaticCode {
+            let codesign = Process()
+            codesign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            codesign.arguments = ["--force", "--sign", "-"] + options + [script.path]
+            codesign.standardError = FileHandle.nullDevice
+            try codesign.run()
+            codesign.waitUntilExit()
+            try XCTSkipUnless(codesign.terminationStatus == 0, "codesign unavailable")
+            var code: SecStaticCode?
+            XCTAssertEqual(SecStaticCodeCreateWithPath(script as CFURL, [], &code), errSecSuccess)
+            return try XCTUnwrap(code)
+        }
+        XCTAssertFalse(EngineCode.hardenedRuntime(try sign([])))
+        XCTAssertTrue(EngineCode.hardenedRuntime(try sign(["--options", "runtime"])))
+    }
+
     func testChecksARunningProcessByItsAuditToken() throws {
         var token = audit_token_t()
         var count = mach_msg_type_number_t(MemoryLayout<audit_token_t>.size / MemoryLayout<natural_t>.size)
@@ -32,7 +52,8 @@ final class EngineCodeTests: XCTestCase {
         }
         XCTAssertEqual(status, KERN_SUCCESS)
         XCTAssertFalse(EngineCode.verifyProcess(token, requirement: try XCTUnwrap(EngineCode.requirement(teamId: "ABCDE12345"))))
-        XCTAssertTrue(EngineCode.verifyProcess(token, requirement: try Self.ownRequirement()), "a process meeting the requirement passes")
+        // A process meeting the requirement passes only with the hardened runtime, which `swift test` may not have.
+        XCTAssertEqual(EngineCode.verifyProcess(token, requirement: try Self.ownRequirement()), try Self.ownHardenedRuntime())
     }
 
     func testTheEngineEnvironmentIsFixed() {
@@ -46,6 +67,16 @@ final class EngineCodeTests: XCTestCase {
         XCTAssertNotEqual(serving["HOME"], "/tmp/elsewhere", "HOME comes from the account, not the app's environment")
         XCTAssertEqual(serving["HF_HUB_CACHE"], "/tmp/hub")
         XCTAssertNil(EngineCode.environment(hubCache: cache, offline: false)["HF_HUB_OFFLINE"], "a pull downloads")
+    }
+
+    /// Whether this test process is signed with the hardened runtime.
+    static func ownHardenedRuntime() throws -> Bool {
+        var code: SecCode?
+        var staticCode: SecStaticCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode
+        else { throw XCTSkip("this test process has no code signature") }
+        return EngineCode.hardenedRuntime(staticCode)
     }
 
     /// A requirement this test process meets: its own identifier and code directory hash.

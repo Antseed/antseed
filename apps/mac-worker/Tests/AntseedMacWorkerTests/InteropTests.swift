@@ -241,13 +241,26 @@ final class InteropTests: XCTestCase {
         XCTAssertFalse(publicKey.isValidSignature(signature, for: Data(message.replacingOccurrences(of: "sip:1", with: "sip:0").utf8)))
     }
 
-    func testAFullySignedBuildIsNotHardenedWhilePromptsReachTheEngine() throws {
+    func testAFullySignedBuildIsHardenedOnlyWhileItsEngineRunsConfidential() throws {
         let identity = Protection.CodeIdentity(teamId: "H3M5BXXQR2", signingId: "com.antseed.colony", cdhash: "ab", hardenedRuntime: true)
-        let report = Protection.Report(identity: identity, sip: true, debuggerDenied: true, keyAppBound: true)
-        XCTAssertFalse(report.hardened)
-        XCTAssertTrue(report.summary.contains("TensorFold"))
-        let attestation = try Protection.attest(report, nonce: "n1", worker: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", keyHex: "04ab", signer: AttestationKey(P256.Signing.PrivateKey()))
+        let signer = AttestationKey(P256.Signing.PrivateKey())
+        var report = Protection.Report(identity: identity, sip: true, debuggerDenied: true, keyAppBound: true)
+        XCTAssertFalse(report.hardened, "no confidential engine yet")
+        XCTAssertTrue(report.summary.contains("confidential"))
+        var attestation = try Protection.attest(report, nonce: "n1", worker: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", keyHex: "04ab", signer: signer)
         XCTAssertEqual(attestation["debuggerDenied"] as? Bool, false)
+
+        report.engineConfidential = true
+        XCTAssertTrue(report.hardened)
+        XCTAssertTrue(report.summary.hasPrefix("Prompts protected"))
+        attestation = try Protection.attest(report, nonce: "n1", worker: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8", keyHex: "04ab", signer: signer)
+        XCTAssertEqual(attestation["debuggerDenied"] as? Bool, true)
+
+        let unsigned = Protection.Report(identity: .init(teamId: nil, signingId: nil, cdhash: nil, hardenedRuntime: false),
+                                         sip: true, debuggerDenied: true, keyAppBound: true, engineConfidential: true)
+        XCTAssertFalse(unsigned.hardened, "a development build never is")
+        let debuggable = Protection.Report(identity: identity, sip: true, debuggerDenied: false, keyAppBound: true, engineConfidential: true)
+        XCTAssertFalse(debuggable.hardened)
     }
 
     func testThisMacReportsItsProtectionsAndSignsWithTheSecureEnclave() throws {

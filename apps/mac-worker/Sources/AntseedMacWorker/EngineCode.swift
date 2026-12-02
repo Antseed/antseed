@@ -34,6 +34,20 @@ enum EngineCode {
         guard status == errSecSuccess else {
             throw CodeError.notEngine("The engine at \(url.path) is not the one this app ships (code signature check \(status))")
         }
+        guard hardenedRuntime(code) else {
+            throw CodeError.notEngine("The engine at \(url.path) is not signed with the hardened runtime")
+        }
+    }
+
+    /// Hardened runtime on and get-task-allow off: macOS refuses debuggers and injection into the engine.
+    static func hardenedRuntime(_ code: SecStaticCode) -> Bool {
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let info = info as? [String: Any] else { return false }
+        let flags = (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
+        let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any] ?? [:]
+        return flags & SecCodeSignatureFlags.runtime.rawValue != 0
+            && !(entitlements["com.apple.security.get-task-allow"] as? Bool ?? false)
     }
 
     /// Whether the running process named by `token` is validly signed to `requirement`.
@@ -42,9 +56,11 @@ enum EngineCode {
         var token = token
         let data = withUnsafeBytes(of: &token) { Data($0) }
         var code: SecCode?
+        var staticCode: SecStaticCode?
         guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit: data] as CFDictionary, [], &code) == errSecSuccess,
-              let code else { return false }
-        return SecCodeCheckValidity(code, [], requirement) == errSecSuccess
+              let code, SecCodeCheckValidity(code, [], requirement) == errSecSuccess,
+              SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else { return false }
+        return hardenedRuntime(staticCode)
     }
 
     /// The engine's whole environment. Nothing the app was started with reaches it: the engine reads

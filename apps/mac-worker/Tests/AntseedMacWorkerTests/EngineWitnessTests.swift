@@ -14,6 +14,9 @@ final class EngineWitnessTests: XCTestCase {
         XCTAssertEqual(snapshot.known, EngineWitness.Known(witness: digest, path: "qwen3_5-2b/metal/tp1/mlx-q4g64/text", engine: String(repeating: "01", count: 32),
                                                            binary: String(repeating: "02", count: 32), text: String(repeating: "03", count: 32)))
         XCTAssertFalse(snapshot.settling)
+        XCTAssertEqual(snapshot.known?.confidential, false, "without serve --confidential the field is absent")
+        let confidential = json.replacingOccurrences(of: #""state":"known","#, with: #""state":"known","confidential":true,"#)
+        XCTAssertEqual(EngineWitness.snapshot(try object(confidential))?.known?.confidential, true)
     }
 
     func testReadsUnknownReasons() throws {

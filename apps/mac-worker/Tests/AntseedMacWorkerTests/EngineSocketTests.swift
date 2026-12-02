@@ -121,8 +121,13 @@ final class EngineSocketTests: XCTestCase {
     func testSendsToAnEngineThatMeetsTheRequirement() async throws {
         let engine = try FakeEngine(reply: "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
         defer { engine.finish() }
-        let reply = try await EngineSocket(path: engine.path, enginePID: getpid(), apiKey: "k", requirement: try EngineCodeTests.ownRequirement())
-            .send("GET", "/v1/models")
+        let socket = EngineSocket(path: engine.path, enginePID: getpid(), apiKey: "k", requirement: try EngineCodeTests.ownRequirement())
+        // Meeting the requirement is not enough without the hardened runtime, which `swift test` may not have.
+        guard try EngineCodeTests.ownHardenedRuntime() else {
+            do { _ = try await socket.send("GET", "/v1/models"); XCTFail("sent to an engine without the hardened runtime") } catch {}
+            return
+        }
+        let reply = try await socket.send("GET", "/v1/models")
         XCTAssertEqual(reply.status, 200)
     }
 

@@ -130,7 +130,9 @@ final class WorkerController: ObservableObject {
     private let debuggerDenied: Bool
     private var model: LocalModel?
     /// The checkpoint behind `choice` and the digest of its files, attested to the pool once loaded.
-    @Published private var checkpoint: LocalModel.Checkpoint?
+    @Published private var checkpoint: LocalModel.Checkpoint? {
+        didSet { updateEngineProtection() }
+    }
     private let terminationSignal = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
     private var socket: URLSessionWebSocketTask?
     private var backoff: UInt64 = 1
@@ -217,10 +219,23 @@ final class WorkerController: ObservableObject {
         self.localAPI = localAPI
     }
 
+    /// Whether the engine serving now is protected like the app (`Protection.Report.engineConfidential`):
+    /// a signed build only runs and talks to an engine signed by its team with the hardened runtime, so
+    /// that leaves its witness, which must report confidential mode for the binary this app hashed.
+    private var engineConfidential: Bool {
+        identity.teamId != nil && checkpoint?.attestableWitness?.confidential == true
+    }
+
+    private func updateEngineProtection() {
+        guard protection.engineConfidential != engineConfidential else { return }
+        protection.engineConfidential = engineConfidential
+        log(protection.summary)
+    }
+
     /// Re-read SIP and debugger state. A signed build with SIP off stops serving.
     @discardableResult
     private func refreshProtection() -> Bool {
-        protection = Protection.Report(identity: identity, sip: Protection.sipEnabled(), debuggerDenied: debuggerDenied && !Protection.debuggerAttached(), keyAppBound: keys.appBound)
+        protection = Protection.Report(identity: identity, sip: Protection.sipEnabled(), debuggerDenied: debuggerDenied && !Protection.debuggerAttached(), keyAppBound: keys.appBound, engineConfidential: engineConfidential)
         if identity.teamId != nil && !protection.sip {
             status = .failed(protection.summary)
             return false

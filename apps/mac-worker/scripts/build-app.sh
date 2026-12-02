@@ -16,8 +16,8 @@
 #
 # The version comes from ../VERSION; BUILD_NUMBER (default: the commit count) is CFBundleVersion.
 #
-# Without SIGN_IDENTITY the app is ad-hoc signed. Every build attests not hardened for now:
-# decrypted prompts leave the app for the bundled TensorFold engine (docs/protocol/colony-pool.md).
+# Without SIGN_IDENTITY the app is ad-hoc signed and attests not hardened. A signed build attests hardened
+# only while its engine runs confidential (docs/protocol/colony-pool.md, "Hardened Macs").
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

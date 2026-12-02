@@ -567,13 +567,13 @@ workers serve requests it never pays for.
 Antseed Colony runs models on the bundled TensorFold engine, a separate
 process it reaches over an owner-only Unix socket, with no TCP port, and only
 after checking that the process on the other end is the engine it started. The
-decrypted prompt therefore never crosses a network interface, but it still
-leaves the app: the app's protections below don't cover the engine, so the
-Mac's owner can read its memory. **Every current build attests `debuggerDenied: false`,
-so it is not hardened** and never gets the hardened label. The rest of this section describes what the app enforces and what a build
-that keeps inference inside the app would attest.
+decrypted prompt therefore never crosses a network interface, but it leaves the
+app, so the engine must be protected like the app. **A signed build attests
+`debuggerDenied: true`, and so hardened, only while its engine runs in
+TensorFold's confidential mode** (below); until a model loads with a confidential
+witness, and on any development build, it attests `debuggerDenied: false`.
 
-What the app does about the engine today:
+What the app does about the engine:
 
 - It starts the engine with a fixed environment (`PATH`, `HOME` from the
   account database, `TMPDIR`, `HF_HUB_CACHE`, and `HF_HUB_OFFLINE=1` when
@@ -583,18 +583,24 @@ What the app does about the engine today:
 - Core dumps are off (`RLIMIT_CORE` 0, hard limit included) for the app and
   the engine, so a crash leaves no memory image on disk.
 - On a build signed with a team ID, the engine must be signed by the same team
-  with the identifier `com.antseed.colony.tensorfold`. The app checks the
-  engine's file before running it, and the process at the other end of every
-  connection by its audit token (so a reused PID can't pass), before sending
-  anything. A development (ad hoc) build has no team to name and checks
-  neither.
+  with the identifier `com.antseed.colony.tensorfold` and the hardened runtime,
+  without `get-task-allow`, so macOS refuses debuggers and code injection into
+  it as it does for the app. The app checks the engine's file before running
+  it, and the process at the other end of every connection by its audit token
+  (so a reused PID can't pass), before sending anything. A development (ad hoc)
+  build has no team to name and checks neither.
+- The engine runs `serve --confidential` (TensorFold 1.3.8 or later). It
+  refuses debugger attachment (`PT_DENY_ATTACH`), turns core dumps off, refuses
+  to start without encrypted swap, refuses settings that log or store requests,
+  loads only its own libraries, keeps prompts out of its logs and errors, and
+  refuses stored Responses state. Its execution witness then carries
+  `"confidential": true`, and the app counts the engine as protected only while
+  the witness it attests (the one naming the engine binary the app hashed)
+  says so.
 
-These close ways around the engine; they don't make the engine part of the
-app, so builds still attest not hardened.
-
-With inference in the app, the decrypted prompt exists only in its memory. The
-app keeps the Mac's owner out of it with the protections macOS gives a signed
-app, and reports them in an attestation:
+The decrypted prompt then exists only in the memory of the app and an engine
+protected the same way. The app keeps the Mac's owner out of both with the
+protections macOS gives a signed app, and reports them in an attestation:
 
 - **Signed app with the hardened runtime.** A Developer ID build with the
   hardened runtime and without `get-task-allow`: macOS refuses to let other
