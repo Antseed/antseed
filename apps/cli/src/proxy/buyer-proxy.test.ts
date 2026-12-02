@@ -8373,3 +8373,33 @@ test('an automatically chosen Messages seller that streams a message with no con
     assert.equal(health?.failures, 1, `${client.api}: the empty message counts against the seller`)
   }
 })
+
+for (const [label, brokenBody] of [
+  ['cut before its finish reason', 'data: {"id":"c","choices":[{"index":0,"delta":{"role":"assistant","content":"Hal"}}]}\n\n'],
+  ['ended by an error event', 'data: {"id":"c","choices":[{"index":0,"delta":{"role":"assistant","content":"Hal"}}]}\n\nevent: error\ndata: {"error":{"message":"upstream failed","type":"server_error"}}\n\n'],
+] as const) {
+  test(`a native seller's cut or failed SSE body to a client that did not ask to stream is retried on the next seller and counts against it: ${label}`, async () => {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    const results: Array<{ peerId: string; success: boolean }> = []
+    const router = { allowsPeerForPolicy: () => true, onResult: (peer: PeerInfo, result: { success: boolean }) => { results.push({ peerId: peer.peerId, success: result.success }) } }
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], router, clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      attempts.push(peer.peerId)
+      if (peer.peerId === cheap.peerId) {
+        // The seller streamed although the client did not ask it to.
+        return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(brokenBody) }
+      }
+      return jsonResponse(request.requestId, 200, { id: 'chatcmpl-2', object: 'chat.completion', model: 'gpt-5', choices: [{ index: 0, message: { role: 'assistant', content: 'Hello' }, finish_reason: 'stop' }] })
+    }
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }], stream: false } }))
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+    assert.equal(res.statusCode, 200)
+    assert.equal(JSON.parse(res.body).choices[0].message.content, 'Hello')
+    const health = sellerHealthOf(proxy, cheap, clock.now())
+    assert.equal(health?.successes ?? 0, 0, 'the broken body is no success')
+    assert.equal(health?.failures, 1, 'the broken body counts against the seller')
+    assert.equal(results.find((result) => result.peerId === cheap.peerId)?.success, false, 'the router learns it failed')
+  })
+}

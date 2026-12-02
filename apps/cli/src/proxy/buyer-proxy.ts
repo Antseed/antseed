@@ -6389,10 +6389,17 @@ export class BuyerProxy {
         if (modelNotFound) {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
+        // A seller can stream to a client that did not ask it to. Its event stream, sent whole, is judged as a
+        // streamed one is: one that failed in it or stopped before its protocol's end is no answer. It is judged on
+        // the seller's own body, before any translation reads it into one answer.
+        const streamFailed = !videoRoute && response.statusCode < 300
+          && (hasStreamError(upstreamResponse.headers['content-type'], upstreamResponse.body)
+            || streamAnswerState(upstreamResponse.headers['content-type'], upstreamResponse.body) === 'unfinished')
         // Report result to router for learning
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
             success: !modelNotFound
+              && !streamFailed
               && isRouterSuccess(response.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
             latencyMs,
             tokens: telemetry.usage.totalTokens,
@@ -6405,7 +6412,7 @@ export class BuyerProxy {
           this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
         }
 
-        return finishBufferedResponse(response, { sellerResponse: upstreamResponse, telemetry, latencyMs, modelNotFound, responseFault, isVideo: Boolean(videoRoute) })
+        return finishBufferedResponse(response, { sellerResponse: upstreamResponse, telemetry, latencyMs, modelNotFound, responseFault, isVideo: Boolean(videoRoute), streamFailed })
       }
     } catch (err) {
       const latencyMs = Date.now() - startTime
