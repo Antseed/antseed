@@ -43,6 +43,14 @@ describe('translation matrix', () => {
     // One call where two were asked for fails live too.
     assert.deepEqual(failed(expectations({ client: 'responses', script: 'parallel', stream: true, seen: { ...parallel, calls: calls.slice(0, 1) }, live: true })), ['two or more completed function_calls, each with its own id and a city']);
 
+    // A call needs an id its result can name: a missing or empty one fails, live and on the mock.
+    const tool = { status: 'completed', incompleteReason: null, text: '', itemTypes: ['function_call'], messages: [], calls: [{ id: 'call_scripted_0', name: 'get_weather', input: { city: 'Paris' }, status: 'completed' }], usage: { input_tokens: 10, output_tokens: 8 } };
+    for (const id of [undefined, '']) {
+      const noId = { ...tool, calls: [{ ...tool.calls[0], id }] };
+      assert.deepEqual(failed(expectations({ client: 'responses', script: 'tool', stream: false, seen: noId, live: true })), ['a completed function_call to the offered tool, with a city']);
+      assert.deepEqual(failed(expectations({ client: 'responses', script: 'tool', stream: false, seen: noId })), ['a completed function_call to the offered tool, with a city', 'one completed function_call with its arguments']);
+    }
+
     const structured = { stopReason: 'end_turn', text: '{"city":"Paris","temperature_c":14.5}', blockTypes: ['text'], calls: [], usage: { input_tokens: 30, output_tokens: 12 } };
     assert.deepEqual(failed(expectations({ client: 'messages', script: 'structured', stream: false, seen: structured, live: true })), []);
     assert.deepEqual(failed(expectations({ client: 'messages', script: 'structured', stream: false, seen: { ...structured, text: 'It is 14 degrees.' }, live: true })), ['the text is a JSON object of the schema']);

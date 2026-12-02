@@ -103,6 +103,7 @@ const WEATHER = { name: SCRIPTED.toolName, description: 'The weather in a city',
 const FORECAST = { name: 'forecast', schema: { type: 'object', properties: { city: { type: 'string' }, temperature_c: { type: 'number' } }, required: ['city', 'temperature_c'], additionalProperties: false } };
 
 const parseArgs = (text) => { try { return JSON.parse(text); } catch { return undefined; } };
+const isId = (value) => typeof value === 'string' && value.length > 0;
 const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const failure = (error) => ({ error: { name: error?.constructor?.name ?? 'Error', status: error?.status ?? null, message: String(error?.message ?? error).slice(0, 300) } });
 
@@ -196,12 +197,12 @@ export function expectations({ client, script, stream, seen, live = false, upstr
   const expect = (label, ok) => checks.push([label, Boolean(ok)]);
   const exact = (label, ok) => { if (!live) expect(label, ok); };
   const calls = seen.calls ?? [];
-  const wholeCalls = (inputs) => calls.length === inputs.length
-    && new Set(calls.map((call) => call.id)).size === inputs.length
+  // Every call needs an id of its own (a string, `id` or `call_id` in each API), which its result names.
+  const ownIds = () => calls.every((call) => isId(call.id)) && new Set(calls.map((call) => call.id)).size === calls.length;
+  const wholeCalls = (inputs) => calls.length === inputs.length && ownIds()
     && calls.every((call, index) => call.name === SCRIPTED.toolName && JSON.stringify(call.input) === JSON.stringify(inputs[index]));
   // Calls any model could make: each to the offered tool with a city, each under its own id.
-  const weatherCalls = (atLeast) => calls.length >= atLeast
-    && new Set(calls.map((call) => call.id)).size === calls.length
+  const weatherCalls = (atLeast) => calls.length >= atLeast && ownIds()
     && calls.every((call) => call.name === SCRIPTED.toolName && isObject(call.input) && typeof call.input.city === 'string');
   const paris = parseArgs(SCRIPTED.toolArguments[0]);
   const rome = parseArgs(SCRIPTED.toolArguments[1]);
