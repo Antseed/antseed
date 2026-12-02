@@ -5387,9 +5387,13 @@ test('transformed pre-stream seller errors preserve peer guidance', async () => 
 
   assert.equal(res.statusCode, 503)
   assert.equal(res.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER], 'peer')
-  assert.match(res.headers['content-type'] ?? '', /text\/event-stream/)
-  assert.match(res.body, /Oops, pinned peer could not complete the request/)
-  assert.match(res.body, /Original Response:.*The seller upstream is unavailable\./)
+  // No stream started: the error comes as JSON in the client's own error shape, as its API sends one.
+  assert.match(res.headers['content-type'] ?? '', /application\/json/)
+  const error = JSON.parse(res.body) as { type: string; error: { type: string; message: string } }
+  assert.equal(error.type, 'error')
+  assert.equal(error.error.type, 'api_error')
+  assert.match(error.error.message, /Oops, pinned peer could not complete the request/)
+  assert.match(error.error.message, /Original Response:.*The seller upstream is unavailable\./)
 })
 
 test('a free-tier refusal from a seller on another protocol reaches the client as JSON with its limit', async () => {
