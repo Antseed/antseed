@@ -1,4 +1,5 @@
 import { anthropicUsage, namespacedToolFor, openAIChatUsage, openAIResponsesUsage, type NamespacedToolNames } from './canonical.js';
+import { createJsonObjectPrefixReader } from './json-prefix.js';
 import { createLeadingThinkMarkupFilter, type LeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
 import {
@@ -929,6 +930,8 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   // arguments are a whole JSON object, then streams. Calls that arrive one
   // after another stream as they come.
   let openToolArguments = '';
+  // Reads the open call's arguments as they come (see forwardToolArguments).
+  let openToolReader = createJsonObjectPrefixReader();
   const heldTools = new Map<number, { start: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>; deltas: string[] }>();
   let responseId = '';
   let responseModel = options.fallbackModel ?? 'unknown';
@@ -1011,6 +1014,19 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     });
   };
 
+  /**
+   * Streams the open call's arguments while they can still be one JSON object: the Messages SDKs parse every
+   * prefix of a tool's input, and throw on one that is not an object's. What can't continue it (a value that
+   * is no object, text after the whole object, a broken token) is dropped from there on, so the client's input
+   * is the object sent so far, an empty one when nothing could be.
+   */
+  const forwardToolArguments = (emitted: Array<{ event?: string; data: unknown | string }>, index: number, delta: string): void => {
+    const valid = delta.slice(0, openToolReader.feed(delta));
+    if (valid.length === 0) return;
+    emitToolDelta(emitted, index, valid);
+    openToolArguments += valid;
+  };
+
   const openTool = (emitted: Array<{ event?: string; data: unknown | string }>, event: Extract<CanonicalStreamEvent, { type: 'tool_call_start' }>): void => {
     const blockIndex = nextBlockIndex++;
     toolBlockIndexes.set(event.index, blockIndex);
@@ -1029,6 +1045,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
     });
     openToolIndex = event.index;
     openToolArguments = '';
+    openToolReader = createJsonObjectPrefixReader();
   };
 
   /** Streams held calls in order while the open block is done (`all`: every one, at the end of the response). */
@@ -1038,10 +1055,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
       heldTools.delete(index);
       closeOpenTool(emitted);
       openTool(emitted, held.start);
-      for (const delta of held.deltas) {
-        emitToolDelta(emitted, index, delta);
-        openToolArguments += delta;
-      }
+      for (const delta of held.deltas) forwardToolArguments(emitted, index, delta);
     }
   };
 
@@ -1121,8 +1135,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
           // Only the open block takes arguments: a block that has stopped takes no delta, so what a seller sends
           // a call after its block closed (whitespace after its whole object) is dropped.
           if (event.index !== openToolIndex) continue;
-          emitToolDelta(emitted, event.index, event.argumentsDelta);
-          openToolArguments += event.argumentsDelta;
+          forwardToolArguments(emitted, event.index, event.argumentsDelta);
           releaseHeldTools(emitted, false);
           continue;
         }
