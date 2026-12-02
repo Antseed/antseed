@@ -208,9 +208,10 @@ function createChatStreamNormalizer(options: StreamTransformInternals): Protocol
 
   const parser = createChatStreamParser({
     // The answer has started once its first frame arrives, even one that only names the assistant role:
-    // a seller may pause after it, and the client's stream must be open for keep-alives to reach it.
+    // a seller may pause after it, and the client's stream must be open for keep-alives to reach it. A frame
+    // without the answer's id waits for one that has it, so the client's stream opens under the real id and model.
     onChoice() {
-      emitStart(parser.getId(), parser.getModel());
+      if (parser.getId().length > 0) emitStart(parser.getId(), parser.getModel());
     },
     onText(delta) {
       emitStart(parser.getId(), parser.getModel());

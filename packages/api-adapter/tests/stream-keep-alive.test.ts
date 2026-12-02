@@ -113,3 +113,34 @@ describe('a chat seller that opens with only the assistant role, then pauses', (
     });
   }
 });
+
+describe('the opening of a translated stream whose first frame names no answer', () => {
+  // Chat Completions sends `id` and `model` on every chunk; a seller that leaves them off its opening role frame
+  // still names them on the next one, and the client's stream must carry those, not stand-ins.
+  const bare = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`;
+  const named = (delta: Record<string, unknown>, finish: string | null = null): string =>
+    `data: ${JSON.stringify({ id: 'chatcmpl-real', model: 'real-model', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+  const translate = (to: ServiceApiProtocol): string => {
+    const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to, fallbackModel: 'fallback-model' })!;
+    return feed(adapter, bare) + feed(adapter, named({ content: 'Hi' })) + feed(adapter, named({}, 'stop')) + feed(adapter, 'data: [DONE]\n\n', true);
+  };
+
+  it('opens a Responses stream with the answer\'s id and model from the frame that names them', () => {
+    const created = events(translate('openai-responses')).find((e) => e.event === 'response.created')!.data.response;
+    expect(created.id).toContain('chatcmpl-real');
+    expect(created.model).toBe('real-model');
+  });
+
+  it('opens a Messages stream with the answer\'s id and model from the frame that names them', () => {
+    const started = events(translate('anthropic-messages')).find((e) => e.event === 'message_start')!.data.message;
+    expect(started.id).toContain('chatcmpl-real');
+    expect(started.model).toBe('real-model');
+  });
+
+  it('still opens the stream on a first frame that names the answer', () => {
+    const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to: 'openai-responses', fallbackModel: 'fallback-model' })!;
+    const opened = events(feed(adapter, named({ role: 'assistant' })));
+    expect(opened.map((e) => e.event)).toEqual(['response.created']);
+    expect(keepAlive(adapter)).not.toBeNull();
+  });
+});
