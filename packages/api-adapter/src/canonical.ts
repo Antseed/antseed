@@ -471,11 +471,21 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   };
 
   const breakpoints: CanonicalCacheBreakpoints = { instructions: false, tools: false, inputIndices: [] };
+  // The top-level prompt leads; system messages sent among the turns follow it (see placeInstructionMessages).
+  const system = body.system !== undefined ? toStringContent(body.system) : '';
+  if (system.length > 0) request.instructions = system;
 
+  const instructionMessages: InstructionMessage[] = [];
   const messages = Array.isArray(body.messages) ? body.messages : [];
   for (const rawMessage of messages) {
     if (!rawMessage || typeof rawMessage !== 'object') continue;
     const message = rawMessage as Record<string, unknown>;
+    // The Messages API takes a system message among the turns too; it is an instruction, as in the other protocols.
+    if (message.role === 'system') {
+      const text = toStringContent(message.content);
+      instructionMessages.push({ itemsBefore: request.input.length, content: text.length > 0 ? [{ type: 'text', text }] : [] });
+      continue;
+    }
     const role = message.role === 'assistant' ? 'assistant' : 'user';
 
     if (Array.isArray(message.content)) {
@@ -491,9 +501,8 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
       request.input.push({ type: 'message', role, content: [{ type: 'text', text }] });
     }
   }
+  placeInstructionMessages(request, instructionMessages);
 
-  const instructions = body.system !== undefined ? toStringContent(body.system) : '';
-  if (instructions.length > 0) request.instructions = instructions;
   breakpoints.instructions = hasAnthropicCacheControl(body.system);
   breakpoints.tools = hasAnthropicCacheControl(body.tools);
   if (breakpoints.instructions || breakpoints.tools || breakpoints.inputIndices.length > 0) {

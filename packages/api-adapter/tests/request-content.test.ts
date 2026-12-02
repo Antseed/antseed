@@ -1,0 +1,69 @@
+import { describe, expect, it } from 'vitest';
+import { transformRequest } from '../src/request-transform.js';
+import type { SerializedHttpRequest, ServiceApiProtocol } from '../src/types.js';
+
+const CHAT = 'openai-chat-completions';
+const RESPONSES = 'openai-responses';
+const MESSAGES = 'anthropic-messages';
+
+const PATHS: Record<string, string> = {
+  [CHAT]: '/v1/chat/completions',
+  [RESPONSES]: '/v1/responses',
+  [MESSAGES]: '/v1/messages',
+};
+
+function translate(
+  from: ServiceApiProtocol,
+  to: ServiceApiProtocol,
+  body: Record<string, unknown>,
+): Record<string, unknown> {
+  const request: SerializedHttpRequest = {
+    requestId: 'req-request-content',
+    method: 'POST',
+    path: PATHS[from]!,
+    headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'm', max_tokens: 256, ...body })),
+  };
+  const result = transformRequest(request, { from, to });
+  expect(result).not.toBeNull();
+  return JSON.parse(new TextDecoder().decode(result!.request.body)) as Record<string, unknown>;
+}
+
+const PNG = 'aW1hZ2U=';
+const PDF = 'JVBERi0xLjQ=';
+const pngDataUrl = `data:image/png;base64,${PNG}`;
+const pdfDataUrl = `data:application/pdf;base64,${PDF}`;
+const anthropicImage = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } };
+const anthropicPdf = { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: PDF } };
+
+describe('system messages inside a Messages request', () => {
+  const request = {
+    messages: [
+      { role: 'system', content: 'Answer in French.' },
+      { role: 'user', content: 'hi' },
+    ],
+  };
+
+  it('become the system message of a Chat request, not a user turn', () => {
+    expect(translate(MESSAGES, CHAT, request).messages).toEqual([
+      { role: 'system', content: 'Answer in French.' },
+      { role: 'user', content: 'hi' },
+    ]);
+  });
+
+  it('follow the top-level system prompt in the instructions of a Responses request', () => {
+    const body = translate(MESSAGES, RESPONSES, {
+      system: 'Be brief.',
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: 'Bonjour.' },
+        { role: 'system', content: [{ type: 'text', text: 'Answer in French.' }] },
+        { role: 'user', content: 'and now?' },
+      ],
+    });
+
+    expect(body.instructions).toBe('Be brief.\n\nAnswer in French.');
+    expect((body.input as Array<Record<string, unknown>>).map((item) => item.role)).toEqual(['user', 'assistant', 'user']);
+  });
+});
+
