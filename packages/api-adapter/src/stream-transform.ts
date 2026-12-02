@@ -35,6 +35,7 @@ import {
   responsesTerminalStatus,
   STREAM_CUT_OFF_MESSAGE,
   MALFORMED_STREAM_EVENT_MESSAGE,
+  plainJsonNumber,
   toolArgumentsWhole,
   type ReportedUsage,
 } from './utils.js';
@@ -1084,8 +1085,8 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
   };
 
   /**
-   * Numbers in exponent form written plainly where that loses nothing (`1e-2` as `0.01`): a partial-JSON reader
-   * may read an exponent as digits. Text inside strings is left as it is.
+   * Numbers in exponent form written plainly (`1e-2` as `0.01`): a partial-JSON reader reads an exponent's `e` as a
+   * letter. Text inside strings is left as it is.
    */
   const plainNumbers = (text: string): string => {
     let out = '';
@@ -1106,9 +1107,8 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
       if (ch === '-' || (ch >= '0' && ch <= '9')) {
         let end = i + 1;
         while (end < text.length && /[-+.eE0-9]/.test(text[end]!)) end++;
-        const token = text.slice(i, end);
-        const plain = /[eE]/.test(token) ? JSON.stringify(Number(token)) : token;
-        out += /[eE]/.test(plain) || plain === 'null' ? token : plain;
+        // The digits move as text, so the value is exactly the seller's (`1e-7` is `0.0000001`, `1e21` all its zeros).
+        out += plainJsonNumber(text.slice(i, end));
         i = end - 1;
         continue;
       }

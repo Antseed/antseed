@@ -12,7 +12,7 @@ import {
   type ResponsesEcho,
 } from './canonical.js';
 import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
-import { answerFailure, messagesErrorFailure, CHAT_FAILED_FINISH_MESSAGE, CHAT_FAILED_FINISH_REASON, encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesEndTurn, responsesFailure, toolArgumentsWhole, type AnswerFailure } from './utils.js';
+import { answerFailure, messagesErrorFailure, plainJsonNumbers, CHAT_FAILED_FINISH_MESSAGE, CHAT_FAILED_FINISH_REASON, encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesEndTurn, responsesFailure, toolArgumentsWhole, type AnswerFailure } from './utils.js';
 import { answerFromSse } from './sse-answer.js';
 
 export interface ServiceApiResponseTransformOptions {
@@ -368,7 +368,8 @@ function buildAnthropicMessagesStream(body: Record<string, unknown>): Uint8Array
       deltas.push({ type: 'text_delta', text: block.text });
     } else {
       contentBlock = { type: 'tool_use', id: block.id, name: block.name, input: {} };
-      deltas.push({ type: 'input_json_delta', partial_json: JSON.stringify(block.input ?? {}) });
+      // JSON.stringify writes a small or large number in exponent form (`1e-7`), which a partial-JSON reader misreads.
+      deltas.push({ type: 'input_json_delta', partial_json: plainJsonNumbers(JSON.stringify(block.input ?? {})) });
     }
     pushEvent('content_block_start', { type: 'content_block_start', index, content_block: contentBlock });
     for (const delta of deltas) pushEvent('content_block_delta', { type: 'content_block_delta', index, delta });

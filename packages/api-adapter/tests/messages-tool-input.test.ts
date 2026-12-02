@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { createJsonObjectPrefixReader } from '../src/json-prefix.js';
-import { translateChatBody, translateChatStream } from './chat-stream-support.js';
+import { sseEvents, translateChatBody, translateChatStream } from './chat-stream-support.js';
+import { createStreamingAdapter } from '../src/stream-transform.js';
+import { plainJsonNumber } from '../src/utils.js';
 import { transformRequest } from '../src/request-transform.js';
 
 const chunk = (delta: Record<string, unknown>, finishReason: string | null = null): string =>
@@ -133,5 +135,85 @@ describe('a Chat seller\'s tool call ids reach a Messages client as Messages ids
     for (const id of ids) expect(id).toMatch(MESSAGES_ID);
     const chat = nextTurnToChat(ids);
     expect(chat.messages[1].tool_calls.map((call: { id: string }) => call.id)).toEqual(SELLER_IDS);
+  });
+});
+
+describe('numbers in exponent form in a tool call\'s arguments reach a Messages client with their value', () => {
+  const ARGUMENTS = ['{"t":1e-7}', '{"t":1E-7}', '{"t":2.5e-8}', '{"t":1e21}', '{"t":1.2345678901234567e-7}', '{"a":-3.5E+2,"b":[0e0,7e1],"s":"1e-7"}'];
+
+  /** Whether JSON text holds an `e` or `E` outside its strings: a partial-JSON reader takes one for a letter. */
+  function exponentOutsideStrings(json: string): boolean {
+    let inString = false;
+    let escape = false;
+    for (const ch of json) {
+      if (inString) {
+        if (escape) escape = false;
+        else if (ch === '\\') escape = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === 'e' || ch === 'E') return true;
+    }
+    return false;
+  }
+
+  /** A Responses seller's stream of one function call whose arguments come one character at a time. */
+  function responsesCallStream(args: string): string[] {
+    const event = (type: string, data: Record<string, unknown>): string => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    const item = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '' };
+    return [
+      event('response.created', { response: { id: 'resp_1', model: 'example-model', status: 'in_progress', output: [] } }),
+      event('response.output_item.added', { output_index: 0, item }),
+      ...[...args].map((ch) => event('response.function_call_arguments.delta', { output_index: 0, item_id: 'fc_1', delta: ch })),
+      event('response.function_call_arguments.done', { output_index: 0, item_id: 'fc_1', arguments: args }),
+      event('response.output_item.done', { output_index: 0, item: { ...item, arguments: args, status: 'completed' } }),
+      event('response.completed', { response: { id: 'resp_1', model: 'example-model', status: 'completed', output: [{ ...item, arguments: args, status: 'completed' }], usage: { input_tokens: 1, output_tokens: 1 } } }),
+    ];
+  }
+
+  function translateResponsesStream(frames: string[]): Array<Record<string, any>> {
+    const adapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+    let sse = '';
+    for (const frame of frames) for (const out of adapter.adaptChunk({ requestId: 'r', data: new TextEncoder().encode(frame), done: false })) sse += new TextDecoder().decode(out.data);
+    for (const out of adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true })) sse += new TextDecoder().decode(out.data);
+    return sseEvents(sse).map((event) => event.data);
+  }
+
+  function partialJson(events: Array<Record<string, any>>): string {
+    return events.filter((data) => data.delta?.type === 'input_json_delta').map((data) => data.delta.partial_json as string).join('');
+  }
+
+  it.each(ARGUMENTS)('from a Chat seller streaming %s a character at a time', (args) => {
+    const joined = partialJson(translateChatStream('anthropic-messages', call([...args])).map((event) => event.data));
+    expect(exponentOutsideStrings(joined)).toBe(false);
+    expect(JSON.parse(joined)).toEqual(JSON.parse(args));
+  });
+
+  it.each(ARGUMENTS)('from a Responses seller streaming %s a character at a time', (args) => {
+    const joined = partialJson(translateResponsesStream(responsesCallStream(args)));
+    expect(exponentOutsideStrings(joined)).toBe(false);
+    expect(JSON.parse(joined)).toEqual(JSON.parse(args));
+  });
+
+  it.each(ARGUMENTS)('from a Chat seller\'s whole answer %s, streamed to the client', (args) => {
+    const answer = {
+      id: 'chatcmpl-1', object: 'chat.completion', model: 'example-model',
+      choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: args } }] } }],
+    };
+    const joined = partialJson(sseEvents(new TextDecoder().decode(translateChatBody('anthropic-messages', answer, true))).map((event) => event.data));
+    expect(exponentOutsideStrings(joined)).toBe(false);
+    expect(JSON.parse(joined)).toEqual(JSON.parse(args));
+  });
+});
+
+describe('a number in exponent form written without one', () => {
+  it.each([
+    ['1e-7', '0.0000001'], ['1E-7', '0.0000001'], ['2.5e-8', '0.000000025'], ['1e21', '1000000000000000000000'],
+    ['0.5e1', '5'], ['-0.5e-1', '-0.05'], ['12.34e1', '123.4'], ['0e0', '0'], ['-3.5E+2', '-350'], ['1e-999', '0'],
+    ['1e999', '1e999'], ['42', '42'], ['-1.5', '-1.5'],
+  ])('writes %s as %s, the same value', (token, plain) => {
+    expect(plainJsonNumber(token)).toBe(plain);
+    if (plain !== token) expect(JSON.parse(plain)).toBe(JSON.parse(token));
   });
 });

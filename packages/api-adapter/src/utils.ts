@@ -301,6 +301,41 @@ export function customToolInputSoFar(args: string): string {
   return out;
 }
 
+/** The largest exponent written out in full: beyond it a double is 0 or infinite, and the text would only grow. */
+const MAX_PLAIN_EXPONENT = 400;
+
+/**
+ * A JSON number in exponent form (`1e-7`, `2.5E+8`) written without one, as the same decimal text (`0.0000001`), so
+ * it parses to the same value: the digits move, nothing is rounded. A partial-JSON reader (the Messages SDKs') reads
+ * an `e` as a letter, which would cut the number. Any other token is returned as it is, as is an exponent so large
+ * that its number is no finite double.
+ */
+export function plainJsonNumber(token: string): string {
+  const match = /^(-?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(token);
+  if (!match) return token;
+  const [, sign, whole, fraction = '', exponentText] = match as unknown as [string, string, string, string | undefined, string];
+  const exponent = Number(exponentText);
+  if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > MAX_PLAIN_EXPONENT) {
+    const value = Number(token);
+    return value === 0 ? `${sign}0` : token;
+  }
+  const digits = whole + fraction;
+  const point = whole.length + exponent;
+  const text = point <= 0
+    ? `0.${'0'.repeat(-point)}${digits}`
+    : point >= digits.length
+      ? digits + '0'.repeat(point - digits.length)
+      : `${digits.slice(0, point)}.${digits.slice(point)}`;
+  const [integer = '0', decimals] = text.split('.');
+  const trimmed = integer.replace(/^0+(?=\d)/, '');
+  return `${sign}${decimals !== undefined ? `${trimmed}.${decimals}` : trimmed}`;
+}
+
+/** JSON text with each number in exponent form written without one (see plainJsonNumber); strings are left as they are. */
+export function plainJsonNumbers(json: string): string {
+  return json.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?[eE][+-]?\d+/g, (token) => (token.startsWith('"') ? token : plainJsonNumber(token)));
+}
+
 export function parseJsonSafe(raw: string): unknown {
   try {
     return JSON.parse(raw) as unknown;
