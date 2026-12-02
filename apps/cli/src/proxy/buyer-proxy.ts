@@ -173,7 +173,7 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { hasStreamError, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
+import { hasStreamError, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, requestAsksForNoOutput, streamAnswerState } from './response-quality.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
 import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
@@ -5893,6 +5893,8 @@ export class BuyerProxy {
       requestForPeer = withRoutedModel(requestForPeer, selectedRoutePlan.serviceId)
     }
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
+    // A request that asks the seller for no output (a cache prewarm): its answer has none, and is still an answer.
+    const asksForNoOutput = requestAsksForNoOutput(extractRequestBodyFields(requestForPeer.headers, requestForPeer.body))
     let adaptResponse: ((response: SerializedHttpResponse) => SerializedHttpResponse) | null = null
     let streamResponseAdapter: StreamingResponseAdapter | null = null
     // The end of a reply that was not streamed, on either path: whether to ask
@@ -5912,7 +5914,7 @@ export class BuyerProxy {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
       // Whether the seller answered is judged on its own reply: a translation can make an empty one look
       // answered (a content filter's stop reads as a Messages `refusal`), and it is the same seller for every client API.
-      const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo
+      const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && !asksForNoOutput
         && isEmptyAnswer(sellerResponse.headers['content-type'], sellerResponse.body)
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
@@ -6234,7 +6236,7 @@ export class BuyerProxy {
           // ends normally, but the answer never completed.
           const streamFailed = responseForClient.statusCode < 300
             && hasStreamError(response.headers['content-type'], fullBody)
-          const streamedEmpty = !streamFailed && responseForClient.statusCode < 300
+          const streamedEmpty = !streamFailed && responseForClient.statusCode < 300 && !asksForNoOutput
             && isEmptyAnswer(response.headers['content-type'], fullBody)
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.

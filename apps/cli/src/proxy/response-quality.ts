@@ -216,6 +216,18 @@ export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array)
   return content.recognised && !content.answered && !content.truncated
 }
 
+/**
+ * True when the request itself asks for no output, so an answer without any is what it asked for, not an
+ * empty one: a Responses cache prewarm (`prompt_cache_options.prewarm`, which "prepares the prompt cache
+ * without generating output"), `generate: false`, or an output limit of zero (a Messages prewarm is
+ * `max_tokens: 0`).
+ */
+export function requestAsksForNoOutput(fields: Record<string, unknown> | null): boolean {
+  if (!fields) return false
+  if (asObject(fields['prompt_cache_options'])?.['prewarm'] === true || fields['generate'] === false) return true
+  return ['max_tokens', 'max_completion_tokens', 'max_output_tokens'].some((name) => fields[name] === 0)
+}
+
 const STREAM_ERROR_TAIL_BYTES = 256 * 1024
 
 /**

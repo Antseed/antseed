@@ -201,6 +201,21 @@ test('a Responses cache prewarm is refused toward a chat seller and becomes max_
   assert.deepEqual(sent.system, [{ type: 'text', text: 'long shared prefix', cache_control: { type: 'ephemeral' } }])
 })
 
+test('a Responses cache prewarm a native seller answers with no output is its answer, not an empty one to ask another seller', async () => {
+  // A prewarm "prepares the prompt cache without generating output" (Responses API reference), so its
+  // answer has no output items: it is not retried on another seller, who would bill the cache write again.
+  const first = makeSeller('a', 'openai-responses', 'openai-responses', 1)
+  const second = makeSeller('b', 'openai-responses', 'openai-responses', 2)
+  const { proxy, dispatched } = makeProxy([first, second])
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    body: { model: 'model-a', input: 'warmup', instructions: 'long shared prefix', prompt_cache_options: { prewarm: true } },
+  }))
+  assert.equal(res.statusCode, 200, res.body)
+  assert.equal(dispatched.length, 1, `dispatched to ${dispatched.map((d) => d.peerId.slice(0, 1)).join(', ')}`)
+  assert.equal((JSON.parse(res.body) as { status: string }).status, 'completed')
+})
+
 test('a Responses cache prewarm asked for as an event stream is refused toward a Messages seller', async () => {
   const { proxy, dispatched } = makeProxy([makeSeller('b', 'anthropic', 'anthropic-messages')])
   const res = await invokeProxy(proxy, makeProxyRequest({
