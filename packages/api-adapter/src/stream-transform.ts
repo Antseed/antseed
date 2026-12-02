@@ -713,11 +713,12 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         }
 
         if (type === 'response.function_call_arguments.delta') {
+          // A call no event started yet has no id or name to send: it starts, whole, from its item or the answer.
+          const index = toolOutputIndexes.get(typeof data.output_index === 'number' ? data.output_index : 0);
+          const existing = index !== undefined ? toolCalls.get(index) : undefined;
+          if (index === undefined || !existing) continue;
           emitStart(emitted);
-          const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
-          const index = toolIndexForOutput(outputIndex);
           const argumentsDelta = typeof data.delta === 'string' ? data.delta : '';
-          const existing = toolCalls.get(index) ?? { index, id: `call_${index + 1}`, name: 'tool', arguments: '' };
           toolCalls.set(index, { ...existing, arguments: existing.arguments + argumentsDelta });
           if (argumentsDelta.length > 0) emitted.push({ type: 'tool_call_delta', index, argumentsDelta });
           continue;

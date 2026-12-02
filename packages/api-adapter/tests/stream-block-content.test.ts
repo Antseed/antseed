@@ -307,6 +307,35 @@ describe('a Responses seller\'s content that arrives only in its closing events'
     }
   });
 
+  it('ignores argument deltas of a call no event started, and starts the call whole from its item', () => {
+    const frames = [
+      created,
+      typed('response.function_call_arguments.delta', { output_index: 0, item_id: 'fc_1', delta: '{"city":' }),
+      typed('response.function_call_arguments.delta', { output_index: 0, item_id: 'fc_1', delta: '"Paris"}' }),
+      typed('response.output_item.done', { output_index: 0, item: fnCall('{"city":"Paris"}') }),
+      completed([fnCall('{"city":"Paris"}')]),
+    ];
+    expect(chatAnswer(translate(RESPONSES, CHAT, frames)).toolCalls).toEqual([{ id: 'call_1', name: 'get_weather', arguments: '{"city":"Paris"}' }]);
+    const { blocks, stopReason } = messagesAnswer(translate(RESPONSES, MESSAGES, frames));
+    expect(blocks.map((block) => [block.type, block.name, JSON.parse(block.partial_json)])).toEqual([['tool_use', 'get_weather', { city: 'Paris' }]]);
+    expect(stopReason).toBe('tool_use');
+  });
+
+  it('ignores a stray argument delta on an answer with no call', () => {
+    const answer = chatAnswer(translate(RESPONSES, CHAT, [
+      created,
+      messageAdded,
+      textDelta('Hello'),
+      typed('response.function_call_arguments.delta', { output_index: 3, item_id: 'fc_9', delta: '{"x":1}' }),
+      textDone('Hello'),
+      messageDone('Hello'),
+      completed([message('Hello')]),
+    ]));
+    expect(answer.content).toBe('Hello');
+    expect(answer.toolCalls).toEqual([]);
+    expect(answer.finishReason).toBe('stop');
+  });
+
   describe('sends text once when the closing events name other indexes than the deltas', () => {
     const delta = (body: Json, text: string): string => typed('response.output_text.delta', { content_index: 0, ...body, delta: text });
     const reasoning = { type: 'reasoning', id: 'rs_1', summary: [] };
