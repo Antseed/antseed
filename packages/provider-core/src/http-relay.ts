@@ -623,10 +623,12 @@ export class HttpRelay {
       if (this._config.extraHeadersProvider) {
         const providedHeaders = await this._config.extraHeadersProvider();
         if (providedHeaders) {
-          currentHeaders = {
+          currentHeaders = stripRelayRequestHeaders({
             ...currentHeaders,
             ...providedHeaders,
-          };
+          }, {
+            stripHeaderPrefixes: stripPrefixes,
+          });
         }
       }
       result = await fetchWithRetries();
