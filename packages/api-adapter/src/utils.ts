@@ -886,6 +886,15 @@ export function responsesFailure(response: Record<string, unknown>, status: unkn
   return !explained && status === 'cancelled' ? { ...failure, message: 'The response was cancelled' } : failure;
 }
 
+/**
+ * The finish reason some OpenAI-compatible servers give an answer whose generation failed. It is none of Chat
+ * Completions' reasons: the answer did not finish, so a client gets it as a failure, never as a finished answer.
+ */
+export const CHAT_FAILED_FINISH_REASON = 'error';
+
+/** What a client is told when a Chat seller ended its answer with the `error` finish reason and no error of its own. */
+export const CHAT_FAILED_FINISH_MESSAGE = 'The upstream reported that generating the response failed';
+
 /** What a client is told when a seller's stream stopped before its answer ended. */
 export const STREAM_CUT_OFF_MESSAGE = 'The upstream ended the stream before the response finished';
 
@@ -1051,6 +1060,8 @@ export function createChatStreamParser(
   let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
   let sawDoneMarker = false;
+  // The answer failed (see CHAT_FAILED_FINISH_REASON): it never finishes.
+  let failed = false;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
   // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
   // send parallel calls under one index (or none) and tell them apart only by
@@ -1128,6 +1139,13 @@ export function createChatStreamParser(
         const delta = firstChoice?.delta && typeof firstChoice.delta === 'object'
           ? firstChoice.delta as Record<string, unknown> : null;
 
+        if (firstChoice?.finish_reason === CHAT_FAILED_FINISH_REASON && finishReason === null) {
+          // Nothing after a failure is part of the answer, as nothing after [DONE] is.
+          callbacks.onError({ error: { message: CHAT_FAILED_FINISH_MESSAGE, type: 'server_error' } });
+          sawDoneMarker = true;
+          failed = true;
+          continue;
+        }
         if (typeof firstChoice?.finish_reason === 'string' && firstChoice.finish_reason.length > 0) {
           finishReason = firstChoice.finish_reason;
         }
@@ -1190,7 +1208,7 @@ export function createChatStreamParser(
 
       // Thoughts held back at the end go out even when the stream was cut: the client has the rest of them.
       if (done) flushHeldReasoning();
-      if (done && (finishReason !== null || sawDoneMarker)) {
+      if (done && !failed && (finishReason !== null || sawDoneMarker)) {
         const sorted = [...toolCalls.entries()]
           .sort((a, b) => a[0] - b[0])
           .map(([index, tc]) => ({ index, ...tc }));

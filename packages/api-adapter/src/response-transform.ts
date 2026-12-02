@@ -11,7 +11,7 @@ import {
   type NamespacedToolNames,
 } from './canonical.js';
 import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
-import { encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesAnswerFromSse, responsesEndTurn, responsesFailure } from './utils.js';
+import { answerFailure, CHAT_FAILED_FINISH_MESSAGE, CHAT_FAILED_FINISH_REASON, encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesAnswerFromSse, responsesEndTurn, responsesFailure } from './utils.js';
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -91,7 +91,9 @@ export function transformResponse(
 
   // A Responses answer that failed or was cancelled is no answer, whatever its status: the client gets the
   // failure as an error, as the stream's `response.failed` gives it one.
-  const failure = options.from === 'openai-responses' ? responsesFailure(parsed) : null;
+  const failure = options.from === 'openai-responses' ? responsesFailure(parsed)
+    : options.from === 'openai-chat-completions' ? chatAnswerFailure(parsed)
+      : null;
   if (failure) {
     return transformErrorResponse(
       { ...response, statusCode: failedAnswerStatus(failure.code) },
@@ -178,6 +180,14 @@ function withoutLeadingThinkMarkup(response: CanonicalLlmResponse, requestedMode
       ? { reasoning, reasoningModel: response.reasoningModel ?? (requestedModel || response.model) }
       : {}),
   };
+}
+
+/** Why a Chat answer failed, when it ended with the `error` finish reason (see CHAT_FAILED_FINISH_REASON); null otherwise. */
+function chatAnswerFailure(body: Record<string, unknown>): { message: string; code: string | null } | null {
+  const choice = Array.isArray(body.choices) ? body.choices[0] as Record<string, unknown> | undefined : undefined;
+  if (!choice || choice.finish_reason !== CHAT_FAILED_FINISH_REASON) return null;
+  const reported = body.error && typeof body.error === 'object' ? answerFailure(body) : null;
+  return reported ?? { message: CHAT_FAILED_FINISH_MESSAGE, code: null };
 }
 
 /** The answer, reported as cut by the cap when its seller called a tool call the cap cut finished (see `finishReasonWithCutToolCall`). */
