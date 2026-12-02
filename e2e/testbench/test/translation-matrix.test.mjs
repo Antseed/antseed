@@ -5,6 +5,14 @@ import { MOCK_MESSAGES_KEPT, MOCK_SCRIPTS, MOCK_USAGE, startMock } from '../lib/
 
 const failed = (checks) => checks.filter(([, ok]) => !ok).map(([label]) => label);
 
+// Entries of the shape `PENDING` takes, for the tests of how a held check works: the branch itself holds none.
+const HELD = {
+  'messages-json-structured': { checks: ['the upstream was asked for the same JSON schema', 'the text is a JSON object of the schema'], waitsFor: 'structured output' },
+  'responses-stream-structured': { checks: ['the upstream was asked for the same JSON schema', 'output_text is a JSON object of the schema'], waitsFor: 'structured output' },
+  'responses-json-structured': { checks: ['the upstream was asked for the same JSON schema', 'output_text is a JSON object of the schema'], waitsFor: 'structured output' },
+  'messages-json-odd-finish': { checks: ['stop_reason end_turn'], waitsFor: 'a finished answer for an odd finish reason' },
+};
+
 describe('translation matrix', () => {
   it('runs every mock script, and only the live set on a real upstream', () => {
     // Room for a reasoning model to answer the cases it must not cut.
@@ -111,6 +119,20 @@ describe('translation matrix', () => {
     assert.deepEqual(failed(expectations({ client: 'responses', script: 'fail', stream: true, seen: failedResponse({ code: 'server_error', message: '' }) })), ['ends as response.failed with an error the Responses API defines, never completed']);
   });
 
+  it('holds a whole answer with a finish reason outside the Chat Completions set to a finished answer', () => {
+    // The text arrived whole and no call was made, so the answer ended normally: end_turn, and completed.
+    const messages = { stopReason: 'end_turn', text: 'Scripted answer.', blockTypes: ['text'], calls: [], usage: { input_tokens: 10, output_tokens: 8 } };
+    const messagesCheck = (stopReason) => failed(expectations({ client: 'messages', script: 'odd-finish', stream: false, seen: { ...messages, stopReason } }));
+    assert.deepEqual(messagesCheck('end_turn'), []);
+    // A stop_reason the API defines is not enough: these say the answer was cut or is waiting on a tool.
+    assert.deepEqual(messagesCheck('max_tokens'), ['stop_reason end_turn']);
+    assert.deepEqual(messagesCheck('tool_use'), ['stop_reason end_turn']);
+    const responses = { status: 'completed', incompleteReason: null, text: 'Scripted answer.', itemTypes: ['message'], messages: [{ status: 'completed' }], calls: [], usage: { input_tokens: 10, output_tokens: 8 } };
+    const responsesCheck = (over) => failed(expectations({ client: 'responses', script: 'odd-finish', stream: true, seen: { ...responses, ...over } }));
+    assert.deepEqual(responsesCheck({}), []);
+    assert.deepEqual(responsesCheck({ status: 'incomplete', incompleteReason: 'max_output_tokens' }), ['completed']);
+  });
+
   it('holds a Messages tool call cut at its limit to the block and the keys its seller sent', () => {
     const cutCall = { id: 'toolu_1', name: 'get_weather', input: {} };
     const cut = { stopReason: 'max_tokens', text: '', blockTypes: ['tool_use'], calls: [cutCall], usage: { input_tokens: 10, output_tokens: 8 } };
@@ -163,35 +185,35 @@ describe('translation matrix', () => {
   it('holds a pending check live too, so a defect it names never fails a live run', () => {
     // Live, a structured answer the upstream was never asked for is free text: the same defect as on the mock.
     const messages = { stopReason: 'end_turn', text: 'It is 14 degrees.', blockTypes: ['text'], calls: [], usage: { input_tokens: 30, output_tokens: 12 } };
-    const held = holdPending('messages-json-structured', expectations({ client: 'messages', script: 'structured', stream: false, seen: messages, live: true }), { live: true });
+    const held = holdPending('messages-json-structured', expectations({ client: 'messages', script: 'structured', stream: false, seen: messages, live: true }), { live: true, pending: HELD });
     assert.deepEqual(failed(held.checks), []);
     assert.deepEqual(held.pending.checks, [{ label: 'the text is a JSON object of the schema', ok: false }]);
     const responses = { status: 'completed', incompleteReason: null, text: 'It is 14 degrees.', itemTypes: ['message'], messages: [{ status: 'completed' }], calls: [], usage: { input_tokens: 30, output_tokens: 12 } };
     for (const id of ['responses-stream-structured', 'responses-json-structured']) {
-      assert.deepEqual(failed(holdPending(id, expectations({ client: 'responses', script: 'structured', stream: id.includes('stream'), seen: responses, live: true }), { live: true }).checks), []);
+      assert.deepEqual(failed(holdPending(id, expectations({ client: 'responses', script: 'structured', stream: id.includes('stream'), seen: responses, live: true }), { live: true, pending: HELD }).checks), []);
     }
     // A case with nothing pending keeps every check.
     const chat = expectations({ client: 'chat', script: 'structured', stream: false, seen: { finishReason: 'stop', text: 'It is 14 degrees.', calls: [], usage: { prompt_tokens: 30, completion_tokens: 12 } }, live: true });
-    assert.deepEqual(holdPending('chat-json-structured', chat, { live: true }), { checks: chat, pending: null });
+    assert.deepEqual(holdPending('chat-json-structured', chat, { live: true, pending: HELD }), { checks: chat, pending: null });
   });
 
   it('fails a pending entry on the mock once its held checks pass, and names only checks its case makes', () => {
     // Fixed: an odd finish reason reaches a Messages client as one its API defines.
     const fixed = { stopReason: 'end_turn', text: 'Scripted answer.', blockTypes: ['text'], calls: [], usage: { input_tokens: 10, output_tokens: 8 } };
     const results = expectations({ client: 'messages', script: 'odd-finish', stream: false, seen: fixed });
-    const ready = holdPending('messages-json-odd-finish', results);
+    const ready = holdPending('messages-json-odd-finish', results, { pending: HELD });
     assert.equal(ready.pending.passes, true);
     assert.deepEqual(failed(ready.checks), ['held checks pass, remove it from PENDING']);
     // Live, a passing held check proves nothing about the mock's case, and still broken it stays held.
-    assert.deepEqual(failed(holdPending('messages-json-odd-finish', results, { live: true }).checks), []);
-    const broken = holdPending('messages-json-odd-finish', expectations({ client: 'messages', script: 'odd-finish', stream: false, seen: { ...fixed, stopReason: 'vendor_specific_reason' } }));
+    assert.deepEqual(failed(holdPending('messages-json-odd-finish', results, { live: true, pending: HELD }).checks), []);
+    const broken = holdPending('messages-json-odd-finish', expectations({ client: 'messages', script: 'odd-finish', stream: false, seen: { ...fixed, stopReason: 'vendor_specific_reason' } }), { pending: HELD });
     assert.equal(broken.pending.passes, false);
     assert.deepEqual(failed(broken.checks), []);
 
     // Every label a PENDING entry holds is a check its case makes on the mock, so no entry is dead.
     const cases = new Map(matrixCases().map((entry) => [entry.id, entry]));
     const upstream = { maxTokens: MAX_TOKENS, limitField: 'max_tokens', tools: null, responseFormat: null, messages: [] };
-    for (const [id, entry] of Object.entries(PENDING)) {
+    for (const [id, entry] of [...Object.entries(PENDING), ...Object.entries(HELD)]) {
       const { client, script, stream } = cases.get(id);
       const labels = expectations({ client, script, stream, seen: { text: '', calls: [], blockTypes: [], messages: [], itemTypes: [] }, upstream }).map(([label]) => label);
       for (const label of entry.checks) assert.ok(labels.includes(label), `${id}: ${label}`);

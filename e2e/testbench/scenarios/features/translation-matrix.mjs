@@ -62,35 +62,15 @@ export const LIVE_SCRIPTS = ['text', 'tool', 'parallel', 'length', 'structured']
  * (`holdPending`), and the `matrixPendingPassing` metric names those cases, live too.
  * Each entry: case id (`<client>-<stream|json>-<script>`) -> { checks: [check labels], waitsFor }.
  */
-export const PENDING = {
-  ...bothModes('messages', 'odd-finish', {
-    // A finish_reason outside the Chat Completions set reaches a Messages client unchanged.
-    checks: ['a stop_reason the Messages API defines'],
-    waitsFor: 'a Messages stop_reason for every finish_reason a seller sends',
-  }),
-  ...bothModes('messages', 'structured', {
-    // `output_config.format` is dropped on the way to a Chat Completions seller, so the model is never asked for it:
-    // on the mock the upstream check fails, and live a real model answers in free text.
-    checks: ['the upstream was asked for the same JSON schema', 'the text is a JSON object of the schema'],
-    waitsFor: 'structured output translated: Messages output_config.format to Chat Completions response_format',
-  }),
-  ...bothModes('responses', 'structured', {
-    // `text.format` is dropped on the way to a Chat Completions seller (see Messages above).
-    checks: ['the upstream was asked for the same JSON schema', 'output_text is a JSON object of the schema'],
-    waitsFor: 'structured output translated: Responses text.format to Chat Completions response_format',
-  }),
-  // An unstreamed tool call cut at its limit reaches a Messages client with its partial arguments under a `raw` key.
-  'messages-json-length-tool': { checks: ['an input with only keys its seller sent'], waitsFor: 'a cut tool call\'s input is never given a key its seller did not send' },
-  'messages-json-capped-tool': { checks: ['an input with only keys its seller sent'], waitsFor: 'a cut tool call\'s input is never given a key its seller did not send' },
-};
+export const PENDING = {};
 
 /**
  * Splits one case's checks by `PENDING`: `checks` are the ones that count, and `pending` records the held ones
  * (null when the case holds none). On the mock, an entry whose held checks all pass has had its fix merged and now
  * hides the next regression, so `checks` gains a failing one that says to remove it.
  */
-export function holdPending(id, results, { live = false } = {}) {
-  const waiting = PENDING[id];
+export function holdPending(id, results, { live = false, pending = PENDING } = {}) {
+  const waiting = pending[id];
   const held = waiting ? results.filter(([label]) => waiting.checks.includes(label)) : [];
   const checks = results.filter((result) => !held.includes(result));
   if (held.length === 0) return { checks, pending: null };
@@ -122,9 +102,7 @@ const CASE_SHAPE = {
 const shapeOf = (script) => ({ prompt: QUESTION, tools: TOOL_SCRIPTS.has(script), structured: false, maxTokens: MAX_TOKENS, ...CASE_SHAPE[script] });
 
 // Every stop_reason the Messages API defines (`StopReason` in @anthropic-ai/sdk).
-const MESSAGES_STOP_REASONS = ['end_turn', 'max_tokens', 'stop_sequence', 'tool_use', 'pause_turn', 'refusal'];
 // Every `incomplete_details.reason` the Responses API defines (`Response.IncompleteDetails` in openai).
-const RESPONSES_INCOMPLETE_REASONS = ['max_output_tokens', 'max_messages', 'content_filter', 'steered'];
 // Every `error.code` a Responses answer can carry (`ResponseError.code` in openai).
 const RESPONSES_ERROR_CODES = ['server_error', 'rate_limit_exceeded', 'invalid_prompt', 'data_residency_mismatch', 'bio_policy', 'misalignment_policy_violation', 'vector_store_timeout', 'invalid_image', 'invalid_image_format', 'invalid_base64_image', 'invalid_image_url', 'image_too_large', 'image_too_small', 'image_parse_error', 'image_content_policy_violation', 'invalid_image_mode', 'image_file_too_large', 'unsupported_image_media_type', 'empty_image_file', 'failed_to_download_image', 'image_file_not_found'];
 const WEATHER = { name: SCRIPTED.toolName, description: 'The weather in a city', schema: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } };
@@ -320,10 +298,9 @@ export function expectations({ client, script, stream, seen, live = false, upstr
     && typeof structured.city === 'string' && Number.isFinite(structured.temperature_c);
 
   if (client === 'messages') {
-    const stop = { text: 'end_turn', compact: 'end_turn', cached: 'end_turn', think: 'end_turn', structured: 'end_turn', tool: 'tool_use', parallel: 'tool_use', length: 'max_tokens', 'length-tool': 'max_tokens', 'capped-tool': 'max_tokens', filter: 'refusal' }[script];
+    // A finish reason outside the Chat Completions set on a whole answer with no call is a finished answer.
+    const stop = { text: 'end_turn', compact: 'end_turn', cached: 'end_turn', think: 'end_turn', structured: 'end_turn', 'odd-finish': 'end_turn', tool: 'tool_use', parallel: 'tool_use', length: 'max_tokens', 'length-tool': 'max_tokens', 'capped-tool': 'max_tokens', filter: 'refusal' }[script];
     if (stop) expect(`stop_reason ${stop}`, seen.stopReason === stop);
-    // Whatever the seller called it, a client gets a stop_reason its API defines.
-    if (script === 'odd-finish') expect('a stop_reason the Messages API defines', MESSAGES_STOP_REASONS.includes(seen.stopReason));
     expect('usage with input and output tokens', seen.usage?.input_tokens > 0 && seen.usage?.output_tokens > 0);
     if (script === 'text') expect('some text', seen.text.length > 0);
     if (['text', 'compact', 'cached', 'odd-finish'].includes(script)) exact('the whole text', seen.text === SCRIPTED.text);
@@ -366,7 +343,6 @@ export function expectations({ client, script, stream, seen, live = false, upstr
   if (client === 'responses') {
     const reason = { length: 'max_output_tokens', 'length-tool': 'max_output_tokens', 'capped-tool': 'max_output_tokens', filter: 'content_filter' }[script] ?? null;
     if (reason) expect(`incomplete, incomplete_details.reason ${reason}`, seen.status === 'incomplete' && seen.incompleteReason === reason);
-    else if (script === 'odd-finish') expect('a status and reason the Responses API defines', seen.status === 'completed' ? seen.incompleteReason === null : seen.status === 'incomplete' && RESPONSES_INCOMPLETE_REASONS.includes(seen.incompleteReason));
     else expect('completed', seen.status === 'completed' && seen.incompleteReason === null);
     expect('usage with input and output tokens', seen.usage?.input_tokens > 0 && seen.usage?.output_tokens > 0);
     if (script === 'text') expect('some text', seen.text.length > 0);
