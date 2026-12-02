@@ -136,6 +136,20 @@ describe('mock upstream', () => {
       assert.ok(received.includes(SCRIPTED.partialText.slice(0, 5)), received);
       await assert.rejects((await ask('fail', false)).text());
 
+      // Structured output: the scripted JSON answer, and the request's response_format and output limit on record.
+      const format = { type: 'json_schema', json_schema: { name: 'weather', schema: { type: 'object' }, strict: true } };
+      const structured = await (await fetch(`${mock.url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'm', max_tokens: 40, response_format: format, messages: [{ role: 'user', content: `${scriptMarker('structured')} [req:structured] go` }] }),
+      })).json();
+      assert.equal(structured.choices[0].finish_reason, 'stop');
+      assert.deepEqual(JSON.parse(structured.choices[0].message.content), JSON.parse(SCRIPTED.structured));
+      const asked = mock.state.requests.find((entry) => JSON.stringify(entry.messages).includes('[req:structured]'));
+      assert.deepEqual(asked.responseFormat, format);
+      assert.equal(asked.maxTokens, 40);
+      assert.equal(mock.state.requests.find((entry) => JSON.stringify(entry.messages).includes('[req:tool-false]')).responseFormat, null);
+
       const { byTag } = mock.deliveries();
       assert.equal(byTag['fail-true'].status, 'disconnect');
       assert.equal(byTag['no-finish-true'].status, 'no-finish');
