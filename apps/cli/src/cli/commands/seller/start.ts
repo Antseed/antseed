@@ -732,6 +732,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       let paymentConfig: PaymentConfig | null = null
       let evmChainId: number | undefined
       let depositRelayAddress: string | undefined
+      let ethUsdPriceFeedAddress: string | undefined
       let sellerPoolsAddress: string | undefined
       if (preferredMethod === 'crypto') {
         const cc = resolveChainConfig({
@@ -751,6 +752,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         const fallbackRpcUrls = resolveBaseFallbackRpcUrls(cc)
         evmChainId = cc.evmChainId
         depositRelayAddress = cc.depositRelayAddress
+        ethUsdPriceFeedAddress = cc.ethUsdPriceFeedAddress
         sellerPoolsAddress = cc.sellerPoolsAddress || undefined
         const defaultLockAmountUSDCBaseUnits = toUSDCBaseUnits(
           config.payments.crypto?.defaultLockAmountUSDC ?? defaultDepositAmountUSDC,
@@ -1066,6 +1068,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
             chainId: resolveChainConfig({ chainId: paymentConfig.crypto.chainId }).evmChainId,
             ...(sellerPoolsAddress ? { sellerPoolsAddress } : {}),
             ...(depositRelayAddress ? { depositRelayAddress } : {}),
+            ...(ethUsdPriceFeedAddress ? { ethUsdPriceFeedAddress } : {}),
           } : {}),
         },
         ...(config.relayer ? { relayer: config.relayer } : {}),
