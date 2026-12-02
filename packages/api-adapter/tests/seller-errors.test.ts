@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { ServiceApiProtocol } from '../src/types.js';
 import { json, translate } from './buffered-support.js';
 
 const CHAT_RATE_LIMIT = { error: { message: 'Too many requests', type: 'requests', code: 'rate_limit_exceeded' } };
