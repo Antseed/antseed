@@ -12,6 +12,11 @@
 export interface StreamKeepAlive {
   /** Something was just written to the client: the silence starts again. */
   touch(): void
+  /**
+   * The seller sent a frame, whether or not it gave the client anything (a ping, or text translation holds
+   * back): the seller is alive, so the ceiling starts again, and keep-alives stopped by it start again.
+   */
+  heard(): void
   /** The stream ended: nothing more is written. */
   stop(): void
 }
@@ -53,6 +58,10 @@ export function startStreamKeepAlive(
     touch() {
       silentSince = Date.now()
       arm()
+    },
+    heard() {
+      silentSince = Date.now()
+      if (timer === null) arm()
     },
     stop() {
       stopped = true

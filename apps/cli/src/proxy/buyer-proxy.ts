@@ -6077,6 +6077,8 @@ export class BuyerProxy {
             const adaptedChunks = streamResponseAdapter
               ? streamResponseAdapter.adaptChunk(chunk)
               : [chunk]
+            // A seller frame is the seller alive, even one that gives the client nothing.
+            if (chunk.data.length > 0) keepAlive?.heard()
             for (const adaptedChunk of adaptedChunks) {
               if (adaptedChunk.data.length > 0) {
                 writeToClient(adaptedChunk.data)
