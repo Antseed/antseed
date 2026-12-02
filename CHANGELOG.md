@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
-- Website: links to AntSeedStats' live data go to Antscan while AntSeedStats is down. Each page load checks AntSeedStats once; if it doesn't answer within 4 seconds, live prices, models and free staking offers open Antscan's marketplace, and sellers open its sellers view. Links to AntSeedStats itself (the ecosystem directory, the footer) stay as they are.
+- Website: while AntSeedStats is down, the site's links to it go to Antscan instead. Each page load checks AntSeedStats once, after the page has loaded; if it doesn't answer within 4 seconds, live prices, models and free staking offers open Antscan's marketplace, and the footer's **AntSeedStats** link becomes **Antscan**. The AntSeedStats card in the ecosystem directory stays as it is.
 
 ## 2026-12-02 — CLI 0.1.271, Desktop 0.2.104
 
