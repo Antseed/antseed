@@ -144,6 +144,19 @@ export interface CanonicalCacheBreakpoints {
   inputIndices: number[];
 }
 
+/**
+ * Structured output: the answer is JSON matching `schema`, or (`json_object`, the OpenAI protocols' JSON mode)
+ * any JSON. Chat Completions says it in `response_format`, Responses in `text.format`, Messages in
+ * `output_config.format`, which holds only the schema: a name, a description and `strict` exist only in
+ * the OpenAI protocols, and JSON mode has no Messages form, so it is dropped there.
+ */
+export type CanonicalResponseFormat =
+  | { type: 'json_schema'; schema: Record<string, unknown>; name?: string; description?: string; strict?: boolean }
+  | { type: 'json_object' };
+
+/** The name the OpenAI protocols require of a schema, for one that came without (a Messages format). */
+const DEFAULT_JSON_SCHEMA_NAME = 'response';
+
 export interface CanonicalLlmRequest {
   model: string | null;
   stream: boolean;
@@ -154,14 +167,83 @@ export interface CanonicalLlmRequest {
   temperature?: number;
   topP?: number;
   stop?: string | string[];
+  responseFormat?: CanonicalResponseFormat;
   tools?: CanonicalFunctionTool[];
   toolChoice?: CanonicalToolChoice;
   /** Whether the model may call several tools in one answer (`parallel_tool_calls`); sent only with tools. */
   parallelToolCalls?: boolean;
+  /** The client's own metadata (OpenAI protocols); each renderer copies only what its target declares. */
   metadata?: Record<string, unknown>;
   user?: string;
   promptCacheKey?: string;
   cacheBreakpoints?: CanonicalCacheBreakpoints;
+}
+
+/** OpenAI's `metadata` holds at most 16 pairs of strings, keys up to 64 characters and values up to 512. */
+const OPENAI_METADATA_MAX_ENTRIES = 16;
+const OPENAI_METADATA_MAX_KEY_LENGTH = 64;
+const OPENAI_METADATA_MAX_VALUE_LENGTH = 512;
+/** Messages' `metadata.user_id` is at most 512 characters. */
+const MESSAGES_USER_ID_MAX_LENGTH = 512;
+
+/** The metadata entries an OpenAI target takes: string values that fit, in order, up to its limit. */
+function openAIMetadata(metadata: Record<string, unknown> | undefined): Record<string, string> | undefined {
+  if (!metadata) return undefined;
+  const entries = Object.entries(metadata)
+    .filter((entry): entry is [string, string] => (
+      entry[0].length <= OPENAI_METADATA_MAX_KEY_LENGTH
+      && typeof entry[1] === 'string'
+      && entry[1].length <= OPENAI_METADATA_MAX_VALUE_LENGTH
+    ))
+    .slice(0, OPENAI_METADATA_MAX_ENTRIES);
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+function openAIChatResponseFormat(format: CanonicalResponseFormat | undefined): Record<string, unknown> | undefined {
+  if (!format) return undefined;
+  if (format.type === 'json_object') return { type: 'json_object' };
+  return { type: 'json_schema', json_schema: openAIJsonSchema(format) };
+}
+
+/**
+ * The `text` object of a Responses request, or undefined when the request sets none of its fields. Every
+ * field of `text` is written here, so one never overwrites another.
+ */
+function openAIResponsesText(request: CanonicalLlmRequest): Record<string, unknown> | undefined {
+  const text: Record<string, unknown> = {};
+  const format = request.responseFormat;
+  if (format) text.format = format.type === 'json_object' ? { type: 'json_object' } : { type: 'json_schema', ...openAIJsonSchema(format) };
+  return Object.keys(text).length > 0 ? text : undefined;
+}
+
+/** A schema's fields as both OpenAI protocols name them: in Chat's `json_schema` object, or flat in Responses' format. */
+function openAIJsonSchema(format: Extract<CanonicalResponseFormat, { type: 'json_schema' }>): Record<string, unknown> {
+  return {
+    name: format.name ?? DEFAULT_JSON_SCHEMA_NAME,
+    ...(format.description !== undefined ? { description: format.description } : {}),
+    schema: format.schema,
+    ...(format.strict !== undefined ? { strict: format.strict } : {}),
+  };
+}
+
+/** The fields of a JSON schema format, wherever an OpenAI protocol holds them; json_object is JSON mode. */
+function canonicalResponseFormat(type: unknown, schemaFields: unknown): CanonicalResponseFormat | undefined {
+  if (type === 'json_object') return { type: 'json_object' };
+  if (type !== 'json_schema' || !isPlainObject(schemaFields)) return undefined;
+  const { name, description, schema, strict } = schemaFields;
+  // Responses and Messages require the schema; a format without one is not carried.
+  if (!isPlainObject(schema)) return undefined;
+  return {
+    type: 'json_schema',
+    schema,
+    ...(typeof name === 'string' && name.length > 0 ? { name } : {}),
+    ...(typeof description === 'string' ? { description } : {}),
+    ...(typeof strict === 'boolean' ? { strict } : {}),
+  };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
 function assignToolsAndToolChoice(
@@ -281,10 +363,13 @@ export function renderCanonicalRequestToOpenAIChatBody(
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop = request.stop;
+  const responseFormat = openAIChatResponseFormat(request.responseFormat);
+  if (responseFormat) body.response_format = responseFormat;
   const tools = renderCanonicalToolsToOpenAIChat(request.tools);
   const toolChoice = renderCanonicalToolChoiceToOpenAIChat(request.toolChoice);
   assignToolsAndToolChoice(body, tools, toolChoice, request.parallelToolCalls);
-  if (request.metadata) body.metadata = request.metadata;
+  const metadata = openAIMetadata(request.metadata);
+  if (metadata) body.metadata = metadata;
   if (request.user) body.user = request.user;
   // Routes the request to the cache that holds this conversation's prefix.
   // Anthropic clients have no such field, so their per-session `user_id`
@@ -332,16 +417,22 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
     input,
     ...(request.instructions !== undefined ? { instructions: request.instructions } : {}),
     stream: request.stream,
+    // A translated request carries its whole conversation and never refers back to a stored response, so
+    // nothing is kept on the seller's upstream for it.
+    store: false,
   };
   if (typeof request.maxOutputTokens === 'number') body.max_output_tokens = request.maxOutputTokens;
   if (request.reasoningEffort !== undefined) body.reasoning = { effort: request.reasoningEffort };
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
-  if (request.stop !== undefined) body.stop = request.stop;
+  // Responses has no stop sequences, so they are dropped here.
+  const text = openAIResponsesText(request);
+  if (text) body.text = text;
   const tools = renderCanonicalToolsToOpenAIResponses(request.tools);
   const toolChoice = renderCanonicalToolChoiceToOpenAIResponses(request.toolChoice);
   assignToolsAndToolChoice(body, tools, toolChoice, request.parallelToolCalls);
-  if (options.includeMetadata !== false && request.metadata) body.metadata = request.metadata;
+  const metadata = options.includeMetadata !== false ? openAIMetadata(request.metadata) : undefined;
+  if (metadata) body.metadata = metadata;
   if (options.includeUser !== false && request.user) body.user = request.user;
   if (request.promptCacheKey) body.prompt_cache_key = request.promptCacheKey;
   return body;
@@ -441,7 +532,17 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
   body.max_tokens = typeof request.maxOutputTokens === 'number'
     ? request.maxOutputTokens
     : DEFAULT_ANTHROPIC_MAX_TOKENS;
-  if (request.reasoningEffort !== undefined) Object.assign(body, anthropicReasoningEffortFields(request.reasoningEffort));
+  // The effort and the format share `output_config`, so both go into one object.
+  const outputConfig: Record<string, unknown> = {};
+  if (request.reasoningEffort !== undefined) {
+    const { output_config: effortConfig, ...effortFields } = anthropicReasoningEffortFields(request.reasoningEffort);
+    Object.assign(body, effortFields);
+    if (isPlainObject(effortConfig)) Object.assign(outputConfig, effortConfig);
+  }
+  if (request.responseFormat?.type === 'json_schema') {
+    outputConfig.format = { type: 'json_schema', schema: request.responseFormat.schema };
+  }
+  if (Object.keys(outputConfig).length > 0) body.output_config = outputConfig;
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop_sequences = Array.isArray(request.stop) ? request.stop : [request.stop];
@@ -454,12 +555,8 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
   }
   const toolChoice = renderCanonicalToolChoiceToAnthropic(request.toolChoice, request.parallelToolCalls);
   assignToolsAndToolChoice(body, tools, toolChoice);
-  if (request.metadata || request.user) {
-    body.metadata = {
-      ...(request.metadata ?? {}),
-      ...(request.user ? { user_id: request.user } : {}),
-    };
-  }
+  // Messages metadata has one field, `user_id`; the client's other metadata has no place there.
+  if (request.user && request.user.length <= MESSAGES_USER_ID_MAX_LENGTH) body.metadata = { user_id: request.user };
   return body;
 }
 
@@ -505,17 +602,23 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (Array.isArray(body.stop_sequences)) request.stop = body.stop_sequences as string[];
+  const outputFormat = isPlainObject(body.output_config) ? body.output_config.format : undefined;
+  // Only a schema is a Messages format; the OpenAI protocols get it under the default name, with strict unset.
+  const responseFormat = isPlainObject(outputFormat) && outputFormat.type === 'json_schema'
+    ? canonicalResponseFormat('json_schema', { schema: outputFormat.schema })
+    : undefined;
+  if (responseFormat) request.responseFormat = responseFormat;
   const tools = normalizeAnthropicTools(body.tools);
   if (tools) request.tools = tools;
   const toolChoice = normalizeAnthropicToolChoice(body.tool_choice);
-  if (toolChoice !== undefined) request.toolChoice = toolChoice;
+  // A choice of a tool that was dropped (a typed tool, see normalizeAnthropicTools) would name no tool the seller has.
+  if (toolChoice !== undefined && (typeof toolChoice === 'string' || tools?.some((tool) => tool.name === toolChoice.name))) {
+    request.toolChoice = toolChoice;
+  }
   // Messages says "one tool call at a time" on its tool_choice; the other standards, with parallel_tool_calls.
   if ((body.tool_choice as Record<string, unknown> | null | undefined)?.disable_parallel_tool_use === true) request.parallelToolCalls = false;
-  if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
-    const metadata = body.metadata as Record<string, unknown>;
-    request.metadata = metadata;
-    if (typeof metadata.user_id === 'string') request.user = metadata.user_id;
-  }
+  // Messages metadata has only `user_id`, which is the OpenAI protocols' `user`: nothing else in it is carried.
+  if (isPlainObject(body.metadata) && typeof body.metadata.user_id === 'string') request.user = body.metadata.user_id;
   if (request.user === undefined && typeof body.user === 'string') request.user = body.user;
   if (request.user !== undefined) request.promptCacheKey = request.user;
   return request;
@@ -584,6 +687,10 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
+  if (isPlainObject(body.response_format)) {
+    const responseFormat = canonicalResponseFormat(body.response_format.type, body.response_format.json_schema);
+    if (responseFormat) request.responseFormat = responseFormat;
+  }
   if (Array.isArray(body.tools)) request.tools = normalizeChatTools(body.tools);
   const toolChoice = normalizeChatToolChoice(body.tool_choice);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
@@ -687,6 +794,11 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (typeof body.stop === 'string' || Array.isArray(body.stop)) request.stop = body.stop as string | string[];
+  const textFormat = isPlainObject(body.text) ? body.text.format : undefined;
+  if (isPlainObject(textFormat)) {
+    const responseFormat = canonicalResponseFormat(textFormat.type, textFormat);
+    if (responseFormat) request.responseFormat = responseFormat;
+  }
   const toolChoice = normalizeResponsesToolChoice(body.tool_choice, flatName);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   if (typeof body.parallel_tool_calls === 'boolean') request.parallelToolCalls = body.parallel_tool_calls;
@@ -1297,6 +1409,15 @@ function appendAnthropicContentBlocks(
   return input.length > startLength && hasAnthropicCacheControl(blocks);
 }
 
+/**
+ * A Messages tool the client defines and runs: no `type`, or `custom`. Every other type (`web_search_*`,
+ * `bash_*`, `text_editor_*`, `code_execution_*`, ...) is a tool Anthropic defines, and a server tool Anthropic
+ * runs; an OpenAI seller can offer none of them as a function, so they are dropped.
+ */
+function isAnthropicCustomTool(tool: Record<string, unknown>): boolean {
+  return tool.type === undefined || tool.type === null || tool.type === 'custom';
+}
+
 function normalizeAnthropicTools(toolsRaw: unknown): CanonicalFunctionTool[] | undefined {
   if (!Array.isArray(toolsRaw) || toolsRaw.length === 0) return undefined;
   const out: CanonicalFunctionTool[] = [];
@@ -1304,6 +1425,7 @@ function normalizeAnthropicTools(toolsRaw: unknown): CanonicalFunctionTool[] | u
     if (!toolRaw || typeof toolRaw !== 'object') continue;
     const tool = toolRaw as Record<string, unknown>;
     if (typeof tool.name !== 'string' || tool.name.length === 0) continue;
+    if (!isAnthropicCustomTool(tool)) continue;
     const entry: CanonicalFunctionTool = {
       name: tool.name,
       parameters: toolParameters(tool.input_schema),
