@@ -336,6 +336,63 @@ export function plainJsonNumbers(json: string): string {
   return json.replace(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?[eE][+-]?\d+/g, (token) => (token.startsWith('"') ? token : plainJsonNumber(token)));
 }
 
+/**
+ * One token's log probability, with its most likely alternatives, as both OpenAI APIs give it: a Chat choice's
+ * `logprobs.content` and a Responses `output_text.logprobs` have the same fields. Chat's `bytes` may be null.
+ */
+export interface TokenLogprob {
+  token: string;
+  logprob: number;
+  bytes: number[] | null;
+  top_logprobs: Array<{ token: string; logprob: number; bytes: number[] | null }>;
+}
+
+function logprobBytes(value: unknown): number[] | null {
+  return Array.isArray(value) && value.every((byte) => typeof byte === 'number') ? value as number[] : null;
+}
+
+/** The token log probabilities in a list from either OpenAI API; an entry without a token and a logprob is left out. */
+export function readTokenLogprobs(value: unknown): TokenLogprob[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((raw): TokenLogprob[] => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+    const entry = raw as Record<string, unknown>;
+    if (typeof entry.token !== 'string' || typeof entry.logprob !== 'number') return [];
+    const top = Array.isArray(entry.top_logprobs) ? entry.top_logprobs : [];
+    return [{
+      token: entry.token,
+      logprob: entry.logprob,
+      bytes: logprobBytes(entry.bytes),
+      top_logprobs: top.flatMap((alternative) => {
+        if (!alternative || typeof alternative !== 'object') return [];
+        const { token, logprob, bytes } = alternative as Record<string, unknown>;
+        return typeof token === 'string' && typeof logprob === 'number' ? [{ token, logprob, bytes: logprobBytes(bytes) }] : [];
+      }),
+    }];
+  });
+}
+
+/** Log probabilities as a Responses `output_text` has them: `bytes` is a list there, the token's UTF-8 when Chat gave none. */
+export function responsesTokenLogprobs(logprobs: TokenLogprob[]): Array<Record<string, unknown>> {
+  const utf8 = (token: string): number[] => [...new TextEncoder().encode(token)];
+  return logprobs.map((entry) => ({
+    token: entry.token,
+    bytes: entry.bytes ?? utf8(entry.token),
+    logprob: entry.logprob,
+    top_logprobs: entry.top_logprobs.map((alternative) => ({ token: alternative.token, bytes: alternative.bytes ?? utf8(alternative.token), logprob: alternative.logprob })),
+  }));
+}
+
+/** Log probabilities as a Chat choice's `logprobs.content` has them. */
+export function chatTokenLogprobs(logprobs: TokenLogprob[]): Array<Record<string, unknown>> {
+  return logprobs.map((entry) => ({
+    token: entry.token,
+    logprob: entry.logprob,
+    bytes: entry.bytes,
+    top_logprobs: entry.top_logprobs.map((alternative) => ({ token: alternative.token, logprob: alternative.logprob, bytes: alternative.bytes })),
+  }));
+}
+
 export function parseJsonSafe(raw: string): unknown {
   try {
     return JSON.parse(raw) as unknown;
@@ -1253,7 +1310,8 @@ export interface ChatStreamFinishInfo {
 export interface ChatStreamCallbacks {
   /** A frame of the answer arrived (one with a choice), even one with nothing in it yet, such as the opening role. */
   onChoice?(): void;
-  onText(delta: string): void;
+  /** Text, with its tokens' log probabilities when the choice gave them (`logprobs.content`). */
+  onText(delta: string, logprobs?: TokenLogprob[]): void;
   onReasoning?(delta: string): void;
   /** The model declined to answer: a delta's `refusal`. */
   onRefusal?(delta: string): void;
@@ -1419,7 +1477,11 @@ export function createChatStreamParser(
         const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
         if (textDelta.length > 0 || refusalDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
-          callbacks.onText(textDelta);
+          const logprobs = firstChoice?.logprobs && typeof firstChoice.logprobs === 'object'
+            ? readTokenLogprobs((firstChoice.logprobs as Record<string, unknown>).content)
+            : [];
+          if (logprobs.length > 0) callbacks.onText(textDelta, logprobs);
+          else callbacks.onText(textDelta);
         }
         if (refusalDelta.length > 0) callbacks.onRefusal?.(refusalDelta);
 

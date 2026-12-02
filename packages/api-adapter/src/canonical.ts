@@ -24,7 +24,11 @@ import {
   responsesReasoningTextFor,
   toStringContent,
   uniqueToolCallIds,
+  chatTokenLogprobs,
+  readTokenLogprobs,
+  responsesTokenLogprobs,
   type ReportedUsage,
+  type TokenLogprob,
 } from './utils.js';
 import { isAnthropicSupportedJsonSchema } from './anthropic-json-schema.js';
 import { isPdfFileUrl } from './data-url.js';
@@ -357,7 +361,14 @@ export interface CanonicalUrlCitation {
 export type ResponsesEcho = Record<string, unknown>;
 
 export type CanonicalOutputItem =
-  | { type: 'text'; text: string; phase?: CanonicalResponseMessagePhase; annotations?: CanonicalUrlCitation[] }
+  | {
+    type: 'text';
+    text: string;
+    phase?: CanonicalResponseMessagePhase;
+    annotations?: CanonicalUrlCitation[];
+    /** The log probabilities of the text's tokens, when the client asked for them and the seller gave them. */
+    logprobs?: TokenLogprob[];
+  }
   // The model declined to answer: OpenAI's `refusal` (a Chat message's field, a Responses content part).
   | { type: 'refusal'; text: string }
   | {
@@ -1191,7 +1202,13 @@ export function normalizeOpenAIChatResponseBody(
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   const output: CanonicalOutputItem[] = [];
   if (text.length > 0) {
-    output.push(withAnnotations({ type: 'text', text, phase: toolCalls.length > 0 ? 'commentary' : undefined }, canonicalUrlCitations(message.annotations)));
+    const logprobs = isPlainObject(firstChoice.logprobs) ? readTokenLogprobs(firstChoice.logprobs.content) : [];
+    output.push(withAnnotations({
+      type: 'text',
+      text,
+      phase: toolCalls.length > 0 ? 'commentary' : undefined,
+      ...(logprobs.length > 0 ? { logprobs } : {}),
+    }, canonicalUrlCitations(message.annotations)));
   }
   const refusal = (typeof message.refusal === 'string' ? message.refusal : '') + refusalFromResponsesContent(message.content);
   if (refusal.length > 0) output.push({ type: 'refusal', text: refusal });
@@ -1268,12 +1285,14 @@ export function normalizeOpenAIResponsesResponseBody(
           continue;
         }
         if (typeof part.text !== 'string') continue;
+        const logprobs = readTokenLogprobs(part.logprobs);
         if (current?.type === 'text') {
-          const merged = withAnnotations({ ...current, text: current.text + part.text }, canonicalUrlCitations(part.annotations, current.text.length));
+          const joined = [...(current.logprobs ?? []), ...logprobs];
+          const merged = withAnnotations({ ...current, text: current.text + part.text, ...(joined.length > 0 ? { logprobs: joined } : {}) }, canonicalUrlCitations(part.annotations, current.text.length));
           output[output.length - 1] = merged;
           current = merged;
         } else if (part.text.length > 0) {
-          output.push(current = withAnnotations({ type: 'text', text: part.text, ...(phase ? { phase } : {}) }, canonicalUrlCitations(part.annotations)));
+          output.push(current = withAnnotations({ type: 'text', text: part.text, ...(phase ? { phase } : {}), ...(logprobs.length > 0 ? { logprobs } : {}) }, canonicalUrlCitations(part.annotations)));
         }
       }
       continue;
@@ -1393,6 +1412,7 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
       type: 'function',
       function: { name: item.name, arguments: stringifyToolArguments(item.arguments) },
     }));
+  const logprobs = response.output.flatMap((item) => (item.type === 'text' ? item.logprobs ?? [] : []));
   // The text items join into one content, so each one's citations move by the text before it.
   const annotations: unknown[] = [];
   let offset = 0;
@@ -1421,8 +1441,8 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
       },
       finish_reason: chatFinishReason(response.stopReason, toolCalls.length > 0),
-      // Every Chat choice has its log probabilities, null when none were asked for.
-      logprobs: null,
+      // Every Chat choice has its log probabilities, null when none were asked for (or the seller gave none).
+      logprobs: logprobs.length > 0 ? { content: chatTokenLogprobs(logprobs), refusal: null } : null,
     }],
     ...(response.usage.unreported ? {} : { usage: openAIChatUsage(response.usage) }),
   };
@@ -1463,10 +1483,13 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       offset += item.text.length;
     }
     const segmentRefusal = segment.filter((item) => item.type === 'refusal').map((item) => item.text).join('');
+    const segmentLogprobs = segment.flatMap((item) => (item.type === 'text' ? item.logprobs ?? [] : []));
     const phase = segment.find((item): item is TextItem => item.type === 'text' && item.phase !== undefined)?.phase
       ?? (hasToolCalls ? 'commentary' : undefined);
     const writtenLast = last !== undefined && segment.includes(last as TextItem | RefusalItem);
-    const textPart = segmentText.length > 0 ? [{ type: 'output_text', text: segmentText, annotations: segmentCitations }] : [];
+    const textPart = segmentText.length > 0
+      ? [{ type: 'output_text', text: segmentText, annotations: segmentCitations, ...(segmentLogprobs.length > 0 ? { logprobs: responsesTokenLogprobs(segmentLogprobs) } : {}) }]
+      : [];
     const refusalPart = segmentRefusal.length > 0 ? [{ type: 'refusal', refusal: segmentRefusal }] : [];
     segment = [];
     if (textPart.length === 0 && refusalPart.length === 0) return;

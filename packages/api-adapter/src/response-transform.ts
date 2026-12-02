@@ -394,13 +394,14 @@ function buildOpenAIChatStream(body: Record<string, unknown>, includeUsage: bool
     delta: Record<string, unknown>,
     finishReason?: unknown,
     usage?: unknown,
+    logprobs?: unknown,
   ): void => {
     const chunk: Record<string, unknown> = {
       id: body.id,
       object: 'chat.completion.chunk',
       created: body.created,
       model: body.model,
-      choices: [{ index: 0, delta, finish_reason: finishReason ?? null }],
+      choices: [{ index: 0, delta, ...(logprobs ? { logprobs } : {}), finish_reason: finishReason ?? null }],
     };
     if (usage) chunk.usage = usage;
     // A client that asked for usage gets it in a chunk of its own, and null in every other chunk.
@@ -412,7 +413,8 @@ function buildOpenAIChatStream(body: Record<string, unknown>, includeUsage: bool
   if (typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0) {
     pushChunk({ reasoning_content: message.reasoning_content });
   }
-  if (typeof message.content === 'string' && message.content.length > 0) pushChunk({ content: message.content });
+  // The text's log probabilities come with it, as a seller streams each chunk's own.
+  if (typeof message.content === 'string' && message.content.length > 0) pushChunk({ content: message.content }, null, undefined, choice.logprobs ?? undefined);
   if (typeof message.refusal === 'string' && message.refusal.length > 0) pushChunk({ refusal: message.refusal });
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   for (const [index, call] of toolCalls.entries()) pushChunk({ tool_calls: [{ index, ...asRecord(call) }] });
@@ -468,21 +470,21 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
           output_index: outputIndex,
           item_id: outputItem.id,
           content_index: contentIndex,
-          part: { ...part, text: '' },
+          part: { ...part, text: '', ...(Array.isArray(part.logprobs) ? { logprobs: [] } : {}) },
         });
         pushEvent('response.output_text.delta', {
           output_index: outputIndex,
           item_id: outputItem.id,
           content_index: contentIndex,
           delta: typeof part.text === 'string' ? part.text : '',
-          logprobs: [],
+          logprobs: Array.isArray(part.logprobs) ? part.logprobs : [],
         });
         pushEvent('response.output_text.done', {
           output_index: outputIndex,
           item_id: outputItem.id,
           content_index: contentIndex,
           text: typeof part.text === 'string' ? part.text : '',
-          logprobs: [],
+          logprobs: Array.isArray(part.logprobs) ? part.logprobs : [],
         });
         pushEvent('response.content_part.done', {
           output_index: outputIndex,

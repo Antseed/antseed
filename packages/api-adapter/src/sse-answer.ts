@@ -71,6 +71,9 @@ function chatReader(): StreamReader {
   const calls = new Map<number, { id?: string; type: string; function: { name: string; arguments: string } }>();
   let finishReason: string | null = null;
   let usage: unknown;
+  // The choice's log probabilities, as each chunk gives those of its own tokens.
+  const contentLogprobs: unknown[] = [];
+  const refusalLogprobs: unknown[] = [];
   return {
     read(data) {
       for (const field of ['id', 'model', 'created', 'system_fingerprint', 'service_tier']) {
@@ -82,6 +85,9 @@ function chatReader(): StreamReader {
       // Content after the choice finished is not part of its answer.
       if (finishReason !== null) return null;
       const delta = asRecord(choice.delta);
+      const logprobs = asRecord(choice.logprobs);
+      if (Array.isArray(logprobs.content)) contentLogprobs.push(...logprobs.content);
+      if (Array.isArray(logprobs.refusal)) refusalLogprobs.push(...logprobs.refusal);
       if (typeof delta.content === 'string') { content += delta.content; sawContent = true; }
       if (typeof delta.refusal === 'string') refusal += delta.refusal;
       for (const field of ['reasoning_content', 'reasoning']) {
@@ -116,7 +122,9 @@ function chatReader(): StreamReader {
             ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
           },
           finish_reason: finishReason,
-          logprobs: null,
+          logprobs: contentLogprobs.length > 0 || refusalLogprobs.length > 0
+            ? { content: contentLogprobs.length > 0 ? contentLogprobs : null, refusal: refusalLogprobs.length > 0 ? refusalLogprobs : null }
+            : null,
         }],
         ...(usage !== undefined ? { usage } : {}),
       };
@@ -222,6 +230,9 @@ function responsesReader(): StreamReader {
           if (target && typeof data.delta === 'string') {
             target.type ??= 'output_text';
             target.text = `${typeof target.text === 'string' ? target.text : ''}${data.delta}`;
+            if (Array.isArray(data.logprobs) && data.logprobs.length > 0) {
+              target.logprobs = [...(Array.isArray(target.logprobs) ? target.logprobs : []), ...data.logprobs];
+            }
           }
           return null;
         }
