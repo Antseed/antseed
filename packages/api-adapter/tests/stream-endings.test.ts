@@ -863,6 +863,20 @@ describe('an answer that finished stays finished', () => {
     expect(names(translate(MESSAGES, RESPONSES, frames)).filter((name) => RESPONSES_ENDINGS.includes(name ?? ''))).toEqual(['response.incomplete']);
   });
 
+  // An answer that is only its ending still opens first: the OpenAI SDK's ChatCompletionStream throws `missing role
+  // for choice 0` on a stream that never named the assistant role, and a Responses stream starts with response.created.
+  it.each([CHAT, RESPONSES] as const)('a Messages stream that is only a message_delta with its stop_reason, then is cut, to %s', (to) => {
+    const events = translate(MESSAGES, to, [typed('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 0 } })]);
+    expectFinished(to, events);
+    if (to === CHAT) {
+      const chunks = jsonFrames(events);
+      expect(chunks[0]?.choices?.[0]?.delta?.role).toBe('assistant');
+      expect(chunks.filter((chunk) => chunk.choices?.[0]?.delta?.role === 'assistant')).toHaveLength(1);
+    } else {
+      expect(events[0]?.event).toBe('response.created');
+    }
+  });
+
   it('a final chunk that carries the last frames still counts them', () => {
     const adapter = createStreamingAdapter({ from: MESSAGES, to: CHAT, fallbackModel: 'm' })!;
     const chunks = adapter.adaptChunk({ requestId: 'req', data: encoder.encode(messagesFinished.join('')), done: true });

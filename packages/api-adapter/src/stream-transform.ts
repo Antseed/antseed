@@ -408,8 +408,12 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
         }
       }
 
-      // A stream cut after its stop reason lost only the closing frame.
-      if (chunk.done && finishReason !== null) emitted.push(responseDone());
+      // A stream cut after its stop reason lost only the closing frame. It still opens first, as every ending does:
+      // a source that sent nothing before its stop reason has not started the answer yet.
+      if (chunk.done && finishReason !== null) {
+        emitStart(emitted);
+        emitted.push(responseDone());
+      }
 
       return emitted;
     },
