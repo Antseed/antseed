@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+const debug = vi.hoisted(() => ({ warn: vi.fn() }));
+vi.mock('../src/utils/debug.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/utils/debug.js')>(),
+  debugWarn: debug.warn,
+}));
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -938,6 +943,22 @@ describe('FreeUsage P2P lifecycle', () => {
     await flushAsync();
     expect(client.open).not.toHaveBeenCalled();
     expect(sellerConn.frames).toHaveLength(0);
+  });
+
+  it('seller logs a failed open without the RPC URL', async () => {
+    const buyerManager = new BuyerFreeUsageManager(buyer, freeUsageConfig());
+    const sellerManager = new SellerFreeUsageManager(seller, sellerConfig());
+    const client = installMockClient(sellerManager);
+    client.open.mockRejectedValueOnce(new Error('server response 500 (requestUrl="https://private-fallback.example.test/v2/example-key")'));
+    const openPayload = await prepareOpen(buyerManager);
+    debug.warn.mockClear();
+
+    sellerManager.handleOpen(buyer.peerId, openPayload, new PaymentMux(makeConn().conn as any));
+
+    await vi.waitFor(() => expect(debug.warn).toHaveBeenCalledWith(expect.stringContaining('Open failed')));
+    const logged = debug.warn.mock.calls.map(([line]) => String(line)).join('\n');
+    expect(logged).not.toContain('private-fallback');
+    expect(logged).not.toContain('example-key');
   });
 
   it('seller clears provisional free usage sessions when open fails on-chain', async () => {
