@@ -550,9 +550,10 @@ function conversationKeySource(
  * Size of a request, for weighing a seller's price against its speed: input
  * from the body size (~4 bytes a token), output from the requested cap.
  */
-function requestShape(request: SerializedHttpRequest): RouteRequestShape {
+export function requestShape(request: SerializedHttpRequest): RouteRequestShape {
   const fields = extractRequestBodyFields(request.headers, request.body)
-  const cap = [fields?.['max_tokens'], fields?.['max_completion_tokens'], fields?.['max_output_tokens']]
+  // The current Chat name first, as translation reads it.
+  const cap = [fields?.['max_completion_tokens'], fields?.['max_tokens'], fields?.['max_output_tokens']]
     .find((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
   return {
     inputTokens: Math.round(request.body.length / 4),

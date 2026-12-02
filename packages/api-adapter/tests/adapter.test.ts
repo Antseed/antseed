@@ -2319,6 +2319,57 @@ describe('transformRequest chat to anthropic', () => {
   });
 });
 
+describe('transformRequest chat output limit', () => {
+  const targets = [
+    { to: 'anthropic-messages', field: 'max_tokens' },
+    { to: 'openai-responses', field: 'max_output_tokens' },
+  ] as const;
+
+  function makeChatRequest(limits: Record<string, unknown>): SerializedHttpRequest {
+    return {
+      requestId: 'req-chat-limit',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({
+        model: 'gpt-4.1',
+        messages: [{ role: 'user', content: 'hello' }],
+        ...limits,
+      })),
+    };
+  }
+
+  function translate(limits: Record<string, unknown>, to: ServiceApiProtocol): Record<string, unknown> {
+    const result = transformRequest(makeChatRequest(limits), { from: 'openai-chat-completions', to });
+    expect(result).not.toBeNull();
+    return JSON.parse(new TextDecoder().decode(result!.request.body)) as Record<string, unknown>;
+  }
+
+  it.each(targets)('carries max_completion_tokens to $to as $field', ({ to, field }) => {
+    const body = translate({ max_completion_tokens: 50 }, to);
+    expect(body[field]).toBe(50);
+    expect(body).not.toHaveProperty('max_completion_tokens');
+  });
+
+  it.each(targets)('prefers max_completion_tokens over a lower max_tokens for $to', ({ to, field }) => {
+    expect(translate({ max_tokens: 20, max_completion_tokens: 50 }, to)[field]).toBe(50);
+  });
+
+  it.each(targets)('prefers max_completion_tokens over a higher max_tokens for $to', ({ to, field }) => {
+    expect(translate({ max_tokens: 500, max_completion_tokens: 50 }, to)[field]).toBe(50);
+  });
+
+  it.each(targets)('uses max_tokens when max_completion_tokens is null for $to', ({ to, field }) => {
+    expect(translate({ max_completion_tokens: null, max_tokens: 20 }, to)[field]).toBe(20);
+  });
+
+  it('leaves a request for a seller that speaks chat untouched', () => {
+    const request = makeChatRequest({ max_completion_tokens: 50 });
+    const result = transformRequest(request, { from: 'openai-chat-completions', to: 'openai-chat-completions' });
+    expect(result!.request).toBe(request);
+  });
+});
+
 describe('transformResponse responses to anthropic', () => {
   it('maps openai responses payloads to anthropic message payloads', () => {
     const responsesResponse = adaptResponseForTest('openai-chat-completions', 'openai-responses', makeOpenAIResponse(), {

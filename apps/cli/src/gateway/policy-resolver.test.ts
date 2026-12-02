@@ -84,6 +84,21 @@ test('presets rewrite the model, put their params under the client\'s and prepen
   assert.equal(applyPreset({}, PRESET, '/v1/images/generations')['instructions'], undefined)
 })
 
+test('a client output limit replaces a preset limit under either chat name', () => {
+  const limits = (params: Record<string, unknown>, client: Record<string, unknown>) => {
+    const body = applyPreset(client, { ...PRESET, params }, '/v1/chat/completions')
+    return { max_tokens: body['max_tokens'], max_completion_tokens: body['max_completion_tokens'] }
+  }
+  assert.deepEqual(limits({ max_completion_tokens: 2048 }, { max_tokens: 50 }), { max_tokens: 50, max_completion_tokens: undefined })
+  assert.deepEqual(limits({ max_tokens: 2048 }, { max_completion_tokens: 50 }), { max_tokens: undefined, max_completion_tokens: 50 })
+  assert.deepEqual(limits({ max_completion_tokens: 2048 }, { max_tokens: 4096 }), { max_tokens: 4096, max_completion_tokens: undefined }, 'a higher client limit is not clamped to the preset\'s')
+  assert.deepEqual(limits({ max_tokens: 2048 }, { max_completion_tokens: 4096 }), { max_tokens: undefined, max_completion_tokens: 4096 }, 'a higher client limit is not clamped to the preset\'s')
+  assert.deepEqual(limits({ max_tokens: 2048 }, { max_tokens: 500, max_completion_tokens: 50 }), { max_tokens: 500, max_completion_tokens: 50 }, 'a client sending both keeps both')
+  assert.deepEqual(limits({ max_completion_tokens: 2048 }, { max_tokens: 50, max_completion_tokens: 500 }), { max_tokens: 50, max_completion_tokens: 500 }, 'a client sending both keeps both')
+  assert.deepEqual(limits({ max_completion_tokens: 2048 }, {}), { max_tokens: undefined, max_completion_tokens: 2048 }, 'a client without a limit gets the preset\'s')
+  assert.deepEqual(limits({ max_tokens: 2048 }, { max_completion_tokens: null }), { max_tokens: 2048, max_completion_tokens: null }, 'null sets no limit')
+})
+
 test('end user and multipart model are read from the request', () => {
   assert.equal(extractEndUser({ user: 'u-1' }, 'header-user'), 'u-1')
   assert.equal(extractEndUser(null, 'header-user'), 'header-user')

@@ -274,6 +274,8 @@ export function renderCanonicalRequestToOpenAIChatBody(
     stream: request.stream,
     ...(request.stream ? { stream_options: { include_usage: true } } : {}),
   };
+  // `max_tokens` on purpose, though deprecated: an upstream that refuses it says
+  // so, while one that doesn't know `max_completion_tokens` can ignore the limit.
   if (typeof request.maxOutputTokens === 'number') body.max_tokens = request.maxOutputTokens;
   if (request.reasoningEffort !== undefined) body.reasoning_effort = request.reasoningEffort;
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
