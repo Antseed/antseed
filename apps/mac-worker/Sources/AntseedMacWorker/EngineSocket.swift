@@ -9,7 +9,8 @@ struct EngineSocket: Sendable {
     /// The engine's process. A connection whose other end is any other process,
     /// such as one that took the socket's path, is closed before anything is sent.
     let enginePID: pid_t
-    let apiKey: String
+    /// Sent as a bearer token when set; an engine serving the socket the app passed it (`--listen-fd`) takes none.
+    var apiKey: String? = nil
     /// Longest wait for the engine to accept or send anything.
     var timeout: Int = 300
     /// On a signed build, the code requirement the process at the other end must meet
@@ -34,7 +35,9 @@ struct EngineSocket: Sendable {
                     throw SocketError.failed("The process on the engine's socket is not the engine this app ships")
                 }
             }
-            var head = "\(method) \(target) HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer \(apiKey)\r\nConnection: close\r\n"
+            var head = "\(method) \(target) HTTP/1.1\r\nHost: localhost\r\n"
+            if let apiKey { head += "Authorization: Bearer \(apiKey)\r\n" }
+            head += "Connection: close\r\n"
             if let body { head += "Content-Type: application/json\r\nContent-Length: \(body.count)\r\n" }
             head += "\r\n"
             try connection.write(Data(head.utf8) + (body ?? Data()))

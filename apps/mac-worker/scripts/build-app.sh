@@ -30,8 +30,8 @@ SPARKLE_FEED=https://github.com/Antseed/antseed/releases/download/colony-latest/
 SPARKLE_PUBLIC_KEY=TKOtrTgOdmDTXXUn4sRqsdAdfg6kIbNCql7NJ8xahzo=
 APP="${OUT:-build/Antseed Colony.app}"
 # The inference engine (https://github.com/ashhart/TensorFold), pinned by hash.
-TENSORFOLD_VERSION=1.3.5
-TENSORFOLD_SHA256=5959b770fef12bf95aa5b725a54d5f4f9f62aabb173599e3c6a8febef83fe14a
+TENSORFOLD_VERSION=1.3.8
+TENSORFOLD_SHA256=fb7a255b1644cb7540382bb0b6ea2460f8c751f26703dc98da65172eb8fec031
 
 swift build -c release --arch arm64 --product AntseedMacWorker
 PRODUCTS=$(swift build -c release --arch arm64 --show-bin-path)

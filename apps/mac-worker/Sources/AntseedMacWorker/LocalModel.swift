@@ -431,20 +431,21 @@ actor LocalModel {
         if let old = socket?.path { unlink(old) }
         socket = nil
         let socketPath = try Self.newSocketPath()
-        let apiKey = try Self.randomKey()
-        let keyFile = directory.appendingPathComponent("engine.key")
-        try? FileManager.default.removeItem(at: keyFile)
-        guard FileManager.default.createFile(atPath: keyFile.path, contents: Data(apiKey.utf8), attributes: [.posixPermissions: 0o600]) else {
-            throw EngineError.failed("Could not write the engine key")
-        }
+        // The app binds the socket and hands the engine only its descriptor: the engine opens no path
+        // or port of its own, takes no key, and serves no process but this one.
+        let listener = try Self.listeningSocket(at: socketPath)
+        defer { Darwin.close(listener) }
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent("engine.key"))
         FileManager.default.createFile(atPath: logFile.path, contents: nil, attributes: [.posixPermissions: 0o600])
         let log = try FileHandle(forWritingTo: logFile)
 
         let process = try engineProcess([
             "serve", snapshot.path,
-            // Owner-only, and no TCP port at all: decrypted prompts never cross a network interface.
-            "--unix-socket", socketPath,
-            "--api-key-file", keyFile.path,
+            // The socket the app bound, as the engine's standard input: no TCP port, and only this app connects.
+            "--listen-fd", "0",
+            // Refuses every flag and variable that keeps or sends request content, and turns core dumps
+            // and debugger reads off.
+            "--confidential",
             "--name", Self.servedName,
             "--context", String(Self.contextTokens),
             "--no-thinking",
@@ -458,12 +459,13 @@ actor LocalModel {
             "--execution-witness",
         ], offline: true)
         process.currentDirectoryURL = directory
+        process.standardInput = FileHandle(fileDescriptor: listener, closeOnDealloc: false)
         process.standardOutput = log
         process.standardError = log
         try process.run()
         server = process
         try String(process.processIdentifier).write(to: directory.appendingPathComponent(Self.pidFile), atomically: true, encoding: .utf8)
-        let candidate = EngineSocket(path: socketPath, enginePID: process.processIdentifier, apiKey: apiKey, requirement: engineRequirement)
+        let candidate = EngineSocket(path: socketPath, enginePID: process.processIdentifier, requirement: engineRequirement)
 
         do {
             for _ in 0..<600 {
@@ -538,6 +540,32 @@ actor LocalModel {
         }
         let directory = URL(fileURLWithPath: String(cString: buffer), isDirectory: true).resolvingSymlinksInPath()
         return directory.appendingPathComponent("antseed-engine-\(try randomKey().prefix(12)).sock").path
+    }
+
+    /// A Unix stream socket bound at `path` (owner-only) and listening, for the engine to serve (`--listen-fd`).
+    static func listeningSocket(at path: String) throws -> Int32 {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw EngineError.failed("Could not open the engine's socket") }
+        var address = sockaddr_un()
+        let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else {
+            close(fd)
+            throw EngineError.failed("The engine's socket path is too long")
+        }
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
+        unlink(path)
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        // In this user's own temporary directory, and owner-only too; the engine serves only this app anyway.
+        guard bound == 0, chmod(path, 0o600) == 0, listen(fd, 64) == 0 else {
+            close(fd)
+            unlink(path)
+            throw EngineError.failed("Could not bind the engine's socket")
+        }
+        return fd
     }
 
     private static func randomKey() throws -> String {
