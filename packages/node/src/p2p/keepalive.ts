@@ -16,6 +16,12 @@ export interface KeepaliveConfig {
 export interface KeepaliveCallbacks {
   sendPing: (payload: Uint8Array) => void;
   onDead: () => void;
+  /**
+   * Bytes queued for the peer that it has not read yet. A Ping is queued behind
+   * them, so its Pong cannot come back before the peer has read them; a queue
+   * that shrank since the Ping shows the peer is reading.
+   */
+  queuedBytes?: () => number;
 }
 
 /**
@@ -24,6 +30,12 @@ export interface KeepaliveCallbacks {
  * The initiator sends Ping messages at a regular interval. If no Pong
  * is received within pongTimeoutMs, it increments the missed counter.
  * After maxMissedPongs consecutive misses, the connection is declared dead.
+ *
+ * A Pong can only arrive after everything queued before it. While the peer is
+ * reading a large upload, or sending a large frame, the Pong is late but the
+ * peer is not dead, so such a ping does not count as missed: the peer sent
+ * something since the Ping (see `handleInbound`), or read some of what was
+ * queued for it (see `queuedBytes`).
  */
 export class KeepaliveManager {
   private _pingInterval: number;
@@ -34,6 +46,7 @@ export class KeepaliveManager {
   private _pongTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
   private _callbacks: KeepaliveCallbacks;
   private _lastPingTime = 0;
+  private _lastInboundTime = 0;
   private _latencyMs = 0;
   private _running = false;
 
@@ -89,6 +102,11 @@ export class KeepaliveManager {
     }
   }
 
+  /** Record that bytes arrived from the peer. */
+  handleInbound(): void {
+    this._lastInboundTime = Date.now();
+  }
+
   /** Send a ping and set up the pong timeout. */
   private _sendPing(): void {
     this._lastPingTime = Date.now();
@@ -98,10 +116,19 @@ export class KeepaliveManager {
     const view = new DataView(payload.buffer);
     view.setBigUint64(0, BigInt(this._lastPingTime), false);
 
+    const sentAt = this._lastPingTime;
+    const queuedAtPing = this._callbacks.queuedBytes?.();
     this._callbacks.sendPing(payload);
 
     // Set timeout for pong response
     this._pongTimeoutHandle = setTimeout(() => {
+      const received = this._lastInboundTime >= sentAt;
+      const read = queuedAtPing !== undefined && this._callbacks.queuedBytes!() < queuedAtPing;
+      if (received || read) {
+        // The Pong is behind other bytes; the peer is busy, not dead.
+        this._missedPongs = 0;
+        return;
+      }
       this._missedPongs++;
       if (this._missedPongs >= this._maxMissedPongs) {
         this.stop();

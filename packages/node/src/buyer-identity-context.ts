@@ -255,6 +255,7 @@ export class BuyerIdentityContext {
     };
 
     conn.on("message", (data: Uint8Array) => {
+      this._keepalives.get(peerId)?.handleInbound();
       let frames: ReturnType<typeof decoder.feed>;
       try {
         frames = decoder.feed(data);
@@ -308,6 +309,7 @@ export class BuyerIdentityContext {
       sendPing: (payload: Uint8Array) => {
         if (isOpen()) conn.trySend(encodeFrame({ type: MessageType.Ping, messageId: 0, payload }));
       },
+      queuedBytes: () => conn.bufferedBytes,
       onDead: () => {
         if (!isOpen()) return;
         debugWarn(`[Node:${this.name}] Keepalive timeout for ${peerId.slice(0, 12)}...`);
