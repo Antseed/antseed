@@ -12,6 +12,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- Website: every **Join the local AI Telegram group** button on the `/colony/` page (the first screen, the "Find your place in a Colony" card and the Waitlist section) shows the Telegram mark, in Telegram's blue, on a first screen with two actions: **Join the waitlist** and **Join the local AI Telegram group** now fit on one row on a computer. Its **How it works** button, which wrapped onto a second row on its own, is gone; the How it works section is still on the page, after the "Where this goes" and "Find your place in a Colony" sections.
 - Website: while AntSeedStats is down, the site's links to it go to Antscan instead. Each page load checks AntSeedStats once, after the page has loaded; if it doesn't answer within 4 seconds, live prices, models and free staking offers open Antscan's marketplace, and the footer's **AntSeedStats** link becomes **Antscan**. The AntSeedStats card in the ecosystem directory stays as it is.
 
 ## 2026-12-02 — CLI 0.1.271, Desktop 0.2.104
