@@ -117,7 +117,7 @@ describe('a Responses seller that streamed to a client that did not ask to strea
     usage: { input_tokens: 10, output_tokens: 0, total_tokens: 10 },
   };
 
-  it('fails the same way streamed', () => {
+  it("fails a buffered stream's response.failed the way a JSON failed answer fails", () => {
     // The stream's response.failed and the buffered answer read one failure.
     const sse = responsesSse([
       ['response.created', { response: { ...failed, status: 'in_progress', error: null } }],

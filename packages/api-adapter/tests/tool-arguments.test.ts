@@ -15,7 +15,7 @@ describe('tool arguments that are empty or not a JSON object', () => {
     usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
   });
 
-  it('reach a Messages client as an empty input object', () => {
+  it('reach a Messages client as an empty input object in a whole answer', () => {
     for (const args of ['', '   ', 'not json', '[1,2]', '"text"', '42', 'null']) {
       const body = json(translate('openai-chat-completions', 'anthropic-messages', 200, chatAnswer(args)));
       expect(body.content).toEqual([{ type: 'tool_use', id: 'call_1', name: 'look', input: {} }]);

@@ -52,6 +52,7 @@ describe('a stream built from a seller\'s JSON answer', () => {
     };
     const answer = json(translate('anthropic-messages', 'openai-chat-completions', 200, messagesAnswer));
     const events = sseEvents(decoder.decode(translate('anthropic-messages', 'openai-chat-completions', 200, messagesAnswer, { streamRequested: true }).body));
+    expect(answer.choices[0].finish_reason).toBe('tool_calls');
     expect(events.at(-1)!.data.choices[0].finish_reason).toBe(answer.choices[0].finish_reason);
   });
 });
