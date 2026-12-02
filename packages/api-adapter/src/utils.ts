@@ -261,25 +261,78 @@ const JSON_ESCAPES: Record<string, string> = { '"': '"', '\\': '\\', '/': '/', b
  */
 export function customToolInputSoFar(args: string): string {
   const opening = CUSTOM_INPUT_OPENING.exec(args);
-  if (!opening) return '';
-  let out = '';
-  let i = opening[0].length;
+  return opening ? decodeJsonStringSoFar(args.slice(opening[0].length)).text : '';
+}
+
+/** What may begin the opening `{"input":"` before it has fully arrived (see CUSTOM_INPUT_OPENING). */
+const CUSTOM_INPUT_OPENING_PREFIX = /^\s*(?:\{\s*(?:"(?:i(?:n(?:p(?:u(?:t(?:"\s*(?::\s*)?)?)?)?)?)?)?)?)?$/;
+
+/**
+ * A decoder of a custom call's `input` as its arguments stream in: each call takes the next argument delta and
+ * returns the input text it completes, so the texts it returns, joined, are always customToolInputSoFar of the
+ * arguments so far. It keeps its place, so each delta costs time in its own length, never in the whole input's: an
+ * escape or a surrogate pair cut by a delta waits, undecoded, for the rest of it.
+ */
+export function createCustomToolInputDecoder(): (delta: string) => string {
+  // `opening` until `{"input":"` has arrived, `string` while in the input, `closed` after it or when the
+  // arguments are no such object.
+  let state: 'opening' | 'string' | 'closed' = 'opening';
+  // What has arrived and is not decoded yet: the opening so far, or an escape cut by a delta.
+  let pending = '';
+  return (delta) => {
+    if (state === 'closed') return '';
+    pending += delta;
+    if (state === 'opening') {
+      const opening = CUSTOM_INPUT_OPENING.exec(pending);
+      if (!opening) {
+        if (!CUSTOM_INPUT_OPENING_PREFIX.test(pending)) {
+          state = 'closed';
+          pending = '';
+        }
+        return '';
+      }
+      state = 'string';
+      pending = pending.slice(opening[0].length);
+    }
+    const { text, used, closed } = decodeJsonStringSoFar(pending);
+    pending = pending.slice(used);
+    if (closed) {
+      state = 'closed';
+      pending = '';
+    }
+    return text;
+  };
+}
+
+/**
+ * The text of a JSON string's body as far as `body` holds it whole: up to its closing quote (`closed`), or up to an
+ * escape that has not fully arrived (a surrogate pair counts as one), with the characters of `body` it used.
+ */
+function decodeJsonStringSoFar(body: string): { text: string; used: number; closed: boolean } {
+  const out: string[] = [];
+  let i = 0;
+  let closed = false;
   const hexAt = (at: number): number | null => {
-    const hex = args.slice(at, at + 4);
+    const hex = body.slice(at, at + 4);
     return /^[0-9a-fA-F]{4}$/.test(hex) ? parseInt(hex, 16) : null;
   };
-  while (i < args.length) {
-    const char = args[i]!;
-    if (char === '"') break;
-    if (char !== '\\') {
-      out += char;
-      i += 1;
+  while (i < body.length) {
+    // A run of plain characters at once.
+    let end = i;
+    while (end < body.length && body[end] !== '"' && body[end] !== '\\') end += 1;
+    if (end > i) {
+      out.push(body.slice(i, end));
+      i = end;
       continue;
     }
-    const escape = args[i + 1];
+    if (body[i] === '"') {
+      closed = true;
+      break;
+    }
+    const escape = body[i + 1];
     if (escape === undefined) break;
     if (escape !== 'u') {
-      out += JSON_ESCAPES[escape] ?? escape;
+      out.push(JSON_ESCAPES[escape] ?? escape);
       i += 2;
       continue;
     }
@@ -287,18 +340,18 @@ export function customToolInputSoFar(args: string): string {
     if (code === null) break;
     if (code >= 0xd800 && code <= 0xdbff) {
       // A high surrogate waits for its low half, so a character is never sent in two pieces.
-      if (args.length < i + 12) break;
-      const low = args.slice(i + 6, i + 8) === '\\u' ? hexAt(i + 8) : null;
+      if (body.length < i + 12) break;
+      const low = body.slice(i + 6, i + 8) === '\\u' ? hexAt(i + 8) : null;
       if (low !== null && low >= 0xdc00 && low <= 0xdfff) {
-        out += String.fromCharCode(code, low);
+        out.push(String.fromCharCode(code, low));
         i += 12;
         continue;
       }
     }
-    out += String.fromCharCode(code);
+    out.push(String.fromCharCode(code));
     i += 6;
   }
-  return out;
+  return { text: out.join(''), used: i, closed };
 }
 
 /** The largest exponent written out in full: beyond it a double is 0 or infinite, and the text would only grow. */

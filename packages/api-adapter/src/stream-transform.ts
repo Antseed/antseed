@@ -21,7 +21,7 @@ import {
   openAIResponsesFunctionCallId,
   openAIResponsesCustomToolCallId,
   customToolInput,
-  customToolInputSoFar,
+  createCustomToolInputDecoder,
   openAIResponsesItemStatus,
   openAIResponsesMessageId,
   parseJsonSafe,
@@ -920,8 +920,8 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
   const toolCallId = createStreamToolCallIds((index) => `call_${safeId(requestId)}_${index + 1}`);
   // The calls to the client's custom tools, by index, with their arguments so far and the input sent of them: a
   // seller writes the input as a function's JSON argument, and the client gets it as plain text (see
-  // customToolInputSoFar), the rest of it at the end.
-  const customCalls = new Map<number, { arguments: string; sent: string }>();
+  // createCustomToolInputDecoder), the rest of it at the end.
+  const customCalls = new Map<number, { arguments: string; sent: string; decode: (delta: string) => string }>();
   const customInputDelta = (index: number, input: string): string => renderChunk({ tool_calls: [{ index, custom: { input } }] });
 
   const renderChunk = (
@@ -988,7 +988,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
         if (event.type === 'tool_call_start') {
           const origin = namespacedToolFor(options.namespacedTools, event.name);
           if (origin?.custom) {
-            customCalls.set(event.index, { arguments: '', sent: '' });
+            customCalls.set(event.index, { arguments: '', sent: '', decode: createCustomToolInputDecoder() });
             chunks.push(renderChunk({
               tool_calls: [{ index: event.index, id: toolCallId(event.index, event.id), type: 'custom', custom: { name: origin.name, input: '' } }],
             }));
@@ -1009,10 +1009,10 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
           const custom = customCalls.get(event.index);
           if (custom) {
             custom.arguments += event.argumentsDelta;
-            const soFar = customToolInputSoFar(custom.arguments);
-            if (soFar.length > custom.sent.length && soFar.startsWith(custom.sent)) {
-              chunks.push(customInputDelta(event.index, soFar.slice(custom.sent.length)));
-              custom.sent = soFar;
+            const delta = custom.decode(event.argumentsDelta);
+            if (delta.length > 0) {
+              chunks.push(customInputDelta(event.index, delta));
+              custom.sent += delta;
             }
             continue;
           }
@@ -1505,6 +1505,8 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   };
   // The input each custom tool call has streamed to the client so far, by the call's index.
   const customInputsSent = new Map<number, string>();
+  // Each custom call's decoder of its input from the argument deltas (see createCustomToolInputDecoder).
+  const customInputDecoders = new Map<number, (delta: string) => string>();
   // Each output item takes the next output_index when it first appears, whatever the order: reasoning,
   // each message and each tool call. A tool call can start before the text.
   let nextOutputIndex = 0;
@@ -1796,14 +1798,18 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           if (event.argumentsDelta.length > 0) lastWritten = event.index;
           if (toolCall.custom) {
             // The seller writes the input as a JSON string; the client gets its text as far as it has arrived whole.
-            const sent = customInputsSent.get(event.index) ?? '';
-            const soFar = customToolInputSoFar(toolCall.arguments);
-            if (soFar.length > sent.length && soFar.startsWith(sent)) {
-              customInputsSent.set(event.index, soFar);
+            let decode = customInputDecoders.get(event.index);
+            if (!decode) {
+              decode = createCustomToolInputDecoder();
+              customInputDecoders.set(event.index, decode);
+            }
+            const delta = decode(event.argumentsDelta);
+            if (delta.length > 0) {
+              customInputsSent.set(event.index, (customInputsSent.get(event.index) ?? '') + delta);
               pushEvent(emitted, 'response.custom_tool_call_input.delta', {
                 output_index: getToolOutputIndex(event.index),
                 item_id: toolItemId(toolCall.index),
-                delta: soFar.slice(sent.length),
+                delta,
               });
             }
             continue;
