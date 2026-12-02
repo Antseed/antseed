@@ -4,6 +4,7 @@ import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js
 import {
   adapterThinkingSignature,
   anthropicStopReasonToCanonical,
+  chatFinishReason,
   createChatStreamParser,
   encodeSseEvents,
   extractErrorMessage,
@@ -764,7 +765,7 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
         }
 
         if (event.type === 'response_done') {
-          chunks.push(renderChunk({}, event.finishReason ?? 'stop', openAIChatUsage(event.usage)));
+          chunks.push(renderChunk({}, chatFinishReason(event.finishReason, event.toolCalls.length > 0), openAIChatUsage(event.usage)));
           chunks.push('data: [DONE]\n\n');
           continue;
         }
@@ -1012,7 +1013,7 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
             event: 'message_delta',
             data: {
               type: 'message_delta',
-              delta: { stop_reason: mapFinishReasonToAnthropicStopReason(event.finishReason), stop_sequence: null },
+              delta: { stop_reason: mapFinishReasonToAnthropicStopReason(event.finishReason, event.toolCalls.length > 0), stop_sequence: null },
               // Cumulative usage, as Anthropic's message_delta allows. Input
               // counts are left out when the upstream reported none, so a
               // client keeps the message_start value instead of a made-up zero.

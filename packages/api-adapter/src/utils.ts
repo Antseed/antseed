@@ -680,25 +680,42 @@ export function finishReasonWithCutToolCall(
   return 'length';
 }
 
-export function mapFinishReasonToAnthropicStopReason(value: unknown): string | null {
-  if (typeof value !== 'string' || value.length === 0) return null;
+/**
+ * The Messages `stop_reason` of an answer that ended with the canonical `finishReason`. A reason Messages has no
+ * counterpart for, or none at all, is the end of a turn: `tool_use` when the answer calls a tool, else `end_turn`.
+ */
+export function mapFinishReasonToAnthropicStopReason(value: unknown, hasToolCalls: boolean): string {
   if (value === 'stop') return 'end_turn';
   if (value === 'length') return 'max_tokens';
   if (value === 'tool_calls' || value === 'function_call') return 'tool_use';
   // Messages has no `content_filter`: an answer a safety filter stopped is a `refusal`.
   if (value === 'content_filter') return 'refusal';
-  return value;
+  return hasToolCalls ? 'tool_use' : 'end_turn';
+}
+
+/** The `finish_reason`s a Chat Completions answer can end with. */
+const CHAT_FINISH_REASONS = new Set(['stop', 'length', 'tool_calls', 'content_filter', 'function_call']);
+
+/**
+ * The Chat Completions `finish_reason` of an answer that ended with the canonical `finishReason`. A reason
+ * outside Chat's set, or none at all, is the end of a turn: `tool_calls` when the answer calls a tool, else `stop`.
+ */
+export function chatFinishReason(finishReason: unknown, hasToolCalls: boolean): string {
+  if (typeof finishReason === 'string' && CHAT_FINISH_REASONS.has(finishReason)) return finishReason;
+  return hasToolCalls ? 'tool_calls' : 'stop';
 }
 
 /** The canonical finish reason of an Anthropic `stop_reason`, or null when there is none. */
 export function anthropicStopReasonToCanonical(stopReason: unknown): string | null {
   if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
-  if (stopReason === 'end_turn') return 'stop';
+  // A finished turn: naturally, at a stop sequence, paused in a server tool loop, or after compacting the context.
+  if (stopReason === 'end_turn' || stopReason === 'stop_sequence' || stopReason === 'pause_turn' || stopReason === 'compaction') return 'stop';
   // Both cut the reply at a token limit: the output limit, or the model's context window.
   if (stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded') return 'length';
   if (stopReason === 'tool_use') return 'tool_calls';
   // A reply Anthropic's safety filter stopped.
   if (stopReason === 'refusal') return 'content_filter';
+  // Another reason is still a stop reason; each renderer gives the client its own default for it.
   return stopReason;
 }
 

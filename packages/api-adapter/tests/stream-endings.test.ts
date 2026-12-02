@@ -794,11 +794,11 @@ describe('an answer that finished stays finished', () => {
   // [DONE] is the stream's own end marker, so the stream finished. It never said why: a Messages client gets no
   // stop reason, as the not-streamed translation of a Chat answer without a finish_reason does.
   it.each([MESSAGES, RESPONSES] as const)('a Chat stream that ends with [DONE] and no finish_reason to %s', (to) => {
-    expectFinished(to, translate(CHAT, to, [...SOURCES[CHAT].text, frame('[DONE]')]), to === MESSAGES ? null : 'stop');
+    expectFinished(to, translate(CHAT, to, [...SOURCES[CHAT].text, frame('[DONE]')]));
   });
 
   it.each([MESSAGES, RESPONSES] as const)('a Chat stream that failed after [DONE] and no finish_reason to %s', (to) => {
-    expectFinished(to, translate(CHAT, to, [...SOURCES[CHAT].text, frame('[DONE]'), RELAY_ERROR_FRAME]), to === MESSAGES ? null : 'stop');
+    expectFinished(to, translate(CHAT, to, [...SOURCES[CHAT].text, frame('[DONE]'), RELAY_ERROR_FRAME]));
   });
 
   it.each([MESSAGES, RESPONSES] as const)('a Chat stream that failed after [DONE] to %s', (to) => {
