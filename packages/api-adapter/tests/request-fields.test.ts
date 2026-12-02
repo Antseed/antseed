@@ -118,14 +118,36 @@ describe('structured output between the three protocols', () => {
     expect(translated(RESPONSES, MESSAGES, responsesFormat).output_config).toEqual(messagesFormat.output_config);
   });
 
-  it('carries a Messages output_config.format to OpenAI as a json_schema named response, with strict unset', () => {
+  // A Messages format is a guarantee ("constrained decoding"), as OpenAI's `strict: true` is ("the model will always
+  // follow the exact schema"): it goes strict wherever strict mode takes its schema.
+  it('carries a Messages output_config.format to OpenAI as a strict json_schema named response, where strict mode takes the schema', () => {
     expect(translated(MESSAGES, CHAT, messagesFormat).response_format).toEqual({
       type: 'json_schema',
-      json_schema: { name: 'response', schema: SCHEMA },
+      json_schema: { name: 'response', schema: SCHEMA, strict: true },
     });
     expect(translated(MESSAGES, RESPONSES, messagesFormat).text).toEqual({
-      format: { type: 'json_schema', name: 'response', schema: SCHEMA },
+      format: { type: 'json_schema', name: 'response', schema: SCHEMA, strict: true },
     });
+  });
+
+  it('carries a Messages output_config.format with strict unset where strict mode does not take the schema', () => {
+    const optional = { ...SCHEMA, properties: { ...SCHEMA.properties, mood: { type: 'string' } } };
+    const allOf = { ...SCHEMA, properties: { colours: { allOf: [{ type: 'array', items: { type: 'string' } }] } } };
+    for (const schema of [optional, allOf]) {
+      const fields = { output_config: { format: { type: 'json_schema', schema } } };
+      expect(translated(MESSAGES, CHAT, fields).response_format).toEqual({ type: 'json_schema', json_schema: { name: 'response', schema } });
+      expect(translated(MESSAGES, RESPONSES, fields).text).toEqual({ format: { type: 'json_schema', name: 'response', schema } });
+    }
+  });
+
+  it('sends a strict Messages tool whose schema has allOf, which OpenAI strict mode refuses, as non-strict', () => {
+    const tool = { name: 'pick', strict: true, input_schema: { ...SCHEMA, properties: { colours: { allOf: [{ type: 'array', items: { type: 'string' } }] } } } };
+    const chat = translated(MESSAGES, CHAT, { tools: [tool] }) as Record<string, any>;
+    expect(chat.tools[0].function.strict).toBe(false);
+    const responses = translated(MESSAGES, RESPONSES, { tools: [tool] }) as Record<string, any>;
+    expect(responses.tools[0].strict).toBe(false);
+    const plain = translated(MESSAGES, CHAT, { tools: [{ ...tool, input_schema: SCHEMA }] }) as Record<string, any>;
+    expect(plain.tools[0].function.strict).toBe(true);
   });
 
   it('keeps both the effort and the format in one Messages output_config', () => {
@@ -145,10 +167,10 @@ describe('structured output between the three protocols', () => {
     const fields = { output_config: { effort: 'high', format: { type: 'json_schema', schema: SCHEMA } } };
     const chat = translated(MESSAGES, CHAT, fields);
     expect(chat.reasoning_effort).toBe('high');
-    expect(chat.response_format).toEqual({ type: 'json_schema', json_schema: { name: 'response', schema: SCHEMA } });
+    expect(chat.response_format).toEqual({ type: 'json_schema', json_schema: { name: 'response', schema: SCHEMA, strict: true } });
     const responses = translated(MESSAGES, RESPONSES, fields);
     expect(responses.reasoning).toEqual({ effort: 'high' });
-    expect(responses.text).toEqual({ format: { type: 'json_schema', name: 'response', schema: SCHEMA } });
+    expect(responses.text).toEqual({ format: { type: 'json_schema', name: 'response', schema: SCHEMA, strict: true } });
   });
 
   it('carries JSON mode (json_object) between the OpenAI protocols', () => {

@@ -178,30 +178,3 @@ export function anthropicStrictSchemaCost(root: Schema): AnthropicStrictSchemaCo
   visit(root);
   return cost;
 }
-
-/**
- * Whether a schema makes every property of each of its objects required, as OpenAI's strict mode demands ("All
- * fields in `properties` must be marked as `required`"; the function calling guide). Anthropic's strict tools
- * allow optional parameters, so a Messages strict tool may have some.
- */
-export function requiresEveryProperty(root: Schema): boolean {
-  const seen = new Set<Schema>();
-  const visit = (schema: unknown): boolean => {
-    if (!isSchema(schema) || seen.has(schema)) return true;
-    seen.add(schema);
-    const properties = isSchema(schema.properties) ? schema.properties : {};
-    const required = new Set(Array.isArray(schema.required) ? schema.required : []);
-    if (Object.keys(properties).some((name) => !required.has(name))) return false;
-    if (!Object.values(properties).every(visit) || !visit(schema.items)) return false;
-    for (const keyword of ['anyOf', 'allOf'] as const) {
-      const branches = schema[keyword];
-      if (Array.isArray(branches) && !branches.every(visit)) return false;
-    }
-    for (const keyword of DEFINITION_KEYWORDS) {
-      const defs = schema[keyword];
-      if (isSchema(defs) && !Object.values(defs).every(visit)) return false;
-    }
-    return true;
-  };
-  return visit(root);
-}

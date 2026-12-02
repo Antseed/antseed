@@ -36,7 +36,6 @@ import {
   ANTHROPIC_STRICT_LIMITS,
   anthropicStrictSchemaCost,
   isAnthropicSupportedJsonSchema,
-  requiresEveryProperty,
 } from './anthropic-json-schema.js';
 import { isPdfFileUrl } from './data-url.js';
 import { isOpenAIStrictSchema } from './openai-json-schema.js';
@@ -1051,9 +1050,14 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
   // `output_format` is the deprecated name of `output_config.format`, which wins when both are there.
   const configFormat = isPlainObject(body.output_config) ? body.output_config.format : undefined;
   const outputFormat = configFormat !== undefined && configFormat !== null ? configFormat : body.output_format;
-  // Only a schema is a Messages format; the OpenAI protocols get it under the default name, with strict unset.
+  // Only a schema is a Messages format; the OpenAI protocols get it under the default name. A Messages format is
+  // a guarantee ("constrained decoding", the structured outputs guide), which OpenAI gives only with `strict: true`:
+  // it goes strict wherever strict mode takes the schema (see isOpenAIStrictSchema), with strict unset elsewhere.
   const responseFormat = isPlainObject(outputFormat) && outputFormat.type === 'json_schema'
-    ? canonicalResponseFormat('json_schema', { schema: outputFormat.schema })
+    ? canonicalResponseFormat('json_schema', {
+      schema: outputFormat.schema,
+      ...(isPlainObject(outputFormat.schema) && isOpenAIStrictSchema(outputFormat.schema) ? { strict: true } : {}),
+    })
     : undefined;
   if (responseFormat) request.responseFormat = responseFormat;
   const tools = normalizeAnthropicTools(body.tools);
@@ -2505,8 +2509,9 @@ function normalizeAnthropicTools(toolsRaw: unknown): CanonicalFunctionTool[] | u
       parameters: toolParameters(tool.input_schema),
     };
     if (typeof tool.description === 'string' && tool.description.length > 0) entry.description = tool.description;
-    // A strict Messages tool may leave parameters optional, which OpenAI's strict mode refuses: it goes non-strict.
-    if (typeof tool.strict === 'boolean') entry.strict = tool.strict && requiresEveryProperty(entry.parameters);
+    // A strict Messages tool may leave parameters optional or use `allOf`, which OpenAI's strict mode refuses: it
+    // goes non-strict then (see isOpenAIStrictSchema).
+    if (typeof tool.strict === 'boolean') entry.strict = tool.strict && isOpenAIStrictSchema(entry.parameters);
     out.push(entry);
   }
   return out.length > 0 ? out : undefined;
