@@ -388,6 +388,11 @@ describe('the failure a client is told', () => {
     expect(failedResponse(translate(CHAT, RESPONSES, SOURCES[CHAT].text)).error).toEqual({ code: 'server_error', message: CUT_OFF });
   });
 
+  // `incomplete_details` is a required field of a Response: a failed one did not end early, it failed.
+  it('sends a failed response with incomplete_details null, as every Response has it', () => {
+    expect(failedResponse(translate(CHAT, RESPONSES, SOURCES[CHAT].text))).toHaveProperty('incomplete_details', null);
+  });
+
   it('prefers the error code to its type', () => {
     const chunk = frame({ error: { type: 'invalid_request_error', code: 'rate_limit_exceeded', message: 'slow down' } });
     expect(failedResponse(translate(CHAT, RESPONSES, [chunk])).error).toEqual({ code: 'rate_limit_exceeded', message: 'slow down' });

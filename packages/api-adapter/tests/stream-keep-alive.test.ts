@@ -58,7 +58,7 @@ describe('a keep-alive in a translated Responses stream', () => {
     expect(inProgress).toHaveLength(3);
     for (const { data } of inProgress) {
       expect(data.type).toBe('response.in_progress');
-      expect(data.response).toMatchObject({ id: created.id, object: 'response', model: created.model, status: 'in_progress' });
+      expect(data.response).toMatchObject({ id: created.id, object: 'response', model: created.model, status: 'in_progress', incomplete_details: null });
     }
     expect(all.map((e) => e.data.sequence_number)).toEqual(all.map((_, i) => i));
   });
