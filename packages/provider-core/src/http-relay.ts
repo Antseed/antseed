@@ -699,7 +699,7 @@ export class HttpRelay {
           requestId: request.requestId,
           // A stream cut mid-line or mid-event is closed first, so the error frame reads as an event of its own.
           data: new TextEncoder().encode(
-            `${tail[1] !== 10 ? '\n\n' : tail[0] !== 10 ? '\n' : ''}event: error\ndata: ${error instanceof Error ? error.message : 'stream error'}\n\n`
+            `${tail[1] !== 10 ? '\n\n' : tail[0] !== 10 ? '\n' : ''}${streamErrorFrame(error instanceof Error ? error.message : 'stream error')}`
           ),
           done: false,
         });
@@ -742,6 +742,16 @@ interface UpstreamAttempt {
   dispose: () => void;
   /** The complete response body, once buffered for a non-streaming response. */
   body?: Uint8Array;
+}
+
+/**
+ * The event that ends a stream the upstream dropped: Anthropic's error event (`event: error`, data
+ * `{ type: 'error', error: { type, message } }`, platform.claude.com/docs/en/build-with-claude/streaming). The OpenAI
+ * SDKs read it too: they parse each event's data as JSON and throw its `error` as an APIError, and fail to parse
+ * plain text. The seller writes the same frame (`streamErrorFrame` in packages/node/src/seller-request-handler.ts).
+ */
+function streamErrorFrame(message: string): string {
+  return `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message } })}\n\n`;
 }
 
 async function readUpstreamBody(attempt: UpstreamAttempt): Promise<Uint8Array> {

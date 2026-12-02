@@ -304,6 +304,19 @@ describe('seller billing of an answer without a usage report', () => {
     }
   });
 
+  it('writes the error event that ends a stream its provider failed as the JSON error every API\'s client reads', async () => {
+    const provider = streamingProvider([]);
+    provider.handleRequestStream = vi.fn(async (request: SerializedHttpRequest, callbacks: ProviderStreamCallbacks) => {
+      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) });
+      callbacks.onResponseChunk({ requestId: request.requestId, data: encoder.encode(textDelta('Seeds')), done: false });
+      throw new Error('upstream reset');
+    });
+    const { chunks } = await serve(provider);
+    const frame = chunks.join('').split('\n\n').find((block) => block.startsWith('event: error\n'));
+    // Anthropic's error event, which the OpenAI SDKs also throw as an APIError; plain text fails their JSON parse.
+    expect(JSON.parse(frame!.slice('event: error\ndata: '.length))).toEqual({ type: 'error', error: { type: 'api_error', message: 'The seller could not complete the request upstream' } });
+  });
+
   it('charges nothing by estimate for a stream whose error event spans several data lines', async () => {
     const { spent, needAuth } = await serve(streamingProvider([textDelta('Seeds store'), 'data: {"error":\ndata: {"message":"failed"}}\n\n']));
     expect(needAuth?.lastRequestCost).toBe('0');

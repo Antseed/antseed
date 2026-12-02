@@ -168,6 +168,15 @@ function isZeroTokenPricing(pricing: ProviderTokenPricing): boolean {
  */
 /** What a buyer is told when the provider throws; the exception itself stays in the seller's log. */
 const PROVIDER_FAILURE_MESSAGE = 'The seller could not complete the request upstream';
+/**
+ * The event that ends a stream its provider failed: Anthropic's error event (`event: error`, data
+ * `{ type: 'error', error: { type, message } }`, platform.claude.com/docs/en/build-with-claude/streaming), which the
+ * OpenAI SDKs also throw as an APIError (they parse each event's data as JSON and raise its `error`). The relay
+ * writes the same frame for a dropped upstream (`streamErrorFrame` in packages/provider-core/src/http-relay.ts).
+ */
+function streamErrorFrame(message: string): string {
+  return `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message } })}\n\n`;
+}
 
 /**
  * The service a request is priced and billed as, or why it names none: as read from the body, with
@@ -1239,7 +1248,7 @@ export class SellerRequestHandler {
           } else if (streamedResponseStarted) {
             // A stream cut mid-line or mid-event is closed first, so the error frame reads as an event of its own.
             const closing = streamTail[1] !== 10 ? '\n\n' : streamTail[0] !== 10 ? '\n' : '';
-            const errorFrame = new TextEncoder().encode(`${closing}event: error\ndata: ${PROVIDER_FAILURE_MESSAGE}\n\n`);
+            const errorFrame = new TextEncoder().encode(`${closing}${streamErrorFrame(PROVIDER_FAILURE_MESSAGE)}`);
             responseBody = errorFrame;
             mux.sendProxyChunk({
               requestId: request.requestId,

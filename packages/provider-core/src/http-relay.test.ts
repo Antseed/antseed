@@ -1187,8 +1187,29 @@ describe('HttpRelay', () => {
 
         await relay.handleRequest(kimiRequest());
 
-        expect(chunks.map((chunk) => new TextDecoder().decode(chunk.data)).join('')).toBe(`${streamed}${closing}event: error\ndata: ECONNRESET\n\n`);
+        expect(chunks.map((chunk) => new TextDecoder().decode(chunk.data)).join('')).toBe(`${streamed}${closing}event: error\ndata: {"type":"error","error":{"type":"api_error","message":"ECONNRESET"}}\n\n`);
       }
+    });
+
+    it('writes its error event as the JSON error every API\'s client reads', async () => {
+      fetchMock.mockResolvedValueOnce(new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"choices":[{"index":0,"delta":{"content":"Seeds"}}]}\n\n'));
+        },
+        pull(controller) {
+          controller.error(new Error('terminated "mid" answer'));
+        },
+      }, { highWaterMark: 0 }), { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+      const chunks: SerializedHttpResponseChunk[] = [];
+      const relay = new HttpRelay(kimiConfig(), { onResponse: () => {}, onResponseChunk: (chunk) => chunks.push(chunk) });
+
+      await relay.handleRequest(kimiRequest());
+
+      const text = chunks.map((chunk) => new TextDecoder().decode(chunk.data)).join('');
+      const frame = text.split('\n\n').find((block) => block.startsWith('event: error\n'));
+      // Anthropic's error event (`{ type: 'error', error: { type, message } }`), which the OpenAI SDKs also throw as
+      // an APIError: they parse an event's data as JSON and raise its `error`. Plain text makes them fail to parse.
+      expect(JSON.parse(frame!.slice('event: error\ndata: '.length))).toEqual({ type: 'error', error: { type: 'api_error', message: 'terminated "mid" answer' } });
     });
 
     it('only uses a fallback for the services it lists', async () => {

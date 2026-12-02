@@ -132,7 +132,7 @@ describe('HttpRelay response-body deadlines', () => {
       expect(chunks.filter((chunk) => chunk.done)).toHaveLength(1);
       const text = chunks.map((chunk) => new TextDecoder().decode(chunk.data)).join('');
       expect(text).toContain('"partial":true');
-      expect(text).toContain(`event: error\ndata: Upstream request timed out after ${TIMEOUT_MS}ms`);
+      expect(text).toContain(`event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Upstream request timed out after ${TIMEOUT_MS}ms"}}`);
       expect(fallbackCalls).toBe(0);
       expect(relay.getActiveCount()).toBe(0);
     });
@@ -170,7 +170,7 @@ describe('HttpRelay response-body deadlines', () => {
       // The deadline starts again once the buyer has the chunk.
       const stalled = await run('/stall');
       expect(stalled.completed).toBe(true);
-      expect(stalled.text).toContain(`event: error\ndata: Upstream request timed out after ${TIMEOUT_MS}ms`);
+      expect(stalled.text).toContain(`event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Upstream request timed out after ${TIMEOUT_MS}ms"}}`);
     });
   });
 
