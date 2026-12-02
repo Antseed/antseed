@@ -7480,6 +7480,63 @@ test('an empty answer is retried on one more seller, and counts against the empt
   assert.equal(sellerHealthOf(proxy, pricier, clock.now()).successes, 1)
 })
 
+test('an empty answer a content filter stopped is retried on the next seller, whatever API the client speaks', async () => {
+  // The seller speaks Chat Completions: a Messages or Responses client gets its answer translated, where a
+  // filtered stop reads as a refusal or an incomplete reply. The emptiness is the seller's, judged on its reply.
+  const clients = [
+    { api: 'chat', path: '/v1/chat/completions', body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hello' }] }, text: (body: any) => body.choices[0].message.content },
+    { api: 'messages', path: '/v1/messages', body: { model: 'gpt-5', max_tokens: 64, messages: [{ role: 'user', content: 'Hello' }] }, text: (body: any) => body.content[0].text },
+    { api: 'responses', path: '/v1/responses', body: { model: 'gpt-5', input: 'Hello' }, text: (body: any) => body.output_text },
+  ]
+  for (const client of clients) {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      attempts.push(peer.peerId)
+      return jsonResponse(request.requestId, 200, peer.peerId === cheap.peerId
+        ? { id: 'chatcmpl-1', object: 'chat.completion', model: 'gpt-5', choices: [{ index: 0, message: { role: 'assistant', content: null }, finish_reason: 'content_filter' }] }
+        : { id: 'chatcmpl-2', object: 'chat.completion', model: 'gpt-5', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] })
+    }
+
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: client.path, body: client.body }))
+    assert.equal(res.statusCode, 200, `${client.api}: ${res.body}`)
+    assert.deepEqual(attempts, [cheap.peerId, pricier.peerId], `${client.api}: the filtered empty reply is retried`)
+    assert.equal(client.text(JSON.parse(res.body)), 'ok', client.api)
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 1, client.api)
+  }
+})
+
+test('a Messages seller\'s refusal with no text is an answer, whatever API the client speaks', async () => {
+  // A Chat client gets the refusal translated to a `content_filter` stop with no content, which alone reads as
+  // empty. The seller refused: its own reply decides, as it does for a Messages client.
+  const clients = [
+    { api: 'chat', path: '/v1/chat/completions', body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hello' }] }, stop: (body: any) => body.choices[0].finish_reason },
+    { api: 'messages', path: '/v1/messages', body: { model: 'gpt-5', max_tokens: 64, messages: [{ role: 'user', content: 'Hello' }] }, stop: (body: any) => body.stop_reason },
+  ]
+  for (const client of clients) {
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    for (const peer of [cheap, pricier]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['anthropic-messages'] } } }
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      attempts.push(peer.peerId)
+      return jsonResponse(request.requestId, 200, {
+        id: 'msg_1', type: 'message', role: 'assistant', model: 'gpt-5', content: [],
+        stop_reason: 'refusal', stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 },
+      })
+    }
+
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: client.path, body: client.body }))
+    assert.equal(res.statusCode, 200, `${client.api}: ${res.body}`)
+    assert.equal(client.stop(JSON.parse(res.body)), client.api === 'chat' ? 'content_filter' : 'refusal', client.api)
+    assert.deepEqual(attempts, [cheap.peerId], `${client.api}: the refusal is not retried`)
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0, client.api)
+  }
+})
+
 test('a refusal is an answer: not retried and not counted against the seller', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()

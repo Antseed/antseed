@@ -813,7 +813,7 @@ type BuyerDispatchContext = {
 
 type PeerDispatchResult =
   /**
-   * `emptyAnswer`: the answer sent to the client had no text and no tool call.
+   * `emptyAnswer`: the seller's answer had no text and no tool call (judged on its own reply, before translation).
    * `interrupted`: the answer never completed (a stream broke after its headers,
    * or the client went away), so it is no proof the seller served the request;
    * the value says whose side the break was on.
@@ -5858,10 +5858,12 @@ export class BuyerProxy {
     let adaptResponse: ((response: SerializedHttpResponse) => SerializedHttpResponse) | null = null
     let streamResponseAdapter: StreamingResponseAdapter | null = null
     // The end of a reply that was not streamed, on either path: whether to ask
-    // another seller, the seller's health, and the reply itself.
+    // another seller, the seller's health, and the reply itself. `sellerResponse`
+    // is the seller's own reply, before any translation for the client.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, modelNotFound, responseFault, isVideo }: {
+      { sellerResponse, telemetry, latencyMs, modelNotFound, responseFault, isVideo }: {
+        sellerResponse: SerializedHttpResponse
         telemetry: ResponseTelemetry
         latencyMs: number
         modelNotFound: boolean
@@ -5870,8 +5872,10 @@ export class BuyerProxy {
       },
     ): PeerDispatchResult => {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
+      // Whether the seller answered is judged on its own reply: a translation can make an empty one look
+      // answered (a content filter's stop reads as a Messages `refusal`), and it is the same seller for every client API.
       const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo
-        && isEmptyAnswer(response.headers['content-type'], response.body)
+        && isEmptyAnswer(sellerResponse.headers['content-type'], sellerResponse.body)
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
       const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer
@@ -6213,7 +6217,7 @@ export class BuyerProxy {
         }
 
         // Non-streamed response — check if retryable
-        return finishBufferedResponse(responseForClient, { telemetry, latencyMs, modelNotFound, responseFault, isVideo: false })
+        return finishBufferedResponse(responseForClient, { sellerResponse: response, telemetry, latencyMs, modelNotFound, responseFault, isVideo: false })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
         const upstreamResponse = await this._node.sendRequest(selectedPeer, requestForPeer, {
@@ -6300,7 +6304,7 @@ export class BuyerProxy {
           this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
         }
 
-        return finishBufferedResponse(response, { telemetry, latencyMs, modelNotFound, responseFault, isVideo: Boolean(videoRoute) })
+        return finishBufferedResponse(response, { sellerResponse: upstreamResponse, telemetry, latencyMs, modelNotFound, responseFault, isVideo: Boolean(videoRoute) })
       }
     } catch (err) {
       const latencyMs = Date.now() - startTime
