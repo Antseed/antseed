@@ -1,6 +1,8 @@
 import type {ReactNode} from 'react';
 import type {ActionLink} from '../../components';
 import type {Feature} from '../../parts/FeatureList';
+import StatsAnchor from '../../components/StatsAnchor';
+import {STATS_LINKS} from '../../lib/statsFallback';
 import styles from './Pay.module.css';
 import {PAINTINGS} from '../../lib/paintings';
 
@@ -48,7 +50,7 @@ export const PAY_PATHS: readonly PayPath[] = [
       {icon: 'server', text: point('ANTS holders stake ANTS behind providers they want to support and receive lANTS.')},
       {
         icon: 'message',
-        text: point(<>Providers offer free AI for staking. <a className={styles.link} href="https://antseedstats.com/staking/free" target="_blank" rel="noopener noreferrer">Explore Free AI on AntSeedStats&nbsp;↗</a></>),
+        text: point(<>Providers offer free AI for staking. <StatsAnchor className={styles.link} link={STATS_LINKS.freeOffers}>{(site) => <>Explore Free AI on {site ?? 'AntSeedStats'}&nbsp;↗</>}</StatsAnchor></>),
       },
       {icon: 'sliders-horizontal', text: point(<>ANTS holders lock lANTS to get a free weekly AI allowance. <span className={styles.soon}>(Coming soon)</span></>)},
     ],
