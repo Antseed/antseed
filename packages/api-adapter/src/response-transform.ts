@@ -11,7 +11,7 @@ import {
   type NamespacedToolNames,
 } from './canonical.js';
 import { createLeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
-import { encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, reasoningUsageFields, responsesAnswerFromSse, responsesEndTurn, responsesFailure, type ReportedUsage } from './utils.js';
+import { encodeJson, encodeText, extractErrorMessage, finishReasonWithCutToolCall, hasReasoningText, parseJsonObject, responsesAnswerFromSse, responsesEndTurn, responsesFailure } from './utils.js';
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -100,7 +100,7 @@ export function transformResponse(
     return {
       ...response,
       headers: streamHeaders(response.headers),
-      body: renderCanonicalResponseStream(options.to, body, canonical),
+      body: renderResponseStream(options.to, body),
     };
   }
 
@@ -220,38 +220,33 @@ function plainTextError(body: Uint8Array): Record<string, unknown> {
   return text.length > 0 ? { error: { message: text } } : {};
 }
 
-function renderCanonicalResponseStream(
-  targetProtocol: ServiceApiProtocol,
-  body: Record<string, unknown>,
-  canonical: CanonicalLlmResponse,
-): Uint8Array {
-  if (targetProtocol === 'anthropic-messages') {
-    return buildAnthropicMessagesStream(body, canonical.usage);
-  }
-  if (targetProtocol === 'openai-chat-completions') {
-    return buildOpenAIChatStream(canonical);
-  }
+/**
+ * The stream a streaming client gets from a seller's whole answer, built from the JSON answer `body` it would
+ * get instead, so both carry the same ids, items, finish reason and usage.
+ */
+function renderResponseStream(targetProtocol: ServiceApiProtocol, body: Record<string, unknown>): Uint8Array {
+  if (targetProtocol === 'anthropic-messages') return buildAnthropicMessagesStream(body);
+  if (targetProtocol === 'openai-chat-completions') return buildOpenAIChatStream(body);
   return buildOpenAIResponsesStream(body);
 }
 
-function buildAnthropicMessagesStream(
-  body: Record<string, unknown>,
-  usage: ReportedUsage,
-): Uint8Array {
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function buildAnthropicMessagesStream(body: Record<string, unknown>): Uint8Array {
   const content = Array.isArray(body.content) ? body.content as Record<string, unknown>[] : [];
+  const usage = asRecord(body.usage);
   const chunks: string[] = [];
   const pushEvent = (event: string, data: unknown): void => {
     chunks.push(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
 
+  // The input counts, cache split included, open the stream; the output and its breakdown come with the end.
+  const { output_tokens_details: _outputDetails, ...inputUsage } = usage;
   pushEvent('message_start', {
     type: 'message_start',
-    message: {
-      ...body,
-      content: [],
-      stop_reason: null,
-      usage: { input_tokens: usage.inputTokens, output_tokens: 0 },
-    },
+    message: { ...body, content: [], stop_reason: null, stop_sequence: null, usage: { ...inputUsage, output_tokens: 0 } },
   });
 
   for (const [index, block] of content.entries()) {
@@ -274,27 +269,28 @@ function buildAnthropicMessagesStream(
 
   pushEvent('message_delta', {
     type: 'message_delta',
-    delta: { stop_reason: body.stop_reason ?? null, stop_sequence: null },
-    // As the Messages API does: the reasoning breakdown comes with the final message_delta.
-    usage: { output_tokens: usage.outputTokens, ...reasoningUsageFields(usage, 'anthropic-messages') },
+    delta: { stop_reason: body.stop_reason ?? null, stop_sequence: body.stop_sequence ?? null },
+    // Cumulative, as the Messages API allows: the answer's own usage, so the stream ends where the JSON answer does.
+    usage,
   });
   pushEvent('message_stop', { type: 'message_stop' });
   return encodeText(chunks.join(''));
 }
 
-function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
+function buildOpenAIChatStream(body: Record<string, unknown>): Uint8Array {
+  const choice = asRecord(Array.isArray(body.choices) ? body.choices[0] : undefined);
+  const message = asRecord(choice.message);
   const chunks: string[] = [];
-  const created = Math.floor(Date.now() / 1000);
   const pushChunk = (
     delta: Record<string, unknown>,
-    finishReason?: string | null,
-    usage?: Record<string, unknown>,
+    finishReason?: unknown,
+    usage?: unknown,
   ): void => {
     const chunk: Record<string, unknown> = {
-      id: response.id,
+      id: body.id,
       object: 'chat.completion.chunk',
-      model: response.model,
-      created,
+      created: body.created,
+      model: body.model,
       choices: [{ index: 0, delta, finish_reason: finishReason ?? null }],
     };
     if (usage) chunk.usage = usage;
@@ -302,33 +298,14 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
   };
 
   pushChunk({ role: 'assistant', content: '' });
-
-  if (response.reasoning) pushChunk({ reasoning_content: response.reasoning });
-  let toolCallIndex = 0;
-  for (const item of response.output) {
-    if (item.type === 'text') {
-      if (item.text.length > 0) pushChunk({ content: item.text });
-      continue;
-    }
-    pushChunk({
-      tool_calls: [{
-        index: toolCallIndex++,
-        id: item.id,
-        type: 'function',
-        function: {
-          name: item.name,
-          arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments),
-        },
-      }],
-    });
+  if (typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0) {
+    pushChunk({ reasoning_content: message.reasoning_content });
   }
+  if (typeof message.content === 'string' && message.content.length > 0) pushChunk({ content: message.content });
+  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  for (const [index, call] of toolCalls.entries()) pushChunk({ tool_calls: [{ index, ...asRecord(call) }] });
 
-  pushChunk({}, response.stopReason ?? 'stop', {
-    prompt_tokens: response.usage.inputTokens,
-    completion_tokens: response.usage.outputTokens,
-    total_tokens: response.usage.inputTokens + response.usage.outputTokens,
-    ...reasoningUsageFields(response.usage, 'openai-chat-completions'),
-  });
+  pushChunk({}, choice.finish_reason, body.usage);
   chunks.push('data: [DONE]\n\n');
   return encodeText(chunks.join(''));
 }
