@@ -381,7 +381,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
 
 export function renderCanonicalRequestToOpenAIResponsesBody(
   request: CanonicalLlmRequest,
-  options: { includeMetadata?: boolean; includeUser?: boolean } = {},
+  options: { includeUser?: boolean } = {},
 ): Record<string, unknown> {
   const input: unknown[] = [];
 
@@ -432,7 +432,8 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   const tools = renderCanonicalToolsToOpenAIResponses(request.tools);
   const toolChoice = renderCanonicalToolChoiceToOpenAIResponses(request.toolChoice);
   assignToolsAndToolChoice(body, tools, toolChoice, request.parallelToolCalls);
-  const metadata = options.includeMetadata !== false ? openAIMetadata(request.metadata) : undefined;
+  // A Messages client's metadata never reaches here: its normalizer keeps only `user_id`, as `user`.
+  const metadata = openAIMetadata(request.metadata);
   if (metadata) body.metadata = metadata;
   if (options.includeUser !== false && request.user) body.user = request.user;
   if (request.promptCacheKey) body.prompt_cache_key = request.promptCacheKey;
@@ -1417,9 +1418,11 @@ function appendAnthropicContentBlocks(
 }
 
 /**
- * A Messages tool the client defines and runs: no `type`, or `custom`. Every other type (`web_search_*`,
- * `bash_*`, `text_editor_*`, `code_execution_*`, ...) is a tool Anthropic defines, and a server tool Anthropic
- * runs; an OpenAI seller can offer none of them as a function, so they are dropped.
+ * A Messages tool the client defines: no `type`, or `custom`. Every other type is a tool Anthropic defines:
+ * a server tool Anthropic runs (`web_search_*`, `web_fetch_*`, `code_execution_*`, ...) or a client tool with
+ * an Anthropic-defined schema that the client runs (`bash_*`, `text_editor_*`, `computer_*`, `memory_*`, ...).
+ * Neither kind carries an `input_schema`, so an OpenAI seller can offer none of them as a function without one
+ * being made up, and they are dropped.
  */
 function isAnthropicCustomTool(tool: Record<string, unknown>): boolean {
   return tool.type === undefined || tool.type === null || tool.type === 'custom';

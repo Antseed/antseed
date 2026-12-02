@@ -299,6 +299,22 @@ describe('request metadata', () => {
     expect(translated(CHAT, MESSAGES, { user: 'u'.repeat(513) })).not.toHaveProperty('metadata');
   });
 
+  it('keeps metadata at OpenAI\'s limits: a 64-character key and a 512-character value', () => {
+    const metadata = { [`k${'y'.repeat(63)}`]: 'v'.repeat(512) };
+    expect(translated(CHAT, RESPONSES, { metadata }).metadata).toEqual(metadata);
+    expect(translated(RESPONSES, CHAT, { metadata }).metadata).toEqual(metadata);
+  });
+
+  it('keeps a user_id of 512 characters, the most Messages takes', () => {
+    expect(translated(CHAT, MESSAGES, { user: 'u'.repeat(512) }).metadata).toEqual({ user_id: 'u'.repeat(512) });
+  });
+
+  it('sends a Responses seller none of a Messages client\'s metadata', () => {
+    const body = translated(MESSAGES, RESPONSES, { metadata: { user_id: 'user-123', extra: 'x' } });
+    expect(body).not.toHaveProperty('metadata');
+    expect(body).not.toHaveProperty('user');
+  });
+
   it('writes no null and no Messages-only field from a Messages client to a Chat Completions seller', () => {
     const nullUser = translated(MESSAGES, CHAT, { metadata: { user_id: null } });
     expect(nullUser).not.toHaveProperty('metadata');
@@ -307,5 +323,34 @@ describe('request metadata', () => {
     expect(body).not.toHaveProperty('metadata');
     expect(body.user).toBe('user-123');
     expect(body.prompt_cache_key).toBe('user-123');
+  });
+});
+
+describe('a request in the seller\'s own protocol', () => {
+  it('passes byte for byte, with every field this translation filters or adds', () => {
+    const schema = { type: 'object', properties: { n: { type: 'number', minimum: 0 } } };
+    const bodies: Array<[ServiceApiProtocol, Record<string, unknown>]> = [
+      [CHAT, {
+        model: 'example-model', messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: '{' }], store: true, stop: ['END'],
+        metadata: { count: 5, nested: { a: 'b' } }, response_format: { type: 'json_schema', json_schema: { name: 'x', schema, strict: true } },
+      }],
+      [RESPONSES, {
+        model: 'example-model', input: 'Hi', store: true, stop: ['END'], metadata: { long: 'x'.repeat(600) },
+        text: { format: { type: 'json_schema', name: 'x', schema } },
+      }],
+      [MESSAGES, {
+        model: 'example-model', max_tokens: 64, messages: [{ role: 'user', content: 'Hi' }], stop_sequences: ['END'],
+        metadata: { user_id: 'u', extra: 'x' }, tools: [{ type: 'web_search_20250305', name: 'web_search' }, { type: 'bash_20250124', name: 'bash' }],
+        output_config: { effort: 'high', format: { type: 'json_schema', schema } },
+      }],
+    ];
+    for (const [protocol, fields] of bodies) {
+      const body = new TextEncoder().encode(JSON.stringify(fields));
+      const request = { requestId: 'req-passthrough', method: 'POST', path: PATHS[protocol]!, headers: { 'content-type': 'application/json' }, body };
+      const result = transformRequest(request, { from: protocol, to: protocol });
+      expect(result, protocol).not.toBeNull();
+      expect(result!.request, protocol).toBe(request);
+      expect(result!.request.body, protocol).toBe(body);
+    }
   });
 });
