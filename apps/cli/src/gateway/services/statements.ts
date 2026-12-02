@@ -113,6 +113,8 @@ async function fetchSettlementsFrom(source: SettlementSource, explorerUrl: strin
   const merged = new Map<string, Settlement>()
   let indexed: SettlementRead['indexed'] = []
   let after: string | null = null
+  const url = `${explorerUrl.replace(/\/$/, '')}/graphql`
+  const range = { buyer: buyer.toLowerCase(), from: Math.floor(from / 1000), to: Math.ceil(to / 1000) }
   for (let page = 0; page < SETTLEMENT_PAGES; page += 1) {
     // The checkpoint is read with the first page, so nothing indexed after it is taken for complete.
     const query = `query ($buyer: String!, $from: Int!, $to: Int!, $after: String) {
@@ -123,9 +125,8 @@ async function fetchSettlementsFrom(source: SettlementSource, explorerUrl: strin
         pageInfo { hasNextPage endCursor }
       }
     }`
-    const variables = { buyer: buyer.toLowerCase(), from: Math.floor(from / 1000), to: Math.ceil(to / 1000), after }
-    const response = await fetchWithTimeout(fetchImpl, `${explorerUrl.replace(/\/$/, '')}/graphql`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query, variables }),
+    const response = await fetchWithTimeout(fetchImpl, url, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query, variables: { ...range, after } }),
     })
     if (!response.ok && response.status !== 400) throw new Error(`explorer: HTTP ${response.status}`)
     const body = await response.json().catch(() => ({})) as {

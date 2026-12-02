@@ -31,8 +31,16 @@ const SERVICE = statementServiceSql
 export const paidStatementSpendSql = (alias: string) => `${alias}.kind = 'spend' AND ${alias}.amount_usdc < 0`
 const PAID = paidStatementSpendSql
 
-/** The rollup's key, workspace first: statements read one workspace's month. */
-const KEY_COLUMNS = 'workspace_id, month_start, buyer_identity, seller_peer_id, service, routing_fee'
+/** The rollup's key columns and what each is of ledger row `alias`, workspace first: statements read one workspace's month. */
+const KEY_PARTS: ReadonlyArray<readonly [string, (alias: string) => string]> = [
+  ['workspace_id', (alias) => `COALESCE(${alias}.workspace_id, '')`],
+  ['month_start', (alias) => MONTH(`${alias}.created_at`)],
+  ['buyer_identity', (alias) => `${alias}.buyer_identity`],
+  ['seller_peer_id', (alias) => `COALESCE(${alias}.seller_peer_id, '')`],
+  ['service', (alias) => `COALESCE(${SERVICE(alias)}, '')`],
+  ['routing_fee', (alias) => `${alias}.routing_fee`],
+]
+const KEY_COLUMNS = KEY_PARTS.map(([column]) => column).join(', ')
 const TOTALS = ['requests', 'input_tokens', 'cached_input_tokens', 'output_tokens', 'spent_usdc'] as const
 
 /** Rows the triggers keep: above `ledger_from`, or at most the backfill's cursor (see `usage-rollup-sql.ts`). */
@@ -48,14 +56,7 @@ function sameLine(alias: string, rolled: string): string {
 }
 
 function keys(alias: string): string[] {
-  return [
-    `COALESCE(${alias}.workspace_id, '')`,
-    MONTH(`${alias}.created_at`),
-    `${alias}.buyer_identity`,
-    `COALESCE(${alias}.seller_peer_id, '')`,
-    `COALESCE(${SERVICE(alias)}, '')`,
-    `${alias}.routing_fee`,
-  ]
+  return KEY_PARTS.map(([, expression]) => expression(alias))
 }
 
 type Total = typeof TOTALS[number]

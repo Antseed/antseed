@@ -464,6 +464,28 @@ test('a deposit check that takes long holds neither the statement nor its settle
   }
 })
 
+test('a deposit backlog larger than one check goes on with the next view, without waiting out the rest between checks', async () => {
+  const router = setup()
+  const path = `/workspaces/${workspaceId}/statements/2026-02`
+  now = Date.UTC(2026, 1, 10)
+  explorerMonth = [Date.UTC(2026, 1, 1), Date.UTC(2026, 2, 1)]
+  const recorded = history
+  // One more than a check takes (none of them a deposit of this workspace).
+  history = Array.from({ length: 51 }, (_, index) => `0x${index.toString(16).padStart(64, 'd')}`)
+  const historyReads = () => buyer.requests.filter((req) => req.url.startsWith('/_antseed/deposits/history')).length
+  try {
+    const before = historyReads()
+    await call(router, 'GET', path, admin())
+    await call(router, 'GET', path, admin())
+    assert.equal(historyReads() - before, 2, 'the second view checks the rest')
+    await call(router, 'GET', path, admin())
+    assert.equal(historyReads() - before, 2, 'nothing left: the third view rests')
+  } finally {
+    history = recorded
+    explorerMonth = [OCT, NOV]
+  }
+})
+
 test('periods: malformed is a 400, a month not started yet a 404', async () => {
   const router = setup()
   await rejectsWith(call(router, 'GET', `/workspaces/${workspaceId}/statements/2026-13`, admin()), 400, 'invalid_period')

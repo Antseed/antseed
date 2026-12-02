@@ -54,6 +54,11 @@ const RESPONSE_DEADLINE_MS = 2_000
 const DEPOSITS_RECHECK_MS = 30_000
 const PEERS_TTL_MS = 5 * 60 * 1000
 
+/** `statement` as a view shows it: with this view's funding, marked as loading while the deposit check goes on. */
+function withLiveFunding(statement: PurchaseStatement, funding: PurchaseStatement['funding'], checkFinished: boolean): PurchaseStatement {
+  return { ...statement, funding, ...(checkFinished ? {} : { fundingPending: true }) }
+}
+
 function profileView(profile: BillingProfileRecord): BillingProfile {
   return {
     companyName: profile.companyName,
@@ -101,8 +106,10 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
       const checkedAt = depositsCheckedAt.get(ws.id)
       if (checkedAt !== undefined && deps.now() - checkedAt < DEPOSITS_RECHECK_MS) return Promise.resolve(true)
       running = seams.syncDeposits(ws)
-        .then(() => {}, (err: unknown) => { deps.log(`console: deposits not synced: ${errorMessage(err)}`) })
-        .finally(() => { syncing.delete(ws.id); depositsCheckedAt.set(ws.id, deps.now()) })
+        // Rest only once nothing was left to check: a backlog goes on with the next view's batch.
+        .then((done) => { if (done) depositsCheckedAt.set(ws.id, deps.now()) },
+          (err: unknown) => { deps.log(`console: deposits not synced: ${errorMessage(err)}`); depositsCheckedAt.set(ws.id, deps.now()) })
+        .finally(() => syncing.delete(ws.id))
       syncing.set(ws.id, running)
     }
     const joined = running
@@ -180,11 +187,8 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
     const checking = depositsChecked(ws)
     const kept = deps.store.getStatement(ws.id, period)
     if (kept) {
-      const fundingPending = !await checking
-      return {
-        ...JSON.parse(kept.content) as PurchaseStatement, funding: statementFunding(period, deps.store.listDeposits(ws.id), now),
-        ...(fundingPending ? { fundingPending } : {}),
-      }
+      const checked = await checking
+      return withLiveFunding(JSON.parse(kept.content) as PurchaseStatement, statementFunding(period, deps.store.listDeposits(ws.id), now), checked)
     }
 
     const chain = await seams.resolveChain()
@@ -239,11 +243,10 @@ export function registerStatementRoutes(router: ConsoleRouter, deps: ConsoleDeps
       now,
     })
     // Funding is read again on every view, so a deposit still being checked never holds the statement back.
-    const fundingPending = checked ? {} : { fundingPending: true }
-    if (!final) return { ...statement, ...(settlementsPending ? { settlementsPending } : {}), ...fundingPending }
+    if (!final) return withLiveFunding(settlementsPending ? { ...statement, settlementsPending } : statement, statement.funding, checked)
     // Another request may have issued it meanwhile; the one kept first wins.
     const saved = deps.store.saveStatement(ws.id, period, now, JSON.stringify(statement))
     if (saved.issuedAt === now) audit(deps, request, 'statement.issue', { kind: 'workspace', id: ws.id, label: ws.name }, { period, reference: statement.reference })
-    return { ...JSON.parse(saved.content) as PurchaseStatement, funding: statement.funding, ...fundingPending }
+    return withLiveFunding(JSON.parse(saved.content) as PurchaseStatement, statement.funding, checked)
   })
 }

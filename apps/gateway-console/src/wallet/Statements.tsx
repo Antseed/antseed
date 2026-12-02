@@ -424,17 +424,16 @@ export function StatementPage({ period }: { period: string }) {
                 <section>
                   <h2 className="gc-statement__label">Money in this month</h2>
                   {doc.fundingPending && <p className="gc-muted">Checking the workspace's latest deposits; any from this month appear here in a moment.</p>}
-                  {doc.funding.deposits.length === 0
-                    ? !doc.fundingPending && <p className="gc-muted">No deposits this month.</p>
-                    : (
-                      <ul className="gc-doc__sources">
-                        {doc.funding.deposits.map((deposit) => (
-                          <li key={deposit.txHash}>
-                            {utcDate(deposit.time)} · {usdc(deposit.amount)} USDC · <a className="gc-link" href={href(depositPath(deposit.txHash))} onClick={linkHandler(depositPath(deposit.txHash))}>{deposit.reference}</a><br />{txLink(deposit.txHash, shortId(deposit.txHash, 10, 8))}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
+                  {!doc.fundingPending && doc.funding.deposits.length === 0 && <p className="gc-muted">No deposits this month.</p>}
+                  {doc.funding.deposits.length > 0 && (
+                    <ul className="gc-doc__sources">
+                      {doc.funding.deposits.map((deposit) => (
+                        <li key={deposit.txHash}>
+                          {utcDate(deposit.time)} · {usdc(deposit.amount)} USDC · <a className="gc-link" href={href(depositPath(deposit.txHash))} onClick={linkHandler(depositPath(deposit.txHash))}>{deposit.reference}</a><br />{txLink(deposit.txHash, shortId(deposit.txHash, 10, 8))}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   <dl className="gc-statement__kv">
                     <dt>Deposited</dt><dd>{usdc(doc.funding.total)} USDC</dd>
                     <dt>Relay fees</dt><dd>{usdc(doc.funding.relayFees)} USDC</dd>
