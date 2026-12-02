@@ -3,8 +3,7 @@
 #
 #   SIGN_IDENTITY="Developer ID Application: … (TEAMID)"  sign with the hardened runtime (no debugger, no injection)
 #   PROVISIONING_PROFILE=path/to/profile.provisionprofile  embed it and the keychain entitlement that binds the
-#                                                         Secure Enclave keys to this app (needed to attest hardened),
-#                                                         plus App Attest (production), which the profile must grant
+#                                                         Secure Enclave keys to this app (needed to attest hardened)
 #   NOTARY_PROFILE=name                                    notarize (xcrun notarytool keychain profile) and staple
 #   NOTARY_KEY=AuthKey.p8 NOTARY_KEY_ID=… NOTARY_ISSUER=…  or notarize with an App Store Connect API key (CI)
 #   UPDATES=1                                              point Sparkle at the release appcast (release builds only)
@@ -130,7 +129,6 @@ if [ -n "${PROVISIONING_PROFILE:-}" ]; then
 <key>com.apple.application-identifier</key><string>$TEAM.$BUNDLE_ID</string>
 <key>com.apple.developer.team-identifier</key><string>$TEAM</string>
 <key>keychain-access-groups</key><array><string>$TEAM.$BUNDLE_ID</string></array>
-<key>com.apple.developer.devicecheck.appattest-environment</key><string>production</string>
 </dict></plist>
 PLIST
 else

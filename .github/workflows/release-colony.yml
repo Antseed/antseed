@@ -20,11 +20,9 @@ name: Release Antseed Colony
 # apps/mac-worker/scripts/build-app.sh). Every release signs its DMG with it and refreshes the
 # `colony-latest` release: appcast.xml (the app's update feed) and Antseed-Colony.dmg (a fixed
 # download link for the website).
-# Provisioning profile: MAC_COLONY_PROVISIONING_PROFILE (base64 of a Developer ID
-# provisioning profile for com.antseed.colony) when set; otherwise the workflow
-# creates or reuses one through the App Store Connect API (apps/mac-worker/scripts/asc-profile.mjs,
-# needs the API key's Admin or App Manager role), with App Attest enabled on the bundle ID.
-# The profile binds the app's Secure Enclave keys to the signed app and grants App Attest.
+# Optional: MAC_COLONY_PROVISIONING_PROFILE (base64 of a Developer ID
+# provisioning profile for com.antseed.colony), which binds the app's
+# Secure Enclave keys to the signed app.
 
 on:
   workflow_dispatch:
@@ -99,14 +97,9 @@ jobs:
             echo "SIGN_IDENTITY=$identity"
             echo "NOTARY_KEY=$secrets_dir/AuthKey.p8"
           } >> "$GITHUB_ENV"
-          # The signing certificate (public), for finding it in the account by serial and content.
-          security find-certificate -c "$identity" -p "$keychain" > "$secrets_dir/developer-id.pem"
-          echo "Developer ID certificate serial: $(openssl x509 -in "$secrets_dir/developer-id.pem" -noout -serial | cut -d= -f2)"
-          echo "SIGNING_CERT_PEM=$secrets_dir/developer-id.pem" >> "$GITHUB_ENV"
-          echo "PROVISIONING_PROFILE=$secrets_dir/colony.provisionprofile" >> "$GITHUB_ENV"
           if [ -n "$PROFILE_B64" ]; then
             printf '%s' "$PROFILE_B64" | base64 --decode > "$secrets_dir/colony.provisionprofile"
-            echo "PROFILE_FROM_SECRET=1" >> "$GITHUB_ENV"
+            echo "PROVISIONING_PROFILE=$secrets_dir/colony.provisionprofile" >> "$GITHUB_ENV"
           fi
 
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
@@ -117,20 +110,6 @@ jobs:
         with:
           node-version-file: '.nvmrc'
           cache: 'pnpm'
-
-      - name: Create the provisioning profile (App Store Connect API)
-        if: env.PROFILE_FROM_SECRET != '1'
-        env:
-          ASC_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          ASC_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          PROFILE_NAME: Antseed Colony Developer ID ${{ github.run_number }}
-        run: |
-          set -euo pipefail
-          ASC_KEY_PATH="$NOTARY_KEY" CERT_PEM="$SIGNING_CERT_PEM" PROFILE_OUT="$PROVISIONING_PROFILE" \
-            node apps/mac-worker/scripts/asc-profile.mjs
-          security cms -D -i "$PROVISIONING_PROFILE" > "$RUNNER_TEMP/profile.plist"
-          echo "Profile entitlements:"
-          /usr/libexec/PlistBuddy -c 'Print :Entitlements' "$RUNNER_TEMP/profile.plist"
 
       - name: Build the payments page the app bundles
         run: |

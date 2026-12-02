@@ -6,7 +6,6 @@ struct AntseedMacWorkerApp: App {
     @StateObject private var worker: WorkerController
 
     init() {
-        AppAttestCheck.runIfRequested()
         let config = WorkerConfig.fromCommandLine()
         do {
             let controller = try WorkerController(config: config)
