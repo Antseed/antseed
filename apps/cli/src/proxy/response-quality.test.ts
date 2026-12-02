@@ -112,3 +112,50 @@ test('what a client got from a stream: a whole answer, an empty one, no events, 
   assert.equal(streamAnswerState(SSE_TYPE, Buffer.alloc(4 * 1024 * 1024 + 1, 0x20)), 'answered')
   assert.equal(streamAnswerState(SSE_TYPE, sse(chat({ content: '' }, 'length'))), 'answered')
 })
+
+test('a background Responses job still queued or running has answered: retrying it would start a second paid job (AP9)', () => {
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', status: 'queued', background: true, output: [] })), false)
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', status: 'in_progress', output: [] })), false)
+})
+
+test('an answer of an item other than a message or reasoning, or of audio, has answered (AP11)', () => {
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', status: 'completed', output: [{ type: 'mcp_approval_request', id: 'x' }] })), false)
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', status: 'completed', output: [{ type: 'computer_call', id: 'x' }] })), false)
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ choices: [{ message: { content: null, audio: { id: 'audio_1', data: 'AAAA' } }, finish_reason: 'stop' }] })), false)
+  // Reasoning alone is still no answer.
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', status: 'completed', output: [{ type: 'reasoning', summary: [] }] })), true)
+})
+
+test('a refusal sent as a content part has answered (NE11)', () => {
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ choices: [{ message: { content: [{ type: 'refusal', refusal: 'No.' }] }, finish_reason: 'stop' }] })), false)
+})
+
+test('every check reads an event whose data spans several lines, and a stream sent without its content type (AP12)', () => {
+  const multiLine = Buffer.from('data: {"choices":[{"delta":\ndata: {"content":"hi"}}]}\n\ndata: [DONE]\n\n')
+  assert.equal(isEmptyAnswer(SSE_TYPE, multiLine), false)
+  const empty = sse({ choices: [{ delta: { role: 'assistant' } }] }, { choices: [{ delta: {}, finish_reason: 'stop' }] }, '[DONE]')
+  assert.equal(isEmptyAnswer(undefined, empty), true)
+  const failed = Buffer.from('data: {"choices":[{"delta":\ndata: {}}],\ndata: "error":{"message":"boom"}}\n\n')
+  assert.equal(hasStreamError(SSE_TYPE, failed), true)
+})
+
+test('a Chat stream that ends with finish_reason error has failed (NE7)', () => {
+  assert.equal(hasStreamError(SSE_TYPE, sse({ choices: [{ delta: { content: 'a' } }] }, { choices: [{ delta: {}, finish_reason: 'error' }] }, '[DONE]')), true)
+})
+
+test('the output limit that counts decides whether a request asks for no output (AP14)', async () => {
+  const { requestAsksForNoOutput } = await import('./response-quality.js')
+  // Chat reads max_completion_tokens over the deprecated max_tokens, as the translation does.
+  assert.equal(requestAsksForNoOutput({ max_completion_tokens: 10, max_tokens: 0 }), false)
+  assert.equal(requestAsksForNoOutput({ max_completion_tokens: 0, max_tokens: 10 }), true)
+  assert.equal(requestAsksForNoOutput({ max_output_tokens: 0 }), true)
+})
+
+test('a request that asks for no output is priced for none (AP14)', async () => {
+  const { requestShape } = await import('./buyer-proxy.js')
+  const shape = (body: unknown) => requestShape({ requestId: 'r', method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(body)) })
+  assert.equal(shape({ input: 'x', max_output_tokens: 0 }).outputTokens, 0)
+  assert.equal(shape({ input: 'x', prompt_cache_options: { prewarm: true } }).outputTokens, 0)
+  assert.equal(shape({ input: 'x', max_output_tokens: 100 }).outputTokens, 100)
+  assert.equal(shape({ messages: [], max_completion_tokens: 50, max_tokens: 0 }).outputTokens, 50)
+})

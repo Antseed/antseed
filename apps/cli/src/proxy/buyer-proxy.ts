@@ -173,7 +173,7 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { hasStreamError, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, requestAsksForNoOutput, streamAnswerState } from './response-quality.js'
+import { hasStreamError, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, requestAsksForNoOutput, requestOutputCap, streamAnswerState } from './response-quality.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
 import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
@@ -556,12 +556,11 @@ function conversationKeySource(
  */
 export function requestShape(request: SerializedHttpRequest): RouteRequestShape {
   const fields = extractRequestBodyFields(request.headers, request.body)
-  // The current Chat name first, as translation reads it.
-  const cap = [fields?.['max_completion_tokens'], fields?.['max_tokens'], fields?.['max_output_tokens']]
-    .find((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
+  // The limit that counts, as translation reads it; a request that asks for no output (a prewarm) is priced for none.
+  const cap = requestAsksForNoOutput(fields ?? null) ? 0 : requestOutputCap(fields ?? null)
   return {
     inputTokens: Math.round(request.body.length / 4),
-    outputTokens: Math.min(cap ?? 400, 2_000),
+    outputTokens: Math.min(cap !== null && cap >= 0 ? cap : 400, 2_000),
   }
 }
 const MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER = 3
@@ -6163,8 +6162,6 @@ export class BuyerProxy {
           ...(teeBinding ? { channelBinding: teeBinding } : {}),
         }).finally(() => keepAlive?.stop())
 
-        recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
-
         let responseForClient = adaptBuyerFaultErrorResponse(response, requestProtocol)
         const freeTierRefusal = adaptFreeTierRefusal(responseForClient)
         responseForClient = freeTierRefusal ?? adaptPeerResponse(responseForClient)
@@ -6207,6 +6204,8 @@ export class BuyerProxy {
         const fullBody = streamed && streamStartBody.length > 0
           ? Buffer.concat([streamStartBody, response.body])
           : response.body
+        // The router learns from the whole stream, its first frame's input and cache counts included.
+        recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, fullBody === response.body ? response : { ...response, body: fullBody }, selectedPeer, requestSignal)
         const usageTrace = responseForClient.statusCode < 400 ? traceFor(res) : undefined
         if (usageTrace) {
           const fullTelemetry = fullBody === response.body
@@ -6231,9 +6230,15 @@ export class BuyerProxy {
         if (modelNotFound) {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
+        // The seller's provider failed after the stream started, or the stream stopped before its protocol's end:
+        // the wire ended, but the answer never completed. Known before the router hears of the result.
+        const streamFailed = streamed && responseForClient.statusCode < 300
+          && (hasStreamError(response.headers['content-type'], fullBody)
+            || streamAnswerState(response.headers['content-type'], fullBody) === 'unfinished')
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
             success: !modelNotFound
+              && !streamFailed
               && isRouterSuccess(responseForClient.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
             latencyMs,
             tokens: telemetry.usage.totalTokens,
@@ -6249,10 +6254,6 @@ export class BuyerProxy {
         }
 
         if (streamed) {
-          // The seller's provider failed after the stream started: the wire
-          // ends normally, but the answer never completed.
-          const streamFailed = responseForClient.statusCode < 300
-            && hasStreamError(response.headers['content-type'], fullBody)
           const streamedEmpty = !streamFailed && responseForClient.statusCode < 300 && !asksForNoOutput
             && isEmptyAnswer(response.headers['content-type'], fullBody)
           // Already sent, so there is nothing to compare against: an empty

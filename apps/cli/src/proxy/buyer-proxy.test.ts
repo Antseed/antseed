@@ -8186,3 +8186,55 @@ test('a Messages client reached through a translated route gets a seller\'s 402 
   assert.equal(body.suggestedAmount, '5000000')
   assert.equal(body.peerId, seller.peerId)
 })
+
+test('a seller stream that stopped before its protocol\'s end, or failed in it, is no router success (AP13a, NE7)', async () => {
+  for (const body of [
+    // Content, then the stream stops: no finish reason, no [DONE].
+    'data: {"id":"c","choices":[{"index":0,"delta":{"role":"assistant","content":"Hal"}}]}\n\n',
+    // The seller's server ends the answer with finish_reason "error".
+    'data: {"id":"c","choices":[{"index":0,"delta":{"role":"assistant","content":"Hal"}}]}\n\ndata: {"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"error"}]}\n\ndata: [DONE]\n\n',
+  ]) {
+    const peer = makePeer('a', ['openai'])
+    const routerResults: Array<{ success: boolean }> = []
+    const proxy = makeBuyerProxyWithPeers([peer], [peer], {
+      allowsPeerForPolicy: () => true,
+      onResult: (_peer: PeerInfo, result: { success: boolean }) => { routerResults.push(result) },
+    })
+    ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: {
+      onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void
+      onResponseChunk: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void
+    }) => {
+      callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array(0) }, { streaming: true })
+      callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from(body), done: false })
+      callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(body) }
+    }
+    await invokeProxy(proxy, makeProxyRequest({
+      headers: { 'x-antseed-pin-peer': peer.peerId },
+      body: { model: 'gpt-x', messages: [{ role: 'user', content: 'hi' }], stream: true },
+    }))
+    assert.deepEqual(routerResults.map((result) => result.success), [false], body)
+  }
+})
+
+test('routing observations of a stream read the usage its first frame carried (AP19)', async () => {
+  const { proxy, client } = makeRankedRoutingFixture([200])
+  const observations: Array<{ inputTokens: number; cachedInputTokens: number }> = []
+  client.recordUsage = (observation: { inputTokens: number; cachedInputTokens: number }) => { observations.push(observation) }
+  const start = 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"model-a","content":[],"usage":{"input_tokens":20,"cache_read_input_tokens":80,"output_tokens":0}}}\n\n'
+  const rest = 'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}\n\nevent: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n'
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: {
+    onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void
+    onResponseChunk: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void
+  }) => {
+    callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(start) }, { streaming: true })
+    callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from(rest), done: true })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.from(rest) }
+  }
+  const response = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', headers: { 'x-session-id': randomUUID() },
+    body: { model: 'model-a', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'Hello' }] } }))
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(observations.length, 1)
+  assert.equal(observations[0]!.inputTokens, 100)
+  assert.equal(observations[0]!.cachedInputTokens, 80)
+})

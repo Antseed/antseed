@@ -35,9 +35,10 @@ class AnswerContent {
     this.recognised = true
     if (hasText(choice['text'])) this.answered = true
     for (const part of parts) {
-      if (hasText(part['content']) || hasText(part['refusal']) || asObject(part['function_call'])
+      // An audio answer (`message.audio`) is an answer too.
+      if (hasText(part['content']) || hasText(part['refusal']) || asObject(part['function_call']) || asObject(part['audio'])
         || (Array.isArray(part['tool_calls']) && part['tool_calls'].length > 0)) this.answered = true
-      if (Array.isArray(part['content']) && part['content'].some((block) => hasText(asObject(block)?.['text']))) this.answered = true
+      if (Array.isArray(part['content']) && part['content'].some((block) => hasText(asObject(block)?.['text']) || hasText(asObject(block)?.['refusal']))) this.answered = true
     }
     if (choice['finish_reason'] === 'length') this.truncated = true
   }
@@ -50,11 +51,14 @@ class AnswerContent {
     if ((type === 'text' || type === 'text_delta') && hasText(block['text'])) this.answered = true
   }
 
-  /** OpenAI Responses output item. */
+  /**
+   * OpenAI Responses output item. A message answers with text or a refusal; reasoning alone answers nothing; any
+   * other item (a tool call of any kind, an approval request, a computer action) is an answer.
+   */
   responsesItem(item: Json): void {
     this.recognised = true
     const type = item['type']
-    if (type === 'function_call' || type === 'custom_tool_call' || type === 'image_generation_call') this.answered = true
+    if (typeof type === 'string' && type !== 'message' && type !== 'reasoning') this.answered = true
     if (type === 'message' && Array.isArray(item['content'])
       && item['content'].some((part) => hasText(asObject(part)?.['text']) || hasText(asObject(part)?.['refusal']))) this.answered = true
   }
@@ -94,6 +98,13 @@ class AnswerContent {
     }
     // OpenAI Responses: a full response, or stream events.
     const response = event['object'] === 'response' ? event : asObject(event['response'])
+    // A background job still queued or running has answered for now: its output comes later, from the same
+    // job. Judged empty, it would be retried as a second paid job.
+    if (response && event['object'] === 'response' && (response['status'] === 'queued' || response['status'] === 'in_progress')) {
+      this.recognised = true
+      this.answered = true
+      return
+    }
     if (response && Array.isArray(response['output'])) {
       this.recognised = true
       for (const item of response['output']) {
@@ -154,8 +165,18 @@ function completeSseEventData(text: string): string[] {
  * too long to read, or in a format this does not recognise, counts as
  * `answered`.
  */
+/**
+ * Whether a body is an event stream: its content type says so, or it names none and its first line is an SSE
+ * field or comment.
+ */
+function isEventStream(contentType: string | undefined, body: Uint8Array): boolean {
+  if (contentType && contentType.trim().length > 0) return contentType.toLowerCase().includes('text/event-stream')
+  const start = Buffer.from(body.subarray(0, 64)).toString('utf8').replace(/^\uFEFF/, '').trimStart()
+  return /^(?::|data:|event:|id:|retry:)/.test(start)
+}
+
 export function streamAnswerState(contentType: string | undefined, body: Uint8Array): 'answered' | 'empty' | 'no_events' | 'unfinished' {
-  if (body.length > MAX_INSPECTED_ANSWER_BYTES || !(contentType ?? '').toLowerCase().includes('text/event-stream')) return 'answered'
+  if (body.length > MAX_INSPECTED_ANSWER_BYTES || !isEventStream(contentType, body)) return 'answered'
   const content = new AnswerContent()
   let events = 0
   let anthropicStream = false
@@ -192,11 +213,10 @@ export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array)
   if (body.length > MAX_INSPECTED_ANSWER_BYTES) return false
   const content = new AnswerContent()
   const text = Buffer.from(body).toString('utf8')
-  if ((contentType ?? '').toLowerCase().includes('text/event-stream')) {
-    for (const line of text.split('\n')) {
-      const trimmed = line.trim()
-      if (!trimmed.startsWith('data:')) continue
-      const payload = trimmed.slice(5).trim()
+  if (isEventStream(contentType, body)) {
+    // The events as streamAnswerState reads them: each whole event's data lines joined.
+    for (const data of completeSseEventData(text)) {
+      const payload = data.trim()
       if (!payload || payload === '[DONE]') continue
       try {
         const event = asObject(JSON.parse(payload))
@@ -225,7 +245,18 @@ export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array)
 export function requestAsksForNoOutput(fields: Record<string, unknown> | null): boolean {
   if (!fields) return false
   if (asObject(fields['prompt_cache_options'])?.['prewarm'] === true || fields['generate'] === false) return true
-  return ['max_tokens', 'max_completion_tokens', 'max_output_tokens'].some((name) => fields[name] === 0)
+  return requestOutputCap(fields) === 0
+}
+
+/**
+ * The output limit a request sets, as the APIs and the translation read it: Chat's `max_completion_tokens` over
+ * its deprecated `max_tokens`, then Responses' `max_output_tokens`. Null when it sets none.
+ */
+export function requestOutputCap(fields: Record<string, unknown> | null): number | null {
+  if (!fields) return null
+  const cap = [fields['max_completion_tokens'], fields['max_tokens'], fields['max_output_tokens']]
+    .find((value): value is number => typeof value === 'number' && Number.isFinite(value))
+  return cap ?? null
 }
 
 const STREAM_ERROR_TAIL_BYTES = 256 * 1024
@@ -238,22 +269,24 @@ const STREAM_ERROR_TAIL_BYTES = 256 * 1024
  * completed answer.
  */
 export function hasStreamError(contentType: string | undefined, body: Uint8Array): boolean {
-  if (!(contentType ?? '').toLowerCase().includes('text/event-stream')) return false
+  if (!isEventStream(contentType, body)) return false
   // A stream stops at its error, so the error is at the end: a long stream
-  // needs only its tail read (from the first whole line in it).
-  let lines = Buffer.from(body.subarray(Math.max(0, body.length - STREAM_ERROR_TAIL_BYTES))).toString('utf8').split('\n')
-  if (body.length > STREAM_ERROR_TAIL_BYTES) lines = lines.slice(1)
-  for (const line of lines) {
-    const trimmed = line.trim()
-    if (trimmed === 'event: error' || trimmed === 'event:error') return true
-    if (!trimmed.startsWith('data:')) continue
-    const payload = trimmed.slice(5).trim()
+  // needs only its tail read (from the first whole event in it).
+  let text = Buffer.from(body.subarray(Math.max(0, body.length - STREAM_ERROR_TAIL_BYTES))).toString('utf8')
+  if (body.length > STREAM_ERROR_TAIL_BYTES) text = text.slice(Math.max(0, text.replace(/\r\n?/g, '\n').indexOf('\n\n') + 2))
+  // An `event: error` frame, whatever its data (a relay sends plain text): read before the data is.
+  if (/(?:^|\n)event: ?error[ \t]*(?:\r?\n|$)/.test(text)) return true
+  // The last event may not have ended with a blank line: an error is still an error.
+  for (const data of completeSseEventData(`${text}\n\n`)) {
+    const payload = data.trim()
     if (!payload.startsWith('{')) continue
     try {
       const event = asObject(JSON.parse(payload))
       if (!event) continue
       if (event['type'] === 'error' || event['type'] === 'response.failed') return true
       if (asObject(event['error'])) return true
+      // Some OpenAI-compatible servers end an answer whose generation failed with finish_reason "error".
+      if (Array.isArray(event['choices']) && event['choices'].some((choice) => asObject(choice)?.['finish_reason'] === 'error')) return true
     } catch {
       // A partial or non-JSON event: judge on the rest.
     }
