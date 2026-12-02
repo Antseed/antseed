@@ -398,8 +398,9 @@ export function buildNetworkModels(
 
   // The list prices tokens, so only text models compare with it. The type is
   // final here: a merged model is text once any of its offers is.
-  for (const [key, entry] of byModelKey) {
-    const price = entry.type === 'text' ? options.referencePrices?.get(key) : undefined
+  // The retail map is indexed by canonical key, not the list's service key.
+  for (const entry of byModelKey.values()) {
+    const price = entry.type === 'text' ? options.referencePrices?.get(canonicalModelKey(entry.id)) : undefined
     if (price) entry.reference_price = referencePriceFields(price)
   }
 

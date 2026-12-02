@@ -14,7 +14,7 @@
  */
 
 import { canonicalModelKey } from '@antseed/node/model-identity'
-import { parsePeerPinnedService, peerIdKey as normalizePeerId } from './peer-pin.js'
+import { parsePeerPinnedService, peerIdKey } from './peer-pin.js'
 
 export const ROUTING_POLICY_HEADER = 'x-antseed-routing-policy'
 /** Shared secret proving the routing policy came from the local gateway. */
@@ -151,11 +151,11 @@ export function findModelRoute(policy: RoutingPolicy | null | undefined, model: 
   return null
 }
 
-export { normalizePeerId }
+export { peerIdKey as normalizePeerId }
 
 function normalizeList(values: string[] | undefined): string[] | undefined {
   if (values === undefined) return undefined
-  return [...new Set(values.map(normalizePeerId).filter((value) => value.length > 0))]
+  return [...new Set(values.map(peerIdKey).filter((value) => value.length > 0))]
 }
 
 function intersect(a: string[] | undefined, b: string[] | undefined): string[] | undefined {
@@ -436,11 +436,11 @@ export function narrowedFields(sent: RoutingPolicy, effective: RoutingPolicy): s
 
 /** Whether the policy lets this seller serve at all (allow and block lists only). */
 export function policyAllowsPeer(policy: RoutingPolicy, peerId: string): boolean {
-  const id = normalizePeerId(peerId)
-  if (policy.blockedPeerIds?.some((blocked) => normalizePeerId(blocked) === id)) return false
-  if (policy.allowedPeerIds && !policy.allowedPeerIds.some((allowed) => normalizePeerId(allowed) === id)) return false
+  const id = peerIdKey(peerId)
+  if (policy.blockedPeerIds?.some((blocked) => peerIdKey(blocked) === id)) return false
+  if (policy.allowedPeerIds && !policy.allowedPeerIds.some((allowed) => peerIdKey(allowed) === id)) return false
   // Unexpanded list references cannot be checked here; only listed ids count.
-  if (policy.allowedPeerGroups?.some((group) => !group.peerIds?.some((allowed) => normalizePeerId(allowed) === id))) return false
+  if (policy.allowedPeerGroups?.some((group) => !group.peerIds?.some((allowed) => peerIdKey(allowed) === id))) return false
   return true
 }
 

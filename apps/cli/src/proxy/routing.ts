@@ -160,13 +160,13 @@ function getPeerProviderProtocols(
  * same (`runware:10@11`, `runware:101@1`).
  */
 function matchRequestedService(requestedService: string): (advertisedService: string) => boolean {
-  const key = serviceModelKey(requestedService)
-  const exact = CODING_ONLY_SUFFIX_RE.test(requestedService) ? requestedService.trim().toLowerCase() : null
-  return (advertisedService) => {
-    if (serviceModelKey(advertisedService) !== key) return false
-    if (exact !== null) return advertisedService.trim().toLowerCase() === exact
-    return !CODING_ONLY_SUFFIX_RE.test(advertisedService)
+  // A coding-only service matches only by name; equal names share a service key anyway.
+  if (CODING_ONLY_SUFFIX_RE.test(requestedService)) {
+    const exact = requestedService.trim().toLowerCase()
+    return (advertisedService) => advertisedService.trim().toLowerCase() === exact
   }
+  const key = serviceModelKey(requestedService)
+  return (advertisedService) => serviceModelKey(advertisedService) === key && !CODING_ONLY_SUFFIX_RE.test(advertisedService)
 }
 
 export function findAdvertisedServiceOffer(

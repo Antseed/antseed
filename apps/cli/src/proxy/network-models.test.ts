@@ -1050,3 +1050,15 @@ test('fal endpoints that share a trailing segment stay separate models and route
   assert.deepEqual(models.map(model => model.id).sort(), Object.keys(ids).sort())
   assert.equal(findAdvertisedServiceOffer(peer, 'fal', 'bytedance/seedance-2.5/text-to-video')?.serviceId, 'bytedance/seedance-2.5/text-to-video')
 })
+
+test('a text service with @ in its id keeps the reference price the retail list names it with (#1911)', () => {
+  const seller = makePeer({
+    peerId: 'c'.repeat(40),
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 } } },
+    providerServiceApiProtocols: { openai: { services: { 'example:model@v1': ['openai-chat-completions'] } } },
+  })
+  const referencePrices = parseRetailPrices({ data: [{ id: 'example:model@v1', pricing: { prompt: '0.000004', completion: '0.000008' } }] })
+  const [model] = buildNetworkModels([seller], NOW_MS, { referencePrices })
+  assert.equal(model?.id, 'example:model@v1')
+  assert.deepEqual(model?.reference_price, { input_usd_per_million: 4, output_usd_per_million: 8 })
+})

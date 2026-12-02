@@ -101,7 +101,7 @@ import {
   takeRoutingOptions,
   type RequestRoutingOptions,
 } from './request-utils.js'
-import { normalizePeerId, parsePeerPinnedService } from '../routing-policy/peer-pin.js'
+import { normalizePeerId, parsePeerPinnedService, peerIdKey } from '../routing-policy/peer-pin.js'
 import { BuyerIdentityLoader } from '../buyer-identities/loader.js'
 import { createReferencePriceSource, type ReferencePriceSource } from './reference-prices.js'
 import {
@@ -189,7 +189,6 @@ import {
   findModelRoute,
   meaningfulPolicy,
   narrowPolicy,
-  normalizePeerId as normalizePolicyPeerId,
   policyAllowsModel,
   policyModelKey,
   serviceModelKey,
@@ -2163,7 +2162,7 @@ export class BuyerProxy {
         unhealthy: (candidate) => healthOf(candidate).unhealthy,
       })
       for (const candidate of candidates) {
-        const reason = ordering.excluded.get(normalizePolicyPeerId(candidate.peerId))
+        const reason = ordering.excluded.get(peerIdKey(candidate.peerId))
         if (reason) verdicts.get(candidate.peerId)?.reasons.push(reason)
       }
       candidates = ordering.ordered
@@ -2199,7 +2198,7 @@ export class BuyerProxy {
       if (!verdict) return
       verdict.eligible = true
       verdict.rank = index + 1
-      const position = chainPosition?.get(normalizePolicyPeerId(candidate.peerId))
+      const position = chainPosition?.get(peerIdKey(candidate.peerId))
       if (position !== undefined) verdict.reasons.push(`route chain #${position + 1}`)
       const health = healthOf(candidate)
       if (isCooling(candidate)) verdict.reasons.push('cooling down (tried last)')
