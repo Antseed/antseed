@@ -125,7 +125,8 @@ describe('a Responses input item with a role and no type', () => {
   });
 
   it('is dropped when it carries nothing a seller can take', () => {
-    for (const empty of [{ role: 'user' }, { role: 'user', content: [{ type: 'input_image', file_id: 'file-1' }] }]) {
+    // An image by file id is no longer dropped here: such a request is not translated (see native-only-requests).
+    for (const empty of [{ role: 'user' }, { role: 'user', content: [{ type: 'input_image' }] }]) {
       const body = translate(RESPONSES, CHAT, { input: [{ role: 'user', content: 'hi' }, empty] });
 
       expect(body.messages).toEqual([{ role: 'user', content: 'hi' }]);
@@ -507,14 +508,6 @@ describe('documents', () => {
     }]);
   });
 
-  it('drop a file sent by id, which only its own provider can resolve', () => {
-    expect(translate(RESPONSES, MESSAGES, {
-      input: [{ type: 'message', role: 'user', content: [{ type: 'input_file', file_id: 'file-abc' }, { type: 'input_text', text: 'Read it.' }] }],
-    }).messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'Read it.' }] }]);
-    expect(translate(CHAT, RESPONSES, {
-      messages: [{ role: 'user', content: [{ type: 'file', file: { file_id: 'file-abc' } }, { type: 'text', text: 'Read it.' }] }],
-    }).input).toEqual([{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Read it.' }] }]);
-  });
 
   it('keep a PDF in a Messages tool_result for a Responses seller', () => {
     const body = translate(MESSAGES, RESPONSES, {
@@ -571,13 +564,6 @@ describe('documents', () => {
     expect(body.messages).toEqual([{ role: 'user', content: 'Read the next file.' }]);
   });
 
-  it('drop a Messages document sent by file id', () => {
-    const document = { type: 'document', source: { type: 'file', file_id: 'file_abc' } };
-
-    expect(translate(MESSAGES, RESPONSES, { messages: [{ role: 'user', content: [document, { type: 'text', text: 'Read it.' }] }] }).input).toEqual([
-      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Read it.' }] },
-    ]);
-  });
 });
 
 describe('a request to a seller of its own protocol', () => {

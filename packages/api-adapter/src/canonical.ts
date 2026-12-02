@@ -21,6 +21,7 @@ import {
   type ReportedUsage,
 } from './utils.js';
 import { isAnthropicSupportedJsonSchema } from './anthropic-json-schema.js';
+import { isPdfFileUrl } from './data-url.js';
 import { requestsResponsesCachePrewarm } from './untranslatable.js';
 
 export interface CanonicalFunctionTool {
@@ -1480,9 +1481,12 @@ function canonicalContentFromOpenAIResponses(value: unknown): CanonicalContentPa
     if (typeof block.text === 'string') return [{ type: 'text', text: block.text }];
     if (block.type === 'input_image' && typeof block.image_url === 'string') return [canonicalImageFromUrl(block.image_url, block.detail)];
     if (block.type === 'input_file') {
-      // Only an inline PDF: a file by id or URL, or of another type, has no counterpart in every target.
-      const data = typeof block.file_data === 'string' ? pdfDataFromDataUrl(block.file_data) : undefined;
-      return data !== undefined ? [canonicalPdf({ data }, block.filename)] : [];
+      // Only a PDF, inline or by URL: a file of another type has no counterpart in every target, and one by id
+      // is not translated at all (see untranslatable.ts).
+      const data = typeof block.file_data === 'string' ? pdfDataFromFileData(block.file_data) : undefined;
+      if (data !== undefined) return [canonicalPdf({ data }, block.filename)];
+      if (typeof block.file_url === 'string' && isPdfFileUrl(block.file_url, block.filename)) return [canonicalPdf({ url: block.file_url }, block.filename)];
+      return [];
     }
     return [];
   });
@@ -1502,6 +1506,19 @@ function pdfDataFromDataUrl(url: string): string | undefined {
   const match = /^data:application\/pdf(?:;[^;,]*)*;base64,/i.exec(url.slice(0, 256));
   const data = match ? url.slice(match[0].length) : '';
   return data.length > 0 ? data : undefined;
+}
+
+/** The first bytes of every PDF (`%PDF-`), as base64 begins them. */
+const PDF_BASE64_SIGNATURE = 'JVBERi0';
+
+/**
+ * The base64 data of a Responses `file_data` that holds a PDF: a `data:application/pdf;base64,` URL, or plain
+ * base64 whose bytes begin as every PDF does. Undefined for anything else.
+ */
+function pdfDataFromFileData(fileData: string): string | undefined {
+  const fromUrl = pdfDataFromDataUrl(fileData);
+  if (fromUrl !== undefined) return fromUrl;
+  return fileData.startsWith(PDF_BASE64_SIGNATURE) ? fileData : undefined;
 }
 
 function pdfDataUrl(data: string): string {

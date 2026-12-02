@@ -81,6 +81,10 @@ export function untranslatableRequest(
 
   const fields = body !== undefined ? body : request.body ? parseJsonObject(request.body) : null;
   if (!fields) return null;
+  const conversationField = from === 'openai-responses' ? 'input' : 'messages';
+  if (refersToStoredFile(fields[conversationField])) {
+    return refuse(conversationField, 'The request refers to a file its provider stores (file_id).');
+  }
   if (from === 'openai-responses') {
     const streamed = options.streamRequested ?? (fields.stream === true || acceptsEventStream(request.headers));
     return untranslatableResponsesRequest(fields, to, streamed, refuse);
@@ -140,6 +144,9 @@ function untranslatableResponsesRequest(
   if (Array.isArray(body.input) && body.input.some(isItemReference)) {
     return refuse('input', 'The request input refers to an item its provider stores (item_reference).');
   }
+  if (body.background === true) {
+    return refuse('background', 'The request asks its provider to run it in the background and keep the response for later.');
+  }
   if (body.generate === false) {
     return refuse('generate', 'generate: false prepares request state without generating.');
   }
@@ -175,6 +182,18 @@ function isItemReference(item: unknown): boolean {
   return (record.type === undefined || record.type === null)
     && record.role === undefined
     && typeof record.id === 'string';
+}
+
+/**
+ * Whether a conversation names a file by the id its provider stored it under (`file_id`): a Responses input part,
+ * a Chat `file` part or a Messages `file` source, in a turn or a tool result. No other provider can open it.
+ */
+function refersToStoredFile(value: unknown, depth = 0): boolean {
+  if (!value || typeof value !== 'object' || depth > 16) return false;
+  if (Array.isArray(value)) return value.some((entry) => refersToStoredFile(entry, depth + 1));
+  const record = value as Record<string, unknown>;
+  if (typeof record.file_id === 'string' && record.file_id.length > 0) return true;
+  return Object.values(record).some((entry) => refersToStoredFile(entry, depth + 1));
 }
 
 /** A Messages `thread` that continues a stored one. A `create` carries the whole conversation. */

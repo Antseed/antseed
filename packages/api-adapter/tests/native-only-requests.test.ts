@@ -86,6 +86,34 @@ describe('a request that points at state its provider holds is not translated', 
     }
   }
 
+  const storedFiles: Array<[ServiceApiProtocol, string, string, Record<string, unknown>]> = [
+    ['openai-responses', '/v1/responses', 'input', { ...RESPONSES, input: [{ role: 'user', content: [{ type: 'input_file', file_id: 'file-abc' }, { type: 'input_text', text: 'Read it.' }] }] }],
+    ['openai-responses', '/v1/responses', 'input', { ...RESPONSES, input: [{ role: 'user', content: [{ type: 'input_image', file_id: 'file-abc' }] }] }],
+    ['openai-responses', '/v1/responses', 'input', { ...RESPONSES, input: [{ type: 'function_call_output', call_id: 'call_1', output: [{ type: 'input_file', file_id: 'file-abc' }] }] }],
+    ['openai-chat-completions', '/v1/chat/completions', 'messages', { ...CHAT, messages: [{ role: 'user', content: [{ type: 'file', file: { file_id: 'file-abc' } }, { type: 'text', text: 'Read it.' }] }] }],
+    ['anthropic-messages', '/v1/messages', 'messages', { ...MESSAGES, messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'file', file_id: 'file_abc' } }, { type: 'text', text: 'Read it.' }] }] }],
+  ];
+  for (const [from, path, param, body] of storedFiles) {
+    for (const to of OTHERS[from]!) {
+      it(`refuses a ${from} request that names a stored file to ${to}`, () => {
+        expect(translate(from, to, request(path, body))).toBeNull();
+        expect(untranslatableRequest(from, to, request(path, body))).toMatchObject({ param, message: expect.stringMatching(/file_id/) });
+      });
+    }
+  }
+
+  for (const to of OTHERS['openai-responses']!) {
+    it(`refuses a Responses background run to ${to}`, () => {
+      const body = { ...RESPONSES, background: true };
+      expect(translate('openai-responses', to, request('/v1/responses', body))).toBeNull();
+      expect(untranslatableRequest('openai-responses', to, request('/v1/responses', body))).toMatchObject({ param: 'background' });
+    });
+  }
+
+  it('still translates a Responses request that runs in the foreground', () => {
+    expect(translate('openai-responses', 'openai-chat-completions', request('/v1/responses', { ...RESPONSES, background: false }))).not.toBeNull();
+  });
+
   it('still translates a Responses request whose state fields are null', () => {
     const body = { ...RESPONSES, previous_response_id: null, conversation: null, prompt: null };
     expect(translate('openai-responses', 'openai-chat-completions', request('/v1/responses', body))).not.toBeNull();
