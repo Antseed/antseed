@@ -1309,7 +1309,7 @@ export function normalizeOpenAIResponsesResponseBody(
 }
 
 /** A Responses reasoning item's text: its `reasoning_text` content, else its summary. */
-function reasoningTextOfItem(item: Record<string, unknown>): string {
+export function reasoningTextOfItem(item: Record<string, unknown>): string {
   const texts = (value: unknown, type: string): string => (Array.isArray(value) ? value : [])
     .filter((part): part is Record<string, unknown> => isPlainObject(part) && part.type === type && typeof part.text === 'string')
     .map((part) => part.text as string)

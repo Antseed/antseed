@@ -1,4 +1,4 @@
-import { anthropicUsage, namespacedToolFor, openAIChatUsage, openAIResponsesUsage, responsesEchoFields, type NamespacedToolNames } from './canonical.js';
+import { anthropicUsage, namespacedToolFor, openAIChatUsage, openAIResponsesUsage, reasoningTextOfItem, responsesEchoFields, type NamespacedToolNames } from './canonical.js';
 import { createJsonObjectPrefixReader } from './json-prefix.js';
 import { createLeadingThinkMarkupFilter, type LeadingThinkMarkupFilter, type ThinkMarkupPiece } from './think-markup.js';
 import type { SerializedHttpResponseChunk, ServiceApiProtocol } from './types.js';
@@ -552,6 +552,34 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   // The calls whose id the seller gave (a call_id), by canonical index, with that id as the seller wrote it.
   const namedCalls = new Map<number, string>();
 
+  // The reasoning sent of each reasoning item (by output_index, else item id), and whether it came from the item's
+  // reasoning text or its summary. As a buffered answer reads an item (reasoningTextOfItem), its text is its
+  // reasoning when it has any, else its summary: once one of them is sent for an item, the other is not, so
+  // nothing is sent twice. Items after the first start on a new line, as a buffered answer joins them.
+  const reasoningSent = new Map<string, { source: 'text' | 'summary'; text: string }>();
+  const reasoningKey = (outputIndex: unknown, itemId: unknown): string => (typeof outputIndex === 'number'
+    ? `index:${outputIndex}`
+    : `id:${typeof itemId === 'string' ? itemId : ''}`);
+  const emitReasoning = (emitted: CanonicalStreamEvent[], key: string, source: 'text' | 'summary', delta: string): void => {
+    if (delta.length === 0) return;
+    const sent = reasoningSent.get(key);
+    if (sent && sent.source !== source) return;
+    const newLine = !sent && reasoningSent.size > 0;
+    reasoningSent.set(key, { source, text: (sent?.text ?? '') + delta });
+    emitted.push({ type: 'reasoning_delta', delta: newLine ? `\n${delta}` : delta });
+  };
+  /** A reasoning item's whole text, from the event that closes it: what its deltas did not send yet. */
+  const reconcileReasoning = (emitted: CanonicalStreamEvent[], key: string, item: Record<string, unknown>): void => {
+    const whole = reasoningTextOfItem(item);
+    if (!hasReasoningText(whole)) return;
+    const content = Array.isArray(item.content) && item.content.some((part) => objectValue(part).type === 'reasoning_text' && typeof objectValue(part).text === 'string' && (objectValue(part).text as string).length > 0);
+    const source = content ? 'text' : 'summary';
+    const sent = reasoningSent.get(key);
+    if (sent && sent.source !== source) return;
+    const rest = restOf(whole, sent?.text ?? '');
+    if (rest.length > 0) emitReasoning(emitted, key, source, rest);
+  };
+
   /** One past the highest canonical index in use: a call started without an output index of its own takes it too. */
   const nextToolIndex = (): number => Math.max(-1, ...toolCalls.keys(), ...toolOutputIndexes.values()) + 1;
 
@@ -742,6 +770,14 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           continue;
         }
 
+        if (type === 'response.reasoning_text.delta' || type === 'response.reasoning_summary_text.delta') {
+          emitStart(emitted);
+          if (typeof data.delta === 'string') {
+            emitReasoning(emitted, reasoningKey(data.output_index, data.item_id), type === 'response.reasoning_text.delta' ? 'text' : 'summary', data.delta);
+          }
+          continue;
+        }
+
         if (type === 'response.output_text.delta') {
           emitStart(emitted);
           currentMessage = messageFor(data.item_id, data.output_index);
@@ -777,6 +813,10 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
 
         if (type === 'response.output_item.done') {
           const item = objectValue(data.item);
+          if (item.type === 'reasoning') {
+            emitStart(emitted);
+            reconcileReasoning(emitted, reasoningKey(data.output_index, item.id), item);
+          }
           if (item.type === 'message') {
             emitStart(emitted);
             reconcileMessage(emitted, messageFor(item.id, data.output_index), item);
