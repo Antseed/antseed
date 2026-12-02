@@ -919,8 +919,16 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
     input: [],
   };
 
-  const instructionMessages: InstructionMessage[] = [];
   const messages = Array.isArray(body.messages) ? body.messages : [];
+  // Read first: a custom tool's call in the history goes to the seller under the function name its tool has here.
+  // A plain function the history called keeps its name, so no custom tool takes it.
+  const historyNames = chatFunctionCallNames(messages);
+  if (Array.isArray(body.tools)) request.tools = normalizeChatTools(body.tools, historyNames);
+  // The legacy `functions` are plain functions, offered when the request has no `tools`.
+  else if (Array.isArray(body.functions)) request.tools = normalizeChatTools(body.functions.map((fn) => ({ type: 'function', function: fn })), historyNames);
+  const flatName = flatToolNamer(request.tools, historyNames);
+
+  const instructionMessages: InstructionMessage[] = [];
   // The legacy `function_call` turns carry no id: each gets one here, and a `function` message answers the
   // latest call of its name that has no answer yet.
   const legacyCalls: Array<{ id: string; name: string; answered: boolean }> = [];
@@ -969,12 +977,25 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
       for (const [index, rawToolCall] of (msg.tool_calls as unknown[]).entries()) {
         if (!rawToolCall || typeof rawToolCall !== 'object') continue;
         const toolCall = rawToolCall as Record<string, unknown>;
+        const id = typeof toolCall.id === 'string' && toolCall.id.length > 0 ? toolCall.id : `call_${index + 1}`;
+        // A call to a custom tool goes to the seller as a call to the function its tool is there: its plain-text
+        // input becomes that function's one argument.
+        if (toolCall.type === 'custom' && isPlainObject(toolCall.custom)) {
+          const { name, input } = toolCall.custom;
+          request.input.push({
+            type: 'function_call',
+            id,
+            name: flatName(undefined, typeof name === 'string' ? name : '', true),
+            arguments: JSON.stringify({ [CUSTOM_TOOL_INPUT]: typeof input === 'string' ? input : '' }),
+          });
+          continue;
+        }
         const fn = toolCall.function && typeof toolCall.function === 'object'
           ? toolCall.function as Record<string, unknown>
           : {};
         request.input.push({
           type: 'function_call',
-          id: typeof toolCall.id === 'string' && toolCall.id.length > 0 ? toolCall.id : `call_${index + 1}`,
+          id,
           name: typeof fn.name === 'string' ? fn.name : '',
           arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {}),
         });
@@ -1004,10 +1025,7 @@ export function normalizeOpenAIChatRequestBody(body: Record<string, unknown>): C
     const responseFormat = canonicalResponseFormat(body.response_format.type, body.response_format.json_schema);
     if (responseFormat) request.responseFormat = responseFormat;
   }
-  if (Array.isArray(body.tools)) request.tools = normalizeChatTools(body.tools);
-  // The legacy `functions` are plain functions, offered when the request has no `tools`.
-  else if (Array.isArray(body.functions)) request.tools = normalizeChatTools(body.functions.map((fn) => ({ type: 'function', function: fn })));
-  const toolChoice = normalizeChatToolChoice(body.tool_choice !== undefined ? body.tool_choice : legacyFunctionChoice(body.function_call));
+  const toolChoice = normalizeChatToolChoice(body.tool_choice !== undefined ? body.tool_choice : legacyFunctionChoice(body.function_call), flatName, request.tools);
   if (toolChoice !== undefined) request.toolChoice = toolChoice;
   if (typeof body.parallel_tool_calls === 'boolean') request.parallelToolCalls = body.parallel_tool_calls;
   if (body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)) {
@@ -1406,12 +1424,11 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'function_call' }> => item.type === 'function_call');
   // No two calls of one answer share an id, even ones that differed only by an `fc_` prefix.
   const callIds = uniqueToolCallIds(calls.map((item) => chatFunctionCallId(item.id)), (index) => madeUpCallId('call', response.id, index));
+  // A call to the client's custom tool goes back as the client defined the tool: its input is the plain text.
   const toolCalls = calls
-    .map((item, index) => ({
-      id: callIds[index]!,
-      type: 'function',
-      function: { name: item.name, arguments: stringifyToolArguments(item.arguments) },
-    }));
+    .map((item, index) => (item.custom
+      ? { id: callIds[index]!, type: 'custom', custom: { name: item.name, input: customToolInput(item.arguments) } }
+      : { id: callIds[index]!, type: 'function', function: { name: item.name, arguments: stringifyToolArguments(item.arguments) } }));
   const logprobs = response.output.flatMap((item) => (item.type === 'text' ? item.logprobs ?? [] : []));
   // The text items join into one content, so each one's citations move by the text before it.
   const annotations: unknown[] = [];
@@ -2198,11 +2215,28 @@ function normalizeAnthropicTools(toolsRaw: unknown): CanonicalFunctionTool[] | u
   return out.length > 0 ? out : undefined;
 }
 
-function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefined {
+/**
+ * A Chat Completions request's function and custom tools, as functions any target can offer. A `custom` tool
+ * (ChatCompletionCustomTool) becomes a function of one string, `input`, as a Responses custom tool does (see
+ * normalizeResponsesTools): under its own name as a function name may have it, with `_2`, `_3`, ... when a function
+ * (offered, or called in the history) has that name, and `origin` marking it custom, so the seller's call goes back
+ * as a custom tool call.
+ */
+function normalizeChatTools(tools: unknown[], reserved: ReadonlySet<string> = new Set()): CanonicalFunctionTool[] | undefined {
+  const objects = tools.filter((raw): raw is Record<string, unknown> => Boolean(raw) && typeof raw === 'object' && !Array.isArray(raw));
+  const taken = new Set([...reserved, ...objects.flatMap((tool) => (
+    tool.type === 'function' && isPlainObject(tool.function) && typeof tool.function.name === 'string' && tool.function.name.length > 0 ? [tool.function.name] : []
+  ))]);
   const out: CanonicalFunctionTool[] = [];
-  for (const raw of tools) {
-    if (!raw || typeof raw !== 'object') continue;
-    const tool = raw as Record<string, unknown>;
+  for (const tool of objects) {
+    if (tool.type === 'custom' && isPlainObject(tool.custom)) {
+      const custom = customFunctionTool(responsesCustomToolOfChat(tool.custom));
+      if (!custom) continue;
+      const name = unusedName(flatFunctionName(custom.name), taken);
+      taken.add(name);
+      out.push({ ...custom, name, origin: { name: custom.name, custom: true } });
+      continue;
+    }
     if (tool.type !== 'function' || !tool.function || typeof tool.function !== 'object') continue;
     const fn = tool.function as Record<string, unknown>;
     if (typeof fn.name !== 'string' || fn.name.length === 0) continue;
@@ -2284,6 +2318,34 @@ function normalizeResponsesTools(tools: unknown[], reserved: ReadonlySet<string>
     }
   }
   return out.length > 0 ? out : undefined;
+}
+
+/**
+ * A Chat custom tool's properties as the Responses custom tool they describe: Chat nests a grammar's definition and
+ * syntax in `format.grammar`, Responses has them in `format`.
+ */
+function responsesCustomToolOfChat(custom: Record<string, unknown>): Record<string, unknown> {
+  const format = isPlainObject(custom.format) ? custom.format : undefined;
+  const grammar = format?.type === 'grammar' && isPlainObject(format.grammar) ? format.grammar : undefined;
+  return {
+    type: 'custom',
+    name: custom.name,
+    ...(typeof custom.description === 'string' ? { description: custom.description } : {}),
+    ...(grammar ? { format: { type: 'grammar', definition: grammar.definition, syntax: grammar.syntax } } : format ? { format } : {}),
+  };
+}
+
+/** The names of the functions (not custom tools) a Chat request's history called. */
+function chatFunctionCallNames(messages: unknown[]): Set<string> {
+  const names = new Set<string>();
+  for (const message of messages) {
+    if (!isPlainObject(message) || !Array.isArray(message.tool_calls)) continue;
+    for (const call of message.tool_calls) {
+      if (!isPlainObject(call) || call.type === 'custom' || !isPlainObject(call.function)) continue;
+      if (typeof call.function.name === 'string' && call.function.name.length > 0) names.add(call.function.name);
+    }
+  }
+  return names;
 }
 
 /** The one argument of the function a custom tool becomes: the tool's plain-text input. */
@@ -2461,7 +2523,14 @@ function normalizeAnthropicToolChoice(toolChoice: unknown): CanonicalToolChoice 
   return undefined;
 }
 
-function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | undefined {
+function normalizeChatToolChoice(
+  toolChoice: unknown,
+  flatName: FlatToolNamer,
+  tools: CanonicalFunctionTool[] | undefined,
+): CanonicalToolChoice | undefined {
+  // A custom tool is the function it became (see normalizeChatTools).
+  const customName = (name: string): string => tools?.find((tool) => tool.origin?.custom === true && tool.origin.name === name)?.name
+    ?? flatName(undefined, name, true);
   if (typeof toolChoice === 'string') {
     if (toolChoice === 'auto' || toolChoice === 'none' || toolChoice === 'required') return toolChoice;
     return undefined;
@@ -2472,11 +2541,15 @@ function normalizeChatToolChoice(toolChoice: unknown): CanonicalToolChoice | und
     const fn = choice.function as Record<string, unknown>;
     if (typeof fn.name === 'string') return { type: 'function', name: fn.name };
   }
+  if (choice.type === 'custom' && isPlainObject(choice.custom) && typeof choice.custom.name === 'string' && choice.custom.name.length > 0) {
+    return { type: 'function', name: customName(choice.custom.name) };
+  }
   if (choice.type === 'allowed_tools' && isPlainObject(choice.allowed_tools)) {
-    const { mode, tools } = choice.allowed_tools;
-    const names = (Array.isArray(tools) ? tools : []).flatMap((tool) => {
+    const { mode, tools: allowed } = choice.allowed_tools;
+    const names = (Array.isArray(allowed) ? allowed : []).flatMap((tool) => {
       if (!isPlainObject(tool)) return [];
-      const named = isPlainObject(tool.function) ? tool.function : isPlainObject(tool.custom) ? tool.custom : tool;
+      if (tool.type === 'custom' && isPlainObject(tool.custom)) return typeof tool.custom.name === 'string' ? [customName(tool.custom.name)] : [];
+      const named = isPlainObject(tool.function) ? tool.function : tool;
       return typeof named.name === 'string' ? [named.name] : [];
     });
     return { type: 'allowed_tools', mode: mode === 'required' ? 'required' : 'auto', names };

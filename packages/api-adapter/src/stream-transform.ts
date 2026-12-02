@@ -916,6 +916,11 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
   let responseModel = options.fallbackModel ?? 'unknown';
   // No two calls of the answer share an id.
   const toolCallId = createStreamToolCallIds((index) => `call_${safeId(requestId)}_${index + 1}`);
+  // The calls to the client's custom tools, by index, with their arguments so far and the input sent of them: a
+  // seller writes the input as a function's JSON argument, and the client gets it as plain text (see
+  // customToolInputSoFar), the rest of it at the end.
+  const customCalls = new Map<number, { arguments: string; sent: string }>();
+  const customInputDelta = (index: number, input: string): string => renderChunk({ tool_calls: [{ index, custom: { input } }] });
 
   const renderChunk = (
     delta: Record<string, unknown>,
@@ -979,6 +984,14 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
         }
 
         if (event.type === 'tool_call_start') {
+          const origin = namespacedToolFor(options.namespacedTools, event.name);
+          if (origin?.custom) {
+            customCalls.set(event.index, { arguments: '', sent: '' });
+            chunks.push(renderChunk({
+              tool_calls: [{ index: event.index, id: toolCallId(event.index, event.id), type: 'custom', custom: { name: origin.name, input: '' } }],
+            }));
+            continue;
+          }
           chunks.push(renderChunk({
             tool_calls: [{
               index: event.index,
@@ -991,6 +1004,16 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
         }
 
         if (event.type === 'tool_call_delta') {
+          const custom = customCalls.get(event.index);
+          if (custom) {
+            custom.arguments += event.argumentsDelta;
+            const soFar = customToolInputSoFar(custom.arguments);
+            if (soFar.length > custom.sent.length && soFar.startsWith(custom.sent)) {
+              chunks.push(customInputDelta(event.index, soFar.slice(custom.sent.length)));
+              custom.sent = soFar;
+            }
+            continue;
+          }
           chunks.push(renderChunk({
             tool_calls: [{ index: event.index, function: { arguments: event.argumentsDelta } }],
           }));
@@ -998,6 +1021,12 @@ function createChatStreamRenderer(options: StreamTransformInternals): ProtocolSt
         }
 
         if (event.type === 'response_done') {
+          // What the streamed deltas did not carry yet of each custom call's input: the rest of its whole input.
+          for (const [index, custom] of customCalls) {
+            const whole = customToolInput(custom.arguments);
+            if (whole.length > custom.sent.length && whole.startsWith(custom.sent)) chunks.push(customInputDelta(index, whole.slice(custom.sent.length)));
+            custom.sent = whole;
+          }
           const finishReason = chatFinishReason(event.finishReason, event.toolCalls.length > 0);
           if (options.includeUsage === undefined) {
             chunks.push(renderChunk({}, finishReason, openAIChatUsage(event.usage)));
