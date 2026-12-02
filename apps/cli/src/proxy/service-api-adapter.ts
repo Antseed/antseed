@@ -24,4 +24,5 @@ export type {
   StreamingResponseAdapter,
   TargetProtocolSelection,
   UntranslatableRequest,
+  UntranslatableRequestOptions,
 } from '@antseed/api-adapter'

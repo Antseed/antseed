@@ -5939,7 +5939,8 @@ export class BuyerProxy {
       })
       if (!transformed) {
         // Routing plans no translated route for such a request; this guards a plan made without it.
-        const untranslatable = translationRefusal(requestForPeer, strategy.from, strategy.to)
+        // The same streaming the translation was asked for, so a prewarm streamed by Accept is caught too.
+        const untranslatable = translationRefusal(requestForPeer, strategy.from, strategy.to, { streamRequested: clientWantsStreaming })
         if (untranslatable) {
           res.writeHead(400, { 'content-type': 'application/json' })
           res.end(JSON.stringify(untranslatableRequestBody(requestProtocol, untranslatable)))

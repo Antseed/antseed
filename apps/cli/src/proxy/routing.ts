@@ -20,6 +20,7 @@ import {
   type ServiceApiProtocol,
   type TargetProtocolSelection,
   type UntranslatableRequest,
+  type UntranslatableRequestOptions,
 } from './service-api-adapter.js'
 import { log, normalizePeerId } from './request-utils.js'
 
@@ -38,6 +39,8 @@ export type RouteRequestOptions = {
    * its protocol (see `untranslatableRequest`). Without it every translated route counts.
    */
   request?: SerializedHttpRequest
+  /** Also plan services the seller's own health check announces as failing, as a pinned request does. */
+  includeFailing?: boolean
 }
 
 export type CandidatePeerRouteSelection = {
@@ -283,13 +286,14 @@ export function translationRefusal(
   request: SerializedHttpRequest,
   from: ServiceApiProtocol,
   to: ServiceApiProtocol,
+  options?: UntranslatableRequestOptions,
 ): UntranslatableRequest | null {
   let body = parsedRequestBodies.get(request.body)
   if (body === undefined) {
     body = parseJsonObject(request.body)
     parsedRequestBodies.set(request.body, body)
   }
-  return untranslatableRequest(from, to, request, body)
+  return untranslatableRequest(from, to, request, body, options)
 }
 
 function translationCheck(
@@ -304,6 +308,10 @@ function translationCheck(
  * Why a request gets no route when only a seller of its own API can serve it and the sellers that
  * could otherwise take it reach that API through a translation, or null. The answer to send then is
  * a 400 (`untranslatableRequestBody`), not "no seller serves the model".
+ *
+ * Null as well when a seller could take the request as it is but was left out for another reason: its
+ * health check announces the model failing, or the buyer's policy, a cooldown or a required parameter
+ * ruled it out. That reason is the true answer, and the caller's other answers give it.
  */
 export function untranslatableRouteRefusal(
   peers: PeerInfo[],
@@ -314,6 +322,10 @@ export function untranslatableRouteRefusal(
   serviceFilterMode: ServiceFilterMode,
 ): UntranslatableRequest | null {
   if (!requestProtocol) return null
+  const takesRequest = peers.some((peer) => resolvePeerRoutePlan(
+    peer, requestProtocol, requestedService, explicitProvider, serviceFilterMode, { request, includeFailing: true },
+  ) !== null)
+  if (takesRequest) return null
   const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(
     peers, requestProtocol, requestedService, explicitProvider, serviceFilterMode,
   )
@@ -334,7 +346,9 @@ export function untranslatableRequestBody(
   if (requestProtocol === 'anthropic-messages') {
     return { type: 'error', error: { type: 'invalid_request_error', message: refusal.message } }
   }
-  return { error: { type: 'invalid_request_error', code: refusal.code, message: refusal.message, param: refusal.param } }
+  // The endpoint and the method are not request parameters: OpenAI's error then names none.
+  const param = refusal.param === 'path' || refusal.param === 'method' ? null : refusal.param
+  return { error: { type: 'invalid_request_error', code: refusal.code, message: refusal.message, param } }
 }
 
 function selectProviderByProtocol(
@@ -412,7 +426,7 @@ export function resolvePeerRoutePlan(
   requestedService: string | null,
   explicitProvider: string | null,
   serviceFilterMode: ServiceFilterMode = 'strict',
-  { voice, request }: RouteRequestOptions = {},
+  { voice, request, includeFailing: planFailing = false }: RouteRequestOptions = {},
 ): PeerProtocolRoutePlan | null {
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
@@ -435,7 +449,7 @@ export function resolvePeerRoutePlan(
   // as failing. A pinned request (lenient) prefers a healthy provider and
   // otherwise still reaches the seller, which explains the failure if the
   // upstream is still down.
-  const healthPasses = serviceFilterMode === 'lenient' ? [false, true] : [false]
+  const healthPasses = serviceFilterMode === 'lenient' || planFailing ? [false, true] : [false]
 
   if (!requestProtocol) {
     if (requestedService) {

@@ -28,12 +28,15 @@ function makeSeller(seed: string, provider: string, protocol: Protocol, price = 
   } as PeerInfo
 }
 
-function makeProxy(peers: PeerInfo[]): { proxy: BuyerProxy; dispatched: Array<{ peerId: string; request: SerializedHttpRequest }> } {
+function makeProxy(
+  peers: PeerInfo[],
+  router: { allowsPeerForPolicy: (request: SerializedHttpRequest, peer: PeerInfo) => boolean; onResult: () => void } | null = null,
+): { proxy: BuyerProxy; dispatched: Array<{ peerId: string; request: SerializedHttpRequest }> } {
   const proxy = new BuyerProxy({
     adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
     dataDir: '/tmp/antseed-test',
-    node: { router: null } as any,
+    node: { router } as any,
   })
   ;(proxy as any)._getPeers = async () => peers
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
@@ -43,12 +46,16 @@ function makeProxy(peers: PeerInfo[]): { proxy: BuyerProxy; dispatched: Array<{ 
     const body = request.path.startsWith('/v1/chat/completions')
       ? { id: 'chatcmpl-1', model: 'model-a', choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }
       : request.path.startsWith('/v1/messages')
-        ? { id: 'msg_1', type: 'message', role: 'assistant', model: 'model-a', content: [], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 0 } }
+        // A Messages prewarm (max_tokens 0) answers with no content and stop_reason max_tokens.
+        ? { id: 'msg_1', type: 'message', role: 'assistant', model: 'model-a', content: [], stop_reason: 'max_tokens', usage: { input_tokens: 1, cache_creation_input_tokens: 1200, cache_read_input_tokens: 0, output_tokens: 0 } }
         : { id: 'resp_1', object: 'response', status: 'completed', model: 'model-a', output: [], usage: { input_tokens: 1, output_tokens: 1 } }
     return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(body)) }
   }
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => answer(peer, request)
-  ;(proxy as any)._node.sendRequestStream = async () => { throw new Error('not streamed') }
+  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    dispatched.push({ peerId: peer.peerId, request })
+    throw new Error('not streamed')
+  }
   return { proxy, dispatched }
 }
 
@@ -75,12 +82,12 @@ test('a request continuing a stored response goes to the native seller, even whe
   const chatSeller = makeSeller('a', 'openai', 'openai-chat-completions', 1, 95)
   const responsesSeller = makeSeller('b', 'openai-responses', 'openai-responses', 5, 60)
   const { proxy, dispatched } = makeProxy([chatSeller, responsesSeller])
-  const res = await invokeProxy(proxy, makeProxyRequest({
-    path: '/v1/responses',
-    body: { model: 'model-a', previous_response_id: 'resp_earlier', input: 'and then?' },
-  }))
+  const clientBody = JSON.stringify({ model: 'model-a', previous_response_id: 'resp_earlier', input: 'and then?' })
+  const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/responses', rawBody: clientBody }))
   assert.equal(res.statusCode, 200, res.body)
   assert.deepEqual(dispatched.map((d) => [d.peerId, d.request.path]), [[responsesSeller.peerId, '/v1/responses']])
+  // Untranslated, the body reaches the seller byte for byte as the client sent it.
+  assert.equal(Buffer.from(dispatched[0]!.request.body).toString('utf8'), clientBody)
 })
 
 test('a sub-path under a generation endpoint, pinned to a translated seller, gets a 400 and is never dispatched', async () => {
@@ -96,17 +103,19 @@ test('a sub-path under a generation endpoint, pinned to a translated seller, get
     assert.equal(res.statusCode, 400, `${path}: ${res.body}`)
     const error = (JSON.parse(res.body) as { error: Record<string, unknown> }).error
     assert.equal(error.type, 'invalid_request_error')
-    assert.equal(error.param, 'path')
+    // The endpoint is not a request parameter, so the OpenAI error names none.
+    assert.equal(error.param, null)
   }
 })
 
 test('a Messages batch is answered in the Messages error shape and never becomes a chat generation', async () => {
   const chatSeller = makeSeller('a', 'openai', 'openai-chat-completions')
   const { proxy, dispatched } = makeProxy([chatSeller])
+  // A batch body has no top-level model (only its requests do), so the client pins the seller.
   const res = await invokeProxy(proxy, makeProxyRequest({
     path: '/v1/messages/batches?beta=true',
-    headers: { 'anthropic-version': '2023-06-01' },
-    body: { model: 'model-a', requests: [{ custom_id: 'one', params: { model: 'model-a', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] } }] },
+    headers: { 'anthropic-version': '2023-06-01', 'x-antseed-pin-peer': chatSeller.peerId },
+    body: { requests: [{ custom_id: 'one', params: { model: 'model-a', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] } }] },
   }))
   assert.deepEqual(dispatched, [])
   assert.equal(res.statusCode, 400, res.body)
@@ -139,7 +148,52 @@ test('a Responses cache prewarm is refused toward a chat seller and becomes max_
   const warmed = await invokeProxy(messages.proxy, makeProxyRequest({ path: '/v1/responses', body }))
   assert.equal(warmed.statusCode, 200, warmed.body)
   assert.equal(messages.dispatched.length, 1)
-  assert.equal(sentBody(messages.dispatched[0]!.request).max_tokens, 0)
+  const sent = sentBody(messages.dispatched[0]!.request)
+  assert.equal(sent.max_tokens, 0)
+  // Messages writes the cache only at a breakpoint: the shared prefix carries one, however short.
+  assert.deepEqual(sent.system, [{ type: 'text', text: 'long shared prefix', cache_control: { type: 'ephemeral' } }])
+})
+
+test('a Responses cache prewarm asked for as an event stream is refused toward a Messages seller', async () => {
+  const { proxy, dispatched } = makeProxy([makeSeller('b', 'anthropic', 'anthropic-messages')])
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    headers: { accept: 'text/event-stream' },
+    body: { model: 'model-a', input: 'warmup', instructions: 'shared prefix', prompt_cache_options: { prewarm: true } },
+  }))
+  assert.deepEqual(dispatched, [], 'Messages rejects max_tokens 0 with stream: true')
+  assert.equal(res.statusCode, 400, res.body)
+  assert.equal((JSON.parse(res.body) as { error: { param: string } }).error.param, 'stream')
+})
+
+test('a native seller that announces the model failing gets the failing-health answer, not the translation refusal', async () => {
+  const chatSeller = makeSeller('a', 'openai', 'openai-chat-completions')
+  const responsesSeller = makeSeller('b', 'openai-responses', 'openai-responses')
+  responsesSeller.providerServiceHealth = { 'openai-responses': { services: { 'model-a': { status: 'failing', reason: 'timeout' } } } }
+  const { proxy, dispatched } = makeProxy([chatSeller, responsesSeller])
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    body: { model: 'model-a', previous_response_id: 'resp_earlier', input: 'and then?' },
+  }))
+  assert.deepEqual(dispatched, [])
+  assert.equal(res.statusCode, 503, res.body)
+  assert.equal((JSON.parse(res.body) as { error: { code: string } }).error.code, 'seller_self_health_failing')
+})
+
+test('a native seller left out by the buyer\'s policy gets the policy answer, not the translation refusal', async () => {
+  const chatSeller = makeSeller('a', 'openai', 'openai-chat-completions')
+  const responsesSeller = makeSeller('b', 'openai-responses', 'openai-responses')
+  const { proxy, dispatched } = makeProxy([chatSeller, responsesSeller], {
+    allowsPeerForPolicy: (_request, peer) => peer.peerId !== responsesSeller.peerId,
+    onResult: () => {},
+  })
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/responses',
+    body: { model: 'model-a', previous_response_id: 'resp_earlier', input: 'and then?' },
+  }))
+  assert.deepEqual(dispatched, [])
+  assert.equal(res.statusCode, 502, res.body)
+  assert.equal((JSON.parse(res.body) as { error: { code: string } }).error.code, 'model_not_found')
 })
 
 test('an OpenAI output limit of 0 is not sent to a Messages seller as a cache prewarm', async () => {
@@ -168,8 +222,7 @@ test('routing drops translated routes for a request only a native seller can ser
   const responsesSeller = makeSeller('b', 'openai-responses', 'openai-responses')
   const stateful = responsesRequest({ previous_response_id: 'resp_1', input: 'next' })
   const plain = responsesRequest({ input: 'hi' })
-  const select = selectCandidatePeersForRouting as (...args: unknown[]) => ReturnType<typeof selectCandidatePeersForRouting>
-  const ids = (request: SerializedHttpRequest) => select([chatSeller, responsesSeller], 'openai-responses', 'model-a', null, 'strict', { request })
+  const ids = (request: SerializedHttpRequest) => selectCandidatePeersForRouting([chatSeller, responsesSeller], 'openai-responses', 'model-a', null, 'strict', { request })
     .candidatePeers.map((peer) => peer.peerId)
   assert.deepEqual(ids(stateful), [responsesSeller.peerId])
   assert.deepEqual(ids(plain), [chatSeller.peerId, responsesSeller.peerId])
