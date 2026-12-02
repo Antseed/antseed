@@ -18,7 +18,7 @@ import {
   stripInternalToolCalls,
 } from './tools.js';
 import { buildSystemPrompt, injectSystemPrompt } from './system-prompt.js';
-import { parseSSEResponse } from './sse-parser.js';
+import { parseSSEResponse, readSseEvents, type SseEvent } from './sse-parser.js';
 import { TOOL_PREFIX } from './tools.js';
 
 const encoder = new TextEncoder();
@@ -147,14 +147,37 @@ function forwardChunkAsEvents(
   }
 }
 
+/**
+ * The fields of one whole SSE event from the stream, read the way the standard defines them (see
+ * `readSseEvents`): `event:name` and `data:{...}` are the same fields as `event: name` and `data: {...}`,
+ * and a line may end in CRLF, LF or CR.
+ */
+function sseEventFields(event: string): SseEvent[] {
+  return readSseEvents(event.replace(/\r\n?/g, '\n'));
+}
+
+function parseEventData(data: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(data) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether an SSE event is of `type`, by its `event` field or the `type` of its data. */
+function eventIsType(event: string, type: string): boolean {
+  return sseEventFields(event).some((fields) => fields.event === type || parseEventData(fields.data)?.['type'] === type);
+}
+
 /** Check if an SSE event is an Anthropic message_start event. */
 function eventHasMessageStart(event: string): boolean {
-  return event.includes('event: message_start') || event.includes('"type":"message_start"') || event.includes('"type": "message_start"');
+  return eventIsType(event, 'message_start');
 }
 
 /** Check if an SSE event is a Responses API response.created event. */
 function eventHasResponseCreated(event: string): boolean {
-  return event.includes('event: response.created');
+  return eventIsType(event, 'response.created');
 }
 
 
@@ -165,14 +188,11 @@ function eventHasResponseCreated(event: string): boolean {
 function eventHasInternalToolCall(event: string, format: RequestFormat): boolean {
   if (format === 'openai') {
     // OpenAI: look for "name":"antseed_" in tool_calls deltas
-    for (const line of event.split(/\r\n|\r|\n/)) {
-      if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
-      try {
-        const chunk = JSON.parse(line.slice(6).trimEnd()) as Record<string, unknown>;
-        const choices = chunk.choices as { delta?: { tool_calls?: { function?: { name?: string } }[] } }[] | undefined;
-        const toolCalls = choices?.[0]?.delta?.tool_calls;
-        if (toolCalls?.some(tc => tc.function?.name?.startsWith(TOOL_PREFIX))) return true;
-      } catch { /* ignore */ }
+    for (const { data } of sseEventFields(event)) {
+      const chunk = parseEventData(data);
+      const choices = chunk?.['choices'] as { delta?: { tool_calls?: { function?: { name?: string } }[] } }[] | undefined;
+      const toolCalls = Array.isArray(choices) ? choices[0]?.delta?.tool_calls : undefined;
+      if (Array.isArray(toolCalls) && toolCalls.some(tc => tc.function?.name?.startsWith(TOOL_PREFIX))) return true;
     }
   } else {
     // Anthropic & Responses API: look for antseed_ name in content blocks or output items

@@ -7,7 +7,7 @@ import type { RequestFormat } from './tools.js';
 
 const decoder = new TextDecoder();
 
-interface SseEvent {
+export interface SseEvent {
   /** The block's last `event` field, or '' when it has none. */
   event: string;
   /** Its `data` fields joined with a line feed. */
@@ -20,7 +20,7 @@ interface SseEvent {
  * lines are skipped, `data` lines of one block join with a line feed, and a block without data
  * dispatches nothing.
  */
-function readSseEvents(text: string): SseEvent[] {
+export function readSseEvents(text: string): SseEvent[] {
   const events: SseEvent[] = [];
   let event = '';
   let data: string[] = [];

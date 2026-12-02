@@ -313,3 +313,60 @@ describe('runAgentLoopStream — chunk-boundary handling', () => {
     expect(text).toContain('Final answer');
   });
 });
+
+describe('runAgentLoopStream — SSE fields with no space after the colon', () => {
+  // WHATWG HTML server-sent events: one space after a field's colon is optional, so `data:{...}` and
+  // `event:name` are the same fields as `data: {...}` and `event: name`.
+  const compact = (event: string | null, data: Record<string, unknown> | string): string =>
+    `${event === null ? '' : `event:${event}\n`}data:${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`;
+
+  async function runLoopAt(path: string, inner: Provider): Promise<string> {
+    const buyer = collectBuyerStream();
+    await runAgentLoopStream(
+      inner,
+      { ...makeReq(), path },
+      () => ({ definition: AGENT, tools: [knowledgeTool(KNOWLEDGE)] }),
+      buyer.callbacks,
+    );
+    return buyer.text();
+  }
+
+  it('keeps an internal tool call of a Chat Completions stream from the buyer', async () => {
+    const chunk = (delta: Record<string, unknown>, finish: string | null = null) =>
+      compact(null, { id: 'chatcmpl-1', object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason: finish }] });
+    const first = [
+      chunk({ role: 'assistant', content: 'Hello buyer' }),
+      chunk({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'antseed_load_knowledge', arguments: '{"name":"linkedin-posting"}' } }] }),
+      chunk({}, 'tool_calls'),
+      compact(null, '[DONE]'),
+    ].join('');
+    const second = [chunk({ role: 'assistant', content: 'Final answer' }), chunk({}, 'stop'), compact(null, '[DONE]')].join('');
+
+    const text = await runLoopAt('/v1/chat/completions', streamFake([first, second], [[], []]));
+
+    expect(text).toContain('Final answer');
+    expect(text).not.toContain('antseed_');
+    expect(text).not.toContain('call_1');
+  });
+
+  it('sends the buyer one response.created across the iterations of a Responses stream', async () => {
+    const response = (id: string, status: string, output: unknown[]) => ({ id, object: 'response', status, model: 'm', output });
+    const call = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'antseed_load_knowledge', arguments: '{"name":"linkedin-posting"}', status: 'completed' };
+    const answer = { type: 'message', id: 'msg_2', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Final answer', annotations: [] }] };
+    const first = [
+      compact('response.created', { type: 'response.created', response: response('resp_1', 'in_progress', []) }),
+      compact('response.output_item.done', { type: 'response.output_item.done', output_index: 0, item: call }),
+      compact('response.completed', { type: 'response.completed', response: response('resp_1', 'completed', [call]) }),
+    ].join('');
+    const second = [
+      compact('response.created', { type: 'response.created', response: response('resp_2', 'in_progress', []) }),
+      compact('response.output_text.delta', { type: 'response.output_text.delta', output_index: 0, content_index: 0, item_id: 'msg_2', delta: 'Final answer' }),
+      compact('response.completed', { type: 'response.completed', response: response('resp_2', 'completed', [answer]) }),
+    ].join('');
+
+    const text = await runLoopAt('/v1/responses', streamFake([first, second], [[], []]));
+
+    expect(text).toContain('Final answer');
+    expect(text.split('\n').filter((line) => line === 'event:response.created')).toHaveLength(1);
+  });
+});
