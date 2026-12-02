@@ -3958,6 +3958,39 @@ test('a translated request moves past a seller that answers model_not_found in i
   assert.equal(JSON.parse(res.body).type, 'message')
 })
 
+test('a Chat client of a Responses seller gets JSON for an unstreamed answer the seller streamed, and a 502 for a failed one', async () => {
+  const peer = makePeer('a', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-responses'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  ;(proxy as any)._refreshPeersNow = async () => {}
+  const completed = {
+    id: 'resp_1', object: 'response', created_at: 1, model: 'model-a', status: 'completed', error: null, incomplete_details: null,
+    output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'hi', annotations: [] }] }],
+    usage: { input_tokens: 3, output_tokens: 1, total_tokens: 4 },
+  }
+  let reply: { contentType: string; body: string } = { contentType: 'text/event-stream', body: '' }
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+    requestId: request.requestId,
+    statusCode: 200,
+    headers: { 'content-type': reply.contentType },
+    body: Buffer.from(reply.body),
+  })
+  const ask = () => invokeProxy(proxy, makeProxyRequest({ body: { model: 'model-a', messages: [{ role: 'user', content: 'hello' }] } }))
+
+  reply = { contentType: 'text/event-stream', body: `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', sequence_number: 1, response: completed })}\n\n` }
+  const streamed = await ask()
+  assert.equal(streamed.statusCode, 200, streamed.body)
+  const answer = JSON.parse(streamed.body) as { object: string; choices: Array<{ message: { content: string }; finish_reason: string }> }
+  assert.equal(answer.object, 'chat.completion')
+  assert.equal(answer.choices[0]?.message.content, 'hi')
+  assert.equal(answer.choices[0]?.finish_reason, 'stop')
+
+  reply = { contentType: 'application/json', body: JSON.stringify({ ...completed, status: 'failed', output: [], error: { code: 'server_error', message: 'upstream failed' } }) }
+  const failedAnswer = await ask()
+  assert.equal(failedAnswer.statusCode, 502, failedAnswer.body)
+  assert.match((JSON.parse(failedAnswer.body) as { error: { message: string } }).error.message, /upstream failed/)
+})
+
 test('pinned proxy request rewrites a canonical alias to the advertised service id', async () => {
   const pinnedPeer = makePeer('a', ['openai'])
   pinnedPeer.providerServiceApiProtocols = {
