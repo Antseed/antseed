@@ -149,7 +149,8 @@ export function createStreamingAdapter(
       const events = withCutToolCall(thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed, options.maxOutputTokens);
       return renderer.render(events, chunk);
     },
-    keepAlive: () => renderer.keepAlive?.() ?? null,
+    // Only a protocol that defines a keep-alive event offers one, so a caller starts no timer for nothing.
+    ...(renderer.keepAlive ? { keepAlive: renderer.keepAlive } : {}),
   };
 }
 

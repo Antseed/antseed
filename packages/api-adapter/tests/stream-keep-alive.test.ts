@@ -101,6 +101,11 @@ describe('a keep-alive in a translated Chat Completions stream', () => {
     feed(adapter, `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', model: 'm', usage: { input_tokens: 1, output_tokens: 0 } } })}\n\n`);
     expect(keepAlive(adapter)).toBeNull();
   });
+
+  it('offers no keep-alive at all, so a caller starts no timer for it', () => {
+    const adapter = createStreamingAdapter({ from: 'anthropic-messages', to: 'openai-chat-completions' })!;
+    expect(adapter.keepAlive).toBeUndefined();
+  });
 });
 
 describe('a chat seller that opens with only the assistant role, then pauses', () => {
