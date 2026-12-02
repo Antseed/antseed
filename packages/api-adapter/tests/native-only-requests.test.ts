@@ -2,18 +2,11 @@ import { describe, it, expect } from 'vitest';
 import type { SerializedHttpRequest, ServiceApiProtocol } from '../src/types.js';
 import { transformRequest } from '../src/request-transform.js';
 import { selectTargetProtocolForRequest } from '../src/detect.js';
-import * as adapter from '../src/index.js';
+import { untranslatableRequest } from '../src/index.js';
 
 // Requests only a seller that speaks the client's API can serve: an endpoint other than the
 // generation itself, a request that points at state the client's provider holds, a cache prewarm
 // the target cannot express, and an output limit of zero.
-
-type Check = (
-  from: ServiceApiProtocol,
-  to: ServiceApiProtocol,
-  request: Pick<SerializedHttpRequest, 'path'> & Partial<Pick<SerializedHttpRequest, 'method' | 'body'>>,
-) => { param: string; code: string; message: string } | null;
-const untranslatableRequest = (adapter as unknown as { untranslatableRequest?: Check }).untranslatableRequest;
 
 function request(path: string, body: Record<string, unknown>, method = 'POST'): SerializedHttpRequest {
   return {
@@ -51,25 +44,26 @@ describe('an endpoint other than the generation is never translated into one', (
     ['openai-chat-completions', '/v1/chat/completions/chatcmpl-123', { metadata: { a: 'b' } }],
     ['anthropic-messages', '/v1/messages/batches', { requests: [] }],
     ['anthropic-messages', '/v1/messages/batches?beta=true', { requests: [] }],
+    ['anthropic-messages', '/v1/messages/count_tokens', MESSAGES],
   ];
   for (const [from, path, body] of subPaths) {
     for (const to of OTHERS[from]!) {
       it(`refuses ${path} from ${from} to ${to}`, () => {
         expect(translate(from, to, request(path, body))).toBeNull();
-        expect(untranslatableRequest?.(from, to, request(path, body))).toMatchObject({ param: 'path' });
+        expect(untranslatableRequest(from, to, request(path, body))).toMatchObject({ param: 'path' });
       });
     }
   }
 
   it('refuses a method other than POST on the generation path', () => {
-    expect(untranslatableRequest?.('openai-chat-completions', 'anthropic-messages', { method: 'GET', path: '/v1/chat/completions' }))
+    expect(untranslatableRequest('openai-chat-completions', 'anthropic-messages', { method: 'GET', path: '/v1/chat/completions' }))
       .toMatchObject({ param: 'method' });
   });
 
   it('still translates the generation path with a query string (Claude Code posts /v1/messages?beta=true)', () => {
     const result = translate('anthropic-messages', 'openai-chat-completions', request('/v1/messages?beta=true', MESSAGES));
     expect(result?.request.path).toBe('/v1/chat/completions');
-    expect(untranslatableRequest?.('anthropic-messages', 'openai-chat-completions', request('/v1/messages?beta=true', MESSAGES))).toBeNull();
+    expect(untranslatableRequest('anthropic-messages', 'openai-chat-completions', request('/v1/messages?beta=true', MESSAGES))).toBeNull();
     expect(translate('openai-responses', 'anthropic-messages', request('/v1/responses/', RESPONSES))?.request.path).toBe('/v1/messages');
   });
 });
@@ -87,7 +81,7 @@ describe('a request that points at state its provider holds is not translated', 
     for (const to of OTHERS['openai-responses']!) {
       it(`refuses Responses ${param} ${JSON.stringify(body[param])} to ${to}`, () => {
         expect(translate('openai-responses', to, request('/v1/responses', body))).toBeNull();
-        expect(untranslatableRequest?.('openai-responses', to, request('/v1/responses', body))).toMatchObject({ param });
+        expect(untranslatableRequest('openai-responses', to, request('/v1/responses', body))).toMatchObject({ param });
       });
     }
   }
@@ -101,7 +95,7 @@ describe('a request that points at state its provider holds is not translated', 
     it(`refuses a Messages thread continue to ${to}`, () => {
       const body = { ...MESSAGES, thread: { type: 'continue', previous_message_id: 'msg_123' } };
       expect(translate('anthropic-messages', to, request('/v1/messages', body))).toBeNull();
-      expect(untranslatableRequest?.('anthropic-messages', to, request('/v1/messages', body))).toMatchObject({ param: 'thread' });
+      expect(untranslatableRequest('anthropic-messages', to, request('/v1/messages', body))).toMatchObject({ param: 'thread' });
     });
   }
 
@@ -123,7 +117,7 @@ describe('a Responses cache prewarm', () => {
 
   it('is not translated to Chat Completions, which cannot prewarm a cache', () => {
     expect(translate('openai-responses', 'openai-chat-completions', request('/v1/responses', prewarm))).toBeNull();
-    expect(untranslatableRequest?.('openai-responses', 'openai-chat-completions', request('/v1/responses', prewarm)))
+    expect(untranslatableRequest('openai-responses', 'openai-chat-completions', request('/v1/responses', prewarm)))
       .toMatchObject({ param: 'prompt_cache_options.prewarm' });
   });
 
@@ -143,9 +137,54 @@ describe('a Responses cache prewarm', () => {
   for (const [label, body, param] of rejectedWithZero) {
     it(`is not translated to Messages when ${label}, which a max_tokens 0 request may not be`, () => {
       expect(translate('openai-responses', 'anthropic-messages', request('/v1/responses', body))).toBeNull();
-      expect(untranslatableRequest?.('openai-responses', 'anthropic-messages', request('/v1/responses', body))).toMatchObject({ param });
+      expect(untranslatableRequest('openai-responses', 'anthropic-messages', request('/v1/responses', body))).toMatchObject({ param });
     });
   }
+
+  // The buyer proxy streams a reply the client asked for with Accept: text/event-stream, whatever the body says.
+  it('is not translated to Messages when the caller streams it without stream in the body', () => {
+    const result = transformRequest(request('/v1/responses', prewarm), {
+      from: 'openai-responses', to: 'anthropic-messages', streamRequested: true,
+    });
+    expect(result).toBeNull();
+  });
+
+  it('is refused toward Messages when it is asked for as an event stream', () => {
+    const streamed = { ...request('/v1/responses', prewarm), headers: { 'content-type': 'application/json', Accept: 'text/event-stream' } };
+    expect(untranslatableRequest('openai-responses', 'anthropic-messages', streamed)).toMatchObject({ param: 'stream' });
+    // The caller's own resolution wins: rendered without streaming, Messages takes it.
+    expect(untranslatableRequest('openai-responses', 'anthropic-messages', streamed, undefined, { streamRequested: false })).toBeNull();
+  });
+
+  // Messages writes the cache only at a cache_control breakpoint, and writing it is all a prewarm is for.
+  const cacheMarks = (body: Record<string, unknown>): string[] => {
+    const marks: string[] = [];
+    if (Array.isArray(body.system)) body.system.forEach((block, i) => { if ((block as Record<string, unknown>).cache_control) marks.push(`system.${i}`); });
+    if (Array.isArray(body.tools)) body.tools.forEach((tool, i) => { if ((tool as Record<string, unknown>).cache_control) marks.push(`tools.${i}`); });
+    return marks;
+  };
+
+  it('marks its shared prefix for caching even when the prompt is short', () => {
+    const body = decode(translate('openai-responses', 'anthropic-messages', request('/v1/responses', {
+      ...prewarm, instructions: 'You are a careful reviewer.',
+    }))!.request.body);
+    expect(body.max_tokens).toBe(0);
+    expect(cacheMarks(body)).toEqual(['system.0']);
+  });
+
+  it('marks its shared prefix for caching when most of it is tool definitions', () => {
+    const bigTools = Array.from({ length: 8 }, (_, i) => ({
+      type: 'function', name: `tool_${i}`, description: 'x'.repeat(1_000), parameters: { type: 'object' },
+    }));
+    const withInstructions = decode(translate('openai-responses', 'anthropic-messages', request('/v1/responses', {
+      ...prewarm, instructions: 'Short.', tools: bigTools,
+    }))!.request.body);
+    expect(cacheMarks(withInstructions)).toEqual(['system.0']);
+    const toolsOnly = decode(translate('openai-responses', 'anthropic-messages', request('/v1/responses', {
+      ...prewarm, tools: bigTools,
+    }))!.request.body);
+    expect(cacheMarks(toolsOnly)).toEqual([`tools.${bigTools.length - 1}`]);
+  });
 
   it('still becomes max_tokens 0 when its tool_choice does not force a call', () => {
     const body = { ...prewarm, tools, tool_choice: 'auto', stream: false };
@@ -168,7 +207,7 @@ describe('an output limit of zero keeps its meaning', () => {
   for (const [from, path, param, body] of zeroLimits) {
     it(`does not turn an OpenAI ${param} of 0 into a Messages cache prewarm`, () => {
       expect(translate(from, 'anthropic-messages', request(path, body))).toBeNull();
-      expect(untranslatableRequest?.(from, 'anthropic-messages', request(path, body))).toMatchObject({ param });
+      expect(untranslatableRequest(from, 'anthropic-messages', request(path, body))).toMatchObject({ param });
     });
   }
 
@@ -181,21 +220,27 @@ describe('an output limit of zero keeps its meaning', () => {
     it(`does not turn a Messages max_tokens 0 into an OpenAI generation (${to})`, () => {
       const body = { ...MESSAGES, max_tokens: 0 };
       expect(translate('anthropic-messages', to, request('/v1/messages', body))).toBeNull();
-      expect(untranslatableRequest?.('anthropic-messages', to, request('/v1/messages', body))).toMatchObject({ param: 'max_tokens' });
+      expect(untranslatableRequest('anthropic-messages', to, request('/v1/messages', body))).toMatchObject({ param: 'max_tokens' });
     });
   }
+
+  it('says why a Messages prewarm is refused toward Responses, which has a prewarm of its own', () => {
+    const body = { ...MESSAGES, max_tokens: 0 };
+    const toResponses = untranslatableRequest('anthropic-messages', 'openai-responses', request('/v1/messages', body));
+    expect(toResponses?.message).not.toMatch(/cannot express/);
+    expect(toResponses?.message).toMatch(/does not translate/);
+    expect(untranslatableRequest('anthropic-messages', 'openai-chat-completions', request('/v1/messages', body))?.message)
+      .toMatch(/cannot express/);
+  });
 });
 
 describe('selectTargetProtocolForRequest', () => {
   it('skips a translation the request cannot take and still prefers the native protocol', () => {
     const refusesChat = (target: ServiceApiProtocol) => target !== 'openai-chat-completions';
-    const select = selectTargetProtocolForRequest as (
-      protocol: ServiceApiProtocol, supported: ServiceApiProtocol[], canTranslateTo?: (target: ServiceApiProtocol) => boolean,
-    ) => ReturnType<typeof selectTargetProtocolForRequest>;
-    expect(select('openai-responses', ['openai-chat-completions', 'anthropic-messages'], refusesChat))
+    expect(selectTargetProtocolForRequest('openai-responses', ['openai-chat-completions', 'anthropic-messages'], refusesChat))
       .toEqual({ targetProtocol: 'anthropic-messages', requiresTransform: true });
-    expect(select('openai-responses', ['openai-chat-completions'], refusesChat)).toBeNull();
-    expect(select('openai-responses', ['openai-responses'], () => false))
+    expect(selectTargetProtocolForRequest('openai-responses', ['openai-chat-completions'], refusesChat)).toBeNull();
+    expect(selectTargetProtocolForRequest('openai-responses', ['openai-responses'], () => false))
       .toEqual({ targetProtocol: 'openai-responses', requiresTransform: false });
   });
 });

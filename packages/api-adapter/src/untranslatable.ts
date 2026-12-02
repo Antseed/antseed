@@ -3,7 +3,8 @@ import { parseJsonObject } from './utils.js';
 
 /**
  * Why a request can only go to a seller that speaks the client's own API. `param` names the request
- * field it depends on, or `path` / `method` when the endpoint itself is not the generation.
+ * field it depends on, or `path` / `method` when the endpoint itself is not the generation (no request
+ * parameter: an OpenAI error body names none for these).
  */
 export interface UntranslatableRequest {
   param: string;
@@ -24,6 +25,14 @@ const API_NAMES: Partial<Record<ServiceApiProtocol, string>> = {
   'openai-responses': 'OpenAI Responses',
 };
 
+export interface UntranslatableRequestOptions {
+  /**
+   * Whether the reply is streamed, as the caller resolved it (`transformRequest`'s `streamRequested`).
+   * Without it a request streams when its body says `stream: true` or it accepts `text/event-stream`.
+   */
+  streamRequested?: boolean;
+}
+
 /**
  * Why `request`, sent to the `from` API, cannot be translated into a generation of the `to` API, or null
  * when it can (or when `from` and `to` are the same: a native request is never judged). Such a request
@@ -37,8 +46,10 @@ const API_NAMES: Partial<Record<ServiceApiProtocol, string>> = {
  *   `prompt`, an `item_reference` input item; a Messages `thread` that continues a stored one.
  * - A request that asks for no output: Responses `generate: false`, and a Responses cache prewarm
  *   (`prompt_cache_options.prewarm`) toward Chat Completions, which has no prewarm. Toward Messages a
- *   prewarm becomes `max_tokens: 0`, the Messages prewarm, unless it streams or forces a tool call,
- *   which Messages refuses with `max_tokens: 0`.
+ *   prewarm becomes `max_tokens: 0`, the Messages prewarm, unless it streams (in its body, by its
+ *   `Accept` header or as `options.streamRequested` says) or forces a tool call, which Messages refuses
+ *   with `max_tokens: 0`. `generate: false` is a field of the Responses WebSocket `response.create`
+ *   event, not of POST /v1/responses; it is checked in case a client sends it there anyway.
  * - An output limit of zero: an OpenAI one is not a Messages prewarm, and a Messages prewarm
  *   (`max_tokens: 0`) is not an OpenAI generation.
  *
@@ -47,8 +58,9 @@ const API_NAMES: Partial<Record<ServiceApiProtocol, string>> = {
 export function untranslatableRequest(
   from: ServiceApiProtocol,
   to: ServiceApiProtocol,
-  request: Pick<SerializedHttpRequest, 'path'> & Partial<Pick<SerializedHttpRequest, 'method' | 'body'>>,
+  request: Pick<SerializedHttpRequest, 'path'> & Partial<Pick<SerializedHttpRequest, 'method' | 'headers' | 'body'>>,
   body?: Record<string, unknown> | null,
+  options: UntranslatableRequestOptions = {},
 ): UntranslatableRequest | null {
   if (from === to) return null;
   const generationPath = GENERATION_PATHS[from];
@@ -69,7 +81,10 @@ export function untranslatableRequest(
 
   const fields = body !== undefined ? body : request.body ? parseJsonObject(request.body) : null;
   if (!fields) return null;
-  if (from === 'openai-responses') return untranslatableResponsesRequest(fields, to, refuse);
+  if (from === 'openai-responses') {
+    const streamed = options.streamRequested ?? (fields.stream === true || acceptsEventStream(request.headers));
+    return untranslatableResponsesRequest(fields, to, streamed, refuse);
+  }
   if (from === 'openai-chat-completions') {
     const limit = typeof fields.max_completion_tokens === 'number' ? 'max_completion_tokens'
       : typeof fields.max_tokens === 'number' ? 'max_tokens'
@@ -82,7 +97,9 @@ export function untranslatableRequest(
       return refuse('thread', 'The request continues a message thread its provider stores.');
     }
     if (fields.max_tokens === 0) {
-      return refuse('max_tokens', 'max_tokens 0 prewarms the prompt cache without generating; the OpenAI APIs cannot express it.');
+      return refuse('max_tokens', to === 'openai-responses'
+        ? 'max_tokens 0 prewarms the prompt cache without generating; this adapter does not translate a Messages prewarm to OpenAI Responses.'
+        : `max_tokens 0 prewarms the prompt cache without generating; the ${API_NAMES[to]} API cannot express it.`);
     }
   }
   return null;
@@ -97,9 +114,18 @@ export function requestsResponsesCachePrewarm(body: Record<string, unknown>): bo
 const ZERO_LIMIT_REASON = (param: string): string =>
   `${param} 0 asks for no output; translated to Anthropic Messages it would become a prompt-cache prewarm.`;
 
+/** Whether the client asks for the reply as server-sent events. */
+function acceptsEventStream(headers: Record<string, string> | undefined): boolean {
+  if (!headers) return false;
+  return Object.entries(headers).some(([name, value]) => (
+    name.toLowerCase() === 'accept' && typeof value === 'string' && value.toLowerCase().includes('text/event-stream')
+  ));
+}
+
 function untranslatableResponsesRequest(
   body: Record<string, unknown>,
   to: ServiceApiProtocol,
+  streamed: boolean,
   refuse: (param: string, reason: string) => UntranslatableRequest,
 ): UntranslatableRequest | null {
   if (typeof body.previous_response_id === 'string' && body.previous_response_id.length > 0) {
@@ -123,7 +149,7 @@ function untranslatableResponsesRequest(
     return refuse('prompt_cache_options.prewarm', `A prompt-cache prewarm generates nothing; the ${API_NAMES[to]} API cannot express it.`);
   }
   // Messages rejects a max_tokens 0 request that streams or forces a tool call.
-  if (prewarm && body.stream === true) {
+  if (prewarm && streamed) {
     return refuse('stream', 'A streamed prompt-cache prewarm has no Anthropic Messages form: Messages prewarms only without streaming.');
   }
   if (prewarm && forcesToolCall(body.tool_choice)) {

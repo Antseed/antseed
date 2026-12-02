@@ -15,6 +15,7 @@ export {
 export {
   untranslatableRequest,
   type UntranslatableRequest,
+  type UntranslatableRequestOptions,
 } from './untranslatable.js';
 
 export {

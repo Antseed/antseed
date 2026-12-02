@@ -380,7 +380,9 @@ function resolveCacheBreakpoints(request: CanonicalLlmRequest): CanonicalCacheBr
   const inputLength = request.input.reduce((total, item) => (
     total + (item.type === 'message' ? textFromCanonicalContent(item.content).length : item.type === 'function_call_output' ? item.output.length : 0)
   ), 0);
-  if (instructionsLength + inputLength < MIN_SYNTHESIZED_CACHE_CHARS) {
+  // A prewarm (max_tokens 0) is sent only to write the cache, which Messages writes only at a
+  // breakpoint: it always gets one, whatever its length (tool definitions are not counted above).
+  if (!request.cachePrewarm && instructionsLength + inputLength < MIN_SYNTHESIZED_CACHE_CHARS) {
     return { instructions: false, tools: false, inputIndices: [] };
   }
 
