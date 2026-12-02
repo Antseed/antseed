@@ -605,9 +605,11 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
     input: [],
   };
   if (typeof body.instructions === 'string') appendInstructions(request, body.instructions);
-  // Read first: a namespace call in the history goes to the seller under the flat name its tool has here.
-  if (Array.isArray(body.tools)) request.tools = normalizeResponsesTools(body.tools);
-  const flatName = flatToolNamer(request.tools);
+  // Read first: a namespace call in the history goes to the seller under the flat name its tool has here. A plain
+  // function the history called keeps its name, so no namespace function takes it, offered or retired.
+  const historyNames = plainFunctionCallNames(body.input);
+  if (Array.isArray(body.tools)) request.tools = normalizeResponsesTools(body.tools, historyNames);
+  const flatName = flatToolNamer(request.tools, historyNames);
 
   const instructionMessages: InstructionMessage[] = [];
   const input = body.input;
@@ -1338,7 +1340,7 @@ function normalizeChatTools(tools: unknown[]): CanonicalFunctionTool[] | undefin
  *   `computer_use_preview`, `mcp`, `local_shell`, ...) and freeform `custom` tools are dropped: a Chat
  *   Completions or Messages seller can run none of them, and an unknown tool type would fail the request.
  */
-function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | undefined {
+function normalizeResponsesTools(tools: unknown[], reserved: ReadonlySet<string>): CanonicalFunctionTool[] | undefined {
   const functionTool = (tool: Record<string, unknown>): CanonicalFunctionTool | null => {
     if (tool.type !== 'function' || typeof tool.name !== 'string' || tool.name.length === 0) return null;
     const entry: CanonicalFunctionTool = { name: tool.name, parameters: toolParameters(tool.parameters) };
@@ -1346,10 +1348,11 @@ function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | un
     return entry;
   };
   const objects = tools.filter((raw): raw is Record<string, unknown> => Boolean(raw) && typeof raw === 'object' && !Array.isArray(raw));
-  // Plain functions keep their names whatever comes first; namespaced ones take what is left.
-  const taken = new Set(objects
+  // Plain functions keep their names whatever comes first, as do plain functions the history called;
+  // namespaced ones take what is left.
+  const taken = new Set([...reserved, ...objects
     .filter((tool) => tool.type === 'function' && typeof tool.name === 'string' && tool.name.length > 0)
-    .map((tool) => tool.name as string));
+    .map((tool) => tool.name as string)]);
 
   const out: CanonicalFunctionTool[] = [];
   for (const tool of objects) {
@@ -1373,6 +1376,20 @@ function normalizeResponsesTools(tools: unknown[]): CanonicalFunctionTool[] | un
   return out.length > 0 ? out : undefined;
 }
 
+/** The names of the plain functions (no namespace) a Responses request's history called. */
+function plainFunctionCallNames(input: unknown): Set<string> {
+  const names = new Set<string>();
+  if (!Array.isArray(input)) return names;
+  for (const item of input) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const { type, name, namespace } = item as Record<string, unknown>;
+    if (type !== 'function_call' || typeof name !== 'string' || name.length === 0) continue;
+    if (typeof namespace === 'string' && namespace.length > 0) continue;
+    names.add(name);
+  }
+  return names;
+}
+
 /** The flat name of the function `name` of `namespace` in one request. */
 type FlatToolNamer = (namespace: string, name: string) => string;
 
@@ -1381,8 +1398,8 @@ type FlatToolNamer = (namespace: string, name: string) => string;
  * history) gets a prefixed name no offered tool has, the same each time, so the seller never reads an old call
  * and its result as a call of an unrelated tool offered now.
  */
-function flatToolNamer(tools: CanonicalFunctionTool[] | undefined): FlatToolNamer {
-  const taken = new Set((tools ?? []).map((tool) => tool.name));
+function flatToolNamer(tools: CanonicalFunctionTool[] | undefined, reserved: ReadonlySet<string>): FlatToolNamer {
+  const taken = new Set([...reserved, ...(tools ?? []).map((tool) => tool.name)]);
   const retired = new Map<string, string>();
   return (namespace, name) => {
     const tool = tools?.find((candidate) => candidate.origin?.namespace === namespace && candidate.origin.name === name);

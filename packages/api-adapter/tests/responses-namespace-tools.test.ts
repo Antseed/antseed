@@ -176,6 +176,35 @@ describe('Responses tools sent to a chat seller', () => {
     expect(toolNames(chat)).toEqual(['docs__lookup']);
   });
 
+  it('keeps a namespace function apart from a plain function the history called that is no longer offered', () => {
+    const { chat, namespacedTools } = translate(request([{ type: 'namespace', name: 'docs', description: 'Docs.', tools: [fn('lookup')] }], {
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Look it up.' }] },
+        { type: 'function_call', call_id: 'call_1', name: 'lookup', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_1', output: 'old result' },
+      ],
+    }));
+    const calls = chat.messages.flatMap((message: Json) => message.tool_calls ?? []).map((call: Json) => call.function.name);
+    // The old plain call keeps its name; the namespace function offered now takes another, and maps back.
+    expect(calls).toEqual(['lookup']);
+    expect(toolNames(chat)).toEqual(['docs__lookup']);
+    expect(namespacedTools).toEqual({ docs__lookup: { namespace: 'docs', name: 'lookup' } });
+  });
+
+  it('keeps a retired namespace call apart from a plain function the history called', () => {
+    const { chat } = translate(request([fn('exec_command')], {
+      input: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Look it up.' }] },
+        { type: 'function_call', call_id: 'call_1', name: 'docs__lookup', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_1', output: 'plain result' },
+        { type: 'function_call', call_id: 'call_2', name: 'lookup', namespace: 'docs', arguments: '{}' },
+        { type: 'function_call_output', call_id: 'call_2', output: 'namespace result' },
+      ],
+    }));
+    const calls = chat.messages.flatMap((message: Json) => message.tool_calls ?? []).map((call: Json) => call.function.name);
+    expect(calls).toEqual(['docs__lookup', 'docs__lookup_2']);
+  });
+
   it('maps nothing for a request without namespaces', () => {
     expect(translate(request([fn('exec_command')])).namespacedTools).toEqual({});
   });
