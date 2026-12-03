@@ -354,17 +354,22 @@ function prepareRequestBody(
 // developer message means the same to the model and is cached, and it is how
 // Codex itself sends its system prompt, so non-empty `instructions` open `input`
 // as one. An `input` that is neither a string nor a list is left for the backend
-// to refuse, with the `instructions` beside it, so nothing the client sent is lost.
+// to refuse, with the `instructions` beside it, so nothing the client sent is lost,
+// and a stored or chained response keeps its `instructions` as sent.
 function normalizeInput(body: Record<string, unknown>): void {
   if (typeof body.input === 'string') {
     body.input = [{ role: 'user', content: body.input }];
   }
   if (typeof body.instructions !== 'string') return;
-  if (body.input !== undefined && !Array.isArray(body.input)) return;
+  // A stored or chained response keeps its `instructions` to its own turn; as an
+  // input message they would carry into every response that continues from it.
+  if (body.store === true || body.previous_response_id !== undefined || body.conversation !== undefined) return;
+  const input = body.input;
+  if (input !== undefined && !Array.isArray(input)) return;
   const instructions = body.instructions;
   delete body.instructions;
   if (!instructions) return;
-  body.input = [{ role: 'developer', content: [{ type: 'input_text', text: instructions }] }, ...((body.input as unknown[] | undefined) ?? [])];
+  body.input = [{ role: 'developer', content: [{ type: 'input_text', text: instructions }] }, ...(input ?? [])];
 }
 
 function parseClientStreamRequestedHeader(headers: Record<string, string>): boolean | undefined {

@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- `provider-openai-responses` (the Codex test plugin): a system prompt sent in `instructions` is cached again on gpt-6.2 models. The plugin sends `instructions` as the opening developer message of `input`, the way Codex does, because the backend leaves `instructions` out of the prompt it caches on those models, so no turn after the first read them from the cache. Cache hits still need the client to reuse a session (`session_id`, `session-id` or `prompt_cache_key`); the plugin names no session of its own. Messages already in `input` stay where the client put them, and an `input` that is neither a string nor a list goes to the backend unchanged.
+- `provider-openai-responses` (the Codex test plugin): a system prompt sent in `instructions` is cached again on gpt-6.2 models. The plugin sends `instructions` as the opening developer message of `input`, the way Codex does, because the backend leaves `instructions` out of the prompt it caches on those models, so no turn after the first read them from the cache. Cache hits still need the client to reuse a session (`session_id`, `session-id` or `prompt_cache_key`); the plugin names no session of its own. Messages already in `input` stay where the client put them; an `input` that is neither a string nor a list, and a stored or chained response (`store: true`, `previous_response_id`, `conversation`), keep `instructions` as sent.
 
 ## 2026-12-03 — CLI 0.1.273, Node 0.2.200, Desktop 0.2.106
 

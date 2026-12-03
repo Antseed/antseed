@@ -422,77 +422,59 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('sends instructions as the opening developer message and leaves the client\'s messages where it put them', async () => {
-    const authFile = writeAuthFile({
-      tokens: {
-        access_token: makeJwt({}),
-        account_id: 'acct-file',
-      },
-    });
-    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ id: 'resp_1' }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    }));
-    globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-    const provider = plugin.createProvider({
-      OPENAI_RESPONSES_AUTH_FILE: authFile,
-      ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
-    });
-    const send = async (body: Record<string, unknown>) => {
-      await provider.handleRequest({
-        requestId: 'req-instructions',
-        method: 'POST',
-        path: '/v1/responses',
-        headers: { 'content-type': 'application/json' },
-        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', ...body })),
-      });
-      const calls = fetchMock.mock.calls;
-      return JSON.parse(new TextDecoder().decode(
-        (calls[calls.length - 1] as [string, RequestInit])[1].body as Uint8Array,
-      )) as Record<string, unknown>;
-    };
-
+  describe('shapes input the way the backend takes it', () => {
     const user = { role: 'user', content: [{ type: 'input_text', text: 'hi' }] };
     const system = { role: 'system', content: 'Be brief.' };
     const developer = { role: 'developer', content: [{ type: 'input_text', text: 'Be brief.' }] };
 
-    // On gpt-6.2 the backend leaves `instructions` out of the cached prompt; a leading developer message is cached.
-    const withInstructions = await send({ instructions: 'Be brief.', input: [user] });
-    expect(withInstructions.instructions).toBeUndefined();
-    expect(withInstructions.input).toEqual([developer, user]);
+    it.each([
+      // On gpt-6.2 the backend leaves `instructions` out of the cached prompt; a leading developer message is cached.
+      ['instructions open the input as a developer message', { instructions: 'Be brief.', input: [user] }, undefined, [developer, user]],
+      // The backend refuses a string input, with or without instructions.
+      ['a string input becomes a user message after the instructions', { instructions: 'Be brief.', input: 'hi' }, undefined, [developer, { role: 'user', content: 'hi' }]],
+      ['a string input without instructions becomes a user message', { input: 'hi' }, undefined, [{ role: 'user', content: 'hi' }]],
+      ['instructions alone become the only input message', { instructions: 'Be brief.' }, undefined, [developer]],
+      ['empty instructions add no message', { instructions: '', input: [user] }, undefined, [user]],
+      ['a system message stays where the client put it', { input: [system, user] }, undefined, [system, user]],
+      ['a developer message stays where the client put it', { input: [developer, user] }, undefined, [developer, user]],
+      // Neither a string nor a list: sent as is, instructions beside it, so the client's message is never replaced.
+      ['an input that is not a list keeps its instructions', { instructions: 'Be brief.', input: user }, 'Be brief.', user],
+      // Stored and chained responses keep instructions to their own turn, as the Responses API does.
+      ['a stored response keeps its instructions', { instructions: 'Be brief.', input: [user], store: true }, 'Be brief.', [user]],
+      ['a chained response keeps its instructions', { instructions: 'Be brief.', input: [user], previous_response_id: 'resp_1' }, 'Be brief.', [user]],
+      ['a conversation turn keeps its instructions', { instructions: 'Be brief.', input: [user], conversation: 'conv_1' }, 'Be brief.', [user]],
+    ] as Array<[string, Record<string, unknown>, string | undefined, unknown]>)('%s', async (_name, request, instructions, input) => {
+      const authFile = writeAuthFile({
+        tokens: {
+          access_token: makeJwt({}),
+          account_id: 'acct-file',
+        },
+      });
+      const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ id: 'resp_1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }));
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    // The backend refuses a string input, with or without instructions.
-    const stringWithInstructions = await send({ instructions: 'Be brief.', input: 'hi' });
-    expect(stringWithInstructions.instructions).toBeUndefined();
-    expect(stringWithInstructions.input).toEqual([developer, { role: 'user', content: 'hi' }]);
+      const provider = plugin.createProvider({
+        OPENAI_RESPONSES_AUTH_FILE: authFile,
+        ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
+      });
+      await provider.handleRequest({
+        requestId: 'req-input-shape',
+        method: 'POST',
+        path: '/v1/responses',
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', ...request })),
+      });
+      const sent = JSON.parse(new TextDecoder().decode(
+        (fetchMock.mock.calls[0] as [string, RequestInit])[1].body as Uint8Array,
+      )) as Record<string, unknown>;
 
-    // Empty instructions add no message.
-    const emptyInstructions = await send({ instructions: '', input: [user] });
-    expect(emptyInstructions.instructions).toBeUndefined();
-    expect(emptyInstructions.input).toEqual([user]);
-
-    // An input that is neither a string nor a list goes to the backend as sent, instructions beside it, so the
-    // client's message is never replaced.
-    const messageObject = await send({ instructions: 'Be brief.', input: user });
-    expect(messageObject.instructions).toBe('Be brief.');
-    expect(messageObject.input).toEqual(user);
-
-    // Instructions alone become the only input message.
-    const instructionsOnly = await send({ instructions: 'Be brief.' });
-    expect(instructionsOnly.instructions).toBeUndefined();
-    expect(instructionsOnly.input).toEqual([developer]);
-
-    const systemInInput = await send({ input: [system, user] });
-    expect(systemInInput.instructions).toBeUndefined();
-    expect(systemInInput.input).toEqual([system, user]);
-
-    const developerInInput = await send({ input: [developer, user] });
-    expect(developerInInput.instructions).toBeUndefined();
-    expect(developerInInput.input).toEqual([developer, user]);
-
-    expect((await send({ input: 'hi' })).input).toEqual([{ role: 'user', content: 'hi' }]);
-    rmSync(dirname(authFile), { recursive: true, force: true });
+      expect(sent.instructions).toBe(instructions);
+      expect(sent.input).toEqual(input);
+      rmSync(dirname(authFile), { recursive: true, force: true });
+    });
   });
 
   it('forces upstream streaming and collapses SSE for non-stream callers', async () => {
