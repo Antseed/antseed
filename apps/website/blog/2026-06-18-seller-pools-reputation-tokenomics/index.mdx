@@ -125,6 +125,8 @@ That answer does not replace usage history. It adds economic context around it.
 
 A seller cannot buy a good reputation with stake alone. The pool becomes meaningful only when paired with recognized usage.
 
+Staking isn't required to sell. A seller with no pool is still paid in USDC for what it serves, but it earns no usage points.
+
 ## The lANTS NFT
 
 When stakers lock ANTS into a seller pool, they choose how long the lock should last. The position is represented by an NFT called **lANTS**.
@@ -157,7 +159,7 @@ Here is the basic flow:
 3. The contract records the settled USDC volume
 4. Optional metadata can also record request or token counts
 
-For each settlement, the protocol records usage points for the buyer and seller. Those points are weighted by the seller pool's locked support for that epoch.
+For each settlement, the protocol records usage points for the buyer and seller. Those points are weighted by the seller pool's locked support for that epoch. They are counted after the reward policies, so proven wash trading earns nothing and verification results scale the points up or down.
 
 In plain English:
 
@@ -171,11 +173,11 @@ Seller pools combine two signals that are stronger together than apart.
 
 | Signal | What It Means |
 | --- | --- |
-| Buyer-authorized settlement | Usage history is real and verified |
+| Buyer-authorized settlement | Usage history is paid for and signed by the buyer |
 | Locked ANTS behind an agent ID | There is long-term commitment to the service |
 | Both together | The provider is more credible and harder to fake |
 
-This makes routing better because buyers and routers can inspect more than a single number. They can look at real settlement history, pool support, lock duration, restaking behavior, and service quality metrics together.
+This makes routing better. Each buyer's app scores every seller from 0 to 100 using pool power, recognized usage, verified identity and model checks, and automatic routing only uses sellers at or above the buyer's minimum score. See [Reputation](/docs/reputation/).
 
 ## Anti-Abuse Protections
 
@@ -302,6 +304,8 @@ Seller pools create a loop between usage, rewards, and reputation.
 
 ### Flow 1: Direct Claim and Stake
 
+Staking happens in the staking dashboard (see [Staking and rewards](/docs/provide/staking/)).
+
 Buyers who earn ANTS from recognized usage can:
 
 - Claim their rewards
@@ -396,7 +400,7 @@ Seller pools help buyers and routers ask better questions:
 - How long is that support committed?
 - Did the seller restake earned rewards?
 
-No single metric answers everything. Seller pools add the missing economic context around settlement data.
+No single metric answers everything. The buyer's trust score uses pool power, recognized usage, verified identity and model checks. Settlement history and ghost channels are shown next to it but don't change the number. Seller pools add the missing economic context around settlement data.
 
 ## Why Buyers Matter
 
