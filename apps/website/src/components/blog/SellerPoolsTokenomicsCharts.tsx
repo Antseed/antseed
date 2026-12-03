@@ -22,6 +22,10 @@ const EARLY_WITHDRAW_BURN_SHARE = 0.025;
 const TEAM_SHARE = 15;
 const RESERVE_SHARE = 15;
 const VERIFICATION_SHARE = 10;
+// AIP-6 splits the 10% bucket: 4% verification, 4% client builders, 2% referrals.
+const VERIFICATION_ONLY_SHARE = 4;
+const CLIENT_BUILDERS_SHARE = 4;
+const REFERRALS_SHARE = 2;
 const STAKER_MAX_SHARE = 40;
 const STAKER_MIN_SHARE = 2;
 const BUYER_MIN_SHARE = 5;
@@ -46,6 +50,8 @@ const COLORS = {
   remainderBurn: '#a35f5f',
   exitBurn: '#b47a68',
   verification: '#4f93a3',
+  builders: '#6aa7b3',
+  referrals: '#8cbcc5',
   buyers: '#9b6f96',
   sellers: '#5f7fa8',
   stakers: '#6f9a7e',
@@ -55,7 +61,9 @@ const COLORS = {
 const EMISSION_LEDGER = [
   {label: 'Contributors', shareLabel: '15%', shareValue: TEAM_SHARE, color: COLORS.team},
   {label: 'Antseed Foundation', shareLabel: '15%', shareValue: RESERVE_SHARE, color: COLORS.reserve},
-  {label: 'Verification', shareLabel: '10%', shareValue: VERIFICATION_SHARE, color: COLORS.verification},
+  {label: 'Verification', shareLabel: '4%', shareValue: VERIFICATION_ONLY_SHARE, color: COLORS.verification},
+  {label: 'Client builders', shareLabel: '4%', shareValue: CLIENT_BUILDERS_SHARE, color: COLORS.builders},
+  {label: 'Referrals', shareLabel: '2%', shareValue: REFERRALS_SHARE, color: COLORS.referrals},
   {label: 'Seller-pool stakers', shareLabel: '2-40%', shareValue: STAKER_MAX_SHARE, color: COLORS.stakers},
   {label: 'Sellers / operators', shareLabel: '5-10%', shareValue: SELLER_MAX_SHARE, color: COLORS.sellers},
   {label: 'Buyers', shareLabel: '5-10%', shareValue: BUYER_MAX_SHARE, color: COLORS.buyers},
@@ -556,7 +564,9 @@ function WeeklyEmissionStackedAreas() {
     {label: 'Stakers', color: COLORS.stakers, get: (row: ModelRow) => row.stakers},
     {label: 'Sellers', color: COLORS.sellers, get: (row: ModelRow) => row.sellers},
     {label: 'Buyers', color: COLORS.buyers, get: (row: ModelRow) => row.buyers},
-    {label: 'Verification', color: COLORS.verification, get: (row: ModelRow) => row.verification},
+    {label: 'Verification', color: COLORS.verification, get: (row: ModelRow) => row.verification * VERIFICATION_ONLY_SHARE / VERIFICATION_SHARE},
+    {label: 'Client builders', color: COLORS.builders, get: (row: ModelRow) => row.verification * CLIENT_BUILDERS_SHARE / VERIFICATION_SHARE},
+    {label: 'Referrals', color: COLORS.referrals, get: (row: ModelRow) => row.verification * REFERRALS_SHARE / VERIFICATION_SHARE},
     {label: 'Antseed Foundation', color: COLORS.reserve, get: (row: ModelRow) => row.baseReserve},
     {label: 'Contributors', color: COLORS.team, get: (row: ModelRow) => row.team},
   ];
@@ -650,7 +660,9 @@ export function SellerPoolsOverviewChart() {
         {label: 'Stakers', color: COLORS.stakers, values: rows.map((row) => row.stakersTotal)},
         {label: 'Sellers', color: COLORS.sellers, values: rows.map((row) => ALREADY_EMITTED_SELLERS + row.sellersTotal)},
         {label: 'Buyers', color: COLORS.buyers, values: rows.map((row) => ALREADY_EMITTED_BUYERS + row.buyersTotal)},
-        {label: 'Verification', color: COLORS.verification, values: rows.map((row) => row.verificationTotal)},
+        {label: 'Verification', color: COLORS.verification, values: rows.map((row) => row.verificationTotal * VERIFICATION_ONLY_SHARE / VERIFICATION_SHARE)},
+        {label: 'Client builders', color: COLORS.builders, values: rows.map((row) => row.verificationTotal * CLIENT_BUILDERS_SHARE / VERIFICATION_SHARE)},
+        {label: 'Referrals', color: COLORS.referrals, values: rows.map((row) => row.verificationTotal * REFERRALS_SHARE / VERIFICATION_SHARE)},
         {label: 'Antseed Foundation', color: COLORS.reserve, values: rows.map((row) => ALREADY_EMITTED_RESERVE + row.fixedReserveTotal - START_RESERVE)},
         {label: 'Contributors', color: COLORS.team, values: rows.map((row) => ALREADY_EMITTED_TEAM + row.teamTotal - START_TEAM)},
       ]}
@@ -683,7 +695,7 @@ export function SellerPoolsAllocationChart() {
         ))}
       </div>
       <p className={styles.formula}>
-        Fixed: 15 contributors + 15 Antseed Foundation + 10 verification. Dynamic: stakers 2-40, buyers 5-10, sellers/operators 5-10, with usage ranges based on recognized settled USDC volume.
+        Fixed: 15 contributors + 15 Antseed Foundation + 10 verification and growth (4 verification, 4 client builders, 2 referrals). Dynamic: stakers 2-40, buyers 5-10, sellers/operators 5-10, with usage ranges based on recognized settled USDC volume.
       </p>
       <p className={styles.projectionNote}>{PROJECTION_NOTE}</p>
     </figure>

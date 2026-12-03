@@ -37,7 +37,7 @@ This is not the full tokenomics system. It is the first layer.
 
 We are also working on the second layer, focused on **liquid inference**: a broader market structure for routing, liquidity, and inference capacity. But before that layer can work well, the network needs a strong foundation for reputation. That foundation starts here.
 
-We are building this while Antseed is already serving close to **1,000 active users**. That has been both exciting and humbling. We are moving fast, and when you move fast, you can make mistakes. Our commitment is to fix them quickly, keep improving in public, and keep listening to the people actually using the network. The support and usage from the community has honestly been overwhelming, and it is pushing us to make the system better every week.
+We are building this while Antseed is already serving more than **40,000 active users**. That has been both exciting and humbling. We are moving fast, and when you move fast, you can make mistakes. Our commitment is to fix them quickly, keep improving in public, and keep listening to the people actually using the network. The support and usage from the community has honestly been overwhelming, and it is pushing us to make the system better every week.
 
 <!-- truncate -->
 
@@ -189,7 +189,7 @@ Seller pools are designed to make wash trading harder to reward. Fake volume has
 
 A trustworthy market cannot depend only on payments and stake. It also needs people and software constantly checking whether the network is doing what sellers say it is doing.
 
-That is why 10% of the epoch allocation is reserved for **verification**.
+That is why verification gets its own share of each epoch: 10% today, and 4% once the [AIP-6](https://aips.antseed.com/aip-6/) split takes effect.
 
 The verification pool is for the people who help validate the network: buyers, routers, providers, researchers, and future verifier operators who contribute useful checks, dispute signals, monitoring, and anti-abuse work. In other words, the network should be validated by the people who serve and use the network.
 
@@ -229,7 +229,7 @@ The fixed parts are easy to understand:
 
 - **Contributors:** 15%
 - **Antseed Foundation:** 15%
-- **Verification:** 10%
+- **Verification and growth:** 10%, split into 4% verification, 4% client builders and 2% referrals
 
 The dynamic parts depend on what is actually happening in the network:
 
@@ -244,7 +244,9 @@ The **dynamic ranges** are what make this model different from a fixed emissions
 | Seller-Pool Stakers | 2-40% cap | Dynamic rewards for locked seller-pool support; the budget grows with active stake and is capped each week |
 | Sellers / Operators | 5-10% | Dynamic direct usage rewards for serving recognized usage |
 | Buyers | 5-10% | Dynamic direct usage rewards for creating recognized demand |
-| Verification | 10% | Rewards for network validation: behavioral fingerprinting, TEE and capability checks, anti-abuse work, dispute signals, and verifier infrastructure |
+| Verification | 4% | Rewards for network validation: behavioral fingerprinting, TEE and capability checks, anti-abuse work, dispute signals, and verifier infrastructure |
+| Client builders | 4% | Rewards for the builders of the software (Desktop, CLI, third-party apps) that brings recognized usage to the network |
+| Referrals | 2% | Rewards for the wallet that invites a new buyer, and for that buyer during its first 13 weeks |
 | Antseed Foundation | 15% | Long-term ecosystem needs and remainder amounts above the burn cap |
 | Contributors | 15% | Contributor support |
 | Remainder | Variable | Unused dynamic reward budget routes through burn first, then the Antseed Foundation |
