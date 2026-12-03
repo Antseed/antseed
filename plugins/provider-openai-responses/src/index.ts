@@ -15,6 +15,7 @@ import {
   BaseProvider,
   DEFAULT_HTTP_TIMEOUT_MS,
   buildServiceApiProtocols,
+  getHeader,
   parseCsv,
   parseNonNegativeNumber,
   parseServiceAliasMap,
@@ -352,14 +353,6 @@ function parseClientStreamRequestedHeader(headers: Record<string, string>): bool
   const value = getHeader(headers, CLIENT_STREAM_REQUESTED_HEADER);
   if (!value) return undefined;
   return value.toLowerCase() === 'true';
-}
-
-function getHeader(headers: Record<string, string>, name: string): string {
-  const normalizedName = name.toLowerCase();
-  for (const [headerName, value] of Object.entries(headers)) {
-    if (headerName.toLowerCase() === normalizedName) return value;
-  }
-  return '';
 }
 
 function withoutHeaders(headers: Record<string, string>, ...names: string[]): Record<string, string> {

@@ -272,7 +272,7 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
     input.push({
       type: 'message',
       role: 'developer',
-      content: renderCanonicalContentToOpenAIResponses([{ type: 'text', text: request.instructions }], 'user'),
+      content: renderCanonicalContentToOpenAIResponses([{ type: 'text', text: request.instructions }], 'developer'),
     });
   }
 
@@ -1013,7 +1013,7 @@ function renderCanonicalContentToOpenAIChat(content: CanonicalContentPart[]): st
   return rendered;
 }
 
-function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[], role: 'user' | 'assistant'): unknown[] {
+function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[], role: 'user' | 'assistant' | 'developer'): unknown[] {
   const textType = role === 'assistant' ? 'output_text' : 'input_text';
   const rendered: unknown[] = [];
   for (const part of content) {
