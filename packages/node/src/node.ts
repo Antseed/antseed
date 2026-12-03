@@ -2063,7 +2063,6 @@ export class AntseedNode extends EventEmitter {
   private _wireConnection(conn: PeerConnection, peerId: PeerId): void {
     const decoder = new FrameDecoder();
     conn.on("message", (data: Uint8Array) => {
-      this._keepalives.get(peerId)?.handleInbound();
       let frames: ReturnType<typeof decoder.feed>;
       try {
         frames = decoder.feed(data);
@@ -2178,7 +2177,7 @@ export class AntseedNode extends EventEmitter {
             }));
           }
         },
-        queuedBytes: () => conn.bufferedBytes,
+        receivedBytes: () => conn.receivedBytes,
         onDead: () => {
           if (conn.state !== ConnectionState.Open && conn.state !== ConnectionState.Authenticated) return;
           debugWarn(`[Node] Keepalive timeout for ${peerId.slice(0, 12)}...`);

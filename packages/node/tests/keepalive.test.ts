@@ -19,39 +19,46 @@ describe('KeepaliveManager', () => {
 
   it('does not count a ping as missed when bytes arrived after it', () => {
     const onDead = vi.fn();
-    const keepalive = new KeepaliveManager({ sendPing: () => {}, onDead }, config);
+    let received = 0;
+    const keepalive = new KeepaliveManager(
+      { sendPing: () => {}, onDead, receivedBytes: () => received },
+      config,
+    );
     keepalive.start();
     for (let i = 0; i < 20; i++) {
       vi.advanceTimersByTime(250);
-      keepalive.handleInbound();
+      received += 100_000;
     }
     expect(onDead).not.toHaveBeenCalled();
     expect(keepalive.missedPongs).toBe(0);
   });
 
-  it('does not count a ping as missed when the peer read some of what was queued', () => {
-    const onDead = vi.fn();
-    let queued = 10_000_000;
-    const keepalive = new KeepaliveManager(
-      { sendPing: () => {}, onDead, queuedBytes: () => queued },
-      config,
-    );
-    keepalive.start();
-    for (let i = 0; i < 20; i++) {
-      vi.advanceTimersByTime(250);
-      queued -= 100_000;
-    }
-    expect(onDead).not.toHaveBeenCalled();
-  });
-
-  it('declares a peer dead when its queue stops draining and nothing arrives', () => {
+  it('declares a peer dead when nothing arrives', () => {
     const onDead = vi.fn();
     const keepalive = new KeepaliveManager(
-      { sendPing: () => {}, onDead, queuedBytes: () => 10_000_000 },
+      { sendPing: () => {}, onDead, receivedBytes: () => 10_000_000 },
       config,
     );
     keepalive.start();
     vi.advanceTimersByTime(2_600);
+    expect(onDead).toHaveBeenCalledOnce();
+  });
+
+  it('leaves earlier misses counted when bytes arrive after a later ping', () => {
+    const onDead = vi.fn();
+    let received = 0;
+    const keepalive = new KeepaliveManager(
+      { sendPing: () => {}, onDead, receivedBytes: () => received },
+      config,
+    );
+    keepalive.start();
+    vi.advanceTimersByTime(1_600); // pings at 0 and 1000 time out with nothing received
+    expect(keepalive.missedPongs).toBe(2);
+    vi.advanceTimersByTime(800);
+    received += 1_000; // bytes arrive after the ping at 2000, before its timeout
+    vi.advanceTimersByTime(200);
+    expect(keepalive.missedPongs).toBe(2);
+    vi.advanceTimersByTime(1_000); // the ping at 3000 times out with nothing received
     expect(onDead).toHaveBeenCalledOnce();
   });
 });

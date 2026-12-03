@@ -209,6 +209,7 @@ export class PeerConnection extends EventEmitter {
   private _remoteAddress: string | null = null;
   private _failureReason: Error | null = null;
   private _backlog: Promise<void> | null = null;
+  private _receivedBytes = 0;
 
   constructor(config: ConnectionConfig) {
     super();
@@ -273,6 +274,7 @@ export class PeerConnection extends EventEmitter {
     });
 
     channel.onMessage((msg: string | Buffer) => {
+      this._receivedBytes += typeof msg === "string" ? Buffer.byteLength(msg) : msg.length;
       if (typeof msg === "string") {
         this.emit("message", new TextEncoder().encode(msg));
       } else {
@@ -325,6 +327,7 @@ export class PeerConnection extends EventEmitter {
     };
 
     socket.on("data", (chunk: Buffer) => {
+      this._receivedBytes += chunk.length;
       deliver(new Uint8Array(chunk));
     });
 
@@ -465,6 +468,14 @@ export class PeerConnection extends EventEmitter {
   get bufferedBytes(): number {
     if (this._dataChannel) return this._dataChannel.isOpen() ? this._dataChannel.bufferedAmount() : 0;
     return this._rawSocket?.writableLength ?? 0;
+  }
+
+  /**
+   * Bytes received from the peer so far, counted as they arrive: also partway
+   * through an encrypted record, which is delivered only once all of it is in.
+   */
+  get receivedBytes(): number {
+    return this._receivedBytes;
   }
 
   /**
