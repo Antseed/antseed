@@ -474,36 +474,42 @@ describe('provider-openai-responses plugin', () => {
       OPENAI_RESPONSES_AUTH_FILE: authFile,
       ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
     });
-    const send = (body: Record<string, unknown>) => provider.handleRequest({
-      requestId: 'req-instructions',
-      method: 'POST',
-      path: '/v1/responses',
-      headers: { 'content-type': 'application/json' },
-      body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', ...body })),
-    });
-    const sentBody = (call: number) => JSON.parse(new TextDecoder().decode(
-      (fetchMock.mock.calls[call] as [string, RequestInit])[1].body as Uint8Array,
-    )) as Record<string, unknown>;
+    const send = async (body: Record<string, unknown>) => {
+      await provider.handleRequest({
+        requestId: 'req-instructions',
+        method: 'POST',
+        path: '/v1/responses',
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', ...body })),
+      });
+      const calls = fetchMock.mock.calls;
+      return JSON.parse(new TextDecoder().decode(
+        (calls[calls.length - 1] as [string, RequestInit])[1].body as Uint8Array,
+      )) as Record<string, unknown>;
+    };
 
     const user = { role: 'user', content: [{ type: 'input_text', text: 'hi' }] };
     const system = { role: 'system', content: 'Be brief.' };
     const developer = { role: 'developer', content: [{ type: 'input_text', text: 'Be brief.' }] };
-    await send({ instructions: 'Be brief.', input: [user] });
-    await send({ instructions: 'Be brief.', input: 'hi' });
-    await send({ input: [system, user] });
-    await send({ input: [developer, user] });
-    await send({ input: 'hi' });
 
-    expect(sentBody(0).instructions).toBe('Be brief.');
-    expect(sentBody(0).input).toEqual([user]);
+    const withInstructions = await send({ instructions: 'Be brief.', input: [user] });
+    expect(withInstructions.instructions).toBe('Be brief.');
+    expect(withInstructions.input).toEqual([user]);
+
     // The backend refuses a string input, with or without instructions.
-    expect(sentBody(1).instructions).toBe('Be brief.');
-    expect(sentBody(1).input).toEqual([{ role: 'user', content: 'hi' }]);
-    expect(sentBody(2).instructions).toBeUndefined();
-    expect(sentBody(2).input).toEqual([system, user]);
-    expect(sentBody(3).instructions).toBeUndefined();
-    expect(sentBody(3).input).toEqual([developer, user]);
-    expect(sentBody(4).input).toEqual([{ role: 'user', content: 'hi' }]);
+    const stringWithInstructions = await send({ instructions: 'Be brief.', input: 'hi' });
+    expect(stringWithInstructions.instructions).toBe('Be brief.');
+    expect(stringWithInstructions.input).toEqual([{ role: 'user', content: 'hi' }]);
+
+    const systemInInput = await send({ input: [system, user] });
+    expect(systemInInput.instructions).toBeUndefined();
+    expect(systemInInput.input).toEqual([system, user]);
+
+    const developerInInput = await send({ input: [developer, user] });
+    expect(developerInInput.instructions).toBeUndefined();
+    expect(developerInInput.input).toEqual([developer, user]);
+
+    expect((await send({ input: 'hi' })).input).toEqual([{ role: 'user', content: 'hi' }]);
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 

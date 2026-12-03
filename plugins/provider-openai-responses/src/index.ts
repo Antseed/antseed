@@ -325,12 +325,15 @@ function prepareRequestBody(
     // no session header of its own. The session is the client's to name: without a
     // key or a header the request goes out with none, as it would to the backend
     // directly.
-    let headers = withoutHeader(request.headers, CLIENT_STREAM_REQUESTED_HEADER);
     const promptCacheKey = typeof parsed.prompt_cache_key === 'string' ? parsed.prompt_cache_key.trim() : '';
-    if (promptCacheKey && !getHeader(headers, SESSION_ID_HEADER).trim() && !getHeader(headers, CLIENT_SESSION_ID_HEADER).trim()) {
-      headers = withoutHeader(withoutHeader(headers, SESSION_ID_HEADER), CLIENT_SESSION_ID_HEADER);
-      headers[SESSION_ID_HEADER] = promptCacheKey;
-    }
+    const sessionFromCacheKey = promptCacheKey.length > 0
+      && !getHeader(request.headers, SESSION_ID_HEADER).trim()
+      && !getHeader(request.headers, CLIENT_SESSION_ID_HEADER).trim();
+    // A blank session header the key replaces goes too.
+    const headers = sessionFromCacheKey
+      ? withoutHeaders(request.headers, CLIENT_STREAM_REQUESTED_HEADER, SESSION_ID_HEADER, CLIENT_SESSION_ID_HEADER)
+      : withoutHeaders(request.headers, CLIENT_STREAM_REQUESTED_HEADER);
+    if (sessionFromCacheKey) headers[SESSION_ID_HEADER] = promptCacheKey;
 
     return {
       request: {
@@ -359,11 +362,11 @@ function getHeader(headers: Record<string, string>, name: string): string {
   return '';
 }
 
-function withoutHeader(headers: Record<string, string>, name: string): Record<string, string> {
-  const normalizedName = name.toLowerCase();
+function withoutHeaders(headers: Record<string, string>, ...names: string[]): Record<string, string> {
+  const dropped = new Set(names.map((name) => name.toLowerCase()));
   const next: Record<string, string> = {};
   for (const [headerName, value] of Object.entries(headers)) {
-    if (headerName.toLowerCase() !== normalizedName) next[headerName] = value;
+    if (!dropped.has(headerName.toLowerCase())) next[headerName] = value;
   }
   return next;
 }

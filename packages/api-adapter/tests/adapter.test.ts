@@ -2127,6 +2127,8 @@ describe('transformRequest chat to responses', () => {
     expect(body.stop).toEqual(['END']);
     expect(body.metadata).toEqual({ trace: 'abc' });
     expect(body.user).toBe('user-123');
+    // Without a system prompt the input opens with the conversation itself.
+    expect(body.instructions).toBeUndefined();
     expect(body.input).toEqual([
       { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
     ]);
@@ -2162,16 +2164,6 @@ describe('transformRequest chat to responses', () => {
       { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'and again' }] },
     ]);
 
-    // Without a system prompt the input opens with the conversation itself.
-    const bare = transformRequest({
-      ...request,
-      body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-4.1', messages: [{ role: 'user', content: 'hello' }] })),
-    }, { from: 'openai-chat-completions', to: 'openai-responses' });
-    const bareBody = JSON.parse(new TextDecoder().decode(bare!.request.body)) as Record<string, unknown>;
-    expect(bareBody.instructions).toBeUndefined();
-    expect(bareBody.input).toEqual([
-      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
-    ]);
   });
 
   it('preserves reasoning effort when converting chat completions to responses', () => {

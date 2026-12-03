@@ -272,7 +272,7 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
     input.push({
       type: 'message',
       role: 'developer',
-      content: [{ type: 'input_text', text: request.instructions }],
+      content: renderCanonicalContentToOpenAIResponses([{ type: 'text', text: request.instructions }], 'user'),
     });
   }
 
