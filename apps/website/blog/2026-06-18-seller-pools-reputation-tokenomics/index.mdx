@@ -17,12 +17,6 @@ import {
 
 # Seller Pools: The Trust Layer for Antseed
 
-:::note Updated December 3, 2026
-
-We first published this post in June 2026. We've updated it to match how the network works today: the 4% / 4% / 2% split of the verification bucket under AIP-6, the live verification layer, the 400M stake target, how fees and burns work, the lANTS position, and the release of earlier locked seller rewards.
-
-:::
-
 Seller pools are how Antseed starts turning real usage into trust: payment-backed settlement creates the record, locked ANTS adds durable support behind seller identities, and verification helps the network separate proven service from empty claims.
 
 ## Building the Reputation Layer for an Open AI Market
@@ -33,7 +27,7 @@ That openness is what makes the network powerful. A developer can run a model. A
 
 But openness also creates the hardest problem in any market: **how do you build trust?**
 
-If anyone can show up and claim to be fast, reliable, private, high quality or the best price, buyers need a way to know who has actually delivered. Sellers need a path to earn trust through real usage. Routers need signals they can inspect instead of relying on private rankings. And the network needs incentives that reward useful participation without making fake activity easy to profit from.
+If anyone can show up and claim to be fast, reliable, cheap, private, or high quality, buyers need a way to know who has actually delivered. Sellers need a path to earn trust through real usage. Routers need signals they can inspect instead of relying on private rankings. And the network needs incentives that reward useful participation without making fake activity easy to profit from.
 
 This post introduces the first phase of ANTS token economics: **the reputation layer and utility around seller pools**.
 
@@ -43,7 +37,7 @@ This is not the full tokenomics system. It is the first layer.
 
 We are also working on the second layer, focused on **liquid inference**: a broader market structure for routing, liquidity, and inference capacity. But before that layer can work well, the network needs a strong foundation for reputation. That foundation starts here.
 
-When we first published this post in June, Antseed was serving close to **1,000 active users**. By December it was more than 40,000. That has been both exciting and humbling. We are moving fast, and when you move fast, you can make mistakes. Our commitment is to fix them quickly, keep improving in public, and keep listening to the people actually using the network. The support and usage from the community has honestly been overwhelming, and it is pushing us to make the system better every week.
+We are building this while Antseed is already serving close to **1,000 active users**. That has been both exciting and humbling. We are moving fast, and when you move fast, you can make mistakes. Our commitment is to fix them quickly, keep improving in public, and keep listening to the people actually using the network. The support and usage from the community has honestly been overwhelming, and it is pushing us to make the system better every week.
 
 <!-- truncate -->
 
@@ -54,8 +48,8 @@ Seller pools introduce a simple loop for ANTS:
 1. **Real usage creates reputation.** When buyers pay sellers through Antseed channels, that settled USDC volume becomes recognized usage.
 2. **Good sellers can attract long-term support.** ANTS holders can lock tokens behind a seller identity, creating a public signal that the service has durable backing.
 3. **Rewards follow useful participation.** Sellers, buyers, stakers, and verifiers can earn from the weekly emissions budget, but only inside capped ranges.
-4. **Unused rewards do not quietly become extra rewards.** If a dynamic reward bucket is not fully earned, the unused budget is burned first, up to 30% of that week's total emission. Anything above that goes to the Foundation reserve.
-5. **Fees go to a protocol reserve.** Antseed takes a 4% protocol fee on paid inference. It goes to the protocol reserve, which may fund grants, incentives or buy-and-burn. None of that is committed yet.
+4. **Unused rewards do not quietly become extra yield.** If a dynamic reward bucket is not fully earned, up to 30% of the extra budget gets burned.
+5. **Fees can add another burn path.** Platform and operator-pool fees may be directed to market buy-and-burn, separate from emission routing.
 
 The important change is that ANTS emissions are not just a flat giveaway. They are routed through usage, stake, verification, burn, and Foundation rules so the system can reward growth while reducing the value of fake activity.
 
@@ -125,8 +119,6 @@ That answer does not replace usage history. It adds economic context around it.
 
 A seller cannot buy a good reputation with stake alone. The pool becomes meaningful only when paired with recognized usage.
 
-Staking isn't required to sell. A seller with no pool is still paid in USDC for what it serves, but it earns no usage points.
-
 ## The lANTS NFT
 
 When stakers lock ANTS into a seller pool, they choose how long the lock should last. The position is represented by an NFT called **lANTS**.
@@ -138,9 +130,9 @@ Think of **lANTS as an on-chain receipt** for committed support behind a seller.
 | Staker | Who locked the ANTS |
 | Seller / Agent ID | Which provider is being backed |
 | Amount Locked | How much ANTS was committed |
-| Lock End | When the lock ends |
-
-What counts for rewards is staking power: the ANTS staked multiplied by the weeks left on the lock. A position can be moved to another provider, split, merged or sold, and it keeps its lock. See [lANTS: the NFT that keeps ANTS liquid](/blog/lants/).
+| Lock Window | How long the position is committed |
+| Position Weight | Calculated weight for reward distribution |
+| Status | Whether the position was moved, extended, restaked, or withdrawn |
 
 The lANTS NFT is **not** a profile picture. It is **not** reputation by itself. It is a portable record of committed stake behind a seller identity.
 
@@ -159,7 +151,7 @@ Here is the basic flow:
 3. The contract records the settled USDC volume
 4. Optional metadata can also record request or token counts
 
-For each settlement, the protocol records usage points for the buyer and seller. Those points are weighted by the seller pool's locked support for that epoch. They are counted after the reward policies, so proven wash trading earns nothing and verification results scale the points up or down.
+For each settlement, the protocol records usage points for the buyer and seller. Those points are weighted by the seller pool's locked support for that epoch.
 
 In plain English:
 
@@ -173,11 +165,11 @@ Seller pools combine two signals that are stronger together than apart.
 
 | Signal | What It Means |
 | --- | --- |
-| Buyer-authorized settlement | Usage history is paid for and signed by the buyer |
+| Buyer-authorized settlement | Usage history is real and verified |
 | Locked ANTS behind an agent ID | There is long-term commitment to the service |
 | Both together | The provider is more credible and harder to fake |
 
-This makes routing better. Each buyer's app scores every seller from 0 to 100 using pool power, recognized usage, verified identity and model checks, and automatic routing only uses sellers at or above the buyer's minimum score. See [Reputation](/docs/reputation/).
+This makes routing better because buyers and routers can inspect more than a single number. They can look at real settlement history, pool support, lock duration, restaking behavior, and service quality metrics together.
 
 ## Anti-Abuse Protections
 
@@ -187,9 +179,8 @@ Seller pools are designed to make wash trading harder to reward. Fake volume has
 
 - Signed buyer payment flow
 - Pool-weighted accounting, so stake context matters
-- Dynamic reward ranges, so fake volume cannot simply scale forever
-- Burn and Foundation routing, so unused rewards do not become extra rewards
-- Wash-trading rules, so sellers proven to wash trade earn no reward points
+- Account caps and dynamic reward ranges, so fake volume cannot simply scale forever
+- Burn and Foundation routing, so unused rewards do not become extra yield
 - Verification and anti-abuse policies, so suspicious behavior can be checked and excluded
 
 **No single number is enough.** The goal is not to pretend abuse disappears. The goal is to make reputation harder to fake and make extraction less attractive.
@@ -231,10 +222,7 @@ The fixed parts are easy to understand:
 
 - **Contributors:** 15%
 - **Antseed Foundation:** 15%
-
-One bucket is a ceiling:
-
-- **Verification and growth:** up to 10%, split into 4% verification, 4% client builders and 2% referrals. Verification budget is only minted when auditors earn it.
+- **Verification and growth:** 10%, split into 4% verification, 4% client builders and 2% referrals
 
 The dynamic parts depend on what is actually happening in the network:
 
@@ -242,7 +230,7 @@ The dynamic parts depend on what is actually happening in the network:
 - **Sellers / operators:** 5-10%, based on recognized settled USDC volume
 - **Buyers:** 5-10%, based on recognized settled USDC volume
 
-The **dynamic ranges** are what make this model different from a fixed emissions schedule. The protocol does not need to pay the maximum reward when usage and stake are still early. As real usage grows and more ANTS is locked behind sellers, more of the dynamic budget becomes earned. At the target, a bucket sits halfway between its floor and its ceiling: 21% for stakers at 400M active ANTS, and 7.5% each for buyers and sellers at $1M of recognized volume a week.
+The **dynamic ranges** are what make this model different from a fixed emissions schedule. The protocol does not need to pay the maximum reward when usage and stake are still early. As real usage grows and more ANTS is locked behind sellers, more of the dynamic budget becomes earned.
 
 | Bucket | Allocation | Purpose |
 | --- | ---: | --- |
@@ -256,9 +244,9 @@ The **dynamic ranges** are what make this model different from a fixed emissions
 | Contributors | 15% | Contributor support |
 | Remainder | Variable | Unused dynamic reward budget routes through burn first, then the Antseed Foundation |
 
-The projection uses a conservative stake model. It does not assume the 400M stake target is reached early. Instead, it limits modeled active stake based on projected circulating supply and a gradual participation curve.
+The projection uses a conservative stake model. It does not assume the 500M stake target is reached early. Instead, it limits modeled active stake based on projected circulating supply and a gradual participation curve.
 
-For usage, the projection was made in June, when settled volume was about **$15k per weekly epoch** (about $36k a week by December). It assumes the **$1M per-epoch target** is reached around year two.
+For usage, the projection starts near the current level of about **$15k settled USDC per weekly epoch** and reaches the **$1M per-epoch target** around year two.
 
 When a dynamic budget is not fully earned, the unused part is not redistributed as extra rewards. It routes through the remainder path: burn first, then the Antseed Foundation.
 
@@ -282,15 +270,15 @@ The flow is:
 2. Buyer and seller/operator budgets each grow inside a 5-10% range as recognized settled USDC volume grows toward the $1M per-epoch target
 3. Claimable rewards go to lANTS positions, sellers/operators, or buyers based on weighted usage
 4. Unused dynamic reward budget is settled as a remainder
-5. Remainders burn first, up to 30% of weekly emission, then route to the Foundation reserve
+5. Remainders burn first, up to 30% of weekly emission, then route to the Antseed Foundation
 
 That dynamic-budget remainder is only one burn path. The charts project burn from emission routing and early-withdraw penalties only; fee-driven buy-and-burn is a separate mechanism and **is not projected here**.
 
 | Burn source | What it does |
 | --- | --- |
 | Unused budget burn | When dynamic budgets are not fully earned, unallocated emissions burn first up to the weekly burn cap |
-| Early-withdraw burn | If a locked position exits early, a 5-50% penalty on the principal is burned, making short-term capital less attractive |
-| Protocol-fee buy-and-burn | The 4% protocol fee goes to the protocol reserve, which may fund buy-and-burn. Nothing is committed, and it is **not included in the chart projections**. |
+| Early-withdraw burn | If a locked position exits early, the penalty is burned, making short-term capital less attractive |
+| Market-fee buy-and-burn | Platform and seller-pool operator fees may be used to market-buy ANTS and burn it. This is a separate fee mechanism, **not included in the chart projections**; final rates and activation depend on the contracts and governance parameters. |
 
 The burn shown here is not a single fixed allocation. It can come from unallocated dynamic-budget remainder and early exits from locked positions. Fee-driven market buybacks may add another burn path later, but they are not included in this projection.
 
@@ -303,8 +291,6 @@ The goal is to reward useful, long-term participation with real settlement behin
 Seller pools create a loop between usage, rewards, and reputation.
 
 ### Flow 1: Direct Claim and Stake
-
-Staking happens in the staking dashboard (see [Staking and rewards](/docs/provide/staking/)).
 
 Buyers who earn ANTS from recognized usage can:
 
@@ -324,7 +310,9 @@ That creates a direct loop:
 
 ### Flow 2: Existing Locked Seller Rewards
 
-Earlier locked seller rewards are separate from the seller pools. Since the M002 release, each eligible seller can claim up to 10% of their cumulative locked balance, minus anything already released. The rest stays locked, and sellers proven to wash trade can't claim. See [Legacy emissions](/docs/legacy-emissions/).
+Antseed currently tracks earlier seller ANTS rewards, but those locked rewards are not being used in the new seller-pools protocol.
+
+They are a separate matter from this launch. More information about those tokens will be announced separately, so this post should not be read as changing their status or moving them into the new pool structure.
 
 <SellerPoolsWeeklyRoutingChart />
 
@@ -382,7 +370,7 @@ This includes:
 - Receipt and metering verification
 - Rules that scale down or exclude suspicious usage
 - Verifier rewards for people and systems that improve network trust
-- Consequences for fake usage and model substitution: a DIFF verdict cuts a seller's reputation and reward points, and routing skips it
+- Penalties for fake usage, sybil behavior, model substitution, or incentive extraction
 
 Seller pools connect Layer 1 and Layer 2, while verification strengthens the whole system.
 
@@ -400,7 +388,7 @@ Seller pools help buyers and routers ask better questions:
 - How long is that support committed?
 - Did the seller restake earned rewards?
 
-No single metric answers everything. The buyer's trust score uses pool power, recognized usage, verified identity and model checks. Settlement history and ghost channels are shown next to it but don't change the number. Seller pools add the missing economic context around settlement data.
+No single metric answers everything. Seller pools add the missing economic context around settlement data.
 
 ## Why Buyers Matter
 
@@ -431,7 +419,7 @@ Rewards are programmatic incentives for useful network participation, subject to
 - Caps
 - Locks
 - Verification
-- Early-withdrawal penalties, verification results and wash-trading exclusion
+- Slashing or exclusion rules
 
 ### Not a Shortcut Around Usage
 

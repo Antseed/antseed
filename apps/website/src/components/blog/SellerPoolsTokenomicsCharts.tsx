@@ -32,7 +32,7 @@ const BUYER_MIN_SHARE = 5;
 const BUYER_MAX_SHARE = 10;
 const SELLER_MIN_SHARE = 5;
 const SELLER_MAX_SHARE = 10;
-const STAKE_SHARE_TARGET = 400 * M;
+const STAKE_SHARE_TARGET = 500 * M;
 const START_STAKED_CIRCULATING_SHARE = START_COMMUNITY_STAKE / START_SUPPLY;
 const MAX_STAKED_CIRCULATING_SHARE = 0.55;
 const STAKED_CIRCULATING_RAMP_YEARS = 8;
@@ -79,7 +79,7 @@ const X_TICKS = [
   {week: WEEKS - 1, label: 'Y20'},
 ] as const;
 
-const PROJECTION_NOTE = '* Projection made in June 2026 from that month\'s supply and usage, with verification and growth shown at its 10% ceiling. Not a forecast.';
+const PROJECTION_NOTE = '* Projection only; final parameters may change.';
 
 type ModelRow = {
   week: number;
