@@ -371,7 +371,7 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('moves a developer message of input_text parts into instructions, and keeps a message it cannot fully move (AR38a)', async () => {
+  it('moves a developer message of input_text parts into instructions, and keeps a message it cannot fully move', async () => {
     const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
     const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ id: 'resp_1' }), { status: 200, headers: { 'content-type': 'application/json' } }));
     globalThis.fetch = fetchMock as unknown as typeof fetch;
@@ -393,7 +393,7 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('collapses an upstream stream for a non-stream caller by the adapter\'s rules (AB4, AB6, AS8, AS11)', async () => {
+  it('collapses an upstream stream for a non-stream caller by the adapter\'s rules', async () => {
     const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
     let sse = '';
     globalThis.fetch = vi.fn().mockImplementation(async () => new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch;

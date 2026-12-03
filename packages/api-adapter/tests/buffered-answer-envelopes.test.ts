@@ -19,7 +19,7 @@ const messagesAnswer = (content: unknown[], extra: Record<string, unknown> = {})
   usage: { input_tokens: 3, output_tokens: 4 }, ...extra,
 });
 
-describe('every field the client API types an answer with (AS29, AB8)', () => {
+describe('every field the client API types an answer with', () => {
   it('a Responses answer echoes the request it answers', () => {
     const request = transformRequest({
       requestId: 'r', method: 'POST', path: '/v1/responses', headers: {},
@@ -47,7 +47,7 @@ describe('every field the client API types an answer with (AS29, AB8)', () => {
   });
 });
 
-describe('usage the seller never reported (AS28, AB10a)', () => {
+describe('usage the seller never reported', () => {
   it('is left out rather than reported as zero, and a reported zero is kept', () => {
     const { usage: _usage, ...noUsage } = chatAnswer({});
     expect(json(translate(CHAT, RESPONSES, 200, noUsage))).not.toHaveProperty('usage');
@@ -56,7 +56,7 @@ describe('usage the seller never reported (AS28, AB10a)', () => {
   });
 });
 
-describe('a refusal and the order of an answer\'s parts (AB12, AB13a)', () => {
+describe('a refusal and the order of an answer\'s parts', () => {
   it('gives a Messages refusal\'s explanation as the refusal, without the partial output it stopped', () => {
     const body = json(translate(MESSAGES, CHAT, 200, messagesAnswer([{ type: 'text', text: 'Here is how to' }], {
       stop_reason: 'refusal', stop_details: { type: 'refusal', category: 'cyber', explanation: 'This request was declined.' },
@@ -77,7 +77,7 @@ describe('a refusal and the order of an answer\'s parts (AB12, AB13a)', () => {
   });
 });
 
-describe('a Responses seller\'s reasoning (AS20a, AB15)', () => {
+describe('a Responses seller\'s reasoning', () => {
   const answer = {
     id: 'resp_1', object: 'response', status: 'completed', model: 'm',
     output: [
@@ -100,7 +100,7 @@ describe('a Responses seller\'s reasoning (AS20a, AB15)', () => {
   });
 });
 
-describe('citations, creation time and refusals after think markup (AS26b, AB24, NE9)', () => {
+describe('citations, creation time and refusals after think markup', () => {
   it('carries URL citations between Responses and Chat', () => {
     const citation = { type: 'url_citation', start_index: 0, end_index: 5, title: 'Example', url: 'https://example.com' };
     const chat = json(translate(RESPONSES, CHAT, 200, {

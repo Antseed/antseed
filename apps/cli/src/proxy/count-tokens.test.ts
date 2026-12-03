@@ -57,17 +57,17 @@ test('estimate reads array system blocks and tool traffic', () => {
 
 test('estimate is zero for a body with no prompt text, and none for a body that is not JSON', () => {
   assert.equal(estimateAnthropicPromptTokens(encode({ model: 'claude-sonnet-4-5' })), 0)
-  // Not JSON: no count, so the proxy answers 400 rather than a count of 0 (AR37).
+  // Not JSON: no count, so the proxy answers 400 rather than a count of 0.
   assert.equal(estimateAnthropicPromptTokens(new TextEncoder().encode('not json')), null)
 })
 
-test('estimate counts images and documents, which a model reads too (AR37)', () => {
+test('estimate counts images and documents, which a model reads too', () => {
   const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } }
   assert.ok(estimateAnthropicPromptTokens(encode({ model: 'm', messages: [{ role: 'user', content: [image] }] }))! > 0)
   const document = { type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'sentinel '.repeat(100) } }
   assert.ok(estimateAnthropicPromptTokens(encode({ model: 'm', messages: [{ role: 'user', content: [document] }] }))! > 50)
 })
 
-test('a body that is not JSON has no estimate (AR37)', () => {
+test('a body that is not JSON has no estimate', () => {
   assert.equal(estimateAnthropicPromptTokens(new TextEncoder().encode('{"model":')), null)
 })

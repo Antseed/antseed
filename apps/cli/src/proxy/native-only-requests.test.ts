@@ -334,7 +334,7 @@ test('a request whose conversation is not the list its API requires is answered 
   assert.equal(error.param, 'messages')
 })
 
-test('a client whose Accept header refuses event streams, or whose body says stream: false, is not streamed to (AP7)', async () => {
+test('a client whose Accept header refuses event streams, or whose body says stream: false, is not streamed to', async () => {
   const { requestWantsStreaming } = await import('./request-utils.js')
   const body = (value: Record<string, unknown>) => new TextEncoder().encode(JSON.stringify(value))
   assert.equal(requestWantsStreaming({ 'content-type': 'application/json', accept: 'text/event-stream;q=0' }, body({ model: 'm' })), false)

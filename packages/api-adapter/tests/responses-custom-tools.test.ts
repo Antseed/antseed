@@ -331,7 +331,7 @@ describe('a custom tool call beside other output, returned to a Responses client
   });
 });
 
-describe('custom tool input that is not a JSON object (FA11a)', () => {
+describe('custom tool input that is not a JSON object', () => {
   it('reaches the client as the raw text the seller wrote', async () => {
     const { customToolInput } = await import('../src/utils.js');
     expect(customToolInput('*** Begin Patch\n*** End Patch')).toBe('*** Begin Patch\n*** End Patch');

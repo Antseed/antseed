@@ -13,7 +13,7 @@ const chatAnswer = (message: Record<string, unknown>, finish: string, extra: Rec
   ...extra,
 });
 
-describe('a 2xx body that holds no answer is an error, never an answer (AB2)', () => {
+describe('a 2xx body that holds no answer is an error, never an answer', () => {
   it('a Chat error body without choices', () => {
     const res = translate(CHAT, MESSAGES, 200, { error: { message: 'model crashed', type: 'server_error', code: null } });
     expect(res.statusCode).toBeGreaterThanOrEqual(500);
@@ -46,7 +46,7 @@ describe('a 2xx body that holds no answer is an error, never an answer (AB2)', (
   });
 });
 
-describe('a streamed seller answer for a client that did not stream (AB6, AS8, AS11)', () => {
+describe('a streamed seller answer for a client that did not stream', () => {
   it('that holds only a keep-alive comment is an error, not the raw stream', () => {
     const res = translate(RESPONSES, CHAT, 200, ': ping\n\n', { contentType: 'text/event-stream' });
     expect(res.statusCode).toBe(502);
@@ -105,7 +105,7 @@ describe('a streamed seller answer for a client that did not stream (AB6, AS8, A
   });
 });
 
-describe('tool calls a client could act on (AS3, AB3, FA3, FA4)', () => {
+describe('tool calls a client could act on', () => {
   it('never hands on a call whose arguments are not whole JSON when nothing cut it', () => {
     const res = translate(CHAT, MESSAGES, 200, chatAnswer({ tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'rm', arguments: '{"path":"/tm' } }] }, 'tool_calls'));
     expect(res.statusCode).toBe(502);
@@ -120,7 +120,7 @@ describe('tool calls a client could act on (AS3, AB3, FA3, FA4)', () => {
     expect(body.stop_reason).toBe('max_tokens');
   });
 
-  it('says a tool was called when the seller called one but said stop, and not when it said tool_calls with none (FA3)', () => {
+  it('says a tool was called when the seller called one but said stop, and not when it said tool_calls with none', () => {
     const called = json(translate(CHAT, MESSAGES, 200, chatAnswer({ tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'f', arguments: '{}' } }] }, 'stop')));
     expect(called.stop_reason).toBe('tool_use');
     const none = json(translate(CHAT, MESSAGES, 200, chatAnswer({ content: 'Done.' }, 'tool_calls')));
@@ -129,7 +129,7 @@ describe('tool calls a client could act on (AS3, AB3, FA3, FA4)', () => {
     expect(chat.choices[0].finish_reason).toBe('stop');
   });
 
-  it('makes up call ids no other answer shares (FA4)', () => {
+  it('makes up call ids no other answer shares', () => {
     const idless = (id: string) => chatAnswer({ tool_calls: [{ type: 'function', function: { name: 'f', arguments: '{}' } }] }, 'tool_calls', { id });
     const first = json(translate(CHAT, MESSAGES, 200, idless('chatcmpl-a'))).content[0].id;
     const second = json(translate(CHAT, MESSAGES, 200, idless('chatcmpl-b'))).content[0].id;
@@ -137,7 +137,7 @@ describe('tool calls a client could act on (AS3, AB3, FA3, FA4)', () => {
   });
 });
 
-describe('Messages usage across compaction (AB10b, money path)', () => {
+describe('Messages usage across compaction (money path)', () => {
   it('counts every sampling iteration the request was billed for', () => {
     const usage = extractUsage({ usage: {
       input_tokens: 23_000, output_tokens: 1_000,
@@ -152,7 +152,7 @@ describe('Messages usage across compaction (AB10b, money path)', () => {
   });
 });
 
-describe('the error a client is told (FA8, FA15a, FA15d, AB19, AS31)', () => {
+describe('the error a client is told', () => {
   it('names a timeout a timeout', () => {
     expect(json(translate(CHAT, MESSAGES, 408, { error: { message: 'Request timed out' } })).error.type).toBe('timeout_error');
   });

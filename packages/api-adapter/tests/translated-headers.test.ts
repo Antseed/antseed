@@ -39,7 +39,7 @@ describe('the headers of a request the adapter rewrote', () => {
   const clientHeaders = { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': '57', 'X-Trace': 't' };
   const body = encoder.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'hi' }] }));
 
-  it('has one content type and no stale length after translation (AR33)', () => {
+  it('has one content type and no stale length after translation', () => {
     const result = transformRequest({ requestId: 'r', method: 'POST', path: '/v1/chat/completions', headers: clientHeaders, body }, {
       from: 'openai-chat-completions', to: 'anthropic-messages',
     })!;
@@ -50,14 +50,14 @@ describe('the headers of a request the adapter rewrote', () => {
     expect(result.request.headers['X-Trace']).toBe('t');
   });
 
-  it('keeps a native Responses item_reference as the client wrote it (AR34)', () => {
+  it('keeps a native Responses item_reference as the client wrote it', () => {
     const native = encoder.encode(JSON.stringify({ model: 'm', input: [{ type: 'item_reference', id: 'call_beta' }, { role: 'user', content: 'next' }] }));
     const req = { requestId: 'r', method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json', 'content-length': String(native.length) }, body: native };
     const result = transformRequest(req, { from: 'openai-responses', to: 'openai-responses' })!;
     expect(result.request).toBe(req);
   });
 
-  it('gives a repaired same-protocol request its new length (AR34)', () => {
+  it('gives a repaired same-protocol request its new length', () => {
     const adapterReasoning = { type: 'reasoning', summary: [], encrypted_content: 'antseed.reasoning.v1:m#x' };
     const legacy = encoder.encode(JSON.stringify({ model: 'm', input: [{ role: 'user', content: 'q' }, adapterReasoning, { role: 'assistant', content: 'a' }, { role: 'user', content: 'next' }] }));
     const req = { requestId: 'r', method: 'POST', path: '/v1/responses', headers: { 'Content-Length': String(legacy.length) }, body: legacy };
@@ -68,7 +68,7 @@ describe('the headers of a request the adapter rewrote', () => {
 });
 
 describe('adapter reasoning sent back to a native seller', () => {
-  it('is found when the client escaped its tag in the JSON (AS23a)', () => {
+  it('is found when the client escaped its tag in the JSON', () => {
     const escaped = `{"model":"m","input":[{"type":"reasoning","summary":[],"encrypted_content":"antseed\\u002ereasoning.v1:m#x"},{"role":"user","content":"hi"}]}`;
     const req = { requestId: 'r', method: 'POST', path: '/v1/responses', headers: {}, body: encoder.encode(escaped) };
     const stripped = JSON.parse(new TextDecoder().decode(withoutAdapterReasoningItems(req).body)) as { input: unknown[] };
@@ -80,7 +80,7 @@ describe('adapter reasoning sent back to a native seller', () => {
 });
 
 describe('a Messages client that omits its thinking display', () => {
-  it('is not sent reasoning text (AB1)', () => {
+  it('is not sent reasoning text', () => {
     const body = encoder.encode(JSON.stringify({ model: 'm', max_tokens: 2048, thinking: { type: 'enabled', budget_tokens: 1024, display: 'omitted' }, messages: [{ role: 'user', content: 'hi' }] }));
     const result = transformRequest({ requestId: 'r', method: 'POST', path: '/v1/messages', headers: {}, body }, { from: 'anthropic-messages', to: 'openai-chat-completions' })!;
     expect(result.includeReasoning).toBe(false);

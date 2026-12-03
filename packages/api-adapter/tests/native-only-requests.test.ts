@@ -335,14 +335,14 @@ describe('a stored file is recognised only in the slots that hold one', () => {
 
 describe('tools only a native seller can offer as the client defined them', () => {
   const fn = { type: 'function', name: 'f', parameters: { type: 'object' } };
-  it('refuses a Responses function only code may call, or one loaded on demand (AR2)', () => {
+  it('refuses a Responses function only code may call, or one loaded on demand', () => {
     expectRefused('openai-responses', 'openai-chat-completions', { ...RESPONSES, tools: [{ ...fn, allowed_callers: ['programmatic'] }] }, 'tools');
     expectRefused('openai-responses', 'anthropic-messages', { ...RESPONSES, tools: [{ ...fn, defer_loading: true }] }, 'tools');
     expectRefused('anthropic-messages', 'openai-chat-completions', { ...MESSAGES, tools: [{ name: 'f', input_schema: { type: 'object' }, allowed_callers: ['code_execution_20250825'] }] }, 'tools');
     expectTranslated('openai-responses', 'openai-chat-completions', { ...RESPONSES, tools: [{ ...fn, allowed_callers: ['direct', 'programmatic'] }] });
   });
 
-  it('refuses a forced hosted or server tool (AR6a)', () => {
+  it('refuses a forced hosted or server tool', () => {
     expectRefused('openai-responses', 'openai-chat-completions', { ...RESPONSES, tools: [{ type: 'file_search', vector_store_ids: ['vs_1'] }], tool_choice: { type: 'file_search' } }, 'tool_choice');
     expectRefused('openai-responses', 'anthropic-messages', { ...RESPONSES, tools: [{ type: 'web_search' }], tool_choice: 'required' }, 'tool_choice');
     expectRefused('anthropic-messages', 'openai-responses', { ...MESSAGES, tools: [{ type: 'web_search_20250305', name: 'web_search' }], tool_choice: { type: 'tool', name: 'web_search' } }, 'tool_choice');
@@ -351,7 +351,7 @@ describe('tools only a native seller can offer as the client defined them', () =
     expectTranslated('openai-responses', 'openai-chat-completions', { ...RESPONSES, tools: [{ type: 'web_search' }, fn], tool_choice: 'auto' });
   });
 
-  it('refuses a history that holds a hosted or server tool call, or changes the tools mid-conversation (AR6a)', () => {
+  it('refuses a history that holds a hosted or server tool call, or changes the tools mid-conversation', () => {
     expectRefused('openai-responses', 'openai-chat-completions', {
       ...RESPONSES,
       input: [{ role: 'user', content: 'Draw a cat.' }, { type: 'image_generation_call', id: 'ig_1', status: 'completed', result: 'aGVsbG8=' }, { role: 'user', content: 'Bluer.' }],
@@ -370,12 +370,12 @@ describe('tools only a native seller can offer as the client defined them', () =
     }, 'messages');
   });
 
-  it('refuses a forced custom tool prewarm toward Messages (AR32)', () => {
+  it('refuses a forced custom tool prewarm toward Messages', () => {
     const body = { ...RESPONSES, prompt_cache_options: { prewarm: true }, tools: [{ type: 'custom', name: 'apply_patch' }], tool_choice: { type: 'custom', name: 'apply_patch' } };
     expectRefused('openai-responses', 'anthropic-messages', body, 'tool_choice');
   });
 
-  it('decides a prewarm\'s streaming by its Accept header in transformRequest too (AR32)', () => {
+  it('decides a prewarm\'s streaming by its Accept header in transformRequest too', () => {
     const prewarm = { ...RESPONSES, prompt_cache_options: { prewarm: true } };
     const req = { ...request('/v1/responses', prewarm), headers: { 'content-type': 'application/json', accept: 'text/event-stream' } };
     expect(transformRequest(req, { from: 'openai-responses', to: 'anthropic-messages' })).toBeNull();
@@ -383,12 +383,12 @@ describe('tools only a native seller can offer as the client defined them', () =
 });
 
 describe('state and placement only the client\'s provider holds', () => {
-  it('refuses a Messages inference_geo (AR4)', () => {
+  it('refuses a Messages inference_geo', () => {
     expectRefused('anthropic-messages', 'openai-chat-completions', { ...MESSAGES, inference_geo: 'us' }, 'inference_geo');
     expectTranslated('anthropic-messages', 'openai-chat-completions', { ...MESSAGES, inference_geo: null });
   });
 
-  it('refuses compaction items, a code-execution container and a cache comparison response (AR5a)', () => {
+  it('refuses compaction items, a code-execution container and a cache comparison response', () => {
     expectRefused('openai-responses', 'openai-chat-completions', { ...RESPONSES, input: [{ type: 'compaction', encrypted_content: 'gAAA' }, { role: 'user', content: 'Go on.' }] }, 'input');
     expectRefused('anthropic-messages', 'openai-responses', {
       ...MESSAGES,
@@ -398,20 +398,20 @@ describe('state and placement only the client\'s provider holds', () => {
     expectRefused('openai-responses', 'anthropic-messages', { ...RESPONSES, prompt_cache_options: { comparison_response_id: 'resp_1' } }, 'prompt_cache_options.comparison_response_id');
   });
 
-  it('refuses an explicit store: true (AR23a)', () => {
+  it('refuses an explicit store: true', () => {
     expectRefused('openai-responses', 'openai-chat-completions', { ...RESPONSES, store: true }, 'store');
     expectRefused('openai-chat-completions', 'anthropic-messages', { ...CHAT, store: true }, 'store');
     expectTranslated('openai-responses', 'openai-chat-completions', { ...RESPONSES, store: false });
   });
 
-  it('refuses moderation toward Messages, which has none (AR3)', () => {
+  it('refuses moderation toward Messages, which has none', () => {
     expectRefused('openai-chat-completions', 'anthropic-messages', { ...CHAT, moderation: { model: 'omni-moderation-latest' } }, 'moderation');
     expectRefused('openai-responses', 'anthropic-messages', { ...RESPONSES, moderation: { model: 'omni-moderation-latest' } }, 'moderation');
   });
 });
 
 describe('an output contract Messages cannot keep', () => {
-  it('refuses JSON mode, an unsupported schema, or a format beside a final assistant turn (AR8)', () => {
+  it('refuses JSON mode, an unsupported schema, or a format beside a final assistant turn', () => {
     expectRefused('openai-chat-completions', 'anthropic-messages', { ...CHAT, response_format: { type: 'json_object' } }, 'response_format');
     expectRefused('openai-responses', 'anthropic-messages', { ...RESPONSES, text: { format: { type: 'json_schema', name: 'x', schema: { type: 'string', pattern: '^(a|b)+$' } } } }, 'text.format');
     expectRefused('openai-chat-completions', 'anthropic-messages', {
@@ -422,7 +422,7 @@ describe('an output contract Messages cannot keep', () => {
     expectTranslated('openai-chat-completions', 'openai-responses', { ...CHAT, response_format: { type: 'json_object' } });
   });
 
-  it('refuses a request that ends with an assistant turn toward Messages, which would continue it (AR22b)', () => {
+  it('refuses a request that ends with an assistant turn toward Messages, which would continue it', () => {
     expectRefused('openai-chat-completions', 'anthropic-messages', { ...CHAT, messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: 'Hello' }] }, 'messages');
     expectRefused('openai-responses', 'anthropic-messages', { ...RESPONSES, input: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: 'Hello' }] }, 'input');
     expectTranslated('openai-chat-completions', 'openai-responses', { ...CHAT, messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: 'Hello' }] });
@@ -443,7 +443,7 @@ describe('an output contract Messages cannot keep', () => {
 });
 
 describe('media the target cannot carry', () => {
-  it('refuses a file of another type than PDF, or a PDF by URL toward Chat Completions (AR19)', () => {
+  it('refuses a file of another type than PDF, or a PDF by URL toward Chat Completions', () => {
     const textFile = { ...RESPONSES, input: [{ role: 'user', content: [{ type: 'input_file', filename: 'notes.txt', file_data: 'data:text/plain;base64,aGVsbG8=' }, { type: 'input_text', text: 'Summarise.' }] }] };
     for (const to of OTHERS['openai-responses']!) expectRefused('openai-responses', to, textFile, 'input');
     const pdfUrl = { ...RESPONSES, input: [{ role: 'user', content: [{ type: 'input_file', file_url: 'https://example.com/files/report' }] }] };
@@ -453,12 +453,12 @@ describe('media the target cannot carry', () => {
     expectTranslated('anthropic-messages', 'openai-responses', messagesUrl);
   });
 
-  it('refuses a Messages document with citations enabled (AR20)', () => {
+  it('refuses a Messages document with citations enabled', () => {
     const body = { ...MESSAGES, messages: [{ role: 'user', content: [{ type: 'document', source: { type: 'text', media_type: 'text/plain', data: 'Fact.' }, citations: { enabled: true } }, { type: 'text', text: 'Cite it.' }] }] };
     expectRefused('anthropic-messages', 'openai-chat-completions', body, 'messages');
   });
 
-  it('refuses audio input and output (AR21)', () => {
+  it('refuses audio input and output', () => {
     expectRefused('openai-chat-completions', 'openai-responses', { ...CHAT, modalities: ['text', 'audio'], audio: { voice: 'alloy', format: 'wav' } }, 'modalities');
     expectRefused('openai-chat-completions', 'anthropic-messages', { ...CHAT, messages: [{ role: 'user', content: [{ type: 'input_audio', input_audio: { data: 'AAAA', format: 'wav' } }] }] }, 'messages');
     expectRefused('openai-chat-completions', 'openai-responses', { ...CHAT, messages: [{ role: 'user', content: 'Hi' }, { role: 'assistant', content: null, audio: { id: 'audio_1' } }, { role: 'user', content: 'Again' }] }, 'messages');
@@ -466,7 +466,7 @@ describe('media the target cannot carry', () => {
 });
 
 describe('limits and sampling the target cannot keep', () => {
-  it('refuses stop sequences toward Responses, and more than 4 toward Chat Completions (AR24a)', () => {
+  it('refuses stop sequences toward Responses, and more than 4 toward Chat Completions', () => {
     expectRefused('openai-chat-completions', 'openai-responses', { ...CHAT, stop: ['END'] }, 'stop');
     expectRefused('anthropic-messages', 'openai-responses', { ...MESSAGES, stop_sequences: ['END'] }, 'stop_sequences');
     expectRefused('anthropic-messages', 'openai-chat-completions', { ...MESSAGES, stop_sequences: ['a', 'b', 'c', 'd', 'e'] }, 'stop_sequences');
@@ -474,19 +474,19 @@ describe('limits and sampling the target cannot keep', () => {
     expectTranslated('openai-chat-completions', 'openai-responses', { ...CHAT, stop: [] });
   });
 
-  it('refuses an output limit below the Responses minimum of 16 (AR25b)', () => {
+  it('refuses an output limit below the Responses minimum of 16', () => {
     expectRefused('openai-chat-completions', 'openai-responses', { ...CHAT, max_tokens: 0 }, 'max_tokens');
     expectRefused('openai-chat-completions', 'openai-responses', { ...CHAT, max_completion_tokens: 5 }, 'max_completion_tokens');
     expectRefused('anthropic-messages', 'openai-responses', { ...MESSAGES, max_tokens: 10 }, 'max_tokens');
     expectTranslated('openai-chat-completions', 'openai-responses', { ...CHAT, max_tokens: 16 });
   });
 
-  it('refuses a temperature above the Messages maximum of 1 (AR26a)', () => {
+  it('refuses a temperature above the Messages maximum of 1', () => {
     expectRefused('openai-chat-completions', 'anthropic-messages', { ...CHAT, temperature: 1.8 }, 'temperature');
     expectTranslated('openai-chat-completions', 'anthropic-messages', { ...CHAT, temperature: 1 });
   });
 
-  it('refuses several choices, logprobs, logit bias, penalties and top_k where the target has none (AR28a)', () => {
+  it('refuses several choices, logprobs, logit bias, penalties and top_k where the target has none', () => {
     expectRefused('openai-chat-completions', 'openai-responses', { ...CHAT, n: 2 }, 'n');
     expectRefused('openai-chat-completions', 'anthropic-messages', { ...CHAT, logprobs: true }, 'logprobs');
     expectRefused('openai-responses', 'anthropic-messages', { ...RESPONSES, top_logprobs: 3 }, 'top_logprobs');
@@ -500,13 +500,13 @@ describe('limits and sampling the target cannot keep', () => {
 });
 
 describe('the generation endpoint is matched exactly', () => {
-  it('refuses an upper-case path, which names another resource (AR35)', () => {
+  it('refuses an upper-case path, which names another resource', () => {
     expect(untranslatableRequest('openai-responses', 'openai-chat-completions', request('/V1/RESPONSES', RESPONSES))).toMatchObject({ param: 'path' });
   });
 });
 
 describe('a conversation that is not the list its API requires', () => {
-  it('is not translated into an empty one (AR36)', () => {
+  it('is not translated into an empty one', () => {
     expectRefused('openai-chat-completions', 'openai-responses', { model: 'gpt-x', messages: 'hello' }, 'messages');
     expectRefused('anthropic-messages', 'openai-chat-completions', { model: 'claude-x', max_tokens: 64, messages: { role: 'user', content: 'hi' } }, 'messages');
     expectRefused('openai-responses', 'anthropic-messages', { model: 'gpt-x', input: 42 }, 'input');
@@ -514,16 +514,16 @@ describe('a conversation that is not the list its API requires', () => {
 });
 
 describe('tool state a translation cannot place', () => {
-  it('refuses a function_call_output that names no call this request holds (AR15a)', () => {
+  it('refuses a function_call_output that names no call this request holds', () => {
     expectRefused('openai-responses', 'openai-chat-completions', { ...RESPONSES, input: [{ role: 'user', content: 'go' }, { type: 'function_call_output', name: 'f', output: 'done' }] }, 'input');
   });
 
-  it('refuses allowed_tools that require a call but allow only hosted tools (AR6a)', () => {
+  it('refuses allowed_tools that require a call but allow only hosted tools', () => {
     expectRefused('openai-responses', 'openai-chat-completions', { ...RESPONSES, tools: [{ type: 'web_search' }, { type: 'function', name: 'f', parameters: { type: 'object' } }], tool_choice: { type: 'allowed_tools', mode: 'required', tools: [{ type: 'web_search' }] } }, 'tool_choice');
   });
 });
 
-describe('an Accept header that refuses event streams (AP7)', () => {
+describe('an Accept header that refuses event streams', () => {
   it('does not ask for one', () => {
     const prewarm = { ...RESPONSES, prompt_cache_options: { prewarm: true } };
     const req = { ...request('/v1/responses', prewarm), headers: { 'content-type': 'application/json', accept: 'text/event-stream;q=0, application/json' } };

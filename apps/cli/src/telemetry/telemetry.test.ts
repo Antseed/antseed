@@ -669,7 +669,7 @@ test('a stream without a content type is read as the stream it is: an empty one 
   const session = '5c0e8a3f-1d72-4b96-a4e8-9f3b2d7c6e10'
   await send(proxy, request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] }, { 'x-claude-code-session-id': session }), new FakeResponse('flushed'))
   await telemetry.close()
-  // The body is an event stream whatever header it came with (or without): it held no answer (AP12).
+  // The body is an event stream whatever header it came with (or without): it held no answer.
   assert.deepEqual(health, [`failure ${SECRET_PEER}`])
   const store = (proxy as any)._conversations
   // An empty answer pins no chat route to the seller that gave it.

@@ -8309,7 +8309,7 @@ test('a Messages client reached through a translated route gets a seller\'s 402 
   assert.equal(body.peerId, seller.peerId)
 })
 
-test('a seller stream that stopped before its protocol\'s end, or failed in it, is no router success (AP13a, NE7)', async () => {
+test('a seller stream that stopped before its protocol\'s end, or failed in it, is no router success', async () => {
   for (const body of [
     // Content, then the stream stops: no finish reason, no [DONE].
     'data: {"id":"c","choices":[{"index":0,"delta":{"role":"assistant","content":"Hal"}}]}\n\n',
@@ -8339,7 +8339,7 @@ test('a seller stream that stopped before its protocol\'s end, or failed in it, 
   }
 })
 
-test('routing observations of a stream read the usage its first frame carried (AP19)', async () => {
+test('routing observations of a stream read the usage its first frame carried', async () => {
   const { proxy, client } = makeRankedRoutingFixture([200])
   const observations: Array<{ inputTokens: number; cachedInputTokens: number }> = []
   client.recordUsage = (observation: { inputTokens: number; cachedInputTokens: number }) => { observations.push(observation) }
@@ -8361,14 +8361,14 @@ test('routing observations of a stream read the usage its first frame carried (A
   assert.equal(observations[0]!.cachedInputTokens, 80)
 })
 
-test('count_tokens answers 400 for a body that is not JSON (AR37)', async () => {
+test('count_tokens answers 400 for a body that is not JSON', async () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 }, port: 0, dataDir: '/tmp/antseed-test', node: { router: null } as any })
   const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages/count_tokens', rawBody: '{"model":' }))
   assert.equal(res.statusCode, 400)
   assert.equal((JSON.parse(res.body) as { error: { type: string } }).error.type, 'invalid_request_error')
 })
 
-test('a Messages seller\'s not_found_error for its model is a missing model; one for another resource is not (FA15c)', async () => {
+test('a Messages seller\'s not_found_error for its model is a missing model; one for another resource is not', async () => {
   const { isModelNotFoundResponse: missing } = await import('./buyer-proxy.js')
   const answer = (error: Record<string, unknown>) => ({ requestId: 'r', statusCode: 404, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ type: 'error', error })) })
   assert.equal(missing(answer({ type: 'not_found_error', message: 'model: claude-x' })), true)

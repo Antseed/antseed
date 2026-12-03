@@ -37,7 +37,7 @@ const toolInputs = (events: Event[]) => {
   return inputs;
 };
 
-describe('a Chat stream\'s end (AS9, AS10)', () => {
+describe('a Chat stream\'s end', () => {
   it('ends the client\'s stream at [DONE], before the connection closes', () => {
     const { perChunk } = run({ from: CHAT, to: MESSAGES }, [chat({ role: 'assistant', content: 'Hi' }), chat({}, 'stop'), DONE], { end: false });
     expect(names(perChunk[2]!)).toContain('message_stop');
@@ -56,7 +56,7 @@ describe('a Chat stream\'s end (AS9, AS10)', () => {
   });
 });
 
-describe('a Chat stream that is not readable (AS7)', () => {
+describe('a Chat stream that is not readable', () => {
   it('fails on a frame whose data is not JSON', () => {
     const { all } = run({ from: CHAT, to: MESSAGES }, [chat({ role: 'assistant', content: 'A' }), 'data: {oops\n\n', chat({}, 'stop'), DONE]);
     expect(names(all)).toContain('error');
@@ -70,7 +70,7 @@ describe('a Chat stream that is not readable (AS7)', () => {
   });
 });
 
-describe('parallel calls of a Chat stream (AS18, AS4)', () => {
+describe('parallel calls of a Chat stream', () => {
   it('keeps calls at different indexes apart even when they share an id', () => {
     const { all } = run({ from: CHAT, to: MESSAGES }, [
       chat({ role: 'assistant', tool_calls: [{ index: 0, id: 'tool_a', type: 'function', function: { name: 'f', arguments: '{"a":1}' } }] }),
@@ -93,7 +93,7 @@ describe('parallel calls of a Chat stream (AS18, AS4)', () => {
   });
 });
 
-describe('tool arguments a client can act on (AS3, AS1)', () => {
+describe('tool arguments a client can act on', () => {
   it('fails a stream whose call arguments are not whole JSON when nothing cut them', () => {
     const { all } = run({ from: CHAT, to: MESSAGES }, [
       chat({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'rm', arguments: '{"path":"/tm' } }] }),
@@ -115,7 +115,7 @@ describe('tool arguments a client can act on (AS3, AS1)', () => {
   });
 });
 
-describe('tool arguments a Messages SDK parses at every step (AS2, NE2)', () => {
+describe('tool arguments a Messages SDK parses at every step', () => {
   it('never sends whitespace alone, and sends a number only once it has ended', () => {
     const { all } = run({ from: CHAT, to: MESSAGES }, [
       chat({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'f', arguments: ' ' } }] }),
@@ -138,7 +138,7 @@ describe('tool arguments a Messages SDK parses at every step (AS2, NE2)', () => 
   });
 });
 
-describe('ids, usage and headers of a translated stream (AS17b, AR30a, AS34)', () => {
+describe('ids, usage and headers of a translated stream', () => {
   it('gives a stream without an id of its own one no other stream has', () => {
     const frame = `data: ${JSON.stringify({ object: 'chat.completion.chunk', model: 'example-model', choices: [{ index: 0, delta: { content: 'x' }, finish_reason: 'stop' }] })}\n\n`;
     const first = run({ from: CHAT, to: MESSAGES }, [frame, DONE], { requestId: 'req-1' }).all.find((e) => e.data.type === 'message_start')!;
