@@ -315,11 +315,7 @@ function prepareRequestBody(
     delete parsed.temperature;
     delete parsed.top_p;
 
-    // The backend refuses a string `input` ("Input must be a list").
-    if (typeof parsed.input === 'string') {
-      parsed.input = [{ role: 'user', content: parsed.input }];
-    }
-    moveInstructionsIntoInput(parsed);
+    normalizeInput(parsed);
 
     // The backend routes a conversation to its prompt cache by the `session_id`
     // header; `prompt_cache_key` in the body alone gets no cache hits. Codex sends
@@ -350,18 +346,25 @@ function prepareRequestBody(
   }
 }
 
-// The Responses API caches `instructions` as the start of the prompt, but on newer
-// models (gpt-6.2) this backend leaves them out of the cached prefix: once a
+// Shapes `input` the way this backend takes it. It refuses a string `input`
+// ("Input must be a list"), so a string becomes a user message. The Responses
+// API caches `instructions` as the start of the prompt, but on newer models
+// (gpt-6.2) this backend leaves them out of the cached prefix: once a
 // conversation's latest turn changes, nothing is read from the cache. A leading
 // developer message means the same to the model and is cached, and it is how
-// Codex itself sends its system prompt. So `instructions` open `input` as one.
-function moveInstructionsIntoInput(body: Record<string, unknown>): void {
+// Codex itself sends its system prompt, so non-empty `instructions` open `input`
+// as one. An `input` that is neither a string nor a list is left for the backend
+// to refuse, with the `instructions` beside it, so nothing the client sent is lost.
+function normalizeInput(body: Record<string, unknown>): void {
+  if (typeof body.input === 'string') {
+    body.input = [{ role: 'user', content: body.input }];
+  }
   if (typeof body.instructions !== 'string') return;
+  if (body.input !== undefined && !Array.isArray(body.input)) return;
   const instructions = body.instructions;
   delete body.instructions;
   if (!instructions) return;
-  const input = Array.isArray(body.input) ? body.input : [];
-  body.input = [{ role: 'developer', content: [{ type: 'input_text', text: instructions }] }, ...input];
+  body.input = [{ role: 'developer', content: [{ type: 'input_text', text: instructions }] }, ...((body.input as unknown[] | undefined) ?? [])];
 }
 
 function parseClientStreamRequestedHeader(headers: Record<string, string>): boolean | undefined {

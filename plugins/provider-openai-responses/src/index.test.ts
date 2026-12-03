@@ -422,7 +422,7 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('opens input with instructions as a developer message, which the backend caches, and leaves messages where the client put them', async () => {
+  it('sends instructions as the opening developer message and leaves the client\'s messages where it put them', async () => {
     const authFile = writeAuthFile({
       tokens: {
         access_token: makeJwt({}),
@@ -471,6 +471,17 @@ describe('provider-openai-responses plugin', () => {
     const emptyInstructions = await send({ instructions: '', input: [user] });
     expect(emptyInstructions.instructions).toBeUndefined();
     expect(emptyInstructions.input).toEqual([user]);
+
+    // An input that is neither a string nor a list goes to the backend as sent, instructions beside it, so the
+    // client's message is never replaced.
+    const messageObject = await send({ instructions: 'Be brief.', input: user });
+    expect(messageObject.instructions).toBe('Be brief.');
+    expect(messageObject.input).toEqual(user);
+
+    // Instructions alone become the only input message.
+    const instructionsOnly = await send({ instructions: 'Be brief.' });
+    expect(instructionsOnly.instructions).toBeUndefined();
+    expect(instructionsOnly.input).toEqual([developer]);
 
     const systemInInput = await send({ input: [system, user] });
     expect(systemInInput.instructions).toBeUndefined();
