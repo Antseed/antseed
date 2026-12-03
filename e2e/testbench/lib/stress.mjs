@@ -10,7 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { cliCommandEnv, runCli } from './cli-run.mjs';
 import { createPrng, randomTag } from './prng.mjs';
 
-export { analyzePayments, analyzeRecordedCosts } from '../../stress/analysis.mjs';
+import { streamFailureKind } from '../../stress/analysis.mjs';
+export { analyzePayments, analyzeRecordedCosts, streamFailureKind } from '../../stress/analysis.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -26,7 +27,8 @@ export const LOAD_DEFAULTS = {
  */
 export const GATES = {
   default: { minOk: 0.99 },
-  faults: { minOk: 0.7, allowedFailures: /^(500:server_error|502:Upstream error: fetch failed|stream-truncated)$/ },
+  // An upstream cut mid-stream ends with the seller relay's `event: error` (`stream-error:api_error`).
+  faults: { minOk: 0.7, allowedFailures: /^(500:server_error|502:Upstream error: fetch failed|stream-truncated|stream-error:api_error)$/ },
   'restart-buyer': { minOk: 0.85, restart: true },
   'restart-seller': { minOk: 0.75, restart: true },
   'restart-seller-topup': { minOk: 0.75, restart: true },
@@ -175,8 +177,7 @@ async function chatRequest({ proxyUrl, model, load }, index, results, { tag, ran
       if (!record.clientAborted) {
         record.sawDone = api.ended(buffer);
         record.sawUsage = /"usage":\{/.test(buffer);
-        if (/"error"/.test(buffer) && !record.sawDone) record.error = `stream-error:${buffer.slice(buffer.lastIndexOf('"error"'), buffer.lastIndexOf('"error"') + 80)}`;
-        else if (!record.sawDone) record.error = 'stream-truncated';
+        if (!record.sawDone) record.error = streamFailureKind(buffer);
       }
     } else if (abort) {
       // Non-streaming client abort: give up after the headers, before the body.

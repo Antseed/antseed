@@ -23,7 +23,8 @@ const GATES = {
   smallreserve: { minOk: 0.99 },
   images: { minOk: 0.99 },
   // Faults are injected upstream: only those may fail.
-  faults: { minOk: 0.7, allowedFailures: /^(500:server_error|502:Upstream error: fetch failed|stream-truncated)$/ },
+  // An upstream cut mid-stream ends with the seller relay's `event: error` (`stream-error:api_error`).
+  faults: { minOk: 0.7, allowedFailures: /^(500:server_error|502:Upstream error: fetch failed|stream-truncated|stream-error:api_error)$/ },
   // Requests in flight while a peer restarts may fail; none outside that window.
   'restart-buyer': { minOk: 0.85, restart: true },
   'restart-seller': { minOk: 0.75, restart: true },

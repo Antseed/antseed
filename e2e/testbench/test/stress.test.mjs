@@ -10,7 +10,7 @@ import { MOCK_USAGE, NO_USAGE_MARKER, startMock, summarizeDeliveries, usageCost 
 import { createPrng } from '../lib/prng.mjs';
 import { createTestbenchApi, oraclePassLabel, parseSse } from '../lib/tb.mjs';
 import { classifyScenarioError } from '../lib/report.mjs';
-import { bootstrapCounts, BUYER_PATTERNS, classifyError, clientSummary, costLinesCheck, countPatterns, CRASH_PATTERN, externalHosts, GATES, gateProblems, latencyPercentiles, loadTimings, mergeDeliveries, peerLogs, runAll, runLoad, SELLER_PATTERNS, stressRun, stressTopology } from '../lib/stress.mjs';
+import { bootstrapCounts, BUYER_PATTERNS, classifyError, clientSummary, costLinesCheck, countPatterns, CRASH_PATTERN, externalHosts, GATES, gateProblems, latencyPercentiles, loadTimings, mergeDeliveries, peerLogs, runAll, runLoad, SELLER_PATTERNS, streamFailureKind, stressRun, stressTopology } from '../lib/stress.mjs';
 import { combinedGate } from '../scenarios/issues/issue-1050-stale-channel.mjs';
 import { normalizeTopology, topologyDifferences, topologyFingerprint, topologySummary, validateScenarioModule } from '../lib/topology.mjs';
 
@@ -826,5 +826,20 @@ describe('payment oracle verdict name', () => {
     const short = oraclePassLabel({ channels, money: { settledMinusExpected: '-1483206' } });
     assert.ok(!short.includes('exactly'), short);
     assert.match(short, /sellers unpaid for 1483206 micro-USDC of upstream work/);
+  });
+});
+
+describe('stream failure kinds', () => {
+  it('names the error type of a JSON error event, so the relay\'s upstream cut is the injected failure the faults gate allows', () => {
+    const delta = 'data: {"choices":[{"index":0,"delta":{"content":"Seeds"}}]}\n\n';
+    const relayCut = `${delta}event: error\ndata: {"type":"error","error":{"type":"api_error","message":"terminated"}}\n\n`;
+    assert.equal(streamFailureKind(relayCut), 'stream-error:api_error');
+    assert.ok(GATES.faults.allowedFailures.test(streamFailureKind(relayCut)));
+    assert.equal(streamFailureKind(delta), 'stream-truncated');
+    // An OpenAI-style error with no type keeps its text, and is no injected failure.
+    const other = `${delta}data: {"error":{"message":"bad"}}\n\n`;
+    assert.match(streamFailureKind(other), /^stream-error:"error"/);
+    assert.ok(!GATES.faults.allowedFailures.test(streamFailureKind(other)));
+    assert.ok(!GATES.faults.allowedFailures.test('stream-error:rate_limit_error'));
   });
 });

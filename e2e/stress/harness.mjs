@@ -17,7 +17,7 @@ import { freshChain, chainSnapshot, readChannel, ADDR, KEYS, C } from './chain.m
 import { startMockUpstream } from './mock-upstream.mjs';
 import { startRpcProxy } from './rpc-proxy.mjs';
 import { SCENARIOS } from './scenarios.mjs';
-import { analyzePayments, analyzeRecordedCosts } from './analysis.mjs';
+import { analyzePayments, analyzeRecordedCosts, streamFailureKind } from './analysis.mjs';
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
 const REPO = resolve(HERE, '../..');
@@ -284,8 +284,7 @@ async function oneRequest(sc, i, results) {
         rec.sawDone = buf.includes('[DONE]');
         const usage = buf.match(/"usage":\{[^}]*\}/g);
         rec.sawUsage = !!usage;
-        if (/"error"/.test(buf) && !rec.sawDone) { rec.error = `stream-error:${buf.slice(buf.lastIndexOf('"error"'), buf.lastIndexOf('"error"') + 80)}`; }
-        else if (!rec.sawDone) rec.error = 'stream-truncated';
+        if (!rec.sawDone) rec.error = streamFailureKind(buf);
       }
     } else {
       if (abort) {

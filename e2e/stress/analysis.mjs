@@ -103,3 +103,15 @@ export function analyzeRecordedCosts({ recordedCost, recordedCount, settled }) {
   if (recordedCost > settled) violations.push({ kind: 'delivered-but-unpaid(cost-recorded>settled)', recorded: recordedCost.toString(), settled: settled.toString(), gap: (recordedCost - settled).toString() });
   return { money, violations };
 }
+
+/**
+ * A short, stable failure kind for a stream that never reached its end: `stream-error:<type>` when it ended with an
+ * error event whose JSON error names its type (the seller relay writes `api_error` for an upstream cut mid-stream),
+ * `stream-error:<text>` for another error, `stream-truncated` when it just stopped.
+ */
+export function streamFailureKind(buffer) {
+  const at = buffer.lastIndexOf('"error"');
+  if (at < 0) return 'stream-truncated';
+  const type = buffer.slice(at).match(/^"error"\s*:\s*\{[^{}]*?"type"\s*:\s*"([a-z_]+)"/)?.[1];
+  return type ? `stream-error:${type}` : `stream-error:${buffer.slice(at, at + 80)}`;
+}
