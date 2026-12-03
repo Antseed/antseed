@@ -229,7 +229,7 @@ The fixed parts are easy to understand:
 
 - **Contributors:** 15%
 - **Antseed Foundation:** 15%
-- **Verification:** 10%
+- **Verification and growth:** 10%, split into 4% verification, 4% client builders and 2% referrals
 
 The dynamic parts depend on what is actually happening in the network:
 
@@ -244,7 +244,9 @@ The **dynamic ranges** are what make this model different from a fixed emissions
 | Seller-Pool Stakers | 2-40% cap | Dynamic rewards for locked seller-pool support; the budget grows with active stake and is capped each week |
 | Sellers / Operators | 5-10% | Dynamic direct usage rewards for serving recognized usage |
 | Buyers | 5-10% | Dynamic direct usage rewards for creating recognized demand |
-| Verification | 10% | Rewards for network validation: behavioral fingerprinting, TEE and capability checks, anti-abuse work, dispute signals, and verifier infrastructure |
+| Verification | 4% | Rewards for network validation: behavioral fingerprinting, TEE and capability checks, anti-abuse work, dispute signals, and verifier infrastructure |
+| Client builders | 4% | Rewards for the software (Desktop, CLI, third-party apps) that brings recognized usage to the network |
+| Referrals | 2% | Rewards for the wallet that invites a buyer and for the invited buyer |
 | Antseed Foundation | 15% | Long-term ecosystem needs and remainder amounts above the burn cap |
 | Contributors | 15% | Contributor support |
 | Remainder | Variable | Unused dynamic reward budget routes through burn first, then the Antseed Foundation |
@@ -254,6 +256,12 @@ The projection uses a conservative stake model. It does not assume the 500M stak
 For usage, the projection starts near the current level of about **$15k settled USDC per weekly epoch** and reaches the **$1M per-epoch target** around year two.
 
 When a dynamic budget is not fully earned, the unused part is not redistributed as extra rewards. It routes through the remainder path: burn first, then the Antseed Foundation.
+
+:::note Update, December 3, 2026
+
+The original 10% verification bucket is now split three ways under [AIP-6](https://aips.antseed.com/aip-6/): 4% verification, 4% client builders and 2% referrals. The total stays at 10%, so every other bucket keeps its range.
+
+:::
 
 <SellerPoolsBurnChart />
 

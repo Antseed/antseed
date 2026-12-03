@@ -93,7 +93,7 @@ The emissions gate uses weekly epochs, an initial emission of 5 million ANTS per
 - **20% usage rewards**, with dynamic buyer and seller/operator shares.
 - **15% team**.
 - **15% emissions reserve**.
-- **10% verification**.
+- **10% verification and growth**. [AIP-6](https://aips.antseed.com/aip-6/) splits this bucket into 4% verification, 4% client builders and 2% referrals, with the total unchanged.
 
 These are not a promise that every bucket is fully paid to users. Reward
 eligibility, pool power, and utilization determine the allocation. Unallocated
