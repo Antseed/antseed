@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- `cli`: The seller dashboard now rejects enabling a video model that another started provider of the same plugin already offers through `ANTSEED_ALLOWED_SERVICES`, instead of saving a configuration that fails on restart.
+
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
 ### Packages

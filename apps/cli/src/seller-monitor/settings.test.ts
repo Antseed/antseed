@@ -323,6 +323,36 @@ test('the dashboard refuses to turn on a video service another started provider 
   assert.deepEqual(applySellerSettingsPatch(raw(), turnOn, ['backup'], sellerEnv), ['services', 'pricing'])
 })
 
+test('the dashboard refuses a video service already offered from the seller environment', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'seller-settings-'))
+  const configPath = join(dir, 'config.json')
+  const raw = JSON.stringify({ seller: { providers: {
+    primary: { plugin: 'fal-video', services: {} },
+    backup: { plugin: '@antseed/provider-fal-video', services: { clip: { enabled: false }, other: {} } },
+  } } })
+  writeFileSync(configPath, raw)
+  const turnOn = { pricing: [{ provider: 'backup', service: 'clip', enabled: true }] }
+  const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
+  const sellerEnv = { ANTSEED_ALLOWED_SERVICES: ' intro, clip, , clip ', ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ clip: { 'fal-video': perSecond }, other: { 'fal-video': perSecond }, intro: { 'fal-video': perSecond } }) }
+  await assert.rejects(updateSellerSettings(configPath, dir, turnOn, sellerEnv), /primary\/clip and backup\/clip both offer the video service clip through fal-video/)
+  assert.equal(readFileSync(configPath, 'utf8'), raw)
+  // A dashboard outside the seller process cannot assume what that environment offers.
+  await updateSellerSettings(configPath, dir, turnOn, null)
+  assert.notEqual(JSON.parse(readFileSync(configPath, 'utf8')).seller.providers.backup.services.clip.enabled, false)
+})
+
+test('configured video services replace the environment list, even when they are all disabled', () => {
+  for (const enabled of [true, false]) {
+    const raw = { seller: { providers: {
+      primary: { plugin: 'fal-video', services: { other: { enabled } } },
+      backup: { plugin: 'fal-video', services: { clip: { enabled: false }, existing: {} } },
+    } } }
+    const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
+    const sellerEnv = { ANTSEED_ALLOWED_SERVICES: 'clip', ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ clip: { 'fal-video': perSecond }, other: { 'fal-video': perSecond }, existing: { 'fal-video': perSecond } }) }
+    assert.deepEqual(applySellerSettingsPatch(raw, { pricing: [{ provider: 'backup', service: 'clip', enabled: true }] }, null, sellerEnv), ['services', 'pricing'])
+  }
+})
+
 test('the dashboard lets an edit take a provider out of a video service several already share', () => {
   const perSecond = { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.2 }] }
   // Saved through the CLI, which only warns: three providers already offer seedance.

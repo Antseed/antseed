@@ -4,7 +4,7 @@
  * (`validation.ts`) answers only whether the config itself is valid.
  */
 import { MAX_SERVICE_NAME_LENGTH, type ServiceUnitBillingModelsV1 } from '@antseed/node';
-import { isSecureVideoBaseUrl, normalizeServiceModelMap, parseServiceAliasMap, parseServiceUnitBillingModelsJson, serviceAliasGroups, serviceAliasKey, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
+import { isSecureVideoBaseUrl, normalizeServiceModelMap, parseCsv, parseServiceAliasMap, parseServiceUnitBillingModelsJson, serviceAliasGroups, serviceAliasKey, UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core';
 import { knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, upstreamModelFormat, videoProviderName } from '../plugins/registry.js';
 import type { SellerProviderConfig, SellerServiceConfig } from './types.js';
 
@@ -155,17 +155,23 @@ export function sellerStartProblems(providers: Record<string, SellerProviderConf
     const plugin = providerCfg.plugin?.trim() ?? '';
     const videoName = videoProviderName(plugin);
     const enabled = enabledServices(providerCfg);
-    for (const service of Object.keys(enabled)) {
+    const serviceIds = Object.keys(enabled);
+    for (const service of serviceIds) {
       if (service.length > MAX_SERVICE_NAME_LENGTH) other(`${provider}/${service} is longer than ${MAX_SERVICE_NAME_LENGTH} characters, the most a seller announces`);
       if (service.trim() !== service || service === '') other(`${provider}/"${service}" is blank or has leading or trailing spaces, which its plugin drops, so it finds no price or upstream model under the ID; rename it`);
       if (service.includes(',')) other(`${provider}/${service} contains a comma, so its plugin would get it as two services (seller start passes them as a comma-separated list); rename it`);
       // Its models' IDs have an `@` (a Runware AIR), so a service named by one would read as `peer@service`; the plugin refuses it.
       if (upstreamModelFormat(plugin) && service.includes('@')) other(`${provider}/${service} contains "@", which buyers read as peer@service, so the seller refuses to start; rename it and set its upstream model`);
-      if (!videoName) continue;
-      const key = `${videoName}\u0000${service}`;
-      const offer = videoOffers.get(key) ?? { service, videoName, providers: [] };
-      offer.providers.push(provider);
-      videoOffers.set(key, offer);
+    }
+    if (videoName) {
+      // Only an empty config inherits the environment list. A provider with every configured service disabled doesn't start.
+      const offered = Object.keys(providerCfg.services ?? {}).length ? serviceIds : parseCsv(env?.['ANTSEED_ALLOWED_SERVICES']);
+      for (const service of offered) {
+        const key = `${videoName}\u0000${service}`;
+        const offer = videoOffers.get(key) ?? { service, videoName, providers: [] };
+        offer.providers.push(provider);
+        videoOffers.set(key, offer);
+      }
     }
     const baseUrl = providerCfg.baseUrl?.trim();
     if (requiresHttpsBaseUrl(plugin) && baseUrl && !isSecureVideoBaseUrl(baseUrl)) {
