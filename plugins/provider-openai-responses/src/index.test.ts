@@ -422,7 +422,7 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('passes instructions and system messages through where the client put them and normalizes string input', async () => {
+  it('opens input with instructions as a developer message, which the backend caches, and leaves messages where the client put them', async () => {
     const authFile = writeAuthFile({
       tokens: {
         access_token: makeJwt({}),
@@ -457,14 +457,20 @@ describe('provider-openai-responses plugin', () => {
     const system = { role: 'system', content: 'Be brief.' };
     const developer = { role: 'developer', content: [{ type: 'input_text', text: 'Be brief.' }] };
 
+    // On gpt-6.2 the backend leaves `instructions` out of the cached prompt; a leading developer message is cached.
     const withInstructions = await send({ instructions: 'Be brief.', input: [user] });
-    expect(withInstructions.instructions).toBe('Be brief.');
-    expect(withInstructions.input).toEqual([user]);
+    expect(withInstructions.instructions).toBeUndefined();
+    expect(withInstructions.input).toEqual([developer, user]);
 
     // The backend refuses a string input, with or without instructions.
     const stringWithInstructions = await send({ instructions: 'Be brief.', input: 'hi' });
-    expect(stringWithInstructions.instructions).toBe('Be brief.');
-    expect(stringWithInstructions.input).toEqual([{ role: 'user', content: 'hi' }]);
+    expect(stringWithInstructions.instructions).toBeUndefined();
+    expect(stringWithInstructions.input).toEqual([developer, { role: 'user', content: 'hi' }]);
+
+    // Empty instructions add no message.
+    const emptyInstructions = await send({ instructions: '', input: [user] });
+    expect(emptyInstructions.instructions).toBeUndefined();
+    expect(emptyInstructions.input).toEqual([user]);
 
     const systemInInput = await send({ input: [system, user] });
     expect(systemInInput.instructions).toBeUndefined();

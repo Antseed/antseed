@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- `provider-openai-responses` (the Codex test plugin): a Responses request that sends its system prompt in `instructions` gets prompt-cache hits on gpt-6.2 models again. The plugin sends `instructions` as the opening developer message of `input`, the way Codex does, because the backend leaves `instructions` out of the prompt it caches on those models, so no turn after the first read from the cache. Messages already in `input` stay where the client put them, and the plugin still names no session of its own.
+
 ## 2026-12-03 — CLI 0.1.273, Node 0.2.200, Desktop 0.2.106
 
 ### Packages

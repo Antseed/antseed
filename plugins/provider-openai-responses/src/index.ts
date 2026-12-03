@@ -319,6 +319,7 @@ function prepareRequestBody(
     if (typeof parsed.input === 'string') {
       parsed.input = [{ role: 'user', content: parsed.input }];
     }
+    moveInstructionsIntoInput(parsed);
 
     // The backend routes a conversation to its prompt cache by the `session_id`
     // header; `prompt_cache_key` in the body alone gets no cache hits. Codex sends
@@ -347,6 +348,20 @@ function prepareRequestBody(
   } catch {
     return { request, forcedStream: false };
   }
+}
+
+// The Responses API caches `instructions` as the start of the prompt, but on newer
+// models (gpt-6.2) this backend leaves them out of the cached prefix: once a
+// conversation's latest turn changes, nothing is read from the cache. A leading
+// developer message means the same to the model and is cached, and it is how
+// Codex itself sends its system prompt. So `instructions` open `input` as one.
+function moveInstructionsIntoInput(body: Record<string, unknown>): void {
+  if (typeof body.instructions !== 'string') return;
+  const instructions = body.instructions;
+  delete body.instructions;
+  if (!instructions) return;
+  const input = Array.isArray(body.input) ? body.input : [];
+  body.input = [{ role: 'developer', content: [{ type: 'input_text', text: instructions }] }, ...input];
 }
 
 function parseClientStreamRequestedHeader(headers: Record<string, string>): boolean | undefined {
