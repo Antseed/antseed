@@ -146,6 +146,8 @@ interface TrackedService {
   accountFollowed: number | null;
   /** Its failed checks since the last success include the upstream being out of credit, which credit again forgives. */
   accountFailed: boolean;
+  /** The unresolved free-check failure; an inconclusive model check cannot erase a known model failure. */
+  freeCheckFailure: 'account' | 'model' | null;
 }
 
 class ProbeTimeoutError extends Error {}
@@ -407,12 +409,23 @@ export class ModelHealthChecker {
       const { result, reason } = combine(service);
       const state = this._stateFor(provider, service);
       if (result.status === 'unknown') {
+        if (account?.status === 'available' && this._accounts.get(provider) !== 'out'
+          && state.freeCheckFailure === 'account' && !state.liveFailed) {
+          // Only the account recovered. Let buyers try the model without claiming it passed its check.
+          this._clearFailures(state, 'probe', 'Account check passed; model health unknown', 'unknown');
+        }
         debugLog(`[ModelHealth] ${provider.name}/${service}: inconclusive (${result.reason ?? 'no result'})`);
         continue;
       }
       state.lastProbeAt = Date.now();
       state.lastStatusCode = null;
       if (result.status === 'unavailable') {
+        if (state.lastTrafficAt !== null && state.lastTrafficAt >= checkStartedAt) continue;
+        const model = models?.[service]?.status;
+        if (model === 'unavailable') state.freeCheckFailure = 'model';
+        else if (account?.status === 'unavailable' && (state.freeCheckFailure === 'account'
+          || (state.freeCheckFailure === 'model' && model === 'available')
+          || (state.status !== 'failing' && state.consecutiveFailures === 0))) state.freeCheckFailure = 'account';
         state.lastDetail = result.reason;
         this._recordFailure(state, reason, null, checkStartedAt);
         continue;
@@ -453,6 +466,7 @@ export class ModelHealthChecker {
         retrying: false,
         accountFollowed: null,
         accountFailed: false,
+        freeCheckFailure: null,
       };
       this._states.set(key, state);
     }
@@ -709,19 +723,24 @@ export class ModelHealthChecker {
   }
 
   private _recordSuccess(state: TrackedService, source: ServiceHealthSource, detail: string): void {
+    this._clearFailures(state, source, detail, 'healthy');
+  }
+
+  private _clearFailures(state: TrackedService, source: ServiceHealthSource, detail: string, status: 'healthy' | 'unknown'): void {
     const wasFailing = state.status === 'failing' || state.retrying;
-    state.status = 'healthy';
+    state.status = status;
     state.retrying = false;
     state.liveFailed = false;
     state.accountFailed = false;
     state.consecutiveFailures = 0;
+    state.freeCheckFailure = null;
     state.failingSince = null;
     state.reason = null;
     state.httpStatus = null;
     state.checkedAt = Date.now();
     state.source = source;
     state.lastDetail = detail;
-    if (state.provider.healthCheckAvailable === false) state.provider.healthCheckAvailable = true;
+    if (status === 'healthy' && state.provider.healthCheckAvailable === false) state.provider.healthCheckAvailable = true;
     this._publish(state);
     if (!wasFailing) return;
     this._emitChange({

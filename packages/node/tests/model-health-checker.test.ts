@@ -480,6 +480,21 @@ describe('ModelHealthChecker free media health checks', () => {
     expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ service: 'kling-2', status: 'recovered' }));
   });
 
+  it('clears only account-caused failures when the account is funded but the model check stays inconclusive', async () => {
+    const unknown = { status: 'unknown' } as const;
+    const missing = { status: 'unavailable', reason: 'model is no longer offered' } as const;
+    const empty: UpstreamAccountStatus = { status: 'unavailable', outOfCredit: true, reason: 'no credit' };
+    const { provider, handleRequest } = makeCheckedProvider([both(unknown, missing), both(unknown), both(unknown)], [empty, empty, funded(10)]);
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 2 });
+    await checker.runSweep();
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
+    await checker.runSweep();
+    expect(statusOf(provider, 'wan-2.5')).toBe('unknown');
+    expect(failingServices(provider)).toEqual(['kling-2']);
+    expect(handleRequest).not.toHaveBeenCalled();
+  });
+
   it('marks failing only the model the provider no longer offers', async () => {
     const { provider } = makeCheckedProvider([both({ status: 'unavailable', reason: 'Venice no longer offers this model' }, { status: 'available' })], [funded(5)]);
     const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });

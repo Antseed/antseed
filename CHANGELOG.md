@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- `@antseed/node`: buyers can try a media service again after its upstream account is funded, even when the provider cannot confirm the model's availability. A known model or live request failure still needs its own recovery.
+
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
 ### Packages
