@@ -401,6 +401,7 @@ const PROVIDER_ENV_PREFIXES: Readonly<Record<string, string>> = {
   '@antseed/provider-runware-video': 'RUNWARE_VIDEO',
   '@antseed/provider-runware-image': 'RUNWARE_IMAGE',
   '@antseed/provider-irp-router': 'IRP_ROUTER',
+  '@antseed/provider-colony-pool': 'COLONY_POOL',
 }
 
 /**
