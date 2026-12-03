@@ -189,26 +189,33 @@ Seller pools are designed to make wash trading harder to reward. Fake volume has
 
 A trustworthy market cannot depend only on payments and stake. It also needs people and software constantly checking whether the network is doing what sellers say it is doing.
 
-That is why part of each epoch's emissions is reserved for **verification**: 4%, inside a 10% verification and growth bucket.
+That is why 10% of the epoch allocation is reserved for **verification**.
 
-Today the verification share pays independent auditors who run model audits. Over time, we want more of the people who serve and use the network to take part in validating it: buyers, routers, providers and researchers.
+The verification pool is for the people who help validate the network: buyers, routers, providers, researchers, and future verifier operators who contribute useful checks, dispute signals, monitoring, and anti-abuse work. In other words, the network should be validated by the people who serve and use the network.
 
-The first verification method is live: **[Knowledge Boundary Fingerprinting](/blog/antseed-verification-layer/)**, run by independent auditors.
+The first verification layer we are building is **[behavioral model fingerprinting](/blog/model-verification-fingerprint-swarm)**.
 
-The problem is simple: a provider can advertise a premium model name, but serve a cheaper or unrelated model behind the scenes. Payment settlement proves that a request was paid for, but not which model answered it.
+The problem is simple: a provider can advertise a premium model name, but serve a cheaper or unrelated model behind the scenes. Payment settlement proves that a response happened. Ghost-channel reputation can show whether a seller completed sessions. But neither of those alone proves that the advertised model actually produced the response.
 
-Independent auditors buy from sellers like any other buyer. They ask questions the genuine model answers in a known way, and publish a SAME, DIFF or UNDETERMINED verdict onchain with public evidence. One auditor cannot mark a seller DIFF alone: a second auditor has to confirm it.
+Behavioral fingerprinting is a lightweight first step. Buyer-side verifiers can periodically send small deterministic probe requests to the same peer that handled real traffic. These probes do not block user traffic. They are designed to catch common low-effort substitution by testing things like:
 
-This is **not** a perfect proof of model identity, and we should not pretend it is. It is the first live method, and more are coming.
+- Format and schema compliance
+- Simple deterministic tasks
+- Model-family sanity checks
+- Behavior that should be stable for the advertised model
 
-Some checks already run alongside it: buyers can check a seller's TEE attestation, and proven wash trading is excluded from rewards. Over time, we expect to add more verification families, including:
+This is **not** a perfect proof of model identity, and we should not pretend it is. It is a practical first layer. It helps detect obvious mismatches while we keep improving the verification system.
 
+Over time, we expect to add more verification families, including:
+
+- TEE attestation and privacy verification
 - Model and capability checks
 - Latency and availability audits
 - Receipt and metering verification
+- Sybil and wash-trading detection
 - Provider claim verification for specialized agents or managed services
 
-As these verification layers grow, the verification pool becomes more important. It pays for the work of making the market trustworthy, starting with the auditors who run and submit audits.
+As these verification layers grow, the verification pool becomes more important. It rewards the work of making the market trustworthy: writing probes, running checks, reporting disputes, maintaining verifier infrastructure, and helping define better policies for what should count as recognized usage.
 
 This is also why verification is its own allocation instead of being hidden inside seller rewards. We want the people who improve network trust to have a direct path to earn from that work.
 
@@ -237,7 +244,7 @@ The **dynamic ranges** are what make this model different from a fixed emissions
 | Seller-Pool Stakers | 2-40% cap | Dynamic rewards for locked seller-pool support; the budget grows with active stake and is capped each week |
 | Sellers / Operators | 5-10% | Dynamic direct usage rewards for serving recognized usage |
 | Buyers | 5-10% | Dynamic direct usage rewards for creating recognized demand |
-| Verification | 4% | Rewards for network validation, starting with the auditors who run model verification audits |
+| Verification | 4% | Rewards for network validation: behavioral fingerprinting, TEE and capability checks, anti-abuse work, dispute signals, and verifier infrastructure |
 | Client builders | 4% | Rewards for the software (Desktop, CLI, third-party apps) that brings recognized usage to the network |
 | Referrals | 2% | Rewards for the wallet that invites a buyer and for the invited buyer |
 | Antseed Foundation | 15% | Long-term ecosystem needs and remainder amounts above the burn cap |
@@ -252,7 +259,7 @@ When a dynamic budget is not fully earned, the unused part is not redistributed 
 
 :::note Update, December 3, 2026
 
-Under [AIP-6](https://aips.antseed.com/aip-6/), the original 10% verification bucket is split three ways: 4% verification, 4% client builders and 2% referrals. The total stays at 10%, so every other bucket keeps its range. The split takes effect once the new reward contracts are registered onchain.
+The original 10% verification bucket is being split three ways under [AIP-6](https://aips.antseed.com/aip-6/): 4% verification, 4% client builders and 2% referrals. The total stays at 10%, so every other bucket keeps its range. The split takes effect once the new reward contracts are registered onchain.
 
 :::
 
@@ -364,7 +371,7 @@ This includes:
 
 This includes:
 
-- Model verification audits (Knowledge Boundary Fingerprinting)
+- Behavioral model fingerprinting
 - TEE attestation and privacy checks
 - Capability and provider-claim verification
 - Receipt and metering verification
