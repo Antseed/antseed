@@ -6,6 +6,32 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-03 — CLI 0.1.273, Node 0.2.200
+
+### Packages
+
+- `@antseed/cli@0.1.273`
+- `@antseed/node@0.2.200`
+- `@antseed/ants@0.1.86`
+- `@antseed/api-adapter@0.1.72`
+- `@antseed/buyer-core@0.1.61`
+- `@antseed/payments@0.1.127`
+- `@antseed/provider-alibaba-video@0.1.21`
+- `@antseed/provider-anthropic@0.1.67`
+- `@antseed/provider-claude-code@0.1.67`
+- `@antseed/provider-claude-oauth@0.1.73`
+- `@antseed/provider-core@0.2.73`
+- `@antseed/provider-fal-image@0.1.17`
+- `@antseed/provider-fal-video@0.1.33`
+- `@antseed/provider-local-llm@0.1.67`
+- `@antseed/provider-openai@0.2.66`
+- `@antseed/provider-openai-responses@0.1.61`
+- `@antseed/provider-runware-image@0.1.3`
+- `@antseed/provider-runware-video@0.1.2`
+- `@antseed/provider-typesafe@0.1.19`
+- `@antseed/provider-venice-video@0.1.34`
+- `@antseed/web-sdk@0.1.55`
+
 ### Fixed
 
 - Sellers (CLI, `@antseed/node`): the deposit-sweep relayer no longer refuses buyers' gasless deposits as unprofitable whenever Base is moderately busy. It now estimates a sweep's gas at the latest base fee plus 25% and the tip it would send, at the Chainlink ETH/USD price, instead of the 2x-base-fee ceiling at a fixed $10,000 per ETH. Without the feed or with a stale reading, it keeps the cautious $10,000.
