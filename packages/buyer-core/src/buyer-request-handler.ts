@@ -363,6 +363,8 @@ export class BuyerRequestHandler {
     };
 
     let startTime = Date.now();
+    // Whether the latest attempt reached the wire: a create given up before it is sent was never the seller's to accept.
+    let attemptSent = false;
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
       const session = sealed;
@@ -642,6 +644,8 @@ export class BuyerRequestHandler {
           }, streamSession ? { ...streamStartResponse, body: concatChunks(rawChunks) } : undefined);
         },
       );
+      // Only once the send returned: one that throws (a closed connection) never left.
+      attemptSent = true;
     });
 
     // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest).
@@ -657,6 +661,7 @@ export class BuyerRequestHandler {
     const executeCountedRequest = async (): Promise<SerializedHttpResponse> => {
       bpm?.beginPaidRequest(peer.peerId);
       let answered = false;
+      attemptSent = false;
       // Tell the payment manager whether the worker's sealed answer verified:
       // a NeedAuth for the request waits for this before it is signed.
       const delivered = (session: SealedWorkerRequest | null): void => {
@@ -673,6 +678,8 @@ export class BuyerRequestHandler {
           throw error;
         }
         const session: SealedWorkerRequest | null = sealed;
+        // Whether this attempt, the latest, reaches the wire.
+        attemptSent = false;
         try {
           return { answer: await executeRequest(), session };
         } catch (error) {
@@ -726,7 +733,7 @@ export class BuyerRequestHandler {
         }
         return answer;
       } finally {
-        bpm?.endPaidRequest(peer.peerId, paidRequestId, answered);
+        bpm?.endPaidRequest(peer.peerId, paidRequestId, answered, attemptSent);
       }
     };
     const response = await executeCountedRequest();

@@ -4,17 +4,18 @@ import { streamSimple } from '@mariozechner/pi-ai';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AuthStorage, compact, createAgentSession, generateSummary, ModelRegistry, SessionManager, SettingsManager } from '@mariozechner/pi-coding-agent';
+import { AuthStorage, createAgentSession, generateSummary, ModelRegistry, SessionManager, SettingsManager } from '@mariozechner/pi-coding-agent';
 
-import { anthropicEffort, anthropicThinkingMode, registerGatewayAnthropic, shapeAnthropicThinking, type AnthropicGatewayModel, type ThinkingLevel } from './anthropic-thinking.js';
+import { anthropicEffort, anthropicThinkingMode, shapeAnthropicThinking, type AnthropicGatewayModel, type ThinkingLevel } from './anthropic-thinking.js';
 import { GATEWAY_PROVIDER_ID, makeGatewayModel } from './gateway-model.js';
+import { registerGatewayProvider } from './gateway-provider.js';
+import { compaction, compactionRequestBodies, HISTORY, STOP } from './testing/compaction-requests.js';
 
 const ENDPOINT = { mode: 'local' as const, origin: 'http://127.0.0.1:8379', apiKey: 'antseed_key' };
-const STOP = 'stop before sending';
 
 // As the chat does for a session over Anthropic Messages: from here on pi sends
 // every request for that protocol through the chat's stream function.
-registerGatewayAnthropic(ModelRegistry.inMemory(AuthStorage.inMemory()), GATEWAY_PROVIDER_ID);
+registerGatewayProvider(ModelRegistry.inMemory(AuthStorage.inMemory()), 'anthropic-messages');
 
 function gatewayModel(modelId: string, reasoning: boolean): AnthropicGatewayModel {
   return makeGatewayModel({ modelId, endpoint: ENDPOINT, protocol: 'anthropic-messages', supportsImages: false, reasoning }) as AnthropicGatewayModel;
@@ -43,27 +44,6 @@ async function chatRequestBody(modelId: string, { reasoning, level }: { reasonin
   return body;
 }
 
-/**
- * The Messages bodies pi's own compaction sends, in the order they left. It
- * calls the provider directly, outside a chat turn, so the only place to see
- * them is the wire: fetch is replaced and answers 400, and nothing leaves.
- */
-async function compactionRequestBodies(run: () => Promise<unknown>): Promise<Array<Record<string, unknown>>> {
-  const bodies: Array<Record<string, unknown>> = [];
-  const originalFetch = globalThis.fetch;
-  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
-    bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-    return new Response(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: STOP } }), { status: 400, headers: { 'content-type': 'application/json' } });
-  }) as typeof fetch;
-  try {
-    await assert.rejects(run, new RegExp(STOP));
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-  return bodies;
-}
-
-const HISTORY = [{ role: 'user' as const, content: 'hello', timestamp: 0 }];
 
 test('a compaction summary for a current Claude model asks for adaptive thinking, never a thinking budget', async () => {
   const model = gatewayModel('claude-haiku-5-5', true);
@@ -76,15 +56,7 @@ test('a compaction summary for a current Claude model asks for adaptive thinking
 
 test('a split-turn compaction sends no `disabled` thinking, which current models reject', async () => {
   const model = gatewayModel('claude-opus-5-5', true);
-  const bodies = await compactionRequestBodies(() => compact({
-    firstKeptEntryId: 'entry-1',
-    messagesToSummarize: HISTORY,
-    turnPrefixMessages: HISTORY,
-    isSplitTurn: true,
-    tokensBefore: 0,
-    fileOps: { read: new Set<string>(), written: new Set<string>(), edited: new Set<string>() },
-    settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
-  }, model, ENDPOINT.apiKey));
+  const bodies = await compactionRequestBodies(compaction(model, ENDPOINT.apiKey, { split: true }));
   // The history summary (`high`) and the turn-prefix summary (no level).
   assert.equal(bodies.length, 2);
   const thinking = bodies.map((body) => body['thinking']);
@@ -160,7 +132,7 @@ test('a resumed chat keeps its saved thinking level, off included, whether or no
     const authStorage = AuthStorage.inMemory();
     authStorage.setRuntimeApiKey(GATEWAY_PROVIDER_ID, ENDPOINT.apiKey);
     const modelRegistry = ModelRegistry.inMemory(authStorage);
-    registerGatewayAnthropic(modelRegistry, GATEWAY_PROVIDER_ID);
+    registerGatewayProvider(modelRegistry, 'anthropic-messages');
     const model = gatewayModel('claude-haiku-5-5', reasoning);
     const { session } = await createAgentSession({ cwd: dir, agentDir: dir, sessionManager, settingsManager: SettingsManager.inMemory(), authStorage, modelRegistry, model });
     await session.setModel(model);

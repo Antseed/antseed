@@ -1,6 +1,6 @@
 import type {JSX} from 'react';
 import {Section} from '../../../components';
-import {Ticks} from '../../../parts/Ticks';
+import {Code, Ticks} from '../../../parts/Ticks';
 import {CodeBlock} from '../../../parts/CodeBlock';
 import {JOIN_BUYER_SKILL_COMMAND} from '../../../parts/CommandChip';
 import type {Integration} from '../../../integrations/integrations';
@@ -8,9 +8,10 @@ import {RunFirst} from './runFirst/RunFirst';
 import {GuideSection} from './GuideSection';
 import {ConfigList, StepList} from './Steps';
 import {WireFormat} from './WireFormat';
+import StatsAnchor from '../../../components/StatsAnchor';
+import {STATS_LINKS} from '../../../lib/statsFallback';
 import styles from './Guide.module.css';
 
-const LIVE_NETWORK = 'https://antseedstats.com/network';
 
 function ModelPick({integration: i}: {integration: Integration}): JSX.Element | null {
   if (!i.modelHints) return null;
@@ -21,8 +22,8 @@ function ModelPick({integration: i}: {integration: Integration}): JSX.Element | 
       </ul>
       {i.modelHints.note && <p className={styles.para}><Ticks>{i.modelHints.note}</Ticks></p>}
       <p className={styles.para}>
-        The full list is every model on the network. Run <code>GET /v1/models</code> on your endpoint, <code>antseed network browse</code>,
-        or open the <a href={LIVE_NETWORK} target="_blank" rel="noopener noreferrer">live network page</a> to see what's available right
+        The full list is every model on the network. Run <Code>GET /v1/models</Code> on your endpoint, <Code>antseed network browse</Code>,
+        or open the <StatsAnchor link={STATS_LINKS.livePrices}>live network page</StatsAnchor> to see what's available right
         now.
       </p>
     </GuideSection>

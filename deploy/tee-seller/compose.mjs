@@ -9,18 +9,27 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 
+const secretFlags = {
+  'rpc-url-secret': 'ANTSEED_BASE_RPC_URL',
+  'fallback-rpc-urls-secret': 'ANTSEED_BASE_FALLBACK_RPC_URLS',
+  'alerts-token-secret': 'ANTSEED_ALERTS_TELEGRAM_TOKEN',
+}
+const secretOptions = Object.fromEntries(
+  Object.keys(secretFlags).map((flag) => [flag, { type: 'boolean' }]),
+)
+const secretUsage = Object.keys(secretFlags).map((flag) => `[--${flag}]`).join(' ')
+
 const { values } = parseArgs({
   options: {
     image: { type: 'string' },
     peer: { type: 'string' },
     config: { type: 'string' },
     env: { type: 'string', multiple: true },
-    'rpc-url-secret': { type: 'boolean' },
-    'alerts-token-secret': { type: 'boolean' },
+    ...secretOptions,
   },
 })
 if (!/@sha256:[0-9a-f]{64}$/.test(values.image ?? '') || !/^[0-9a-f]{40}$/.test(values.peer ?? '') || !values.config) {
-  console.error('usage: node deploy/tee-seller/compose.mjs --image <image@sha256:digest> --peer <40 hex peer id> --config <config.json> [--env KEY=VALUE] [--rpc-url-secret] [--alerts-token-secret]')
+  console.error(`usage: node deploy/tee-seller/compose.mjs --image <image@sha256:digest> --peer <40 hex peer id> --config <config.json> [--env KEY=VALUE] ${secretUsage}`)
   process.exit(1)
 }
 
@@ -38,16 +47,21 @@ for (const [name, provider] of Object.entries(config.seller?.providers ?? {})) {
   if (!names.every((env) => API_KEY.test(env ?? ''))) throw new Error(`provider ${name}: set apiKeyEnv to a variable name ending in _API_KEY, not starting with ANTSEED_, POSTHOG_ or CDP_`)
   for (const env of names) secrets.add(env)
 }
-if (values['rpc-url-secret']) secrets.add('ANTSEED_BASE_RPC_URL')
-// The Telegram bot token for seller alerts (seller.alerts.telegram.chatId in the config).
-if (values['alerts-token-secret']) secrets.add('ANTSEED_ALERTS_TELEGRAM_TOKEN')
+for (const [flag, name] of Object.entries(secretFlags)) {
+  if (values[flag]) secrets.add(name)
+}
 
 const environment = { ANTSEED_TEE_PEER_ID: values.peer }
 for (const name of secrets) environment[name] = `\${${name}}`
 environment.ANTSEED_VERIFIER_SIGNING_KEY = '${ANTSEED_IDENTITY_HEX}'
 for (const pair of values.env ?? []) {
   const at = pair.indexOf('=')
-  environment[pair.slice(0, at)] = pair.slice(at + 1)
+  const name = pair.slice(0, at)
+  if (secrets.has(name)) {
+    console.error(`--env cannot override encrypted variable ${name}`)
+    process.exit(1)
+  }
+  environment[name] = pair.slice(at + 1)
 }
 
 // The config is named after its full content hash, which buyers require: docker compose recreates

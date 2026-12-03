@@ -201,13 +201,16 @@ describe('SellerPaymentManager', () => {
       dataDir: tempDir,
       onReserveFailed: (failure) => failures.push(failure),
     }, store, () => mux);
-    vi.spyOn(reporting.channelsClient, 'reserve').mockRejectedValue(new Error('request timeout'));
+    vi.spyOn(reporting.channelsClient, 'reserve').mockRejectedValue(
+      new Error('request timeout at https://rpc.example/v2/example-key'),
+    );
     const channelId = makeChannelId(7);
     const payload = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, { isReserve: true });
 
     expect(await reporting.handleSpendingAuth(buyerIdentity.peerId, payload, mux)).toBe('rejected');
 
     expect(failures).toEqual([{ buyerPeerId: buyerIdentity.peerId, channelId, error: expect.stringContaining('request timeout') }]);
+    expect(failures[0]?.error).not.toContain('example-key');
     expect(mux.sentAuthAcks).toEqual([]);
   });
 

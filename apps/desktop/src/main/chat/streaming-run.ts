@@ -68,11 +68,14 @@ import { normalizeServiceId } from './normalize.js';
 import { asErrorMessage } from '../utils.js';
 import {
   GATEWAY_PROVIDER_ID,
+  chatTokenLimits,
   makeGatewayModel,
+  setChatModel,
   type ChatModel,
 } from './gateway-model.js';
 import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
-import { registerGatewayAnthropic } from './anthropic-thinking.js';
+import { cutReplyGuard } from './cut-reply-guard.js';
+import { registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
 import { grantShellGateway } from './gateway-shell-relay.js';
 import { resolveSystemPrompt } from './system-prompt.js';
@@ -314,6 +317,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       );
     }
     const effectiveAttachmentImages = supportsImages ? attachmentImages : [];
+    const tokenLimits = chatTokenLimits(chatModel, serviceId);
     const gatewayModel = makeGatewayModel({
       modelId: serviceId,
       endpoint,
@@ -322,13 +326,13 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       reasoning,
       conversationId,
       preferredPeerId,
-      ...(chatModel?.contextWindow ? { contextWindow: chatModel.contextWindow } : {}),
+      ...tokenLimits,
     });
 
     const authStorage = AuthStorage.inMemory();
     authStorage.setRuntimeApiKey(GATEWAY_PROVIDER_ID, endpoint.apiKey);
     const modelRegistry = ModelRegistry.inMemory(authStorage);
-    if (protocol === 'anthropic-messages') registerGatewayAnthropic(modelRegistry, GATEWAY_PROVIDER_ID);
+    registerGatewayProvider(modelRegistry, gatewayModel.api);
 
     // Pass the system prompt via resourceLoader so it is applied on every turn.
     // (agent-session rebuilds _baseSystemPrompt from the loader each turn, so a
@@ -345,8 +349,15 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       );
     }
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
+    const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
     const toolApprovalExtension = (pi: ExtensionAPI) => {
+      pi.on('message_end', (event) => {
+        if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
+      });
       pi.on('tool_call', async (event) => {
+        // Before approval: the user is never asked about a call whose arguments are cut off.
+        const cut = cutReplies.toolCall();
+        if (cut) return cut;
         if (!requiresToolApproval(permissionMode, event.toolName)) {
           return undefined;
         }
@@ -409,6 +420,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       cwd: chatWorkspaceDir,
       agentDir: CHAT_AGENT_DIR,
       sessionManager,
+      // The session's own settings, where `setChatModel` sets the compaction reserve.
+      settingsManager,
       authStorage,
       modelRegistry,
       model: gatewayModel,
@@ -434,7 +447,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       SHOW_MEDIA_TOOL_NAME, GET_CHAT_IMAGE_PATH_TOOL_NAME, GET_CHAT_VIDEO_PATH_TOOL_NAME,
     ]);
 
-    await session.setModel(gatewayModel);
+    await setChatModel(session, gatewayModel);
     session.agent.sessionId = conversationId;
 
     const firstUserMessageText = getMessageText(session.messages.find((message) => message.role === 'user')) || trimmedMessage;

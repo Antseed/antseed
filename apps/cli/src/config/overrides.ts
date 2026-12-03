@@ -76,19 +76,20 @@ export function overriddenSettings(patch: JsonObject | null): string[] {
 /**
  * Edits the overrides under a lock: `edit` gets the raw config with the
  * overrides applied and changes it in place; what differs from the config
- * file is saved (the file is removed when nothing does).
+ * file is saved (the file is removed when nothing does). Returns what `edit`
+ * returned.
  */
-export async function patchConfigOverrides(dataDir: string, base: JsonObject, edit: (raw: JsonObject) => void): Promise<void> {
+export async function patchConfigOverrides<T = void>(dataDir: string, base: JsonObject, edit: (raw: JsonObject) => T): Promise<T> {
   const path = configOverridesPath(dataDir)
   await mkdir(dataDir, { recursive: true })
-  await withFileLock(path, async () => {
+  return withFileLock(path, async () => {
     const current = readConfigOverridesSync(dataDir)
     const raw = applyMergePatch(base, current ?? {}) as JsonObject
-    edit(raw)
+    const result = edit(raw)
     const next = mergePatchBetween(base, raw)
     if (next === undefined) {
       await rm(path, { force: true })
-      return
+      return result
     }
     const temp = `${path}.${randomBytes(6).toString('hex')}.tmp`
     try {
@@ -99,6 +100,7 @@ export async function patchConfigOverrides(dataDir: string, base: JsonObject, ed
       await rm(temp, { force: true })
       throw error
     }
+    return result
   })
 }
 

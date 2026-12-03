@@ -1,10 +1,9 @@
 import type {Os} from '../../../parts/DownloadButton/useDesktopDownload';
 
-export const PILL = {href: '/blog/antseed-foundation-raises-2-4m/', lead: 'We raised ', amount: '$2.4M', tail: ', led by Spark Capital'};
+export const PILL = {href: '/blog/funding-the-open-intelligence-network/', lead: "We've raised ", amount: '$5.7M', tail: ', backed by 1confirmation and Spark Capital'};
 export const TITLE = {ink: 'The open', muted: 'intelligence network'};
 
 export const GATEWAY_COMMAND = 'curl -fsSL https://antseed.com/install.sh | bash';
-export const GATEWAY_DOCS = '/docs/quickstart/';
 
 export type Build = {os: Os; id: string; detail: string};
 export const BUILDS: Build[] = [

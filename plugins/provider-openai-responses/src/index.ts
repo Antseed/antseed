@@ -15,6 +15,7 @@ import {
   BaseProvider,
   DEFAULT_HTTP_TIMEOUT_MS,
   buildServiceApiProtocols,
+  getHeader,
   parseCsv,
   parseNonNegativeNumber,
   parseServiceAliasMap,
@@ -36,6 +37,8 @@ const RELAY_PATH = '/responses';
 const AUTH_CLAIM_PATH = 'https://api.openai.com/auth';
 const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
 const SESSION_ID_HEADER = 'session_id';
+// Codex itself now sends the hyphenated form.
+const CLIENT_SESSION_ID_HEADER = 'session-id';
 
 function expandHome(path: string): string {
   if (path === '~') return homedir();
@@ -312,39 +315,26 @@ function prepareRequestBody(
     delete parsed.temperature;
     delete parsed.top_p;
 
-    // The upstream backend requires `instructions` as a top-level field.
-    // Some clients (e.g. pi's openai-responses provider) send the system
-    // prompt as a developer/system message in `input` instead. Extract it
-    // and move to `instructions` so the request is accepted.
-    if (!parsed.instructions && Array.isArray(parsed.input)) {
-      const input = parsed.input as Array<Record<string, unknown>>;
-      const sysIdx = input.findIndex((m) => m.role === 'system' || m.role === 'developer');
-      if (sysIdx >= 0) {
-        const sysMsg = input[sysIdx]!;
-        let instructionText: string;
-        if (typeof sysMsg.content === 'string') {
-          instructionText = sysMsg.content;
-        } else if (Array.isArray(sysMsg.content)) {
-          instructionText = (sysMsg.content as Array<{ type?: string; text?: string }>)
-            .filter((c) => c.type === 'text' && typeof c.text === 'string')
-            .map((c) => c.text as string)
-            .join('');
-        } else {
-          instructionText = '';
-        }
-        parsed.instructions = instructionText;
-        input.splice(sysIdx, 1);
-      }
+    // The backend refuses a string `input` ("Input must be a list").
+    if (typeof parsed.input === 'string') {
+      parsed.input = [{ role: 'user', content: parsed.input }];
     }
 
     // The backend routes a conversation to its prompt cache by the `session_id`
-    // header; `prompt_cache_key` in the body alone gets no cache hits. Codex
-    // sends both with the same id, so derive the header from the body key.
-    let headers = withoutHeader(request.headers, CLIENT_STREAM_REQUESTED_HEADER);
+    // header; `prompt_cache_key` in the body alone gets no cache hits. Codex sends
+    // both with the same id, so a body key becomes the header when the client sent
+    // no session header of its own. The session is the client's to name: without a
+    // key or a header the request goes out with none, as it would to the backend
+    // directly.
     const promptCacheKey = typeof parsed.prompt_cache_key === 'string' ? parsed.prompt_cache_key.trim() : '';
-    if (promptCacheKey && !getHeader(headers, SESSION_ID_HEADER)) {
-      headers = { ...headers, [SESSION_ID_HEADER]: promptCacheKey };
-    }
+    const sessionFromCacheKey = promptCacheKey.length > 0
+      && !getHeader(request.headers, SESSION_ID_HEADER).trim()
+      && !getHeader(request.headers, CLIENT_SESSION_ID_HEADER).trim();
+    // A blank session header the key replaces goes too.
+    const headers = sessionFromCacheKey
+      ? withoutHeaders(request.headers, CLIENT_STREAM_REQUESTED_HEADER, SESSION_ID_HEADER, CLIENT_SESSION_ID_HEADER)
+      : withoutHeaders(request.headers, CLIENT_STREAM_REQUESTED_HEADER);
+    if (sessionFromCacheKey) headers[SESSION_ID_HEADER] = promptCacheKey;
 
     return {
       request: {
@@ -365,19 +355,11 @@ function parseClientStreamRequestedHeader(headers: Record<string, string>): bool
   return value.toLowerCase() === 'true';
 }
 
-function getHeader(headers: Record<string, string>, name: string): string {
-  const normalizedName = name.toLowerCase();
-  for (const [headerName, value] of Object.entries(headers)) {
-    if (headerName.toLowerCase() === normalizedName) return value;
-  }
-  return '';
-}
-
-function withoutHeader(headers: Record<string, string>, name: string): Record<string, string> {
-  const normalizedName = name.toLowerCase();
+function withoutHeaders(headers: Record<string, string>, ...names: string[]): Record<string, string> {
+  const dropped = new Set(names.map((name) => name.toLowerCase()));
   const next: Record<string, string> = {};
   for (const [headerName, value] of Object.entries(headers)) {
-    if (headerName.toLowerCase() !== normalizedName) next[headerName] = value;
+    if (!dropped.has(headerName.toLowerCase())) next[headerName] = value;
   }
   return next;
 }

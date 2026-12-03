@@ -64,13 +64,13 @@ test('each side gets the level in its own field: the reference OpenRouter\'s, ev
 test('a seller\'s signed request carries the level in Chat Completions\' field, or in Responses\' to which the proxy translates it, and nothing else', () => {
   const setting = strategySetting('chat-reasoning-effort-low')
   const messages = [{ role: 'user', content: 'q' }]
-  assert.equal(requestCarries({ messages, reasoning_effort: 'low' }, setting), true)
-  assert.equal(requestCarries({ input: messages, reasoning: { effort: 'low' } }, setting), true)
+  assert.equal(requestCarries({ messages, reasoning_effort: 'low' }, setting, 'openai-chat-completions'), true)
+  assert.equal(requestCarries({ input: messages, reasoning: { effort: 'low' } }, setting, 'openai-responses'), true)
   // Dropped in translation (Anthropic Messages), another level, or another thinking field beside it: not carried.
-  assert.equal(requestCarries({ messages }, setting), false)
-  assert.equal(requestCarries({ messages, reasoning_effort: 'minimal' }, setting), false)
-  assert.equal(requestCarries({ messages, reasoning_effort: 'low', thinking: { type: 'disabled' } }, setting), false)
-  assert.equal(requestCarries({ messages, reasoning: { effort: 'low', max_tokens: 9000 } }, setting), false)
+  assert.equal(requestCarries({ messages }, setting, 'openai-chat-completions'), false)
+  assert.equal(requestCarries({ messages, reasoning_effort: 'minimal' }, setting, 'openai-chat-completions'), false)
+  assert.equal(requestCarries({ messages, reasoning_effort: 'low', thinking: { type: 'disabled' } }, setting, 'openai-chat-completions'), false)
+  assert.equal(requestCarries({ messages, reasoning: { effort: 'low', max_tokens: 9000 } }, setting, 'openai-chat-completions'), false)
 })
 
 test('a bank asked with neither the table\'s level nor its fallback is rebuilt', () => {

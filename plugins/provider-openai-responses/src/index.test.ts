@@ -371,7 +371,7 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('sends the prompt cache key as the session_id header so the backend reuses the cache', async () => {
+  it('names the upstream session only from the client\'s session header or prompt cache key, never one of its own', async () => {
     const authFile = writeAuthFile({
       tokens: {
         access_token: makeJwt({}),
@@ -388,22 +388,93 @@ describe('provider-openai-responses plugin', () => {
       OPENAI_RESPONSES_AUTH_FILE: authFile,
       ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
     });
-    const send = (headers: Record<string, string>, body: Record<string, unknown>) => provider.handleRequest({
-      requestId: 'req-cache',
-      method: 'POST',
-      path: '/v1/responses',
-      headers: { 'content-type': 'application/json', ...headers },
-      body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', input: 'hello', ...body })),
+    const send = async (headers: Record<string, string>, body: Record<string, unknown>) => {
+      await provider.handleRequest({
+        requestId: 'req-session',
+        method: 'POST',
+        path: '/v1/responses',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', input: 'hello', ...body })),
+      });
+      const calls = fetchMock.mock.calls;
+      const sent = new Headers((calls[calls.length - 1] as [string, RequestInit])[1].headers);
+      return { sessionId: sent.get('session_id'), clientSessionId: sent.get('session-id') };
+    };
+
+    expect(await send({}, { prompt_cache_key: 'conv-1' })).toEqual({ sessionId: 'conv-1', clientSessionId: null });
+    expect(await send({ session_id: 'client-session' }, { prompt_cache_key: 'conv-1' }))
+      .toEqual({ sessionId: 'client-session', clientSessionId: null });
+    // The client's own session header, in Codex's hyphenated form, wins over the body key.
+    expect(await send({ 'session-id': 'codex-session' }, {})).toEqual({ sessionId: null, clientSessionId: 'codex-session' });
+    expect(await send({ 'session-id': 'codex-session' }, { prompt_cache_key: 'conv-1' }))
+      .toEqual({ sessionId: null, clientSessionId: 'codex-session' });
+    // A blank session header counts as none.
+    expect(await send({ session_id: '  ' }, { prompt_cache_key: 'conv-1' })).toEqual({ sessionId: 'conv-1', clientSessionId: null });
+    expect(await send({ 'session-id': ' ' }, { prompt_cache_key: 'conv-1' })).toEqual({ sessionId: 'conv-1', clientSessionId: null });
+    // Without a session header or a key the request goes without a session, as it would to the backend directly,
+    // however long its prompt and whoever the buyer is.
+    const systemPrompt = 'You are a terse inventory assistant. '.repeat(40);
+    const turn1 = [{ role: 'user', content: 'Which aisle holds the drums?' }];
+    expect(await send({ 'x-antseed-buyer-peer-id': '<peerId>' }, { instructions: systemPrompt, input: turn1 }))
+      .toEqual({ sessionId: null, clientSessionId: null });
+    expect(await send({}, { input: turn1 })).toEqual({ sessionId: null, clientSessionId: null });
+    expect(await send({}, { prompt_cache_key: '  ' })).toEqual({ sessionId: null, clientSessionId: null });
+    rmSync(dirname(authFile), { recursive: true, force: true });
+  });
+
+  it('passes instructions and system messages through where the client put them and normalizes string input', async () => {
+    const authFile = writeAuthFile({
+      tokens: {
+        access_token: makeJwt({}),
+        account_id: 'acct-file',
+      },
     });
-    const sentHeaders = (call: number) => new Headers((fetchMock.mock.calls[call] as [string, RequestInit])[1].headers);
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ id: 'resp_1' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
 
-    await send({}, { prompt_cache_key: 'conv-1' });
-    await send({ session_id: 'client-session' }, { prompt_cache_key: 'conv-1' });
-    await send({}, {});
+    const provider = plugin.createProvider({
+      OPENAI_RESPONSES_AUTH_FILE: authFile,
+      ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
+    });
+    const send = async (body: Record<string, unknown>) => {
+      await provider.handleRequest({
+        requestId: 'req-instructions',
+        method: 'POST',
+        path: '/v1/responses',
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', ...body })),
+      });
+      const calls = fetchMock.mock.calls;
+      return JSON.parse(new TextDecoder().decode(
+        (calls[calls.length - 1] as [string, RequestInit])[1].body as Uint8Array,
+      )) as Record<string, unknown>;
+    };
 
-    expect(sentHeaders(0).get('session_id')).toBe('conv-1');
-    expect(sentHeaders(1).get('session_id')).toBe('client-session');
-    expect(sentHeaders(2).get('session_id')).toBeNull();
+    const user = { role: 'user', content: [{ type: 'input_text', text: 'hi' }] };
+    const system = { role: 'system', content: 'Be brief.' };
+    const developer = { role: 'developer', content: [{ type: 'input_text', text: 'Be brief.' }] };
+
+    const withInstructions = await send({ instructions: 'Be brief.', input: [user] });
+    expect(withInstructions.instructions).toBe('Be brief.');
+    expect(withInstructions.input).toEqual([user]);
+
+    // The backend refuses a string input, with or without instructions.
+    const stringWithInstructions = await send({ instructions: 'Be brief.', input: 'hi' });
+    expect(stringWithInstructions.instructions).toBe('Be brief.');
+    expect(stringWithInstructions.input).toEqual([{ role: 'user', content: 'hi' }]);
+
+    const systemInInput = await send({ input: [system, user] });
+    expect(systemInInput.instructions).toBeUndefined();
+    expect(systemInInput.input).toEqual([system, user]);
+
+    const developerInInput = await send({ input: [developer, user] });
+    expect(developerInInput.instructions).toBeUndefined();
+    expect(developerInInput.input).toEqual([developer, user]);
+
+    expect((await send({ input: 'hi' })).input).toEqual([{ role: 'user', content: 'hi' }]);
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 

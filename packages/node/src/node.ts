@@ -71,6 +71,7 @@ import {
 } from "./types/protocol.js";
 import { VerificationStorage } from "./verification/storage.js";
 import { VerificationSampler } from "./verification/samples.js";
+import { VerificationRetention } from "./verification/retention.js";
 import type { ResponseAuthSink } from "@antseed/buyer-core";
 import { FrameDecoder, encodeFrame } from "./p2p/message-protocol.js";
 import { KeepaliveManager, buildPongPayload } from "./p2p/keepalive.js";
@@ -109,6 +110,7 @@ import { debugLog, debugWarn } from "./utils/debug.js";
 import { NodeWorkerE2EClient, type NodeWorkerE2EClientOptions } from "./colony-pool/client.js";
 import { WORKER_E2E_CAPABILITY, workerE2EProviderCapability } from "./colony-pool/worker-crypto.js";
 import { ColonyPoolClient } from "./payments/evm/colony-pool-client.js";
+import { formatRpcErrorForLog } from "./payments/rpc-error-log.js";
 import { parsePublicAddress } from "./discovery/public-address.js";
 import { MAX_PEER_CAPABILITIES } from "./discovery/metadata-validator.js";
 import { sanitizePeerDisplayName } from "./discovery/display-name.js";
@@ -319,6 +321,8 @@ export interface NodePaymentsConfig {
   disableMetadataV2Services?: boolean;
   /** Deployed AntseedDepositRelay contract address (gasless deposit sweeps). */
   depositRelayAddress?: string;
+  /** Chainlink ETH/USD aggregator the sweep relayer prices gas with (chain-config `ethUsdPriceFeedAddress`). */
+  ethUsdPriceFeedAddress?: string;
 }
 
 export interface NodeRelayerConfig {
@@ -340,6 +344,18 @@ export interface NodeVerificationConfig {
   maxSampleBytes?: number;
   /** Optional directory for verification samples. Default: <dataDir>/verification_samples. */
   samplesDir?: string;
+  /**
+   * ResponseAuth records in verification.db older than this are deleted, in
+   * the background shortly after start and then hourly. 0 keeps every record.
+   * Default: 24 hours.
+   */
+  responseAuthRetentionMs?: number;
+  /** Evidence samples older than this are deleted. 0 keeps samples of any age. Default: 7 days. */
+  sampleRetentionMs?: number;
+  /** Above this many bytes of samples in total, the oldest are deleted. 0 = no limit. Default: 1 GiB. */
+  maxTotalSampleBytes?: number;
+  /** Above this many samples, the oldest are deleted. 0 = no limit. Default: 10,000. */
+  maxSampleCount?: number;
 }
 
 export interface NodeConfig {
@@ -359,6 +375,8 @@ export interface NodeConfig {
   maxInboundConnections?: number;
   /** Seller only: inbound sockets from one IP at once (raise it behind a TLS gateway or forwarder). Default 64. */
   maxInboundConnectionsPerIp?: number;
+  /** Seller only: `GET /metadata` requests answered per IP per minute (raise it behind a TLS gateway or forwarder; 0 = no limit). Default 60. */
+  metadataRequestsPerIpPerMinute?: number;
   /**
    * Seller only: announce each provider by an ID (see announcedProviderId)
    * instead of its plugin name, so buyers do not learn the plugin. Off by
@@ -658,6 +676,8 @@ export class AntseedNode extends EventEmitter {
   private _verificationStorage: VerificationStorage | null = null;
   /** Buyer-side plaintext evidence sampler for verified response auths. */
   private _verificationSampler: VerificationSampler | null = null;
+  /** Background pruning that keeps verification.db and the evidence samples bounded. */
+  private _verificationRetention: VerificationRetention | null = null;
   /** Periodic timeout checker interval. */
   private _timeoutCheckerInterval: ReturnType<typeof setInterval> | null = null;
   private _buyerReconcileTimer: ReturnType<typeof setInterval> | null = null;
@@ -1040,6 +1060,11 @@ export class AntseedNode extends EventEmitter {
       this._resourceOwnership = null;
     }
 
+    // A prune pass in progress is aborted and awaited before its store closes.
+    if (this._verificationRetention) {
+      await this._verificationRetention.stop();
+      this._verificationRetention = null;
+    }
     if (this._verificationStorage) {
       try {
         this._verificationStorage.close();
@@ -2334,6 +2359,7 @@ export class AntseedNode extends EventEmitter {
       ...(this._config.acceptInboundAddress ? { acceptInboundAddress: this._config.acceptInboundAddress } : {}),
       ...(this._config.maxInboundConnections !== undefined ? { maxInboundConnections: this._config.maxInboundConnections } : {}),
       ...(this._config.maxInboundConnectionsPerIp !== undefined ? { maxInboundConnectionsPerIp: this._config.maxInboundConnectionsPerIp } : {}),
+      ...(this._config.metadataRequestsPerIpPerMinute !== undefined ? { metadataRequestsPerIpPerMinute: this._config.metadataRequestsPerIpPerMinute } : {}),
     });
     const inboundIdleTimeoutMs = this._config.inboundIdleTimeoutMs ?? DEFAULT_INBOUND_IDLE_TIMEOUT_MS;
     if (inboundIdleTimeoutMs > 0) {
@@ -2666,14 +2692,13 @@ export class AntseedNode extends EventEmitter {
             }
           })
           .catch((err) => {
-            const message = err instanceof Error ? err.message : String(err);
-            debugWarn(`[Node] CloseChannelRequest handler error for ${buyerPeerId.slice(0, 12)}...: ${message}`);
+            debugWarn(`[Node] CloseChannelRequest handler error for ${buyerPeerId.slice(0, 12)}...: ${formatRpcErrorForLog(err)}`);
             paymentMux.sendCloseChannelResult({
               version: 1,
               channelId: payload.channelId,
               status: 'rejected',
               code: 'close_failed',
-              reason: message,
+              reason: 'could not process channel close request',
             });
           });
       });
@@ -2889,6 +2914,7 @@ export class AntseedNode extends EventEmitter {
     // Initialize SellerPaymentManager for seller role
     if (this._config.role === 'seller' && this._identity && this._channelStore &&
         payments.rpcUrl && payments.channelsAddress) {
+      const depositsClient = this._depositsClient;
       const sellerConfig: SellerPaymentConfig = {
         rpcUrl: payments.rpcUrl,
         ...(fallbackRpcUrls ? { fallbackRpcUrls } : {}),
@@ -2903,6 +2929,9 @@ export class AntseedNode extends EventEmitter {
           : {}),
         onChannelEnded: (channelId, channelsAddress) => this._releaseColonyPoolHeld(channelId, channelsAddress),
         onReserveFailed: (failure) => this.emit('payment:reserve-failed', failure),
+        ...(depositsClient
+          ? { readBuyerAvailableDeposit: async (buyerEvmAddr: string) => (await depositsClient.getBuyerBalance(buyerEvmAddr)).available }
+          : {}),
       };
       this._sellerPaymentManager = new SellerPaymentManager(
         this._identity,
@@ -2928,6 +2957,7 @@ export class AntseedNode extends EventEmitter {
           ...(relayerConfig?.maxPerPeerPerMinute !== undefined
             ? { maxPerPeerPerMinute: relayerConfig.maxPerPeerPerMinute }
             : {}),
+          ...(payments.ethUsdPriceFeedAddress ? { ethUsdPriceFeedAddress: payments.ethUsdPriceFeedAddress } : {}),
         });
         debugLog(`[Node] DepositRelayer initialized (relay=${payments.depositRelayAddress.slice(0, 10)}...)`);
       }
@@ -3003,8 +3033,17 @@ export class AntseedNode extends EventEmitter {
         {
           sampleRate: this._config.verification?.sampleRate,
           maxSampleBytes: this._config.verification?.maxSampleBytes,
+          sampleRetentionMs: this._config.verification?.sampleRetentionMs,
+          maxTotalSampleBytes: this._config.verification?.maxTotalSampleBytes,
+          maxSampleCount: this._config.verification?.maxSampleCount,
         },
       );
+      this._verificationRetention = new VerificationRetention({
+        storage: this._verificationStorage,
+        sampler: this._verificationSampler,
+        responseAuthRetentionMs: this._config.verification?.responseAuthRetentionMs,
+      });
+      this._verificationRetention.start();
       debugLog("[Node] Verification storage initialized");
     } catch (err) {
       debugWarn(`[Node] Verification storage unavailable: ${err instanceof Error ? err.message : err}`);
