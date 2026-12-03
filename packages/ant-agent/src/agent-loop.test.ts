@@ -24,7 +24,7 @@ function makeReq(): SerializedHttpRequest {
     method: 'POST',
     path: '/v1/messages',
     headers: {},
-    body: encoder.encode(JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] })),
+    body: encoder.encode(JSON.stringify({ stream: true, messages: [{ role: 'user', content: 'hi' }] })),
   };
 }
 
@@ -164,6 +164,26 @@ async function runLoop(inner: Provider): Promise<{ text: string; payloads: strin
 }
 
 // ─── Tests ───────────────────────────────────────────────────────
+
+describe('runAgentLoopStream — request mode', () => {
+  it.each([undefined, false])('honors an SSE Accept header with stream=%s', async (stream) => {
+    const req = {
+      ...makeReq(), headers: { AcCePt: 'application/json, TEXT/EVENT-STREAM' },
+      body: encoder.encode(JSON.stringify({ messages: [], stream })),
+    };
+    const inner = fakeStreamProvider('fixture', (upstream, callbacks) => {
+      expect(JSON.parse(decoder.decode(upstream.body)).stream).toBe(true);
+      callbacks.onResponseStart({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() });
+      callbacks.onResponseChunk({ requestId: req.requestId, data: encoder.encode(ITER2_SSE), done: true });
+      return ITER2_SSE;
+    });
+    const buyer = collectBuyerStream();
+    const response = await runAgentLoopStream(inner, req, () => ({ definition: AGENT, tools: [] }), buyer.callbacks);
+    expect(response.headers['content-type']).toBe('text/event-stream');
+    expect(buyer.text()).toBe(ITER2_SSE);
+    expect(buyer.doneCount()).toBe(1);
+  });
+});
 
 describe('runAgentLoopStream — chunk-boundary handling', () => {
   it('forwards well-formed events when chunks align with events (no splits)', async () => {

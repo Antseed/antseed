@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- `@antseed/ant-agent`: agent sellers return a single JSON answer after tool rounds and deliver buffered errors whole. Requests with `stream: true` or `Accept: text/event-stream` still receive events.
+
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
 ### Packages

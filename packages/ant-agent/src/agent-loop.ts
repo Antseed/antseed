@@ -181,11 +181,18 @@ function eventHasInternalToolCall(event: string, format: RequestFormat): boolean
   return false;
 }
 
+interface PreparedAgentRequest {
+  body: Record<string, unknown>;
+  agent: ResolvedAgent;
+  reqTag: string;
+  format: RequestFormat;
+}
+
 /** Prepare the request body: parse, resolve agent, inject system prompt + tools. */
 function prepareBody(
   req: SerializedHttpRequest,
   resolve: AgentResolver,
-): { body: Record<string, unknown>; agent: ResolvedAgent; reqTag: string } | null {
+): PreparedAgentRequest | null {
   let body: Record<string, unknown>;
   try {
     body = JSON.parse(decoder.decode(req.body)) as Record<string, unknown>;
@@ -202,10 +209,11 @@ function prepareBody(
   debugLog(`${reqTag}: resolved agent "${definition.name}" with ${tools.length} tool(s): ${tools.map(t => t.name).join(', ') || 'none'}${willInjectTools ? '' : ' (tools skipped)'}`);
 
   const systemPrompt = buildSystemPrompt(definition, willInjectTools);
-  body = injectSystemPrompt(body, systemPrompt, detectRequestFormat(req.path));
-  body = injectTools(body, tools, detectRequestFormat(req.path));
+  const format = detectRequestFormat(req.path);
+  body = injectSystemPrompt(body, systemPrompt, format);
+  body = injectTools(body, tools, format);
 
-  return { body, agent, reqTag };
+  return { body, agent, reqTag, format };
 }
 
 /**
@@ -219,10 +227,17 @@ export async function runAgentLoop(
 ): Promise<SerializedHttpResponse> {
   const prepared = prepareBody(req, resolve);
   if (!prepared) return inner.handleRequest(req);
+  return runBufferedRounds(inner, req, prepared, options);
+}
 
-  const { agent, reqTag } = prepared;
+async function runBufferedRounds(
+  inner: Provider,
+  req: SerializedHttpRequest,
+  prepared: PreparedAgentRequest,
+  options?: AgentLoopOptions,
+): Promise<SerializedHttpResponse> {
+  const { agent, reqTag, format } = prepared;
   let { body } = prepared;
-  const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
 
   // Force non-streaming for the buffered loop
@@ -274,10 +289,9 @@ export async function runAgentLoop(
 }
 
 /**
- * Streaming agent loop. Every LLM call streams to the buyer in real time.
- * Tool calls are intercepted at the end of each stream, executed, and the
- * next iteration streams again — so the buyer sees tokens arriving live
- * throughout the entire conversation.
+ * Seller transport entry point. A matched agent streams when the body requests
+ * it or the buyer accepts SSE. Otherwise return the complete buffered response
+ * without starting a stream, so the seller can handle its status and body.
  */
 export async function runAgentLoopStream(
   inner: Provider,
@@ -289,9 +303,14 @@ export async function runAgentLoopStream(
   const prepared = prepareBody(req, resolve);
   if (!prepared) return inner.handleRequestStream!(req, callbacks);
 
-  const { agent, reqTag } = prepared;
+  if (prepared.body.stream !== true && !Object.entries(req.headers).some(([name, value]) =>
+    name.toLowerCase() === 'accept' && value.toLowerCase().includes('text/event-stream')
+  )) {
+    return runBufferedRounds(inner, req, prepared, options);
+  }
+
+  const { agent, reqTag, format } = prepared;
   let { body } = prepared;
-  const format = detectRequestFormat(req.path);
   const maxIterations = options?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
   let headersSent = false;
   let messageStartSent = false;
