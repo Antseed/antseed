@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- `@antseed/node`: buyers can try a media service again after its upstream account is funded, even when the provider cannot confirm the model's availability. A known model or live request failure still needs its own recovery.
+- `@antseed/node`, `@antseed/cli`: a funded media service can be retried even when its model check is inconclusive. Account and model failures can clear on separate sweeps without erasing previously confirmed healthy evidence below threshold. Seller messages distinguish a retry from verified health.
 
 ## 2026-12-03 — provider-openai-responses 0.1.62
 

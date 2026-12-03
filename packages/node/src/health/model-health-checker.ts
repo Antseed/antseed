@@ -48,8 +48,10 @@ export interface ModelHealthEvent {
   /** The target's `id` (the configured provider name). */
   providerId: string;
   service: string;
-  /** `failing`: the service crossed the failure threshold; `recovered`: a check passed again. */
+  /** `recovered` closes a failure, even when the service is only eligible for retry. */
   status: 'failing' | 'recovered';
+  /** The resulting announcement on recovery (older emitters omit this field). */
+  healthStatus?: 'healthy' | 'unknown';
   consecutiveFailures: number;
   /** Why the service is failing (unset on recovery). */
   reason?: ServiceHealthReason;
@@ -146,8 +148,8 @@ interface TrackedService {
   accountFollowed: number | null;
   /** Its failed checks since the last success include the upstream being out of credit, which credit again forgives. */
   accountFailed: boolean;
-  /** The unresolved free-check failure; an inconclusive model check cannot erase a known model failure. */
-  freeCheckFailure: 'account' | 'model' | null;
+  /** An inconclusive check cannot clear its own failure or a separate initialization failure. */
+  unresolvedChecks: Set<'account' | 'model' | 'init'>;
 }
 
 class ProbeTimeoutError extends Error {}
@@ -206,6 +208,7 @@ export class ModelHealthChecker {
         const state = this._stateFor(provider, service);
         state.status = 'failing';
         state.reason = 'init_failed';
+        state.unresolvedChecks.add('init');
         state.failingSince = now;
         state.checkedAt = now;
         state.source = 'probe';
@@ -363,8 +366,8 @@ export class ModelHealthChecker {
    * upstream account check (key valid, account funded) once, and the model
    * check (model still offered) for every service. A service is unavailable
    * when either check says so, and available only when no check is unsure.
-   * `unavailable` counts as a failed check, `available` as a pass,
-   * `unknown` changes nothing.
+   * `unavailable` counts as a failed check, `available` as a pass.
+   * An inconclusive round can lift a failure if each failed check has since passed.
    */
   private async _checkServices(target: ModelHealthTarget, checkProvider: Provider, services: string[]): Promise<void> {
     const provider = target.provider;
@@ -374,7 +377,7 @@ export class ModelHealthChecker {
       `${label} for ${provider.name} timed out after ${this._probeTimeoutMs}ms`,
     );
     const checkStartedAt = Date.now();
-    const [account, models] = await Promise.all([
+    const [accountAnswer, models] = await Promise.all([
       checkProvider.checkUpstreamAccount
         ? timed('account check', () => checkProvider.checkUpstreamAccount!())
           .catch((err): UpstreamAccountStatus => ({ status: 'unknown', reason: `account check failed: ${err instanceof Error ? err.message : err}` }))
@@ -383,22 +386,23 @@ export class ModelHealthChecker {
         ? timed('model check', () => checkProvider.checkServiceHealth!(services)).catch(() => null)
         : undefined,
     ]);
-    const balance = account?.status === 'available' ? account.balanceUsd : undefined;
-    const accountOutOfCredit = account?.status === 'unavailable' && (account.outOfCredit === true || isUpstreamOutOfCredit(null, account.reason));
+    const balance = accountAnswer?.status === 'available' ? accountAnswer.balanceUsd : undefined;
+    let account = accountAnswer;
+    const accountOutOfCredit = accountAnswer?.status === 'unavailable' && (accountAnswer.outOfCredit === true || isUpstreamOutOfCredit(null, accountAnswer.reason));
     if (accountOutOfCredit) {
-      this._setAccount(provider, 'out', account.reason, null);
-    } else if (account?.status === 'available') {
+      this._setAccount(provider, 'out', accountAnswer.reason, null);
+    } else if (accountAnswer?.status === 'available') {
       const low = this._lowLine();
       // Without a balance, an answering account endpoint is no proof of credit: only a billable success clears "out".
       const unproven = balance === undefined && this._accounts.get(provider) === 'out';
-      if (balance !== undefined && balance <= 0) this._setAccount(provider, 'out', `Balance $${balance.toFixed(2)}`, balance);
-      else if (balance !== undefined && low !== undefined && balance < low) this._setAccount(provider, 'low', `Balance $${balance.toFixed(2)}, under $${low.toFixed(2)}`, balance);
-      else if (!unproven) this._setAccount(provider, 'ok', balance === undefined ? 'Account check passed' : `Balance $${balance.toFixed(2)}`, balance ?? null);
+      if (balance !== undefined && balance <= 0) {
+        account = { status: 'unavailable', reason: 'The upstream account is out of credit' };
+        this._setAccount(provider, 'out', `Balance $${balance.toFixed(2)}`, balance);
+      } else if (balance !== undefined && low !== undefined && balance < low) this._setAccount(provider, 'low', `Balance $${balance.toFixed(2)}, under $${low.toFixed(2)}`, balance);
+      else if (unproven) account = { status: 'unknown', reason: 'Account check did not confirm credit' };
+      else this._setAccount(provider, 'ok', balance === undefined ? 'Account check passed' : `Balance $${balance.toFixed(2)}`, balance ?? null);
     }
-    const combine = (service: string): { result: UpstreamAccountStatus; reason: ServiceHealthReason } => {
-      const model: ServiceHealthStatus | undefined = models === undefined
-        ? undefined
-        : models?.[service] ?? { status: 'unknown', reason: 'model check gave no result' };
+    const combine = (model: ServiceHealthStatus | undefined): { result: UpstreamAccountStatus; reason: ServiceHealthReason } => {
       if (account?.status === 'unavailable') return { result: account, reason: accountOutOfCredit ? 'out_of_credit' : reasonForAccount(account.reason) };
       if (model?.status === 'unavailable') return { result: model, reason: 'model_unavailable' };
       const unsure = [account, model].find((result) => result?.status === 'unknown');
@@ -406,13 +410,20 @@ export class ModelHealthChecker {
     };
     for (const service of services) {
       if (this._stopped) return;
-      const { result, reason } = combine(service);
+      const model: ServiceHealthStatus | undefined = models === undefined
+        ? undefined : models?.[service] ?? { status: 'unknown', reason: 'model check gave no result' };
+      const { result, reason } = combine(model);
       const state = this._stateFor(provider, service);
+      if (buyerSucceededSince(state, checkStartedAt)) continue;
+      const failures = state.unresolvedChecks;
+      const hadFailures = failures.size > 0;
+      if (account?.status === 'unavailable') failures.add('account');
+      if (account?.status === 'available') failures.delete('account');
+      if (model?.status === 'unavailable') failures.add('model');
+      if (model?.status === 'available') failures.delete('model');
       if (result.status === 'unknown') {
-        if (account?.status === 'available' && this._accounts.get(provider) !== 'out'
-          && state.freeCheckFailure === 'account' && !state.liveFailed) {
-          // Only the account recovered. Let buyers try the model without claiming it passed its check.
-          this._clearFailures(state, 'probe', 'Account check passed; model health unknown', 'unknown');
+        if (hadFailures && failures.size === 0 && !state.liveFailed) {
+          this._clearFailures(state, 'probe', 'Previous failure cleared; service health unknown', 'unknown');
         }
         debugLog(`[ModelHealth] ${provider.name}/${service}: inconclusive (${result.reason ?? 'no result'})`);
         continue;
@@ -420,12 +431,6 @@ export class ModelHealthChecker {
       state.lastProbeAt = Date.now();
       state.lastStatusCode = null;
       if (result.status === 'unavailable') {
-        if (state.lastTrafficAt !== null && state.lastTrafficAt >= checkStartedAt) continue;
-        const model = models?.[service]?.status;
-        if (model === 'unavailable') state.freeCheckFailure = 'model';
-        else if (account?.status === 'unavailable' && (state.freeCheckFailure === 'account'
-          || (state.freeCheckFailure === 'model' && model === 'available')
-          || (state.status !== 'failing' && state.consecutiveFailures === 0))) state.freeCheckFailure = 'account';
         state.lastDetail = result.reason;
         this._recordFailure(state, reason, null, checkStartedAt);
         continue;
@@ -466,7 +471,7 @@ export class ModelHealthChecker {
         retrying: false,
         accountFollowed: null,
         accountFailed: false,
-        freeCheckFailure: null,
+        unresolvedChecks: new Set(),
       };
       this._states.set(key, state);
     }
@@ -728,18 +733,20 @@ export class ModelHealthChecker {
 
   private _clearFailures(state: TrackedService, source: ServiceHealthSource, detail: string, status: 'healthy' | 'unknown'): void {
     const wasFailing = state.status === 'failing' || state.retrying;
-    state.status = status;
     state.retrying = false;
     state.liveFailed = false;
     state.accountFailed = false;
     state.consecutiveFailures = 0;
-    state.freeCheckFailure = null;
+    state.unresolvedChecks.clear();
     state.failingSince = null;
     state.reason = null;
     state.httpStatus = null;
+    state.lastDetail = detail;
+    // Below threshold the announcement (and its evidence) never changed.
+    if (status === 'unknown' && !wasFailing) return;
+    state.status = status;
     state.checkedAt = Date.now();
     state.source = source;
-    state.lastDetail = detail;
     if (status === 'healthy' && state.provider.healthCheckAvailable === false) state.provider.healthCheckAvailable = true;
     this._publish(state);
     if (!wasFailing) return;
@@ -748,6 +755,7 @@ export class ModelHealthChecker {
       providerId: state.providerId,
       service: state.service,
       status: 'recovered',
+      healthStatus: status,
       consecutiveFailures: 0,
       detail,
     });
@@ -755,7 +763,7 @@ export class ModelHealthChecker {
 
   /** A failed check started at `checkStartedAt` (null: a buyer request's); a buyer success since then outweighs it. */
   private _recordFailure(state: TrackedService, reason: ServiceHealthReason, httpStatus: number | null, checkStartedAt: number | null, source: ServiceHealthSource = 'probe'): void {
-    if (checkStartedAt !== null && state.lastTrafficAt !== null && state.lastTrafficAt >= checkStartedAt) {
+    if (buyerSucceededSince(state, checkStartedAt)) {
       debugLog(`[ModelHealth] ${state.providerName}/${state.service}: check failed, but a buyer request succeeded meanwhile`);
       return;
     }
@@ -822,6 +830,10 @@ export class ModelHealthChecker {
       debugWarn(`[ModelHealth] onChange failed: ${err instanceof Error ? err.message : err}`);
     }
   }
+}
+
+function buyerSucceededSince(state: TrackedService, checkStartedAt: number | null): boolean {
+  return checkStartedAt !== null && state.lastTrafficAt !== null && state.lastTrafficAt >= checkStartedAt;
 }
 
 /** The announced reason for an account check that says the upstream cannot serve. */

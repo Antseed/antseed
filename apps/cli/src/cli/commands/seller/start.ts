@@ -1187,6 +1187,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           onChange: (event) => {
             if (event.status === 'failing') {
               console.log(chalk.yellow(`Model ${event.provider}/${event.service} announced as failing — self health check failed (${event.detail})`))
+            } else if (event.healthStatus === 'unknown') {
+              console.log(`Model ${event.provider}/${event.service} announced as unknown — eligible for retry (${event.detail})`)
             } else {
               console.log(chalk.green(`Model ${event.provider}/${event.service} announced as healthy — self health check recovered (${event.detail})`))
             }
