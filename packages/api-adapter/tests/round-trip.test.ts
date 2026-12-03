@@ -477,3 +477,193 @@ describe('request round trips', () => {
     });
   }
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+// Answers. A seller's answer is generated as a Chat Completions body and turned into each seller API by the
+// adapter itself, so every seller API gets the same variety: text, reasoning, tool calls (parallel), usage with
+// a cached part, and every stop reason.
+
+const FINISHES = ['stop', 'length', 'content_filter', 'tool_calls'] as const;
+
+function chatAnswer(g: Gen): Record<string, unknown> {
+  const finish = g.pick(FINISHES);
+  const calls = finish === 'tool_calls'
+    ? Array.from({ length: g.int(1, 3) }, (_, i) => ({
+      id: `call_${i}`, type: 'function', function: { name: g.pick(TOOL_NAMES), arguments: JSON.stringify({ q: g.text(), n: g.int(0, 9) }) },
+    }))
+    : [];
+  const text = finish !== 'tool_calls' || g.bool(0.4) ? g.text() : null;
+  const prompt = g.int(10, 5000);
+  const cached = g.bool(0.4) ? g.int(0, prompt) : 0;
+  return {
+    id: 'chatcmpl-1',
+    object: 'chat.completion',
+    created: 1,
+    model: 'example-model',
+    choices: [{
+      index: 0,
+      finish_reason: finish,
+      message: {
+        role: 'assistant',
+        content: text,
+        ...(g.bool(0.3) ? { reasoning_content: g.text() } : {}),
+        ...(calls.length > 0 ? { tool_calls: calls } : {}),
+      },
+    }],
+    usage: {
+      prompt_tokens: prompt,
+      completion_tokens: g.int(1, 2000),
+      total_tokens: 0,
+      ...(cached > 0 ? { prompt_tokens_details: { cached_tokens: cached } } : {}),
+    },
+  };
+}
+
+interface ReplyMeaning {
+  text: string;
+  reasoning: string;
+  calls: Array<{ name: string; args: unknown }>;
+  stop: 'end' | 'length' | 'tool' | 'filter';
+  inputTokens: number;
+  outputTokens: number;
+}
+
+function chatReply(b: Record<string, any>): ReplyMeaning {
+  const choice = b.choices[0];
+  const m = choice.message;
+  return {
+    text: m.content ?? '',
+    reasoning: m.reasoning_content ?? '',
+    calls: (m.tool_calls ?? []).map((c: any) => ({ name: c.function.name, args: JSON.parse(c.function.arguments) })),
+    stop: ({ stop: 'end', length: 'length', tool_calls: 'tool', content_filter: 'filter' } as const)[choice.finish_reason as 'stop'],
+    inputTokens: b.usage.prompt_tokens,
+    outputTokens: b.usage.completion_tokens,
+  };
+}
+
+function responsesReply(b: Record<string, any>): ReplyMeaning {
+  const out: any[] = b.output;
+  const calls = out.filter((i) => i.type === 'function_call').map((i) => ({ name: i.name, args: JSON.parse(i.arguments) }));
+  const reason = b.incomplete_details?.reason;
+  return {
+    text: out.filter((i) => i.type === 'message').flatMap((i) => i.content).filter((c: any) => c.type === 'output_text').map((c: any) => c.text).join(''),
+    reasoning: out.filter((i) => i.type === 'reasoning').flatMap((i) => [...(i.summary ?? []), ...(i.content ?? [])]).map((c: any) => c.text).join(''),
+    calls,
+    stop: b.status === 'incomplete' ? (reason === 'content_filter' ? 'filter' : 'length') : calls.length > 0 ? 'tool' : 'end',
+    inputTokens: b.usage.input_tokens,
+    outputTokens: b.usage.output_tokens,
+  };
+}
+
+function messagesReply(b: Record<string, any>): ReplyMeaning {
+  const content: any[] = b.content;
+  return {
+    text: content.filter((c) => c.type === 'text').map((c) => c.text).join(''),
+    reasoning: content.filter((c) => c.type === 'thinking').map((c) => c.thinking).join(''),
+    calls: content.filter((c) => c.type === 'tool_use').map((c) => ({ name: c.name, args: c.input })),
+    stop: ({ end_turn: 'end', stop_sequence: 'end', max_tokens: 'length', tool_use: 'tool', refusal: 'filter' } as const)[b.stop_reason as 'end_turn'],
+    // Messages' input_tokens leaves out what was read from or written to the cache; the other APIs count it.
+    inputTokens: b.usage.input_tokens + (b.usage.cache_read_input_tokens ?? 0) + (b.usage.cache_creation_input_tokens ?? 0),
+    outputTokens: b.usage.output_tokens,
+  };
+}
+
+/**
+ * What an answer may lose on its way: the partial text of an answer the model refused. A Messages `refusal`
+ * answer's partial output is discarded when read buffered (Anthropic's refusals guide), while a stream has
+ * already sent it; Chat's `content_filter` and Responses' `incomplete: content_filter` become that stop reason.
+ */
+const REPLY_ALLOWED_LOSS: Partial<Record<ReplyMeaning['stop'], Array<keyof ReplyMeaning>>> = {
+  filter: ['text'],
+};
+
+function withoutAllowedReplyLoss(m: ReplyMeaning): Partial<ReplyMeaning> {
+  const out: Partial<ReplyMeaning> = { ...m };
+  for (const field of REPLY_ALLOWED_LOSS[m.stop] ?? []) delete out[field];
+  return out;
+}
+
+const REPLY: Record<Api, (b: Record<string, any>) => Partial<ReplyMeaning>> = {
+  'openai-chat-completions': (b) => withoutAllowedReplyLoss(chatReply(b)),
+  'openai-responses': (b) => withoutAllowedReplyLoss(responsesReply(b)),
+  'anthropic-messages': (b) => withoutAllowedReplyLoss(messagesReply(b)),
+};
+
+function translateAnswer(from: Api, to: Api, body: Record<string, unknown> | string, streamRequested = false): string {
+  const result = transformResponse(
+    { requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(typeof body === 'string' ? body : JSON.stringify(body)) },
+    { from, to, streamRequested, fallbackModel: 'example-model', includeReasoning: true },
+  );
+  expect(result?.statusCode, `${from} -> ${to}: ${typeof body === 'string' ? body : JSON.stringify(body)}`).toBe(200);
+  return decoder.decode(result!.body);
+}
+
+/** The generated answer as seller API `api` writes it. */
+function sellerAnswer(api: Api, seed: number): Record<string, unknown> {
+  const chat = chatAnswer(new Gen(seed));
+  return api === 'openai-chat-completions' ? chat : JSON.parse(translateAnswer('openai-chat-completions', api, chat)) as Record<string, unknown>;
+}
+
+const ANSWERS_PER_DIRECTION = 200;
+
+describe('answer round trips', () => {
+  for (const [b, a] of PAIRS) {
+    it(`a ${SHORT[b]} seller's answer read by a ${SHORT[a]} client and back keeps its meaning (${ANSWERS_PER_DIRECTION} answers)`, () => {
+      for (let seed = 1; seed <= ANSWERS_PER_DIRECTION; seed++) {
+        const seller = sellerAnswer(b, seed);
+        const client = JSON.parse(translateAnswer(b, a, seller)) as Record<string, unknown>;
+        const back = JSON.parse(translateAnswer(a, b, client)) as Record<string, unknown>;
+        const context = `seed ${seed}: ${SHORT[b]}->${SHORT[a]}\n${JSON.stringify(seller)}\n${JSON.stringify(client)}`;
+        expect(REPLY[a](client), context).toEqual(REPLY[b](seller));
+        expect(REPLY[b](back), `${context}\n${JSON.stringify(back)}`).toEqual(REPLY[b](seller));
+      }
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Streams: a seller's stream, split at seeded random byte boundaries, translated chunk by chunk and assembled
+// by the client API's collector (answerFromSse), means what the buffered translation of the same answer means.
+
+/** The generated answer as seller API `api` streams it. */
+function sellerStream(api: Api, seed: number): string {
+  const source: Api = api === 'openai-chat-completions' ? 'anthropic-messages' : 'openai-chat-completions';
+  return translateAnswer(source, api, sellerAnswer(source, seed), true);
+}
+
+function splitBytes(g: Gen, bytes: Uint8Array): Uint8Array[] {
+  const chunks: Uint8Array[] = [];
+  let at = 0;
+  while (at < bytes.length) {
+    const end = Math.min(bytes.length, at + g.int(1, 64));
+    chunks.push(bytes.slice(at, end));
+    at = end;
+  }
+  return chunks;
+}
+
+const STREAMS_PER_DIRECTION = 100;
+
+describe('stream translations', () => {
+  for (const [b, a] of PAIRS) {
+    it(`a ${SHORT[b]} seller's stream read by a ${SHORT[a]} client means its buffered translation (${STREAMS_PER_DIRECTION} streams)`, () => {
+      for (let seed = 1; seed <= STREAMS_PER_DIRECTION; seed++) {
+        const stream = sellerStream(b, seed);
+        const buffered = JSON.parse(translateAnswer(b, a, stream)) as Record<string, unknown>;
+        for (const split of [0, 1]) {
+          const adapter = createStreamingAdapter({ from: b, to: a, fallbackModel: 'example-model', includeReasoning: true })!;
+          const bytes = encoder.encode(stream);
+          const chunks = split === 0 ? [bytes] : splitBytes(new Gen(seed * 7919), bytes);
+          let sse = '';
+          chunks.forEach((data, i) => {
+            for (const out of adapter.adaptChunk({ requestId: 'r', data, done: i === chunks.length - 1 })) sse += decoder.decode(out.data);
+          });
+          const assembled = answerFromSse(a, sse);
+          const context = `seed ${seed} split ${split}: ${SHORT[b]}->${SHORT[a]}\n${stream}\n${sse}`;
+          expect(assembled && 'answer' in assembled, context).toBe(true);
+          expect(REPLY[a]((assembled as { answer: Record<string, unknown> }).answer), context).toEqual(REPLY[a](buffered));
+        }
+      }
+    });
+  }
+});
