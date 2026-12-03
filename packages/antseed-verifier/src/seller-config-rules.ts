@@ -30,23 +30,32 @@ export interface SellerUpstream {
  */
 const PLUGINS: Readonly<Record<string, { defaultUrl: string; baseUrl: boolean; fallbacks?: boolean }>> = teeProviderPlugins
 
+const RPC_ENVS = ['ANTSEED_BASE_RPC_URL', 'ANTSEED_BASE_FALLBACK_RPC_URLS']
+
 /**
  * Settings an operator may set in the open (the buyer reads them): the peer id, provider
  * attestation settings, the request-body fields the openai plugin adds (OPENAI_BODY_INJECT_JSON,
- * which cannot change where a request goes) and the Base RPC URL (it never sees a request; one
- * holding an API key belongs in a secret instead, since buyers read open settings).
+ * which cannot change where a request goes) and the Base RPC URLs (they never see a request;
+ * URLs holding API keys belong in secrets, since buyers read open settings).
  */
-export const LITERAL_ENV = /^(?:ANTSEED_TEE_PEER_ID|ANTSEED_BASE_RPC_URL|OPENAI_BODY_INJECT_JSON|ANTSEED_VERIFIER_PROVIDER_[A-Z0-9_]+)$/
+const LITERAL_ENV_NAMES = new Set(['ANTSEED_TEE_PEER_ID', ...RPC_ENVS, 'OPENAI_BODY_INJECT_JSON'])
+const VERIFIER_PROVIDER_ENV = /^ANTSEED_VERIFIER_PROVIDER_[A-Z0-9_]+$/
+export function isLiteralEnvName(name: string): boolean {
+  return LITERAL_ENV_NAMES.has(name) || VERIFIER_PROVIDER_ENV.test(name)
+}
 /**
  * The only variable a TEE seller's alerts may read their Telegram bot token from: the CLI's
  * default (DEFAULT_TELEGRAM_TOKEN_ENV in apps/cli/src/seller-alerts/settings.ts). The alerts send
  * the token to Telegram, so letting the config name another variable could send an API key there.
  */
 export const ALERTS_TOKEN_ENV = 'ANTSEED_ALERTS_TELEGRAM_TOKEN'
-/** Names a hidden secret may have (checkHiddenSecrets narrows API keys to the ones the config names). */
-export const SECRET_ENV = /^(?:ANTSEED_IDENTITY_HEX|ANTSEED_BASE_RPC_URL|ANTSEED_ALERTS_TELEGRAM_TOKEN|[A-Z][A-Z0-9_]*_API_KEY)$/
 /** Secrets the CLI reads itself; any other hidden variable must be a provider API key the config names. */
-const NODE_SECRETS = new Set(['ANTSEED_IDENTITY_HEX', 'ANTSEED_BASE_RPC_URL', ALERTS_TOKEN_ENV])
+const NODE_SECRETS = new Set(['ANTSEED_IDENTITY_HEX', ...RPC_ENVS, ALERTS_TOKEN_ENV])
+const PROVIDER_API_KEY_ENV = /^[A-Z][A-Z0-9_]*_API_KEY$/
+/** Names a hidden secret may have (checkHiddenSecrets narrows API keys to the ones the config names). */
+export function isSecretEnvName(name: string): boolean {
+  return NODE_SECRETS.has(name) || PROVIDER_API_KEY_ENV.test(name)
+}
 /** Prefixes of variables the CLI reads for its own settings (telemetry, payments, tunnels), never API keys. */
 const RESERVED_ENV = /^(?:ANTSEED_|POSTHOG_|CDP_)/
 
@@ -160,6 +169,6 @@ export function checkSellerConfig(config: unknown): { upstreams: SellerUpstream[
 /** Hidden secrets may only be the node's own secrets and the API keys the seller config names. */
 export function checkHiddenSecrets(secrets: Iterable<string>, apiKeyEnvs: ReadonlySet<string>): void {
   for (const name of secrets) {
-    check(SECRET_ENV.test(name) && (NODE_SECRETS.has(name) || (apiKeyEnvs.has(name) && !RESERVED_ENV.test(name))), `environment ${name} is hidden but is not an API key the seller config names`)
+    check(NODE_SECRETS.has(name) || (PROVIDER_API_KEY_ENV.test(name) && apiKeyEnvs.has(name) && !RESERVED_ENV.test(name)), `environment ${name} is hidden but is not an API key the seller config names`)
   }
 }

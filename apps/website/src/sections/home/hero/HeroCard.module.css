@@ -64,5 +64,7 @@
 /* a phone: the card (nav included) a portrait, the title in the sky, the meadow under it, and under the title room for the mascot
    at 60% of the card's width (73% of it tall above the bottom edge, MascotScene) */
 @media (max-width: 760px) {
-  .card { height: auto; min-height: max(calc(clamp(520px, 150vw, 640px) - var(--site-nav-height)), calc(280px + min(73vw - 23px, 512px))); }
+  /* --hero-phone-mascot-height: set on the card from the mascot's fit constants (HeroCard.tsx) */
+  .card { height: auto;
+    min-height: max(calc(clamp(520px, 150vw, 640px) - var(--site-nav-height)), calc(280px + var(--hero-phone-mascot-height))); }
 }

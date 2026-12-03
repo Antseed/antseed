@@ -407,6 +407,99 @@ describe('HttpRelay', () => {
     expect(sentHeaders['x-custom']).toBe('keep-me');
   });
 
+  it('never sends the buyer peer id or any other Antseed header to the upstream', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    const relay = new HttpRelay(makeConfig(), { onResponse: () => {} });
+    await relay.handleRequest(makeRequest({
+      headers: {
+        'content-type': 'application/json',
+        'x-antseed-buyer-peer-id': '<peerId>',
+        'X-Antseed-Channel-Binding': 'binding',
+        'x-antseed-free-tier-delegations': 'delegations',
+        'x-antseed-pin-peer': '<peerId>',
+        'x-custom': 'keep-me',
+      },
+    }));
+
+    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const sentHeaders = opts.headers as Record<string, string>;
+    expect(Object.keys(sentHeaders).filter((name) => name.toLowerCase().startsWith('x-antseed-'))).toEqual([]);
+    expect(sentHeaders['x-custom']).toBe('keep-me');
+    expect(sentHeaders['content-type']).toBe('application/json');
+  });
+
+  it('never sends an Antseed header from extraHeadersProvider on the retry after a 401 refresh', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    const tokenProvider = {
+      getToken: vi.fn().mockResolvedValue('stale-token'),
+      forceRefresh: vi.fn().mockResolvedValue('refreshed-token'),
+      stop: vi.fn(),
+    };
+    const extraHeadersProvider = vi.fn().mockResolvedValue({
+      'x-antseed-buyer-peer-id': '<peerId>',
+      'x-plugin-session': 'session-1',
+    });
+
+    const relay = new HttpRelay(
+      makeConfig({
+        authHeaderName: 'authorization',
+        authHeaderValue: 'Bearer old-token',
+        tokenProvider,
+        retryOn401: true,
+        extraHeadersProvider,
+      }),
+      { onResponse: () => {} },
+    );
+
+    await relay.handleRequest(makeRequest());
+
+    expect(tokenProvider.forceRefresh).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [, retryOpts] = fetchMock.mock.calls[1] as [string, RequestInit];
+    const retryHeaders = retryOpts.headers as Record<string, string>;
+    expect(retryHeaders['authorization']).toBe('Bearer refreshed-token');
+    expect(retryHeaders['x-plugin-session']).toBe('session-1');
+    expect(Object.keys(retryHeaders).filter((name) => name.toLowerCase().startsWith('x-antseed-'))).toEqual([]);
+  });
+
+  it('never sends an Antseed-named auth header on the retry after a 401 refresh', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    const tokenProvider = {
+      getToken: vi.fn().mockResolvedValue('stale-token'),
+      forceRefresh: vi.fn().mockResolvedValue('refreshed-token'),
+      stop: vi.fn(),
+    };
+
+    const relay = new HttpRelay(
+      makeConfig({
+        authHeaderName: 'x-antseed-upstream-key',
+        authHeaderValue: 'old-token',
+        tokenProvider,
+        retryOn401: true,
+      }),
+      { onResponse: () => {} },
+    );
+
+    await relay.handleRequest(makeRequest({
+      headers: { 'content-type': 'application/json', 'x-custom': 'keep-me' },
+    }));
+
+    expect(tokenProvider.forceRefresh).toHaveBeenCalledOnce();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const [, opts] of fetchMock.mock.calls as [string, RequestInit][]) {
+      const sentHeaders = opts.headers as Record<string, string>;
+      expect(Object.keys(sentHeaders).filter((name) => name.toLowerCase().startsWith('x-antseed-'))).toEqual([]);
+      expect(sentHeaders['x-custom']).toBe('keep-me');
+    }
+  });
+
   it('uses tokenProvider when present', async () => {
     fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
 

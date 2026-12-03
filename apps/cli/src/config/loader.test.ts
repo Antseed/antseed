@@ -1062,6 +1062,24 @@ test('loadConfig preserves seller blockedBuyers and rejects malformed ones', asy
   }
 });
 
+test('loadConfig keeps seller metadataRequestsPerIpPerMinute 0 and rejects malformed values', async () => {
+  await withTempConfig(
+    JSON.stringify({ seller: { metadataRequestsPerIpPerMinute: 0 } }),
+    async (configPath) => {
+      const config = await loadConfig(configPath);
+      assert.equal(config.seller.metadataRequestsPerIpPerMinute, 0);
+    }
+  );
+  for (const invalid of ['0', -1, 1.5, null]) {
+    await withTempConfig(
+      JSON.stringify({ seller: { metadataRequestsPerIpPerMinute: invalid } }),
+      async (configPath) => {
+        await assert.rejects(async () => loadConfig(configPath), /seller\.metadataRequestsPerIpPerMinute must be an integer >= 0/);
+      }
+    );
+  }
+});
+
 test('loadConfig rejects invalid seller maxInFlightRequestBytes setting', async () => {
   await withTempConfig(
     JSON.stringify({

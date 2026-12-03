@@ -6,10 +6,6 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
-### Added
-
-- The website blog has a post announcing Antseed's $5.7M raise, and the home page banner now links to it.
-
 ### Changed
 
 - Buyer (CLI, desktop, gateway): a request that only a seller of the client's own API can serve is no longer translated into a different request. It goes to a seller that speaks the client's API, and when there is none the client gets a JSON 400 `invalid_request_error` with `code: "native_protocol_required"` and the `param` it depends on, instead of a plain-text 502 or a silently weakened answer. This covers state the client's provider stores (`previous_response_id`, `conversation`, a stored `prompt`, an `item_reference`, a `file_id`), `background: true`, `store: true`, endpoints other than the generation one, `n` above 1, audio answers, `web_search_options`, Messages compaction, a Messages prefill toward OpenAI, stop sequences toward Responses, JSON mode or an unsupported schema toward Messages, log probabilities and `top_k` across APIs that lack them, a forced call to a tool that cannot be carried, and a cache prewarm toward Chat Completions. A Responses cache prewarm toward a Messages seller becomes the Messages prewarm (`max_tokens: 0`), unless it streams or forces a tool call. A Messages `thread` continue that no Messages seller can take gets 404 `thread_not_found`, so the client sends the conversation again as a new thread.
@@ -21,9 +17,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Verifiers (CLI): a model's question set build no longer fails when the reference provider's content filter refuses a question in the self-test, the layout filter or calibration. The refused question is left out, as the stability stage already did, and the build goes on.
-- Buyer telemetry (CLI, desktop, gateway): a turn of a conversation is compared with the right seller: the one whose whole answer the buyer last finished writing to the client in that conversation, including one that finished while telemetry was off. An answer that failed, was empty, was cut off, ended without its protocol's end signal, or that the buyer never finished writing no longer counts as one, and its own turn reports `seller_choice` `no_answer`. An answer is judged as the client got it: a stream with no events, or one the protocol adapter left nothing of (an OpenAI chat refusal sent to an Anthropic client), is empty, and `empty_answer` on `buyer_seller_attempt` marks it, as it now does for a pinned seller's empty answer and a completion answered with no body at all. Turning telemetry off or on starts its conversation counts over, and a request still running across that change is not reported. Retries and seller health do not change.
-- Verifier: a DIFF on a seller that offers a model (a Claude model, for one) only over the Anthropic Messages API can now be confirmed. The buyer proxy translates the audit's thinking level into Messages' own `output_config: {effort}` (or its thinking switch for `none`), and a second auditor that read the first auditor's evidence refused those signed questions as not the audit's request, so every confirmer held the DIFF and it could never be confirmed. The level is now accepted in that field too, only in a request signed for the Messages API, only as the buyer proxy writes it there and only alone.
+- Sellers (CLI, `@antseed/node`): the deposit-sweep relayer no longer refuses buyers' gasless deposits as unprofitable whenever Base is moderately busy. It now estimates a sweep's gas at the latest base fee plus 25% and the tip it would send, at the Chainlink ETH/USD price, instead of the 2x-base-fee ceiling at a fixed $10,000 per ETH. Without the feed or with a stale reading, it keeps the cautious $10,000.
+- Desktop: a chat reply may now be as long as its seller allows, up to 32,000 tokens, instead of always 8,192. A long agent run no longer stops when the model hits 8,192 tokens in the middle of a large tool call, such as writing a big file, which also left the file written truncated. In Auto the chat asks for the lowest output limit the model's sellers announce, counting a seller that announces none as 16,384; pinned to one seller, that seller's own, or 16,384 when it announces none. A reply asks for at most half the context window, compaction summaries ask for no more than the seller's limit, and the chat compacts early enough for a full reply to fit. A tool call from a reply that still reached the limit is no longer run: the model is told its reply was cut and to do the work in smaller steps, and the chat shows the call as failed instead of "Wrote 1 file". This covers a reply a Responses seller ends as `response.incomplete` too, and one a content filter stopped ends the run with that error.
+- `provider-openai-responses` (the Codex test plugin): when the client sends no session id and no `prompt_cache_key`, conversations with different openings now get their own upstream sessions, instead of one per buyer, model and tool set. A buyer that carries many users, such as a gateway, no longer puts all their conversations in one session. The id comes from the messages before the model's first reply, so it stays the same as the conversation grows and when it switches model. Conversations with the same opening still share a session, and one-off requests that share a system prompt no longer share its cache; a client that wants either sends its own session id or `prompt_cache_key`.
+- Sellers (provider plugins): a request relayed to the upstream provider no longer carries Antseed's own `x-antseed-*` headers, among them the buyer's peer id. Only `x-antseed-provider` and `x-antseed-service` were removed before, so the upstream could link a buyer's requests to each other.
 - Buyer (CLI, desktop, gateway): an answer cut at its output limit, or stopped by a content filter, ends the way the client's API says, streamed or not. A Responses client of a Chat Completions or Messages seller gets `status: "incomplete"` with `incomplete_details.reason` (`max_output_tokens` or `content_filter`), `response.incomplete` when streamed, `end_turn: false`, and the item the answer was cut in marked `incomplete`, instead of `completed`. A tool call whose arguments stop mid-value is reported cut even when the seller calls it finished, so a client never runs a call with broken arguments. Anthropic's `model_context_window_exceeded` counts as cut and `refusal` as filtered; a Responses seller's `response.incomplete` reaches Chat Completions clients as `length` or `content_filter` and Messages clients as `max_tokens` or `refusal`, and a Chat Completions `content_filter` reaches Messages clients as `refusal`. Clients only get stop reasons their API defines.
 - Buyer (CLI, desktop, gateway): a translated stream ends where the seller's stream ended and is read to its protocol's end. Anything sent after `[DONE]`, `message_stop`, `response.completed`, `response.incomplete` or `response.failed` is dropped; a Chat Completions client gets `[DONE]`; a stream cut, unreadable or failing before its end is a failure, not a finished answer; and a stop reason or usage that arrives after the last text still arrives. A Responses seller's `response.incomplete` now closes the stream for Messages and Chat Completions clients.
 - Buyer (CLI, desktop, gateway): a client that did not ask to stream gets one JSON answer when the seller streamed, read by the same rules as the live stream, and a 2xx body that holds no answer (an error body, a queued job, something that is not JSON) reaches the client as an error, never raw.
@@ -41,6 +38,103 @@ This project uses selective package publishing. Each release entry lists the pub
 - Buyer (CLI, desktop, gateway): usage of a translated answer is reported as the seller reported it. Cache reads and cache writes, both Responses usage breakdowns and reasoning token counts are carried; usage the seller never reported is left out rather than reported as zero; a Messages stream's counts are read to `message_stop`, keeping the opening counts a later `message_delta` reports as null; and every compaction iteration a Messages request was billed for is counted.
 - Buyer (CLI, desktop, gateway): a request is no longer sent to a second seller, and billed twice, because its first answer looked empty. A cache prewarm or a request that asks for no output, a Messages compaction answer and a background Responses job still running count as answers, and an empty answer is judged on the seller's own reply, not the translation. A Messages answer that filled the model's context window counts as cut, not empty, and a native stream that a seller sent as one whole response is retried or counted against the seller when it was cut or failed partway.
 - Buyer (CLI, desktop, gateway): `count_tokens` counts images and documents and answers 400 for a body that is not JSON, a body's `stream: false` wins over an `Accept: text/event-stream` header, a client whose `Accept` refuses a stream is never streamed to, and a Messages seller's 404 `not_found_error` for its model counts as a missing model.
+
+## 2026-12-02 — provider-openai-responses 0.1.60
+
+### Packages
+
+- `@antseed/provider-openai-responses@0.1.60`
+
+### Fixed
+
+- `provider-openai-responses` (the Codex test plugin): repeated prompts now get prompt-cache hits when the client sends no cache key, and on models that never cache the `instructions` field. When the client sends no session id and no `prompt_cache_key`, the plugin derives a session id from the buyer and the start of the prompt. It sends `instructions` as the first developer message of `input`, as Codex does, and a string `input` as a user message, which the backend otherwise refuses.
+
+## 2026-12-02 — CLI 0.1.272, Node 0.2.199, Desktop 0.2.105
+
+### Packages
+
+- `@antseed/cli@0.1.272`
+- `@antseed/node@0.2.199`
+- `@antseed/gateway-console@0.1.40`
+- `@antseed/payments@0.1.126`
+- `@antseed/ants@0.1.85`
+
+### Desktop
+
+- `@antseed/desktop@0.2.105`
+
+### Added
+
+- Contracts: security audit reports now live in `packages/contracts/audits/`, starting with the Sherlock collaborative audit (2026-08-12) and the Zokyo audit of the Diem staking contract (2026-05-14).
+
+### Changed
+
+- `@antseed/node`: a seller builds its `GET /metadata` response once per metadata update instead of on every request, and answers each remote address up to 60 metadata requests a minute (`429` with `Retry-After` past that; local clients are not limited). A seller that every buyer reaches through one address (a TLS gateway or forwarder) should raise it: `seller.metadataRequestsPerIpPerMinute` in the CLI config, or `metadataRequestsPerIpPerMinute` in `NodeConfig`; 0 turns it off. Buyers treat a `429` as a skipped round, not a failed endpoint, so they don't back off from the seller.
+- Website: every **Join the local AI Telegram group** button on the `/colony/` page (the first screen, the "Find your place in a Colony" card and the Waitlist section) shows the Telegram mark, in Telegram's blue, on a first screen with two actions: **Join the waitlist** and **Join the local AI Telegram group** now fit on one row on a computer. Its **How it works** button, which wrapped onto a second row on its own, is gone; the How it works section is still on the page, after the "Where this goes" and "Find your place in a Colony" sections.
+- Website: while AntSeedStats is down, the site's links to it go to Antscan instead. Each page load checks AntSeedStats once, after the page has loaded; if it doesn't answer within 4 seconds, live prices, models and free staking offers open Antscan's marketplace, and the footer's **AntSeedStats** link becomes **Antscan**. The AntSeedStats card in the ecosystem directory stays as it is.
+
+### Fixed
+
+- Gateway: the Wallet & Funding page and purchase statements load at once on a gateway with a long spend history, and no longer stall the gateway while they load. Statements read a monthly rollup of spend, kept as it is recorded (spend recorded before the upgrade is rolled up in the background after the first start; until then statements read the ledger as before).
+- Gateway console: a statement no longer waits for the chain explorer to list a busy month's settlements. It shows the purchases at once and the settlements as soon as they are read; it is not issued, printed or downloaded while they are loading. A slow check of the workspace's deposits no longer holds a statement either: its money in is marked as loading, and it cannot be printed or downloaded until the check ends.
+- Gateway: statement settlements are read from the explorer's per-settlement records, one per channel and transaction. Its per-service records missed a settlement that carried no service usage and added its amount to the channel's next settlement, and were three times as many to page through. An explorer without per-settlement records is still read from its per-service ones.
+
+## 2026-12-02 — CLI 0.1.271, Desktop 0.2.104
+
+### Packages
+
+- `@antseed/cli@0.1.271`
+
+### Desktop
+
+- `@antseed/desktop@0.2.104`
+
+### Changed
+
+- CLI: buyers verify TEE sellers with `@antseed/antseed-verifier@0.1.13`, which accepts a seller that declares `ANTSEED_BASE_FALLBACK_RPC_URLS` as an encrypted variable. CLI 0.1.270 still used 0.1.12, which refuses such a seller.
+
+## 2026-12-02 — CLI 0.1.270, Node 0.2.198
+
+### Packages
+
+- `@antseed/cli@0.1.270`
+- `@antseed/node@0.2.198`
+- `@antseed/api-adapter@0.1.71`
+- `@antseed/buyer-core@0.1.60`
+- `@antseed/antseed-verifier@0.1.13`
+- `@antseed/web-sdk@0.1.54`
+- `@antseed/payments@0.1.125`
+- `@antseed/ants@0.1.84`
+- `@antseed/provider-alibaba-video@0.1.20`
+- `@antseed/provider-fal-image@0.1.16`
+- `@antseed/provider-fal-video@0.1.32`
+- `@antseed/provider-runware-image@0.1.2`
+- `@antseed/provider-runware-video@0.1.1`
+- `@antseed/provider-venice-video@0.1.33`
+
+### Added
+
+- The website blog has a post announcing Antseed's $5.7M raise, and the home page banner now links to it.
+- CLI and TEE seller verifier: sellers can keep dedicated Base RPC fallbacks in `ANTSEED_BASE_FALLBACK_RPC_URLS`, a comma-separated list of HTTPS endpoints tried ahead of config fallbacks. HTTP is allowed only on loopback. The TEE compose generator can declare the list as an encrypted variable with `--fallback-rpc-urls-secret`.
+
+### Changed
+
+- Website: on a phone, the homepage's first screen has its **Desktop app** and **Set Up Gateway** tabs again. **Get Antseed Desktop** opens the Get started page (`/get-started/`), which sets up the Telegram bot from the phone, and **Set Up Gateway** opens the gateway quickstart. Under each button, **Send me the link** shares that page's address so you can open it on your computer, copies it where the phone has no share sheet, or shows it to copy by hand. The menu has a **Get Antseed Desktop** button too, and on a phone or tablet wide enough for the full nav bar it takes the bar's **Set Up Gateway** place. Where touch-only hardware is the only sign of a phone, each tab also keeps an **On a computer?** link to all versions or the gateway's command.
+- Website: the Get started page has its own painting, day and night: an ant on its phone sends a paper plane to an ant waiting at the computer.
+- Website: on a computer, the last step of the Get started page (`/get-started/`) has the Antseed Desktop download button, for people who sent the page's link from their phone. Recognized computers get their system's download at any window width, a touch-only Windows device too; a computer whose system isn't recognized gets a link to the latest release, and a phone or tablet a link to every desktop installer.
+- Website: the install guide's **latest release page** link opens the release page on every computer instead of starting a download, and is counted as a visit to another site, not a download.
+- Website: on a phone or tablet laid out wide enough to show them, the homepage Desktop section's **Get Antseed Desktop** button and the Network page's **Start earning** button open the Get started page (`/get-started/`); on a computer they still start the download.
+- Website: opened on a computer, for example from a link sent from a phone, the Get started page offers the Antseed Desktop download on its first screen too.
+
+### Fixed
+
+- Verifiers (CLI): a model's question set build no longer fails when the reference provider's content filter refuses a question in the self-test, the layout filter or calibration. The refused question is left out, as the stability stage already did, and the build goes on.
+- Buyer telemetry (CLI, desktop, gateway): a turn of a conversation is compared with the right seller: the one whose whole answer the buyer last finished writing to the client in that conversation, including one that finished while telemetry was off. An answer that failed, was empty, was cut off, ended without its protocol's end signal, or that the buyer never finished writing no longer counts as one, and its own turn reports `seller_choice` `no_answer`. An answer is judged as the client got it: a stream with no events, or one the protocol adapter left nothing of (an OpenAI chat refusal sent to an Anthropic client), is empty, and `empty_answer` on `buyer_seller_attempt` marks it, as it now does for a pinned seller's empty answer and a completion answered with no body at all. Turning telemetry off or on starts its conversation counts over, and a request still running across that change is not reported. Retries and seller health do not change.
+- Verifier: a DIFF on a seller that offers a model (a Claude model, for one) only over the Anthropic Messages API can now be confirmed. The buyer proxy translates the audit's thinking level into Messages' own `output_config: {effort}` (or its thinking switch for `none`), and a second auditor that read the first auditor's evidence refused those signed questions as not the audit's request, so every confirmer held the DIFF and it could never be confirmed. The level is now accepted in that field too, only in a request signed for the Messages API, only as the buyer proxy writes it there and only alone.
+- Node: sellers report buyer-requested channel close failures with a short reason and keep RPC URLs out of their payment, free-usage, deposit-sweep and gas diagnostics.
+- Node: RPC reachability probes send credentials embedded in an RPC URL (`https://user:pass@host`) as Basic auth, as payment calls do, so such an endpoint is no longer reported unreachable.
+- CLI: chain reads (balances, gas checks, auto-refuel) move on to the next Base RPC when one answers with an HTTP error such as 404, instead of failing, and use a fallback RPC only once its chain id matches. Errors name a fallback RPC by its position, never its URL, and gas auto-refuel failures in `seller status`, logs and alerts carry no RPC URL.
+- Node: payment clients with fallback RPCs ask each endpoint for its chain id before reading from it, so a fallback on another chain is skipped instead of answering with that chain's state. The seller's startup RPC probe accepts only the configured chain.
 
 ## 2026-12-01 — CLI 0.1.269, Desktop 0.2.103
 
