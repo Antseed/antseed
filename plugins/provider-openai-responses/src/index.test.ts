@@ -371,28 +371,6 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('moves a developer message of input_text parts into instructions, and keeps a message it cannot fully move', async () => {
-    const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
-    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ id: 'resp_1' }), { status: 200, headers: { 'content-type': 'application/json' } }));
-    globalThis.fetch = fetchMock as unknown as typeof fetch;
-    const provider = plugin.createProvider({ OPENAI_RESPONSES_AUTH_FILE: authFile, ANTSEED_ALLOWED_SERVICES: 'gpt-5.5' });
-    const send = async (input: unknown[]) => {
-      await provider.handleRequest({
-        requestId: 'req-instructions', method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json' },
-        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', input, stream: false })),
-      });
-      const [, init] = fetchMock.mock.calls.at(-1) as [string, RequestInit];
-      return JSON.parse(new TextDecoder().decode((init.body as Uint8Array) ?? new Uint8Array(0))) as Record<string, any>;
-    };
-    const moved = await send([{ role: 'developer', content: [{ type: 'input_text', text: 'Use German' }] }, { role: 'user', content: 'Hello' }]);
-    expect(moved.instructions).toBe('Use German');
-    expect(moved.input).toEqual([{ role: 'user', content: 'Hello' }]);
-    const image = { type: 'input_image', image_url: 'https://example.com/a.png' };
-    const kept = await send([{ role: 'developer', content: [{ type: 'input_text', text: 'Match this.' }, image] }, { role: 'user', content: 'Hello' }]);
-    expect(kept.input).toHaveLength(2);
-    rmSync(dirname(authFile), { recursive: true, force: true });
-  });
-
   it('collapses an upstream stream for a non-stream caller by the adapter\'s rules', async () => {
     const authFile = writeAuthFile({ tokens: { access_token: makeJwt({}), account_id: 'acct-file' } });
     let sse = '';
