@@ -428,11 +428,11 @@ describe('provider-openai-responses plugin', () => {
     const developer = { role: 'developer', content: [{ type: 'input_text', text: 'Be brief.' }] };
     const session = { prompt_cache_key: 'conv-1' };
 
-    type InputCase = { name: string; request: Record<string, unknown>; sentInstructions?: string; sentInput: unknown };
+    type InputCase = { name: string; request: Record<string, unknown>; headers?: Record<string, string>; sentInstructions?: string; sentInput: unknown };
     const cases: InputCase[] = [
       // On gpt-6.2 the backend leaves `instructions` out of the cached prompt; a leading developer message is cached.
       { name: 'instructions open the input as a developer message', request: { ...session, instructions: 'Be brief.', input: [user] }, sentInput: [developer, user] },
-      { name: 'a client session header counts as a session', request: { instructions: 'Be brief.', input: [user], headers: { 'session-id': 'conv-1' } }, sentInput: [developer, user] },
+      { name: 'a client session header counts as a session', request: { instructions: 'Be brief.', input: [user] }, headers: { 'session-id': 'conv-1' }, sentInput: [developer, user] },
       // The backend refuses a string input, with or without instructions.
       { name: 'a string input becomes a user message after the instructions', request: { ...session, instructions: 'Be brief.', input: 'hi' }, sentInput: [developer, { role: 'user', content: 'hi' }] },
       { name: 'a string input without instructions becomes a user message', request: { input: 'hi' }, sentInput: [{ role: 'user', content: 'hi' }] },
@@ -450,7 +450,7 @@ describe('provider-openai-responses plugin', () => {
       { name: 'a conversation turn keeps its instructions', request: { ...session, instructions: 'Be brief.', input: [user], conversation: 'conv_1' }, sentInstructions: 'Be brief.', sentInput: [user] },
     ];
 
-    it.each(cases)('$name', async ({ request, sentInstructions, sentInput }) => {
+    it.each(cases)('$name', async ({ request, headers = {}, sentInstructions, sentInput }) => {
       const authFile = writeAuthFile({
         tokens: {
           access_token: makeJwt({}),
@@ -467,13 +467,12 @@ describe('provider-openai-responses plugin', () => {
         OPENAI_RESPONSES_AUTH_FILE: authFile,
         ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
       });
-      const { headers = {}, ...body } = request as { headers?: Record<string, string> } & Record<string, unknown>;
       await provider.handleRequest({
         requestId: 'req-input-shape',
         method: 'POST',
         path: '/v1/responses',
         headers: { 'content-type': 'application/json', ...headers },
-        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', ...body })),
+        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', ...request })),
       });
       const sent = JSON.parse(new TextDecoder().decode(
         (fetchMock.mock.calls[0] as [string, RequestInit])[1].body as Uint8Array,
@@ -551,6 +550,64 @@ describe('provider-openai-responses plugin', () => {
       expect(chunks.at(-1)?.done).toBe(true);
       expect(responseEvents(new TextDecoder().decode(response.body)).map((event) => event.response?.instructions))
         .toEqual(['Be brief.', 'Be brief.']);
+      cleanup();
+    });
+
+    it('in events whose JSON spans several data lines, with CR line endings cut across chunks', async () => {
+      const [head, tail] = [completed.slice(0, completed.indexOf('"response":')), completed.slice(completed.indexOf('"response":'))];
+      const crSse = `event: response.created\rdata: ${created}\r\revent: response.completed\rid: 7\rdata: ${head}\rdata: ${tail}\r\rdata: [DONE]\r\r`;
+      const bytes = new TextEncoder().encode(crSse);
+      const cut = [0, 20, crSse.indexOf('\r\r') + 1, crSse.indexOf('id: 7') + 3, bytes.length - 1, bytes.length];
+      const { provider, cleanup } = setup(new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let i = 1; i < cut.length; i++) controller.enqueue(bytes.slice(cut[i - 1], cut[i]));
+          controller.close();
+        },
+      }));
+      const chunks: string[] = [];
+      await provider.handleRequestStream!(request(true), {
+        onResponseStart: () => {},
+        onResponseChunk: (chunk) => { chunks.push(new TextDecoder().decode(chunk.data)); },
+      });
+      const streamed = chunks.join('');
+      const events = streamed.split('\r\r').filter((block) => block.length > 0);
+      const responses = events
+        .map((block) => block.split('\r').filter((line) => line.startsWith('data: ')).map((line) => line.slice(6)).join('\n'))
+        .filter((data) => data !== '[DONE]')
+        .map((data) => JSON.parse(data) as { response: { instructions: unknown } });
+      expect(responses.map((event) => event.response.instructions)).toEqual(['Be brief.', 'Be brief.']);
+      // The completed event keeps its other fields and its CR framing.
+      expect(events[1]).toMatch(/^event: response\.completed\rid: 7\rdata: \{/);
+      expect(streamed.endsWith('data: [DONE]\r\r')).toBe(true);
+      cleanup();
+    });
+
+    it('waits for the buyer connection to drain before reading on', async () => {
+      const events = [created, delta, completed].map((data) => new TextEncoder().encode(`data: ${data}\n\n`));
+      let pulled = 0;
+      const { provider, cleanup } = setup(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (pulled < events.length) controller.enqueue(events[pulled]!);
+          else controller.close();
+          pulled++;
+        },
+      }, { highWaterMark: 0 }));
+      let release!: () => void;
+      const drained = new Promise<void>((resolve) => { release = resolve; });
+      const delivered: string[] = [];
+      const done = provider.handleRequestStream!(request(true), {
+        onResponseStart: () => {},
+        onResponseChunk: (chunk) => {
+          delivered.push(new TextDecoder().decode(chunk.data));
+          return delivered.length === 1 ? drained : undefined;
+        },
+      });
+      await vi.waitFor(() => expect(delivered).toHaveLength(1));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(delivered).toHaveLength(1);
+      release();
+      await done;
+      expect(delivered.length).toBeGreaterThan(1);
       cleanup();
     });
 

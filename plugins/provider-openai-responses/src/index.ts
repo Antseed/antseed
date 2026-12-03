@@ -274,10 +274,22 @@ function extractAccountIdFromTokens(accessToken: string, idToken: string | undef
   return fallbackAccountId;
 }
 
+// The request to relay, and what the answer needs to look like the one the
+// client asked for: one JSON body if it did not stream, and the `instructions`
+// moved into `input` given back.
+type PreparedRequest = { request: SerializedHttpRequest; forcedStream: boolean; movedInstructions?: string };
+
+// A complete upstream answer, shaped for the client.
+function finishResponse(response: SerializedHttpResponse, prepared: PreparedRequest): SerializedHttpResponse {
+  if (prepared.forcedStream) return collapseResponsesSseResponse(response, prepared.movedInstructions);
+  if (prepared.movedInstructions === undefined) return response;
+  return { ...response, body: sseInstructionsRestorer(prepared.movedInstructions)(response.body, true) };
+}
+
 function prepareRequestBody(
   request: SerializedHttpRequest,
   serviceRewriteMap: Record<string, string> | undefined,
-): { request: SerializedHttpRequest; forcedStream: boolean; movedInstructions?: string } {
+): PreparedRequest {
   if (request.method === 'GET' || request.method === 'HEAD') {
     return { request, forcedStream: false };
   }
@@ -379,41 +391,78 @@ function withInstructions(body: Record<string, unknown>, instructions: string): 
   return body.object === 'response' || 'instructions' in body ? { ...body, instructions } : body;
 }
 
+// One SSE event (its lines without the blank line that ends it). A Response
+// object's JSON may span several `data:` lines; they join with newlines.
 function restoreInstructionsInSseEvent(block: string, instructions: string): string {
-  const eol = block.includes('\r\n') ? '\r\n' : '\n';
-  const lines = block.split(/\r?\n/);
+  const eol = /\r\n|\r|\n/.exec(block)?.[0] ?? '\n';
+  const lines = block.split(/\r\n|\r|\n/);
   const dataIndexes = lines.flatMap((line, index) => (line.startsWith('data:') ? [index] : []));
-  if (dataIndexes.length !== 1) return block;
-  const index = dataIndexes[0]!;
+  if (dataIndexes.length === 0) return block;
+  const data = dataIndexes.map((index) => lines[index]!.slice('data:'.length).replace(/^ /, '')).join('\n');
   try {
-    const parsed = JSON.parse(lines[index]!.slice('data:'.length).trim()) as Record<string, unknown>;
+    const parsed = JSON.parse(data) as Record<string, unknown>;
     const nested = parsed.response;
     if (!nested || typeof nested !== 'object' || Array.isArray(nested)) return block;
     const restored = withInstructions(nested as Record<string, unknown>, instructions);
     if (restored === nested) return block;
-    lines[index] = `data: ${JSON.stringify({ ...parsed, response: restored })}`;
-    return lines.join(eol);
+    // The rewritten JSON goes on the first data line; the event's other fields keep their place.
+    const dataLines = new Set(dataIndexes);
+    const first = dataIndexes[0]!;
+    return lines
+      .flatMap((line, index) => {
+        if (index === first) return [`data: ${JSON.stringify({ ...parsed, response: restored })}`];
+        return dataLines.has(index) ? [] : [line];
+      })
+      .join(eol);
   } catch {
     return block;
   }
 }
 
 // Restores moved `instructions` in the Response objects of an SSE stream, one
-// whole event at a time, however the stream is cut into chunks.
+// whole event at a time, however the stream is cut into chunks. Lines end in
+// LF, CRLF or CR, and a blank line ends an event. Scanning resumes where the
+// previous chunk stopped.
 function sseInstructionsRestorer(instructions: string): (data: Uint8Array, done: boolean) => Uint8Array {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
+  const lineEnd = /\r\n|\r|\n/g;
   let pending = '';
+  let cursor = 0; // where the next scan starts
+  let lineStart = 0; // start of the current line
+  let lastLineEnd = -1; // start of the line ending that closed the previous line, -1 at an event's start
   return (data, done) => {
     pending += decoder.decode(data, { stream: !done });
     let out = '';
-    for (let end = /\r?\n\r?\n/.exec(pending); end; end = /\r?\n\r?\n/.exec(pending)) {
-      out += restoreInstructionsInSseEvent(pending.slice(0, end.index), instructions) + end[0];
-      pending = pending.slice(end.index + end[0].length);
+    lineEnd.lastIndex = cursor;
+    cursor = pending.length;
+    for (let match = lineEnd.exec(pending); match; match = lineEnd.exec(pending)) {
+      const end = match.index + match[0].length;
+      // A CR at the end of what has arrived may be the first half of a CRLF.
+      if (match[0] === '\r' && end === pending.length && !done) {
+        cursor = match.index;
+        break;
+      }
+      if (match.index !== lineStart) {
+        lastLineEnd = match.index;
+        lineStart = end;
+        continue;
+      }
+      // A blank line ends the event: its lines run up to the previous line ending.
+      const eventEnd = lastLineEnd === -1 ? 0 : lastLineEnd;
+      out += restoreInstructionsInSseEvent(pending.slice(0, eventEnd), instructions) + pending.slice(eventEnd, end);
+      pending = pending.slice(end);
+      lineEnd.lastIndex = 0;
+      cursor = pending.length;
+      lineStart = 0;
+      lastLineEnd = -1;
     }
     if (done && pending.length > 0) {
       out += restoreInstructionsInSseEvent(pending, instructions);
       pending = '';
+      cursor = 0;
+      lineStart = 0;
+      lastLineEnd = -1;
     }
     return encoder.encode(out);
   };
@@ -691,10 +740,7 @@ class OpenAIResponsesProvider implements Provider {
     if ('response' in prepared) {
       return prepared.response;
     }
-    const response = await this.inner.handleRequest(prepared.request);
-    if (prepared.forcedStream) return collapseResponsesSseResponse(response, prepared.movedInstructions);
-    if (prepared.movedInstructions === undefined) return response;
-    return { ...response, body: sseInstructionsRestorer(prepared.movedInstructions)(response.body, true) };
+    return finishResponse(await this.inner.handleRequest(prepared.request), prepared);
   }
 
   async handleRequestStream(
@@ -712,41 +758,34 @@ class OpenAIResponsesProvider implements Provider {
       return prepared.response;
     }
     if (prepared.forcedStream) {
-      return collapseResponsesSseResponse(await this.inner.handleRequest(prepared.request), prepared.movedInstructions);
+      return finishResponse(await this.inner.handleRequest(prepared.request), prepared);
     }
-    const movedInstructions = prepared.movedInstructions;
+    const { movedInstructions } = prepared;
     if (movedInstructions === undefined) {
       return this.inner.handleRequestStream!(prepared.request, callbacks);
     }
     const restore = sseInstructionsRestorer(movedInstructions);
     const response = await this.inner.handleRequestStream!(prepared.request, {
       ...callbacks,
+      // The returned promise tells the relay to wait while the buyer's connection drains.
       onResponseChunk: (chunk) => {
         const data = restore(chunk.data, chunk.done);
-        if (data.length > 0 || chunk.done) callbacks.onResponseChunk({ ...chunk, data });
+        if (data.length === 0 && !chunk.done) return undefined;
+        return callbacks.onResponseChunk({ ...chunk, data });
       },
     });
-    return { ...response, body: sseInstructionsRestorer(movedInstructions)(response.body, true) };
+    return finishResponse(response, prepared);
   }
 
-  private prepareRequest(
-    req: SerializedHttpRequest,
-  ): { request: SerializedHttpRequest; forcedStream: boolean; movedInstructions?: string } | { response: SerializedHttpResponse } {
+  private prepareRequest(req: SerializedHttpRequest): PreparedRequest | { response: SerializedHttpResponse } {
     const normalizedPath = req.path.split('?')[0] ?? req.path;
     const relayPath = toRelayPath(req.path);
     if (!relayPath) {
       return { response: buildError(req.requestId, 404, `Unsupported path: ${normalizedPath}`) };
     }
 
-    const preparedBody = prepareRequestBody(req, this.serviceRewriteMap);
-    return {
-      request: {
-        ...preparedBody.request,
-        path: relayPath,
-      },
-      forcedStream: preparedBody.forcedStream,
-      ...(preparedBody.movedInstructions !== undefined ? { movedInstructions: preparedBody.movedInstructions } : {}),
-    };
+    const prepared = prepareRequestBody(req, this.serviceRewriteMap);
+    return { ...prepared, request: { ...prepared.request, path: relayPath } };
   }
 }
 
