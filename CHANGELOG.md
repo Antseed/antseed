@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- CLI: USDC amounts typed into `buyer withdraw`, `buyer deposit`, `buyer sweep` and the legacy USDC path of `seller stake` are now parsed exactly, without floating point. An amount that is not a plain decimal number (`5,5`, `5abc`, `1e3`), has more than 6 decimals, or rounds to 0 base units is rejected instead of being read as a different amount. `buyer sweep --amount ""` is now rejected instead of sweeping the whole balance. `buyer withdraw` now reports a bad amount instead of crashing.
+- CLI: USDC amounts typed into `buyer withdraw`, `buyer deposit`, `buyer sweep` and `seller legacy stake` are now parsed exactly, without floating point. An amount that is not a plain decimal number (`5,5`, `5abc`, `1e3`), has more than 6 decimals, or rounds to 0 base units is rejected instead of being read as a different amount. `buyer sweep --amount ""` is now rejected instead of sweeping the whole balance. `buyer withdraw` now reports a bad amount instead of crashing.
 
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
