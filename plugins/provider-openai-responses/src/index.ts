@@ -277,7 +277,7 @@ function extractAccountIdFromTokens(accessToken: string, idToken: string | undef
 function prepareRequestBody(
   request: SerializedHttpRequest,
   serviceRewriteMap: Record<string, string> | undefined,
-): { request: SerializedHttpRequest; forcedStream: boolean } {
+): { request: SerializedHttpRequest; forcedStream: boolean; movedInstructions?: string } {
   if (request.method === 'GET' || request.method === 'HEAD') {
     return { request, forcedStream: false };
   }
@@ -315,8 +315,6 @@ function prepareRequestBody(
     delete parsed.temperature;
     delete parsed.top_p;
 
-    normalizeInput(parsed);
-
     // The backend routes a conversation to its prompt cache by the `session_id`
     // header; `prompt_cache_key` in the body alone gets no cache hits. Codex sends
     // both with the same id, so a body key becomes the header when the client sent
@@ -324,9 +322,10 @@ function prepareRequestBody(
     // key or a header the request goes out with none, as it would to the backend
     // directly.
     const promptCacheKey = typeof parsed.prompt_cache_key === 'string' ? parsed.prompt_cache_key.trim() : '';
-    const sessionFromCacheKey = promptCacheKey.length > 0
-      && !getHeader(request.headers, SESSION_ID_HEADER).trim()
-      && !getHeader(request.headers, CLIENT_SESSION_ID_HEADER).trim();
+    const clientSessionId = getHeader(request.headers, SESSION_ID_HEADER).trim()
+      || getHeader(request.headers, CLIENT_SESSION_ID_HEADER).trim();
+    const sessionFromCacheKey = promptCacheKey.length > 0 && clientSessionId.length === 0;
+    const movedInstructions = normalizeInput(parsed, clientSessionId.length > 0 || promptCacheKey.length > 0);
     // A blank session header the key replaces goes too.
     const headers = sessionFromCacheKey
       ? withoutHeaders(request.headers, CLIENT_STREAM_REQUESTED_HEADER, SESSION_ID_HEADER, CLIENT_SESSION_ID_HEADER)
@@ -340,36 +339,84 @@ function prepareRequestBody(
         body: new TextEncoder().encode(JSON.stringify(parsed)),
       },
       forcedStream,
+      ...(movedInstructions !== undefined ? { movedInstructions } : {}),
     };
   } catch {
     return { request, forcedStream: false };
   }
 }
 
-// Shapes `input` the way this backend takes it. It refuses a string `input`
-// ("Input must be a list"), so a string becomes a user message. The Responses
-// API caches `instructions` as the start of the prompt, but on newer models
-// (gpt-6.2) this backend leaves them out of the cached prefix: once a
-// conversation's latest turn changes, nothing is read from the cache. A leading
-// developer message means the same to the model and is cached, and it is how
-// Codex itself sends its system prompt, so non-empty `instructions` open `input`
-// as one. An `input` that is neither a string nor a list is left for the backend
-// to refuse, with the `instructions` beside it, so nothing the client sent is lost,
-// and a stored or chained response keeps its `instructions` as sent.
-function normalizeInput(body: Record<string, unknown>): void {
+// Shapes `input` the way this backend takes it, and returns the `instructions`
+// it moved into `input`, so the response can echo them as the client sent them.
+function normalizeInput(body: Record<string, unknown>, hasSession: boolean): string | undefined {
+  // The backend refuses a string `input` ("Input must be a list").
   if (typeof body.input === 'string') {
     body.input = [{ role: 'user', content: body.input }];
   }
-  if (typeof body.instructions !== 'string') return;
+  const instructions = body.instructions;
+  if (typeof instructions !== 'string' || instructions.length === 0) return undefined;
+  // Without a session the backend caches nothing, so there is nothing to gain.
+  if (!hasSession) return undefined;
   // A stored or chained response keeps its `instructions` to its own turn; as an
   // input message they would carry into every response that continues from it.
-  if (body.store === true || body.previous_response_id !== undefined || body.conversation !== undefined) return;
+  // A null id chains nothing.
+  if (body.store === true || body.previous_response_id != null || body.conversation != null) return undefined;
+  // An `input` that is neither a string nor a list goes to the backend to refuse,
+  // with its `instructions`, so nothing the client sent is lost.
   const input = body.input;
-  if (input !== undefined && !Array.isArray(input)) return;
-  const instructions = body.instructions;
+  if (input !== undefined && !Array.isArray(input)) return undefined;
+  // On gpt-6.2 the backend leaves `instructions` out of the prompt it caches, so
+  // no turn after the first reads them from the cache. A leading developer
+  // message means the same, is cached, and is how Codex sends its system prompt.
   delete body.instructions;
-  if (!instructions) return;
   body.input = [{ role: 'developer', content: [{ type: 'input_text', text: instructions }] }, ...(input ?? [])];
+  return instructions;
+}
+
+// A Response object echoes the request's `instructions`; give back the ones the
+// request sent before they were moved into `input`.
+function withInstructions(body: Record<string, unknown>, instructions: string): Record<string, unknown> {
+  return body.object === 'response' || 'instructions' in body ? { ...body, instructions } : body;
+}
+
+function restoreInstructionsInSseEvent(block: string, instructions: string): string {
+  const eol = block.includes('\r\n') ? '\r\n' : '\n';
+  const lines = block.split(/\r?\n/);
+  const dataIndexes = lines.flatMap((line, index) => (line.startsWith('data:') ? [index] : []));
+  if (dataIndexes.length !== 1) return block;
+  const index = dataIndexes[0]!;
+  try {
+    const parsed = JSON.parse(lines[index]!.slice('data:'.length).trim()) as Record<string, unknown>;
+    const nested = parsed.response;
+    if (!nested || typeof nested !== 'object' || Array.isArray(nested)) return block;
+    const restored = withInstructions(nested as Record<string, unknown>, instructions);
+    if (restored === nested) return block;
+    lines[index] = `data: ${JSON.stringify({ ...parsed, response: restored })}`;
+    return lines.join(eol);
+  } catch {
+    return block;
+  }
+}
+
+// Restores moved `instructions` in the Response objects of an SSE stream, one
+// whole event at a time, however the stream is cut into chunks.
+function sseInstructionsRestorer(instructions: string): (data: Uint8Array, done: boolean) => Uint8Array {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let pending = '';
+  return (data, done) => {
+    pending += decoder.decode(data, { stream: !done });
+    let out = '';
+    for (let end = /\r?\n\r?\n/.exec(pending); end; end = /\r?\n\r?\n/.exec(pending)) {
+      out += restoreInstructionsInSseEvent(pending.slice(0, end.index), instructions) + end[0];
+      pending = pending.slice(end.index + end[0].length);
+    }
+    if (done && pending.length > 0) {
+      out += restoreInstructionsInSseEvent(pending, instructions);
+      pending = '';
+    }
+    return encoder.encode(out);
+  };
 }
 
 function parseClientStreamRequestedHeader(headers: Record<string, string>): boolean | undefined {
@@ -387,11 +434,17 @@ function withoutHeaders(headers: Record<string, string>, ...names: string[]): Re
   return next;
 }
 
-function collapseResponsesSseResponse(response: SerializedHttpResponse): SerializedHttpResponse {
+function collapseResponsesSseResponse(
+  response: SerializedHttpResponse,
+  movedInstructions?: string,
+): SerializedHttpResponse {
   const result = parseResponsesSse(new TextDecoder().decode(response.body));
   if (!result) {
     return response;
   }
+  const body = movedInstructions !== undefined && result.statusCode === undefined
+    ? withInstructions(result.body, movedInstructions)
+    : result.body;
 
   return {
     ...response,
@@ -400,7 +453,7 @@ function collapseResponsesSseResponse(response: SerializedHttpResponse): Seriali
       ...response.headers,
       'content-type': 'application/json',
     },
-    body: new TextEncoder().encode(JSON.stringify(result.body)),
+    body: new TextEncoder().encode(JSON.stringify(body)),
   };
 }
 
@@ -639,7 +692,9 @@ class OpenAIResponsesProvider implements Provider {
       return prepared.response;
     }
     const response = await this.inner.handleRequest(prepared.request);
-    return prepared.forcedStream ? collapseResponsesSseResponse(response) : response;
+    if (prepared.forcedStream) return collapseResponsesSseResponse(response, prepared.movedInstructions);
+    if (prepared.movedInstructions === undefined) return response;
+    return { ...response, body: sseInstructionsRestorer(prepared.movedInstructions)(response.body, true) };
   }
 
   async handleRequestStream(
@@ -657,14 +712,26 @@ class OpenAIResponsesProvider implements Provider {
       return prepared.response;
     }
     if (prepared.forcedStream) {
-      return collapseResponsesSseResponse(await this.inner.handleRequest(prepared.request));
+      return collapseResponsesSseResponse(await this.inner.handleRequest(prepared.request), prepared.movedInstructions);
     }
-    return this.inner.handleRequestStream!(prepared.request, callbacks);
+    const movedInstructions = prepared.movedInstructions;
+    if (movedInstructions === undefined) {
+      return this.inner.handleRequestStream!(prepared.request, callbacks);
+    }
+    const restore = sseInstructionsRestorer(movedInstructions);
+    const response = await this.inner.handleRequestStream!(prepared.request, {
+      ...callbacks,
+      onResponseChunk: (chunk) => {
+        const data = restore(chunk.data, chunk.done);
+        if (data.length > 0 || chunk.done) callbacks.onResponseChunk({ ...chunk, data });
+      },
+    });
+    return { ...response, body: sseInstructionsRestorer(movedInstructions)(response.body, true) };
   }
 
   private prepareRequest(
     req: SerializedHttpRequest,
-  ): { request: SerializedHttpRequest; forcedStream: boolean } | { response: SerializedHttpResponse } {
+  ): { request: SerializedHttpRequest; forcedStream: boolean; movedInstructions?: string } | { response: SerializedHttpResponse } {
     const normalizedPath = req.path.split('?')[0] ?? req.path;
     const relayPath = toRelayPath(req.path);
     if (!relayPath) {
@@ -678,6 +745,7 @@ class OpenAIResponsesProvider implements Provider {
         path: relayPath,
       },
       forcedStream: preparedBody.forcedStream,
+      ...(preparedBody.movedInstructions !== undefined ? { movedInstructions: preparedBody.movedInstructions } : {}),
     };
   }
 }

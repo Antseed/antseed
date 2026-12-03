@@ -426,24 +426,31 @@ describe('provider-openai-responses plugin', () => {
     const user = { role: 'user', content: [{ type: 'input_text', text: 'hi' }] };
     const system = { role: 'system', content: 'Be brief.' };
     const developer = { role: 'developer', content: [{ type: 'input_text', text: 'Be brief.' }] };
+    const session = { prompt_cache_key: 'conv-1' };
 
-    it.each([
+    type InputCase = { name: string; request: Record<string, unknown>; sentInstructions?: string; sentInput: unknown };
+    const cases: InputCase[] = [
       // On gpt-6.2 the backend leaves `instructions` out of the cached prompt; a leading developer message is cached.
-      ['instructions open the input as a developer message', { instructions: 'Be brief.', input: [user] }, undefined, [developer, user]],
+      { name: 'instructions open the input as a developer message', request: { ...session, instructions: 'Be brief.', input: [user] }, sentInput: [developer, user] },
+      { name: 'a client session header counts as a session', request: { instructions: 'Be brief.', input: [user], headers: { 'session-id': 'conv-1' } }, sentInput: [developer, user] },
       // The backend refuses a string input, with or without instructions.
-      ['a string input becomes a user message after the instructions', { instructions: 'Be brief.', input: 'hi' }, undefined, [developer, { role: 'user', content: 'hi' }]],
-      ['a string input without instructions becomes a user message', { input: 'hi' }, undefined, [{ role: 'user', content: 'hi' }]],
-      ['instructions alone become the only input message', { instructions: 'Be brief.' }, undefined, [developer]],
-      ['empty instructions add no message', { instructions: '', input: [user] }, undefined, [user]],
-      ['a system message stays where the client put it', { input: [system, user] }, undefined, [system, user]],
-      ['a developer message stays where the client put it', { input: [developer, user] }, undefined, [developer, user]],
-      // Neither a string nor a list: sent as is, instructions beside it, so the client's message is never replaced.
-      ['an input that is not a list keeps its instructions', { instructions: 'Be brief.', input: user }, 'Be brief.', user],
-      // Stored and chained responses keep instructions to their own turn, as the Responses API does.
-      ['a stored response keeps its instructions', { instructions: 'Be brief.', input: [user], store: true }, 'Be brief.', [user]],
-      ['a chained response keeps its instructions', { instructions: 'Be brief.', input: [user], previous_response_id: 'resp_1' }, 'Be brief.', [user]],
-      ['a conversation turn keeps its instructions', { instructions: 'Be brief.', input: [user], conversation: 'conv_1' }, 'Be brief.', [user]],
-    ] as Array<[string, Record<string, unknown>, string | undefined, unknown]>)('%s', async (_name, request, instructions, input) => {
+      { name: 'a string input becomes a user message after the instructions', request: { ...session, instructions: 'Be brief.', input: 'hi' }, sentInput: [developer, { role: 'user', content: 'hi' }] },
+      { name: 'a string input without instructions becomes a user message', request: { input: 'hi' }, sentInput: [{ role: 'user', content: 'hi' }] },
+      { name: 'instructions alone become the only input message', request: { ...session, instructions: 'Be brief.' }, sentInput: [developer] },
+      { name: 'a system message stays where the client put it', request: { ...session, input: [system, user] }, sentInput: [system, user] },
+      { name: 'a developer message stays where the client put it', request: { ...session, input: [developer, user] }, sentInput: [developer, user] },
+      { name: 'a null previous response id chains nothing', request: { ...session, store: false, previous_response_id: null, instructions: 'Be brief.', input: [user] }, sentInput: [developer, user] },
+      // Kept as sent: no session (nothing to cache), empty instructions, an input that is not a list, and stored or
+      // chained responses, which keep their instructions to their own turn as the Responses API does.
+      { name: 'a request without a session keeps its instructions', request: { instructions: 'Be brief.', input: [user] }, sentInstructions: 'Be brief.', sentInput: [user] },
+      { name: 'empty instructions stay as sent', request: { ...session, instructions: '', input: [user] }, sentInstructions: '', sentInput: [user] },
+      { name: 'an input that is not a list keeps its instructions', request: { ...session, instructions: 'Be brief.', input: user }, sentInstructions: 'Be brief.', sentInput: user },
+      { name: 'a stored response keeps its instructions', request: { ...session, instructions: 'Be brief.', input: [user], store: true }, sentInstructions: 'Be brief.', sentInput: [user] },
+      { name: 'a chained response keeps its instructions', request: { ...session, instructions: 'Be brief.', input: [user], previous_response_id: 'resp_1' }, sentInstructions: 'Be brief.', sentInput: [user] },
+      { name: 'a conversation turn keeps its instructions', request: { ...session, instructions: 'Be brief.', input: [user], conversation: 'conv_1' }, sentInstructions: 'Be brief.', sentInput: [user] },
+    ];
+
+    it.each(cases)('$name', async ({ request, sentInstructions, sentInput }) => {
       const authFile = writeAuthFile({
         tokens: {
           access_token: makeJwt({}),
@@ -460,20 +467,103 @@ describe('provider-openai-responses plugin', () => {
         OPENAI_RESPONSES_AUTH_FILE: authFile,
         ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
       });
+      const { headers = {}, ...body } = request as { headers?: Record<string, string> } & Record<string, unknown>;
       await provider.handleRequest({
         requestId: 'req-input-shape',
         method: 'POST',
         path: '/v1/responses',
-        headers: { 'content-type': 'application/json' },
-        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', ...request })),
+        headers: { 'content-type': 'application/json', ...headers },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', ...body })),
       });
       const sent = JSON.parse(new TextDecoder().decode(
         (fetchMock.mock.calls[0] as [string, RequestInit])[1].body as Uint8Array,
       )) as Record<string, unknown>;
 
-      expect(sent.instructions).toBe(instructions);
-      expect(sent.input).toEqual(input);
+      expect(sent.instructions).toBe(sentInstructions);
+      expect(sent.input).toEqual(sentInput);
       rmSync(dirname(authFile), { recursive: true, force: true });
+    });
+  });
+
+  describe('echoes the instructions the client sent in the response', () => {
+    const created = '{"type":"response.created","sequence_number":0,"response":{"id":"resp_1","object":"response","model":"gpt-5.5","status":"in_progress","instructions":null,"output":[]}}';
+    const delta = '{"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"hi"}';
+    const completed = '{"type":"response.completed","sequence_number":2,"response":{"id":"resp_1","object":"response","model":"gpt-5.5","status":"completed","instructions":null,"output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hi","annotations":[]}]}],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}';
+    const sse = `event: response.created\ndata: ${created}\n\nevent: response.output_text.delta\ndata: ${delta}\n\nevent: response.completed\ndata: ${completed}\n\ndata: [DONE]\n\n`;
+    const responseEvents = (text: string) => text.split('\n\n')
+      .map((block) => block.split('\n').find((line) => line.startsWith('data: '))?.slice('data: '.length))
+      .filter((data): data is string => data !== undefined && data !== '[DONE]')
+      .map((data) => JSON.parse(data) as { response?: { instructions?: unknown } })
+      .filter((event) => event.response !== undefined);
+
+    const setup = (body: Uint8Array | ReadableStream<Uint8Array>) => {
+      const authFile = writeAuthFile({
+        tokens: {
+          access_token: makeJwt({}),
+          account_id: 'acct-file',
+        },
+      });
+      globalThis.fetch = vi.fn().mockResolvedValue(new Response(body, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })) as unknown as typeof fetch;
+      const provider = plugin.createProvider({
+        OPENAI_RESPONSES_AUTH_FILE: authFile,
+        ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
+      });
+      return { provider, cleanup: () => rmSync(dirname(authFile), { recursive: true, force: true }) };
+    };
+    const request = (stream: boolean, extra: Record<string, unknown> = { prompt_cache_key: 'conv-1' }) => ({
+      requestId: 'req-echo',
+      method: 'POST',
+      path: '/v1/responses',
+      headers: { 'content-type': 'application/json', 'x-antseed-client-stream-requested': String(stream) },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', instructions: 'Be brief.', input: 'hi', stream, ...extra })),
+    });
+
+    it('in a buffered answer', async () => {
+      const { provider, cleanup } = setup(new TextEncoder().encode(sse));
+      const response = await provider.handleRequest(request(false));
+      const body = JSON.parse(new TextDecoder().decode(response.body)) as Record<string, unknown>;
+      expect(body.instructions).toBe('Be brief.');
+      expect(body.usage).toEqual({ input_tokens: 3, output_tokens: 1, total_tokens: 4 });
+      cleanup();
+    });
+
+    it('in every streamed response event, however the stream is cut', async () => {
+      const bytes = new TextEncoder().encode(sse);
+      const cut = [0, 37, 150, 151, bytes.length - 9, bytes.length];
+      const { provider, cleanup } = setup(new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let i = 1; i < cut.length; i++) controller.enqueue(bytes.slice(cut[i - 1], cut[i]));
+          controller.close();
+        },
+      }));
+      const chunks: SerializedChunk[] = [];
+      const response = await provider.handleRequestStream!(request(true), {
+        onResponseStart: () => {},
+        onResponseChunk: (chunk) => chunks.push({ done: chunk.done, text: new TextDecoder().decode(chunk.data) }),
+      });
+      const streamed = chunks.map((chunk) => chunk.text).join('');
+      expect(responseEvents(streamed).map((event) => event.response?.instructions)).toEqual(['Be brief.', 'Be brief.']);
+      expect(streamed).toContain('"delta":"hi"');
+      expect(streamed).toContain('data: [DONE]');
+      expect(chunks.at(-1)?.done).toBe(true);
+      expect(responseEvents(new TextDecoder().decode(response.body)).map((event) => event.response?.instructions))
+        .toEqual(['Be brief.', 'Be brief.']);
+      cleanup();
+    });
+
+    it('leaves the stream untouched when nothing was moved', async () => {
+      const bytes = new TextEncoder().encode(sse);
+      const { provider, cleanup } = setup(bytes);
+      const chunks: string[] = [];
+      await provider.handleRequestStream!(request(true, {}), {
+        onResponseStart: () => {},
+        onResponseChunk: (chunk) => chunks.push(new TextDecoder().decode(chunk.data)),
+      });
+      expect(chunks.join('')).toBe(sse);
+      cleanup();
     });
   });
 
