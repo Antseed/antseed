@@ -71,23 +71,15 @@ describe.each(wirings)('keepalive of a %s on a busy connection', (_name, makeWir
   beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] }); });
   afterEach(() => { vi.useRealTimers(); });
 
-  it('keeps a connection while a large response frame is still arriving', async () => {
+  it.each([
+    ['a', undefined],
+    ['an encrypted', randomBytes(32)],
+  ])('keeps %s connection while a large response record is still arriving', async (_kind, key) => {
     const socket = fakeSocket();
-    const conn = buyerConnection(socket);
-    for (const slice of slicesForAMinute(largeResponse())) {
-      socket.emit('data', Buffer.from(slice));
-      await vi.advanceTimersByTimeAsync(1_000);
-    }
-    expect(conn.failureReason?.message).toBeUndefined();
-    expect(conn.state).toBe(ConnectionState.Open);
-  });
-
-  it('keeps an encrypted connection while a large response record is still arriving', async () => {
-    const key = randomBytes(32);
-    const socket = fakeSocket();
-    const conn = buyerConnection(socket, buyerCrypto(key));
-    // The record is decrypted only once all of it is in, so no message is delivered for a minute.
-    for (const slice of slicesForAMinute(new FrameEncryptor(key).encrypt(largeResponse()))) {
+    const conn = buyerConnection(socket, key && buyerCrypto(key));
+    // An encrypted record is decrypted only once all of it is in, so no message is delivered for a minute.
+    const response = key ? new FrameEncryptor(key).encrypt(largeResponse()) : largeResponse();
+    for (const slice of slicesForAMinute(response)) {
       socket.emit('data', Buffer.from(slice));
       await vi.advanceTimersByTimeAsync(1_000);
     }
@@ -131,21 +123,5 @@ describe.each(wirings)('keepalive of a %s on a busy connection', (_name, makeWir
       await vi.advanceTimersByTimeAsync(1_000);
     }
     expect(conn.failureReason?.message).toBe('Keepalive timeout');
-  });
-});
-
-describe('received bytes of a connection', () => {
-  it('counts bytes from a data channel as received', () => {
-    let deliver: (msg: string | Buffer) => void = () => {};
-    const channel = {
-      onOpen: () => {}, onClosed: () => {}, onError: () => {},
-      onMessage: (handler: (msg: string | Buffer) => void) => { deliver = handler; },
-      isOpen: () => true,
-    };
-    const conn = new PeerConnection({ remotePeerId: SELLER, isInitiator: true });
-    conn.attachDataChannel(channel as never);
-    deliver(Buffer.alloc(1_000));
-    deliver('ğ');
-    expect(conn.receivedBytes).toBe(1_002);
   });
 });

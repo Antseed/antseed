@@ -61,4 +61,22 @@ describe('KeepaliveManager', () => {
     vi.advanceTimersByTime(1_000); // the ping at 3000 times out with nothing received
     expect(onDead).toHaveBeenCalledOnce();
   });
+
+  it('counts bytes that arrive between a Pong timeout and the next Ping', () => {
+    const onDead = vi.fn();
+    let received = 0;
+    const keepalive = new KeepaliveManager(
+      { sendPing: () => {}, onDead, receivedBytes: () => received },
+      config,
+    );
+    keepalive.start();
+    // Each burst lands after a Pong timeout (at 500, 1500, ...) and before the next Ping.
+    for (let i = 0; i < 10; i++) {
+      vi.advanceTimersByTime(700);
+      received += 100_000;
+      vi.advanceTimersByTime(300);
+    }
+    expect(onDead).not.toHaveBeenCalled();
+    expect(keepalive.missedPongs).toBe(1); // only the first timeout, which came before any burst
+  });
 });

@@ -274,12 +274,9 @@ export class PeerConnection extends EventEmitter {
     });
 
     channel.onMessage((msg: string | Buffer) => {
-      this._receivedBytes += typeof msg === "string" ? Buffer.byteLength(msg) : msg.length;
-      if (typeof msg === "string") {
-        this.emit("message", new TextEncoder().encode(msg));
-      } else {
-        this.emit("message", new Uint8Array(msg));
-      }
+      const payload = typeof msg === "string" ? new TextEncoder().encode(msg) : new Uint8Array(msg);
+      this._receivedBytes += payload.length;
+      this.emit("message", payload);
     });
   }
 
