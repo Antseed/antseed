@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import type {
   Provider,
   SerializedHttpRequest,
@@ -761,33 +761,40 @@ describe('AntAgentProvider — tool injection', () => {
 });
 
 describe('AntAgentProvider — streaming', () => {
-  it.each([false, undefined])('returns a single JSON answer through seller callbacks for stream=%s', async (stream) => {
+  it.each([false, undefined])('returns one buffered JSON answer without stream callbacks for stream=%s', async (stream) => {
     const answer = makeAnthropicTextResponse('Final answer');
     const inner = mockProvider({ responses: [
       makeAnthropicToolUseResponse('antseed_load_knowledge', 'tool-1', { name: 'linkedin-posting' }),
       answer,
     ] });
-    const sse = new TextEncoder().encode('event: message_stop\ndata: {"type":"message_stop"}\n\n');
-    inner.handleRequestStream = async (req, callbacks) => {
-      const response = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: sse };
-      callbacks.onResponseStart({ ...response, body: new Uint8Array() });
-      await callbacks.onResponseChunk({ requestId: req.requestId, data: sse, done: true });
-      return response;
-    };
+    const streamUpstream = vi.spyOn(inner, 'handleRequestStream');
     const agent = new AntAgentProvider(inner, agentWithKnowledge());
-    const starts: SerializedHttpResponse[] = [];
-    const chunks: { data: Uint8Array; done: boolean }[] = [];
-    const response = await agent.handleRequestStream!(makeReq({ messages: [{ role: 'user', content: 'hi' }], stream }), {
-      onResponseStart: start => { starts.push(start); },
-      onResponseChunk: chunk => { chunks.push(chunk); },
-    });
+    const callbacks = { onResponseStart: vi.fn(), onResponseChunk: vi.fn() };
+    const req = makeReq({ messages: [{ role: 'user', content: 'hi' }], stream });
+    const response = await agent.handleRequestStream!(req, callbacks);
 
     expect(response.headers['content-type']).toBe('application/json');
     expect(response.body).toEqual(answer);
-    expect(starts).toEqual([{ ...response, body: new Uint8Array() }]);
-    expect(chunks).toEqual([{ requestId: response.requestId, data: answer, done: true }]);
+    expect(streamUpstream).not.toHaveBeenCalled();
+    expect(callbacks.onResponseStart).not.toHaveBeenCalled();
+    expect(callbacks.onResponseChunk).not.toHaveBeenCalled();
     expect(inner.callCount()).toBe(2);
     expect(inner.requestBodies().every(body => !body.stream)).toBe(true);
+  });
+
+  it('returns a plain-text upstream error whole without stream callbacks', async () => {
+    const req = makeReq({ messages: [] });
+    const upstream = {
+      requestId: req.requestId, statusCode: 422, headers: { 'content-type': 'text/plain' },
+      body: new TextEncoder().encode('Invalid message'),
+    };
+    const inner = mockProvider({ responses: [] });
+    inner.handleRequest = async () => upstream;
+    const callbacks = { onResponseStart: vi.fn(), onResponseChunk: vi.fn() };
+    const agent = new AntAgentProvider(inner, personaOnlyAgent());
+    expect(await agent.handleRequestStream!(req, callbacks)).toEqual(upstream);
+    expect(callbacks.onResponseStart).not.toHaveBeenCalled();
+    expect(callbacks.onResponseChunk).not.toHaveBeenCalled();
   });
 
   it('buffered loop + streamed final response', async () => {
