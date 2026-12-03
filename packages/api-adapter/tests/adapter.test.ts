@@ -492,7 +492,7 @@ describe('transformRequest anthropic to responses', () => {
 
     const body = JSON.parse(new TextDecoder().decode(transformed!.request.body)) as Record<string, unknown>;
     expect(body.model).toBe('claude-sonnet');
-    expect(body.instructions).toBe('be helpful');
+    expect(body.instructions).toBeUndefined();
     expect(body.stream).toBe(true);
     expect(body.max_output_tokens).toBe(256);
     expect(body.stop).toEqual(['END']);
@@ -513,8 +513,11 @@ describe('transformRequest anthropic to responses', () => {
       },
     }]);
 
+    // The system prompt opens the input as a developer message, not `instructions`, which some
+    // Responses backends leave out of the cached prompt.
     const input = body.input as Array<Record<string, unknown>>;
     expect(input).toEqual([
+      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'be helpful' }] },
       { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
     ]);
   });
@@ -2125,6 +2128,48 @@ describe('transformRequest chat to responses', () => {
     expect(body.metadata).toEqual({ trace: 'abc' });
     expect(body.user).toBe('user-123');
     expect(body.input).toEqual([
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+    ]);
+  });
+
+  it('sends the system prompt as the opening developer message, not instructions, so a backend that caches only input still caches it', () => {
+    const request: SerializedHttpRequest = {
+      requestId: 'req-chat-system-to-developer',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({
+        model: 'gpt-4.1',
+        messages: [
+          { role: 'system', content: 'You are terse.' },
+          { role: 'system', content: 'Answer in English.' },
+          { role: 'user', content: 'hello' },
+          { role: 'assistant', content: 'hi' },
+          { role: 'user', content: 'and again' },
+        ],
+        prompt_cache_key: 'conversation-1',
+      })),
+    };
+    const result = transformRequest(request, { from: 'openai-chat-completions', to: 'openai-responses' });
+    const body = JSON.parse(new TextDecoder().decode(result!.request.body)) as Record<string, unknown>;
+
+    expect(body.instructions).toBeUndefined();
+    expect(body.prompt_cache_key).toBe('conversation-1');
+    expect(body.input).toEqual([
+      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'You are terse.\n\nAnswer in English.' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hi' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'and again' }] },
+    ]);
+
+    // Without a system prompt the input opens with the conversation itself.
+    const bare = transformRequest({
+      ...request,
+      body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-4.1', messages: [{ role: 'user', content: 'hello' }] })),
+    }, { from: 'openai-chat-completions', to: 'openai-responses' });
+    const bareBody = JSON.parse(new TextDecoder().decode(bare!.request.body)) as Record<string, unknown>;
+    expect(bareBody.instructions).toBeUndefined();
+    expect(bareBody.input).toEqual([
       { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
     ]);
   });

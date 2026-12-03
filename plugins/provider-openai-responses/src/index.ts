@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
@@ -39,8 +38,6 @@ const CLIENT_STREAM_REQUESTED_HEADER = 'x-antseed-client-stream-requested';
 const SESSION_ID_HEADER = 'session_id';
 // Codex itself now sends the hyphenated form.
 const CLIENT_SESSION_ID_HEADER = 'session-id';
-// Set by the seller from the authenticated connection.
-const BUYER_PEER_ID_HEADER = 'x-antseed-buyer-peer-id';
 
 function expandHome(path: string): string {
   if (path === '~') return homedir();
@@ -321,18 +318,18 @@ function prepareRequestBody(
     if (typeof parsed.input === 'string') {
       parsed.input = [{ role: 'user', content: parsed.input }];
     }
-    moveInstructionsIntoInput(parsed);
 
     // The backend routes a conversation to its prompt cache by the `session_id`
-    // header; `prompt_cache_key` in the body alone rarely hits. Codex sends both
-    // with the same id, so the header comes from the body key, or, without one,
-    // from the conversation's opening.
+    // header; `prompt_cache_key` in the body alone gets no cache hits. Codex sends
+    // both with the same id, so a body key becomes the header when the client sent
+    // no session header of its own. The session is the client's to name: without a
+    // key or a header the request goes out with none, as it would to the backend
+    // directly.
     let headers = withoutHeader(request.headers, CLIENT_STREAM_REQUESTED_HEADER);
-    if (!getHeader(headers, SESSION_ID_HEADER).trim() && !getHeader(headers, CLIENT_SESSION_ID_HEADER).trim()) {
-      const promptCacheKey = typeof parsed.prompt_cache_key === 'string' ? parsed.prompt_cache_key.trim() : '';
-      const sessionId = promptCacheKey || derivePromptSessionId(parsed, getHeader(headers, BUYER_PEER_ID_HEADER).trim());
+    const promptCacheKey = typeof parsed.prompt_cache_key === 'string' ? parsed.prompt_cache_key.trim() : '';
+    if (promptCacheKey && !getHeader(headers, SESSION_ID_HEADER).trim() && !getHeader(headers, CLIENT_SESSION_ID_HEADER).trim()) {
       headers = withoutHeader(withoutHeader(headers, SESSION_ID_HEADER), CLIENT_SESSION_ID_HEADER);
-      headers[SESSION_ID_HEADER] = sessionId;
+      headers[SESSION_ID_HEADER] = promptCacheKey;
     }
 
     return {
@@ -346,64 +343,6 @@ function prepareRequestBody(
   } catch {
     return { request, forcedStream: false };
   }
-}
-
-// gpt-6.2 models never cache the `instructions` field on this backend, only
-// `input`. Codex sends its system prompt as the first developer message of
-// `input` and no `instructions`, so do the same.
-function moveInstructionsIntoInput(body: Record<string, unknown>): void {
-  if (typeof body.instructions !== 'string') return;
-  const instructions = body.instructions;
-  delete body.instructions;
-  if (!instructions) return;
-
-  const input = Array.isArray(body.input) ? body.input : [];
-  body.input = [{ role: 'developer', content: [{ type: 'input_text', text: instructions }] }, ...input];
-}
-
-// The backend finds a prompt's cache by the `session_id` header alone. Codex
-// sends one id per session (a conversation and its sub-agents). Without a client
-// id, the conversation's opening stands in for one: everything before the
-// model's first reply (system, developer and user messages, and item
-// references). It never changes as the conversation grows, and it holds the
-// first user message, so conversations of one buyer (a gateway can carry many
-// users) with the same tools and system prompt but different first messages get
-// their own sessions. Two conversations with the same buyer, tools and opening
-// share one. The model is left out: the backend keeps a cache per model within a
-// session, so a conversation that switches model keeps its session. The buyer's
-// peer id goes first, so buyers of one seller never share a session.
-function derivePromptSessionId(body: Record<string, unknown>, buyerPeerId: string): string {
-  const input = Array.isArray(body.input) ? body.input : [];
-  const opening: string[] = [];
-  for (const item of input) {
-    if (!item || typeof item !== 'object') break;
-    const { role, type, id, content } = item as Record<string, unknown>;
-    if (type === 'item_reference') {
-      opening.push(`item_reference\n${String(id ?? '')}`);
-      continue;
-    }
-    if (role !== 'system' && role !== 'developer' && role !== 'user') break;
-    opening.push(`${role}\n${messageText(content)}`);
-  }
-  const hex = createHash('sha256')
-    .update(JSON.stringify([buyerPeerId, body.tools ?? null, opening]))
-    .digest('hex');
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-}
-
-// A message's text, the same whether a client sends it as a string or as text
-// parts; other parts (images, files) count by their JSON.
-function messageText(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return JSON.stringify(content ?? null);
-  return content
-    .map((part) => {
-      const record = part && typeof part === 'object' ? (part as Record<string, unknown>) : {};
-      return typeof record.text === 'string' && /^(input_text|output_text|text)$/.test(String(record.type))
-        ? record.text
-        : JSON.stringify(part);
-    })
-    .join('');
 }
 
 function parseClientStreamRequestedHeader(headers: Record<string, string>): boolean | undefined {
