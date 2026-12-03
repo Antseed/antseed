@@ -39,7 +39,9 @@ export class UpstreamAlerts {
     void this._alerts.record({
       kind: removed ? 'model_down' : 'model_up',
       severity: removed ? 'warning' : 'info',
-      title: removed ? `${event.service} marked failing after ${event.consecutiveFailures} failed health checks` : `${event.service} is healthy again`,
+      title: removed
+        ? `${event.service} marked failing after ${event.consecutiveFailures} failed health checks`
+        : event.healthStatus === 'unknown' ? `${event.service} is eligible for retry (health unknown)` : `${event.service} is healthy again`,
       detail: event.detail, provider: event.provider, providerId: event.providerId, service: event.service,
     }, { notify: false });
     const upstream = this._upstream(event.providerId, event.provider);
@@ -113,7 +115,7 @@ export class UpstreamAlerts {
     const failing = [...upstream.down.keys()];
     const common = { provider: upstream.provider, providerId };
     if (failing.length === 0) {
-      if (upstream.announced) void this._alerts.record({ kind: 'model_up', severity: 'info', title: `${this._name(providerId)}: every failing model is healthy again`, ...common }, { journal: false });
+      if (upstream.announced) void this._alerts.record({ kind: 'model_up', severity: 'info', title: `${this._name(providerId)}: no models are marked failing`, ...common }, { journal: false });
       upstream.announced = false;
       upstream.announcedServices.clear();
       return;

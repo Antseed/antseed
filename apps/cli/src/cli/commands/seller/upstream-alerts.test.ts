@@ -4,18 +4,19 @@ import type { ModelHealthEvent, SellerEvent, UpstreamAccountEvent } from '@antse
 import { UpstreamAlerts } from '../../../seller-alerts/upstream-alerts.js';
 
 function recorder() {
+  const journalTitles: string[] = [];
   const journaled: SellerEvent['kind'][] = [];
   const sent: Array<{ kind: SellerEvent['kind']; severity: string; title: string; providerId?: string; service?: string }> = [];
   return {
-    journaled, sent,
+    journaled, journalTitles, sent,
     record: async (event: Omit<SellerEvent, 'at'>, options: { journal?: boolean; notify?: boolean; quiet?: boolean } = {}) => {
-      if (options.journal !== false) journaled.push(event.kind);
+      if (options.journal !== false) { journaled.push(event.kind); journalTitles.push(event.title); }
       if (options.notify !== false && !options.quiet) sent.push({ kind: event.kind, severity: event.severity, title: event.title, ...(event.providerId ? { providerId: event.providerId } : {}), ...(event.service ? { service: event.service } : {}) });
     },
   };
 }
 const removed = (service: string): ModelHealthEvent => ({ provider: 'openai', providerId: 'deepinfra', service, status: 'failing', consecutiveFailures: 3, detail: 'HTTP 500: upstream error' });
-const restored = (service: string): ModelHealthEvent => ({ ...removed(service), status: 'recovered', consecutiveFailures: 0, detail: 'HTTP 200' });
+const restored = (service: string): ModelHealthEvent => ({ ...removed(service), status: 'recovered', healthStatus: 'healthy', consecutiveFailures: 0, detail: 'HTTP 200' });
 const account = (status: UpstreamAccountEvent['status'], services = ['glm', 'kimi', 'qwen']): UpstreamAccountEvent => ({ provider: 'openai', providerId: 'deepinfra', status, detail: 'HTTP 402: You need positive balance to do inference', balanceUsd: null, services });
 
 test('models marked failing in one round are one alert per upstream, journaled one by one, and their recovery is one too', async () => {
@@ -34,6 +35,21 @@ test('models marked failing in one round are one alert per upstream, journaled o
   upstream.flush();
   assert.deepEqual(log.sent.map((event) => event.kind), ['model_down', 'model_up']);
   upstream.close();
+});
+
+test('an unknown recovery closes the outage without claiming verified health', () => {
+  const log = recorder();
+  const upstream = new UpstreamAlerts(log);
+  for (const service of ['glm', 'kimi']) upstream.modelChanged(removed(service));
+  upstream.flush();
+  const retry = { ...restored('glm'), healthStatus: 'unknown' as const };
+  upstream.modelChanged(retry);
+  upstream.flush();
+  upstream.modelChanged(restored('kimi'));
+  upstream.flush();
+  assert.deepEqual(log.journalTitles.slice(-2), ['glm is eligible for retry (health unknown)', 'kimi is healthy again']);
+  assert.deepEqual(log.sent.map(({ kind }) => kind), ['model_down', 'model_up']);
+  assert.equal(log.sent.at(-1)?.title, 'deepinfra: no models are marked failing');
 });
 
 test('an upstream out of credit is one critical alert naming the cause; its withdrawals add nothing; topping up closes it', async () => {

@@ -477,7 +477,85 @@ describe('ModelHealthChecker free media health checks', () => {
 
     await checker.runSweep();
     expect(failingServices(provider)).toEqual([]);
-    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ service: 'kling-2', status: 'recovered' }));
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ service: 'kling-2', status: 'recovered', healthStatus: 'healthy' }));
+  });
+
+  it('clears only account-caused failures when the account is funded but the model check stays inconclusive', async () => {
+    const unknown = { status: 'unknown' } as const;
+    const missing = { status: 'unavailable', reason: 'model is no longer offered' } as const;
+    const empty: UpstreamAccountStatus = { status: 'unavailable', outOfCredit: true, reason: 'no credit' };
+    const { provider, handleRequest } = makeCheckedProvider([both(unknown, missing), both(unknown), both(unknown)], [empty, empty, funded(10)]);
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 2 });
+    await checker.runSweep();
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual(['wan-2.5', 'kling-2']);
+    await checker.runSweep();
+    expect(statusOf(provider, 'wan-2.5')).toBe('unknown');
+    expect(failingServices(provider)).toEqual(['kling-2']);
+    expect(handleRequest).not.toHaveBeenCalled();
+  });
+
+  it.each(['model', 'account'] as const)('clears staggered failures when the %s recovers first', async (first) => {
+    const missing = both({ status: 'unavailable', reason: 'not listed' });
+    const unsure = { status: 'unknown' } as const;
+    const { provider, handleRequest } = makeCheckedProvider(
+      [missing, first === 'model' ? available : {}, first === 'model' ? {} : available],
+      [noCredits, first === 'model' ? unsure : funded(10), first === 'model' ? funded(10) : unsure],
+    );
+    const onChange = vi.fn();
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1, onChange });
+    await checker.runSweep();
+    await checker.runSweep();
+    expect(failingServices(provider)).toEqual(provider.services);
+    await checker.runSweep();
+    expect(checker.getServiceHealth(provider, 'wan-2.5')?.status).toBe('unknown');
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'recovered', healthStatus: 'unknown' }));
+    expect(handleRequest).not.toHaveBeenCalled();
+  });
+
+  it('keeps buyer health evidence when an account failure clears below threshold', async () => {
+    const { provider } = makeCheckedProvider([{}], [noCredits, funded(10), noCredits]);
+    const onChange = vi.fn();
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 3, onChange });
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    try {
+      checker.reportUpstreamResponse(provider, 200, '', true, 'wan-2.5');
+      const healthy = { status: 'healthy', checkedAt: 1000, source: 'traffic' };
+      now.mockReturnValue(2000);
+      await checker.runSweep();
+      expect(checker.getSnapshot()[0]?.consecutiveFailures).toBe(1);
+      await checker.runSweep();
+      expect(checker.getServiceHealth(provider, 'wan-2.5')).toEqual(healthy);
+      expect(checker.getSnapshot()[0]).toMatchObject({ ...healthy, consecutiveFailures: 0, failingSince: null, reason: null });
+      await checker.runSweep();
+      expect(checker.getSnapshot()[0]?.consecutiveFailures).toBe(1);
+      expect(onChange).not.toHaveBeenCalled();
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('partial free-check recovery cannot clear an initialization or live failure', async () => {
+    for (const cause of ['init', 'traffic']) {
+      const { provider } = makeCheckedProvider([{}], [noCredits, funded(10)]);
+      if (cause === 'init') provider.healthCheckAvailable = false;
+      const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });
+      if (cause === 'traffic') checker.reportUpstreamFailure(provider, 'wan-2.5');
+      await checker.runSweep();
+      await checker.runSweep();
+      expect(statusOf(provider, 'wan-2.5')).toBe('failing');
+    }
+  });
+
+  it('does not infer funding from an answering account while it is out of credit', async () => {
+    const { provider } = makeCheckedProvider([available], [funded(0), funded(), funded(0), funded(10)]);
+    const checker = new ModelHealthChecker({ targets: [{ provider }], failureThreshold: 1 });
+    for (let i = 0; i < 3; i++) {
+      await checker.runSweep();
+      expect(failingServices(provider)).toEqual(provider.services);
+    }
+    await checker.runSweep();
+    expect(statusOf(provider, 'wan-2.5')).toBe('healthy');
   });
 
   it('marks failing only the model the provider no longer offers', async () => {

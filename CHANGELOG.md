@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- `@antseed/node`, `@antseed/cli`: a funded media service can be retried even when its model check is inconclusive. Account and model failures can clear on separate sweeps without erasing previously confirmed healthy evidence below threshold. Seller messages distinguish a retry from verified health.
+
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
 ### Packages
