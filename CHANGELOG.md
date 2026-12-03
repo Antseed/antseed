@@ -6,9 +6,99 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+<<<<<<< HEAD
 ### Fixed
 
 - CLI: USDC amounts typed into `buyer withdraw`, `buyer deposit`, `buyer sweep` and `seller stake` are now parsed exactly, without floating point. An amount that is not a plain decimal number (`5,5`, `5abc`, `1e3`), has more than 6 decimals, or rounds to 0 base units is rejected instead of being read as a different amount. `buyer withdraw` now reports a bad amount instead of crashing.
+=======
+## 2026-12-03 — provider-openai-responses 0.1.62
+
+### Packages
+
+- `@antseed/provider-openai-responses@0.1.62`
+
+### Fixed
+
+- `provider-openai-responses` (the Codex test plugin): a system prompt sent in `instructions` is cached again on gpt-6.2 models. When a request names a session (`session_id`, `session-id` or `prompt_cache_key`), the plugin sends `instructions` as the opening developer message of `input`, the way Codex does, because the backend leaves `instructions` out of the prompt it caches on those models, so no turn after the first read them from the cache. The response still echoes the `instructions` the client sent, buffered or streamed. A request without a session, a stored or chained response (`store: true`, `previous_response_id`, `conversation`) and an `input` that is not a list keep `instructions` as sent; the plugin still names no session of its own.
+
+## 2026-12-03 — CLI 0.1.273, Node 0.2.200, Desktop 0.2.106
+
+### Packages
+
+- `@antseed/cli@0.1.273`
+- `@antseed/node@0.2.200`
+- `@antseed/ants@0.1.86`
+- `@antseed/api-adapter@0.1.72`
+- `@antseed/buyer-core@0.1.61`
+- `@antseed/payments@0.1.127`
+- `@antseed/provider-alibaba-video@0.1.21`
+- `@antseed/provider-anthropic@0.1.67`
+- `@antseed/provider-claude-code@0.1.67`
+- `@antseed/provider-claude-oauth@0.1.73`
+- `@antseed/provider-core@0.2.73`
+- `@antseed/provider-fal-image@0.1.17`
+- `@antseed/provider-fal-video@0.1.33`
+- `@antseed/provider-local-llm@0.1.67`
+- `@antseed/provider-openai@0.2.66`
+- `@antseed/provider-openai-responses@0.1.61`
+- `@antseed/provider-runware-image@0.1.3`
+- `@antseed/provider-runware-video@0.1.2`
+- `@antseed/provider-typesafe@0.1.19`
+- `@antseed/provider-venice-video@0.1.34`
+- `@antseed/web-sdk@0.1.55`
+
+### Desktop
+
+- `@antseed/desktop@0.2.106`
+
+### Fixed
+
+- Sellers (CLI, `@antseed/node`): the deposit-sweep relayer no longer refuses buyers' gasless deposits as unprofitable whenever Base is moderately busy. It now estimates a sweep's gas at the latest base fee plus 25% and the tip it would send, at the Chainlink ETH/USD price, instead of the 2x-base-fee ceiling at a fixed $10,000 per ETH. Without the feed or with a stale reading, it keeps the cautious $10,000.
+- Desktop: a chat reply may now be as long as its seller allows, up to 32,000 tokens, instead of always 8,192. A long agent run no longer stops when the model hits 8,192 tokens in the middle of a large tool call, such as writing a big file, which also left the file written truncated. In Auto the chat asks for the lowest output limit the model's sellers announce, counting a seller that announces none as 16,384; pinned to one seller, that seller's own, or 16,384 when it announces none. A reply asks for at most half the context window, compaction summaries ask for no more than the seller's limit, and the chat compacts early enough for a full reply to fit. A tool call from a reply that still reached the limit is no longer run: the model is told its reply was cut and to do the work in smaller steps, and the chat shows the call as failed instead of "Wrote 1 file". This covers a reply a Responses seller ends as `response.incomplete` too, and one a content filter stopped ends the run with that error.
+- `provider-openai-responses` (the Codex test plugin): the plugin no longer invents a session id or moves `instructions`. It sends the request as the client wrote it, as the Codex backend would get it directly: a client's `session_id` or `session-id` header, or its `prompt_cache_key` as `session_id`, names the upstream session, and a request with none of them goes without one. `instructions` stay where the client put them. It still turns a string `input` into a user message, which the backend refuses otherwise. A buyer names the session of every conversation it can identify, and a client that wants one-off requests to share a cache sends `prompt_cache_key`.
+- Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a Chat Completions or Messages request translated for a Responses seller now opens `input` with its system prompt as a developer message, the way Codex sends it, instead of putting it in `instructions`. Some Responses backends leave `instructions` out of the prompt they cache (the Codex backend does on gpt-6.2 models), so a translated conversation got no cache hits after its first turn. A request sent natively in Responses is unchanged.
+- Sellers (provider plugins): a request relayed to the upstream provider no longer carries Antseed's own `x-antseed-*` headers, among them the buyer's peer id. Only `x-antseed-provider` and `x-antseed-service` were removed before, so the upstream could link a buyer's requests to each other.
+
+## 2026-12-02 — provider-openai-responses 0.1.60
+
+### Packages
+
+- `@antseed/provider-openai-responses@0.1.60`
+
+### Fixed
+
+- `provider-openai-responses` (the Codex test plugin): repeated prompts now get prompt-cache hits when the client sends no cache key, and on models that never cache the `instructions` field. When the client sends no session id and no `prompt_cache_key`, the plugin derives a session id from the buyer and the start of the prompt. It sends `instructions` as the first developer message of `input`, as Codex does, and a string `input` as a user message, which the backend otherwise refuses.
+
+## 2026-12-02 — CLI 0.1.272, Node 0.2.199, Desktop 0.2.105
+
+### Packages
+
+- `@antseed/cli@0.1.272`
+- `@antseed/node@0.2.199`
+- `@antseed/gateway-console@0.1.40`
+- `@antseed/payments@0.1.126`
+- `@antseed/ants@0.1.85`
+
+### Desktop
+
+- `@antseed/desktop@0.2.105`
+
+### Added
+
+- Contracts: security audit reports now live in `packages/contracts/audits/`, starting with the Sherlock collaborative audit (2026-08-12) and the Zokyo audit of the Diem staking contract (2026-05-14).
+
+### Changed
+
+- `@antseed/node`: a seller builds its `GET /metadata` response once per metadata update instead of on every request, and answers each remote address up to 60 metadata requests a minute (`429` with `Retry-After` past that; local clients are not limited). A seller that every buyer reaches through one address (a TLS gateway or forwarder) should raise it: `seller.metadataRequestsPerIpPerMinute` in the CLI config, or `metadataRequestsPerIpPerMinute` in `NodeConfig`; 0 turns it off. Buyers treat a `429` as a skipped round, not a failed endpoint, so they don't back off from the seller.
+- Website: every **Join the local AI Telegram group** button on the `/colony/` page (the first screen, the "Find your place in a Colony" card and the Waitlist section) shows the Telegram mark, in Telegram's blue, on a first screen with two actions: **Join the waitlist** and **Join the local AI Telegram group** now fit on one row on a computer. Its **How it works** button, which wrapped onto a second row on its own, is gone; the How it works section is still on the page, after the "Where this goes" and "Find your place in a Colony" sections.
+- Website: while AntSeedStats is down, the site's links to it go to Antscan instead. Each page load checks AntSeedStats once, after the page has loaded; if it doesn't answer within 4 seconds, live prices, models and free staking offers open Antscan's marketplace, and the footer's **AntSeedStats** link becomes **Antscan**. The AntSeedStats card in the ecosystem directory stays as it is.
+
+### Fixed
+
+- Gateway: the Wallet & Funding page and purchase statements load at once on a gateway with a long spend history, and no longer stall the gateway while they load. Statements read a monthly rollup of spend, kept as it is recorded (spend recorded before the upgrade is rolled up in the background after the first start; until then statements read the ledger as before).
+- Gateway console: a statement no longer waits for the chain explorer to list a busy month's settlements. It shows the purchases at once and the settlements as soon as they are read; it is not issued, printed or downloaded while they are loading. A slow check of the workspace's deposits no longer holds a statement either: its money in is marked as loading, and it cannot be printed or downloaded until the check ends.
+- Gateway: statement settlements are read from the explorer's per-settlement records, one per channel and transaction. Its per-service records missed a settlement that carried no service usage and added its amount to the channel's next settlement, and were three times as many to page through. An explorer without per-settlement records is still read from its per-service ones.
+>>>>>>> origin/main
 
 ## 2026-12-02 — CLI 0.1.271, Desktop 0.2.104
 

@@ -732,6 +732,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       let paymentConfig: PaymentConfig | null = null
       let evmChainId: number | undefined
       let depositRelayAddress: string | undefined
+      let ethUsdPriceFeedAddress: string | undefined
       let sellerPoolsAddress: string | undefined
       if (preferredMethod === 'crypto') {
         const cc = resolveChainConfig({
@@ -751,6 +752,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         const fallbackRpcUrls = resolveBaseFallbackRpcUrls(cc)
         evmChainId = cc.evmChainId
         depositRelayAddress = cc.depositRelayAddress
+        ethUsdPriceFeedAddress = cc.ethUsdPriceFeedAddress
         sellerPoolsAddress = cc.sellerPoolsAddress || undefined
         const defaultLockAmountUSDCBaseUnits = toUSDCBaseUnits(
           config.payments.crypto?.defaultLockAmountUSDC ?? defaultDepositAmountUSDC,
@@ -952,6 +954,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       if (maxInboundConnectionsPerIp !== undefined) {
         console.log(chalk.dim(`  max inbound connections per IP: ${maxInboundConnectionsPerIp}`))
       }
+      const metadataRequestsPerIpPerMinute = effectiveSellerConfig.metadataRequestsPerIpPerMinute
+      if (metadataRequestsPerIpPerMinute !== undefined) {
+        console.log(chalk.dim(`  metadata requests per IP per minute: ${metadataRequestsPerIpPerMinute || 'no limit'}`))
+      }
       const announceProviderIds = effectiveSellerConfig.announceProviderIds === true
       if (announceProviderIds) {
         console.log(chalk.dim('  providers announced by ID'))
@@ -1028,6 +1034,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         ...(blockedBuyers.length > 0 ? { blockedBuyers } : {}),
         ...(maxInboundConnections !== undefined ? { maxInboundConnections } : {}),
         ...(maxInboundConnectionsPerIp !== undefined ? { maxInboundConnectionsPerIp } : {}),
+        ...(metadataRequestsPerIpPerMinute !== undefined ? { metadataRequestsPerIpPerMinute } : {}),
         ...(announceProviderIds ? { announceProviderIds } : {}),
         ...(inboundIdleTimeoutMs !== undefined ? { inboundIdleTimeoutMs } : {}),
         ...(sellerFreeTier ? { freeTier: sellerFreeTier } : {}),
@@ -1061,6 +1068,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
             chainId: resolveChainConfig({ chainId: paymentConfig.crypto.chainId }).evmChainId,
             ...(sellerPoolsAddress ? { sellerPoolsAddress } : {}),
             ...(depositRelayAddress ? { depositRelayAddress } : {}),
+            ...(ethUsdPriceFeedAddress ? { ethUsdPriceFeedAddress } : {}),
           } : {}),
         },
         ...(config.relayer ? { relayer: config.relayer } : {}),

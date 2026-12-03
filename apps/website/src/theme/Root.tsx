@@ -16,6 +16,7 @@ import {
   withGaAttribution,
 } from '@site/src/lib/analytics';
 import {useDocumentReveal} from '@site/src/lib/useDocumentReveal';
+import {startStatsCheck} from '@site/src/lib/statsFallback';
 import {DEVICE_CHECKED_ATTR, MOBILE_DEVICE_ATTR, observeDevice, TOUCH_ONLY_ATTR} from '@site/src/lib/mobileDevice';
 import {DESKTOP_DOWNLOAD_ATTR, DIRECT_DOWNLOAD_ATTR, shouldRouteToGetStarted} from '@site/src/lib/useMobileGetStarted';
 import {
@@ -245,11 +246,17 @@ function useMobileDeviceMark() {
   }), []);
 }
 
+/** Checks once per page load whether AntSeedStats is up; links built from a StatsLink fall back while it's down (src/lib/statsFallback.ts). */
+function useStatsFallback() {
+  useEffect(() => startStatsCheck(), []);
+}
+
 export default function Root({children}: {children: React.ReactNode}) {
   useScrollState();
   useMobileDeviceMark();
   useHashLanding();
   useClickTracking();
   useDocumentReveal();
+  useStatsFallback();
   return <>{children}</>;
 }
