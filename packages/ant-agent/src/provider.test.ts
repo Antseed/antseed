@@ -761,6 +761,35 @@ describe('AntAgentProvider — tool injection', () => {
 });
 
 describe('AntAgentProvider — streaming', () => {
+  it.each([false, undefined])('returns a single JSON answer through seller callbacks for stream=%s', async (stream) => {
+    const answer = makeAnthropicTextResponse('Final answer');
+    const inner = mockProvider({ responses: [
+      makeAnthropicToolUseResponse('antseed_load_knowledge', 'tool-1', { name: 'linkedin-posting' }),
+      answer,
+    ] });
+    const sse = new TextEncoder().encode('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+    inner.handleRequestStream = async (req, callbacks) => {
+      const response = { requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: sse };
+      callbacks.onResponseStart({ ...response, body: new Uint8Array() });
+      await callbacks.onResponseChunk({ requestId: req.requestId, data: sse, done: true });
+      return response;
+    };
+    const agent = new AntAgentProvider(inner, agentWithKnowledge());
+    const starts: SerializedHttpResponse[] = [];
+    const chunks: { data: Uint8Array; done: boolean }[] = [];
+    const response = await agent.handleRequestStream!(makeReq({ messages: [{ role: 'user', content: 'hi' }], stream }), {
+      onResponseStart: start => { starts.push(start); },
+      onResponseChunk: chunk => { chunks.push(chunk); },
+    });
+
+    expect(response.headers['content-type']).toBe('application/json');
+    expect(response.body).toEqual(answer);
+    expect(starts).toEqual([{ ...response, body: new Uint8Array() }]);
+    expect(chunks).toEqual([{ requestId: response.requestId, data: answer, done: true }]);
+    expect(inner.callCount()).toBe(2);
+    expect(inner.requestBodies().every(body => !body.stream)).toBe(true);
+  });
+
   it('buffered loop + streamed final response', async () => {
     const inner = mockProvider({
       responses: [
@@ -773,7 +802,7 @@ describe('AntAgentProvider — streaming', () => {
     let streamStarted = false;
     const chunks: Uint8Array[] = [];
 
-    const req = makeReq({ messages: [{ role: 'user', content: 'LinkedIn tips' }] });
+    const req = makeReq({ stream: true, messages: [{ role: 'user', content: 'LinkedIn tips' }] });
     const res = await agent.handleRequestStream!(req, {
       onResponseStart: () => { streamStarted = true; },
       onResponseChunk: (chunk) => { chunks.push(chunk.data); },
@@ -789,7 +818,7 @@ describe('AntAgentProvider — streaming', () => {
     const agent = new AntAgentProvider(inner, personaOnlyAgent());
 
     let streamStarted = false;
-    const req = makeReq({ messages: [{ role: 'user', content: 'hi' }] });
+    const req = makeReq({ stream: true, messages: [{ role: 'user', content: 'hi' }] });
     await agent.handleRequestStream!(req, {
       onResponseStart: () => { streamStarted = true; },
       onResponseChunk: () => {},

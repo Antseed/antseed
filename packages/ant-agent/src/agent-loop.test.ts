@@ -24,7 +24,7 @@ function makeReq(): SerializedHttpRequest {
     method: 'POST',
     path: '/v1/messages',
     headers: {},
-    body: encoder.encode(JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] })),
+    body: encoder.encode(JSON.stringify({ stream: true, messages: [{ role: 'user', content: 'hi' }] })),
   };
 }
 

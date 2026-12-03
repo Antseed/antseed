@@ -219,7 +219,15 @@ export async function runAgentLoop(
 ): Promise<SerializedHttpResponse> {
   const prepared = prepareBody(req, resolve);
   if (!prepared) return inner.handleRequest(req);
+  return runBufferedRounds(inner, req, prepared, options);
+}
 
+async function runBufferedRounds(
+  inner: Provider,
+  req: SerializedHttpRequest,
+  prepared: NonNullable<ReturnType<typeof prepareBody>>,
+  options?: AgentLoopOptions,
+): Promise<SerializedHttpResponse> {
   const { agent, reqTag } = prepared;
   let { body } = prepared;
   const format = detectRequestFormat(req.path);
@@ -288,6 +296,14 @@ export async function runAgentLoopStream(
 ): Promise<SerializedHttpResponse> {
   const prepared = prepareBody(req, resolve);
   if (!prepared) return inner.handleRequestStream!(req, callbacks);
+
+  // The seller supplies transport callbacks even when the client asked for JSON.
+  if (prepared.body.stream !== true) {
+    const response = await runBufferedRounds(inner, req, prepared, options);
+    callbacks.onResponseStart({ ...response, body: new Uint8Array(0) });
+    await callbacks.onResponseChunk({ requestId: req.requestId, data: response.body, done: true });
+    return response;
+  }
 
   const { agent, reqTag } = prepared;
   let { body } = prepared;
