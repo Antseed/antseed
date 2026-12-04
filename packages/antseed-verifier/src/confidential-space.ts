@@ -3,6 +3,7 @@ import type { JWTPayload, JWTVerifyGetKey } from 'jose'
 import type { ApprovedSellerImage } from './approved-seller-images.js'
 import { isTcbAcceptable } from './tcb-policy.js'
 import { RuleError, check, checkHiddenSecrets, checkSellerConfig, isLiteralEnvName, isObj, parseJson, type SellerUpstream } from './seller-config-rules.js'
+import { deriveSellerRoutes, type SellerRoutes } from './seller-routes.js'
 
 /**
  * Google Confidential Space runs one container on a TDX VM under a Google-built OS with no
@@ -61,6 +62,11 @@ export function confidentialSpaceNonce(reportData: Uint8Array): string {
 export interface CheckedConfidentialSpace {
   image: ApprovedSellerImage
   upstreams: SellerUpstream[]
+  /**
+   * Where each service of the seller config sends requests, read with the env overrides. Derived
+   * on the first call and kept.
+   */
+  routes: () => SellerRoutes
 }
 
 /** Check a verified token's claims for this round's nonce. Returns the image and upstreams, or why it fails. */
@@ -99,7 +105,8 @@ export function checkConfidentialSpaceClaims(
     check(state === undefined || parseStateLocation(state as string), `${CS_STATE_ENV} must be a gs://<bucket>/<prefix> URL`)
     const config = env[CS_SELLER_CONFIG_ENV]
     check(typeof config === 'string', `the seller config must be set in ${CS_SELLER_CONFIG_ENV}`)
-    const { upstreams, apiKeyEnvs } = checkSellerConfig(parseJson(config, 'seller config'))
+    const parsedConfig = parseJson(config, 'seller config')
+    const { upstreams, apiKeyEnvs } = checkSellerConfig(parsedConfig)
 
     const secrets = env[CS_SECRETS_ENV] === undefined ? { secrets: {} } : parseJson(env[CS_SECRETS_ENV] as string, CS_SECRETS_ENV)
     check(isObj(secrets) && isObj(secrets['secrets']), `${CS_SECRETS_ENV} must name its secrets`)
@@ -107,7 +114,9 @@ export function checkConfidentialSpaceClaims(
       check(typeof version === 'string' && SECRET_VERSION.test(version), `${CS_SECRETS_ENV} ${name} must be a Secret Manager version`)
     }
     checkHiddenSecrets(Object.keys(secrets['secrets']), apiKeyEnvs)
-    return { image, upstreams }
+    // Every override is a literal value the token shows; the checks above made each a string.
+    let routes: SellerRoutes | undefined
+    return { image, upstreams, routes: () => (routes ??= deriveSellerRoutes(parsedConfig, config, env as Record<string, string>)) }
   } catch (err) {
     if (err instanceof RuleError) return { error: err.message }
     throw err

@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- `@antseed/antseed-verifier`: the TEE verifier can check a list of allowed upstream routes per seller service that its caller passes in (`VerifyContext.upstreamPolicy`, typed in `@antseed/node`). For each named service it reports whether every route the seller node's attested config allows, fallbacks, upstream model names, path rewrites and the injected request body included, is one the list names, as a new `seller-node-upstream-policy` claim (always present when a list is passed) with one sub-claim per service. It is not a required capability by default, so it does not change the verdict's `ok`, and without a list the verifier's request and claims are unchanged. No seller image counts for the check yet, and routes that require the upstream to attest itself are not checked yet.
+
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
 ### Packages

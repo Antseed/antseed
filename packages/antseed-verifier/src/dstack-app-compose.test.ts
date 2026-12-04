@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest'
+import { createHash } from 'node:crypto'
 import { checkAppCompose } from './dstack-app-compose.js'
 import { TEST_IMAGE, appCompose, composeHash, referenceCompose, sellerConfig, withSellerConfig, withSellerConfigContent } from './dstack-build.fixture.js'
 
 type Obj = Record<string, any>
+
+const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex')
 
 function checkApp(app: string) {
   return checkAppCompose(app, composeHash(app), [TEST_IMAGE])
@@ -26,9 +29,54 @@ function withProviders(providers: Obj): Obj {
 
 describe('checkAppCompose', () => {
   it('accepts the reference compose and reports its image and upstream', () => {
-    expect(checkCompose(referenceCompose())).toEqual({
+    const configText = (Object.values(referenceCompose()['configs']) as Obj[])[0]!['content'] as string
+    const checked = checkCompose(referenceCompose())
+    expect(checked).toEqual({
       image: TEST_IMAGE,
       upstreams: [{ provider: 'inference', plugin: 'openai', origin: 'https://upstream.example' }],
+      routes: expect.any(Function),
+    })
+    if ('error' in checked) throw new Error(checked.error)
+    const routes = checked.routes()
+    expect(routes).toEqual({
+      byService: new Map([['<service-id>', [
+        { provider: 'inference', plugin: 'openai', upstream: 'primary', baseUrl: 'https://upstream.example', upstreamModel: '<upstream-model-id>', pathRewrite: {}, bodyInject: null },
+      ]]]),
+      ambiguous: new Set(),
+      configDigest: sha256(configText),
+      injectDigest: null,
+    })
+    // Derived once and kept.
+    expect(checked.routes()).toBe(routes)
+  })
+
+  it('reports each service\'s routes, fallbacks included', () => {
+    const inject = '{ "vendor_parameters": { "include_system_prompt": false } }'
+    const compose = withProviders({
+      p1: {
+        plugin: 'openai',
+        baseUrl: 'https://upstream.example/v1',
+        fallbackUpstreams: [{ baseUrl: 'https://backup.example/api', apiKeyEnv: 'OPENAI_API_KEY', services: { 'kimi-k3': { upstreamModel: 'kimi-k3:vendor_flag=false' } } }],
+        services: { 'kimi-k3': { upstreamModel: 'vendor/kimi-k3' }, 'glm-5.3': { upstreamModel: 'z-ai/glm-5.3' } },
+      },
+    })
+    compose['services']['seller']['environment']['OPENAI_BODY_INJECT_JSON'] = inject
+    const configText = (Object.values(compose['configs']) as Obj[])[0]!['content'] as string
+    const checked = checkCompose(compose)
+    if ('error' in checked) throw new Error(checked.error)
+    const bodyInject = '{"vendor_parameters":{"include_system_prompt":false}}'
+    const primary = { provider: 'p1', plugin: 'openai', upstream: 'primary', baseUrl: 'https://upstream.example/v1', pathRewrite: {}, bodyInject }
+    expect(checked.routes()).toEqual({
+      byService: new Map([
+        ['kimi-k3', [
+          { ...primary, upstreamModel: 'vendor/kimi-k3' },
+          { ...primary, upstream: 0, baseUrl: 'https://backup.example/api', upstreamModel: 'kimi-k3:vendor_flag=false' },
+        ]],
+        ['glm-5.3', [{ ...primary, upstreamModel: 'z-ai/glm-5.3' }]],
+      ]),
+      ambiguous: new Set(),
+      configDigest: sha256(configText),
+      injectDigest: sha256(inject),
     })
   })
 

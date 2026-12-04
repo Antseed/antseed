@@ -7,10 +7,12 @@ import { IMAGE_BUILD, IMAGES_BUILT_AFTER, composeImageDigest, imageBuildRecord, 
 /** The build record GitHub serves for TEE seller image 0.1.234 (attestation of the Publish TEE seller image workflow on main). */
 const DIGEST = 'sha256:74972a3ce21531fcfc4bdd48a3cac95d20afe39f234cb7c472fae2e004e605bc'
 const policy = { ...IMAGE_BUILD, builtAfter: IMAGES_BUILT_AFTER }
+/** When the record's signing certificate was issued: the image's build time. */
+const BUILT_AT = Date.parse('2026-11-07T15:07:50Z')
 
 describe('verifyImageBuild', () => {
   it('approves the image a build record from the workflow on main names, offline', async () => {
-    expect(await verifyImageBuild(record)).toEqual({ images: [{ version: 'built 2026-11-07 from 2a3bd77', digest: DIGEST }] })
+    expect(await verifyImageBuild(record)).toEqual({ images: [{ version: 'built 2026-11-07 from 2a3bd77', digest: DIGEST, builtAt: BUILT_AT }] })
   })
 
   it('verifies where crypto names no default digest for EC keys, as in Electron', async () => {
@@ -23,7 +25,7 @@ describe('verifyImageBuild', () => {
       return verify(algorithm, data, key, signature)
     }) as typeof crypto.verify
     try {
-      expect(await verifyImageBuild(record)).toEqual({ images: [{ version: 'built 2026-11-07 from 2a3bd77', digest: DIGEST }] })
+      expect(await verifyImageBuild(record)).toEqual({ images: [{ version: 'built 2026-11-07 from 2a3bd77', digest: DIGEST, builtAt: BUILT_AT }] })
     } finally {
       crypto.verify = verify
     }

@@ -20,6 +20,9 @@ export type {
   ClaimResult,
   SellerRequest,
   SellerResponse,
+  UpstreamPolicyRequest,
+  AllowedUpstreamRoute,
+  ProviderRequirement,
 } from './antseed-node-types.js'
 
 // Self-hosted TDX quote minting — for provider tooling that adopts antseed-rd-v1.
@@ -46,7 +49,21 @@ export {
   measuredImageCapability,
   gpuNvidiaCapability,
   providerClaimsCapability,
+  upstreamPolicyCapability,
 } from './caps/index.js'
+
+// Upstream policy: the caller's allowed routes per service, checked against the routes derived
+// from the seller node's measured config. The capability runs only when VerifyContext.upstreamPolicy is set.
+export {
+  UPSTREAM_POLICY_CAP_ID,
+  UPSTREAM_POLICY_IMAGES_BUILT_AFTER,
+  makeUpstreamPolicyCapability,
+  upstreamPolicyNotJudged,
+} from './caps/upstream-policy.js'
+export { readUpstreamPolicyRequest, evaluateService, UPSTREAM_POLICY_LIMITS } from './upstream-policy.js'
+export type { UpstreamPolicyRead, UpstreamPolicyReadError, ServiceVerdict, ServiceFailureCode } from './upstream-policy.js'
+export { normalizeBaseUrl, deriveSellerRoutes, canonicalJson, serviceKey } from './seller-routes.js'
+export type { SellerRoute, SellerRoutes, RouteProblem } from './seller-routes.js'
 
 // Provider-claims: the SDK-frozen claims menu (the per-version claim definitions buyers
 // verify against) and the canonical provider report_data scheme (domain tag + the [0:32]
