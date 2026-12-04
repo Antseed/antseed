@@ -106,6 +106,22 @@ test('only changes to workspace install settings require review', () => {
   }
 });
 
+test('renaming away the active workspace config requires install settings review', () => {
+  const files = parseDiff([
+    'diff --git a/pnpm-workspace.yaml b/archived-workspace.yaml',
+    'similarity index 100%',
+    'rename from pnpm-workspace.yaml',
+    'rename to archived-workspace.yaml',
+  ].join('\n'));
+  const readConfig = (ref, path) => (
+    ref === 'base' && path === 'pnpm-workspace.yaml' ? { allowBuilds: { esbuild: true } } : null
+  );
+  const check = (external) => review({ files, readConfig, base: 'base', head: 'head', external });
+  const finding = { path: 'pnpm-workspace.yaml', message: 'changes workspace install settings' };
+  assert.deepEqual(check(true).failures, [finding]);
+  assert.deepEqual(check(false), { failures: [], warnings: [finding] });
+});
+
 test('pnpmfile changes fail for outside authors and warn for the team', () => {
   for (const [path, status] of [
     ['.pnpmfile.cjs', 'added'],

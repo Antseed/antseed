@@ -76,6 +76,8 @@ export function parseDiff(diff) {
       file.symlink = raw.endsWith(' 120000');
     } else if (raw.startsWith('deleted file mode')) {
       file.status = 'deleted';
+    } else if (raw.startsWith('rename from ')) {
+      file.previousPath = gitPath(raw.slice(12), false);
     } else if (raw.startsWith('rename to ')) {
       file.path = gitPath(raw.slice(10), false);
     } else if (raw.startsWith('--- ') && raw !== '--- /dev/null' && file.status === 'deleted') {
@@ -176,13 +178,14 @@ export function review({ files, readConfig, base, head, external }) {
   const installFindings = external ? failures : warnings;   // fail for outside authors, warn for the team
   for (const file of files) {
     if (PNPMFILE.test(file.path)) installFindings.push({ path: file.path, message: 'changes a pnpm install hook' });
-    if (file.path === WORKSPACE) {
-      const before = file.status === 'added' ? {} : readConfig(base, file.path);
-      const after = file.status === 'deleted' ? {} : file.symlink ? null : readConfig(head, file.path);
+    if (file.path === WORKSPACE || file.previousPath === WORKSPACE) {
+      const before = file.status === 'added' ? {} : readConfig(base, WORKSPACE);
+      const removed = file.status === 'deleted' || file.path !== WORKSPACE;
+      const after = removed ? {} : file.symlink ? null : readConfig(head, WORKSPACE);
       if (!before || !after) {
-        installFindings.push({ path: file.path, message: "workspace install settings can't be checked" });
+        installFindings.push({ path: WORKSPACE, message: "workspace install settings can't be checked" });
       } else if (WORKSPACE_INSTALL_SETTINGS.some(key => !isDeepStrictEqual(before[key], after[key]))) {
-        installFindings.push({ path: file.path, message: 'changes workspace install settings' });
+        installFindings.push({ path: WORKSPACE, message: 'changes workspace install settings' });
       }
     }
     if (file.status === 'deleted') {
