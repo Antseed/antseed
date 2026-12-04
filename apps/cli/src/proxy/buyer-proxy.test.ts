@@ -7172,7 +7172,7 @@ test('a seller far slower than usual is given up on so the next seller can answe
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 100, outputTokens: 0, streamed: false })
+  for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 100, outputTokens: 0, streamed: false }, 'openai-chat-completions')
   const attempts: string[] = []
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: { signal: AbortSignal }) => {
     attempts.push(peer.peerId)
@@ -7201,6 +7201,69 @@ test('a seller far slower than usual is given up on so the next seller can answe
   }
 })
 
+test('a seller\'s fast chat answers do not shorten the wait for an image of the same model', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  for (const peer of [cheap, pricier]) {
+    peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-chat-completions', 'openai-images'] } } }
+  }
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: Array<{ peerId: string; attemptTimeoutMs: number | null }> = []
+  const dispatch = (proxy as any)._dispatchToPeer.bind(proxy)
+  ;(proxy as any)._dispatchToPeer = (...args: any[]) => {
+    attempts.push({ peerId: args[2].peerId, attemptTimeoutMs: args[10]?.attemptTimeoutMs ?? null })
+    return dispatch(...args)
+  }
+  // Chat answers stream at once; an image arrives whole, 40 s after it was asked for.
+  let skewMs = 0
+  const realDateNow = Date.now
+  Date.now = () => realDateNow() + skewMs
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: SerializedHttpRequest,
+    callbacks: {
+      onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void
+      onResponseChunk: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void
+    },
+  ) => {
+    const headers = { 'content-type': 'text/event-stream' }
+    callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    const text = Buffer.from('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+    callbacks.onResponseChunk({ requestId: request.requestId, data: text, done: false })
+    callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true })
+    return { requestId: request.requestId, statusCode: 200, headers, body: text }
+  }
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => {
+    skewMs += 40_000
+    return jsonResponse(request.requestId, 200, { created: 1, data: [{ b64_json: 'aW1hZ2U=' }] })
+  }
+  const chat = async (): Promise<number | null> => {
+    attempts.length = 0
+    const res = await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }], stream: true } }))
+    assert.equal(res.statusCode, 200)
+    assert.equal(attempts[0]?.peerId, cheap.peerId)
+    return attempts[0]!.attemptTimeoutMs
+  }
+  const image = async (): Promise<number | null> => {
+    attempts.length = 0
+    const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/images/generations', body: { model: 'gpt-5', prompt: 'a lighthouse' } }))
+    assert.equal(res.statusCode, 200)
+    assert.equal(attempts[0]?.peerId, cheap.peerId)
+    return attempts[0]!.attemptTimeoutMs
+  }
+
+  try {
+    for (let i = 0; i < 3; i += 1) await chat()
+    assert.equal(await chat(), 30_000, 'fast chat answers give chat the shortest wait')
+    assert.equal(await image(), null, 'no image history yet: no adaptive timer, whatever chat took')
+    await image()
+    assert.equal(await image(), 120_000, 'the image wait comes from image timings only')
+    assert.equal(await chat(), 30_000, 'slow images do not stretch the chat wait')
+  } finally {
+    Date.now = realDateNow
+  }
+})
+
 test('seller health survives a restart', async () => {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-health-'))
   try {
@@ -7212,6 +7275,37 @@ test('seller health survives a restart', async () => {
     await (second as any)._hydratePeersFromStateFile()
     assert.equal((second as any)._peerLatency('a'.repeat(40), 'gpt-5'), null)
     assert.equal((second as any)._sellerHealth.stats('a'.repeat(40), (second as any)._healthServiceKey('gpt-5'), clock.now()).failures, 1)
+  } finally {
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('attempt timings survive a restart, and state written before them still loads', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-timings-'))
+  try {
+    const clock = makeTestClock()
+    const seller = 'a'.repeat(40)
+    const chatRequest: SerializedHttpRequest = {
+      requestId: 'r', method: 'POST', path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ model: 'gpt-5', messages: [], stream: true })),
+    }
+    const first = new BuyerProxy({ port: 0, dataDir, node: { router: null } as any, now: clock.now })
+    for (let i = 0; i < 2; i += 1) (first as any)._recordSellerSuccess(seller, 'gpt-5', { firstTokenMs: 1_000, outputTokens: 0, streamed: true }, 'openai-chat-completions')
+    await (first as any).stop()
+    const second = new BuyerProxy({ port: 0, dataDir, node: { router: null } as any, now: clock.now })
+    await (second as any)._hydratePeersFromStateFile()
+    assert.equal((second as any)._attemptTimeoutMs({ peerId: seller, serviceId: 'gpt-5' }, chatRequest, 'openai-chat-completions'), 30_000)
+    assert.equal((second as any)._attemptTimeoutMs({ peerId: seller, serviceId: 'gpt-5' }, chatRequest, 'openai-images'), null)
+
+    const stateFile = (second as any)._stateFile as string
+    const state = JSON.parse(await readFile(stateFile, 'utf-8')) as Record<string, unknown>
+    delete state.attemptTimings
+    await writeFile(stateFile, JSON.stringify(state))
+    const older = new BuyerProxy({ port: 0, dataDir, node: { router: null } as any, now: clock.now })
+    await (older as any)._hydratePeersFromStateFile()
+    assert.equal((older as any)._sellerHealth.stats(seller, (older as any)._healthServiceKey('gpt-5'), clock.now()).successes, 2)
+    assert.equal((older as any)._attemptTimeoutMs({ peerId: seller, serviceId: 'gpt-5' }, chatRequest, 'openai-chat-completions'), null)
   } finally {
     await rm(dataDir, { recursive: true, force: true })
   }
