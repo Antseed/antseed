@@ -1462,95 +1462,19 @@ test('one seller offering two AIRs with the same canonical key lists both, and e
   }
 })
 
-test('a saved legacy AIR alias still resolves when it names one service, and the policy applies to that service (#1911)', async (t) => {
-  const air = makePeer('h', { input: 1, output: 1, trust: 70, serviceId: 'runware:10@11' })
-  const single = await startHarness(t, [air])
-  const detail = await fetch(`${single.url}/v1/models/runware-10-11`)
-  assert.equal(detail.status, 200)
-  assert.equal(((await detail.json()) as { id: string }).id, 'runware:10@11')
-  assert.equal((await chat(single, {}, 'runware-10-11')).status, 200)
-  assert.equal(single.dispatched.at(-1)?.peerId, air.peerId)
-  assert.equal((await chat(single, withPolicy({ allowedModels: ['runware:10@11'] }), 'runware-10-11')).status, 200)
 
-  const generic = await startHarness(t, [makePeer('i', { input: 1, output: 1, trust: 70, serviceId: 'example:model@v1' })])
-  assert.equal((await fetch(`${generic.url}/v1/models/examplemodelv1`)).status, 200)
-  assert.equal((await chat(generic, {}, 'examplemodelv1')).status, 200)
-
-  const other = await startHarness(t, [makePeer('j', { input: 1, output: 1, trust: 70, serviceId: 'runware:101@1' })])
-  const refused = await chat(other, withPolicy({ allowedModels: ['runware:10@11'] }), 'runware-10-11')
-  assert.equal(refused.status, 403, 'the alias resolves to runware:101@1, which the policy does not allow')
-  assert.equal(((await refused.json()) as any).error.code, 'model_not_allowed')
-  assert.equal(other.dispatched.length, 0)
-
-  const both = await startHarness(t, [air, makePeer('k', { input: 1, output: 1, trust: 70, serviceId: 'runware:101@1' })])
-  assert.equal((await fetch(`${both.url}/v1/models/runware-10-11`)).status, 404, 'ambiguous')
-  assert.notEqual((await chat(both, {}, 'runware-10-11')).status, 200)
-  assert.equal(both.dispatched.length, 0)
-})
-
-test('the buyer authorizes the service it dispatches, not a possible alias of an allowed AIR (#1911)', async (t) => {
-  // A seller offers an ordinary service literally named like the AIR's legacy alias.
-  const literal = makePeer('1', { input: 1, output: 1, trust: 70, serviceId: 'runware-10-11' })
-  const air = makePeer('2', { input: 9, output: 9, trust: 70, serviceId: 'runware:10@11' })
-  const h = await startHarness(t, [literal, air])
-  const refused = await chat(h, withPolicy({ allowedModels: ['runware:10@11'] }), 'runware-10-11')
-  assert.equal(refused.status, 403)
-  assert.equal(((await refused.json()) as any).error.code, 'model_not_allowed')
-  assert.equal(h.dispatched.length, 0, 'the literal runware-10-11 service gets no request')
-  // Pinned to the literal seller: the same answer, from the dispatched-service check.
-  const pinned = await chat(h, withPolicy({ allowedModels: ['runware:10@11'] }), `${literal.peerId}@runware-10-11`)
-  assert.equal(pinned.status, 403)
-  assert.equal(((await pinned.json()) as any).error.code, 'model_not_allowed')
-  assert.equal(h.dispatched.length, 0)
-  // The AIR itself is still allowed.
-  assert.equal((await chat(h, withPolicy({ allowedModels: ['runware:10@11'] }), 'runware:10@11')).status, 200)
-  assert.equal(h.dispatched.at(-1)?.peerId, air.peerId)
-})
-
-test('a strict route saved under a legacy alias keeps its seller chain after the alias resolves (#1911)', async (t) => {
-  const listed = makePeer('5', { input: 9, output: 9, trust: 70, serviceId: 'runware:10@11' })
-  const cheaper = makePeer('6', { input: 1, output: 1, trust: 70, serviceId: 'runware:10@11' })
-  const h = await startHarness(t, [listed, cheaper])
-  const policy = withPolicy({ modelRoutes: { 'runware-10-11': { peerIds: [listed.peerId], strict: true } } })
-  for (const model of ['runware-10-11', 'runware:10@11']) {
-    assert.equal((await chat(h, policy, model)).status, 200)
-    assert.equal(h.dispatched.at(-1)?.peerId, listed.peerId, `${model}: only the route's seller, though another is cheaper`)
-    assert.equal(h.dispatched.at(-1)?.model, 'runware:10@11')
-  }
-  const pinnedOutside = await chat(h, policy, `${cheaper.peerId}@runware-10-11`)
-  assert.equal(pinnedOutside.status, 403)
-  assert.equal(((await pinnedOutside.json()) as any).error.code, 'peer_not_allowed')
-})
-
-test('a saved legacy allow-list entry keeps working and fails closed when it is ambiguous (#1911)', async (t) => {
-  const air = makePeer('7', { input: 1, output: 1, trust: 70, serviceId: 'runware:10@11' })
-  const policy = withPolicy({ allowedModels: ['runware-10-11'] })
-  const single = await startHarness(t, [air])
-  for (const model of ['runware:10@11', 'runware-10-11']) {
-    assert.equal((await chat(single, policy, model)).status, 200, model)
-    assert.equal(single.dispatched.at(-1)?.model, 'runware:10@11')
-  }
-  const both = await startHarness(t, [air, makePeer('9', { input: 1, output: 1, trust: 70, serviceId: 'runware:101@1' })])
-  for (const model of ['runware:10@11', 'runware:101@1', 'runware-10-11']) {
-    assert.notEqual((await chat(both, policy, model)).status, 200, `${model}: the entry names two services`)
-  }
-  assert.equal(both.dispatched.length, 0)
-})
-
-test('a legacy alias resolves as the final target, after the default route, and on a cold cache (#1911)', async (t) => {
+test('a legacy spelling of an AIR no longer resolves: the full service id is required (#1911)', async (t) => {
   const air = makePeer('8', { input: 1, output: 1, trust: 70, serviceId: 'runware:10@11' })
   const h = await startHarness(t, [air])
-  // The default route names the alias; the request asks for the `antseed` alias.
-  ;(h.proxy as any)._defaultRoutedModel = 'runware-10-11'
-  assert.equal((await chat(h, {}, 'antseed')).status, 200)
-  assert.equal(h.dispatched.at(-1)?.model, 'runware:10@11')
-  ;(h.proxy as any)._defaultRoutedModel = `${air.peerId}@runware-10-11`
-  assert.equal((await chat(h, {}, 'antseed')).status, 200)
-  assert.equal(h.dispatched.at(-1)?.model, 'runware:10@11')
-  ;(h.proxy as any)._defaultRoutedModel = null
-  // Cold cache: the sellers come from the discovery path, not the sweep's cache.
-  ;(h.proxy as any)._cachedPeers = []
-  assert.equal((await chat(h, {}, 'runware-10-11')).status, 200)
+  assert.equal((await fetch(`${h.url}/v1/models/runware-10-11`)).status, 404)
+  assert.notEqual((await chat(h, {}, 'runware-10-11')).status, 200)
+  assert.equal(h.dispatched.length, 0, 'nothing is sent for the legacy spelling')
+  // A saved legacy allow-list entry no longer admits the AIR, and the AIR's own entry does.
+  const refused = await chat(h, withPolicy({ allowedModels: ['runware-10-11'] }), 'runware:10@11')
+  assert.equal(refused.status, 403)
+  assert.equal(((await refused.json()) as any).error.code, 'model_not_allowed')
+  assert.equal(h.dispatched.length, 0)
+  assert.equal((await chat(h, withPolicy({ allowedModels: ['runware:10@11'] }), 'runware:10@11')).status, 200)
   assert.equal(h.dispatched.at(-1)?.peerId, air.peerId)
   assert.equal(h.dispatched.at(-1)?.model, 'runware:10@11')
 })
