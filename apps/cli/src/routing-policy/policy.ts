@@ -13,7 +13,8 @@
  * configuration either.
  */
 
-import { canonicalModelKey } from '@antseed/node/model-identity'
+import { serviceModelKey } from '@antseed/node/model-identity'
+import { parsePeerPinnedService, peerIdKey } from './peer-pin.js'
 
 export const ROUTING_POLICY_HEADER = 'x-antseed-routing-policy'
 /** Shared secret proving the routing policy came from the local gateway. */
@@ -96,22 +97,34 @@ export interface ModelRoute {
   strict?: boolean
 }
 
-/** The service part of a model id: `peer@model` → `model`. */
+/**
+ * The service part of a model id: `peer@model` → `model`. It splits with the
+ * buyer proxy's pin parser (`parsePeerPinnedService` in `./peer-pin.ts`), so
+ * only a valid peer id before `@` makes a pin, ignoring case, surrounding
+ * spaces and an optional `0x`. A service id that itself contains `@`, such as
+ * a Runware AIR (`runware:100@1`), stays whole.
+ */
 export function modelServiceId(model: string): string {
   const trimmed = model.trim()
-  const at = trimmed.indexOf('@')
-  return at > 0 ? trimmed.slice(at + 1) : trimmed
+  return parsePeerPinnedService(trimmed)?.service ?? trimmed
 }
 
 /**
- * The key every policy model comparison uses (gateway `allowedModels`, the
- * buyer's allow check, per-model routes), the same canonical key the buyer
- * routes by: a pinned `peer@model` counts as its service, case and cosmetic
- * variants (`GPT-5.6`, `gpt-56`, vendor paths, release dates) collapse.
+ * The match key of a bare service id (no seller pin), shared by policy
+ * comparison and the buyer's advertised-offer selection (`proxy/routing.ts`),
+ * so a request that passes the policy is dispatched as that same service.
+ * An id with `@` after its first character (a Runware AIR such as
+ * `runware:10@11`) is matched whole, so it is named only by its full id.
+ */
+export { serviceModelKey }
+
+/**
+ * Returns the model key used by allow lists and per-model routes (gateway
+ * `allowedModels`, the buyer's allow check, `modelRoutes`): the
+ * `serviceModelKey` of the model after removing a valid peer pin.
  */
 export function policyModelKey(model: string): string {
-  const service = modelServiceId(model)
-  return canonicalModelKey(service) || service.toLowerCase()
+  return serviceModelKey(modelServiceId(model))
 }
 
 /** Whether two model ids name the same model for routing-policy purposes. */
@@ -133,13 +146,11 @@ export function findModelRoute(policy: RoutingPolicy | null | undefined, model: 
   return null
 }
 
-export function normalizePeerId(peerId: string): string {
-  return peerId.trim().toLowerCase().replace(/^0x/, '')
-}
+export { peerIdKey as normalizePeerId }
 
 function normalizeList(values: string[] | undefined): string[] | undefined {
   if (values === undefined) return undefined
-  return [...new Set(values.map(normalizePeerId).filter((value) => value.length > 0))]
+  return [...new Set(values.map(peerIdKey).filter((value) => value.length > 0))]
 }
 
 function intersect(a: string[] | undefined, b: string[] | undefined): string[] | undefined {
@@ -420,11 +431,11 @@ export function narrowedFields(sent: RoutingPolicy, effective: RoutingPolicy): s
 
 /** Whether the policy lets this seller serve at all (allow and block lists only). */
 export function policyAllowsPeer(policy: RoutingPolicy, peerId: string): boolean {
-  const id = normalizePeerId(peerId)
-  if (policy.blockedPeerIds?.some((blocked) => normalizePeerId(blocked) === id)) return false
-  if (policy.allowedPeerIds && !policy.allowedPeerIds.some((allowed) => normalizePeerId(allowed) === id)) return false
+  const id = peerIdKey(peerId)
+  if (policy.blockedPeerIds?.some((blocked) => peerIdKey(blocked) === id)) return false
+  if (policy.allowedPeerIds && !policy.allowedPeerIds.some((allowed) => peerIdKey(allowed) === id)) return false
   // Unexpanded list references cannot be checked here; only listed ids count.
-  if (policy.allowedPeerGroups?.some((group) => !group.peerIds?.some((allowed) => normalizePeerId(allowed) === id))) return false
+  if (policy.allowedPeerGroups?.some((group) => !group.peerIds?.some((allowed) => peerIdKey(allowed) === id))) return false
   return true
 }
 

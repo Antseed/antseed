@@ -19,6 +19,17 @@ describe('parseRetailPrices', () => {
     expect(retailTokenCostUsd(1_000_000, 1_000_000, 0, price!)).toBe(0);
   });
 
+  it('keys an AIR-style id with @ inside it whole, so two AIRs with one canonical key keep separate prices', () => {
+    const prices = parseRetailPrices({ data: [
+      { id: 'example:model1@23', pricing: { prompt: '0.000004', completion: '0.000008' } },
+    ] });
+    expect(prices?.get('example:model1@23')).toEqual({ input: 4, output: 8, cachedInput: null });
+    expect(prices?.get(canonicalModelKey('example:model12@3'))).toBeUndefined();
+    expect(totalRetailUsage([
+      { serviceName: 'example:model12@3', amountUsdc: 1_000_000, inputTokens: 1_000_000, cachedInputTokens: 0, outputTokens: 0, requestCount: 1 },
+    ], prices!)?.matchedServices ?? 0).toBe(0);
+  });
+
   it('is null for a malformed or unpriced list', () => {
     expect(parseRetailPrices({ data: 'x' })).toBeNull();
     expect(parseRetailPrices({ data: [{ id: 'a', pricing: null }] })).toBeNull();

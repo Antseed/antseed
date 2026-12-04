@@ -375,6 +375,12 @@ export function selectLowestPricedNetworkServiceOffer(offers: NetworkServiceOffe
   return [...offers].sort(compareNetworkServiceOfferPrice)[0] ?? null;
 }
 
+/** The winner among offers for one model: offers not limited to coding first, then the cheapest. */
+export function selectPreferredNetworkServiceOffer(candidates: NetworkServiceOffer[]): NetworkServiceOffer | null {
+  const unrestricted = candidates.filter((offer) => !CODING_ONLY_SUFFIX_RE.test(offer.serviceId));
+  return selectLowestPricedNetworkServiceOffer(unrestricted.length > 0 ? unrestricted : candidates);
+}
+
 /** One cheapest advertised route per peer and canonical model, across providers and aliases. */
 export function selectLowestPricedCanonicalOffers(offers: NetworkServiceOffer[]): NetworkServiceOffer[] {
   const grouped = new Map<string, NetworkServiceOffer[]>();
@@ -387,9 +393,6 @@ export function selectLowestPricedCanonicalOffers(offers: NetworkServiceOffer[])
     grouped.set(key, candidates);
   }
   return [...grouped.values()]
-    .map((candidates) => {
-      const unrestricted = candidates.filter((offer) => !CODING_ONLY_SUFFIX_RE.test(offer.serviceId));
-      return selectLowestPricedNetworkServiceOffer(unrestricted.length > 0 ? unrestricted : candidates);
-    })
+    .map(selectPreferredNetworkServiceOffer)
     .filter((offer): offer is NetworkServiceOffer => offer !== null);
 }

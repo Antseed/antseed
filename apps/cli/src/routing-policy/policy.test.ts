@@ -7,6 +7,7 @@ import {
   findModelRoute,
   isRoutingPolicy,
   meaningfulPolicy,
+  modelServiceId,
   narrowPolicy,
   narrowedFields,
   normalizePolicy,
@@ -76,9 +77,16 @@ test('one model matcher: case, cosmetic variants and peer@model pins', () => {
   assert.equal(sameRoutingModel('GPT-5.6-sol', 'gpt-56-sol'), true)
   assert.equal(sameRoutingModel(`${PEER_A}@gpt-5.6-sol`, 'GPT-5.6-SOL'), true)
   assert.equal(sameRoutingModel('gpt-5.6-sol', 'gpt-5.6-sol-pro'), false)
+  assert.equal(modelServiceId(`${PEER_A}@deepseek-v4-flash`), 'deepseek-v4-flash')
+  assert.equal(modelServiceId('abc123@deepseek-v4-flash'), 'abc123@deepseek-v4-flash', 'only a peer id is a pin prefix')
+  assert.equal(modelServiceId('@preset/x'), '@preset/x')
   const policy = { allowedModels: ['DeepSeek-V4-Flash'] }
   assert.equal(policyAllowsModel(policy, 'deepseek-v4-flash'), true)
+  assert.equal(policyAllowsModel(policy, 'DEEPSEEK-V4-FLASH'), true)
   assert.equal(policyAllowsModel(policy, `${PEER_A}@deepseek-v4-flash`), true)
+  assert.equal(policyAllowsModel(policy, `0X${PEER_A.toUpperCase()}@deepseek-v4-flash`), true, 'a pin the buyer accepts: upper-case 0X and hex')
+  assert.equal(policyAllowsModel(policy, `${PEER_A} @deepseek-v4-flash`), true, 'a pin the buyer accepts: space before @')
+  assert.equal(policyAllowsModel(policy, `${PEER_A}@other-model`), false)
   assert.equal(policyAllowsModel(policy, 'other'), false)
   assert.equal(policyAllowsModel(policy, null), false)
   assert.equal(policyAllowsModel({}, null), true)
@@ -182,4 +190,29 @@ test('narrowedFields names what the levels above did not grant', () => {
   assert.deepEqual(narrowedFields({ blockedPeerIds: [PEER_B], sort: 'price' }, effective), [])
   const route = { modelRoutes: { m1: { peerIds: [PEER_A, PEER_B] } } }
   assert.deepEqual(narrowedFields(route, narrowPolicy({ modelRoutes: { m1: { peerIds: [PEER_A], strict: true } } }, route)), ['modelRoutes'])
+})
+
+test('service ids containing @ are matched whole unless the prefix is a peer id (#1911)', () => {
+  // Runware AIRs carry a version after `@`; two different AIRs can share it.
+  const policy = { allowedModels: ['runware:100@1'] }
+  assert.equal(policyAllowsModel(policy, 'civitai:4201@1'), false, 'an allow list entry must not admit another AIR of the same version')
+  assert.equal(policyAllowsModel(policy, `${PEER_A}@civitai:4201@1`), false)
+  assert.equal(policyAllowsModel(policy, 'runware:100@1'), true)
+  assert.equal(policyAllowsModel(policy, `${PEER_A}@runware:100@1`), true, 'a pinned AIR is judged by the whole AIR')
+  assert.equal(sameRoutingModel('runware:100@1', 'civitai:4201@1'), false)
+  assert.equal(sameRoutingModel('runware:10@11', 'runware:101@1'), false, 'the @ between family and version is a field boundary')
+  assert.equal(sameRoutingModel('runware:100@12', 'runware:1001@2'), false)
+  assert.equal(sameRoutingModel('RUNWARE:100@1', 'runware:100@1'), true)
+  assert.equal(policyAllowsModel({ allowedModels: ['runware:10@11'] }, 'runware:101@1'), false)
+  assert.equal(findModelRoute({ modelRoutes: { 'runware:100@1': { peerIds: [PEER_A] } } }, 'civitai:4201@1'), null)
+})
+
+
+test('an AIR is named only by its full id, so a punctuation-normalized spelling neither matches nor widens it (#1911)', () => {
+  assert.equal(policyAllowsModel({ allowedModels: ['runware-10-11'] }, 'runware:10@11'), false, 'a saved legacy spelling no longer allows the AIR')
+  assert.equal(policyAllowsModel({ allowedModels: ['runware:10@11'] }, 'runware-10-11'), false, 'nor does the AIR allow the legacy spelling')
+  assert.equal(policyAllowsModel({ allowedModels: ['runware:10@11'] }, `${PEER_A}@runware-10-11`), false)
+  assert.equal(findModelRoute({ modelRoutes: { 'runware-10-11': { peerIds: [PEER_A], strict: true } } }, 'runware:10@11'), null)
+  // Ids without `@` inside them keep matching by canonical key, as before.
+  assert.equal(policyAllowsModel({ allowedModels: ['gpt-5.6'] }, 'GPT-56'), true)
 })

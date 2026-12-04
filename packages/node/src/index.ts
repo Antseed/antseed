@@ -91,6 +91,7 @@ export { canonicalModelKey, preferredModelDisplayName, sameCanonicalModel } from
 export {
   compareNetworkServiceOfferPrice,
   selectLowestPricedCanonicalOffers,
+  selectPreferredNetworkServiceOffer,
   selectLowestPricedNetworkServiceOffer,
   speechOfferUsdPerCharacter,
 } from './discovery/service-catalog.js';

@@ -4,7 +4,7 @@ import * as http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { GATEWAY_CONTROL_HEADER, GATEWAY_CONTROL_SECRET_ENV, ROUTING_POLICY_HEADER, decodePolicyHeader, modelServiceId, policyAllowsModel } from '../routing-policy/policy.js'
+import { GATEWAY_CONTROL_HEADER, GATEWAY_CONTROL_SECRET_ENV, ROUTING_POLICY_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
 import { buyerFetch, loadOrCreateControlSecret, recordGatewayBuyerPort, runningGatewayBuyerPort } from './buyer-control.js'
 import { OtlpExporter, tracesUrl } from './observability.js'
 import { GATEWAY_ROUTING_SETTING, checkPolicyInput, isEmptyPolicy, policyInputProblem, resolvePolicy } from './policy-resolver.js'
@@ -50,18 +50,6 @@ test('policies narrow from the gateway default through workspace, member, key an
   } finally {
     cleanup()
   }
-})
-
-test('allowed models compare the service part of peer@model', () => {
-  const policy = { allowedModels: ['deepseek-v4-flash'] }
-  assert.equal(modelServiceId('abc123@deepseek-v4-flash'), 'deepseek-v4-flash')
-  assert.equal(modelServiceId('@preset/x'), '@preset/x')
-  assert.equal(policyAllowsModel(policy, 'deepseek-v4-flash'), true)
-  assert.equal(policyAllowsModel(policy, 'DEEPSEEK-V4-FLASH'), true)
-  assert.equal(policyAllowsModel(policy, 'abc123@deepseek-v4-flash'), true)
-  assert.equal(policyAllowsModel(policy, 'abc123@other-model'), false)
-  assert.equal(policyAllowsModel(policy, null), false, 'no model under an allow list fails closed')
-  assert.equal(policyAllowsModel({}, null), true)
 })
 
 const PRESET: PresetRecord = {

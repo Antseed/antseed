@@ -6,6 +6,14 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- CLI: a Runware AIR or other service id with `@` inside it is named only by its full id. The punctuation-normalized spelling the model list published before (such as `runware-10-11` for `runware:10@11`) no longer resolves in requests or `/v1/models/<id>`, and an allow-list entry or per-model route saved under it no longer applies to the AIR. Use the full service id, such as `runware:10@11` (#1911).
+
+### Fixed
+
+- CLI routing policy, buyer offer selection, the buyer's model list and retail reference prices: a model id is split into `peer@service` with the buyer proxy's own pin parser, so only a valid peer id before `@` makes a pin, as request routing already does. A service id that itself contains `@`, such as a Runware AIR (`runware:100@1`), is now matched whole, ignoring case, by the allow list and per-model route checks, the buyer's choice of a seller's offer, `/v1/models` and `/v1/models/<id>`, and retail prices (`@antseed/node`'s new `serviceModelKey`). An allow list or route for one AIR no longer also matches a different AIR, a request for one AIR is no longer sent to a seller that only offers a different AIR with the same canonical key (such as `runware:10@11` and `runware:101@1`), and two such AIRs are both listed with their own record and reference price (#1911).
+
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
 ### Packages

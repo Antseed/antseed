@@ -21,7 +21,7 @@ import {
 
 const SECRET = 'f'.repeat(64)
 
-function makePeer(seed: string, opts: { input: number; output: number; trust: number; cached?: number; capabilities?: string[] }): PeerInfo {
+function makePeer(seed: string, opts: { input: number; output: number; trust: number; cached?: number; capabilities?: string[]; serviceId?: string }): PeerInfo {
   return {
     peerId: seed.repeat(40) as PeerInfo['peerId'],
     lastSeen: Date.now(),
@@ -33,14 +33,14 @@ function makePeer(seed: string, opts: { input: number; output: number; trust: nu
       inputUsdPerMillion: opts.input, outputUsdPerMillion: opts.output,
       ...(opts.cached !== undefined ? { cachedInputUsdPerMillion: opts.cached } : {}),
     } } },
-    providerServiceApiProtocols: { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } },
+    providerServiceApiProtocols: { openai: { services: { [opts.serviceId ?? 'gpt-5']: ['openai-chat-completions'] } } },
   }
 }
 
 interface Harness {
   proxy: BuyerProxy
   url: string
-  dispatched: Array<{ peerId: string; headers: Record<string, string>; buyerIdentity?: string; channelBinding?: string }>
+  dispatched: Array<{ peerId: string; headers: Record<string, string>; buyerIdentity?: string; channelBinding?: string; model?: unknown }>
   /** The session hash the buyer's node reports for its connection to any seller. */
   binding: { current: string | null }
 }
@@ -59,7 +59,8 @@ async function startHarness(t: TestContext, peers: PeerInfo[], extra: Partial<Bu
     router: { allowsPeerForPolicy: () => true, onResult: () => {} },
     buyerIdentities: () => [{ name: 'default', address: '0x' + '1'.repeat(40) }],
     sendRequest: async (peer: PeerInfo, request: SerializedHttpRequest, options?: { buyerIdentity?: string; channelBinding?: string }) => {
-      dispatched.push({ peerId: peer.peerId, headers: request.headers, buyerIdentity: options?.buyerIdentity, ...(options?.channelBinding ? { channelBinding: options.channelBinding } : {}) })
+      const model = (() => { try { return (JSON.parse(Buffer.from(request.body).toString('utf8')) as { model?: unknown }).model } catch { return undefined } })()
+      dispatched.push({ peerId: peer.peerId, headers: request.headers, buyerIdentity: options?.buyerIdentity, ...(options?.channelBinding ? { channelBinding: options.channelBinding } : {}), ...(model !== undefined ? { model } : {}) })
       return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
     },
   }
@@ -1402,4 +1403,78 @@ test('a speech request the buyer cannot fund falls back to a free speech seller'
   assert.equal(res.status, 200)
   // The dearest (most trusted) seller refused; the other paid one is skipped; the free one answered.
   assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [dearSpeech.peerId, freeSpeech.peerId])
+})
+
+test('an allowed AIR is never dispatched as a different AIR with the same canonical key (#1911)', async (t) => {
+  const policy = withPolicy({ allowedModels: ['runware:10@11'] })
+
+  const colliding = await startHarness(t, [makePeer('c', { input: 1, output: 1, trust: 70, serviceId: 'runware:101@1' })])
+  const refused = await chat(colliding, policy, 'runware:10@11')
+  assert.notEqual(refused.status, 200)
+  assert.equal(colliding.dispatched.length, 0, 'the disallowed runware:101@1 offer gets no request')
+
+  const exact = await startHarness(t, [makePeer('d', { input: 1, output: 1, trust: 70, serviceId: 'runware:10@11' })])
+  assert.equal((await chat(exact, policy, 'runware:10@11')).status, 200)
+  assert.equal(exact.dispatched[0]?.peerId, 'd'.repeat(40))
+})
+
+test('two AIRs with the same canonical key are listed, looked up and routed separately (#1911)', async (t) => {
+  const first = makePeer('e', { input: 1, output: 1, trust: 70, serviceId: 'runware:10@11' })
+  const second = makePeer('f', { input: 1, output: 1, trust: 70, serviceId: 'runware:101@1' })
+  const h = await startHarness(t, [first, second])
+
+  const listed = await fetch(`${h.url}/v1/models`)
+  assert.equal(listed.status, 200)
+  const body = await listed.json() as { data: Array<{ id: string; peers: Array<{ peerId: string }> }> }
+  assert.deepEqual(
+    body.data.map((model) => [model.id, model.peers.map((peer) => peer.peerId)]).sort(),
+    [['runware:101@1', [second.peerId]], ['runware:10@11', [first.peerId]]],
+  )
+
+  for (const [service, peer] of [['runware:10@11', first], ['runware:101@1', second]] as const) {
+    const detail = await fetch(`${h.url}/v1/models/${encodeURIComponent(service)}`)
+    assert.equal(detail.status, 200)
+    assert.equal(((await detail.json()) as { id: string }).id, service)
+    assert.equal((await chat(h, {}, service)).status, 200)
+    assert.equal(h.dispatched.at(-1)?.peerId, peer.peerId, `${service} is sent to its own seller`)
+  }
+})
+
+test('one seller offering two AIRs with the same canonical key lists both, and every listed alias resolves (#1911)', async (t) => {
+  const both = makePeer('g', { input: 1, output: 1, trust: 70, serviceId: 'runware:10@11' })
+  both.providerServiceApiProtocols = { openai: { services: {
+    'runware:10@11': ['openai-chat-completions'],
+    'runware:101@1': ['openai-chat-completions'],
+  } } }
+  const h = await startHarness(t, [both])
+
+  const listed = await fetch(`${h.url}/v1/models`)
+  assert.equal(listed.status, 200)
+  const body = await listed.json() as { data: Array<{ id: string; aliases: string[]; peers: Array<{ peerId: string }> }> }
+  assert.deepEqual(body.data.map((model) => model.id).sort(), ['runware:101@1', 'runware:10@11'])
+  for (const model of body.data) {
+    assert.deepEqual(model.peers.map((peer) => peer.peerId), [both.peerId])
+    for (const name of [model.id, ...model.aliases]) {
+      const detail = await fetch(`${h.url}/v1/models/${encodeURIComponent(name)}`)
+      assert.equal(detail.status, 200, `${name} resolves`)
+      assert.equal(((await detail.json()) as { id: string }).id, model.id, `${name} resolves to ${model.id}`)
+    }
+  }
+})
+
+
+test('a legacy spelling of an AIR no longer resolves: the full service id is required (#1911)', async (t) => {
+  const air = makePeer('8', { input: 1, output: 1, trust: 70, serviceId: 'runware:10@11' })
+  const h = await startHarness(t, [air])
+  assert.equal((await fetch(`${h.url}/v1/models/runware-10-11`)).status, 404)
+  assert.notEqual((await chat(h, {}, 'runware-10-11')).status, 200)
+  assert.equal(h.dispatched.length, 0, 'nothing is sent for the legacy spelling')
+  // A saved legacy allow-list entry no longer admits the AIR, and the AIR's own entry does.
+  const refused = await chat(h, withPolicy({ allowedModels: ['runware-10-11'] }), 'runware:10@11')
+  assert.equal(refused.status, 403)
+  assert.equal(((await refused.json()) as any).error.code, 'model_not_allowed')
+  assert.equal(h.dispatched.length, 0)
+  assert.equal((await chat(h, withPolicy({ allowedModels: ['runware:10@11'] }), 'runware:10@11')).status, 200)
+  assert.equal(h.dispatched.at(-1)?.peerId, air.peerId)
+  assert.equal(h.dispatched.at(-1)?.model, 'runware:10@11')
 })
