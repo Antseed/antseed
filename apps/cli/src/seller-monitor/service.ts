@@ -7,7 +7,7 @@ import type {
 } from '../gateway/console-api/types.js'
 import { rpcUsage } from '../proxy/rpc-sources.js'
 import { SellerAlerts } from '../seller-alerts/alerts.js'
-import { applyAlertOverrides, DEFAULT_TELEGRAM_TOKEN_ENV, findTelegramChats, readAlertOverrides, readAlertSecrets, readAlertsConfig } from '../seller-alerts/settings.js'
+import { applyAlertOverrides, DEFAULT_TELEGRAM_TOKEN_ENV, findTelegramChats, readAlertsConfig, readSavedAlertSettings } from '../seller-alerts/settings.js'
 import { BackgroundValue } from './background.js'
 import { sellerCardSvg } from './card.js'
 import { readSellerLogDetail, readSellerLogs } from './logs.js'
@@ -146,7 +146,7 @@ export class SellerMonitor {
 
   /** Returns what changed, secrets as set/cleared only. */
   async updateAlerts(patch: unknown): Promise<SellerSettingsView & { changed: Record<string, string> }> {
-    const changed = await updateSellerAlerts(this.seller().dataDir, patch)
+    const changed = await updateSellerAlerts(this.seller().dataDir, patch, this._env)
     return { ...await this.settings(), changed }
   }
 
@@ -168,8 +168,9 @@ export class SellerMonitor {
   /** Chats that messaged the bot; with no token given, the saved one (which never leaves this process). */
   async telegramChats(botToken?: string | null): Promise<TelegramChat[]> {
     const { dataDir, configPath } = this.seller()
-    const tokenEnv = applyAlertOverrides(readAlertsConfig(configPath), readAlertOverrides(dataDir)).telegram?.botTokenEnv || DEFAULT_TELEGRAM_TOKEN_ENV
-    const token = botToken?.trim() || this._env[tokenEnv]?.trim() || readAlertSecrets(dataDir).telegramBotToken
+    const saved = readSavedAlertSettings(dataDir, this._env)
+    const tokenEnv = applyAlertOverrides(readAlertsConfig(configPath), saved.overrides).telegram?.botTokenEnv || DEFAULT_TELEGRAM_TOKEN_ENV
+    const token = botToken?.trim() || this._env[tokenEnv]?.trim() || saved.secrets.telegramBotToken
     if (!token) throw new ConsoleError(400, 'invalid_request', 'Enter the bot token first')
     try {
       return await findTelegramChats(token, { env: this._env, ...(this._options.fetch ? { fetch: this._options.fetch } : {}) })

@@ -5,6 +5,8 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { readSellerAlertSettings, sellerSettingsEdit, unitBilledProvider, readSellerSettings, resetSellerConfigOverrides, resolveSellerConfigPath, updateSellerAlerts, updateSellerSettings } from './settings.js'
 import { validatedEdit } from '../config/patch.js'
+import { writeAlertOverrides, writeAlertSecrets } from '../seller-alerts/settings.js'
+import { SellerMonitor } from './service.js'
 
 /** A dashboard settings edit on a raw config in memory, through the same edit and checks a save runs. Returns the changed fields. */
 function applySellerSettingsPatch(raw: Record<string, unknown>, body: unknown, startedProviders: readonly string[] | null = null, sellerEnv: NodeJS.ProcessEnv | null = null): string[] {
@@ -54,6 +56,48 @@ test('a read-only config (a ConfigMap mount) saves settings as overrides in the 
   // null turns a config.json value off.
   await updateSellerAlerts(dir, { telegramChatId: null })
   assert.equal((await readSellerAlertSettings(configPath, dir, {})).telegram.chatId, null)
+})
+
+test('a TEE seller\'s settings cannot be saved from the dashboard or the CLI, and those saved in its data dir are not shown', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'seller-settings-'))
+  const configPath = join(dir, 'config.json')
+  const configText = JSON.stringify({ identity: { displayName: 'Example Seller' }, seller: { maxConcurrentBuyers: 10, alerts: { telegram: { chatId: '1' } } } })
+  writeFileSync(configPath, configText)
+  // Saved before, outside a TEE.
+  writeFileSync(join(dir, 'config.overrides.json'), JSON.stringify({ seller: { maxConcurrentBuyers: 5 } }))
+  await writeAlertOverrides(dir, { telegramChatId: '2' }, {})
+  await writeAlertSecrets(dir, { telegramBotToken: '123456789:AAFakeTokenForTestsOnly_abcdefghij' }, {})
+  const dataDirFiles = () => Object.fromEntries(['config.overrides.json', 'seller-alerts.json', join('secrets', 'seller-alerts.json')].map((file) => [file, readFileSync(join(dir, file), 'utf8')]))
+  const before = dataDirFiles()
+  const env = { ANTSEED_VERIFIER_NODE_TEE: 'dstack' }
+  process.env['ANTSEED_VERIFIER_NODE_TEE'] = 'dstack'
+  t.after(() => { delete process.env['ANTSEED_VERIFIER_NODE_TEE'] })
+
+  const view = await readSellerSettings(configPath, dir)
+  assert.deepEqual([view.writable, view.savesTo, view.overridden, view.maxConcurrentBuyers], [false, null, [], 10])
+  assert.match(view.readOnlyReason!, /TEE seller/)
+  await assert.rejects(updateSellerSettings(configPath, dir, { maxConcurrentBuyers: 7 }), { code: 'config_read_only', message: /TEE seller/ })
+
+  const alerts = await readSellerAlertSettings(configPath, dir, env)
+  assert.deepEqual([alerts.writable, alerts.telegram.chatId, alerts.telegram.tokenSet], [false, '1', false])
+  assert.match(alerts.readOnlyReason!, /TEE seller/)
+  await assert.rejects(updateSellerAlerts(dir, { telegramChatId: '3', webhookUrl: 'https://hooks.example/x' }, env), { code: 'data_dir_read_only', message: /TEE seller/ })
+  await assert.rejects(writeAlertOverrides(dir, { telegramChatId: '3' }, env), { message: /TEE seller/ })
+  await assert.rejects(writeAlertSecrets(dir, { webhookUrl: 'https://hooks.example/x' }, env), { message: /TEE seller/ })
+
+  // Chat discovery uses a token given or in the environment, never the saved one.
+  const asked: string[] = []
+  const monitor = (monitorEnv: NodeJS.ProcessEnv) => new SellerMonitor({
+    dataDir: () => dir, configPath: () => configPath, version: 'test', env: monitorEnv,
+    fetch: (async (url: string) => { asked.push(String(url)); return new Response(JSON.stringify({ ok: true, result: [] })) }) as typeof fetch,
+  })
+  await assert.rejects(monitor(env).telegramChats(), { message: 'Enter the bot token first' })
+  assert.deepEqual(asked, [])
+  await monitor({ ...env, ANTSEED_ALERTS_TELEGRAM_TOKEN: 'from-env' }).telegramChats()
+  assert.match(asked[0]!, /\/botfrom-env\//)
+
+  assert.deepEqual(dataDirFiles(), before)
+  assert.equal(readFileSync(configPath, 'utf8'), configText)
 })
 
 test('alerts refuse to save when the data dir is not writable', async (t) => {

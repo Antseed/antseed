@@ -3,6 +3,8 @@ import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, write
 import { join } from 'node:path';
 import { withFileLock } from '@antseed/node';
 import { normalizeSellerAlerts } from '../config/seller-alerts.js';
+import { isTeeSeller, TEE_SELLER_READ_ONLY } from '../config/tee-seller.js';
+import { ConsoleError } from '../console-error.js';
 import type { SellerAlertsCLIConfig as SellerAlertsConfig } from '../config/types.js';
 
 export const DEFAULT_TELEGRAM_TOKEN_ENV = 'ANTSEED_ALERTS_TELEGRAM_TOKEN';
@@ -47,12 +49,23 @@ export function readAlertOverrides(dataDir: string): AlertOverrides {
   }
 }
 
+/** Refuses a save for a TEE seller (409), which takes its alert settings from its config file and environment alone. */
+function refuseForTeeSeller(env: NodeJS.ProcessEnv): void {
+  if (isTeeSeller(env)) throw new ConsoleError(409, 'data_dir_read_only', TEE_SELLER_READ_ONLY);
+}
+
+/** The alert settings saved in the data dir; none for a TEE seller. */
+export function readSavedAlertSettings(dataDir: string, env: NodeJS.ProcessEnv = process.env): { overrides: AlertOverrides; secrets: AlertSecrets } {
+  return isTeeSeller(env) ? { overrides: {}, secrets: {} } : { overrides: readAlertOverrides(dataDir), secrets: readAlertSecrets(dataDir) };
+}
+
 /**
  * Merges `patch` into the overrides file (undefined keeps a key), written
  * atomically with mode 0600 under the cross-process file lock, so a dashboard
  * and a CLI saving at once both keep their fields.
  */
-export async function writeAlertOverrides(dataDir: string, patch: AlertOverrides): Promise<void> {
+export async function writeAlertOverrides(dataDir: string, patch: AlertOverrides, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  refuseForTeeSeller(env);
   mkdirSync(dataDir, { recursive: true });
   await withFileLock(alertOverridesPath(dataDir), async () => {
     const next: Record<string, unknown> = { ...readAlertOverrides(dataDir) };
@@ -105,7 +118,8 @@ export function readAlertSecrets(dataDir: string): AlertSecrets {
  * directory is 0700 and the file 0600, replaced atomically under the
  * cross-process file lock.
  */
-export async function writeAlertSecrets(dataDir: string, patch: { telegramBotToken?: string | null; webhookUrl?: string | null }): Promise<void> {
+export async function writeAlertSecrets(dataDir: string, patch: { telegramBotToken?: string | null; webhookUrl?: string | null }, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  refuseForTeeSeller(env);
   const dir = join(dataDir, 'secrets');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
@@ -184,7 +198,8 @@ const fileStamp = (path: string): string => {
  * The alert settings a running seller uses, re-read when config.json, the
  * dashboard's overrides file or the secrets file change (checked at most every 2 s, by mtime, size and inode, so
  * a Kubernetes ConfigMap swap counts too). With `config` instead of
- * `configPath`, the config part is fixed (tests, one-shot commands).
+ * `configPath`, the config part is fixed (tests, one-shot commands). A TEE
+ * seller (`isTeeSeller`, from `env`) leaves the two data dir files out.
  */
 export class AlertSettingsSource {
   private _resolved: ResolvedAlerts | null = null;
@@ -198,15 +213,18 @@ export class AlertSettingsSource {
     if (this._resolved && now - this._checkedAt < RELOAD_CHECK_MS) return this._resolved;
     this._checkedAt = now;
     const { configPath, dataDir } = this._options;
-    const stamp = `${configPath ? fileStamp(configPath) : 'static'}|${fileStamp(alertSecretsPath(dataDir))}|${fileStamp(alertOverridesPath(dataDir))}`;
+    const env = this._options.env ?? process.env;
+    const dataDirSettings = !isTeeSeller(env);
+    const stamp = `${configPath ? fileStamp(configPath) : 'static'}|${dataDirSettings ? `${fileStamp(alertSecretsPath(dataDir))}|${fileStamp(alertOverridesPath(dataDir))}` : 'config-only'}`;
     if (!this._resolved || stamp !== this._stamp) {
       this._stamp = stamp;
       try {
-        const config = applyAlertOverrides(configPath ? readAlertsConfigStrict(configPath) : this._options.config, readAlertOverrides(dataDir));
-        this._resolved = resolveAlerts(config, readAlertSecrets(dataDir), this._options.env ?? process.env);
+        const saved = readSavedAlertSettings(dataDir, env);
+        const config = applyAlertOverrides(configPath ? readAlertsConfigStrict(configPath) : this._options.config, saved.overrides);
+        this._resolved = resolveAlerts(config, saved.secrets, env);
       } catch (error) {
         // An edit that cannot be applied keeps the last good settings; the timers that ask must never throw.
-        if (!this._resolved) this._resolved = resolveAlerts(undefined, {}, this._options.env ?? process.env);
+        if (!this._resolved) this._resolved = resolveAlerts(undefined, {}, env);
         console.error(`[alerts] Keeping the previous alert settings: ${(error as Error).message}`);
       }
     }

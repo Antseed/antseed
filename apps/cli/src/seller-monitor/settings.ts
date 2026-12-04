@@ -17,7 +17,8 @@ import { readDaemonState, readSellerStatus } from './reader.js'
 import { serviceKind, unitPriceOf } from './unit-price.js'
 
 export { configWritable }
-import { applyAlertOverrides, DEFAULT_TELEGRAM_TOKEN_ENV, readAlertOverrides, readAlertSecrets, readAlertsConfig, resolveAlerts, webhookHost, writeAlertOverrides, writeAlertSecrets, type AlertOverrides } from '../seller-alerts/settings.js'
+import { applyAlertOverrides, DEFAULT_TELEGRAM_TOKEN_ENV, readAlertsConfig, readSavedAlertSettings, resolveAlerts, webhookHost, writeAlertOverrides, writeAlertSecrets, type AlertOverrides } from '../seller-alerts/settings.js'
+import { isTeeSeller, TEE_SELLER_READ_ONLY } from '../config/tee-seller.js'
 
 type JsonObject = Record<string, unknown>
 
@@ -49,6 +50,8 @@ async function readBaseRaw(configPath: string): Promise<JsonObject> {
 }
 
 function readOverrides(dataDir: string): JsonObject | null {
+  // A TEE seller runs from its config file alone.
+  if (isTeeSeller()) return null
   try {
     return readConfigOverridesSync(dataDir)
   } catch (error) {
@@ -59,9 +62,10 @@ function readOverrides(dataDir: string): JsonObject | null {
 /**
  * Where the dashboard saves seller settings: the config file when it can be
  * written, else the data dir's overrides file (also once one exists, so a
- * saved override is never shadowed by an edit to the file under it).
+ * saved override is never shadowed by an edit to the file under it). Nowhere for a TEE seller.
  */
 export async function sellerConfigAccess(configPath: string, dataDir: string): Promise<SellerConfigAccess> {
+  if (isTeeSeller()) return { writable: false, reason: TEE_SELLER_READ_ONLY, savesTo: null, overridesPath: null, overridden: [] }
   const overrides = readOverrides(dataDir)
   const file = await configWritable(configPath)
   const overridden = overriddenSettings(overrides)
@@ -570,15 +574,14 @@ async function dataDirWritable(dataDir: string): Promise<{ writable: boolean; re
 
 export async function readSellerAlertSettings(configPath: string, dataDir: string, env: NodeJS.ProcessEnv = process.env): Promise<SellerAlertSettings> {
   const fromFile = readAlertsConfig(configPath)
-  const overrides = readAlertOverrides(dataDir)
+  const { overrides, secrets } = readSavedAlertSettings(dataDir, env)
   const config = applyAlertOverrides(fromFile, overrides)
-  const secrets = readAlertSecrets(dataDir)
   const resolved = resolveAlerts(config, secrets, env)
   const tokenEnv = config.telegram?.botTokenEnv || DEFAULT_TELEGRAM_TOKEN_ENV
   // This process (dashboard, gateway) may not share the seller's environment:
   // a token set only there shows through the running seller's own report.
   const fromEnv = Boolean(env[tokenEnv]?.trim()) || (!secrets.telegramBotToken && await runningSellerSendsTelegram(dataDir))
-  const access = await dataDirWritable(dataDir)
+  const access = isTeeSeller(env) ? { writable: false, reason: TEE_SELLER_READ_ONLY } : await dataDirWritable(dataDir)
   return {
     writable: access.writable,
     readOnlyReason: access.reason,
@@ -627,12 +630,13 @@ function webhookUrl(value: string): string {
  * `seller-alerts.json`, layered over `seller.alerts` in config.json. config.json
  * is never written, so this works when it is read-only. A running seller picks
  * the change up within seconds. Returns what changed, secrets as set/cleared only.
+ * Refused for a TEE seller.
  */
-export async function updateSellerAlerts(dataDir: string, body: unknown): Promise<Record<string, string>> {
+export async function updateSellerAlerts(dataDir: string, body: unknown, env: NodeJS.ProcessEnv = process.env): Promise<Record<string, string>> {
   const patch = obj(body ?? {}, 'The request body') as SellerAlertsPatch & JsonObject
   const known = new Set(['telegramChatId', 'telegramBotToken', 'webhookUrl', 'idleMinutes', 'cooldownMinutes', 'lowBalanceUsd', 'minSeverity'])
   for (const key of Object.keys(patch)) if (!known.has(key)) bad(`Unknown alert setting: ${key}`)
-  const access = await dataDirWritable(dataDir)
+  const access = isTeeSeller(env) ? { writable: false, reason: TEE_SELLER_READ_ONLY } : await dataDirWritable(dataDir)
   if (!access.writable) throw new ConsoleError(409, 'data_dir_read_only', access.reason!)
   const changed: Record<string, string> = {}
   const secrets: { telegramBotToken?: string | null; webhookUrl?: string | null } = {}
@@ -671,7 +675,7 @@ export async function updateSellerAlerts(dataDir: string, body: unknown): Promis
     overrides.minSeverity = patch.minSeverity
     changed.minSeverity = String(patch.minSeverity)
   }
-  if (Object.keys(overrides).length > 0) await writeAlertOverrides(dataDir, overrides)
-  if (Object.keys(secrets).length > 0) await writeAlertSecrets(dataDir, secrets)
+  if (Object.keys(overrides).length > 0) await writeAlertOverrides(dataDir, overrides, env)
+  if (Object.keys(secrets).length > 0) await writeAlertSecrets(dataDir, secrets, env)
   return changed
 }

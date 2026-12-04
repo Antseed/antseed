@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { stripVTControlCharacters } from 'node:util';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -29,6 +30,9 @@ test('media runtime configuration maps each seller endpoint to its credentials a
   }
 });
 import { createDefaultConfig } from '../../../config/defaults.js';
+import { configOverridesPath, loadSellerConfig } from '../../../config/overrides.js';
+import { SellerAlerts } from '../../../seller-alerts/alerts.js';
+import { Command } from 'commander';
 import { resolveEffectiveSellerConfig } from '../../../config/effective.js';
 import { requireCryptoConfig, resolveBaseFallbackRpcUrls, resolveBaseRpcUrlOverride } from '../../payment-utils.js';
 import { createServer, type Server } from 'node:http';
@@ -41,6 +45,11 @@ import {
   buildSellerRuntimeOverridesFromFlags,
   buildSellerPluginRuntimeEnv,
   describeBaseRpc,
+  alertsOffLine,
+  ensureSellerDisplayName,
+  registerSellerStartCommand,
+  sellerAlertsSource,
+  sellerDashboardEnabled,
   getUnsupportedFallbackUpstreamsWarning,
   getImageEditUnitBillingWarning,
   getUnsupportedUnitBillingWarning,
@@ -1001,4 +1010,106 @@ test('announcedPricedServices counts unit prices set in the seller config (image
     announcedPricedServices(config.seller, ['media'], [{ services: ['qwen-image', 'free-image'], pricing: { defaults: zero } }]),
     ['qwen-image'],
   );
+});
+
+/** A seller whose config file names no display name; `readOnly` makes it unwritable, as when it is mounted read-only. */
+async function sellerWithoutDisplayName(readOnly: boolean) {
+  const dir = await mkdtemp(join(tmpdir(), 'seller-display-name-'));
+  const configDir = join(dir, 'config');
+  const configPath = join(configDir, 'config.json');
+  const dataDir = join(dir, 'data');
+  const configText = JSON.stringify({ seller: { providers: { inference: { plugin: 'openai', services: { 'model-a': {} } } } } });
+  await mkdir(configDir);
+  await mkdir(dataDir);
+  await writeFile(configPath, configText);
+  if (readOnly) {
+    await chmod(configPath, 0o444);
+    await chmod(configDir, 0o555);
+  }
+  const cleanup = async () => {
+    await chmod(configDir, 0o755);
+    await rm(dir, { recursive: true, force: true });
+  };
+  return { configPath, dataDir, configText, cleanup };
+}
+
+test('a TEE seller keeps a derived display name in memory: it saves no settings', async () => {
+  for (const tee of ['dstack', 'confidential-space']) {
+    for (const readOnly of [true, false]) {
+      const { configPath, dataDir, configText, cleanup } = await sellerWithoutDisplayName(readOnly);
+      try {
+        const env = { ANTSEED_VERIFIER_NODE_TEE: tee };
+        const { config } = await loadSellerConfig(configPath, dataDir, env);
+        await ensureSellerDisplayName(config, configPath, dataDir, env);
+        assert.match(config.identity.displayName, /^antseed-[a-z]+-[a-z]+-[0-9a-f]{4}$/, tee);
+        assert.equal(existsSync(configOverridesPath(dataDir)), false, `${tee}, read-only config: ${readOnly}`);
+        assert.equal(await readFile(configPath, 'utf-8'), configText, `${tee}, read-only config: ${readOnly}`);
+      } finally {
+        await cleanup();
+      }
+    }
+  }
+});
+
+test('outside a TEE, a derived display name is saved and loaded at the next start', async () => {
+  for (const readOnly of [true, false]) {
+    const { configPath, dataDir, cleanup } = await sellerWithoutDisplayName(readOnly);
+    try {
+      const { config } = await loadSellerConfig(configPath, dataDir, {});
+      await ensureSellerDisplayName(config, configPath, dataDir, {});
+      assert.match(config.identity.displayName, /^antseed-[a-z]+-[a-z]+-[0-9a-f]{4}$/);
+      assert.equal((await loadSellerConfig(configPath, dataDir, {})).config.identity.displayName, config.identity.displayName);
+    } finally {
+      await cleanup();
+    }
+  }
+});
+
+test('seller start keeps the dashboard off for a TEE seller, whatever the flag', () => {
+  const sellerCmd = new Command('seller');
+  registerSellerStartCommand(sellerCmd);
+  const start = sellerCmd.commands.find((command) => command.name() === 'start')!;
+  const byDefault = start.opts()['dashboard'];
+  assert.equal(byDefault, true, 'the dashboard is on by default');
+  for (const tee of ['dstack', 'confidential-space', 'configfs']) {
+    assert.equal(sellerDashboardEnabled(byDefault, { ANTSEED_VERIFIER_NODE_TEE: tee }), false, tee);
+    assert.equal(sellerDashboardEnabled(false, { ANTSEED_VERIFIER_NODE_TEE: tee }), false, tee);
+  }
+  assert.equal(sellerDashboardEnabled(byDefault, {}), true);
+  assert.equal(sellerDashboardEnabled(false, {}), false);
+});
+
+test('a TEE seller keeps the alert settings it loaded at start: a later change to the config file is not picked up', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'seller-alerts-source-'));
+  try {
+    const configPath = join(dir, 'config.json');
+    const withChat = (chatId: string) => JSON.stringify({ seller: { alerts: { telegram: { chatId }, webhook: { url: `https://hooks.example/${chatId}` }, idleMinutes: 30 } } });
+    await writeFile(configPath, withChat('1'));
+    let now = 0;
+    const alertsFor = async (env: NodeJS.ProcessEnv) => {
+      const { config } = await loadSellerConfig(configPath, dir, env);
+      return new SellerAlerts({ dataDir: dir, ...sellerAlertsSource(config, configPath, env), sellerName: 'S', env: { ...env, ANTSEED_ALERTS_TELEGRAM_TOKEN: 't' }, now: () => now });
+    };
+    const tee = await alertsFor({ ANTSEED_VERIFIER_NODE_TEE: 'confidential-space' });
+    const plain = await alertsFor({});
+    assert.deepEqual([tee.settings.telegram?.chatId, tee.settings.webhookUrl, tee.idleMinutes()], ['1', 'https://hooks.example/1', 30]);
+    assert.equal(plain.settings.telegram?.chatId, '1');
+    await writeFile(configPath, withChat('2'));
+    now += 3_000;
+    assert.deepEqual([tee.settings.telegram?.chatId, tee.settings.webhookUrl], ['1', 'https://hooks.example/1']);
+    assert.deepEqual([plain.settings.telegram?.chatId, plain.settings.webhookUrl], ['2', 'https://hooks.example/2']);
+    // A TEE seller whose config sets up no alerts has none.
+    await writeFile(configPath, '{}');
+    assert.deepEqual((await alertsFor({ ANTSEED_VERIFIER_NODE_TEE: 'dstack' })).channels(), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('with alerts off, a TEE seller is pointed to its config file and environment, not to saved settings', () => {
+  const tee = alertsOffLine({ ANTSEED_VERIFIER_NODE_TEE: 'dstack' });
+  assert.match(tee, /seller\.alerts/);
+  assert.match(tee, /ANTSEED_ALERTS_TELEGRAM_TOKEN/);
+  assert.doesNotMatch(tee, /alerts set|dashboard/);
+  assert.match(alertsOffLine({}), /antseed seller alerts set/);
 });
