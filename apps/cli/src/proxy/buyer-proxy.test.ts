@@ -7243,6 +7243,191 @@ test('requests of one identified conversation stay on one seller; others spread'
   assert.equal(new Set(served).size, 2, 'different conversations still spread')
 })
 
+const DERIVED_SESSION = /^synthetic-[0-9a-f]{32}$/
+/** A plain SDK client: it names itself by User-Agent only, and no session. */
+const SDK_HEADERS = { 'user-agent': 'OpenAI/Python 1.99.0' }
+
+/** Replaces the seller with one that records the headers each request reaches it with. */
+function captureForwardedHeaders(proxy: BuyerProxy): Array<{ peerId: string; headers: Record<string, string> }> {
+  const forwarded: Array<{ peerId: string; headers: Record<string, string> }> = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; headers: Record<string, string> }) => {
+    forwarded.push({ peerId: peer.peerId, headers: { ...request.headers } })
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  return forwarded
+}
+
+test('a conversation from a client that sends no session id reaches the seller under one derived session_id', async () => {
+  const peer = makePeer('c', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'kimi-k3': ['openai-chat-completions'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const forwarded = captureForwardedHeaders(proxy)
+  const send = async (body: Record<string, unknown>) => {
+    const response = await invokeProxy(proxy, makeProxyRequest({ headers: SDK_HEADERS, body: { model: 'kimi-k3', ...body } }))
+    assert.equal(response.statusCode, 200, response.body)
+    return forwarded.at(-1)?.headers['session_id']
+  }
+  const opening = [{ role: 'system', content: 'You are terse.' }, { role: 'user', content: 'What is 2+2?' }]
+
+  const first = await send({ messages: opening })
+  assert.match(first ?? '', DERIVED_SESSION)
+  assert.equal(await send({ messages: [...opening, { role: 'assistant', content: '4' }, { role: 'user', content: 'And 3+3?' }] }), first)
+  const other = await send({ messages: [{ role: 'system', content: 'You are terse.' }, { role: 'user', content: 'What is 5+5?' }] })
+  assert.match(other ?? '', DERIVED_SESSION)
+  assert.notEqual(other, first)
+  // A client's own key still wins.
+  assert.equal(await send({ messages: opening, prompt_cache_key: 'my-key' }), 'my-key')
+
+  const chats = (proxy as any)._conversations.list() as Array<{ sessionKey: string }>
+  assert.deepEqual(chats.map(chat => chat.sessionKey), ['my-key'], 'conversations without a session id are not tracked chats')
+})
+
+test('a translated request carries the same derived session_id as a native one', async () => {
+  const messagesPeer = makePeer('a', ['anthropic'])
+  messagesPeer.providerServiceApiProtocols = { anthropic: { services: { 'example-model': ['anthropic-messages'] } } }
+  const responsesPeer = makePeer('b', ['openai-responses'])
+  responsesPeer.providerServiceApiProtocols = { 'openai-responses': { services: { 'example-model': ['openai-responses'] } } }
+  const proxy = makeBuyerProxyWithPeers([messagesPeer, responsesPeer], [messagesPeer, responsesPeer], permissiveRouter())
+  const forwarded = captureForwardedHeaders(proxy)
+  const body = { model: 'example-model', max_tokens: 128, system: 'You are terse.', messages: [{ role: 'user', content: 'What is 2+2?' }] }
+  for (const peer of [messagesPeer, responsesPeer]) {
+    await invokeProxy(proxy, makeProxyRequest({ path: '/v1/messages', headers: { ...SDK_HEADERS, 'x-antseed-pin-peer': peer.peerId }, body }))
+  }
+  const native = forwarded.find(entry => entry.peerId === messagesPeer.peerId)?.headers['session_id']
+  const translated = forwarded.find(entry => entry.peerId === responsesPeer.peerId)?.headers['session_id']
+  assert.match(native ?? '', DERIVED_SESSION)
+  assert.equal(translated, native)
+})
+
+test('two buyers never derive the same session_id for one conversation', async () => {
+  const peer = makePeer('c', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'kimi-k3': ['openai-chat-completions'] } } }
+  const body = { model: 'kimi-k3', messages: [{ role: 'user', content: 'Refactor the payment service.' }] }
+  const sessionOf = async (proxy: BuyerProxy, headers: Record<string, string>) => {
+    const forwarded = captureForwardedHeaders(proxy)
+    await invokeProxy(proxy, makeProxyRequest({ headers, body }))
+    return forwarded.at(-1)?.headers['session_id']
+  }
+  const one = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  const two = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+
+  const derivedOne = await sessionOf(one, SDK_HEADERS)
+  const derivedTwo = await sessionOf(two, SDK_HEADERS)
+  assert.match(derivedOne ?? '', DERIVED_SESSION)
+  assert.match(derivedTwo ?? '', DERIVED_SESSION)
+  assert.notEqual(derivedOne, derivedTwo)
+})
+
+test('requests of one conversation with no session id stay on one seller; other conversations spread', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  let draw = 0
+  const proxy = new BuyerProxy({
+    adaptiveRouting: { random: () => { draw = (draw + 0.37) % 1; return draw }, explorationRate: 0 },
+    port: 0, dataDir: '/tmp/antseed-test', node: { router: permissiveRouter() } as any, now: clock.now, routingPreferences: priceAndTrustPreferences,
+  })
+  ;(proxy as any)._getPeers = async () => [cheap, pricier]
+  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+  // A fixed secret, so each conversation's key, and with it its seller, is the same on every run.
+  ;(proxy as any)._sessionHashSecret = new Uint8Array(32).fill(1)
+  const served: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    served.push(peer.peerId)
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const send = (messages: unknown[]) => invokeProxy(proxy, makeProxyRequest({ headers: SDK_HEADERS, body: { model: 'gpt-5', messages } }))
+
+  const conversation: unknown[] = [{ role: 'user', content: 'Refactor the payment service.' }]
+  for (let n = 0; n < 8; n += 1) {
+    await send(conversation)
+    conversation.push({ role: 'assistant', content: `answer ${n}` }, { role: 'user', content: `turn ${n + 1}` })
+  }
+  assert.equal(new Set(served).size, 1, 'every turn on the seller holding the cache')
+
+  served.length = 0
+  for (let n = 0; n < 30; n += 1) await send([{ role: 'user', content: `conversation ${n}` }])
+  assert.equal(new Set(served).size, 2, 'different conversations still spread')
+  assert.deepEqual((proxy as any)._conversations.list(), [])
+})
+
+test('a routed conversation with no session id gets a derived session but gives the router no conversation key', async () => {
+  const { proxy } = makeRankedRoutingFixture([200, 200])
+  const client = (proxy as any)._modelRoutingClient as ModelRoutingClientApi
+  const conversationKeys: Array<string | null> = []
+  const select = client.selectRoute!
+  client.selectRoute = (request, available, context) => {
+    conversationKeys.push(context.conversationKey)
+    return select(request, available, context)
+  }
+  const forwarded = captureForwardedHeaders(proxy)
+  const opening = [{ role: 'user', content: 'Refactor the payment service.' }]
+  for (const messages of [opening, [...opening, { role: 'assistant', content: 'Done.' }, { role: 'user', content: 'Now the tests.' }]]) {
+    const response = await invokeProxy(proxy, makeProxyRequest({ headers: SDK_HEADERS, body: { model: 'antseed', messages } }))
+    assert.equal(response.statusCode, 200, response.body)
+  }
+  assert.match(forwarded[0]?.headers['session_id'] ?? '', DERIVED_SESSION)
+  assert.equal(forwarded[1]?.headers['session_id'], forwarded[0]?.headers['session_id'])
+  // It is not a chat: unrelated calls with one opening share the key, so it never reuses a router's ranking.
+  assert.deepEqual(conversationKeys, [null, null])
+})
+
+/** Two sellers within the sharing pool, and one far pricier outside it that the buyer has no data on. */
+function makeSpreadingProxy(adaptiveRouting: { random: () => number; explorationRate: number }, sellers?: PeerInfo[]) {
+  const clock = makeTestClock()
+  const { cheap, pricier, extra } = makeModelSellers()
+  const proxy = new BuyerProxy({
+    adaptiveRouting, port: 0, dataDir: '/tmp/antseed-test', node: { router: permissiveRouter() } as any, now: clock.now, routingPreferences: priceAndTrustPreferences,
+  })
+  ;(proxy as any)._getPeers = async () => sellers ?? [cheap, pricier]
+  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+  const served: Array<{ peerId: string; session: string | undefined }> = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; headers: Record<string, string> }) => {
+    served.push({ peerId: peer.peerId, session: request.headers['session_id'] })
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const send = (body: Record<string, unknown>, headers: Record<string, string> = SDK_HEADERS) =>
+    invokeProxy(proxy, makeProxyRequest({ headers, body: { model: 'gpt-5', ...body } }))
+  return { proxy, served, send, cheap, pricier, extra }
+}
+
+test('a chained Responses request or one with its own session_id gets no derived session', async () => {
+  const { served, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 })
+  await send({ instructions: 'be brief', input: 'What is 2+2?' })
+  await send({ instructions: 'be brief', previous_response_id: 'resp_1', input: 'And 3+3?' })
+  assert.match(served[0]?.session ?? '', DERIVED_SESSION)
+  assert.equal(served[1]?.session, undefined, 'its body holds only the new turn')
+  await send({ input: 'What is 2+2?' }, { ...SDK_HEADERS, session_id: 'client-session' })
+  assert.equal(served[2]?.session, 'client-session', 'a client session_id is kept as sent')
+})
+
+test('a conversation that opens with a title-like prompt or an image keeps one derived session', async () => {
+  const { served, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 0 })
+  const image = { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] }
+  for (const opening of [{ role: 'user', content: 'Write a short title for my book' }, image]) {
+    served.length = 0
+    await send({ messages: [opening] })
+    await send({ messages: [opening, { role: 'assistant', content: 'Here you go.' }, { role: 'user', content: 'Make it shorter.' }] })
+    assert.match(served[0]?.session ?? '', DERIVED_SESSION)
+    assert.equal(served[1]?.session, served[0]?.session)
+  }
+})
+
+test('the first turn of a conversation with a derived session may probe a stale seller; later turns never do', async () => {
+  const { cheap, extra } = makeModelSellers()
+  const { served, send } = makeSpreadingProxy({ random: () => 0, explorationRate: 1 }, [cheap, extra])
+  const opening = [{ role: 'user', content: 'Refactor the payment service.' }]
+  // The later turn goes first, so the stale seller is still stale for both.
+  await send({ messages: [...opening, { role: 'assistant', content: 'Done.' }, { role: 'user', content: 'Now the tests.' }] })
+  await send({ messages: opening })
+  assert.deepEqual(served.map(entry => entry.peerId), [cheap.peerId, extra.peerId])
+  assert.equal(served[1]?.session, served[0]?.session)
+
+  // A chat keeps today's rule: its key never probes, on any turn.
+  const chat = makeSpreadingProxy({ random: () => 0, explorationRate: 1 }, [cheap, extra])
+  await chat.send({ messages: opening, prompt_cache_key: 'chat-1' })
+  assert.deepEqual(chat.served.map(entry => entry.peerId), [cheap.peerId])
+})
+
 test('spreading stays on sellers with an open channel instead of reserving on new ones', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()

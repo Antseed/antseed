@@ -177,6 +177,19 @@ describe('seller health', () => {
     expect(orderAdaptiveRoutes([known, idle], (s) => s, book, SHAPE, { now: NOW, random: () => 0, explorationRate: 1 }).explored).toBe(idle);
   });
 
+  it('probes with an affinity key only when the request allows it', () => {
+    const book = new SellerHealthBook();
+    const known = seller('a', 0.1, 0.3, { channelOpen: true });
+    const idle = seller('c', 1, 3, { channelOpen: true });
+    book.recordSuccess(known.peerId, 'model-x', NOW, { firstTokenMs: 1000, streamed: true });
+    const probe = (allowProbe?: boolean) => orderAdaptiveRoutes([known, idle], (s) => s, book, SHAPE, {
+      now: NOW, random: () => 0, explorationRate: 1, affinityKey: 'first-turn', ...(allowProbe === undefined ? {} : { allowProbe }),
+    }).explored;
+    expect(probe()).toBeNull();
+    expect(probe(false)).toBeNull();
+    expect(probe(true)).toBe(idle);
+  });
+
   it('a seller failing on one model starts behind on a model the buyer has not used with it yet', () => {
     const book = new SellerHealthBook();
     const flaky = seller('a', 0.1, 0.3, { serviceId: 'other-model' });

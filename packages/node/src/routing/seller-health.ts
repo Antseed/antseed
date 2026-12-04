@@ -371,6 +371,11 @@ export type AdaptiveOrderOptions = {
    * the conversation's prompt cache; different conversations still spread.
    */
   affinityKey?: string | null
+  /**
+   * Lets a request with an `affinityKey` still probe a stale seller. Off by
+   * default: a turn of an ongoing conversation stays on its cached seller.
+   */
+  allowProbe?: boolean
   /** Uniform [0, 1). Injected so tests are deterministic. */
   random?: () => number
   timeValueUsdPerSecond?: number
@@ -461,7 +466,7 @@ export function orderAdaptiveRoutes<T>(
   // Probes are separate requests, never a turn of an ongoing conversation
   // (that would move it off its cached seller), never open a channel, and
   // never go to a seller already at its concurrency limit.
-  if (pool.length > 0 && !options.affinityKey && explorationRate > 0 && random() < explorationRate) {
+  if (pool.length > 0 && (!options.affinityKey || options.allowProbe) && explorationRate > 0 && random() < explorationRate) {
     explored = ready.filter((candidate) => !pool.includes(candidate) && scores.get(candidate)!.stale
       && channelOpen(candidate) !== false && !saturated(candidate)).sort(byScore)[0] ?? null
     if (explored) ordered = [explored, ...ordered.filter((candidate) => candidate !== explored)]
