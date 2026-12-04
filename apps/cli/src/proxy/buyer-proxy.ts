@@ -4,7 +4,7 @@ import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService } from './routing-services.js'
 import { readFileSync, watchFile, unwatchFile } from 'node:fs'
 import { telemetryClientTool, telemetryProtocol, traceFor, type BuyerTelemetry, type ConversationKeySource, type SwitchReason } from '../telemetry/buyer.js'
@@ -141,6 +141,8 @@ import {
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import {
   extractConversationIdentity,
+  derivedSessionId,
+  UPSTREAM_SESSION_HEADER,
   requestClientTool,
   hasEarlierTurns,
   trackedSessionKey,
@@ -800,6 +802,8 @@ type BuyerDispatchContext = {
   chatPinnedModel: string | null
   preferredConversationPeerId: string | null
   routingConversationKey: string | null
+  /** Seller key of a conversation whose session the buyer derived (the client named none). */
+  derivedAffinityKey: string | null
   /** Gateway spend tag of the client request; router purchases and attempts get new IDs and inherit it. */
   spendAttributionTag: string | null
 }
@@ -1486,6 +1490,8 @@ export class BuyerProxy {
   private readonly _routingModels = new RoutingModelsCache()
   private readonly _modelRoutingClient: ModelRoutingClientApi
   private readonly _conversations = new ConversationStore()
+  /** Keys every session id this buyer derives, so no other buyer derives the same one. Never stored. */
+  private readonly _sessionHashSecret = randomBytes(32)
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -1992,6 +1998,8 @@ export class BuyerProxy {
     deterministic?: boolean
     /** Stable key of the conversation, so all its turns go to the seller holding its prompt cache. */
     affinityKey?: string | null
+    /** Probe a stale seller even with an `affinityKey` (a derived key's first turn). */
+    allowProbe?: boolean
     /** The buyer's open-channel sellers, when the caller plans many models and read them once. */
     openChannels?: () => Set<string> | null
   }) {
@@ -2136,6 +2144,7 @@ export class BuyerProxy {
     }), this._sellerHealth, requestShape(request), {
       now,
       affinityKey: input.affinityKey ?? null,
+      allowProbe: input.allowProbe ?? false,
       ...this._adaptiveRouting,
       // The preview keeps the real sharing pool (so it can show who shares the
       // traffic) but always draws its first seller and never probes.
@@ -4549,6 +4558,12 @@ export class BuyerProxy {
     if (conversationIdentity) {
       Object.assign(serializedReq.headers, withUpstreamSessionHeader(serializedReq.headers, conversationIdentity))
     }
+    // A client that names no session (a plain SDK call) is not a chat, but its
+    // conversation still needs one upstream session and one seller for its prompt cache.
+    const derivedSession = isConversationRequest && !conversationIdentity
+      ? derivedSessionId(serializedReq.headers, conversationBody, { secret: this._sessionHashSecret, buyerIdentity: buyerIdentity ?? null })
+      : null
+    if (derivedSession) serializedReq.headers[UPSTREAM_SESSION_HEADER] = derivedSession
     // Internal marker from the system proxy: source profile used only for
     // local conversation attribution. Stripped here so it never reaches a seller.
     delete serializedReq.headers[SYSTEM_PROXY_SOURCE_HEADER]
@@ -4652,6 +4667,7 @@ export class BuyerProxy {
       preferredConversationPeerId,
       // Cache-reuse observations only feed a router, so skip them when none is configured.
       routingConversationKey: activeSelection ? routingConversationKey : null,
+      derivedAffinityKey: derivedSession ? `derived:${derivedSession}` : null,
       spendAttributionTag,
     }
 
@@ -5002,7 +5018,7 @@ export class BuyerProxy {
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
     const { requiredParameters, requestPolicy, signal, effectivePinnedPeer,
-      preferredConversationPeerId, routingConversationKey } = context
+      preferredConversationPeerId, routingConversationKey, derivedAffinityKey } = context
     const {
       body: servicePinBody,
       headers: servicePinHeaders,
@@ -5118,9 +5134,9 @@ export class BuyerProxy {
         selection = selectModelPeers(discoveredPeers)
       }
       const router = this._node.router
-      // Conversations the client identifies (session id, prompt-cache key)
-      // stay on one seller so its prompt cache keeps paying off.
-      const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
+      // A conversation (the client's session id or prompt-cache key, or a session
+      // the buyer derived) stays on one seller so its prompt cache keeps paying off.
+      const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq) ?? derivedAffinityKey
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
         modelPlans: selection.routePlanByPeerId,
@@ -5132,6 +5148,8 @@ export class BuyerProxy {
         requestPolicy,
         preferredPeerId: preferredConversationPeerId,
         affinityKey,
+        // A derived key's first turn may still probe a stale seller, as it could before it had a key.
+        allowProbe: derivedAffinityKey !== null && !hasEarlierTurns(context.conversationBody),
         ...(deterministic ? { deterministic } : {}),
       })
       let plan = planRoutes(selection)

@@ -144,6 +144,22 @@ describe('OpenAI SDK integration: Responses API over buyer proxy', () => {
       { role: 'system', content: 'be concise' },
       { role: 'user', content: 'Say hello' },
     ]);
+
+    // The SDK names no session; the buyer derives one from the opening and
+    // keeps it as the conversation grows.
+    const sessionId = provider.lastRequest!.headers['session_id'];
+    expect(sessionId).toMatch(/^synthetic-[0-9a-f]{32}$/);
+    await client.responses.create({
+      model: 'gpt-4.1',
+      instructions: 'be concise',
+      input: [
+        { role: 'user', content: 'Say hello' },
+        { role: 'assistant', content: response.output_text },
+        { role: 'user', content: 'Say it again' },
+      ],
+    });
+    expect(provider.requestCount).toBe(2);
+    expect(provider.lastRequest!.headers['session_id']).toBe(sessionId);
   });
 
   it('supports streaming responses.create through the proxy', async () => {

@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
 import test from 'node:test'
 import {
+  derivedSessionId,
   hasEarlierTurns,
   extractConversationIdentity,
   isCompletionRequestPath,
   isTitleGenerationRequest,
   withUpstreamSessionHeader,
+  type SessionHashScope,
 } from './conversation-identity.js'
 
 const CURSOR_ENVIRONMENT = `<user_info>
@@ -338,4 +341,33 @@ test('a request carries earlier turns when it has an answered assistant message,
   assert.equal(hasEarlierTurns({ messages: [{ role: 'user', content: 'list three colors' }, { role: 'assistant', content: '1.' }] }), false)
   assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'list three colors' }, { role: 'assistant', content: '1.' }] }), false)
   assert.equal(hasEarlierTurns({ input: [{ role: 'user', content: 'and?' }], previous_response_id: 'resp_1' }), true)
+})
+
+test('a request with no identity gets a session id derived from its opening, bound to the buyer', () => {
+  const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null }
+  const id = (body: Record<string, unknown>, headers: Record<string, string> = {}, s = scope) => derivedSessionId(headers, body, s)
+  const opening = [{ role: 'system', content: 'You are terse.' }, { role: 'user', content: 'What is 2+2?' }]
+
+  const first = id({ model: 'model-a', messages: opening })
+  assert.match(first ?? '', /^synthetic-[0-9a-f]{32}$/)
+  // The same as the conversation grows, changes model or gains tools.
+  assert.equal(id({ model: 'model-b', tools: [{ type: 'function' }], messages: [...opening, { role: 'assistant', content: '4' }, { role: 'user', content: 'And 3+3?' }] }), first)
+  assert.notEqual(id({ messages: [opening[0], { role: 'user', content: 'What is 5+5?' }] }), first)
+
+  // Responses: a string input is one user message; instructions and system are part of the opening.
+  const responses = id({ instructions: 'You are terse.', input: 'What is 2+2?' })
+  assert.equal(id({ instructions: 'You are terse.', input: [{ role: 'user', content: 'What is 2+2?' }, { role: 'assistant', content: '4' }, { role: 'user', content: 'And 3+3?' }] }), responses)
+  assert.notEqual(id({ instructions: 'You are verbose.', input: 'What is 2+2?' }), responses)
+  assert.notEqual(id({ system: 'A', messages: [opening[1]] }), id({ system: 'B', messages: [opening[1]] }))
+
+  // Another buyer or wallet never derives the same id.
+  assert.notEqual(id({ messages: opening }, {}, { secret: randomBytes(32), buyerIdentity: null }), first)
+  assert.notEqual(id({ messages: opening }, {}, { ...scope, buyerIdentity: 'team-a' }), first)
+
+  // Nothing to derive from: the client's own session_id, a stored Responses conversation, no user message.
+  assert.equal(id({ messages: opening }, { Session_Id: 'client' }), null)
+  assert.equal(id({ previous_response_id: 'resp_1', input: 'And 3+3?' }), null)
+  assert.equal(id({ conversation: 'conv_1', input: 'And 3+3?' }), null)
+  assert.equal(id({ messages: [opening[0]] }), null)
+  assert.equal(id({ model: 'x' }), null)
 })

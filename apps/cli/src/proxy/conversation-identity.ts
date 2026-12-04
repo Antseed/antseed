@@ -1,5 +1,5 @@
 import { parseJsonObject } from '@antseed/api-adapter'
-import { createHash } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import { SYSTEM_PROXY_SOURCE_HEADER } from './request-utils.js'
 
 /**
@@ -268,6 +268,41 @@ export function extractConversationIdentity(
 
 /** Header some upstreams route a conversation to its prompt cache by (the Codex backend among them). */
 export const UPSTREAM_SESSION_HEADER = 'session_id'
+
+/** What a derived session id is bound to, so no two buyers derive the same one. */
+export type SessionHashScope = {
+  /** Random bytes the buyer makes at start. In memory only: never stored, logged or sent. */
+  secret: Uint8Array
+  /** The buyer identity (wallet) the request pays from; null for the default one. */
+  buyerIdentity: string | null
+}
+
+/**
+ * An upstream session id for a request that has no conversation identity (a
+ * plain SDK call), or null. It is for the upstream's prompt cache and the
+ * choice of seller only: such a request is never a tracked chat.
+ *
+ * The id is an HMAC, under the buyer's secret, of the conversation's opening:
+ * `instructions`, `system`, and the messages through the first user message
+ * (a string `input` is one user message). The opening stays the same as the
+ * conversation grows; the model and the tools are left out, so a conversation
+ * keeps its session when they change. None when the client sent `session_id`
+ * itself, and none for a stored Responses conversation (`previous_response_id`,
+ * `conversation`), whose body holds only the new turn.
+ */
+export function derivedSessionId(
+  headers: Record<string, string>,
+  body: Record<string, unknown> | null,
+  scope: SessionHashScope,
+): string | null {
+  if (!body || body['previous_response_id'] || body['conversation'] || getHeader(headers, UPSTREAM_SESSION_HEADER).trim()) return null
+  const input = body['input']
+  const list = [body['messages'], typeof input === 'string' ? [{ role: 'user', content: input }] : input].find(Array.isArray)
+  const end = list ? list.findIndex((item) => (item as Record<string, unknown> | null)?.['role'] === 'user') : -1
+  if (!list || end < 0) return null
+  const opening = JSON.stringify([scope.buyerIdentity ?? '', body['instructions'] ?? null, body['system'] ?? null, list.slice(0, end + 1)])
+  return `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`
+}
 
 /**
  * The request's headers with the conversation's key as `session_id`, unless

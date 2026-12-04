@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Buyer proxy: a plain SDK call that names no session (no session header, `prompt_cache_key` or `metadata.user_id`) now gets an upstream `session_id`, derived from its conversation's opening with a secret the buyer makes at start, and the conversation's turns stay on one seller. A client's own `session_id` header is sent as is, and a chained Responses request (`previous_response_id` or `conversation`) gets no derived session. These requests are still not listed as chats, and a conversation's first turn may still probe a seller the buyer has no recent data on.
+
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
 ### Packages
