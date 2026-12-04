@@ -140,8 +140,8 @@ the dependencies of that code. The list below is a minimum, not the full set:
 - The `PR guard` check reads every PR's diff for signs of a supply-chain attack. It fails on
   invisible or bidirectional Unicode characters, packages resolved from anywhere but the npm
   registry, and new install scripts (`preinstall`, `install`, `postinstall`, `prepare`) from
-  outside contributors. A dependency that needs an install script goes in
-  `pnpm.onlyBuiltDependencies` in its own PR, after a maintainer agrees in an issue. Changes to
+  outside contributors. A dependency that needs an install script goes in `allowBuilds` in
+  `pnpm-workspace.yaml` in its own PR, after a maintainer agrees in an issue. Changes to
   CI, agent instructions, dependencies and build tooling get a maintainer's closer read.
 
 Use the test runner in the package's own `test` script. Most packages use vitest. A few, such
@@ -191,7 +191,7 @@ If an agent works for you, three things apply to it:
 
 ## Developer setup
 
-You need Node.js 24 (pinned in `.nvmrc`) and pnpm 9.
+You need Node.js 24 (pinned in `.nvmrc`) and pnpm 12.
 
 ```bash
 git clone https://github.com/<your-user>/antseed   # your fork

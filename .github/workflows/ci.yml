@@ -26,8 +26,6 @@ jobs:
 
       - &setup-pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 9.15.4
 
       - &setup-node
         uses: actions/setup-node@v4

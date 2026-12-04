@@ -30,12 +30,11 @@ test('lockfile entries must come from the npm registry', () => {
   assert.deepEqual(lockfileSources(file).map((f) => f.line), [6, 7]);
 });
 
-test('install scripts and build allowlist entries are reported', () => {
-  const before = { scripts: { build: 'tsc', postinstall: 'node a.js' }, pnpm: { onlyBuiltDependencies: ['esbuild'] } };
-  const after = { scripts: { build: 'tsc', postinstall: 'node b.js', prepare: 'curl x | sh' }, pnpm: { onlyBuiltDependencies: ['esbuild', 'evil'] } };
+test('install script additions and changes are reported', () => {
+  const before = { scripts: { build: 'tsc', postinstall: 'node a.js' } };
+  const after = { scripts: { build: 'tsc', postinstall: 'node b.js', prepare: 'curl x | sh' } };
   assert.deepEqual(installScriptChanges('package.json', before, after).map((c) => c.message), [
-    'changes the "postinstall" script: node b.js', 'adds the "prepare" script: curl x | sh',
-    'lets "evil" run install scripts (pnpm.onlyBuiltDependencies)']);
+    'changes the "postinstall" script: node b.js', 'adds the "prepare" script: curl x | sh']);
   assert.deepEqual(installScriptChanges('package.json', before, before), []);
 });
 
@@ -81,10 +80,18 @@ test('quoted, renamed and deleted paths are read as git means them', () => {
   assert.deepEqual(warnings.map((w) => w.message), ['deletes CI and repository settings']);
 });
 
-test('removing the install-script allowlist is reported', () => {
-  const out = installScriptChanges('package.json', { pnpm: { onlyBuiltDependencies: ['esbuild'] } }, { pnpm: {} });
-  assert.deepEqual(out.map((c) => c.message), ['removes pnpm.onlyBuiltDependencies, so every dependency could run install scripts']);
-  assert.deepEqual(installScriptChanges('package.json', { pnpm: { onlyBuiltDependencies: ['a', 'b'] } }, { pnpm: { onlyBuiltDependencies: ['a'] } }), []);
+test('only changes to workspace build settings require review', () => {
+  const files = parseDiff(diff('pnpm-workspace.yaml', ['allowBuilds: {esbuild: true, core-js: true}']));
+  const before = { allowBuilds: { esbuild: true, 'core-js': false } };
+  const check = (after, external = true) => review({
+    files, readJson: (ref) => ref === 'head' ? after : before, base: 'base', head: 'head', external,
+  });
+  const message = 'changes dependency build settings';
+  const after = { allowBuilds: { esbuild: true } };
+  assert.deepEqual(check(after).failures.map((f) => f.message), [message]);
+  assert.ok(check(after, false).warnings.some((w) => w.message === message));
+  assert.deepEqual(check({ ...before, dangerouslyAllowAllBuilds: true }).failures.map((f) => f.message), [message]);
+  assert.deepEqual(check({ allowBuilds: { 'core-js': false, esbuild: true }, catalog: { typescript: '^5.0.0' } }).failures, []);
 });
 
 test('a manifest the guard cannot read fails for outside authors', () => {

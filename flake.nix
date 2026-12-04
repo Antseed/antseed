@@ -2,7 +2,7 @@
   description = "AntSeed development environment and CLI package";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
   };
 
   outputs = { self, nixpkgs }:
@@ -78,7 +78,7 @@
               ninja
               nodejs_24
               pkg-config
-              pnpm_9
+              pnpm_12
               python311
             ] ++ lib.optionals stdenv.isLinux [
               libsecret
@@ -97,7 +97,7 @@
           inherit (pkgs) lib stdenv;
 
           nodejs = pkgs.nodejs_24;
-          pnpm = pkgs.pnpm_9;
+          pnpm = pkgs.pnpm_12;
           inherit (nodejs) version;
 
           platform = platformInfo.${system};
@@ -143,16 +143,19 @@
             pnpmDeps = pkgs.fetchPnpmDeps {
               inherit (finalAttrs) pname version src;
               inherit pnpm;
-              fetcherVersion = 3;
+              fetcherVersion = 5;
               pnpmWorkspaces = [ "@antseed/cli..." ];
               # NIX-PNPM-HASH: this fixed-output hash goes stale on every
               # pnpm-lock.yaml change (the store no longer matches). After
               # touching the lockfile, regenerate it with:
               #   ./scripts/update-nix-hash.sh
-              hash = "sha256-WxFJRc1kdFytx2iVIZreVIWX6lOz/B54PM5LLonvpTE=";
+              hash = "sha256-3HkGHqgH0jAx0yqnW9yqXbNgsMPTnttBr0tGLyFJkII=";
             };
 
             pnpmWorkspaces = [ "@antseed/cli..." ];
+
+            # Avoid the Darwin Bash locale crash in patchShebangs (nixpkgs#565511).
+            env = lib.optionalAttrs stdenv.isDarwin { LANG = "C"; };
 
             nativeBuildInputs = [
               nodejs

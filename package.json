@@ -5,32 +5,9 @@
   "type": "module",
   "engines": {
     "node": "24.x",
-    "pnpm": ">=9.0.0"
+    "pnpm": ">=12.0.0"
   },
-  "pnpm": {
-    "overrides": {
-      "webpack": "^5.95.0",
-      "electron": "31.7.6"
-    },
-    "patchedDependencies": {
-      "cli-highlight": "patches/cli-highlight.patch",
-      "@sigstore/core@3.2.1": "patches/@sigstore__core@3.2.1.patch"
-    },
-    "onlyBuiltDependencies": [
-      "@parcel/watcher",
-      "better-sqlite3",
-      "bufferutil",
-      "electron",
-      "esbuild",
-      "keccak",
-      "keytar",
-      "koffi",
-      "node-datachannel",
-      "utf-8-validate",
-      "workerd"
-    ]
-  },
-  "packageManager": "pnpm@9.15.4",
+  "packageManager": "pnpm@12.9.0",
   "volta": {
     "node": "24.21.0"
   },

@@ -6,8 +6,8 @@
 //   - bidirectional or zero-width Unicode characters added to a text file (they make code read differently from
 //     how it runs);
 //   - a lockfile package that resolves outside registry.npmjs.org (a tarball URL or a git dependency);
-//   - an install-time script (preinstall, install, postinstall, prepare) added or changed in a package.json, or a
-//     new entry in pnpm.onlyBuiltDependencies, from an author outside the team.
+//   - an install-time script (preinstall, install, postinstall, prepare) added or changed in a package.json, or
+//     a change to dependency build settings in pnpm-workspace.yaml, from an author outside the team.
 // It WARNS, for a maintainer to read, on changes to sensitive paths (CI, agent instructions, install and build
 // tooling, contracts, dependencies) and on added lines that look like hidden behavior (eval, child_process,
 // long encoded strings). A warning is not a verdict: it says where to look.
@@ -16,10 +16,14 @@
 // CI runs the copy on the base branch, so a PR cannot weaken the check that reviews it.
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 export const TEAM_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall', 'prepare'];
+const WORKSPACE = 'pnpm-workspace.yaml';
+const buildSettings = ({ allowBuilds, dangerouslyAllowAllBuilds }) => [allowBuilds, dangerouslyAllowAllBuilds];
 // U+202A-U+202E and U+2066-U+2069 reorder text; U+200B-U+200D, U+2060 and U+FEFF are invisible.
 const HIDDEN_CHARS = /[\u202A-\u202E\u2066-\u2069\u200B-\u200D\u2060\uFEFF]/u;
 const ALLOWED_REGISTRY = 'https://registry.npmjs.org/';
@@ -121,7 +125,7 @@ export function lockfileSources(file) {
   return out;
 }
 
-/** Install-time scripts and build allowlist entries a package.json change adds or alters. */
+/** Install-time scripts a package.json change adds or alters. */
 export function installScriptChanges(path, before, after) {
   const out = [];
   const beforeScripts = (before && before.scripts) || {};
@@ -131,12 +135,6 @@ export function installScriptChanges(path, before, after) {
     const now = afterScripts[name];
     if (now !== undefined && now !== old) out.push({ path, message: `${old === undefined ? 'adds' : 'changes'} the "${name}" script: ${now}` });
   }
-  const list = (pkg) => pkg && pkg.pnpm && pkg.pnpm.onlyBuiltDependencies;
-  const allowed = (pkg) => new Set(list(pkg) || []);
-  const had = allowed(before);
-  // Without the list, pnpm 9 lets every dependency run install scripts: removing it lifts the restriction.
-  if (Array.isArray(list(before)) && !Array.isArray(list(after))) out.push({ path, message: 'removes pnpm.onlyBuiltDependencies, so every dependency could run install scripts' });
-  for (const name of allowed(after)) if (!had.has(name)) out.push({ path, message: `lets "${name}" run install scripts (pnpm.onlyBuiltDependencies)` });
   return out;
 }
 
@@ -172,7 +170,17 @@ export function suspiciousLines(file) {
 export function review({ files, readJson, base, head, external }) {
   const failures = [];
   const warnings = [];
+  const installFindings = external ? failures : warnings;   // fail for outside authors, warn for the team
   for (const file of files) {
+    if (file.path === WORKSPACE) {
+      const before = file.status === 'added' ? {} : readJson(base, file.path);
+      const after = file.status === 'deleted' ? {} : file.symlink ? null : readJson(head, file.path);
+      if (!before || !after) {
+        installFindings.push({ path: file.path, message: "dependency build settings can't be checked" });
+      } else if (!isDeepStrictEqual(buildSettings(before), buildSettings(after))) {
+        installFindings.push({ path: file.path, message: 'changes dependency build settings' });
+      }
+    }
     if (file.status === 'deleted') {
       const area = sensitiveArea(file.path);
       if (area) warnings.push({ path: file.path, message: `deletes ${area}` });
@@ -182,7 +190,6 @@ export function review({ files, readJson, base, head, external }) {
     if (/(^|\/)package\.json$/.test(file.path)) {
       const before = file.status === 'added' ? null : readJson(base, file.path);
       const after = readJson(head, file.path);
-      const installFindings = external ? failures : warnings;   // fail for outside authors, warn for the team
       if (file.symlink || after === null) {
         // A manifest the guard can't read can't be checked: a symlink, or a file that isn't JSON.
         installFindings.push({ path: file.path, message: `${file.symlink ? 'is a symlink' : 'is not valid JSON'}, so its install scripts can't be checked` });
@@ -227,12 +234,16 @@ function main() {
     console.error('usage: pr-guard.mjs --base <ref> [--head HEAD] [--author-association MEMBER]');
     process.exit(2);
   }
+  const { parse: parseYaml } = createRequire(import.meta.url)('yaml');
   const association = (arg('author-association') ?? '').toUpperCase();
   const external = !TEAM_ASSOCIATIONS.has(association);
   const mergeBase = git('merge-base', base, head).trim();
   const files = parseDiff(git('-c', 'core.quotePath=false', 'diff', '--unified=0', '--no-color', '--no-ext-diff', '--find-renames', mergeBase, head));
   const readJson = (ref, path) => {
-    try { return JSON.parse(git('show', `${ref}:${path}`)); } catch { return null; }
+    try {
+      const source = git('show', `${ref}:${path}`);
+      return path === WORKSPACE ? parseYaml(source, { merge: true }) ?? {} : JSON.parse(source);
+    } catch { return null; }
   };
   const result = review({ files, readJson, base: mergeBase, head, external });
   for (const f of result.failures) console.log(`::error file=${f.path}${f.line ? `,line=${f.line}` : ''}::${f.message}`);
