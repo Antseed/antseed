@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- `cli`: the buyer proxy no longer applies the adaptive per-seller first-token timeout to `openai-images` requests, so slower image generations wait for the normal request budget instead of being abandoned and dispatched to a second seller.
+
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
 ### Packages

@@ -7201,58 +7201,45 @@ test('a seller far slower than usual is given up on so the next seller can answe
   }
 })
 
-test('openai-images skips the adaptive attempt timeout so a slow generation is not dispatched twice', async () => {
+test('openai-images skips the adaptive attempt timeout so a slow generation is not dispatched twice', async (t) => {
   const clock = makeTestClock()
-  const first = makePeer('a', ['openai'])
-  first.reputationScore = 95
-  first.providerServiceApiProtocols = { openai: { services: { 'venice-sd35': ['openai-images'] } } }
-  first.providerServiceCapabilities = { openai: { services: { 'venice-sd35': { outputs: ['image'] } } } }
-  const second = makePeer('b', ['openai'])
-  second.reputationScore = 70
-  second.providerServiceApiProtocols = { openai: { services: { 'venice-sd35': ['openai-images'] } } }
-  second.providerServiceCapabilities = { openai: { services: { 'venice-sd35': { outputs: ['image'] } } } }
+  const model = 'venice-sd35'
+  const makeImageSeller = (id: string, reputationScore: number): PeerInfo => {
+    const peer = makePeer(id, ['openai'])
+    peer.reputationScore = reputationScore
+    peer.providerServiceApiProtocols = { openai: { services: { [model]: ['openai-images'] } } }
+    peer.providerServiceCapabilities = { openai: { services: { [model]: { outputs: ['image'] } } } }
+    return peer
+  }
+  const first = makeImageSeller('a', 95)
+  const second = makeImageSeller('b', 70)
 
   const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter(), clock.now, priceAndTrustPreferences)
   // Arm the adaptive timer with fast latency history on the first seller.
   for (let i = 0; i < 3; i += 1) {
-    (proxy as any)._recordSellerSuccess(first.peerId, 'venice-sd35', { firstTokenMs: 100, outputTokens: 0, streamed: false })
+    (proxy as any)._recordSellerSuccess(first.peerId, model, { firstTokenMs: 100, outputTokens: 0, streamed: false })
   }
 
   const attempts: string[] = []
-  let finishFirst!: () => void
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: { signal: AbortSignal }) => {
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
     attempts.push(peer.peerId)
-    if (peer.peerId !== first.peerId) {
-      return jsonResponse(request.requestId, 200, { data: [{ b64_json: 'second-seller' }] })
-    }
-    return new Promise((resolve, reject) => {
-      options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })
-      finishFirst = () => resolve(jsonResponse(request.requestId, 200, { data: [{ b64_json: 'first-seller' }] }))
-    })
+    const image = peer.peerId === first.peerId ? 'first-seller' : 'second-seller'
+    return jsonResponse(request.requestId, 200, { data: [{ b64_json: image }] })
   }
 
-  const adaptiveTimers: Array<() => void> = []
-  const realSetTimeout = globalThis.setTimeout
-  ;(globalThis as any).setTimeout = (fn: () => void, ms: number) => {
-    if (ms >= 30_000) { adaptiveTimers.push(fn); return { unref() {} } as any }
-    return realSetTimeout(fn, ms)
-  }
-  try {
-    const req = makeProxyRequest({
-      path: '/v1/images/generations',
-      body: { model: 'venice-sd35', prompt: 'a mountain at dawn' },
-    })
-    const pending = invokeProxy(proxy, req)
-    while (!finishFirst) await new Promise((resolve) => realSetTimeout(resolve, 1))
-    assert.equal(adaptiveTimers.length, 0, 'openai-images must not arm the adaptive attempt timer')
-    finishFirst()
-    const res = await pending
-    assert.equal(res.statusCode, 200)
-    assert.deepEqual(attempts, [first.peerId])
-    assert.deepEqual(JSON.parse(res.body), { data: [{ b64_json: 'first-seller' }] })
-  } finally {
-    ;(globalThis as any).setTimeout = realSetTimeout
-  }
+  const scheduleTimeout = t.mock.method(globalThis, 'setTimeout')
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/images/generations',
+    body: { model, prompt: 'a mountain at dawn' },
+  }))
+  assert.equal(
+    scheduleTimeout.mock.calls.filter(({ arguments: [, delay] }) => (delay ?? 0) >= 30_000).length,
+    0,
+    'openai-images must not arm the adaptive attempt timer',
+  )
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(attempts, [first.peerId])
+  assert.deepEqual(JSON.parse(res.body), { data: [{ b64_json: 'first-seller' }] })
 })
 
 test('seller health survives a restart', async () => {
