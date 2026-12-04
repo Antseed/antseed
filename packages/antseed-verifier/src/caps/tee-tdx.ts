@@ -20,7 +20,8 @@ import { isTcbAcceptable } from '../tcb-policy.js'
 import { generateConfidentialSpaceToken } from '../collect/confidential-space.js'
 import { REVOKED_SELLER_IMAGES, type ApprovedSellerImage } from '../approved-seller-images.js'
 import type { SellerUpstream } from '../seller-config-rules.js'
-import { composeImageDigest, imageBuildRecord, tokenImageDigest, verifyImageBuild } from '../image-provenance.js'
+import { composeImageDigest, imageBuildRecord, tokenImageDigest, verifyImageBuild, type BuiltSellerImage } from '../image-provenance.js'
+import type { SellerRoutes } from '../seller-routes.js'
 
 /** A provider quote's declared report_data binding: a frozen scheme id + its string ingredients. */
 export interface ReportDataBinding {
@@ -110,7 +111,7 @@ export interface ParsedTdxQuote {
   /** Claims of a verified Google Confidential Space token, when the evidence was one instead of a quote. */
   confidentialSpace?: JWTPayload
   /** The seller images the evidence's verified build record approves (image-provenance.ts). */
-  builtImages?: ApprovedSellerImage[]
+  builtImages?: BuiltSellerImage[]
   /** Why the evidence's build record approves no image, when it carried one. */
   imageBuildError?: string
   /** Provider evidence: the https origin the seller fetched it from (TeeTdxEvidence.origin). */
@@ -377,10 +378,19 @@ function approvedBuild(
   return 'error' in app ? app : { os: os.os, ...app }
 }
 
-/** Record a verified seller node for the caps verified after it; returns its upstream origins. */
-function recordSellerNode(input: CapabilityVerifyInput, checked: { upstreams: SellerUpstream[] }): string[] {
+/**
+ * Record a verified seller node for the caps verified after it; returns its upstream origins.
+ * The image's build time comes only from the build record verified in this round, never from
+ * the approved list, so a buyer's own list entry cannot carry one.
+ */
+function recordSellerNode(
+  input: CapabilityVerifyInput,
+  checked: { image: ApprovedSellerImage; upstreams: SellerUpstream[]; routes: () => SellerRoutes },
+  p: ParsedTdxQuote,
+): string[] {
   const upstreams = [...new Set(checked.upstreams.map((u) => u.origin))].sort()
-  if (input.round) input.round.sellerNode = { upstreams }
+  const imageBuiltAt = p.builtImages?.find((i) => i.digest === checked.image.digest)?.builtAt
+  if (input.round) input.round.sellerNode = { upstreams, routes: checked.routes, ...(imageBuiltAt !== undefined ? { imageBuiltAt } : {}) }
   return upstreams
 }
 
@@ -411,7 +421,7 @@ function verifyConfidentialSpaceNode(claim: string, input: CapabilityVerifyInput
   if ('error' in checked) {
     return { claim, ok: false, detail: `Google Confidential Space attestation, but not an approved TEE seller build: ${withBuildRecord(checked.error, p)}` }
   }
-  const origins = recordSellerNode(input, checked)
+  const origins = recordSellerNode(input, checked, p)
   return [
     { claim, ok: true, detail: `Intel TDX on Google Confidential Space (attested by Google); Antseed TEE seller image ${checked.image.version}, bound to this connection; bound to this round (${antseedRdV1.id})` },
     { claim: claimId(NODE_UPSTREAMS_CLAIM), ok: true, detail: origins.join(', ') },
@@ -489,7 +499,7 @@ export function makeTdxCap(
         const notUpstream = opts?.sellerNode ? undefined : unattestedUpstreams(input.round?.sellerNode, p.origin)
         return notUpstream ? { claim, ok: false, detail: `genuine Intel TDX quote (TCB ${p.status}), but ${notUpstream}` } : result
       }
-      const origins = recordSellerNode(input, build)
+      const origins = recordSellerNode(input, build, p)
       return [result, { claim: claimId(NODE_UPSTREAMS_CLAIM), ok: true, detail: origins.join(', ') }]
     },
 

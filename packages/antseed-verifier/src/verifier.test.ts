@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
-import { randomBytes } from 'node:crypto'
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
+import { createHash, randomBytes } from 'node:crypto'
 import type { SellerRequest, SellerResponse, VerifyContext } from './antseed-node-types.js'
 import { runVerify } from './verifier.js'
 import {
@@ -9,6 +9,7 @@ import {
   claimId,
   computeReportData,
   decodeAttestRequest,
+  encodeAttestRequest,
   encodeAttestResponse,
   sellerBoundPreimage,
 } from './shared.js'
@@ -16,6 +17,20 @@ import { encodeTeeTdxEvidence, type TdMeasurements, type VerifyQuoteFn } from '.
 import { evmAddressFromPrivateKey, signerFromPrivateKey } from './caps/seller-bound.js'
 import { PROVIDER_CLAIMS_CAP_ID, claimsReportData } from './caps/provider-claims.js'
 import { appCompose, bootEvents, referenceCompose, testBuilds } from './dstack-build.fixture.js'
+import { upstreamPolicyCapability } from './caps/upstream-policy.js'
+
+/** Counts route derivations, to show that a round without an upstream policy never derives routes. */
+const derived = vi.hoisted(() => ({ calls: 0 }))
+vi.mock('./seller-routes.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./seller-routes.js')>()
+  return {
+    ...actual,
+    deriveSellerRoutes: (...args: Parameters<typeof actual.deriveSellerRoutes>) => {
+      derived.calls++
+      return actual.deriveSellerRoutes(...args)
+    },
+  }
+})
 
 // A seller key pair. seller-bound signatures must recover to this peer id.
 const PRIV = '03'.repeat(32)
@@ -377,5 +392,169 @@ describe('runVerify — transport failures fail every required cap', () => {
     const r = await runVerify(ctx, okVerify)
     expect(r.ok).toBe(false)
     expect(r.claims[0]?.detail).toMatch(/attestation request failed: peer unreachable/)
+  })
+})
+
+describe('runVerify — upstream policy from the verify context', () => {
+  const POLICY = claimId('seller-node-upstream-policy')
+  const POLICY_ID = 'ab'.repeat(32)
+  const UPSTREAMS = claimId('seller-node-upstreams')
+  /** The reference compose's seller config text, whose digest the summary reports. */
+  const configText = (Object.values(referenceCompose()['configs']) as { content: string }[])[0]!.content
+  const configDigest = createHash('sha256').update(configText, 'utf8').digest('hex')
+  const upstreamPolicy = {
+    version: 1 as const,
+    id: POLICY_ID,
+    services: {
+      '<service-id>': [{ baseUrl: 'https://upstream.example', upstreamModel: '<upstream-model-id>' }],
+      'glm-5.3': [{ baseUrl: 'https://upstream.example', upstreamModel: 'z-ai/glm-5.3' }],
+    },
+  }
+
+  it('adds the summary claim and one sub-claim per service, and leaves ok unchanged', async () => {
+    const { ctx } = makeCtx(async (nonce) => ok200(await nodeEvidence(nonce)))
+    const without = await runVerify(ctx, okVerify)
+    derived.calls = 0
+    const r = await runVerify({ ...ctx, upstreamPolicy }, okVerify)
+    // The routes are derived once, for the policy.
+    expect(derived.calls).toBe(1)
+    expect(r.ok).toBe(true)
+    expect(r.ok).toBe(without.ok)
+    expect(r.claims.slice(0, without.claims.length)).toEqual(without.claims)
+    // The registered capability counts no seller image yet, so each requested service fails on the image.
+    expect(r.claims.slice(without.claims.length)).toEqual([
+      { claim: POLICY, ok: false, detail: `v1 policy=${POLICY_ID} config=${configDigest} inject=none pass=0 fail=2` },
+      { claim: `${POLICY}/<service-id>`, ok: false, detail: expect.stringMatching(/^fail unsupported-image: /) },
+      { claim: `${POLICY}/glm-5.3`, ok: false, detail: expect.stringMatching(/^fail unsupported-image: /) },
+    ])
+  })
+
+  it('a failing service never fails the overall verdict', async () => {
+    const { ctx } = makeCtx(async (nonce) => ok200(await nodeEvidence(nonce)))
+    for (const policy of [upstreamPolicy, { ...upstreamPolicy, version: 2 }, null, 'not a policy']) {
+      const r = await runVerify({ ...ctx, upstreamPolicy: policy as VerifyContext['upstreamPolicy'] }, okVerify)
+      expect(r.ok).toBe(true)
+      expect(findClaim(r, POLICY)?.ok).toBe(false)
+    }
+    // A malformed policy is reported, not thrown.
+    const bad = await runVerify({ ...ctx, upstreamPolicy: null as unknown as VerifyContext['upstreamPolicy'] }, okVerify)
+    expect(findClaim(bad, POLICY)?.detail).toMatch(/^v1 policy=invalid error=invalid-policy: /)
+    // Without a verified seller node, the policy is not evaluated and ok fails on the node as before.
+    const noNode = makeCtx(async () => ok200(encodeAttestResponse({})))
+    const failed = await runVerify({ ...noNode.ctx, upstreamPolicy }, okVerify)
+    expect(failed.ok).toBe(false)
+    expect(findClaim(failed, POLICY)?.detail).toBe(`v1 policy=${POLICY_ID} error=node-not-verified: the seller node claim did not pass in this round`)
+  })
+
+  it('without ctx.upstreamPolicy the claim list is exactly today\'s', async () => {
+    // A seller naming the capability in its answer changes nothing: the capability is not even called.
+    const { ctx } = makeCtx(async (nonce) => {
+      const bundle = { 'seller-node-tee-genuine': nodeQuoteEvidence(nonce), 'seller-node-upstream-policy': new TextEncoder().encode('{"ok":true}') }
+      return ok200(encodeAttestResponse({ ...bundle, 'seller-bound': await signBundle(nonce, bundle) }))
+    })
+    const spy = vi.spyOn(upstreamPolicyCapability, 'verify')
+    derived.calls = 0
+    try {
+      const r = await runVerify(ctx, okVerify)
+      expect(r.ok).toBe(true)
+      expect(r.claims.map((c) => c.claim)).toEqual([NODE, UPSTREAMS, BOUND, MEASURED])
+      const plain = makeCtx(async (nonce) => ok200(await nodeEvidence(nonce)))
+      expect((await runVerify(plain.ctx, okVerify)).claims.map((c) => c.claim)).toEqual([NODE, UPSTREAMS, BOUND, MEASURED])
+      expect(spy).not.toHaveBeenCalled()
+      // Nor are the seller's routes derived.
+      expect(derived.calls).toBe(0)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it('answers the policy with one summary claim when the round ends early, and leaves ok as it was', async () => {
+    const notJudged = { claim: POLICY, ok: false, detail: `v1 policy=${POLICY_ID} error=node-not-verified: the seller node claim did not pass in this round` }
+    const unavailable = makeCtx(() => ({ statusCode: 503, headers: {}, body: new Uint8Array() }))
+    const plain = await runVerify(unavailable.ctx, okVerify)
+    const valid = await runVerify({ ...unavailable.ctx, upstreamPolicy }, okVerify)
+    expect(valid).toEqual({ ok: false, claims: [...plain.claims, notJudged] })
+    const malformed = await runVerify({ ...unavailable.ctx, upstreamPolicy: { ...upstreamPolicy, version: 2 } as unknown as VerifyContext['upstreamPolicy'] }, okVerify)
+    expect(malformed).toEqual({ ok: false, claims: [...plain.claims, { claim: POLICY, ok: false, detail: `v1 policy=${POLICY_ID} error=invalid-policy: the policy version is not 1` }] })
+    // A failed request, an answer that does not decode and a malformed peer id end the round early too.
+    const ended = [
+      makeCtx(() => { throw new Error('connection reset') }),
+      makeCtx(() => ok200(new TextEncoder().encode('not an attestation answer'))),
+      makeCtx(async (nonce) => ok200(await nodeEvidence(nonce)), 'not-a-peer-id'),
+    ]
+    for (const [i, { ctx }] of ended.entries()) {
+      const r = await runVerify({ ...ctx, upstreamPolicy }, okVerify)
+      expect(r.ok, `case ${i}`).toBe(false)
+      expect(r.claims.filter((c) => c.claim.startsWith(POLICY)), `case ${i}`).toEqual([notJudged])
+    }
+    // A buyer that requires the capability still gets one summary claim.
+    process.env['ANTSEED_VERIFIER_REQUIRED_CAPS'] = 'seller-node-tee-genuine,seller-node-upstream-policy'
+    try {
+      const required = await runVerify({ ...unavailable.ctx, upstreamPolicy }, okVerify)
+      expect(required.claims.filter((c) => c.claim.startsWith(POLICY))).toEqual([notJudged])
+    } finally {
+      delete process.env['ANTSEED_VERIFIER_REQUIRED_CAPS']
+    }
+  })
+
+  it('counts a policy getter that throws as an invalid policy', async () => {
+    const { ctx } = makeCtx(async (nonce) => ok200(await nodeEvidence(nonce)))
+    const throwing = Object.defineProperty({ ...ctx }, 'upstreamPolicy', { enumerable: true, get() { throw new Error('boom') } }) as VerifyContext
+    const r = await runVerify(throwing, okVerify)
+    expect(r.ok).toBe(true)
+    expect(r.claims.filter((c) => c.claim.startsWith(POLICY))).toEqual([{ claim: POLICY, ok: false, detail: 'v1 policy=invalid error=invalid-policy: the policy could not be read' }])
+  })
+
+  it('judges the policy as the caller passed it, whatever the caller changes while the seller answers', async () => {
+    const run = async (passed: Record<string, unknown>, change: (p: Record<string, unknown>) => void) => {
+      let answer!: () => void
+      const answered = new Promise<void>((resolve) => { answer = resolve })
+      const { ctx } = makeCtx(async (nonce) => {
+        await answered
+        return ok200(await nodeEvidence(nonce))
+      })
+      const pending = runVerify({ ...ctx, upstreamPolicy: passed as unknown as VerifyContext['upstreamPolicy'] }, okVerify)
+      change(passed)
+      answer()
+      const r = await pending
+      return r.claims.filter((c) => c.claim.startsWith(POLICY))
+    }
+    const valid = await run(structuredClone(upstreamPolicy), (p) => {
+      p['id'] = 'cd'.repeat(32)
+      const services = p['services'] as Record<string, unknown>
+      delete services['glm-5.3']
+      services['qwen-4'] = [{ baseUrl: 'https://upstream.example', upstreamModel: 'qwen/qwen-4' }]
+      p['version'] = 2
+    })
+    expect(valid).toEqual([
+      { claim: POLICY, ok: false, detail: `v1 policy=${POLICY_ID} config=${configDigest} inject=none pass=0 fail=2` },
+      { claim: `${POLICY}/<service-id>`, ok: false, detail: expect.stringMatching(/^fail unsupported-image: /) },
+      { claim: `${POLICY}/glm-5.3`, ok: false, detail: expect.stringMatching(/^fail unsupported-image: /) },
+    ])
+    // A policy refused at entry stays refused when the caller repairs it.
+    const refused = await run({ ...structuredClone(upstreamPolicy), version: 2 }, (p) => { p['version'] = 1 })
+    expect(refused).toEqual([{ claim: POLICY, ok: false, detail: `v1 policy=${POLICY_ID} error=invalid-policy: the policy version is not 1` }])
+  })
+
+  it('sends the same attestation request with and without a policy', async () => {
+    const menu = [
+      'seller-node-tee-genuine',
+      'seller-provider-tee-genuine',
+      'seller-provider-gpu-cc',
+      'seller-provider-claims',
+      'seller-bound',
+      'seller-provider-measured-image',
+    ]
+    const bodies: Uint8Array[] = []
+    for (const policy of [undefined, upstreamPolicy, null]) {
+      const { ctx, seen } = makeCtx(async (nonce) => ok200(await nodeEvidence(nonce)))
+      await runVerify(policy === undefined ? ctx : { ...ctx, upstreamPolicy: policy as VerifyContext['upstreamPolicy'] }, okVerify)
+      expect(seen.caps).toEqual(menu)
+      // The body is today's encoding of the round's nonce and the menu, byte for byte.
+      expect(seen.req?.body).toEqual(encodeAttestRequest(seen.nonce!, menu, true))
+      bodies.push(encodeAttestRequest(new Uint8Array(32), seen.caps!, seen.bindChannel))
+    }
+    expect(bodies[1]).toEqual(bodies[0])
+    expect(bodies[2]).toEqual(bodies[0])
   })
 })

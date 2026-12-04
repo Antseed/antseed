@@ -37,17 +37,22 @@ export interface ImageBuildPolicy {
 
 const DEFAULT_POLICY: ImageBuildPolicy = { ...IMAGE_BUILD, builtAfter: IMAGES_BUILT_AFTER }
 
+/** An image a verified build record approves, with when it was built (ms since the epoch). */
+export interface BuiltSellerImage extends ApprovedSellerImage {
+  builtAt: number
+}
+
 /** The bundled trust root, converted once (the type import does not load Sigstore). */
 let trustMaterial: ReturnType<typeof import('@sigstore/verify').toTrustMaterial> | undefined
 
 /**
  * Verify a TEE seller image's build record. Returns the images it approves (each digest it names
- * for the image, labelled with its build date and commit), or why it approves none.
+ * for the image, labelled with its build date and commit, with its build time), or why it approves none.
  */
 export async function verifyImageBuild(
   bundle: unknown,
   policy: ImageBuildPolicy = DEFAULT_POLICY,
-): Promise<{ images: ApprovedSellerImage[] } | { error: string }> {
+): Promise<{ images: BuiltSellerImage[] } | { error: string }> {
   try {
     const [{ bundleFromJSON }, { Verifier, toSignedEntity, toTrustMaterial }, { TrustedRoot }] = await Promise.all([
       import('@sigstore/bundle'),
@@ -84,6 +89,7 @@ export async function verifyImageBuild(
       .map((s) => ({
         version: `built ${new Date(builtAt).toISOString().slice(0, 10)} from ${commit}`,
         digest: `sha256:${s.digest.sha256}`,
+        builtAt,
       }))
     if (images.length === 0) return { error: `build record names no ${policy.image} image` }
     return { images }

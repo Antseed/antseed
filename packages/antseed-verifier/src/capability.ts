@@ -1,4 +1,5 @@
 import type { ClaimResult } from './antseed-node-types.js'
+import type { SellerRoutes } from './seller-routes.js'
 
 /**
  * A Capability is one independent seller attestation. The SDK offers a menu of them.
@@ -39,8 +40,21 @@ export interface CapabilityVerifyInput {
 
 /** What the caps of one round learn for the caps verified after them. */
 export interface VerifyRound {
-  /** Set by a passing seller node cap: the https origins its measured config sends prompts to. */
-  sellerNode?: { upstreams: string[] }
+  /** Set by a passing seller node cap. */
+  sellerNode?: {
+    /** The https origins its measured config sends prompts to. */
+    upstreams: string[]
+    /**
+     * Where each service of its measured config sends requests, and with what. Derived on the
+     * first call and kept, so a round without an upstream policy never derives them.
+     */
+    routes?: () => SellerRoutes
+    /**
+     * When the seller image was built (ms since the epoch), only when a build record verified in
+     * this round approves it. Absent for an image approved only by a listed digest.
+     */
+    imageBuiltAt?: number
+  }
 }
 
 /** Input to a capability's seller-side evidence collection. */

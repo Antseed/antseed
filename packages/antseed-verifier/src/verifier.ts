@@ -12,6 +12,8 @@ import {
   type VerifyQuoteFn,
 } from './caps/tee-tdx.js'
 import { PROVIDER_CLAIMS_CAP_ID } from './caps/provider-claims.js'
+import { UPSTREAM_POLICY_CAP_ID, upstreamPolicyNotJudged } from './caps/upstream-policy.js'
+import { readUpstreamPolicyRequest, type UpstreamPolicyRead } from './upstream-policy.js'
 import { readFileSync } from 'node:fs'
 import type { MeasuredImagePolicy } from './caps/measured-image.js'
 import { readApprovedNodeBuilds } from './approved-node-measurements.js'
@@ -89,9 +91,29 @@ export function readMeasuredImagePolicy(): MeasuredImagePolicy | undefined {
   }
 }
 
-/** When no evidence is available, fail every required cap with the same reason. */
-function failAll(detail: string, requiredCaps: string[]): VerifyResult {
-  return { ok: false, claims: requiredCaps.map((id) => ({ claim: claimId(id), ok: false, detail })) }
+/**
+ * When no evidence is available, fail every required cap with the same reason. A caller's
+ * upstream policy still gets its one summary claim, saying why no service was judged.
+ */
+function failAll(detail: string, requiredCaps: string[], policyRead: UpstreamPolicyRead | undefined): VerifyResult {
+  const claims: ClaimResult[] = requiredCaps.map((id) => ({ claim: claimId(id), ok: false, detail }))
+  if (policyRead === undefined) return { ok: false, claims }
+  return { ok: false, claims: [...claims.filter((c) => c.claim !== claimId(UPSTREAM_POLICY_CAP_ID)), upstreamPolicyNotJudged(policyRead)] }
+}
+
+/**
+ * The caller's upstream policy, read once, or undefined when the caller passed none. The round
+ * judges this checked copy, whatever the caller does to its own object later; a getter that
+ * throws counts as an invalid policy.
+ */
+function readCallerPolicy(ctx: VerifyContext): UpstreamPolicyRead | undefined {
+  let value: unknown
+  try {
+    value = ctx.upstreamPolicy
+  } catch {
+    return { error: { code: 'invalid-policy', text: 'the policy could not be read' } }
+  }
+  return value === undefined ? undefined : readUpstreamPolicyRequest(value)
 }
 
 /** Core orchestration; the DCAP check is injectable for testing. */
@@ -100,17 +122,21 @@ export async function runVerify(
   verifyQuote: VerifyQuoteFn = defaultVerifyQuote,
   verifyConfidentialSpaceToken?: VerifyConfidentialSpaceTokenFn,
 ): Promise<VerifyResult> {
+  // Before the first await, so the policy is the one the caller passed.
+  const policyRead = readCallerPolicy(ctx)
   const requiredCaps = readRequiredCaps()
   let peerId: string
   try {
     peerId = normalizePeerId(ctx.peerId)
   } catch (err) {
-    return failAll(msg(err), requiredCaps)
+    return failAll(msg(err), requiredCaps, policyRead)
   }
 
   const nonce = randomBytes(NONCE_BYTES)
-  // Offer the whole menu; the seller returns evidence only for the caps its infra supports.
-  const requested = capabilityIds()
+  // Offer the whole menu; the seller returns evidence only for the caps its infra supports. The
+  // upstream policy cap has nothing to collect and stays off the menu, so the request is the same
+  // with or without a policy.
+  const requested = capabilityIds().filter((id) => id !== UPSTREAM_POLICY_CAP_ID)
 
   let resp
   try {
@@ -121,18 +147,18 @@ export async function runVerify(
       body: encodeAttestRequest(nonce, requested, true),
     })
   } catch (err) {
-    return failAll(`attestation request failed: ${msg(err)}`, requiredCaps)
+    return failAll(`attestation request failed: ${msg(err)}`, requiredCaps, policyRead)
   }
 
   if (resp.statusCode !== 200) {
-    return failAll(`attestation service returned HTTP ${resp.statusCode}`, requiredCaps)
+    return failAll(`attestation service returned HTTP ${resp.statusCode}`, requiredCaps, policyRead)
   }
 
   let evidence: Record<string, Uint8Array>
   try {
     evidence = decodeAttestResponse(resp.body)
   } catch (err) {
-    return failAll(`malformed attestation response: ${msg(err)}`, requiredCaps)
+    return failAll(`malformed attestation response: ${msg(err)}`, requiredCaps, policyRead)
   }
 
   // DCAP-verify each TDX cap's own evidence independently; share each parse with its dependents.
@@ -143,8 +169,15 @@ export async function runVerify(
     if (ev) parsedByCap.set(id, await verifyTdxEvidence(ev, verifyQuote, now, verifyConfidentialSpaceToken))
   }
 
-  // Verify the required caps, any cap the seller returned evidence for, and derived caps.
-  const wanted = new Set([...requiredCaps, ...Object.keys(evidence), ...DERIVED_CAPS])
+  // Verify the required caps, any cap the seller returned evidence for, and derived caps. The
+  // upstream policy cap runs when the caller passed a policy or requires the cap, never because
+  // the seller's answer names it.
+  const wanted = new Set([
+    ...requiredCaps,
+    ...Object.keys(evidence).filter((id) => id !== UPSTREAM_POLICY_CAP_ID),
+    ...DERIVED_CAPS,
+    ...(policyRead !== undefined ? [UPSTREAM_POLICY_CAP_ID] : []),
+  ])
   const measuredImagePolicy = readMeasuredImagePolicy()
   const approvedNodeBuilds = readApprovedNodeBuilds()
   const channelBinding = resp.channelBinding
@@ -154,9 +187,18 @@ export async function runVerify(
     if (!wanted.has(capId)) continue
     const cap = getCapability(capId)
     if (!cap) continue
+    // A refused policy is answered here, from the reading taken at entry.
+    if (capId === UPSTREAM_POLICY_CAP_ID && policyRead !== undefined && 'error' in policyRead) {
+      claims.push(upstreamPolicyNotJudged(policyRead))
+      continue
+    }
     const source = PARSE_SOURCE[capId]
     const parsed = source ? parsedByCap.get(source) : undefined
-    const policy = capId === MEASURED_IMAGE_ID ? measuredImagePolicy : capId === NODE_TEE_CAP_ID ? approvedNodeBuilds : undefined
+    const policy = capId === MEASURED_IMAGE_ID ? measuredImagePolicy
+      : capId === NODE_TEE_CAP_ID ? approvedNodeBuilds
+      // The checked copy: reading it again gives the same request.
+      : capId === UPSTREAM_POLICY_CAP_ID && policyRead !== undefined && 'request' in policyRead ? policyRead.request
+      : undefined
     try {
       const out = await cap.verify({ nonce, peerId, evidence: evidence[capId], parsedQuote: parsed, evidenceBundle: evidence, policy, channelBinding, round })
       claims.push(...(Array.isArray(out) ? out : [out]))
