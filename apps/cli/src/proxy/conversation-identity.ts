@@ -1,5 +1,6 @@
 import { parseJsonObject } from '@antseed/api-adapter'
 import { createHash, createHmac } from 'node:crypto'
+import { canonicalJson } from '../telemetry/buyer.js'
 import { SYSTEM_PROXY_SOURCE_HEADER } from './request-utils.js'
 
 /**
@@ -277,6 +278,29 @@ export type SessionHashScope = {
   buyerIdentity: string | null
 }
 
+const TEXT_PART_TYPES = new Set(['text', 'input_text', 'output_text'])
+
+/** Content as tagged parts: a string and a text part hash the same, any other part by its content, a cache marker not at all. */
+function openingContent(content: unknown): Array<[string, string]> {
+  if (content === undefined || content === null) return []
+  return (Array.isArray(content) ? content : [content]).map((part): [string, string] => {
+    if (typeof part === 'string') return ['text', part]
+    if (!part || typeof part !== 'object' || Array.isArray(part)) return ['part', canonicalJson(part)]
+    const rest = { ...part as Record<string, unknown> }
+    delete rest['cache_control']
+    const isText = typeof rest['text'] === 'string' && (rest['type'] === undefined || TEXT_PART_TYPES.has(rest['type'] as string))
+    return isText ? ['text', rest['text'] as string] : ['part', canonicalJson(rest)]
+  })
+}
+
+/** A message as its role, content and participant name; any other item by its content. */
+function openingItem(item: unknown): unknown[] {
+  const message = item && typeof item === 'object' && !Array.isArray(item) ? item as Record<string, unknown> : null
+  return typeof message?.['role'] === 'string'
+    ? [message['role'], openingContent(message['content']), message['name'] ?? null]
+    : ['item', canonicalJson(item)]
+}
+
 /**
  * An upstream session id for a request that has no conversation identity (a
  * plain SDK call), or null. It is for the upstream's prompt cache and the
@@ -285,10 +309,12 @@ export type SessionHashScope = {
  * The id is an HMAC, under the buyer's secret, of the conversation's opening:
  * `instructions`, `system`, and the messages through the first user message
  * (a string `input` is one user message). The opening stays the same as the
- * conversation grows; the model and the tools are left out, so a conversation
- * keeps its session when they change. None when the client sent `session_id`
- * itself, and none for a stored Responses conversation (`previous_response_id`,
- * `conversation`), whose body holds only the new turn.
+ * conversation grows, and it is read by content, not by shape: a client may
+ * send its first turn back as a text part, with its keys in another order or
+ * without the cache marker it had. The model and the tools are left out, so a
+ * conversation keeps its session when they change. None when the client sent
+ * `session_id` itself, and none for a stored Responses conversation
+ * (`previous_response_id`, `conversation`), whose body holds only the new turn.
  */
 export function derivedSessionId(
   headers: Record<string, string>,
@@ -297,11 +323,14 @@ export function derivedSessionId(
 ): string | null {
   if (!body || body['previous_response_id'] || body['conversation'] || getHeader(headers, UPSTREAM_SESSION_HEADER).trim()) return null
   const input = body['input']
-  const list = [body['messages'], typeof input === 'string' ? [{ role: 'user', content: input }] : input].find(Array.isArray)
-  const end = list ? list.findIndex((item) => (item as Record<string, unknown> | null)?.['role'] === 'user') : -1
-  if (!list || end < 0) return null
-  const opening = JSON.stringify([scope.buyerIdentity ?? '', body['instructions'] ?? null, body['system'] ?? null, list.slice(0, end + 1)])
-  return `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`
+  for (const list of [body['messages'], typeof input === 'string' ? [{ role: 'user', content: input }] : input]) {
+    if (!Array.isArray(list)) continue
+    const end = list.findIndex((item) => (item as Record<string, unknown> | null)?.['role'] === 'user')
+    if (end < 0) continue
+    const opening = JSON.stringify([scope.buyerIdentity ?? '', body['instructions'] ?? null, openingContent(body['system']), list.slice(0, end + 1).map(openingItem)])
+    return `synthetic-${createHmac('sha256', scope.secret).update(opening).digest('hex').slice(0, 32)}`
+  }
+  return null
 }
 
 /**

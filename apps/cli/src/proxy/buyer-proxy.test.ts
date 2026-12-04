@@ -7328,6 +7328,8 @@ test('requests of one conversation with no session id stay on one seller; other 
   })
   ;(proxy as any)._getPeers = async () => [cheap, pricier]
   ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+  // A fixed secret, so each conversation's key, and with it its seller, is the same on every run.
+  ;(proxy as any)._sessionHashSecret = new Uint8Array(32).fill(1)
   const served: string[] = []
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
     served.push(peer.peerId)

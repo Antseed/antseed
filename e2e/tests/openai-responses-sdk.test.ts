@@ -146,14 +146,15 @@ describe('OpenAI SDK integration: Responses API over buyer proxy', () => {
     ]);
 
     // The SDK names no session; the buyer derives one from the opening and
-    // keeps it as the conversation grows.
+    // keeps it as the conversation grows, also when the first turn comes back
+    // as a message with a text part and its keys in another order.
     const sessionId = provider.lastRequest!.headers['session_id'];
     expect(sessionId).toMatch(/^synthetic-[0-9a-f]{32}$/);
     await client.responses.create({
       model: 'gpt-4.1',
       instructions: 'be concise',
       input: [
-        { role: 'user', content: 'Say hello' },
+        { content: [{ type: 'input_text', text: 'Say hello' }], role: 'user' },
         { role: 'assistant', content: response.output_text },
         { role: 'user', content: 'Say it again' },
       ],

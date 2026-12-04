@@ -371,3 +371,45 @@ test('a request with no identity gets a session id derived from its opening, bou
   assert.equal(id({ messages: [opening[0]] }), null)
   assert.equal(id({ model: 'x' }), null)
 })
+
+test('a derived session id is the same for one opening in any shape: a string, a text part, a typed message, any key order, a moved cache marker', () => {
+  const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null }
+  const id = (body: Record<string, unknown>) => derivedSessionId({}, body, scope)
+
+  // Responses: a string input, then the same turn replayed as a message in the forms an SDK sends.
+  const responses = id({ instructions: 'be concise', input: 'Say hello' })
+  assert.match(responses ?? '', /^synthetic-[0-9a-f]{32}$/)
+  for (const replayed of [
+    { content: 'Say hello', role: 'user' },
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Say hello' }] },
+  ]) {
+    assert.equal(id({ instructions: 'be concise', input: [replayed, { role: 'assistant', content: 'Hello!' }, { role: 'user', content: 'Again' }] }), responses)
+  }
+
+  // Messages: the cache marker moves off the first user message on turn 2, and a string is also a text block.
+  const marker = { cache_control: { type: 'ephemeral' } }
+  const messages = id({ system: 'You are terse.', messages: [{ role: 'user', content: [{ type: 'text', text: 'Refactor the payment service.', ...marker }] }] })
+  assert.equal(id({
+    system: [{ type: 'text', text: 'You are terse.', ...marker }],
+    messages: [
+      { role: 'user', content: 'Refactor the payment service.' },
+      { role: 'assistant', content: 'On it.' },
+      { role: 'user', content: [{ type: 'text', text: 'Now the tests.', ...marker }] },
+    ],
+  }), messages)
+
+  // A part that is not text counts by its content, whatever its key order.
+  const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA', detail: 'low' } }
+  const withImage = id({ messages: [{ role: 'user', content: [image] }] })
+  assert.equal(id({ messages: [{ content: [{ image_url: { detail: 'low', url: 'data:image/png;base64,AAAA' }, type: 'image_url' }], role: 'user' }] }), withImage)
+
+  // Still apart: a text that spells the part, another role, another participant name.
+  assert.notEqual(id({ messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(image) }] }] }), withImage)
+  assert.notEqual(id({ messages: [{ role: 'developer', content: 'x' }, { role: 'user', content: 'y' }] }), id({ messages: [{ role: 'system', content: 'x' }, { role: 'user', content: 'y' }] }))
+  assert.notEqual(id({ messages: [{ role: 'user', name: 'alice', content: 'Start' }] }), id({ messages: [{ role: 'user', name: 'bob', content: 'Start' }] }))
+})
+
+test('a derived session id reads the input when the messages list holds no user message', () => {
+  const scope: SessionHashScope = { secret: randomBytes(32), buyerIdentity: null }
+  assert.equal(derivedSessionId({}, { messages: [], input: 'hello' }, scope), derivedSessionId({}, { input: 'hello' }, scope))
+})
