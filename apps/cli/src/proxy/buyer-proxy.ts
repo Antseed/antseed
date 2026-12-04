@@ -40,6 +40,7 @@ import {
   rankModelRoutes,
   rotateEqualReputationHead,
   SellerHealthBook,
+  type SellerSuccessTiming,
   orderAdaptiveRoutes,
   reportedSuccessPrior,
   adaptiveFirstTokenTimeoutMs,
@@ -1538,6 +1539,13 @@ export class BuyerProxy {
    * succeed and how fast answers come. Automatic routing ranks by it.
    */
   private _sellerHealth = new SellerHealthBook()
+  /**
+   * How soon each seller answers each model through each API protocol, kept
+   * only for the attempt timeout: a streamed chat answer starts within a
+   * second while an image arrives whole, so one must not set the other's wait.
+   * Routing and health counting read `_sellerHealth`.
+   */
+  private _attemptTimings = new SellerHealthBook()
   /** Requests in flight per seller, to stop sending a seller more than it says it can take at once. */
   private readonly _inFlightBySeller = new Map<string, number>()
   private _peerStatePersistTimer: ReturnType<typeof setTimeout> | null = null
@@ -1942,17 +1950,26 @@ export class BuyerProxy {
     }
   }
 
-  private _attemptTimeoutMs(timedLike: { peerId: string; serviceId: string }, request: SerializedHttpRequest): number | null {
+  /** Attempt timings are per seller, model and API protocol; with no record for the protocol there is no timing. */
+  private _attemptTimingKey(serviceId: string | null, requestProtocol: ServiceApiProtocol | null): string {
+    return `${requestProtocol ?? 'unknown'}:${this._healthServiceKey(serviceId) ?? ''}`
+  }
+
+  private _attemptTimeoutMs(timedLike: { peerId: string; serviceId: string }, request: SerializedHttpRequest, requestProtocol: ServiceApiProtocol | null): number | null {
+    const key = this._attemptTimingKey(timedLike.serviceId, requestProtocol)
+    // The book's fallback to the seller's other entries carries no speed, so it can never set a timeout.
+    if (!this._attemptTimings.hasRecord(timedLike.peerId, key)) return null
     return adaptiveFirstTokenTimeoutMs(
-      this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now()),
+      this._attemptTimings.stats(timedLike.peerId, key, this._now()),
       requestShape(request).outputTokens,
       requestWantsStreaming(request.headers, request.body),
     )
   }
 
   /** A seller answered: count the success and how fast the answer came. */
-  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: { firstTokenMs: number; streamMs?: number; outputTokens: number; streamed: boolean }): void {
+  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessTiming, requestProtocol: ServiceApiProtocol | null): void {
     this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), this._now(), timing)
+    this._attemptTimings.recordSuccess(peerId, this._attemptTimingKey(serviceId, requestProtocol), this._now(), timing)
     this._schedulePeerStatePersist()
   }
 
@@ -2648,6 +2665,8 @@ export class BuyerProxy {
       // escalate until a success re-establishes that the buyer is healthy.
       this._peerHealth = parsePersistedPeerHealth(parsed, this._now())
       this._sellerHealth = SellerHealthBook.parse((parsed as { sellerHealth?: unknown }).sellerHealth, this._now())
+      // Absent in state from older versions: the timeout then waits for new timings, as with no data.
+      this._attemptTimings = SellerHealthBook.parse((parsed as { attemptTimings?: unknown }).attemptTimings, this._now())
       const peers = parsePersistedPeers(parsed)
       if (peers.length === 0) {
         return
@@ -3296,6 +3315,7 @@ export class BuyerProxy {
       ...(withPeers ? this._peersStatePatch() : {}),
       peerHealth: serializePeerHealth(this._peerHealth),
       sellerHealth: this._sellerHealth.serialize(now),
+      attemptTimings: this._attemptTimings.serialize(now),
       peerHealthUpdatedAt: now,
     }).then((written) => {
       if (listsPeers) this._firstPeerListQueued = false
@@ -3628,6 +3648,7 @@ export class BuyerProxy {
       // the peer another chance, not asserting that it answered.
       this._rollbackPeerHealth([normalized], 'cleared by request')
       this._sellerHealth.forget(normalized)
+      this._attemptTimings.forget(normalized)
       this._queuePeerStateWrite()
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: true, peerId: normalized }))
@@ -5337,7 +5358,7 @@ export class BuyerProxy {
               // probe of a seller with no recent data waits no longer than the
               // seller it stands in for would.
               attemptTimeoutMs: index + 1 < candidates.length && !nativeVideo
-                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, selected.request)
+                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, selected.request, requestProtocol)
                 : null,
               teeBinding,
             },
@@ -5876,7 +5897,7 @@ export class BuyerProxy {
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
-        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: latencyMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
+        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: latencyMs, outputTokens: telemetry.usage.outputTokens, streamed: false }, requestProtocol)
       }
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
@@ -6165,7 +6186,7 @@ export class BuyerProxy {
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
               this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'stream interrupted')
             }
-          } else if (streamTiming) this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, streamTiming)
+          } else if (streamTiming) this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, streamTiming, requestProtocol)
           // Headers already sent to client, can't retry
           if (!res.writableEnded) {
             res.end()
