@@ -9,11 +9,151 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Added
 
 - Protocol, Node: sellers can announce the reasoning efforts a service supports, as `capabilities.reasoningEfforts` (their upstream's own labels, at most 32, each 1 to 64 visible ASCII characters). Metadata version 19 carries the list; buyers on older releases keep seeing the service without it. An empty list means none.
-- The website blog has a post announcing Antseed's $5.7M raise, and the home page banner now links to it.
+
+## 2026-12-03 — provider-openai-responses 0.1.62
+
+### Packages
+
+- `@antseed/provider-openai-responses@0.1.62`
 
 ### Fixed
 
+- `provider-openai-responses` (the Codex test plugin): a system prompt sent in `instructions` is cached again on gpt-6.2 models. When a request names a session (`session_id`, `session-id` or `prompt_cache_key`), the plugin sends `instructions` as the opening developer message of `input`, the way Codex does, because the backend leaves `instructions` out of the prompt it caches on those models, so no turn after the first read them from the cache. The response still echoes the `instructions` the client sent, buffered or streamed. A request without a session, a stored or chained response (`store: true`, `previous_response_id`, `conversation`) and an `input` that is not a list keep `instructions` as sent; the plugin still names no session of its own.
+
+## 2026-12-03 — CLI 0.1.273, Node 0.2.200, Desktop 0.2.106
+
+### Packages
+
+- `@antseed/cli@0.1.273`
+- `@antseed/node@0.2.200`
+- `@antseed/ants@0.1.86`
+- `@antseed/api-adapter@0.1.72`
+- `@antseed/buyer-core@0.1.61`
+- `@antseed/payments@0.1.127`
+- `@antseed/provider-alibaba-video@0.1.21`
+- `@antseed/provider-anthropic@0.1.67`
+- `@antseed/provider-claude-code@0.1.67`
+- `@antseed/provider-claude-oauth@0.1.73`
+- `@antseed/provider-core@0.2.73`
+- `@antseed/provider-fal-image@0.1.17`
+- `@antseed/provider-fal-video@0.1.33`
+- `@antseed/provider-local-llm@0.1.67`
+- `@antseed/provider-openai@0.2.66`
+- `@antseed/provider-openai-responses@0.1.61`
+- `@antseed/provider-runware-image@0.1.3`
+- `@antseed/provider-runware-video@0.1.2`
+- `@antseed/provider-typesafe@0.1.19`
+- `@antseed/provider-venice-video@0.1.34`
+- `@antseed/web-sdk@0.1.55`
+
+### Desktop
+
+- `@antseed/desktop@0.2.106`
+
+### Fixed
+
+- Sellers (CLI, `@antseed/node`): the deposit-sweep relayer no longer refuses buyers' gasless deposits as unprofitable whenever Base is moderately busy. It now estimates a sweep's gas at the latest base fee plus 25% and the tip it would send, at the Chainlink ETH/USD price, instead of the 2x-base-fee ceiling at a fixed $10,000 per ETH. Without the feed or with a stale reading, it keeps the cautious $10,000.
+- Desktop: a chat reply may now be as long as its seller allows, up to 32,000 tokens, instead of always 8,192. A long agent run no longer stops when the model hits 8,192 tokens in the middle of a large tool call, such as writing a big file, which also left the file written truncated. In Auto the chat asks for the lowest output limit the model's sellers announce, counting a seller that announces none as 16,384; pinned to one seller, that seller's own, or 16,384 when it announces none. A reply asks for at most half the context window, compaction summaries ask for no more than the seller's limit, and the chat compacts early enough for a full reply to fit. A tool call from a reply that still reached the limit is no longer run: the model is told its reply was cut and to do the work in smaller steps, and the chat shows the call as failed instead of "Wrote 1 file". This covers a reply a Responses seller ends as `response.incomplete` too, and one a content filter stopped ends the run with that error.
+- `provider-openai-responses` (the Codex test plugin): the plugin no longer invents a session id or moves `instructions`. It sends the request as the client wrote it, as the Codex backend would get it directly: a client's `session_id` or `session-id` header, or its `prompt_cache_key` as `session_id`, names the upstream session, and a request with none of them goes without one. `instructions` stay where the client put them. It still turns a string `input` into a user message, which the backend refuses otherwise. A buyer names the session of every conversation it can identify, and a client that wants one-off requests to share a cache sends `prompt_cache_key`.
+- Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a Chat Completions or Messages request translated for a Responses seller now opens `input` with its system prompt as a developer message, the way Codex sends it, instead of putting it in `instructions`. Some Responses backends leave `instructions` out of the prompt they cache (the Codex backend does on gpt-6.2 models), so a translated conversation got no cache hits after its first turn. A request sent natively in Responses is unchanged.
+- Sellers (provider plugins): a request relayed to the upstream provider no longer carries Antseed's own `x-antseed-*` headers, among them the buyer's peer id. Only `x-antseed-provider` and `x-antseed-service` were removed before, so the upstream could link a buyer's requests to each other.
+
+## 2026-12-02 — provider-openai-responses 0.1.60
+
+### Packages
+
+- `@antseed/provider-openai-responses@0.1.60`
+
+### Fixed
+
+- `provider-openai-responses` (the Codex test plugin): repeated prompts now get prompt-cache hits when the client sends no cache key, and on models that never cache the `instructions` field. When the client sends no session id and no `prompt_cache_key`, the plugin derives a session id from the buyer and the start of the prompt. It sends `instructions` as the first developer message of `input`, as Codex does, and a string `input` as a user message, which the backend otherwise refuses.
+
+## 2026-12-02 — CLI 0.1.272, Node 0.2.199, Desktop 0.2.105
+
+### Packages
+
+- `@antseed/cli@0.1.272`
+- `@antseed/node@0.2.199`
+- `@antseed/gateway-console@0.1.40`
+- `@antseed/payments@0.1.126`
+- `@antseed/ants@0.1.85`
+
+### Desktop
+
+- `@antseed/desktop@0.2.105`
+
+### Added
+
+- Contracts: security audit reports now live in `packages/contracts/audits/`, starting with the Sherlock collaborative audit (2026-08-12) and the Zokyo audit of the Diem staking contract (2026-05-14).
+
+### Changed
+
+- `@antseed/node`: a seller builds its `GET /metadata` response once per metadata update instead of on every request, and answers each remote address up to 60 metadata requests a minute (`429` with `Retry-After` past that; local clients are not limited). A seller that every buyer reaches through one address (a TLS gateway or forwarder) should raise it: `seller.metadataRequestsPerIpPerMinute` in the CLI config, or `metadataRequestsPerIpPerMinute` in `NodeConfig`; 0 turns it off. Buyers treat a `429` as a skipped round, not a failed endpoint, so they don't back off from the seller.
+- Website: every **Join the local AI Telegram group** button on the `/colony/` page (the first screen, the "Find your place in a Colony" card and the Waitlist section) shows the Telegram mark, in Telegram's blue, on a first screen with two actions: **Join the waitlist** and **Join the local AI Telegram group** now fit on one row on a computer. Its **How it works** button, which wrapped onto a second row on its own, is gone; the How it works section is still on the page, after the "Where this goes" and "Find your place in a Colony" sections.
+- Website: while AntSeedStats is down, the site's links to it go to Antscan instead. Each page load checks AntSeedStats once, after the page has loaded; if it doesn't answer within 4 seconds, live prices, models and free staking offers open Antscan's marketplace, and the footer's **AntSeedStats** link becomes **Antscan**. The AntSeedStats card in the ecosystem directory stays as it is.
+
+### Fixed
+
+- Gateway: the Wallet & Funding page and purchase statements load at once on a gateway with a long spend history, and no longer stall the gateway while they load. Statements read a monthly rollup of spend, kept as it is recorded (spend recorded before the upgrade is rolled up in the background after the first start; until then statements read the ledger as before).
+- Gateway console: a statement no longer waits for the chain explorer to list a busy month's settlements. It shows the purchases at once and the settlements as soon as they are read; it is not issued, printed or downloaded while they are loading. A slow check of the workspace's deposits no longer holds a statement either: its money in is marked as loading, and it cannot be printed or downloaded until the check ends.
+- Gateway: statement settlements are read from the explorer's per-settlement records, one per channel and transaction. Its per-service records missed a settlement that carried no service usage and added its amount to the channel's next settlement, and were three times as many to page through. An explorer without per-settlement records is still read from its per-service ones.
+
+## 2026-12-02 — CLI 0.1.271, Desktop 0.2.104
+
+### Packages
+
+- `@antseed/cli@0.1.271`
+
+### Desktop
+
+- `@antseed/desktop@0.2.104`
+
+### Changed
+
+- CLI: buyers verify TEE sellers with `@antseed/antseed-verifier@0.1.13`, which accepts a seller that declares `ANTSEED_BASE_FALLBACK_RPC_URLS` as an encrypted variable. CLI 0.1.270 still used 0.1.12, which refuses such a seller.
+
+## 2026-12-02 — CLI 0.1.270, Node 0.2.198
+
+### Packages
+
+- `@antseed/cli@0.1.270`
+- `@antseed/node@0.2.198`
+- `@antseed/api-adapter@0.1.71`
+- `@antseed/buyer-core@0.1.60`
+- `@antseed/antseed-verifier@0.1.13`
+- `@antseed/web-sdk@0.1.54`
+- `@antseed/payments@0.1.125`
+- `@antseed/ants@0.1.84`
+- `@antseed/provider-alibaba-video@0.1.20`
+- `@antseed/provider-fal-image@0.1.16`
+- `@antseed/provider-fal-video@0.1.32`
+- `@antseed/provider-runware-image@0.1.2`
+- `@antseed/provider-runware-video@0.1.1`
+- `@antseed/provider-venice-video@0.1.33`
+
+### Added
+
+- The website blog has a post announcing Antseed's $5.7M raise, and the home page banner now links to it.
+- CLI and TEE seller verifier: sellers can keep dedicated Base RPC fallbacks in `ANTSEED_BASE_FALLBACK_RPC_URLS`, a comma-separated list of HTTPS endpoints tried ahead of config fallbacks. HTTP is allowed only on loopback. The TEE compose generator can declare the list as an encrypted variable with `--fallback-rpc-urls-secret`.
+
+### Changed
+
+- Website: on a phone, the homepage's first screen has its **Desktop app** and **Set Up Gateway** tabs again. **Get Antseed Desktop** opens the Get started page (`/get-started/`), which sets up the Telegram bot from the phone, and **Set Up Gateway** opens the gateway quickstart. Under each button, **Send me the link** shares that page's address so you can open it on your computer, copies it where the phone has no share sheet, or shows it to copy by hand. The menu has a **Get Antseed Desktop** button too, and on a phone or tablet wide enough for the full nav bar it takes the bar's **Set Up Gateway** place. Where touch-only hardware is the only sign of a phone, each tab also keeps an **On a computer?** link to all versions or the gateway's command.
+- Website: the Get started page has its own painting, day and night: an ant on its phone sends a paper plane to an ant waiting at the computer.
+- Website: on a computer, the last step of the Get started page (`/get-started/`) has the Antseed Desktop download button, for people who sent the page's link from their phone. Recognized computers get their system's download at any window width, a touch-only Windows device too; a computer whose system isn't recognized gets a link to the latest release, and a phone or tablet a link to every desktop installer.
+- Website: the install guide's **latest release page** link opens the release page on every computer instead of starting a download, and is counted as a visit to another site, not a download.
+- Website: on a phone or tablet laid out wide enough to show them, the homepage Desktop section's **Get Antseed Desktop** button and the Network page's **Start earning** button open the Get started page (`/get-started/`); on a computer they still start the download.
+- Website: opened on a computer, for example from a link sent from a phone, the Get started page offers the Antseed Desktop download on its first screen too.
+
+### Fixed
+
+- Verifiers (CLI): a model's question set build no longer fails when the reference provider's content filter refuses a question in the self-test, the layout filter or calibration. The refused question is left out, as the stability stage already did, and the build goes on.
 - Buyer telemetry (CLI, desktop, gateway): a turn of a conversation is compared with the right seller: the one whose whole answer the buyer last finished writing to the client in that conversation, including one that finished while telemetry was off. An answer that failed, was empty, was cut off, ended without its protocol's end signal, or that the buyer never finished writing no longer counts as one, and its own turn reports `seller_choice` `no_answer`. An answer is judged as the client got it: a stream with no events, or one the protocol adapter left nothing of (an OpenAI chat refusal sent to an Anthropic client), is empty, and `empty_answer` on `buyer_seller_attempt` marks it, as it now does for a pinned seller's empty answer and a completion answered with no body at all. Turning telemetry off or on starts its conversation counts over, and a request still running across that change is not reported. Retries and seller health do not change.
+- Verifier: a DIFF on a seller that offers a model (a Claude model, for one) only over the Anthropic Messages API can now be confirmed. The buyer proxy translates the audit's thinking level into Messages' own `output_config: {effort}` (or its thinking switch for `none`), and a second auditor that read the first auditor's evidence refused those signed questions as not the audit's request, so every confirmer held the DIFF and it could never be confirmed. The level is now accepted in that field too, only in a request signed for the Messages API, only as the buyer proxy writes it there and only alone.
+- Node: sellers report buyer-requested channel close failures with a short reason and keep RPC URLs out of their payment, free-usage, deposit-sweep and gas diagnostics.
+- Node: RPC reachability probes send credentials embedded in an RPC URL (`https://user:pass@host`) as Basic auth, as payment calls do, so such an endpoint is no longer reported unreachable.
+- CLI: chain reads (balances, gas checks, auto-refuel) move on to the next Base RPC when one answers with an HTTP error such as 404, instead of failing, and use a fallback RPC only once its chain id matches. Errors name a fallback RPC by its position, never its URL, and gas auto-refuel failures in `seller status`, logs and alerts carry no RPC URL.
+- Node: payment clients with fallback RPCs ask each endpoint for its chain id before reading from it, so a fallback on another chain is skipped instead of answering with that chain's state. The seller's startup RPC probe accepts only the configured chain.
 
 ## 2026-12-01 — CLI 0.1.269, Desktop 0.2.103
 

@@ -1,6 +1,8 @@
 import type {JSX} from 'react';
 import Link from '@docusaurus/Link';
 import {Button, Heading, Wash} from '../../components';
+import {useRoutesToGetStarted} from '../../lib/useMobileGetStarted';
+import {DownloadButton} from '../../parts/DownloadButton/DownloadButton';
 import {PixelIcon, type PixelIconName} from '../../parts/PixelIcon';
 import {INSTRUCTIONS_HASH} from './useStep';
 import styles from './GetStarted.module.css';
@@ -11,8 +13,12 @@ const CARDS: ReadonlyArray<{icon: PixelIconName; text: string}> = [
   {icon: 'check-lg', text: "1 minute now. 30 seconds later on a laptop. Then you're on the network."},
 ];
 
-/** Screen 1: why the phone path goes through Telegram. */
+/**
+ * Screen 1: why the phone path goes through Telegram. A computer that opened a link sent from a phone (in a window of any width) can
+ * download Antseed Desktop from here too, without going through the Telegram steps first; it shows once the device is known.
+ */
 export function Intro(): JSX.Element {
+  const computer = useRoutesToGetStarted(true) === false;
   return (
     <div className={styles.screen}>
       <header className={styles.bar}>
@@ -22,9 +28,9 @@ export function Intro(): JSX.Element {
         eager
         unveil
         className={styles.painting}
-        day="/site/assets/colony/first-day.webp"
-        night="/site/assets/colony/first-night-2.webp"
-        label="An ant plants a small flag on a computer at the top of an anthill while others climb up to join it."
+        day="/site/assets/get-started/almost-there-day.webp"
+        night="/site/assets/get-started/almost-there-night.webp"
+        label="An ant on a stone throws a paper plane from its phone to a second ant waiting by a computer on an anthill."
       />
       <Heading as="h1" title={['Almost there.', "Let's get you on the network."]} secondLine="break" className={styles.title} />
       <ul className={styles.cards}>
@@ -36,6 +42,12 @@ export function Intro(): JSX.Element {
         ))}
       </ul>
       <Button href={INSTRUCTIONS_HASH} size="large" className={styles.wide}>Continue&nbsp;→</Button>
+      {computer && (
+        <div className={styles.onComputer}>
+          <p>On your computer already? Download Antseed Desktop now, and set up Telegram whenever you like.</p>
+          <DownloadButton label="os" size="large" variant="ghost" className={styles.wide} direct />
+        </div>
+      )}
     </div>
   );
 }

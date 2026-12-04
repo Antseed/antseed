@@ -978,13 +978,13 @@ test('each side is asked with its own discovered setting; FLIPS judges a seller 
     assert.deepEqual(record.thinking, { seller: sellerThinking, reference: BANK_NONE, discoveryRule: 'kbf-discovery-reference-first-v1' }, what)
     for (const slot of record.pairs.flatMap((pair) => pair.seller)) {
       const body = signedBody(slot) as Record<string, unknown>
-      assert.equal(requestCarries(body, sellerThinking), true, what)
+      assert.equal(requestCarries(body, sellerThinking, 'openai-chat-completions'), true, what)
       // The eval's switch is no longer sent to a seller, unless it is the seller's own.
       if (canonicalJsonStringify(sellerThinking.overrides) !== canonicalJsonStringify(FIXED.overrides)) assert.notDeepEqual(body['reasoning'], FIXED.overrides['reasoning'], what)
       // FLIPS keeps its own prompt, reply limit and temperature.
       assert.equal(body['max_tokens'], 220)
     }
-    for (const reply of record.pairs.flatMap((pair) => pair.reference.replies)) assert.equal(requestCarries(JSON.parse(reply.request), BANK_NONE), true)
+    for (const reply of record.pairs.flatMap((pair) => pair.reference.replies)) assert.equal(requestCarries(JSON.parse(reply.request), BANK_NONE, 'openai-chat-completions'), true)
     assert.doesNotThrow(() => validateFlips(record), what)
     // Judged on the replies where the seller was asked as the reference was (`effort: "none"` from discovery or from the
     // bank alike), here plain on both sides, so a score; no result for any other setting, whatever its replies.

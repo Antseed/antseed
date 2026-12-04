@@ -61,6 +61,7 @@ The CLI also reads `.env.local` and `.env` from the current directory, and the f
 | `ANTSEED_PASSPHRASE_FILE` | all | File whose first line is the passphrase; used when `ANTSEED_PASSPHRASE` is not set, and keeps it out of the process environment |
 | `ANTSEED_IDENTITY_HEX` | all | Wallet private key (64 hex characters) to use instead of `identity.key`. Removed from the environment after it is read |
 | `ANTSEED_BASE_RPC_URL` | buyer, seller, gateway | Base JSON-RPC URL; overrides `payments.crypto.rpcUrl`. `seller start --base-rpc-url` takes precedence |
+| `ANTSEED_BASE_FALLBACK_RPC_URLS` | seller | Comma-separated HTTPS RPC endpoints that reads try after the primary and before `payments.crypto.fallbackRpcUrls`. Settlement transactions are sent to every endpoint at once. HTTP is allowed only on loopback |
 | `ANTSEED_ENABLE_SETTLEMENT` | buyer, seller | `false` runs without payments. On a seller, `true` skips the startup RPC check and keeps payments on. Without it, a seller with priced services won't start if the RPC does not answer |
 | `ANTSEED_SKIP_PLUGIN_UPDATE_CHECK` | all | `1` skips the plugin update check (air-gapped hosts, CI) |
 | `ANTSEED_BUYER_MAX_INPUT_USD_PER_MILLION` | buyer | Overrides `buyer.maxPricing.defaults.inputUsdPerMillion` (default 100) |

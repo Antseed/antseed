@@ -11,6 +11,8 @@ export interface CachedRead<T> {
   /** True when the value could not be refreshed (the chain is unreachable or rate limited). */
   stale: boolean
   fetchedAt: number
+  /** True when the value is past its TTL, served while a refresh loads (`staleWhileRevalidateMs`). */
+  revalidating?: boolean
 }
 
 export interface ReadOptions {
@@ -60,7 +62,7 @@ export class ChainReadCache {
     const loading = this.start(key, entry, load)
     if (entry.hasValue && !options.force && now - entry.fetchedAt < options.ttlMs + (options.staleWhileRevalidateMs ?? 0)) {
       loading.catch(() => {})
-      return { value: entry.value as T, stale: false, fetchedAt: entry.fetchedAt }
+      return { value: entry.value as T, stale: false, fetchedAt: entry.fetchedAt, revalidating: true }
     }
     try {
       const value = await loading as T

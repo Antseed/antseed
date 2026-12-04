@@ -306,6 +306,11 @@ export interface SellerCLIConfig {
    */
   maxInboundConnectionsPerIp?: number;
   /**
+   * Metadata (discovery) requests answered per IP per minute. Raise it, or set 0 for no limit, when
+   * every buyer reaches this seller through one address. Default: 60.
+   */
+  metadataRequestsPerIpPerMinute?: number;
+  /**
    * Announce each provider by an ID instead of its plugin name, so buyers don't see which
    * plugin (and upstream) serves a model. Default: false while older buyers, which refuse a
    * pinned request naming a provider the peer doesn't announce, are still in use.
