@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import type { TokenProvider } from '@antseed/node';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
@@ -7,6 +8,22 @@ import { stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-head
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
+
+/**
+ * Default User-Agent sent to upstreams instead of the buyer's header.
+ * Forwarding script user agents (e.g. Python-urllib/3.x) triggers Cloudflare
+ * bot/UA blocks (HTTP 403 / error 1010) on third-party upstreams.
+ */
+export const DEFAULT_SELLER_USER_AGENT: string = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown };
+    return typeof pkg.version === 'string' && pkg.version.trim().length > 0
+      ? `antseed-seller/${pkg.version.trim()}`
+      : 'antseed-seller';
+  } catch {
+    return 'antseed-seller';
+  }
+})();
 
 /** OpenAI Chat Completions or legacy Completions, at whatever prefix an upstream serves them. */
 const COMPLETIONS_PATH = /^[^?]*\/(?:chat\/)?completions\/?(?:\?|$)/i;
@@ -422,8 +439,18 @@ export class HttpRelay {
       }
     }
 
+    // Drop the buyer's User-Agent before swapping headers so script UAs (e.g.
+    // Python-urllib) never reach upstreams behind Cloudflare, while still
+    // letting seller plugins supply their own via extraHeaders/defaultHeaders.
+    const requestWithoutBuyerUa: SerializedHttpRequest = {
+      ...request,
+      headers: Object.fromEntries(
+        Object.entries(request.headers).filter(([key]) => key.toLowerCase() !== 'user-agent'),
+      ),
+    };
+
     // Swap auth headers
-    let swappedRequest = swapAuthHeader(request, effectiveConfig);
+    let swappedRequest = swapAuthHeader(requestWithoutBuyerUa, effectiveConfig);
     if (this._config.defaultHeaders) {
       const headers = { ...swappedRequest.headers };
       for (const [name, value] of Object.entries(this._config.defaultHeaders)) {
@@ -433,6 +460,14 @@ export class HttpRelay {
         }
         headers[name] = value;
       }
+      swappedRequest = { ...swappedRequest, headers };
+    }
+    if (getHeader(swappedRequest.headers, 'user-agent').trim().length === 0) {
+      const headers = { ...swappedRequest.headers };
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === 'user-agent') delete headers[key];
+      }
+      headers['user-agent'] = DEFAULT_SELLER_USER_AGENT;
       swappedRequest = { ...swappedRequest, headers };
     }
     const pinnedModel = pinnedUpstreamModel(request);
