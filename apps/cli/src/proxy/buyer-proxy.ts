@@ -40,6 +40,7 @@ import {
   rankModelRoutes,
   rotateEqualReputationHead,
   SellerHealthBook,
+  type SellerSuccessTiming,
   orderAdaptiveRoutes,
   reportedSuccessPrior,
   adaptiveFirstTokenTimeoutMs,
@@ -1955,15 +1956,18 @@ export class BuyerProxy {
   }
 
   private _attemptTimeoutMs(timedLike: { peerId: string; serviceId: string }, request: SerializedHttpRequest, requestProtocol: ServiceApiProtocol | null): number | null {
+    const key = this._attemptTimingKey(timedLike.serviceId, requestProtocol)
+    // The book's fallback to the seller's other entries carries no speed, so it can never set a timeout.
+    if (!this._attemptTimings.hasRecord(timedLike.peerId, key)) return null
     return adaptiveFirstTokenTimeoutMs(
-      this._attemptTimings.stats(timedLike.peerId, this._attemptTimingKey(timedLike.serviceId, requestProtocol), this._now()),
+      this._attemptTimings.stats(timedLike.peerId, key, this._now()),
       requestShape(request).outputTokens,
       requestWantsStreaming(request.headers, request.body),
     )
   }
 
   /** A seller answered: count the success and how fast the answer came. */
-  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: { firstTokenMs: number; streamMs?: number; outputTokens: number; streamed: boolean }, requestProtocol: ServiceApiProtocol | null): void {
+  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessTiming, requestProtocol: ServiceApiProtocol | null): void {
     this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), this._now(), timing)
     this._attemptTimings.recordSuccess(peerId, this._attemptTimingKey(serviceId, requestProtocol), this._now(), timing)
     this._schedulePeerStatePersist()

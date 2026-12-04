@@ -7237,20 +7237,16 @@ test('a seller\'s fast chat answers do not shorten the wait for an image of the 
     skewMs += 40_000
     return jsonResponse(request.requestId, 200, { created: 1, data: [{ b64_json: 'aW1hZ2U=' }] })
   }
-  const chat = async (): Promise<number | null> => {
+  /** Sends one request and returns the adaptive timeout its first attempt got. */
+  const firstAttemptTimeout = async (request: Parameters<typeof makeProxyRequest>[0]): Promise<number | null> => {
     attempts.length = 0
-    const res = await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }], stream: true } }))
+    const res = await invokeProxy(proxy, makeProxyRequest(request))
     assert.equal(res.statusCode, 200)
     assert.equal(attempts[0]?.peerId, cheap.peerId)
     return attempts[0]!.attemptTimeoutMs
   }
-  const image = async (): Promise<number | null> => {
-    attempts.length = 0
-    const res = await invokeProxy(proxy, makeProxyRequest({ path: '/v1/images/generations', body: { model: 'gpt-5', prompt: 'a lighthouse' } }))
-    assert.equal(res.statusCode, 200)
-    assert.equal(attempts[0]?.peerId, cheap.peerId)
-    return attempts[0]!.attemptTimeoutMs
-  }
+  const chat = () => firstAttemptTimeout({ headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }], stream: true } })
+  const image = () => firstAttemptTimeout({ path: '/v1/images/generations', body: { model: 'gpt-5', prompt: 'a lighthouse' } })
 
   try {
     for (let i = 0; i < 3; i += 1) await chat()

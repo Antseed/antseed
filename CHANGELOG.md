@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Buyer proxy: the wait before giving up on a seller and trying the next one now comes only from how that seller answered the same model through the same API. A seller that serves one model as chat and through the OpenAI Images API no longer has its fast chat answers cut the wait for an image to about half a minute, which abandoned images still being drawn and paid for and sent them to a second seller. With no timings for that API yet, the request waits as long as it does for a seller the buyer has no data on. Timings kept by earlier versions are not used for the wait, so the shorter wait returns once a seller has answered twice through that API.
+- Buyer proxy: the wait before giving up on a seller and trying the next one now comes only from how that seller answered the same model through the same API. A seller that serves one model as chat and through the OpenAI Images API no longer has its fast chat answers cut the wait for an image to about half a minute, which abandoned images still being drawn and paid for and sent them to a second seller. With no timings for that API yet, the request waits as long as it does for a seller the buyer has no data on. Timings kept by earlier versions are not used for the wait, so the shorter wait returns once the buyer has enough recent answers from a seller through that API.
 
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
