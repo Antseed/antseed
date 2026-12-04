@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- `cli`: a seller that attests as a TEE node (`ANTSEED_VERIFIER_NODE_TEE` set, as the TEE seller image does) runs from its config file and environment alone. Settings saved in its data directory (dashboard settings, alert settings) are neither applied nor written, its dashboard stays off, and a derived display name is kept in memory instead of saved. This holds for every value of the variable, `configfs` and `http` included.
+
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
 ### Packages
