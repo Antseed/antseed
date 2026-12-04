@@ -7,7 +7,7 @@
 //     how it runs);
 //   - a lockfile package that resolves outside registry.npmjs.org (a tarball URL or a git dependency);
 //   - an install-time script (preinstall, install, postinstall, prepare) added or changed in a package.json, or
-//     a change to dependency build settings in pnpm-workspace.yaml, from an author outside the team.
+//     a change to a pnpmfile or workspace install settings, from an author outside the team.
 // It WARNS, for a maintainer to read, on changes to sensitive paths (CI, agent instructions, install and build
 // tooling, contracts, dependencies) and on added lines that look like hidden behavior (eval, child_process,
 // long encoded strings). A warning is not a verdict: it says where to look.
@@ -23,7 +23,10 @@ import { isDeepStrictEqual } from 'node:util';
 export const TEAM_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall', 'prepare'];
 const WORKSPACE = 'pnpm-workspace.yaml';
-const buildSettings = ({ allowBuilds, dangerouslyAllowAllBuilds }) => [allowBuilds, dangerouslyAllowAllBuilds];
+const PNPMFILE = /(^|\/)\.pnpmfile\.[cm]js$/i;
+const WORKSPACE_INSTALL_SETTINGS = [
+  'allowBuilds', 'dangerouslyAllowAllBuilds', 'configDependencies', 'pnpmfile', 'globalPnpmfile', 'ignorePnpmfile',
+];
 // U+202A-U+202E and U+2066-U+2069 reorder text; U+200B-U+200D, U+2060 and U+FEFF are invisible.
 const HIDDEN_CHARS = /[\u202A-\u202E\u2066-\u2069\u200B-\u200D\u2060\uFEFF]/u;
 const ALLOWED_REGISTRY = 'https://registry.npmjs.org/';
@@ -166,19 +169,20 @@ export function suspiciousLines(file) {
   return out;
 }
 
-/** Everything the guard reports for one PR: { failures, warnings }. `readJson(ref, path)` reads a file at a ref. */
-export function review({ files, readJson, base, head, external }) {
+/** Everything the guard reports for one PR: { failures, warnings }. `readConfig(ref, path)` reads a file at a ref. */
+export function review({ files, readConfig, base, head, external }) {
   const failures = [];
   const warnings = [];
   const installFindings = external ? failures : warnings;   // fail for outside authors, warn for the team
   for (const file of files) {
+    if (PNPMFILE.test(file.path)) installFindings.push({ path: file.path, message: 'changes a pnpm install hook' });
     if (file.path === WORKSPACE) {
-      const before = file.status === 'added' ? {} : readJson(base, file.path);
-      const after = file.status === 'deleted' ? {} : file.symlink ? null : readJson(head, file.path);
+      const before = file.status === 'added' ? {} : readConfig(base, file.path);
+      const after = file.status === 'deleted' ? {} : file.symlink ? null : readConfig(head, file.path);
       if (!before || !after) {
-        installFindings.push({ path: file.path, message: "dependency build settings can't be checked" });
-      } else if (!isDeepStrictEqual(buildSettings(before), buildSettings(after))) {
-        installFindings.push({ path: file.path, message: 'changes dependency build settings' });
+        installFindings.push({ path: file.path, message: "workspace install settings can't be checked" });
+      } else if (WORKSPACE_INSTALL_SETTINGS.some(key => !isDeepStrictEqual(before[key], after[key]))) {
+        installFindings.push({ path: file.path, message: 'changes workspace install settings' });
       }
     }
     if (file.status === 'deleted') {
@@ -188,8 +192,8 @@ export function review({ files, readJson, base, head, external }) {
     }
     failures.push(...hiddenCharacters(file), ...lockfileSources(file));
     if (/(^|\/)package\.json$/.test(file.path)) {
-      const before = file.status === 'added' ? null : readJson(base, file.path);
-      const after = readJson(head, file.path);
+      const before = file.status === 'added' ? null : readConfig(base, file.path);
+      const after = readConfig(head, file.path);
       if (file.symlink || after === null) {
         // A manifest the guard can't read can't be checked: a symlink, or a file that isn't JSON.
         installFindings.push({ path: file.path, message: `${file.symlink ? 'is a symlink' : 'is not valid JSON'}, so its install scripts can't be checked` });
@@ -239,13 +243,13 @@ function main() {
   const external = !TEAM_ASSOCIATIONS.has(association);
   const mergeBase = git('merge-base', base, head).trim();
   const files = parseDiff(git('-c', 'core.quotePath=false', 'diff', '--unified=0', '--no-color', '--no-ext-diff', '--find-renames', mergeBase, head));
-  const readJson = (ref, path) => {
+  const readConfig = (ref, path) => {
     try {
       const source = git('show', `${ref}:${path}`);
       return path === WORKSPACE ? parseYaml(source, { merge: true }) ?? {} : JSON.parse(source);
     } catch { return null; }
   };
-  const result = review({ files, readJson, base: mergeBase, head, external });
+  const result = review({ files, readConfig, base: mergeBase, head, external });
   for (const f of result.failures) console.log(`::error file=${f.path}${f.line ? `,line=${f.line}` : ''}::${f.message}`);
   for (const w of result.warnings) console.log(`::warning file=${w.path}${w.line ? `,line=${w.line}` : ''}::${w.message}`);
   const text = summary(result, external);

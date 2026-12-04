@@ -46,7 +46,9 @@ jobs:
           # npm-publish-plan.mjs reads the history to find unbumped dependencies.
           fetch-depth: 0
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12.9.0
 
       - uses: actions/setup-node@v4
         with:

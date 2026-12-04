@@ -58,9 +58,9 @@ test('suspicious lines are warnings with a reason', () => {
 
 test('install script changes fail for outside authors and warn for the team', () => {
   const files = parseDiff(diff('package.json', ['"postinstall": "node x.js"']));
-  const readJson = (ref) => (ref === 'head' ? { scripts: { postinstall: 'node x.js' } } : { scripts: {} });
-  const outside = review({ files, readJson, base: 'base', head: 'head', external: true });
-  const team = review({ files, readJson, base: 'base', head: 'head', external: false });
+  const readConfig = (ref) => (ref === 'head' ? { scripts: { postinstall: 'node x.js' } } : { scripts: {} });
+  const outside = review({ files, readConfig, base: 'base', head: 'head', external: true });
+  const team = review({ files, readConfig, base: 'base', head: 'head', external: false });
   assert.equal(outside.failures.length, 1);
   assert.equal(team.failures.length, 0);
   assert.ok(team.warnings.some((w) => w.message.includes('postinstall')));
@@ -76,33 +76,59 @@ test('quoted, renamed and deleted paths are read as git means them', () => {
   const deleted = parseDiff(['diff --git a/.github/CODEOWNERS b/.github/CODEOWNERS', 'deleted file mode 100644',
     '--- a/.github/CODEOWNERS', '+++ /dev/null', '@@ -1 +0,0 @@', '-x'].join('\n'));
   assert.deepEqual([deleted[0].path, deleted[0].status], ['.github/CODEOWNERS', 'deleted']);
-  const { warnings } = review({ files: deleted, readJson: () => null, base: 'b', head: 'h', external: true });
+  const { warnings } = review({ files: deleted, readConfig: () => null, base: 'b', head: 'h', external: true });
   assert.deepEqual(warnings.map((w) => w.message), ['deletes CI and repository settings']);
 });
 
-test('only changes to workspace build settings require review', () => {
+test('only changes to workspace install settings require review', () => {
   const files = parseDiff(diff('pnpm-workspace.yaml', ['allowBuilds: {esbuild: true, core-js: true}']));
   const before = { allowBuilds: { esbuild: true, 'core-js': false } };
-  const check = (after, external = true) => review({
-    files, readJson: (ref) => ref === 'head' ? after : before, base: 'base', head: 'head', external,
+  const check = (base, head, external = true) => review({
+    files, readConfig: (ref) => ref === 'head' ? head : base, base: 'base', head: 'head', external,
   });
-  const message = 'changes dependency build settings';
+  const message = 'changes workspace install settings';
   const after = { allowBuilds: { esbuild: true } };
-  assert.deepEqual(check(after).failures.map((f) => f.message), [message]);
-  assert.ok(check(after, false).warnings.some((w) => w.message === message));
-  assert.deepEqual(check({ ...before, dangerouslyAllowAllBuilds: true }).failures.map((f) => f.message), [message]);
-  assert.deepEqual(check({ allowBuilds: { 'core-js': false, esbuild: true }, catalog: { typescript: '^5.0.0' } }).failures, []);
+  assert.deepEqual(check(before, after).failures.map((f) => f.message), [message]);
+  assert.ok(check(before, after, false).warnings.some((w) => w.message === message));
+  assert.deepEqual(check(before, { allowBuilds: { 'core-js': false, esbuild: true }, catalog: { typescript: '^5.0.0' } }).failures, []);
+
+  const plugin = { ...before, configDependencies: { 'pnpm-plugin-example': '1.0.0' } };
+  for (const [base, head] of [
+    [before, plugin],
+    [plugin, { ...plugin, configDependencies: { 'pnpm-plugin-example': '2.0.0' } }],
+    [plugin, before],
+    [before, { ...before, dangerouslyAllowAllBuilds: true }],
+    [before, { ...before, pnpmfile: 'hooks.cjs' }],
+    [before, { ...before, globalPnpmfile: 'hooks.cjs' }],
+    [{ ...before, ignorePnpmfile: true }, before],
+  ]) {
+    assert.deepEqual(check(base, head).failures.map((f) => f.message), [message]);
+  }
+});
+
+test('pnpmfile changes fail for outside authors and warn for the team', () => {
+  for (const [path, status] of [
+    ['.pnpmfile.cjs', 'added'],
+    ['.pnpmfile.mjs', 'modified'],
+    ['.pnpmfile.cjs', 'deleted'],
+  ]) {
+    const files = [{ path, status, added: [] }];
+    const findings = [{ path, message: 'changes a pnpm install hook' }];
+    const check = (external) => review({ files, readConfig: () => null, base: 'base', head: 'head', external });
+    assert.deepEqual(check(true).failures, findings);
+    assert.deepEqual(check(false), { failures: [], warnings: findings });
+  }
 });
 
 test('a manifest the guard cannot read fails for outside authors', () => {
   const linked = parseDiff(['diff --git a/x/package.json b/x/package.json', 'new file mode 120000', '--- /dev/null',
     '+++ b/x/package.json', '@@ -0,0 +1 @@', '+../evil.json'].join('\n'));
   assert.equal(linked[0].symlink, true);
-  const outside = review({ files: linked, readJson: () => null, base: 'b', head: 'h', external: true });
+  const outside = review({ files: linked, readConfig: () => null, base: 'b', head: 'h', external: true });
   assert.deepEqual(outside.failures.map((f) => f.message), ["is a symlink, so its install scripts can't be checked"]);
   const broken = parseDiff(['diff --git a/package.json b/package.json', '--- a/package.json', '+++ b/package.json',
     '@@ -1 +1 @@', '+{ not json'].join('\n'));
-  const team = review({ files: broken, readJson: () => null, base: 'b', head: 'h', external: false });
+  const team = review({ files: broken, readConfig: () => null, base: 'b', head: 'h', external: false });
   assert.equal(team.failures.length, 0);
   assert.ok(team.warnings.some((w) => w.message === "is not valid JSON, so its install scripts can't be checked"));
 });
