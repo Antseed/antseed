@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- `provider-core`: seller upstream requests now drop the buyer's `User-Agent` header and send `antseed-seller/<version>` by default (while preserving seller-configured `User-Agent` values from `extraHeaders`, `extraHeadersProvider`, or `defaultHeaders`), avoiding Cloudflare HTTP 403 blocks on script client user agents.
+
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
 ### Packages

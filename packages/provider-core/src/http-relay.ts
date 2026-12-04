@@ -451,24 +451,16 @@ export class HttpRelay {
 
     // Swap auth headers
     let swappedRequest = swapAuthHeader(requestWithoutBuyerUa, effectiveConfig);
-    if (this._config.defaultHeaders) {
-      const headers = { ...swappedRequest.headers };
-      for (const [name, value] of Object.entries(this._config.defaultHeaders)) {
-        if (getHeader(headers, name).trim().length > 0) continue;
-        for (const key of Object.keys(headers)) {
-          if (key.toLowerCase() === name.toLowerCase()) delete headers[key];
-        }
-        headers[name] = value;
-      }
-      swappedRequest = { ...swappedRequest, headers };
-    }
-    if (getHeader(swappedRequest.headers, 'user-agent').trim().length === 0) {
-      const headers = { ...swappedRequest.headers };
+    const headers = swappedRequest.headers;
+    const defaults: [string, string][] = Object.entries(this._config.defaultHeaders ?? {});
+    defaults.push(['user-agent', DEFAULT_SELLER_USER_AGENT]);
+    for (const [name, value] of defaults) {
+      if (getHeader(headers, name).trim().length > 0) continue;
+      const lowerName = name.toLowerCase();
       for (const key of Object.keys(headers)) {
-        if (key.toLowerCase() === 'user-agent') delete headers[key];
+        if (key.toLowerCase() === lowerName) delete headers[key];
       }
-      headers['user-agent'] = DEFAULT_SELLER_USER_AGENT;
-      swappedRequest = { ...swappedRequest, headers };
+      headers[name] = value;
     }
     const pinnedModel = pinnedUpstreamModel(request);
 
@@ -660,8 +652,19 @@ export class HttpRelay {
       if (this._config.extraHeadersProvider) {
         const providedHeaders = await this._config.extraHeadersProvider();
         if (providedHeaders) {
+          if (Object.keys(providedHeaders).some((key) => key.toLowerCase() === 'user-agent')) {
+            for (const key of Object.keys(retryHeaders)) {
+              if (key.toLowerCase() === 'user-agent') delete retryHeaders[key];
+            }
+          }
           retryHeaders = { ...retryHeaders, ...providedHeaders };
         }
+      }
+      if (getHeader(retryHeaders, 'user-agent').trim().length === 0) {
+        for (const key of Object.keys(retryHeaders)) {
+          if (key.toLowerCase() === 'user-agent') delete retryHeaders[key];
+        }
+        retryHeaders['user-agent'] = DEFAULT_SELLER_USER_AGENT;
       }
       // The same filter as the first request, so the retry sends upstream only what it would.
       currentHeaders = stripRelayRequestHeaders(retryHeaders, {

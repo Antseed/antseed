@@ -82,30 +82,59 @@ describe('HttpRelay', () => {
     expect(DEFAULT_SELLER_USER_AGENT).toMatch(/^antseed-seller\//);
   });
 
-  it('preserves a seller plugin User-Agent from extraHeaders or defaultHeaders', async () => {
-    fetchMock.mockResolvedValue(new Response('{}', { status: 200 }));
-
-    const relayExtra = new HttpRelay(
-      makeConfig({ extraHeaders: { 'User-Agent': 'custom-plugin/1.0' } }),
+  it.each([
+    ['extraHeaders', 'custom-plugin/1.0'],
+    ['defaultHeaders', 'default-plugin/2.0'],
+  ] as const)('preserves a seller plugin User-Agent from %s', async (source, userAgent) => {
+    fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
+    const relay = new HttpRelay(
+      makeConfig({ [source]: { 'User-Agent': userAgent } }),
       { onResponse: () => undefined },
     );
-    await relayExtra.handleRequest(makeRequest({
+    await relay.handleRequest(makeRequest({
       headers: { 'content-type': 'application/json', 'user-agent': 'Python-urllib/3.12' },
     }));
-    const extraHeadersSent = (fetchMock.mock.calls[0] as [string, RequestInit])[1].headers as Record<string, string>;
-    expect(extraHeadersSent['User-Agent']).toBe('custom-plugin/1.0');
-    expect(extraHeadersSent['user-agent']).toBeUndefined();
+    const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const sentHeaders = opts.headers as Record<string, string>;
+    expect(sentHeaders['User-Agent']).toBe(userAgent);
+    expect(sentHeaders['user-agent']).toBeUndefined();
+  });
 
-    const relayDefault = new HttpRelay(
-      makeConfig({ defaultHeaders: { 'User-Agent': 'default-plugin/2.0' } }),
+  it('replaces the default User-Agent cleanly when extraHeadersProvider supplies one on 401 retry', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    let calls = 0;
+    const relay = new HttpRelay(
+      makeConfig({
+        authHeaderName: 'authorization',
+        authHeaderValue: '',
+        retryOn401: true,
+        tokenProvider: {
+          getToken: async () => 'token-1',
+          forceRefresh: async () => 'token-2',
+        },
+        extraHeadersProvider: async () => {
+          calls += 1;
+          return calls === 1 ? {} : { 'User-Agent': 'refreshed-plugin/3.0' };
+        },
+      }),
       { onResponse: () => undefined },
     );
-    await relayDefault.handleRequest(makeRequest({
+
+    await relay.handleRequest(makeRequest({
       headers: { 'content-type': 'application/json', 'user-agent': 'Python-urllib/3.12' },
     }));
-    const defaultHeadersSent = (fetchMock.mock.calls[1] as [string, RequestInit])[1].headers as Record<string, string>;
-    expect(defaultHeadersSent['User-Agent']).toBe('default-plugin/2.0');
-    expect(defaultHeadersSent['user-agent']).toBeUndefined();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstHeaders = (fetchMock.mock.calls[0] as [string, RequestInit])[1].headers as Record<string, string>;
+    expect(new Headers(firstHeaders).get('user-agent')).toBe(DEFAULT_SELLER_USER_AGENT);
+
+    const retryHeaders = (fetchMock.mock.calls[1] as [string, RequestInit])[1].headers as Record<string, string>;
+    expect(retryHeaders['User-Agent']).toBe('refreshed-plugin/3.0');
+    expect(retryHeaders['user-agent']).toBeUndefined();
+    expect(new Headers(retryHeaders).get('user-agent')).toBe('refreshed-plugin/3.0');
   });
 
   it('hands fetch a body it does not rewrite without copying it first', async () => {
