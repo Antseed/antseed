@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Protocol, Node: sellers can announce the reasoning efforts a service supports, as `capabilities.reasoningEfforts` (their upstream's own labels, at most 32, each 1 to 64 visible ASCII characters). Metadata version 19 carries the list; buyers on older releases keep seeing the service without it. An empty list means none.
+
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
 ### Packages
