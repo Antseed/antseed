@@ -7,9 +7,12 @@ describe('KeepaliveManager', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
-  it('declares a silent peer dead after maxMissedPongs', () => {
+  it.each([
+    ['without a receive count', undefined],
+    ['whose receive count does not grow', () => 10_000_000],
+  ])('declares a silent peer dead after maxMissedPongs, %s', (_case, receivedBytes) => {
     const onDead = vi.fn();
-    const keepalive = new KeepaliveManager({ sendPing: () => {}, onDead }, config);
+    const keepalive = new KeepaliveManager({ sendPing: () => {}, onDead, receivedBytes }, config);
     keepalive.start();
     vi.advanceTimersByTime(2_400);
     expect(onDead).not.toHaveBeenCalled();
@@ -31,17 +34,6 @@ describe('KeepaliveManager', () => {
     }
     expect(onDead).not.toHaveBeenCalled();
     expect(keepalive.missedPongs).toBe(0);
-  });
-
-  it('declares a peer dead when nothing arrives', () => {
-    const onDead = vi.fn();
-    const keepalive = new KeepaliveManager(
-      { sendPing: () => {}, onDead, receivedBytes: () => 10_000_000 },
-      config,
-    );
-    keepalive.start();
-    vi.advanceTimersByTime(2_600);
-    expect(onDead).toHaveBeenCalledOnce();
   });
 
   it('leaves earlier misses counted when bytes arrive after a later ping', () => {

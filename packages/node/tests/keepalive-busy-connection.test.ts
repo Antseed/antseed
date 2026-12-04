@@ -1,12 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import net from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerIdentityContext } from '../src/buyer-identity-context.js';
+import { BuyerIdentityContext, type BuyerIdentityContextOptions } from '../src/buyer-identity-context.js';
 import { AntseedNode } from '../src/node.js';
-import { PeerConnection } from '../src/p2p/connection-manager.js';
+import { type ConnectionManager, PeerConnection } from '../src/p2p/connection-manager.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { encodeFrame } from '../src/p2p/message-protocol.js';
-import { FrameDecryptor, FrameEncryptor, type TransportCrypto } from '../src/p2p/secure-channel.js';
+import { createTransportCrypto, FrameEncryptor, type TransportCrypto } from '../src/p2p/secure-channel.js';
 import { ConnectionState } from '../src/types/connection.js';
 import type { PeerId } from '../src/types/peer.js';
 import { MessageType } from '../src/types/protocol.js';
@@ -22,7 +22,7 @@ function largeResponse(): Uint8Array {
 
 /** Crypto for a buyer connection that decrypts with `recvKey`. */
 function buyerCrypto(recvKey: Buffer): TransportCrypto {
-  return { encryptor: new FrameEncryptor(randomBytes(32)), decryptor: new FrameDecryptor(recvKey), channelBinding: randomBytes(32) };
+  return createTransportCrypto({ sendKey: randomBytes(32), recvKey, channelBinding: randomBytes(32) });
 }
 
 type Wire = (conn: PeerConnection, peerId: PeerId) => void;
@@ -34,16 +34,29 @@ const wirings: Array<[string, () => Wire]> = [
     return (conn, peerId) => node['_wireConnection'](conn, peerId);
   }],
   ['named buyer identity', () => {
-    const Context = BuyerIdentityContext as unknown as new (options: unknown, connections: unknown) => BuyerIdentityContext;
-    const context = new Context({
+    const options: BuyerIdentityContextOptions = {
       name: 'second',
       identity: identityFromPrivateKeyHex('22'.repeat(32)),
       paymentConfig: null,
       freeUsage: null,
       requestHandler: {},
-      shared: {},
+      shared: {
+        channelStore: null,
+        depositsClient: null,
+        channelsClient: null,
+        sellerAddressResolver: null,
+        verificationStorage: null,
+        verificationSampler: null,
+        peerCapabilities: new Map(),
+        isChainReachable: () => true,
+        onChainReadFailure: () => {},
+      },
       emit: () => {},
-    }, {});
+    };
+    // `BuyerIdentityContext.create` loads node-datachannel, which this suite only loads in a
+    // forked process (vitest.config.ts); the wiring under test does not use the connection manager.
+    const Context = BuyerIdentityContext as unknown as new (options: BuyerIdentityContextOptions, connections: ConnectionManager) => BuyerIdentityContext;
+    const context = new Context(options, {} as ConnectionManager);
     return (conn, peerId) => context['_wireConnection'](conn, peerId);
   }],
 ];

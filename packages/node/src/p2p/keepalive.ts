@@ -29,9 +29,11 @@ export interface KeepaliveCallbacks {
  *
  * Missed-Pong rule: a Pong arrives only after everything the peer sent before
  * it, so while the peer is still sending a large response the Pong is late but
- * the peer is not dead. A Pong timeout therefore does not count as a miss when
- * `receivedBytes` grew since the last Pong or Pong timeout, whichever was later.
- * The counter is then left as it is.
+ * the peer is not dead. Two values carry the rule: the missed counter and the
+ * receive baseline, which is `receivedBytes` at the last Pong or Pong timeout.
+ * A Pong resets the counter and moves the baseline. A Pong timeout moves the
+ * baseline, and increments the counter only when `receivedBytes` did not grow
+ * past the old baseline; otherwise it leaves the counter as it is.
  */
 export class KeepaliveManager {
   private _pingInterval: number;
@@ -43,7 +45,6 @@ export class KeepaliveManager {
   private _callbacks: KeepaliveCallbacks;
   private _lastPingTime = 0;
   private _latencyMs = 0;
-  /** `receivedBytes` at the last Pong or Pong timeout. */
   private _receivedAtLastCheck = 0;
   private _running = false;
 
