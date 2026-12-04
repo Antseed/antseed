@@ -5335,8 +5335,10 @@ export class BuyerProxy {
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
-              // seller it stands in for would.
-              attemptTimeoutMs: index + 1 < candidates.length && !nativeVideo
+              // seller it stands in for would. Media generations (native video
+              // and OpenAI Images) skip this timer and use the normal request
+              // budget so a slow render isn't abandoned and dispatched twice.
+              attemptTimeoutMs: index + 1 < candidates.length && !nativeVideo && requestProtocol !== 'openai-images'
                 ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, selected.request)
                 : null,
               teeBinding,
