@@ -101,6 +101,7 @@ test('only changes to workspace install settings require review', () => {
     [before, { ...before, pnpmfile: 'hooks.cjs' }],
     [before, { ...before, globalPnpmfile: 'hooks.cjs' }],
     [{ ...before, ignorePnpmfile: true }, before],
+    [before, { ...before, nodeOptions: '--no-warnings' }],
   ]) {
     assert.deepEqual(check(base, head).failures.map((f) => f.message), [message]);
   }

@@ -26,6 +26,7 @@ const WORKSPACE = 'pnpm-workspace.yaml';
 const PNPMFILE = /(^|\/)\.pnpmfile\.[cm]js$/i;
 const WORKSPACE_INSTALL_SETTINGS = [
   'allowBuilds', 'dangerouslyAllowAllBuilds', 'configDependencies', 'pnpmfile', 'globalPnpmfile', 'ignorePnpmfile',
+  'nodeOptions',
 ];
 // U+202A-U+202E and U+2066-U+2069 reorder text; U+200B-U+200D, U+2060 and U+FEFF are invisible.
 const HIDDEN_CHARS = /[\u202A-\u202E\u2066-\u2069\u200B-\u200D\u2060\uFEFF]/u;
