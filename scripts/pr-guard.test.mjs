@@ -189,7 +189,8 @@ test('renaming away the active workspace config requires install settings review
   const refs = { base: { 'pnpm-workspace.yaml': { allowBuilds: { esbuild: true } } } };
   const finding = { path: 'pnpm-workspace.yaml', message: 'changes workspace settings other than packages and catalogs: allowBuilds' };
   assert.deepEqual(reviewAs(true, files, refs).failures, [finding]);
-  assert.deepEqual(reviewAs(false, files, refs).warnings.filter((w) => w.path === 'pnpm-workspace.yaml'), [finding]);
+  assert.deepEqual(reviewAs(false, files, refs).warnings.filter((w) => w.path === 'pnpm-workspace.yaml'),
+    [finding, { path: 'pnpm-workspace.yaml', message: 'renames away dependency resolution' }]);
   assert.deepEqual(reviewAs(false, files, refs).failures, []);
 });
 
@@ -250,6 +251,38 @@ test('pnpm files anywhere but the root workspace file and lockfile fail for outs
     assert.deepEqual(reviewAs(false, [file], {}).failures, [], file.path);
     assert.ok(reviewAs(false, [file], {}).warnings.some((w) => w.path === path && w.message === message), file.path);
   }
+});
+
+test('a binding.gyp or a changed gypfile fails for outside authors and warns for the team', () => {
+  const message = 'a binding.gyp, which pnpm builds on install';
+  for (const [file, expected] of [
+    [changed('apps/cli/binding.gyp', 'added'), { path: 'apps/cli/binding.gyp', message: `adds ${message}` }],
+    [changed('binding.gyp'), { path: 'binding.gyp', message: `changes ${message}` }],
+    [{ ...changed('apps/cli/binding.gyp'), previousPath: 'docs/build.txt' }, { path: 'apps/cli/binding.gyp', message: `changes ${message}` }],
+    [{ ...changed('docs/build.txt'), previousPath: 'apps/cli/binding.gyp' }, { path: 'apps/cli/binding.gyp', message: `renames away ${message}` }],
+  ]) {
+    assert.deepEqual(reviewAs(true, [file], {}).failures, [expected], file.path);
+    assert.deepEqual(reviewAs(false, [file], {}).failures, [], file.path);
+    assert.ok(reviewAs(false, [file], {}).warnings.some((w) => w.path === expected.path && w.message === expected.message), file.path);
+  }
+  const files = [changed('apps/cli/package.json')];
+  const refs = { base: { 'apps/cli/package.json': { name: 'cli', gypfile: false } }, head: { 'apps/cli/package.json': { name: 'cli' } } };
+  const gypfile = { path: 'apps/cli/package.json', message: 'changes "gypfile" from false to unset' };
+  assert.deepEqual(reviewAs(true, files, refs).failures, [gypfile]);
+  assert.deepEqual(reviewAs(false, files, refs).failures, []);
+  assert.ok(reviewAs(false, files, refs).warnings.some((w) => w.message === gypfile.message));
+});
+
+test('a package.json deleted or renamed away unsets what it pinned', () => {
+  const base = { 'package.json': { name: 'root', packageManager: 'pnpm@12.26.0' } };
+  const finding = { path: 'package.json', message: 'changes "packageManager" from "pnpm@12.26.0" to unset' };
+  for (const file of [changed('package.json', 'deleted'), { ...changed('package.json.bak'), previousPath: 'package.json' }]) {
+    assert.deepEqual(reviewAs(true, [file], { base }).failures, [finding], file.path);
+    assert.deepEqual(reviewAs(false, [file], { base }).failures, [], file.path);
+    assert.ok(reviewAs(false, [file], { base }).warnings.some((w) => w.path === finding.path && w.message === finding.message), file.path);
+  }
+  const renamed = reviewAs(false, [{ ...changed('package.json.bak'), previousPath: 'package.json' }], { base });
+  assert.ok(renamed.warnings.some((w) => w.path === 'package.json' && w.message === 'renames away package manifest'));
 });
 
 test('pnpmfile changes fail for outside authors and warn for the team', () => {

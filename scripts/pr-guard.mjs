@@ -9,13 +9,14 @@
 //   - a lockfile package that resolves outside registry.npmjs.org (a tarball URL, a git repository or any other
 //     source), or whose tarball URL is not the registry's URL for that package's own name and version;
 //   - from an author outside the team: a script pnpm runs on install (preinstall, install, postinstall, prepare
-//     and the others in INSTALL_SCRIPTS) added or changed in a package.json; a workspace setting other than
-//     packages, catalog and catalogs changed in pnpm-workspace.yaml; a pnpmfile, .npmrc, pnpm workspace file, pnpm
-//     lockfile or package.yaml/package.json5 anywhere but the root workspace file and lockfile; the pnpm version or
-//     a runtime pnpm downloads changed in a package.json; a change to the lockfile's first document (the pnpm
-//     version and config dependencies it pins); and YAML in the workspace file that another parser could read
-//     differently (anchors, aliases, merge keys, tags, duplicate keys, directives, more than one document, line
-//     breaks other than a newline and control characters).
+//     and the others in INSTALL_SCRIPTS) or its "gypfile" field added or changed in a package.json; a workspace
+//     setting other than packages, catalog and catalogs changed in pnpm-workspace.yaml; a pnpmfile, .npmrc, pnpm
+//     workspace file, pnpm lockfile, package.yaml/package.json5 or binding.gyp anywhere but the root workspace file
+//     and lockfile; the pnpm version or a runtime pnpm downloads changed, or unset by deleting or renaming away a
+//     package.json; a change to the lockfile's first document (the pnpm version and config dependencies it pins);
+//     and YAML in the workspace file that another parser could read differently (anchors, aliases, merge keys,
+//     tags, duplicate keys, directives, more than one document, line breaks other than a newline and control
+//     characters).
 // It WARNS, for a maintainer to read, on changes to sensitive paths (CI, agent instructions, install and build
 // tooling, contracts, dependencies) and on added lines that look like hidden behavior (eval, child_process,
 // long encoded strings). For an author on the team, the outside-author failures above are warnings too. A warning
@@ -39,13 +40,15 @@ const LOCKFILE = 'pnpm-lock.yaml';
 // The only workspace settings that list projects and catalog versions. Every other key changes how pnpm installs.
 const OPEN_WORKSPACE_KEYS = new Set(['packages', 'catalog', 'catalogs']);
 const PNPMFILE = /(^|\/)\.pnpmfile\.[^/]*$/i;
-// Files pnpm reads settings, a lockfile or a project manifest from. Only the root workspace file and lockfile are
-// expected; they have rules of their own.
+// Files pnpm reads settings, a lockfile or a project manifest from, or builds on install. Only the root workspace
+// file and lockfile are expected; they have rules of their own.
 const PNPM_FILES = [
   [/(^|\/)pnpm-workspace\.ya?ml$/i, 'a pnpm workspace file'],
   [/(^|\/)pnpm-lock[^/]*\.ya?ml$/i, 'a pnpm lockfile'],
   [/(^|\/)\.npmrc$/i, 'an .npmrc'],
   [/(^|\/)package\.(ya?ml|json5)$/i, 'a package.yaml or package.json5 manifest'],
+  // pnpm runs `node-gyp rebuild` on install for a project with a binding.gyp and no install or preinstall script.
+  [/(^|\/)binding\.gyp$/i, 'a binding.gyp, which pnpm builds on install'],
 ];
 // package.json fields that choose the pnpm version, or a runtime pnpm downloads and runs.
 const PACKAGE_MANAGER_FIELDS = [
@@ -249,6 +252,9 @@ export function installScriptChanges(path, before, after) {
     const now = afterScripts[name];
     if (now !== undefined && now !== old) out.push({ path, message: `${old === undefined ? 'adds' : 'changes'} the "${name}" script: ${now}` });
   }
+  // gypfile: false turns off the node-gyp build pnpm runs for a project with a binding.gyp.
+  const gypfile = (pkg) => JSON.stringify(pkg?.gypfile) ?? 'unset';
+  if (gypfile(before) !== gypfile(after)) out.push({ path, message: `changes "gypfile" from ${gypfile(before)} to ${gypfile(after)}` });
   return out;
 }
 
@@ -358,6 +364,15 @@ export function review({ files, read, yaml, base, head, external }) {
       installFindings.push(...lockfile.install);
     }
 
+    // A package.json deleted or renamed away no longer pins anything at its path.
+    const gone = file.status === 'deleted' ? file.path : file.previousPath !== file.path ? file.previousPath : undefined;
+    if (gone && /(^|\/)package\.json$/.test(gone)) {
+      installFindings.push(...packageManagerChanges(gone, readJson(base, gone), null));
+    }
+    if (file.previousPath && file.previousPath !== file.path) {
+      const area = sensitiveArea(file.previousPath);
+      if (area) warnings.push({ path: file.previousPath, message: `renames away ${area}` });
+    }
     if (file.status === 'deleted') {
       const area = sensitiveArea(file.path);
       if (area) warnings.push({ path: file.path, message: `deletes ${area}` });
