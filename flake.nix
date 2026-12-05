@@ -64,7 +64,7 @@
       pinnedPnpm = pkgs: pkgs.pnpm_12.override {
         version = "12.26.0";
         srcHash = "sha256-2tfLwn9otsByuIEozksOVV9f7jcPhIkVveMd6CfkQdc=";
-        cargoHash = pkgs.lib.fakeHash;
+        cargoHash = "sha256-VIwECY9es+86zTHN6nI+E8AakBn+1aB1+U0jbcV2H88=";
         cargoPatches = [ ];
         rustPackages_1_97 = pkgs.rustPackages_1_100;
       };
