@@ -161,7 +161,7 @@
               # pnpm-lock.yaml change (the store no longer matches). After
               # touching the lockfile, regenerate it with:
               #   ./scripts/update-nix-hash.sh
-              hash = lib.fakeHash;
+              hash = "sha256-SnbZsEaXy7puHsc4x03vZkSjegCESjNcY00pqQ+ztSg=";
             };
 
             pnpmWorkspaces = [ "@antseed/cli..." ];
