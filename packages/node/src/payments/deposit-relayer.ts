@@ -1,4 +1,4 @@
-import { verifyTypedData } from 'ethers';
+import { formatEther, verifyTypedData } from 'ethers';
 import type { Identity } from '../p2p/identity.js';
 import type { PeerId } from '../types/peer.js';
 import type { SweepRequestPayload, SweepReceiptPayload } from '../types/protocol.js';
@@ -27,6 +27,22 @@ export interface DepositRelayerConfig {
   maxPerPeerPerMinute?: number;
   /** Chainlink ETH/USD aggregator the profit estimate reads (chain-config `ethUsdPriceFeedAddress`). */
   ethUsdPriceFeedAddress?: string;
+  /** Called when the relayer could not relay a sweep it would have taken (see {@link SweepRelayFailure}). */
+  onFailure?: (failure: SweepRelayFailure) => void;
+}
+
+/**
+ * A sweep the relayer had to give up for a reason its operator can fix: the wallet holds too
+ * little ETH to send it, or sending it failed. Declines that are part of normal operation (an
+ * unprofitable or invalid request) are not reported.
+ */
+export interface SweepRelayFailure {
+  buyerPeerId: PeerId;
+  /** The buyer wallet the sweep deposits for. */
+  buyer: string;
+  reason: 'insufficient-gas' | 'submission-failed';
+  /** What went wrong, for the operator's log. */
+  detail: string;
 }
 
 export type SweepHandleResult = 'submitted' | 'rejected' | 'dropped';
@@ -153,6 +169,16 @@ export class DepositRelayer {
         return 'rejected';
       }
 
+      // The node refuses a send the wallet cannot cover at its max fee. Declining here, before
+      // 'submitted', lets the buyer offer the sweep to the next relayer at once.
+      if (estimate.balanceWei < estimate.upfrontGasCostWei) {
+        this._seenNonces.delete(nonceKey);
+        this._sendReceipt(mux, payload, 'rejected', undefined, 'insufficient gas balance');
+        this._reportFailure(peerId, payload, 'insufficient-gas',
+          `the relayer wallet holds ${formatEther(estimate.balanceWei)} ETH and sending the sweep needs ${formatEther(estimate.upfrontGasCostWei)} ETH`);
+        return 'rejected';
+      }
+
       this._sendReceipt(mux, payload, 'submitted');
       // Speed-ups of a stalled sweep stop where it would no longer pay for itself.
       const txHash = await this._client.sweep(this._identity.wallet, params, { maxFeePerGasWei: estimate.maxFeePerGasWei });
@@ -161,11 +187,21 @@ export class DepositRelayer {
       return 'submitted';
     } catch (err) {
       // Losing the submission race (nonce consumed by another relayer) is normal.
-      debugLog(`[Relayer] Sweep submission failed for nonce ${payload.nonce.slice(0, 10)}...: ${formatRpcErrorForLog(err)}`);
+      const detail = formatRpcErrorForLog(err);
+      debugLog(`[Relayer] Sweep submission failed for nonce ${payload.nonce.slice(0, 10)}...: ${detail}`);
       this._sendReceipt(mux, payload, 'rejected', undefined, 'submission failed');
+      this._reportFailure(peerId, payload, 'submission-failed', detail);
       return 'rejected';
     } finally {
       this._inFlight--;
+    }
+  }
+
+  private _reportFailure(peerId: PeerId, payload: SweepRequestPayload, reason: SweepRelayFailure['reason'], detail: string): void {
+    try {
+      this._config.onFailure?.({ buyerPeerId: peerId, buyer: payload.from, reason, detail });
+    } catch (err) {
+      debugLog(`[Relayer] Failure listener threw: ${err instanceof Error ? err.message : err}`);
     }
   }
 
