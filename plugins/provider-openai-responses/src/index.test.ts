@@ -371,7 +371,7 @@ describe('provider-openai-responses plugin', () => {
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('sends the prompt cache key as the session_id header so the backend reuses the cache', async () => {
+  it('names the upstream session only from the client\'s session header or prompt cache key, never one of its own', async () => {
     const authFile = writeAuthFile({
       tokens: {
         access_token: makeJwt({}),
@@ -388,225 +388,240 @@ describe('provider-openai-responses plugin', () => {
       OPENAI_RESPONSES_AUTH_FILE: authFile,
       ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
     });
-    const send = (headers: Record<string, string>, body: Record<string, unknown>) => provider.handleRequest({
-      requestId: 'req-cache',
-      method: 'POST',
-      path: '/v1/responses',
-      headers: { 'content-type': 'application/json', ...headers },
-      body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', input: 'hello', ...body })),
-    });
-    const sentHeaders = (call: number) => new Headers((fetchMock.mock.calls[call] as [string, RequestInit])[1].headers);
+    const send = async (headers: Record<string, string>, body: Record<string, unknown>) => {
+      await provider.handleRequest({
+        requestId: 'req-session',
+        method: 'POST',
+        path: '/v1/responses',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', input: 'hello', ...body })),
+      });
+      const calls = fetchMock.mock.calls;
+      const sent = new Headers((calls[calls.length - 1] as [string, RequestInit])[1].headers);
+      return { sessionId: sent.get('session_id'), clientSessionId: sent.get('session-id') };
+    };
 
-    await send({}, { prompt_cache_key: 'conv-1' });
-    await send({ session_id: 'client-session' }, { prompt_cache_key: 'conv-1' });
-    await send({ 'session-id': 'codex-session' }, {});
-    await send({ 'session-id': 'codex-session' }, { prompt_cache_key: 'conv-1' });
-    await send({ session_id: '  ' }, { prompt_cache_key: 'conv-1' });
-    await send({ 'session-id': ' ' }, { prompt_cache_key: 'conv-1' });
-
-    expect(sentHeaders(0).get('session_id')).toBe('conv-1');
-    expect(sentHeaders(1).get('session_id')).toBe('client-session');
+    expect(await send({}, { prompt_cache_key: 'conv-1' })).toEqual({ sessionId: 'conv-1', clientSessionId: null });
+    expect(await send({ session_id: 'client-session' }, { prompt_cache_key: 'conv-1' }))
+      .toEqual({ sessionId: 'client-session', clientSessionId: null });
     // The client's own session header, in Codex's hyphenated form, wins over the body key.
-    expect(sentHeaders(2).get('session_id')).toBeNull();
-    expect(sentHeaders(2).get('session-id')).toBe('codex-session');
-    expect(sentHeaders(3).get('session_id')).toBeNull();
-    expect(sentHeaders(3).get('session-id')).toBe('codex-session');
+    expect(await send({ 'session-id': 'codex-session' }, {})).toEqual({ sessionId: null, clientSessionId: 'codex-session' });
+    expect(await send({ 'session-id': 'codex-session' }, { prompt_cache_key: 'conv-1' }))
+      .toEqual({ sessionId: null, clientSessionId: 'codex-session' });
     // A blank session header counts as none.
-    expect(sentHeaders(4).get('session_id')).toBe('conv-1');
-    expect(sentHeaders(5).get('session_id')).toBe('conv-1');
-    expect(sentHeaders(5).get('session-id')).toBeNull();
-    rmSync(dirname(authFile), { recursive: true, force: true });
-  });
-
-  it('derives one session_id per conversation from the buyer and the conversation opening when the client sends no key', async () => {
-    const authFile = writeAuthFile({
-      tokens: {
-        access_token: makeJwt({}),
-        account_id: 'acct-file',
-      },
-    });
-    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ id: 'resp_1' }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    }));
-    globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-    const provider = plugin.createProvider({
-      OPENAI_RESPONSES_AUTH_FILE: authFile,
-      ANTSEED_ALLOWED_SERVICES: 'gpt-5.5,gpt-5.5-mini',
-    });
-    const sessionIds: Array<string | null> = [];
-    const send = async (body: Record<string, unknown>, buyer = '<peerId-a>') => {
-      await provider.handleRequest({
-        requestId: 'req-derived-session',
-        method: 'POST',
-        path: '/v1/responses',
-        headers: { 'content-type': 'application/json', 'x-antseed-buyer-peer-id': buyer },
-        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', ...body })),
-      });
-      const calls = fetchMock.mock.calls;
-      const id = new Headers((calls[calls.length - 1] as [string, RequestInit])[1].headers).get('session_id');
-      sessionIds.push(id);
-      return id;
-    };
-
+    expect(await send({ session_id: '  ' }, { prompt_cache_key: 'conv-1' })).toEqual({ sessionId: 'conv-1', clientSessionId: null });
+    expect(await send({ 'session-id': ' ' }, { prompt_cache_key: 'conv-1' })).toEqual({ sessionId: 'conv-1', clientSessionId: null });
+    // Without a session header or a key the request goes without a session, as it would to the backend directly,
+    // however long its prompt and whoever the buyer is.
     const systemPrompt = 'You are a terse inventory assistant. '.repeat(40);
     const turn1 = [{ role: 'user', content: 'Which aisle holds the drums?' }];
-    const turn2 = [...turn1, { role: 'assistant', content: 'Aisle 7.' }, { role: 'user', content: 'And the coils?' }];
-    const tools = Array.from({ length: 8 }, (_, i) => ({
-      type: 'function',
-      name: `inventory_tool_${i}`,
-      description: 'Looks up one inventory record by aisle, shelf and part number.',
-      parameters: { type: 'object', properties: { aisle: { type: 'number' }, part: { type: 'string' } } },
-    }));
-
-    const first = await send({ instructions: systemPrompt, input: turn1 });
-    expect(first).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-    // Stable as the conversation grows.
-    expect(await send({ instructions: systemPrompt, input: turn2 })).toBe(first);
-    // Different instructions are another session; another model is the same conversation and keeps its session.
-    expect(await send({ instructions: `${systemPrompt} Answer in French.`.replace('terse', 'chatty'), input: turn1 })).not.toBe(first);
-    expect(await send({ model: 'gpt-5.5-mini', instructions: systemPrompt, input: turn2 })).toBe(first);
-    // Another buyer never shares a session, even with the same prompt.
-    expect(await send({ instructions: systemPrompt, input: turn1 }, '<peerId-b>')).not.toBe(first);
-    // Without instructions, the first message separates conversations.
-    const noInstructions = await send({ input: 'Which aisle holds the drums?' });
-    expect(noInstructions).toMatch(/^[0-9a-f-]{36}$/);
-    expect(noInstructions).not.toBe(first);
-    expect(await send({ input: 'Which shelf holds the coils?' })).not.toBe(noInstructions);
-    // One buyer (a gateway, say) with many users of one agent: the same tools and system prompt, each user's
-    // conversation its own session, kept through tool calls as it grows.
-    // Tools and system prompt alone run far past the first 1,024 characters (which the id used to hash).
-    expect(JSON.stringify(tools).length).toBeGreaterThan(1024);
-    expect(systemPrompt.length).toBeGreaterThan(1024);
-    const userA = [{ role: 'user', content: 'Which aisle holds the drums?' }];
-    const userB = [{ role: 'user', content: 'Write a short poem about pallets.' }];
-    const sessionA = await send({ tools, instructions: systemPrompt, input: userA });
-    const sessionB = await send({ tools, instructions: systemPrompt, input: userB });
-    expect(sessionB).not.toBe(sessionA);
-    const userALater = [
-      ...userA,
-      { type: 'function_call', call_id: 'call_1', name: 'inventory_tool_0', arguments: '{"aisle":7}' },
-      { type: 'function_call_output', call_id: 'call_1', output: 'drums' },
-      { role: 'assistant', content: [{ type: 'output_text', text: 'Aisle 7.' }] },
-      { role: 'user', content: 'And the coils?' },
-    ];
-    expect(await send({ tools, instructions: systemPrompt, input: userALater })).toBe(sessionA);
-    // The same opening message sent as text parts instead of a string is the same conversation.
-    expect(await send({ tools, instructions: systemPrompt, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Which aisle holds the drums?' }] }] })).toBe(sessionA);
-    // An item reference before the first user message doesn't hide it: different first messages, different sessions.
-    const reference = { type: 'item_reference', id: 'msg_shared_context' };
-    const refA = await send({ tools, instructions: systemPrompt, input: [reference, ...userA] });
-    expect(await send({ tools, instructions: systemPrompt, input: [reference, ...userB] })).not.toBe(refA);
-    expect(await send({ tools, instructions: systemPrompt, input: [reference, ...userALater] })).toBe(refA);
-    // A changed tool list, or another buyer, is another session.
-    expect(await send({ tools: tools.slice(1), instructions: systemPrompt, input: userA })).not.toBe(sessionA);
-    expect(await send({ tools, instructions: systemPrompt, input: userA }, '<peerId-b>')).not.toBe(sessionA);
-
-    expect(sessionIds.every((id) => typeof id === 'string')).toBe(true);
-    const body = JSON.parse(new TextDecoder().decode((fetchMock.mock.calls[0] as [string, RequestInit])[1].body as Uint8Array)) as Record<string, unknown>;
-    expect(body.prompt_cache_key).toBeUndefined();
+    expect(await send({ 'x-antseed-buyer-peer-id': '<peerId>' }, { instructions: systemPrompt, input: turn1 }))
+      .toEqual({ sessionId: null, clientSessionId: null });
+    expect(await send({}, { input: turn1 })).toEqual({ sessionId: null, clientSessionId: null });
+    expect(await send({}, { prompt_cache_key: '  ' })).toEqual({ sessionId: null, clientSessionId: null });
     rmSync(dirname(authFile), { recursive: true, force: true });
   });
 
-  it('derives a stable session_id without a buyer id header, as when the plugin is used directly', async () => {
-    const authFile = writeAuthFile({
-      tokens: {
-        access_token: makeJwt({}),
-        account_id: 'acct-file',
-      },
-    });
-    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ id: 'resp_1' }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    }));
-    globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-    const provider = plugin.createProvider({
-      OPENAI_RESPONSES_AUTH_FILE: authFile,
-      ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
-    });
-    const send = async (input: unknown[], instructions?: string) => {
-      await provider.handleRequest({
-        requestId: 'req-no-buyer',
-        method: 'POST',
-        path: '/v1/responses',
-        headers: { 'content-type': 'application/json' },
-        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', instructions, input })),
-      });
-      const calls = fetchMock.mock.calls;
-      return new Headers((calls[calls.length - 1] as [string, RequestInit])[1].headers).get('session_id');
-    };
-
-    const turn1 = [{ role: 'user', content: 'Which aisle holds the drums?' }];
-    const turn2 = [...turn1, { role: 'assistant', content: 'Aisle 7.' }, { role: 'user', content: 'And the coils?' }];
-    const systemPrompt = 'You are a terse inventory assistant. '.repeat(40);
-    const first = await send(turn1, systemPrompt);
-    expect(first).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-    expect(await send(turn2, systemPrompt)).toBe(first);
-
-    // A short conversation with no instructions or tools keeps one id from its first turn.
-    const conversation: unknown[] = [{ role: 'user', content: 'Hi.' }];
-    const ids: Array<string | null> = [];
-    while (JSON.stringify(conversation).length < 4096 * 3) {
-      ids.push(await send(conversation));
-      conversation.push({ role: 'assistant', content: 'Noted. '.repeat(20) }, { role: 'user', content: 'Next part, please.' });
-    }
-    expect(ids.length).toBeGreaterThan(5);
-    expect(new Set(ids).size).toBe(1);
-    expect(await send([{ role: 'user', content: 'Hello.' }])).not.toBe(ids[0]);
-    rmSync(dirname(authFile), { recursive: true, force: true });
-  });
-
-  it('moves top-level instructions into the first developer message and normalizes string input', async () => {
-    const authFile = writeAuthFile({
-      tokens: {
-        access_token: makeJwt({}),
-        account_id: 'acct-file',
-      },
-    });
-    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ id: 'resp_1' }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    }));
-    globalThis.fetch = fetchMock as unknown as typeof fetch;
-
-    const provider = plugin.createProvider({
-      OPENAI_RESPONSES_AUTH_FILE: authFile,
-      ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
-    });
-    const send = (body: Record<string, unknown>) => provider.handleRequest({
-      requestId: 'req-instructions',
-      method: 'POST',
-      path: '/v1/responses',
-      headers: { 'content-type': 'application/json' },
-      body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', ...body })),
-    });
-    const sentBody = (call: number) => JSON.parse(new TextDecoder().decode(
-      (fetchMock.mock.calls[call] as [string, RequestInit])[1].body as Uint8Array,
-    )) as Record<string, unknown>;
-
+  describe('shapes input the way the backend takes it', () => {
     const user = { role: 'user', content: [{ type: 'input_text', text: 'hi' }] };
     const system = { role: 'system', content: 'Be brief.' };
-    await send({ instructions: 'Be brief.', input: [user] });
-    await send({ instructions: 'Be brief.', input: 'hi' });
-    await send({ input: [system, user] });
-    await send({ instructions: '', input: [user] });
-    await send({ input: 'hi' });
-
     const developer = { role: 'developer', content: [{ type: 'input_text', text: 'Be brief.' }] };
-    expect(sentBody(0).instructions).toBeUndefined();
-    expect(sentBody(0).input).toEqual([developer, user]);
-    // The backend refuses a string input, with or without instructions.
-    expect(sentBody(1).input).toEqual([developer, { role: 'user', content: 'hi' }]);
-    // A system message in input stays where the client put it.
-    expect(sentBody(2).instructions).toBeUndefined();
-    expect(sentBody(2).input).toEqual([system, user]);
-    expect(sentBody(3).instructions).toBeUndefined();
-    expect(sentBody(3).input).toEqual([user]);
-    expect(sentBody(4).instructions).toBeUndefined();
-    expect(sentBody(4).input).toEqual([{ role: 'user', content: 'hi' }]);
-    rmSync(dirname(authFile), { recursive: true, force: true });
+    const session = { prompt_cache_key: 'conv-1' };
+
+    type InputCase = { name: string; request: Record<string, unknown>; headers?: Record<string, string>; sentInstructions?: string; sentInput: unknown };
+    const cases: InputCase[] = [
+      // On gpt-6.2 the backend leaves `instructions` out of the cached prompt; a leading developer message is cached.
+      { name: 'instructions open the input as a developer message', request: { ...session, instructions: 'Be brief.', input: [user] }, sentInput: [developer, user] },
+      { name: 'a client session header counts as a session', request: { instructions: 'Be brief.', input: [user] }, headers: { 'session-id': 'conv-1' }, sentInput: [developer, user] },
+      // The backend refuses a string input, with or without instructions.
+      { name: 'a string input becomes a user message after the instructions', request: { ...session, instructions: 'Be brief.', input: 'hi' }, sentInput: [developer, { role: 'user', content: 'hi' }] },
+      { name: 'a string input without instructions becomes a user message', request: { input: 'hi' }, sentInput: [{ role: 'user', content: 'hi' }] },
+      { name: 'instructions alone become the only input message', request: { ...session, instructions: 'Be brief.' }, sentInput: [developer] },
+      { name: 'a system message stays where the client put it', request: { ...session, input: [system, user] }, sentInput: [system, user] },
+      { name: 'a developer message stays where the client put it', request: { ...session, input: [developer, user] }, sentInput: [developer, user] },
+      { name: 'a null previous response id chains nothing', request: { ...session, store: false, previous_response_id: null, instructions: 'Be brief.', input: [user] }, sentInput: [developer, user] },
+      // Kept as sent: no session (nothing to cache), empty instructions, an input that is not a list, and stored or
+      // chained responses, which keep their instructions to their own turn as the Responses API does.
+      { name: 'a request without a session keeps its instructions', request: { instructions: 'Be brief.', input: [user] }, sentInstructions: 'Be brief.', sentInput: [user] },
+      { name: 'empty instructions stay as sent', request: { ...session, instructions: '', input: [user] }, sentInstructions: '', sentInput: [user] },
+      { name: 'an input that is not a list keeps its instructions', request: { ...session, instructions: 'Be brief.', input: user }, sentInstructions: 'Be brief.', sentInput: user },
+      { name: 'a stored response keeps its instructions', request: { ...session, instructions: 'Be brief.', input: [user], store: true }, sentInstructions: 'Be brief.', sentInput: [user] },
+      { name: 'a chained response keeps its instructions', request: { ...session, instructions: 'Be brief.', input: [user], previous_response_id: 'resp_1' }, sentInstructions: 'Be brief.', sentInput: [user] },
+      { name: 'a conversation turn keeps its instructions', request: { ...session, instructions: 'Be brief.', input: [user], conversation: 'conv_1' }, sentInstructions: 'Be brief.', sentInput: [user] },
+    ];
+
+    it.each(cases)('$name', async ({ request, headers = {}, sentInstructions, sentInput }) => {
+      const authFile = writeAuthFile({
+        tokens: {
+          access_token: makeJwt({}),
+          account_id: 'acct-file',
+        },
+      });
+      const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ id: 'resp_1' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }));
+      globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+      const provider = plugin.createProvider({
+        OPENAI_RESPONSES_AUTH_FILE: authFile,
+        ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
+      });
+      await provider.handleRequest({
+        requestId: 'req-input-shape',
+        method: 'POST',
+        path: '/v1/responses',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', ...request })),
+      });
+      const sent = JSON.parse(new TextDecoder().decode(
+        (fetchMock.mock.calls[0] as [string, RequestInit])[1].body as Uint8Array,
+      )) as Record<string, unknown>;
+
+      expect(sent.instructions).toBe(sentInstructions);
+      expect(sent.input).toEqual(sentInput);
+      rmSync(dirname(authFile), { recursive: true, force: true });
+    });
+  });
+
+  describe('echoes the instructions the client sent in the response', () => {
+    const created = '{"type":"response.created","sequence_number":0,"response":{"id":"resp_1","object":"response","model":"gpt-5.5","status":"in_progress","instructions":null,"output":[]}}';
+    const delta = '{"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"hi"}';
+    const completed = '{"type":"response.completed","sequence_number":2,"response":{"id":"resp_1","object":"response","model":"gpt-5.5","status":"completed","instructions":null,"output":[{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"hi","annotations":[]}]}],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}';
+    const sse = `event: response.created\ndata: ${created}\n\nevent: response.output_text.delta\ndata: ${delta}\n\nevent: response.completed\ndata: ${completed}\n\ndata: [DONE]\n\n`;
+    const responseEvents = (text: string) => text.split('\n\n')
+      .map((block) => block.split('\n').find((line) => line.startsWith('data: '))?.slice('data: '.length))
+      .filter((data): data is string => data !== undefined && data !== '[DONE]')
+      .map((data) => JSON.parse(data) as { response?: { instructions?: unknown } })
+      .filter((event) => event.response !== undefined);
+
+    const setup = (body: Uint8Array | ReadableStream<Uint8Array>) => {
+      const authFile = writeAuthFile({
+        tokens: {
+          access_token: makeJwt({}),
+          account_id: 'acct-file',
+        },
+      });
+      globalThis.fetch = vi.fn().mockResolvedValue(new Response(body, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })) as unknown as typeof fetch;
+      const provider = plugin.createProvider({
+        OPENAI_RESPONSES_AUTH_FILE: authFile,
+        ANTSEED_ALLOWED_SERVICES: 'gpt-5.5',
+      });
+      return { provider, cleanup: () => rmSync(dirname(authFile), { recursive: true, force: true }) };
+    };
+    const request = (stream: boolean, extra: Record<string, unknown> = { prompt_cache_key: 'conv-1' }) => ({
+      requestId: 'req-echo',
+      method: 'POST',
+      path: '/v1/responses',
+      headers: { 'content-type': 'application/json', 'x-antseed-client-stream-requested': String(stream) },
+      body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5.5', instructions: 'Be brief.', input: 'hi', stream, ...extra })),
+    });
+
+    it('in a buffered answer', async () => {
+      const { provider, cleanup } = setup(new TextEncoder().encode(sse));
+      const response = await provider.handleRequest(request(false));
+      const body = JSON.parse(new TextDecoder().decode(response.body)) as Record<string, unknown>;
+      expect(body.instructions).toBe('Be brief.');
+      expect(body.usage).toEqual({ input_tokens: 3, output_tokens: 1, total_tokens: 4 });
+      cleanup();
+    });
+
+    it('in every streamed response event, however the stream is cut', async () => {
+      const bytes = new TextEncoder().encode(sse);
+      const cut = [0, 37, 150, 151, bytes.length - 9, bytes.length];
+      const { provider, cleanup } = setup(new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let i = 1; i < cut.length; i++) controller.enqueue(bytes.slice(cut[i - 1], cut[i]));
+          controller.close();
+        },
+      }));
+      const chunks: SerializedChunk[] = [];
+      const response = await provider.handleRequestStream!(request(true), {
+        onResponseStart: () => {},
+        onResponseChunk: (chunk) => chunks.push({ done: chunk.done, text: new TextDecoder().decode(chunk.data) }),
+      });
+      const streamed = chunks.map((chunk) => chunk.text).join('');
+      expect(responseEvents(streamed).map((event) => event.response?.instructions)).toEqual(['Be brief.', 'Be brief.']);
+      expect(streamed).toContain('"delta":"hi"');
+      expect(streamed).toContain('data: [DONE]');
+      expect(chunks.at(-1)?.done).toBe(true);
+      expect(responseEvents(new TextDecoder().decode(response.body)).map((event) => event.response?.instructions))
+        .toEqual(['Be brief.', 'Be brief.']);
+      cleanup();
+    });
+
+    it('in events whose JSON spans several data lines, with CR line endings cut across chunks', async () => {
+      const [head, tail] = [completed.slice(0, completed.indexOf('"response":')), completed.slice(completed.indexOf('"response":'))];
+      const crSse = `event: response.created\rdata: ${created}\r\revent: response.completed\rid: 7\rdata: ${head}\rdata: ${tail}\r\rdata: [DONE]\r\r`;
+      const bytes = new TextEncoder().encode(crSse);
+      const cut = [0, 20, crSse.indexOf('\r\r') + 1, crSse.indexOf('id: 7') + 3, bytes.length - 1, bytes.length];
+      const { provider, cleanup } = setup(new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let i = 1; i < cut.length; i++) controller.enqueue(bytes.slice(cut[i - 1], cut[i]));
+          controller.close();
+        },
+      }));
+      const chunks: string[] = [];
+      await provider.handleRequestStream!(request(true), {
+        onResponseStart: () => {},
+        onResponseChunk: (chunk) => { chunks.push(new TextDecoder().decode(chunk.data)); },
+      });
+      const streamed = chunks.join('');
+      const events = streamed.split('\r\r').filter((block) => block.length > 0);
+      const responses = events
+        .map((block) => block.split('\r').filter((line) => line.startsWith('data: ')).map((line) => line.slice(6)).join('\n'))
+        .filter((data) => data !== '[DONE]')
+        .map((data) => JSON.parse(data) as { response: { instructions: unknown } });
+      expect(responses.map((event) => event.response.instructions)).toEqual(['Be brief.', 'Be brief.']);
+      // The completed event keeps its other fields and its CR framing.
+      expect(events[1]).toMatch(/^event: response\.completed\rid: 7\rdata: \{/);
+      expect(streamed.endsWith('data: [DONE]\r\r')).toBe(true);
+      cleanup();
+    });
+
+    it('waits for the buyer connection to drain before reading on', async () => {
+      const events = [created, delta, completed].map((data) => new TextEncoder().encode(`data: ${data}\n\n`));
+      let pulled = 0;
+      const { provider, cleanup } = setup(new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (pulled < events.length) controller.enqueue(events[pulled]!);
+          else controller.close();
+          pulled++;
+        },
+      }, { highWaterMark: 0 }));
+      let release!: () => void;
+      const drained = new Promise<void>((resolve) => { release = resolve; });
+      const delivered: string[] = [];
+      const done = provider.handleRequestStream!(request(true), {
+        onResponseStart: () => {},
+        onResponseChunk: (chunk) => {
+          delivered.push(new TextDecoder().decode(chunk.data));
+          return delivered.length === 1 ? drained : undefined;
+        },
+      });
+      await vi.waitFor(() => expect(delivered).toHaveLength(1));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(delivered).toHaveLength(1);
+      release();
+      await done;
+      expect(delivered.length).toBeGreaterThan(1);
+      cleanup();
+    });
+
+    it('leaves the stream untouched when nothing was moved', async () => {
+      const bytes = new TextEncoder().encode(sse);
+      const { provider, cleanup } = setup(bytes);
+      const chunks: string[] = [];
+      await provider.handleRequestStream!(request(true, {}), {
+        onResponseStart: () => {},
+        onResponseChunk: (chunk) => chunks.push(new TextDecoder().decode(chunk.data)),
+      });
+      expect(chunks.join('')).toBe(sse);
+      cleanup();
+    });
   });
 
   it('forces upstream streaming and collapses SSE for non-stream callers', async () => {
