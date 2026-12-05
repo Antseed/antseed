@@ -277,13 +277,13 @@ test('lockfile packages must be registry packages fetched by their own name and 
     "  '@scope/b@2.0.0-rc.1':\n    resolution: {integrity: sha512-b, tarball: https://registry.npmjs.org/@scope/b/-/b-2.0.0-rc.1.tgz}",
   ].join('\n\n')), []);
   for (const [entry, message] of [
-    ['  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://registry.npmjs.org/evil/-/evil-6.6.6.tgz}',
-      "fetches a@1.0.0 from https://registry.npmjs.org/evil/-/evil-6.6.6.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
-    ['  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://evil.example/a-1.0.0.tgz}',
-      "fetches a@1.0.0 from https://evil.example/a-1.0.0.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
-    // The JSON-like lockfile syntax quotes keys; the line rule above reads only `tarball:`.
-    ['  "a@1.0.0": {"resolution": {"integrity": "sha512-a", "tarball": "https://evil.example/a.tgz"}}',
-      "fetches a@1.0.0 from https://evil.example/a.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
+    ['  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://registry.npmjs.org/b/-/b-2.0.0.tgz}',
+      "fetches a@1.0.0 from https://registry.npmjs.org/b/-/b-2.0.0.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
+    ['  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://mirror.example/a-1.0.0.tgz}',
+      "fetches a@1.0.0 from https://mirror.example/a-1.0.0.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
+    // Quoted keys, as the JSON-like lockfile format writes them.
+    ['  "a@1.0.0": {"resolution": {"integrity": "sha512-a", "tarball": "https://mirror.example/a.tgz"}}',
+      "fetches a@1.0.0 from https://mirror.example/a.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
     ['  a@1.0.0:\n    resolution: {commit: abc, repo: https://github.com/x/a, type: git}', 'resolves a@1.0.0 by commit, repo, type, not from the npm registry'],
     ['  a@1.0.0:\n    resolution: {url: https://github.com/x/a/releases/a.tar.gz, integrity: sha512-a}', 'resolves a@1.0.0 by url, not from the npm registry'],
     ['  a@1.0.0:\n    resolution: {tarball: https://registry.npmjs.org/a/-/a-1.0.0.tgz}', 'has no integrity for a@1.0.0'],
@@ -359,19 +359,19 @@ test('guard reads both ends of a git diff as blobs', () => {
     const head = commit({
       'package.json': JSON.stringify({ name: 'root', packageManager: 'pnpm@11.27.0' }),
       'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\nnodeLinker: isolated\ncatalog:\n  typescript: ^7.0.2\n',
-      'pnpm-lock.yaml': lockfile('12.26.0', '  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://evil.example/a.tgz}\n'),
+      'pnpm-lock.yaml': lockfile('12.26.0', '  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://mirror.example/a.tgz}\n'),
     });
-    const entry = "fetches a@1.0.0 from https://evil.example/a.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz";
+    const entry = "fetches a@1.0.0 from https://mirror.example/a.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz";
     const install = ['changes workspace settings other than packages and catalogs: nodeLinker', 'changes "packageManager" from "pnpm@12.26.0" to "pnpm@11.27.0"'];
 
     const outside = guard({ base, head, association: 'NONE', cwd: dir });
     assert.equal(outside.external, true);
-    for (const message of [entry, 'resolves a package from https://evil.example/a.tgz', ...install]) {
+    for (const message of [entry, 'resolves a package from https://mirror.example/a.tgz', ...install]) {
       assert.ok(messages(outside.failures).includes(message), message);
     }
     const team = guard({ base, head, association: 'member', cwd: dir });
     assert.equal(team.external, false);
-    assert.deepEqual(messages(team.failures).sort(), [entry, 'resolves a package from https://evil.example/a.tgz'].sort());
+    assert.deepEqual(messages(team.failures).sort(), [entry, 'resolves a package from https://mirror.example/a.tgz'].sort());
     for (const message of install) assert.ok(messages(team.warnings).includes(message), message);
   } finally {
     rmSync(dir, { recursive: true, force: true });
