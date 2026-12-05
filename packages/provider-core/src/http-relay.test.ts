@@ -105,7 +105,10 @@ describe('HttpRelay', () => {
       .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
       .mockResolvedValueOnce(new Response('{}', { status: 200 }));
 
-    let calls = 0;
+    const extraHeadersProvider = vi.fn()
+      .mockResolvedValueOnce({})
+      .mockResolvedValue({ 'User-Agent': 'refreshed-plugin/3.0' });
+
     const relay = new HttpRelay(
       makeConfig({
         authHeaderName: 'authorization',
@@ -115,10 +118,7 @@ describe('HttpRelay', () => {
           getToken: async () => 'token-1',
           forceRefresh: async () => 'token-2',
         },
-        extraHeadersProvider: async () => {
-          calls += 1;
-          return calls === 1 ? {} : { 'User-Agent': 'refreshed-plugin/3.0' };
-        },
+        extraHeadersProvider,
       }),
       { onResponse: () => undefined },
     );
@@ -135,6 +135,50 @@ describe('HttpRelay', () => {
     expect(retryHeaders['User-Agent']).toBe('refreshed-plugin/3.0');
     expect(retryHeaders['user-agent']).toBeUndefined();
     expect(new Headers(retryHeaders).get('user-agent')).toBe('refreshed-plugin/3.0');
+  });
+
+  it.each([
+    ['non-blank static', 'static-plugin/1.0'],
+    ['blank static', '   '],
+  ] as const)('resolves mixed-case extraHeaders (%s) and extraHeadersProvider User-Agent consistently on initial and 401 retry', async (_label, staticUa) => {
+    fetchMock
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    const extraHeadersProvider = vi.fn()
+      .mockResolvedValueOnce({ 'User-Agent': 'dynamic-first/1.0' })
+      .mockResolvedValue({ 'User-Agent': 'dynamic-retry/2.0' });
+
+    const relay = new HttpRelay(
+      makeConfig({
+        authHeaderName: 'authorization',
+        authHeaderValue: '',
+        retryOn401: true,
+        extraHeaders: { 'user-agent': staticUa },
+        defaultHeaders: { 'User-Agent': 'default-plugin/0.1' },
+        tokenProvider: {
+          getToken: async () => 'token-1',
+          forceRefresh: async () => 'token-2',
+        },
+        extraHeadersProvider,
+      }),
+      { onResponse: () => undefined },
+    );
+
+    await relay.handleRequest(makeRequest({
+      headers: { 'content-type': 'application/json', 'user-agent': 'Python-urllib/3.12' },
+    }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstHeaders = (fetchMock.mock.calls[0] as [string, RequestInit])[1].headers as Record<string, string>;
+    expect(firstHeaders['User-Agent']).toBe('dynamic-first/1.0');
+    expect(firstHeaders['user-agent']).toBeUndefined();
+    expect(new Headers(firstHeaders).get('user-agent')).toBe('dynamic-first/1.0');
+
+    const retryHeaders = (fetchMock.mock.calls[1] as [string, RequestInit])[1].headers as Record<string, string>;
+    expect(retryHeaders['User-Agent']).toBe('dynamic-retry/2.0');
+    expect(retryHeaders['user-agent']).toBeUndefined();
+    expect(new Headers(retryHeaders).get('user-agent')).toBe('dynamic-retry/2.0');
   });
 
   it('hands fetch a body it does not rewrite without copying it first', async () => {
