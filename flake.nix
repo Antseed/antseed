@@ -57,6 +57,18 @@
         };
       };
 
+      # The pnpm that package.json pins. nixpkgs ships pnpm_12 at 12.9.0, which is in the range of
+      # GHSA-jg5c-8mvg-5wph, so build the pinned release with nixpkgs' own pnpm 12 recipe. That
+      # release builds with Rust 1.100 (its rust-toolchain.toml) and already carries the webpki
+      # updates nixpkgs patches into 12.9.0. Drop this when nixpkgs' pnpm_12 reaches the pin.
+      pinnedPnpm = pkgs: pkgs.pnpm_12.override {
+        version = "12.26.0";
+        srcHash = pkgs.lib.fakeHash;
+        cargoHash = pkgs.lib.fakeHash;
+        cargoPatches = [ ];
+        rustPackages_1_97 = pkgs.rustPackages_1_100;
+      };
+
       platformInfo = {
         x86_64-linux = { os = "linux"; cpu = "x64"; };
         aarch64-linux = { os = "linux"; cpu = "arm64"; };
@@ -78,7 +90,7 @@
               ninja
               nodejs_24
               pkg-config
-              pnpm_12
+              (pinnedPnpm pkgs)
               python311
             ] ++ lib.optionals stdenv.isLinux [
               libsecret
@@ -97,7 +109,7 @@
           inherit (pkgs) lib stdenv;
 
           nodejs = pkgs.nodejs_24;
-          pnpm = pkgs.pnpm_12;
+          pnpm = pinnedPnpm pkgs;
           inherit (nodejs) version;
 
           platform = platformInfo.${system};
@@ -149,7 +161,7 @@
               # pnpm-lock.yaml change (the store no longer matches). After
               # touching the lockfile, regenerate it with:
               #   ./scripts/update-nix-hash.sh
-              hash = "sha256-3HkGHqgH0jAx0yqnW9yqXbNgsMPTnttBr0tGLyFJkII=";
+              hash = lib.fakeHash;
             };
 
             pnpmWorkspaces = [ "@antseed/cli..." ];
