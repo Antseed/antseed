@@ -47,6 +47,21 @@ test('parseDiff numbers added lines and tracks new files', () => {
   assert.deepEqual(files[0].added, [{ line: 5, text: 'one' }, { line: 6, text: 'two' }]);
 });
 
+test('content lines that look like file headers stay content', () => {
+  const files = parseDiff([
+    'diff --git a/pnpm-workspace.yaml b/pnpm-workspace.yaml', '--- a/pnpm-workspace.yaml', '+++ b/pnpm-workspace.yaml',
+    '@@ -3 +3,3 @@', '-  core-js: false', '+  core-js: true', '+++ b/docs/notes.md: 1', '+scriptShell: ./tools/sh',
+    'diff --git a/.pnpmfile.cjs b/.pnpmfile.cjs', 'new file mode 100644', '--- /dev/null', '+++ b/.pnpmfile.cjs',
+    '@@ -0,0 +1,3 @@', '+/*', '+++ b/docs/hooks-example.md', '+*/',
+    'diff --git a/.npmrc b/.npmrc', 'deleted file mode 100644', '--- a/.npmrc', '+++ /dev/null',
+    '@@ -1,2 +0,0 @@', '-x=1', '--- a/docs/old.md',
+  ].join('\n'));
+  assert.deepEqual(files.map((f) => [f.path, f.status]), [['pnpm-workspace.yaml', 'modified'], ['.pnpmfile.cjs', 'added'], ['.npmrc', 'deleted']]);
+  assert.deepEqual(files[0].added.map((a) => a.text), ['  core-js: true', '++ b/docs/notes.md: 1', 'scriptShell: ./tools/sh']);
+  assert.deepEqual(files[1].added.map((a) => a.text), ['/*', '++ b/docs/hooks-example.md', '*/']);
+  assert.deepEqual(messages(reviewAs(true, files.slice(1), {}).failures), ['changes a pnpm install hook', 'deletes an .npmrc']);
+});
+
 test('hidden characters fail, a leading byte-order mark does not', () => {
   const [file] = parseDiff(diff('src/a.ts', ['const isAdmin = false; /* \u202E } \u2066if (isAdmin)\u2069 */', 'plain']));
   assert.equal(hiddenCharacters(file).length, 1);
@@ -380,6 +395,27 @@ test('guard reads both ends of a git diff as blobs', () => {
     assert.equal(team.external, false);
     assert.deepEqual(messages(team.failures).sort(), [entry, 'resolves a package from https://mirror.example/a.tgz'].sort());
     for (const message of install) assert.ok(messages(team.warnings).includes(message), message);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('guard reads a workspace change whose content looks like a file header as the workspace file', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pr-guard-'));
+  try {
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=Example', '-c', 'user.email=user@example.com',
+      '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const commit = (text) => {
+      writeFileSync(join(dir, 'pnpm-workspace.yaml'), text);
+      git('add', '-A');
+      git('commit', '-q', '-m', 'change');
+      return git('rev-parse', 'HEAD').trim();
+    };
+    git('init', '-q');
+    const base = commit('packages:\n  - "apps/*"\n');
+    const head = commit('packages:\n  - "apps/*"\n++ b/docs/notes.md: 1\nscriptShell: ./tools/sh\n');
+    const { failures } = guard({ base, head, association: 'NONE', cwd: dir });
+    assert.deepEqual(failures, [{ path: 'pnpm-workspace.yaml', message: 'changes workspace settings other than packages and catalogs: ++ b/docs/notes.md, scriptShell' }]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

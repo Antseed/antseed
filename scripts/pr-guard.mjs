@@ -85,13 +85,25 @@ export function parseDiff(diff) {
   const files = [];
   let file = null;
   let line = 0;
+  let inHunks = false;   // after a file's first @@, every line is content until the next file's `diff --git`
   for (const raw of diff.split('\n')) {
     if (raw.startsWith('diff --git ')) {
       const match = raw.match(/ ("?)b\/(.+)\1$/);
       file = { path: match ? gitPath(match[1] + 'b/' + match[2] + match[1]) : '', status: 'modified', added: [] };
       files.push(file);
+      inHunks = false;
     } else if (!file) {
       continue;
+    } else if (raw.startsWith('@@')) {
+      inHunks = true;
+      line = Number(raw.match(/\+(\d+)/)?.[1] ?? 0);
+    } else if (inHunks) {
+      // A content line starts with +, - or a space (or a backslash for "No newline at end of file"), so `+++ x`
+      // here is the added line `++ x`, not a file header.
+      if (raw.startsWith('+')) {
+        file.added.push({ line, text: raw.slice(1) });
+        line += 1;
+      }
     } else if (raw.startsWith('new file mode')) {
       file.status = 'added';
       file.symlink = raw.endsWith(' 120000');
@@ -107,11 +119,6 @@ export function parseDiff(diff) {
       file.path = gitPath(raw.slice(4));
     } else if (raw.startsWith('+++ ')) {
       if (raw !== '+++ /dev/null') file.path = gitPath(raw.slice(4));
-    } else if (raw.startsWith('@@')) {
-      line = Number(raw.match(/\+(\d+)/)?.[1] ?? 0);
-    } else if (raw.startsWith('+')) {
-      file.added.push({ line, text: raw.slice(1) });
-      line += 1;
     }
   }
   return files;
