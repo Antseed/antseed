@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  dependencyChanges, gitPath, guard, hiddenCharacters, installScriptChanges, loadYaml, lockfileEntries, lockfileSources,
+  annotation, dependencyChanges, gitPath, guard, hiddenCharacters, installScriptChanges, loadYaml, lockfileEntries, lockfileSources,
   packageManagerChanges, parseDiff, readYaml, review, sensitiveArea, suspiciousLines,
 } from './pr-guard.mjs';
 
@@ -33,6 +33,13 @@ const lockfile = (pnpm, packages = "  a@1.0.0:\n    resolution: {integrity: sha5
   'packages:', '', `  pnpm@${pnpm}:`, `    resolution: {integrity: sha512-pnpm-${pnpm}}`, '',
   '---', "lockfileVersion: '9.0'", '', 'packages:', '', packages,
 ].join('\n');
+
+test('annotations keep the path and message of a finding inside one workflow command', () => {
+  assert.equal(annotation('warning', { path: 'a.ts', line: 3, message: 'starts a process' }), '::warning file=a.ts,line=3::starts a process');
+  assert.equal(annotation('error', { path: 'pnpm-workspace.yaml', message: 'changes workspace settings other than packages and catalogs: a\nb\r%' }),
+    '::error file=pnpm-workspace.yaml::changes workspace settings other than packages and catalogs: a%0Ab%0D%25');
+  assert.equal(annotation('error', { path: 'dir,x/a:b\n.yaml', message: 'adds an .npmrc' }), '::error file=dir%2Cx/a%3Ab%0A.yaml::adds an .npmrc');
+});
 
 test('parseDiff numbers added lines and tracks new files', () => {
   const files = parseDiff(`${diff('a.ts', ['one', 'two'])}\n${diff('b.ts', ['x'], 'new file mode 100644')}`);

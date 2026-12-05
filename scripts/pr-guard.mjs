@@ -358,6 +358,14 @@ export function review({ files, read, yaml, base, head, external }) {
   return { failures, warnings };
 }
 
+/** One finding as a GitHub Actions annotation, escaped as the Actions toolkit does so that text from the PR (a path, a
+ * YAML key, a URL) stays inside this one command. */
+export function annotation(level, { path, line, message }) {
+  const data = (text) => String(text).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+  const property = (text) => data(text).replace(/:/g, '%3A').replace(/,/g, '%2C');
+  return `::${level} file=${property(path)}${line ? `,line=${line}` : ''}::${data(message)}`;
+}
+
 export function summary({ failures, warnings }, external) {
   const lines = ['## pr-guard', '', external
     ? 'The author is outside the team: a maintainer reads every warning below before this PR merges.'
@@ -399,8 +407,8 @@ function main() {
     process.exit(2);
   }
   const { external, ...result } = guard({ base, head: arg('head', 'HEAD'), association: arg('author-association') ?? '' });
-  for (const f of result.failures) console.log(`::error file=${f.path}${f.line ? `,line=${f.line}` : ''}::${f.message}`);
-  for (const w of result.warnings) console.log(`::warning file=${w.path}${w.line ? `,line=${w.line}` : ''}::${w.message}`);
+  for (const f of result.failures) console.log(annotation('error', f));
+  for (const w of result.warnings) console.log(annotation('warning', w));
   const text = summary(result, external);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
   else console.log(text);
