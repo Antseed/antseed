@@ -8,6 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- CLI: USDC amounts typed into `buyer withdraw`, `buyer deposit`, `buyer sweep` and `seller legacy stake` are now parsed exactly, without floating point. An amount that is not a plain decimal number (`5,5`, `5abc`, `1e3`), has more than 6 decimals, or rounds to 0 base units is rejected instead of being read as a different amount. `buyer sweep --amount ""` is now rejected instead of sweeping the whole balance. `buyer withdraw` now reports a bad amount instead of crashing.
 - Buyers (`@antseed/node`, and the CLI, desktop and gateway through it): a connection to a seller is no longer closed with "Keepalive timeout" while a large response is still arriving. The seller's keepalive Pong waits behind the response, so on a slow link a response that took longer than about 35 seconds to arrive was cut although data was moving. A Ping now counts as missed only when no bytes arrived from the seller since the last Pong or Pong timeout. Bytes count as they arrive, also before an encrypted record is complete. A seller that is really gone is still detected, even while the buyer keeps sending to it.
 
 ## 2026-12-03 — provider-openai-responses 0.1.62
