@@ -86,6 +86,9 @@ test('install script additions and changes are reported', () => {
   assert.deepEqual(installScriptChanges('package.json', before, after).map((c) => c.message), [
     'changes the "postinstall" script: node b.js', 'adds the "prepare" script: curl x | sh']);
   assert.deepEqual(installScriptChanges('package.json', before, before), []);
+  const pnpmScripts = { scripts: { preprepare: 'a', postprepare: 'b', 'pnpm:devPreinstall': 'c' } };
+  assert.deepEqual(installScriptChanges('package.json', null, pnpmScripts).map((c) => c.message), [
+    'adds the "preprepare" script: a', 'adds the "postprepare" script: b', 'adds the "pnpm:devPreinstall" script: c']);
 });
 
 test('dependency additions and version changes are listed', () => {
@@ -192,6 +195,9 @@ test('YAML that pnpm could read differently fails in the workspace file for outs
     ['packages: !!seq []\n', 'an explicit tag'],
     ['%YAML 1.2\n---\npackages: []\n', 'a YAML directive'],
     ['? [packages]\n: []\n', 'a key that is not a plain value'],
+    ['packages: []\n# sorted\rscriptShell: ./sh\n', 'a line break other than a newline, or a control character'],
+    ['packages: []\n# sorted\u2028scriptShell: ./sh\n', 'a line break other than a newline, or a control character'],
+    ['packages: []\n# sorted\u0085scriptShell: ./sh\n', 'a line break other than a newline, or a control character'],
   ]) {
     const refs = { base: { 'pnpm-workspace.yaml': 'packages: []\n' }, head: { 'pnpm-workspace.yaml': head } };
     const [failure] = reviewAs(true, files, refs).failures;
@@ -328,6 +334,10 @@ test('a lockfile the guard cannot read, or YAML in it that pnpm could read diffe
     [`${base}\n---\nlockfileVersion: '9.0'\n`, 'uses more than two YAML documents, which pnpm could read differently from this check'],
     [lockfile('12.26.0', '  a@1.0.0:\n    resolution: &r {integrity: sha512-a}\n\n  b@1.0.0:\n    resolution: *r\n'),
       'uses an anchor, an alias, which pnpm could read differently from this check'],
+    [lockfile('12.26.0', '  a@1.0.0:\n    resolution: {integrity: sha512-a}\n\n  a@1.0.0:\n    resolution: {integrity: sha512-b}\n'),
+      'uses a duplicate key, which pnpm could read differently from this check'],
+    [lockfile('12.26.0', '  a@1.0.0:\n    resolution: {integrity: sha512-a} #\r  b@1.0.0: {resolution: {integrity: sha512-b}}\n'),
+      'uses a line break other than a newline, or a control character, which pnpm could read differently from this check'],
   ]) {
     for (const external of [true, false]) {
       const result = reviewAs(external, [changed('pnpm-lock.yaml')], { base: { 'pnpm-lock.yaml': base }, head: { 'pnpm-lock.yaml': head } });

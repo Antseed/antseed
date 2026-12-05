@@ -8,13 +8,14 @@
 //     how it runs);
 //   - a lockfile package that resolves outside registry.npmjs.org (a tarball URL, a git repository or any other
 //     source), or whose tarball URL is not the registry's URL for that package's own name and version;
-//   - from an author outside the team: an install-time script (preinstall, install, postinstall, prepare) added or
-//     changed in a package.json; a workspace setting other than packages, catalog and catalogs changed in
-//     pnpm-workspace.yaml; a pnpmfile, .npmrc, pnpm workspace file, pnpm lockfile or package.yaml/package.json5
-//     anywhere but the root workspace file and lockfile; the pnpm version or a runtime pnpm downloads changed in a
-//     package.json; a change to the lockfile's first document (the pnpm version and config dependencies it pins);
-//     and YAML in the workspace file that another parser could read differently (anchors, aliases, merge keys,
-//     tags, duplicate keys, directives, more than one document).
+//   - from an author outside the team: a script pnpm runs on install (preinstall, install, postinstall, prepare
+//     and the others in INSTALL_SCRIPTS) added or changed in a package.json; a workspace setting other than
+//     packages, catalog and catalogs changed in pnpm-workspace.yaml; a pnpmfile, .npmrc, pnpm workspace file, pnpm
+//     lockfile or package.yaml/package.json5 anywhere but the root workspace file and lockfile; the pnpm version or
+//     a runtime pnpm downloads changed in a package.json; a change to the lockfile's first document (the pnpm
+//     version and config dependencies it pins); and YAML in the workspace file that another parser could read
+//     differently (anchors, aliases, merge keys, tags, duplicate keys, directives, more than one document, line
+//     breaks other than a newline and control characters).
 // It WARNS, for a maintainer to read, on changes to sensitive paths (CI, agent instructions, install and build
 // tooling, contracts, dependencies) and on added lines that look like hidden behavior (eval, child_process,
 // long encoded strings). For an author on the team, the outside-author failures above are warnings too. A warning
@@ -30,7 +31,9 @@ import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 
 export const TEAM_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
-const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall', 'prepare'];
+// Scripts pnpm runs on install: the npm lifecycle ones, preprepare and postprepare around prepare, and the root
+// project's pnpm:devPreinstall.
+const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall', 'preprepare', 'prepare', 'postprepare', 'pnpm:devPreinstall'];
 const WORKSPACE = 'pnpm-workspace.yaml';
 const LOCKFILE = 'pnpm-lock.yaml';
 // The only workspace settings that list projects and catalog versions. Every other key changes how pnpm installs.
@@ -166,6 +169,8 @@ export function readYaml(source, YAML) {
   const problems = new Set();
   try {
     if (/^%/m.test(source)) problems.add('a YAML directive');
+    // pnpm's parsers also end a line at a lone carriage return, U+0085, U+2028 or U+2029; the yaml package doesn't.
+    if (/\r(?!\n)|[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u0085\u2028\u2029]/.test(source)) problems.add('a line break other than a newline, or a control character');
     const documents = [];
     for (const doc of YAML.parseAllDocuments(source, { uniqueKeys: true, merge: false })) {
       for (const error of [...doc.errors, ...doc.warnings]) {
