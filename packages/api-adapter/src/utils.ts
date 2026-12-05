@@ -659,6 +659,46 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
   return value;
 }
 
+/** The canonical finish reason of an Anthropic `stop_reason`, or null when there is none. */
+export function anthropicStopReasonToCanonical(stopReason: unknown): string | null {
+  if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
+  if (stopReason === 'end_turn') return 'stop';
+  // Both cut the reply at a token limit: the output limit, or the model's context window.
+  if (stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded') return 'length';
+  if (stopReason === 'tool_use') return 'tool_calls';
+  // A reply Anthropic's safety filter stopped.
+  if (stopReason === 'refusal') return 'content_filter';
+  return stopReason;
+}
+
+/** The `incomplete_details.reason` of a Responses reply that ended with the canonical `finishReason`, or null for a finished reply. */
+function responsesIncompleteReason(finishReason: unknown): 'max_output_tokens' | 'content_filter' | null {
+  if (finishReason === 'length') return 'max_output_tokens';
+  if (finishReason === 'content_filter') return 'content_filter';
+  return null;
+}
+
+/** The terminal fields of a Responses reply that ended with the canonical `finishReason`: `status`, and `incomplete_details` when it ended early. */
+export function responsesTerminalStatus(finishReason: unknown): { status: 'completed'; incomplete_details: null } | { status: 'incomplete'; incomplete_details: { reason: 'max_output_tokens' | 'content_filter' } } {
+  const reason = responsesIncompleteReason(finishReason);
+  return reason ? { status: 'incomplete', incomplete_details: { reason } } : { status: 'completed', incomplete_details: null };
+}
+
+/** The canonical finish reason of a Responses reply (a body, or a stream's terminal `response`). */
+export function responsesFinishReason(response: Record<string, unknown>, hasToolCalls: boolean): string {
+  if (response.status === 'incomplete') {
+    const details = response.incomplete_details && typeof response.incomplete_details === 'object'
+      ? response.incomplete_details as Record<string, unknown>
+      : {};
+    if (details.reason === 'max_output_tokens') return 'length';
+    if (details.reason === 'content_filter') return 'content_filter';
+    // The reason is optional, and may be one this adapter doesn't know: the reply is still cut,
+    // never finished, so a client must not take a cut tool call for a whole one.
+    return 'length';
+  }
+  return hasToolCalls ? 'tool_calls' : 'stop';
+}
+
 export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; remainder: string } {
   const normalized = buffer.replace(/\r\n/g, '\n');
   const blocks = normalized.split('\n\n');

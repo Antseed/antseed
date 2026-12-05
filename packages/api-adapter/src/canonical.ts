@@ -1,5 +1,6 @@
 import {
   adapterThinkingSignature,
+  anthropicStopReasonToCanonical,
   adapterThinkingTextFor,
   chatReasoningText,
   extractReportedUsage,
@@ -11,6 +12,8 @@ import {
   parseJsonSafe,
   reasoningUsageFields,
   responsesEndTurn,
+  responsesFinishReason,
+  responsesTerminalStatus,
   responsesReasoningTextFor,
   toStringContent,
   type ReportedUsage,
@@ -741,24 +744,8 @@ export function normalizeOpenAIResponsesResponseBody(
   }
 
   const usage = extractReportedUsage(body, 'openai-responses');
-  const stopReason = openAIResponsesStopReason(body, output);
+  const stopReason = responsesFinishReason(body, output.some((item) => item.type === 'function_call'));
   return { id, model, output, stopReason, usage };
-}
-
-function openAIResponsesStopReason(
-  body: Record<string, unknown>,
-  output: CanonicalOutputItem[],
-): string | null {
-  if (body.status === 'incomplete') {
-    const details = body.incomplete_details && typeof body.incomplete_details === 'object'
-      ? body.incomplete_details as Record<string, unknown>
-      : {};
-    if (details.reason === 'max_output_tokens') return 'length';
-    if (details.reason === 'content_filter') return 'content_filter';
-    return null;
-  }
-
-  return output.some((item) => item.type === 'function_call') ? 'tool_calls' : 'stop';
 }
 
 export function normalizeAnthropicMessagesResponseBody(
@@ -798,7 +785,7 @@ export function normalizeAnthropicMessagesResponseBody(
   }
 
   const usage = extractReportedUsage(body, 'anthropic-messages');
-  const stopReason = anthropicStopReasonToOpenAI(body.stop_reason);
+  const stopReason = anthropicStopReasonToCanonical(body.stop_reason);
   const reasoning = thoughts.join('\n');
   return {
     id,
@@ -848,6 +835,10 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'text' }> => item.type === 'text');
   const text = textItems.map((item) => item.text).join('');
   const phase = textItems.find((item) => item.phase)?.phase;
+  // A reply cut at its output limit, or by a content filter, is incomplete, as a Responses seller reports it.
+  // Every item is marked incomplete: which one was cut is not known, and none may pass for finished.
+  const terminal = responsesTerminalStatus(response.stopReason);
+  const { status } = terminal;
 
   if (response.reasoning) {
     output.push(openAIResponsesReasoningItem(response.id, response.reasoning, response.reasoningModel ?? response.model));
@@ -858,7 +849,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       type: 'message',
       id: openAIResponsesMessageId(response.id),
       role: 'assistant',
-      status: 'completed',
+      status,
       content: [{ type: 'output_text', text, annotations: [] }],
       ...(phase ? { phase } : {}),
     });
@@ -872,7 +863,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       call_id: item.id,
       name: item.name,
       arguments: stringifyToolArguments(item.arguments),
-      status: 'completed',
+      status,
     });
   }
 
@@ -880,7 +871,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     id: response.id,
     object: 'response',
     model: response.model,
-    status: 'completed',
+    ...terminal,
     created_at: Math.floor(Date.now() / 1000),
     output,
     output_text: text,
@@ -1351,14 +1342,6 @@ function renderCanonicalToolChoiceToOpenAIChat(toolChoice: CanonicalToolChoice |
     return { type: 'function', function: { name: toolChoice.name } };
   }
   return undefined;
-}
-
-function anthropicStopReasonToOpenAI(stopReason: unknown): string | null {
-  if (typeof stopReason !== 'string' || stopReason.length === 0) return null;
-  if (stopReason === 'end_turn') return 'stop';
-  if (stopReason === 'max_tokens') return 'length';
-  if (stopReason === 'tool_use') return 'tool_calls';
-  return stopReason;
 }
 
 function renderCanonicalToolChoiceToOpenAIResponses(toolChoice: CanonicalToolChoice | undefined): unknown {
