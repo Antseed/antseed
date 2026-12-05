@@ -16,6 +16,8 @@ export interface KeepaliveConfig {
 export interface KeepaliveCallbacks {
   sendPing: (payload: Uint8Array) => void;
   onDead: () => void;
+  /** Bytes received from the peer so far; see the missed-Pong rule on `KeepaliveManager`. */
+  receivedBytes?: () => number;
 }
 
 /**
@@ -24,6 +26,14 @@ export interface KeepaliveCallbacks {
  * The initiator sends Ping messages at a regular interval. If no Pong
  * is received within pongTimeoutMs, it increments the missed counter.
  * After maxMissedPongs consecutive misses, the connection is declared dead.
+ *
+ * Missed-Pong rule: a Pong arrives only after everything the peer sent before
+ * it, so while the peer is still sending a large response the Pong is late but
+ * the peer is not dead. Two values carry the rule: the missed counter and the
+ * receive baseline, which is `receivedBytes` at the last Pong or Pong timeout.
+ * A Pong resets the counter and moves the baseline. A Pong timeout moves the
+ * baseline, and increments the counter only when `receivedBytes` did not grow
+ * past the old baseline; otherwise it leaves the counter as it is.
  */
 export class KeepaliveManager {
   private _pingInterval: number;
@@ -35,6 +45,7 @@ export class KeepaliveManager {
   private _callbacks: KeepaliveCallbacks;
   private _lastPingTime = 0;
   private _latencyMs = 0;
+  private _receivedAtLastCheck = 0;
   private _running = false;
 
   constructor(callbacks: KeepaliveCallbacks, config?: KeepaliveConfig) {
@@ -61,6 +72,7 @@ export class KeepaliveManager {
     if (this._running) return;
     this._running = true;
     this._missedPongs = 0;
+    this._receivedAtLastCheck = this._callbacks.receivedBytes?.() ?? 0;
     this._sendPing();
     this._intervalHandle = setInterval(() => this._sendPing(), this._pingInterval);
   }
@@ -81,6 +93,7 @@ export class KeepaliveManager {
   /** Handle a received Pong message. */
   handlePong(_payload: Uint8Array): void {
     this._missedPongs = 0;
+    this._receivedAtLastCheck = this._callbacks.receivedBytes?.() ?? 0;
     this._latencyMs = Date.now() - this._lastPingTime;
 
     if (this._pongTimeoutHandle) {
@@ -102,12 +115,22 @@ export class KeepaliveManager {
 
     // Set timeout for pong response
     this._pongTimeoutHandle = setTimeout(() => {
+      if (this._receivedSinceLastCheck()) return;
       this._missedPongs++;
       if (this._missedPongs >= this._maxMissedPongs) {
         this.stop();
         this._callbacks.onDead();
       }
     }, this._pongTimeout);
+  }
+
+  /** Whether bytes arrived since the last Pong or Pong timeout; records the new count. */
+  private _receivedSinceLastCheck(): boolean {
+    const received = this._callbacks.receivedBytes?.();
+    if (received === undefined) return false;
+    const grew = received > this._receivedAtLastCheck;
+    this._receivedAtLastCheck = received;
+    return grew;
   }
 }
 

@@ -2179,6 +2179,7 @@ export class AntseedNode extends EventEmitter {
             }));
           }
         },
+        receivedBytes: () => conn.receivedBytes,
         onDead: () => {
           if (conn.state !== ConnectionState.Open && conn.state !== ConnectionState.Authenticated) return;
           debugWarn(`[Node] Keepalive timeout for ${peerId.slice(0, 12)}...`);
