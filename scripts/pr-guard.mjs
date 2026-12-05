@@ -270,12 +270,8 @@ export function suspiciousLines(file) {
 const NO_FILE = () => ({ documents: [], problems: [] });
 
 /** Findings for a change to the root workspace file: settings outside packages and catalogs that change, YAML pnpm
- * could read differently, or a file that can't be read. `readYamlAt(ref, path)` returns readYaml()'s result or null. */
-function workspaceFindings(file, readYamlAt, base, head) {
-  // Before: what the base branch has. After: nothing if the file left this path, null if it can't be checked.
-  const before = file.status === 'added' ? NO_FILE() : readYamlAt(base, WORKSPACE);
-  const removed = file.status === 'deleted' || file.path !== WORKSPACE;
-  const after = removed ? NO_FILE() : file.symlink ? null : readYamlAt(head, WORKSPACE);
+ * could read differently, or a file that can't be read. `before` and `after` are readYamlChange()'s. */
+function workspaceFindings({ before, after }) {
   // The settings mapping: empty for a missing or empty file, null for one that isn't a mapping or can't be parsed.
   const settings = (parsed) => {
     if (!parsed?.documents) return null;
@@ -293,10 +289,7 @@ function workspaceFindings(file, readYamlAt, base, head) {
 /** Findings for a change to the root lockfile: `failures` for every author (a package from outside the registry, a
  * file that can't be read, YAML pnpm could read differently) and `install` for a change to the documents that pin
  * pnpm and config dependencies. */
-function lockfileFindings(file, readYamlAt, base, head) {
-  const before = file.status === 'added' ? NO_FILE() : readYamlAt(base, LOCKFILE);
-  const removed = file.status === 'deleted' || file.path !== LOCKFILE;
-  const after = removed ? NO_FILE() : file.symlink ? null : readYamlAt(head, LOCKFILE);
+function lockfileFindings({ before, after }) {
   if (!after?.documents) return { failures: [{ path: LOCKFILE, message: "can't be read, so where its packages come from can't be checked" }], install: [] };
   const failures = [];
   const problems = [...after.problems, ...(after.documents.length > 2 ? ['more than two YAML documents'] : [])];
@@ -317,6 +310,12 @@ export function review({ files, read, yaml, base, head, external }) {
   const installFindings = external ? failures : warnings;   // fail for outside authors, warn for the team
   const readJson = (ref, path) => { try { return JSON.parse(read(ref, path)); } catch { return null; } };
   const readYamlAt = (ref, path) => { const source = read(ref, path); return source === null ? null : readYaml(source, yaml); };
+  // A root pnpm file at both ends: before is what the base branch has; after is nothing if the file left this path,
+  // and null if it can't be checked (a symlink, or a file that can't be parsed).
+  const readYamlChange = (file, path) => ({
+    before: file.status === 'added' ? NO_FILE() : readYamlAt(base, path),
+    after: file.status === 'deleted' || file.path !== path ? NO_FILE() : file.symlink ? null : readYamlAt(head, path),
+  });
   const verb = (file) => ({ added: 'adds', deleted: 'deletes' })[file.status] ?? 'changes';
   for (const file of files) {
     const paths = [...new Set([file.path, file.previousPath].filter(Boolean))];
@@ -327,9 +326,9 @@ export function review({ files, read, yaml, base, head, external }) {
       if (kind) installFindings.push({ path, message: `${path === file.path ? verb(file) : 'renames away'} ${kind}` });
     }
 
-    if (paths.includes(WORKSPACE)) installFindings.push(...workspaceFindings(file, readYamlAt, base, head));
+    if (paths.includes(WORKSPACE)) installFindings.push(...workspaceFindings(readYamlChange(file, WORKSPACE)));
     if (paths.includes(LOCKFILE)) {
-      const lockfile = lockfileFindings(file, readYamlAt, base, head);
+      const lockfile = lockfileFindings(readYamlChange(file, LOCKFILE));
       failures.push(...lockfile.failures);
       installFindings.push(...lockfile.install);
     }
