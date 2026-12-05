@@ -174,11 +174,15 @@ export function lockfileSources(file) {
 export function readYaml(source, YAML) {
   const problems = new Set();
   try {
-    if (/^%/m.test(source)) problems.add('a YAML directive');
+    // The yaml package also reads a directive right after a byte-order mark.
+    if (/^\uFEFF?%/m.test(source)) problems.add('a YAML directive');
     // pnpm's parsers also end a line at a lone carriage return, U+0085, U+2028 or U+2029; the yaml package doesn't.
     if (/\r(?!\n)|[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u0085\u2028\u2029]/.test(source)) problems.add('a line break other than a newline, or a control character');
     const documents = [];
-    for (const doc of YAML.parseAllDocuments(source, { uniqueKeys: true, merge: false })) {
+    const stream = YAML.parseAllDocuments(source, { uniqueKeys: true, merge: false });
+    // With no document in it, the stream itself carries the parse errors.
+    if (stream.errors?.length || stream.warnings?.length) return { documents: null, problems: [] };
+    for (const doc of stream) {
       for (const error of [...doc.errors, ...doc.warnings]) {
         // pnpm reads a key longer than YAML's 1024-character limit as written, and so does this parser.
         if (error.code === 'KEY_OVER_1024_CHARS') continue;
@@ -285,7 +289,7 @@ export function suspiciousLines(file) {
 }
 
 // A file that isn't there: no documents, nothing in it to read differently.
-const NO_FILE = () => ({ documents: [], problems: [] });
+const NO_FILE = () => ({ documents: [], problems: [], absent: true });
 
 /** Findings for a change to the root workspace file: settings outside packages and catalogs that change, YAML pnpm
  * could read differently, or a file that can't be read. `before` and `after` are readYamlChange()'s. */
@@ -308,7 +312,10 @@ function workspaceFindings({ before, after }) {
  * file that can't be read, YAML pnpm could read differently) and `install` for a change to the documents that pin
  * pnpm and config dependencies. */
 function lockfileFindings({ before, after }) {
-  if (!after?.documents) return { failures: [{ path: LOCKFILE, message: "can't be read, so where its packages come from can't be checked" }], install: [] };
+  // A lockfile that is there must be readable: at least one document, and every document a mapping.
+  const unusable = (parsed) => !parsed?.documents
+    || (!parsed.absent && (!parsed.documents.length || parsed.documents.some((doc) => !(doc instanceof Map))));
+  if (unusable(after)) return { failures: [{ path: LOCKFILE, message: "can't be read, so where its packages come from can't be checked" }], install: [] };
   const failures = [];
   const problems = [...after.problems, ...(after.documents.length > 2 ? ['more than two YAML documents'] : [])];
   if (problems.length) failures.push({ path: LOCKFILE, message: `uses ${problems.join(', ')}, which pnpm could read differently from this check` });

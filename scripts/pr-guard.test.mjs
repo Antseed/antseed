@@ -204,6 +204,7 @@ test('YAML that pnpm could read differently fails in the workspace file for outs
     ['packages: !!seq []\n', 'an explicit tag'],
     ['%YAML 1.2\n---\npackages: []\n', 'a YAML directive'],
     ['? [packages]\n: []\n', 'a key that is not a plain value'],
+    ['\uFEFF%YAML 1.1\n---\npackages: []\n', 'a YAML directive'],
     ['packages: []\n# sorted\rscriptShell: ./sh\n', 'a line break other than a newline, or a control character'],
     ['packages: []\n# sorted\u2028scriptShell: ./sh\n', 'a line break other than a newline, or a control character'],
     ['packages: []\n# sorted\u0085scriptShell: ./sh\n', 'a line break other than a newline, or a control character'],
@@ -340,6 +341,9 @@ test('a lockfile the guard cannot read, or YAML in it that pnpm could read diffe
   const base = lockfile('12.26.0');
   for (const [head, message] of [
     ['packages: [\n', "can't be read, so where its packages come from can't be checked"],
+    ['...\n', "can't be read, so where its packages come from can't be checked"],   // no document, an error on the stream
+    ['', "can't be read, so where its packages come from can't be checked"],
+    [`${base.slice(0, base.indexOf('---', 3))}---\n- not-a-mapping\n`, "can't be read, so where its packages come from can't be checked"],
     [`${base}\n---\nlockfileVersion: '9.0'\n`, 'uses more than two YAML documents, which pnpm could read differently from this check'],
     [lockfile('12.26.0', '  a@1.0.0:\n    resolution: &r {integrity: sha512-a}\n\n  b@1.0.0:\n    resolution: *r\n'),
       'uses an anchor, an alias, which pnpm could read differently from this check'],
