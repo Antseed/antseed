@@ -30,6 +30,7 @@ import {
   type Prover,
   type ConfigField,
   type ReserveFailure,
+  type SweepRelayFailure,
   resolveChainConfig,
   loadOrCreateIdentity,
 } from '@antseed/node'
@@ -1391,6 +1392,13 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       node.on('payment:reserve-failed', ({ buyerPeerId, channelId, error }: ReserveFailure) => {
         const reason = redactUrlsIn(error).replace(/\s+/g, ' ').slice(0, 300)
         console.log(chalk.yellow(`Could not open a payment channel on-chain for buyer ${buyerPeerId.slice(0, 12)}… (channel ${channelId.slice(0, 10)}…): ${reason}`))
+      })
+      // Relaying buyer deposits needs ETH for gas; without this line a dry wallet only shows up as buyers' stuck top-ups.
+      node.on('sweep:relay-failed', ({ buyer, reason, detail }: SweepRelayFailure) => {
+        const text = redactUrlsIn(detail).replace(/\s+/g, ' ').slice(0, 300)
+        console.log(chalk.yellow(reason === 'insufficient-gas'
+          ? `Declined to relay a deposit for buyer wallet ${buyer.slice(0, 10)}…: ${text}. Add ETH on Base to this seller's wallet to relay deposits.`
+          : `Could not send a relayed deposit for buyer wallet ${buyer.slice(0, 10)}…: ${text}`))
       })
       node.on('connection', scheduleDaemonStateWrite)
       node.on('session:updated', scheduleDaemonStateWrite)
