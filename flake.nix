@@ -61,8 +61,10 @@
       # GHSA-jg5c-8mvg-5wph, so build the pinned release with nixpkgs' own pnpm 12 recipe. That
       # release builds with Rust 1.100 (its rust-toolchain.toml) and already carries the webpki
       # updates nixpkgs patches into 12.9.0. Drop this when nixpkgs' pnpm_12 reaches the pin.
+      # The version comes from packageManager, so a pnpm bump that misses the hashes below fails
+      # the build on srcHash instead of building the old release.
       pinnedPnpm = pkgs: pkgs.pnpm_12.override {
-        version = "12.26.0";
+        version = pkgs.lib.removePrefix "pnpm@" (builtins.fromJSON (builtins.readFile ./package.json)).packageManager;
         srcHash = "sha256-2tfLwn9otsByuIEozksOVV9f7jcPhIkVveMd6CfkQdc=";
         cargoHash = "sha256-VIwECY9es+86zTHN6nI+E8AakBn+1aB1+U0jbcV2H88=";
         cargoPatches = [ ];
