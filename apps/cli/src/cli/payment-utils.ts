@@ -148,13 +148,15 @@ export function shortId(value: string, len = 10): string {
   return value.length > len ? `${value.slice(0, len)}...` : value;
 }
 
-/** Parse human-readable USDC to base units (6 decimals). */
+/** Parse a positive human-readable USDC amount into 6-decimal base units, without floating point. */
 export function parseUsdcToBaseUnits(amount: string): bigint {
-  const amountFloat = parseFloat(amount);
-  if (isNaN(amountFloat) || amountFloat <= 0) {
-    throw new Error('Amount must be a positive number.');
+  const match = amount.trim().match(/^(\d*)(?:\.(\d{0,6}))?$/);
+  if (!match || (!match[1] && !match[2])) {
+    throw new Error('Amount must be a positive number with at most 6 decimals.');
   }
-  return BigInt(Math.round(amountFloat * 1_000_000));
+  const baseUnits = BigInt(match[1] || '0') * 1_000_000n + BigInt((match[2] ?? '').padEnd(6, '0') || '0');
+  if (baseUnits <= 0n) throw new Error('Amount must be a positive number.');
+  return baseUnits;
 }
 
 export interface CryptoContext {
