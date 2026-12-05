@@ -63,7 +63,7 @@
       # updates nixpkgs patches into 12.9.0. Drop this when nixpkgs' pnpm_12 reaches the pin.
       pinnedPnpm = pkgs: pkgs.pnpm_12.override {
         version = "12.26.0";
-        srcHash = pkgs.lib.fakeHash;
+        srcHash = "sha256-2tfLwn9otsByuIEozksOVV9f7jcPhIkVveMd6CfkQdc=";
         cargoHash = pkgs.lib.fakeHash;
         cargoPatches = [ ];
         rustPackages_1_97 = pkgs.rustPackages_1_100;
