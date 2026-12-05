@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Building from source needs pnpm 12 (`packageManager` pins 12.26.0; pnpm 9 no longer gets fixes). The settings that were in `package.json#pnpm` and `.npmrc` now live in `pnpm-workspace.yaml`, and the dependencies allowed to run install scripts are the ones set to `true` under its `allowBuilds`. The Nix flake builds the same pnpm release. The `PR guard` check now also fails, for authors outside the team, on a change to a workspace setting other than `packages`, `catalog` and `catalogs`, on a pnpm settings file, lockfile, `.npmrc` or pnpmfile anywhere but the root workspace file and lockfile, on a change to the pnpm version or a runtime in a `package.json` or in the lockfile, and on YAML in the workspace file that pnpm could read differently. For every author, it fails on a lockfile package whose tarball URL is not the npm registry's URL for that package.
+
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
 ### Packages
