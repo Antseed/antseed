@@ -71,6 +71,11 @@ on:
 permissions:
   contents: write  # needed for electron-builder to publish to Releases
 
+# Run the pnpm that pnpm/action-setup installs. If package.json pins another version, fail instead
+# of downloading that version in a job that holds release secrets.
+env:
+  pnpm_config_pm_on_fail: error
+
 jobs:
   # electron-builder creates the draft release when it doesn't exist yet.
   # With several platform jobs publishing in parallel, two can pass that
