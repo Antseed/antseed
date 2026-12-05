@@ -1,12 +1,20 @@
 import type { TokenProvider } from '@antseed/node';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
+import pkg from '../package.json' with { type: 'json' };
 import { swapAuthHeader, validateRequestService } from './auth-swap.js';
 import Bottleneck from 'bottleneck';
 import { stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
+
+/**
+ * Default User-Agent sent to upstreams instead of the buyer's header.
+ * Forwarding script user agents (e.g. Python-urllib/3.x) triggers Cloudflare
+ * bot/UA blocks (HTTP 403 / error 1010) on third-party upstreams.
+ */
+export const DEFAULT_SELLER_USER_AGENT = `antseed-seller/${pkg.version}`;
 
 /** OpenAI Chat Completions or legacy Completions, at whatever prefix an upstream serves them. */
 const COMPLETIONS_PATH = /^[^?]*\/(?:chat\/)?completions\/?(?:\?|$)/i;
@@ -132,6 +140,51 @@ function deepMerge(target: Record<string, unknown>, source: Record<string, unkno
 export function getHeader(headers: Record<string, string>, name: string): string {
   const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === name.toLowerCase());
   return entry?.[1] ?? '';
+}
+
+function deleteHeader(headers: Record<string, string>, name: string): void {
+  const lowerName = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lowerName) delete headers[key];
+  }
+}
+
+function setHeaderDefault(headers: Record<string, string>, name: string, value: string): void {
+  if (getHeader(headers, name).trim().length > 0) return;
+  deleteHeader(headers, name);
+  headers[name] = value;
+}
+
+function findNonBlankHeader(headers: Record<string, string> | undefined, name: string): [string, string] | null {
+  if (!headers) return null;
+  const lowerName = name.toLowerCase();
+  let found: [string, string] | null = null;
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === lowerName && value.trim().length > 0) {
+      found = [key, value];
+    }
+  }
+  return found;
+}
+
+/**
+ * Resolves the upstream User-Agent case-insensitively across seller sources
+ * (dynamic override > static override > configured default > built-in default),
+ * removing all existing case variants before writing the selected header.
+ */
+function applySellerUserAgent(
+  headers: Record<string, string>,
+  sources: ReadonlyArray<Record<string, string> | undefined>,
+): void {
+  deleteHeader(headers, 'user-agent');
+  for (const source of sources) {
+    const entry = findNonBlankHeader(source, 'user-agent');
+    if (entry) {
+      headers[entry[0]] = entry[1];
+      return;
+    }
+  }
+  headers['user-agent'] = DEFAULT_SELLER_USER_AGENT;
 }
 
 function multipartBoundary(contentType: string): string {
@@ -409,8 +462,9 @@ export class HttpRelay {
       const headerValue = isBearer ? `Bearer ${freshToken}` : freshToken;
       effectiveConfig = { ...effectiveConfig, authHeaderValue: headerValue };
     }
+    let providedHeaders: Record<string, string> | undefined;
     if (this._config.extraHeadersProvider) {
-      const providedHeaders = await this._config.extraHeadersProvider();
+      providedHeaders = await this._config.extraHeadersProvider();
       if (providedHeaders && Object.keys(providedHeaders).length > 0) {
         effectiveConfig = {
           ...effectiveConfig,
@@ -422,19 +476,15 @@ export class HttpRelay {
       }
     }
 
-    // Swap auth headers
-    let swappedRequest = swapAuthHeader(request, effectiveConfig);
-    if (this._config.defaultHeaders) {
-      const headers = { ...swappedRequest.headers };
-      for (const [name, value] of Object.entries(this._config.defaultHeaders)) {
-        if (getHeader(headers, name).trim().length > 0) continue;
-        for (const key of Object.keys(headers)) {
-          if (key.toLowerCase() === name.toLowerCase()) delete headers[key];
-        }
-        headers[name] = value;
-      }
-      swappedRequest = { ...swappedRequest, headers };
+    // Swap auth headers and drop the buyer's User-Agent so script UAs (e.g.
+    // Python-urllib) never reach upstreams behind Cloudflare, while letting
+    // seller plugins supply their own via extraHeadersProvider/extraHeaders/defaultHeaders.
+    let swappedRequest = swapAuthHeader(request, { ...effectiveConfig, stripBuyerUserAgent: true });
+    const headers = swappedRequest.headers;
+    for (const [name, value] of Object.entries(this._config.defaultHeaders ?? {})) {
+      setHeaderDefault(headers, name, value);
     }
+    applySellerUserAgent(headers, [providedHeaders, this._config.extraHeaders, this._config.defaultHeaders]);
     const pinnedModel = pinnedUpstreamModel(request);
 
     // Normalize the requested service into the upstream model for both JSON
@@ -622,12 +672,14 @@ export class HttpRelay {
         ...currentHeaders,
         [this._config.authHeaderName]: newHeaderValue,
       };
+      let refreshedHeaders: Record<string, string> | undefined;
       if (this._config.extraHeadersProvider) {
-        const providedHeaders = await this._config.extraHeadersProvider();
-        if (providedHeaders) {
-          retryHeaders = { ...retryHeaders, ...providedHeaders };
+        refreshedHeaders = await this._config.extraHeadersProvider();
+        if (refreshedHeaders) {
+          retryHeaders = { ...retryHeaders, ...refreshedHeaders };
         }
       }
+      applySellerUserAgent(retryHeaders, [refreshedHeaders, this._config.extraHeaders, this._config.defaultHeaders]);
       // The same filter as the first request, so the retry sends upstream only what it would.
       currentHeaders = stripRelayRequestHeaders(retryHeaders, {
         stripHeaderPrefixes: stripPrefixes,

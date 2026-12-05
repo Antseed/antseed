@@ -11,14 +11,21 @@ export const KNOWN_AUTH_HEADERS: Set<string> = new Set([
  */
 export function swapAuthHeader(
   request: SerializedHttpRequest,
-  config: { authHeaderName: string; authHeaderValue: string; extraHeaders?: Record<string, string> }
+  config: {
+    authHeaderName: string;
+    authHeaderValue: string;
+    extraHeaders?: Record<string, string>;
+    stripBuyerUserAgent?: boolean;
+  }
 ): SerializedHttpRequest {
   const newHeaders: Record<string, string> = {};
 
   for (const [key, value] of Object.entries(request.headers)) {
-    if (!KNOWN_AUTH_HEADERS.has(key.toLowerCase())) {
-      newHeaders[key] = value;
+    const lower = key.toLowerCase();
+    if (KNOWN_AUTH_HEADERS.has(lower) || (config.stripBuyerUserAgent && lower === 'user-agent')) {
+      continue;
     }
+    newHeaders[key] = value;
   }
 
   newHeaders[config.authHeaderName] = config.authHeaderValue;
