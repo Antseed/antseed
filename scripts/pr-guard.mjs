@@ -387,7 +387,12 @@ export function summary({ failures, warnings }, external) {
 
 /** The `yaml` package, from the directory whose package-lock.json pins it. */
 export function loadYaml() {
-  return createRequire(new URL('./pr-guard/package.json', import.meta.url))('yaml');
+  const require = createRequire(new URL('./pr-guard/package.json', import.meta.url));
+  // Only the copy npm ci installed next to the guard, never a yaml package found further up the tree.
+  const wanted = require('./package.json').dependencies.yaml;
+  const { version } = require('./node_modules/yaml/package.json');
+  if (version !== wanted) throw new Error(`pr-guard needs yaml ${wanted} in scripts/pr-guard/node_modules, found ${version}`);
+  return require('./node_modules/yaml');
 }
 
 /** Reviews the diff between the merge base of `base` and `head` in the git repository at `cwd`. */
