@@ -1,8 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInitialUiState } from '../../core/state';
+import type { DesktopBridge } from '../../types/bridge';
+import type { ChatAiStreamDonePayload } from '../../../shared/chat-gateway-types.js';
 import { initChatModule } from './controller';
 
 type Handler = (data: never) => void;
+type SendStream = NonNullable<DesktopBridge['chatAiSendStream']>;
 type Conv = { id: string; title: string; service: string; messages: unknown[]; createdAt: number; updatedAt: number; usage: { inputTokens: number; outputTokens: number }; workspacePath?: string };
 
 const tick = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -56,7 +59,40 @@ function setup(conversations: Conv[] = [conv('conv-a', 'model-a'), conv('conv-b'
   };
   const api = initChatModule({ bridge: bridge as never, uiState, appendSystemLog: () => undefined });
   const emit = (name: string, data: unknown) => { for (const handler of handlers[name] ?? []) handler(data as never); };
-  return { api, uiState, sends, emit };
+  /** A block of a turn already started (its first by default), with its words (or reasoning). */
+  const emitReplyBlock = (conversationId: string, text: string, blockType: 'text' | 'thinking' = 'text', index = 0) => {
+    emit('blockStart', { conversationId, index, blockType });
+    emit('delta', { conversationId, index, blockType, text });
+  };
+  /** An agent turn's stream opening with its first words (or reasoning); each test sends its own ending. */
+  const emitReplyStart = (conversationId: string, text: string, blockType: 'text' | 'thinking' = 'text', turn = 0) => {
+    emit('start', { conversationId, turn });
+    emitReplyBlock(conversationId, text, blockType);
+  };
+  return { api, uiState, sends, emit, emitReplyBlock, emitReplyStart };
+}
+
+type Setup = ReturnType<typeof setup>;
+
+/** An earlier agent turn in conv-a: its words and a tool call, in the order given. */
+function emitToolTurn(emit: Setup['emit'], emitReplyBlock: Setup['emitReplyBlock'], { words, wordsAfterTool = false }: { words: string; wordsAfterTool?: boolean }) {
+  const tool = (index: number) => emit('blockStart', { conversationId: 'conv-a', index, blockType: 'tool_use', toolId: 'tool-1', toolName: 'bash' });
+  emit('start', { conversationId: 'conv-a', turn: 0 });
+  if (wordsAfterTool) tool(0);
+  emitReplyBlock('conv-a', words, 'text', wordsAfterTool ? 1 : 0);
+  if (!wordsAfterTool) tool(1);
+}
+
+/** conv-a open with a message sent and its run still going: a test streams the reply, then resolves `answer`. */
+async function startPendingReply() {
+  const answer = deferred<{ ok: boolean }>();
+  const chatAiSendStream = vi.fn<SendStream>(() => answer.promise);
+  const fixture = setup(undefined, { chatAiSendStream });
+  await fixture.api.refreshChatConversations();
+  await fixture.api.openConversation('conv-a');
+  fixture.api.sendMessage('hello');
+  await waitFor(() => chatAiSendStream.mock.calls.length === 1);
+  return { ...fixture, answer, sendId: chatAiSendStream.mock.calls[0]?.[5]?.sendId };
 }
 
 describe('chat controller', () => {
@@ -414,6 +450,174 @@ describe('chat controller', () => {
     emit('error', { conversationId: 'conv-a', error: 'Request aborted', stopReason: { kind: 'aborted', message: 'Request aborted' }, sendId: sendIds[1] });
     answers[1]!({ ok: false });
     await waitFor(() => !uiState.chatSending);
+  });
+
+  it('counts a reply that finishes in the open chat, and not one that is stopped', async () => {
+    const first = deferred<{ ok: boolean }>();
+    const second = deferred<{ ok: boolean }>();
+    const chatAiSendStream = vi.fn<SendStream>(() => second.promise).mockImplementationOnce(() => first.promise);
+    const sendId = (index: number) => chatAiSendStream.mock.calls[index]?.[5]?.sendId;
+    const { api, uiState, emit, emitReplyStart } = setup(undefined, { chatAiSendStream, chatAiAbort: async () => undefined });
+    await api.refreshChatConversations();
+    await api.openConversation('conv-a');
+    expect(uiState.chatReplyCompletionVersion).toBe(0);
+
+    api.sendMessage('first');
+    await waitFor(() => chatAiSendStream.mock.calls.length === 1);
+    emitReplyStart('conv-a', 'Partial');
+    // The stream opening is not a finished reply.
+    expect(uiState.chatReplyCompletionVersion).toBe(0);
+    await api.abortChat();
+    emit('error', { conversationId: 'conv-a', error: 'Request aborted', stopReason: { kind: 'aborted', message: 'Request aborted' }, sendId: sendId(0) });
+    first.resolve({ ok: false });
+    await waitFor(() => !uiState.chatSending);
+    expect(uiState.chatReplyCompletionVersion).toBe(0);
+
+    api.sendMessage('second');
+    await waitFor(() => chatAiSendStream.mock.calls.length === 2);
+    emitReplyStart('conv-a', 'Answer');
+    emit('done', { conversationId: 'conv-a', sendId: sendId(1) });
+    second.resolve({ ok: true });
+    await waitFor(() => !uiState.chatSending);
+    expect(uiState.chatReplyCompletionVersion).toBe(1);
+  });
+
+  type IncompleteReply = {
+    kept: string;
+    blockType?: 'text' | 'thinking';
+    unfinished?: ChatAiStreamDonePayload['unfinished'];
+    /** An earlier agent turn's words and its tool, in the order they streamed. */
+    earlierTurn?: { words: string; wordsAfterTool?: boolean };
+  };
+  it.each<[string, IncompleteReply]>([
+    // The stream ends before the reply does: done keeps the part that arrived, then an error says so.
+    ['cut off by a dropped connection', { kept: 'Partial answer', unfinished: 'cut_off' }],
+    // Half an answer, then the model's output limit: the words stay, with no error to follow.
+    ['that reached the output limit', { kept: 'The first half of an', unfinished: 'length' }],
+    // The model ran out of room while still reasoning: the stream ends without an answer.
+    ['with only reasoning', { kept: 'Weighing the options', blockType: 'thinking' }],
+    // Words, a tool, then a last turn with only reasoning: the words narrated the work.
+    ['whose words came before an earlier turn\'s tool', { kept: 'Weighing the options', blockType: 'thinking', earlierTurn: { words: 'I will run the tests.' } }],
+    // The same with the words after the tool call, in the same earlier turn.
+    ['whose words came after an earlier turn\'s tool', { kept: 'Weighing the options', blockType: 'thinking', earlierTurn: { words: 'Running the tests now.', wordsAfterTool: true } }],
+  ])('keeps a reply %s, without counting it as a finished answer', async (_label, { kept, blockType = 'text', unfinished, earlierTurn }) => {
+    const { uiState, emit, emitReplyBlock, emitReplyStart, answer, sendId } = await startPendingReply();
+    if (earlierTurn) emitToolTurn(emit, emitReplyBlock, earlierTurn);
+    emitReplyStart('conv-a', kept, blockType, earlierTurn ? 1 : 0);
+    emit('done', { conversationId: 'conv-a', sendId, ...(unfinished ? { unfinished } : {}) });
+    if (unfinished === 'cut_off') {
+      emit('error', { conversationId: 'conv-a', error: 'The reply was cut off', stopReason: { kind: 'network_error', source: 'transport', retryable: true, message: 'The reply was cut off' }, sendId });
+    }
+    answer.resolve({ ok: true });
+    await waitFor(() => !uiState.chatSending);
+    const lastMessage = JSON.stringify(uiState.chatMessages[uiState.chatMessages.length - 1]);
+    expect(lastMessage).toContain(kept);
+    if (earlierTurn) expect(lastMessage).toContain(earlierTurn.words);
+    expect(uiState.chatReplyCompletionVersion).toBe(0);
+  });
+
+  it('counts the words of a last turn that follows a tool as the answer', async () => {
+    const { uiState, emit, emitReplyBlock, emitReplyStart, answer, sendId } = await startPendingReply();
+    emitToolTurn(emit, emitReplyBlock, { words: 'Running the tests now.', wordsAfterTool: true });
+    emitReplyStart('conv-a', 'All tests pass.', 'text', 1);
+    emit('done', { conversationId: 'conv-a', sendId });
+    answer.resolve({ ok: true });
+    await waitFor(() => !uiState.chatSending);
+    expect(uiState.chatReplyCompletionVersion).toBe(1);
+  });
+
+  it('tracks how long the open chat waits on its provider in each agent turn, from its start until it shows output', async () => {
+    const { uiState, emit, emitReplyBlock, answer, sendId } = await startPendingReply();
+    // The send's own steps (a privacy switch, paying) have not reached the provider, however long they take.
+    expect(uiState.chatSending).toBe(true);
+    expect(uiState.chatProviderWaitStartedAt).toBeNull();
+    // The first turn starts, then its first words arrive.
+    emit('start', { conversationId: 'conv-a', turn: 0 });
+    expect(uiState.chatProviderWaitStartedAt).toEqual(expect.any(Number));
+    emitReplyBlock('conv-a', 'I will run the tests.');
+    expect(uiState.chatProviderWaitStartedAt).toBeNull();
+    emit('blockStart', { conversationId: 'conv-a', index: 1, blockType: 'tool_use', toolId: 'tool-1', toolName: 'bash' });
+    // The next turn waits on the provider again, until its first tool call.
+    emit('start', { conversationId: 'conv-a', turn: 1 });
+    expect(uiState.chatProviderWaitStartedAt).toEqual(expect.any(Number));
+    emit('blockStart', { conversationId: 'conv-a', index: 0, blockType: 'tool_use', toolId: 'tool-2', toolName: 'bash' });
+    expect(uiState.chatProviderWaitStartedAt).toBeNull();
+    emit('start', { conversationId: 'conv-a', turn: 2 });
+    emit('done', { conversationId: 'conv-a', sendId });
+    answer.resolve({ ok: true });
+    await waitFor(() => !uiState.chatSending);
+    expect(uiState.chatProviderWaitStartedAt).toBeNull();
+  });
+
+  it('starts the open chat\'s wait on its provider over at each payment step, which comes before the provider', async () => {
+    const { api, uiState, emit, emitReplyBlock, answer, sendId } = await startPendingReply();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    emit('start', { conversationId: 'conv-a', turn: 0 });
+    expect(uiState.chatProviderWaitStartedAt).toBe(1_000);
+    // Paying for the request takes 40 seconds; its last step starts the wait on the provider over.
+    now.mockReturnValue(41_000);
+    api.handleLogLineForThinkingPhase('[BuyerNegotiator] Payment negotiated');
+    expect(uiState.chatThinkingPhase).toBe('Payment ready');
+    expect(uiState.chatProviderWaitStartedAt).toBe(41_000);
+    expect(uiState.chatThinkingStartedAt).toBe(1_000);
+    // Once the provider has answered, a payment step starts no wait.
+    emitReplyBlock('conv-a', 'Here is the plan.');
+    api.handleLogLineForThinkingPhase('[BuyerNegotiator] Payment negotiated');
+    expect(uiState.chatProviderWaitStartedAt).toBeNull();
+    now.mockRestore();
+    emit('done', { conversationId: 'conv-a', sendId });
+    answer.resolve({ ok: true });
+    await waitFor(() => !uiState.chatSending);
+  });
+
+  it.each<[string, 'text' | 'thinking']>([
+    ['an empty text block', 'text'],
+    ['an empty reasoning block', 'thinking'],
+  ])('%s keeps the open chat waiting on its provider until its first words', async (_label, blockType) => {
+    const { uiState, emit, answer, sendId } = await startPendingReply();
+    emit('start', { conversationId: 'conv-a', turn: 0 });
+    const waitStartedAt = uiState.chatProviderWaitStartedAt;
+    expect(waitStartedAt).toEqual(expect.any(Number));
+    // The provider opens a block, then sends only blank space.
+    emit('blockStart', { conversationId: 'conv-a', index: 0, blockType });
+    emit('delta', { conversationId: 'conv-a', index: 0, blockType, text: '\n' });
+    expect(uiState.chatProviderWaitStartedAt).toBe(waitStartedAt);
+    // Its first words end the wait.
+    emit('delta', { conversationId: 'conv-a', index: 0, blockType, text: 'Checking the tests' });
+    expect(uiState.chatProviderWaitStartedAt).toBeNull();
+    emit('done', { conversationId: 'conv-a', sendId });
+    answer.resolve({ ok: true });
+    await waitFor(() => !uiState.chatSending);
+  });
+
+  it('counts a finished image in the open chat as a reply, and not a stopped or failed one', async () => {
+    const stopped = deferred<unknown>();
+    const reply = (content: string) => ({ ok: true, user: { role: 'user', content: 'prompt', createdAt: 1 }, assistant: { role: 'assistant', content, createdAt: 2 } });
+    const chatGenerateImage = vi.fn()
+      .mockImplementationOnce(() => stopped.promise)
+      .mockResolvedValueOnce({ ok: false, error: 'No image seller answered' })
+      .mockResolvedValueOnce(reply('new image reply'));
+    const { api, uiState } = setup(undefined, { chatGenerateImage, chatAiAbort: async () => ({ ok: true }) });
+    uiState.chatModels = [...uiState.chatModels, { ...model('image-model'), type: 'image' }] as never;
+    await api.refreshChatConversations();
+    await api.openConversation('conv-b');
+    uiState.chatImageModelId = 'image-model';
+
+    api.generateImage('stopped');
+    await waitFor(() => chatGenerateImage.mock.calls.length === 1);
+    await api.abortChat();
+    stopped.resolve(reply('old image reply'));
+    await waitFor(() => !uiState.chatSending);
+    expect(uiState.chatReplyCompletionVersion).toBe(0);
+
+    api.generateImage('failed');
+    await waitFor(() => chatGenerateImage.mock.calls.length === 2);
+    await waitFor(() => !uiState.chatSending);
+    expect(uiState.chatReplyCompletionVersion).toBe(0);
+
+    api.generateImage('made');
+    await waitFor(() => JSON.stringify(uiState.chatMessages).includes('new image reply'));
+    expect(uiState.chatReplyCompletionVersion).toBe(1);
   });
 
   it('a reply stopped mid-stream stays its own message when a follow-up starts before its abort arrives', async () => {

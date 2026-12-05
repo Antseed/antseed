@@ -167,6 +167,21 @@ export type RendererUiState = {
   chatThinkingPhase: string | null;
   /** When the open chat's request started (ms); the walking ant's timer counts from it. */
   chatThinkingStartedAt: number | null;
+  /**
+   * Since when the open chat's request has waited on its provider for output
+   * (ms): from each agent turn's start until that turn's first non-blank text
+   * or reasoning delta, or the start of a tool call. Null before the first
+   * turn (the send's own steps, like a privacy switch, are not the
+   * provider's), once output arrives, or with no request.
+   */
+  chatProviderWaitStartedAt: number | null;
+  /**
+   * Advances each time a request finishes with a reply (text or image) in
+   * the open chat, not when it is stopped, fails or is cut off. It is never
+   * reset, so it carries across chat switches: Studio's box ant looks happy
+   * when it advances, and the number itself means nothing.
+   */
+  chatReplyCompletionVersion: number;
 
   // --- First-run setup ---
   appSetupStatusKnown: boolean;
@@ -269,6 +284,8 @@ export function createInitialUiState(): RendererUiState {
     chatWaitingForStream: false,
     chatThinkingPhase: null,
     chatThinkingStartedAt: null,
+    chatProviderWaitStartedAt: null,
+    chatReplyCompletionVersion: 0,
 
     // First-run setup
     appSetupStatusKnown: false,

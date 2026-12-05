@@ -24,6 +24,7 @@ import { ChatBubble } from '../chat/ChatBubble';
 import { isImageRequestPhase } from '../chat/chat-shared';
 import { hasSearchPhraseMatch, isToolResultOnlyMessage } from '../chat/chat-utils.js';
 import { WalkingAnt } from '../chat/WalkingAnt';
+import { SLOW_MESSAGE, SLOW_SHORT_MESSAGE, formatThinkingStatus, useProviderSlow } from '../chat/thinking-status';
 import { ImageGenerationPlaceholder } from '../chat/ImageGenerationPlaceholder';
 import { ToolApprovalCard } from '../chat/ToolApprovalCard';
 import { FundingStatusNotice } from './FundingStatusNotice';
@@ -263,6 +264,8 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     chatStreamingMessage: state.chatStreamingMessage,
     chatThinkingPhase: state.chatThinkingPhase,
     chatThinkingStartedAt: state.chatThinkingStartedAt,
+    chatProviderWaitStartedAt: state.chatProviderWaitStartedAt,
+    chatReplyCompletionVersion: state.chatReplyCompletionVersion,
     chatToolApprovalRequests: state.chatToolApprovalRequests,
     chatWorkspaceDefaultPath: state.chatWorkspaceDefaultPath,
     chatWorkspaceLocked: state.chatWorkspaceLocked,
@@ -940,6 +943,26 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
     activeConversationIsSending
   );
   const imageRequestInProgress = showThinkingIndicator && isImageRequestPhase(snap.chatThinkingPhase);
+  const obscuredByComposer = Boolean(attachmentWarning) || modelMenuOpen || sellerMenuOpen;
+  const boxAntHidden = Boolean(activeToolApprovalRequest) || obscuredByComposer;
+  // Studio has no walking ant, so its box ant announces the request's status:
+  // a real step, or the slow-provider note. A fresh step comes first, since
+  // the request is still on the buyer's side (paying) and the provider not yet
+  // to blame. An image request's placeholder already says what it is doing.
+  const usesBoxAntStatus = embedded && !imageRequestInProgress;
+  const studioPhase = usesBoxAntStatus ? snap.chatThinkingPhase : null;
+  const providerSlow = useProviderSlow(usesBoxAntStatus ? snap.chatProviderWaitStartedAt : null);
+  const showsSlowNote = providerSlow && studioPhase === null;
+  const antStatus = formatThinkingStatus(showsSlowNote, studioPhase);
+  // On screen, that status is one line just above the box, beside the ant and
+  // outside the messages, so it never covers them and stays in view while the
+  // user reads back. While the draft's warning or a menu covers the ant, the
+  // line still says the work goes on. An approval card already says what the
+  // agent waits on, so it gets no line.
+  const showStatusLine = usesBoxAntStatus && showThinkingIndicator && !activeToolApprovalRequest;
+  const statusLine = showStatusLine
+    ? antStatus ?? (obscuredByComposer ? formatThinkingStatus(false, 'Thinking') : null)
+    : null;
   const chatComposerDisabled = noModelAvailable;
   const chatSendDisabled = chatComposerDisabled
     || (imageMode ? snap.chatSendDisabled || inputValue.trim().length === 0 : snap.chatSendDisabled && attachedFiles.length === 0);
@@ -1143,7 +1166,8 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
             ) : null}
             {imageRequestInProgress ? (
               <ImageGenerationPlaceholder editing={snap.chatThinkingPhase === 'Editing image'} />
-            ) : showThinkingIndicator ? (
+            ) : showThinkingIndicator && !embedded ? (
+              // Studio's chat shows the work on the ant above the box instead (thinksUntilDone below).
               <WalkingAnt phaseLabel={snap.chatThinkingPhase} startedAt={snap.chatThinkingStartedAt} />
             ) : null}
             {snap.chatError && <ChatNote>{snap.chatError}</ChatNote>}
@@ -1291,6 +1315,21 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
               </div>
             )}
 
+            {statusLine ? (
+              // The ant tells screen readers the whole status, even while covered,
+              // so this line stays silent. It keeps to one line: a narrow pane
+              // shows the slow-provider note's first sentence, and the line's
+              // tooltip always holds the whole status.
+              <p className={styles.chatStatusLine} aria-hidden="true" title={statusLine}>
+                {showsSlowNote ? (
+                  <>
+                    <span className={styles.chatStatusFull}>{SLOW_MESSAGE}</span>
+                    <span className={styles.chatStatusShort}>{SLOW_SHORT_MESSAGE}</span>
+                  </>
+                ) : statusLine}
+              </p>
+            ) : null}
+
             <div className={styles.chatInputRow} data-composer>
               <ChatBoxAnt
                 typing={inputValue.length > 0}
@@ -1298,7 +1337,10 @@ export function ChatView({ onSelectView, embedded = false, emptyHint, context = 
                 answering={Boolean(snap.chatStreamingMessage)}
                 error={snap.chatError ?? snap.chatFundsNotice?.message ?? null}
                 privateMode={privateMode}
-                hidden={Boolean(activeToolApprovalRequest) || Boolean(attachmentWarning) || modelMenuOpen || sellerMenuOpen}
+                hidden={boxAntHidden}
+                thinksUntilDone={embedded}
+                thinkingStatus={antStatus}
+                replyCompletionVersion={snap.chatReplyCompletionVersion}
               />
               <input
                 ref={fileInputRef}

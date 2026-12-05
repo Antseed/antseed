@@ -9,10 +9,9 @@ import {
   startPhraseRotation,
   PHRASE_EVERY_MS,
   SHOW_TIMER_AFTER_MS,
-  SLOW_AFTER_MS,
-  SLOW_MESSAGE,
   WalkingAnt,
 } from './WalkingAnt';
+import { SLOW_AFTER_MS, SLOW_MESSAGE } from './thinking-status';
 import { pickThinkingPhrase, THINKING_PHRASES } from './thinking-phrases';
 
 test('the ant keeps the original lines, and every line is short and unique', () => {

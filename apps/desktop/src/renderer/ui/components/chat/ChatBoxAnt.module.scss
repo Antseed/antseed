@@ -1,10 +1,12 @@
+@use 'box-ant' as *;
+
 /* Peeks over the top right of the chat box. Every face shares one 400x480
    canvas, so swapping them never makes the ant jump. */
 .ant {
   position: absolute;
-  right: 30px;
+  right: $ant-right;
   bottom: calc(100% - 1px);
-  width: 91px;
+  width: $ant-width;
   height: 112px;
   overflow: hidden;
   pointer-events: none;

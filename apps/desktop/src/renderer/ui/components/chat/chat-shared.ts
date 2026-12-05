@@ -155,7 +155,7 @@ export function compactInlineText(value: unknown, maxLength = 72): string {
 
 export function extractPrimaryToolInput(name: unknown, input: unknown): string {
   if (!input || typeof input !== 'object') return '';
-  const rawName = String(name || '').trim().toLowerCase();
+  const rawName = getToolKind(name);
   const payload = input as Record<string, unknown>;
   const preferredKeys = rawName === 'bash' ? ['command', 'cmd', 'script', 'args']
     : rawName === 'read_file' ? ['path', 'filePath', 'file', 'target']
@@ -330,4 +330,51 @@ export function buildDisplayMessages(messages: ChatMessage[]): ChatMessage[] {
 
   flushPendingAssistant();
   return display;
+}
+
+export function getToolKind(name: unknown): string {
+  return String(name || '').trim().toLowerCase();
+}
+
+/** Converts a successful show_media tool result into an inline generated file block. */
+export function toolMediaAttachmentBlock(block: ContentBlock): ContentBlock | null {
+  if (block.type !== 'tool_use' || block.is_error || block.status === 'error') return null;
+  if (getToolKind(block.name) !== 'show_media') return null;
+  const media = block.details?.mediaAttachment;
+  if (!media || typeof media !== 'object') return null;
+  const { attachmentId, fileName, mimeType, size } = media as Record<string, unknown>;
+  if (typeof attachmentId !== 'string' || !attachmentId) return null;
+  if (typeof mimeType !== 'string' || !/^(video|image)\//.test(mimeType)) return null;
+  return {
+    type: 'file',
+    fileName: typeof fileName === 'string' && fileName ? fileName : 'media',
+    mimeType,
+    ...(typeof size === 'number' ? { size } : {}),
+    status: 'ready',
+    attachmentId,
+    generated: true,
+  };
+}
+
+/**
+ * Whether a finished reply shows the user an answer: words in its last agent
+ * turn, or media it made in any turn. Its first `earlierTextBlocks` text
+ * blocks came from earlier turns (the chat counts them as each turn starts):
+ * those words narrate the work ("I'll check"), so they don't count, and
+ * neither do reasoning or the agent's ordinary tool work (Studio's chat hides
+ * finished tools).
+ */
+export function hasAnswerContent(message: ChatMessage, earlierTextBlocks = 0): boolean {
+  if (typeof message.content === 'string') return message.content.trim().length > 0;
+  if (!Array.isArray(message.content)) return false;
+  let textBlocksSeen = 0;
+  for (const block of message.content as ContentBlock[]) {
+    if (block.type === 'text') {
+      textBlocksSeen += 1;
+      if (textBlocksSeen > earlierTextBlocks && block.text?.trim()) return true;
+      continue;
+    }
+    if (block.type === 'image' || block.type === 'file' || block.type === 'video' || toolMediaAttachmentBlock(block) !== null) return true;
+  }
+  return false;
 }
