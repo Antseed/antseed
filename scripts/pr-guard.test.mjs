@@ -1,10 +1,38 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { dependencyChanges, gitPath, hiddenCharacters, installScriptChanges, lockfileSources, parseDiff, review, sensitiveArea, suspiciousLines } from './pr-guard.mjs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  dependencyChanges, gitPath, guard, hiddenCharacters, installScriptChanges, loadYaml, lockfileEntries, lockfileSources,
+  packageManagerChanges, parseDiff, readYaml, review, sensitiveArea, suspiciousLines,
+} from './pr-guard.mjs';
+
+const YAML = loadYaml();
 
 const diff = (path, added, header = '') => [
   `diff --git a/${path} b/${path}`, header, `--- a/${path}`, `+++ b/${path}`, '@@ -1,0 +5,2 @@', ...added.map((l) => `+${l}`),
 ].filter(Boolean).join('\n');
+
+/** `read` for review(): files at each ref, as text or as a value written out as JSON or YAML by the file's name. */
+const reader = (refs) => (ref, path) => {
+  const value = refs[ref]?.[path];
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'string') return value;
+  return /\.ya?ml$/.test(path) ? YAML.stringify(value) : JSON.stringify(value);
+};
+const reviewAs = (external, files, refs) => review({ files, read: reader(refs), yaml: YAML, base: 'base', head: 'head', external });
+const messages = (findings) => findings.map((f) => f.message);
+const changed = (path, status = 'modified') => ({ path, status, added: [] });
+
+/** A pnpm lockfile: the document that pins pnpm, then the dependency tree with the given `packages` entries. */
+const lockfile = (pnpm, packages = "  a@1.0.0:\n    resolution: {integrity: sha512-a}\n") => [
+  '---', "lockfileVersion: '9.0'", '', 'importers:', '', '  .:', '    configDependencies: {}',
+  '    packageManagerDependencies:', '      pnpm:', `        specifier: ${pnpm}`, `        version: ${pnpm}`, '',
+  'packages:', '', `  pnpm@${pnpm}:`, `    resolution: {integrity: sha512-pnpm-${pnpm}}`, '',
+  '---', "lockfileVersion: '9.0'", '', 'packages:', '', packages,
+].join('\n');
 
 test('parseDiff numbers added lines and tracks new files', () => {
   const files = parseDiff(`${diff('a.ts', ['one', 'two'])}\n${diff('b.ts', ['x'], 'new file mode 100644')}`);
@@ -58,9 +86,9 @@ test('suspicious lines are warnings with a reason', () => {
 
 test('install script changes fail for outside authors and warn for the team', () => {
   const files = parseDiff(diff('package.json', ['"postinstall": "node x.js"']));
-  const readConfig = (ref) => (ref === 'head' ? { scripts: { postinstall: 'node x.js' } } : { scripts: {} });
-  const outside = review({ files, readConfig, base: 'base', head: 'head', external: true });
-  const team = review({ files, readConfig, base: 'base', head: 'head', external: false });
+  const refs = { base: { 'package.json': { scripts: {} } }, head: { 'package.json': { scripts: { postinstall: 'node x.js' } } } };
+  const outside = reviewAs(true, files, refs);
+  const team = reviewAs(false, files, refs);
   assert.equal(outside.failures.length, 1);
   assert.equal(team.failures.length, 0);
   assert.ok(team.warnings.some((w) => w.message.includes('postinstall')));
@@ -76,35 +104,45 @@ test('quoted, renamed and deleted paths are read as git means them', () => {
   const deleted = parseDiff(['diff --git a/.github/CODEOWNERS b/.github/CODEOWNERS', 'deleted file mode 100644',
     '--- a/.github/CODEOWNERS', '+++ /dev/null', '@@ -1 +0,0 @@', '-x'].join('\n'));
   assert.deepEqual([deleted[0].path, deleted[0].status], ['.github/CODEOWNERS', 'deleted']);
-  const { warnings } = review({ files: deleted, readConfig: () => null, base: 'b', head: 'h', external: true });
+  const { warnings } = reviewAs(true, deleted, {});
   assert.deepEqual(warnings.map((w) => w.message), ['deletes CI and repository settings']);
 });
 
-test('only changes to workspace install settings require review', () => {
-  const files = parseDiff(diff('pnpm-workspace.yaml', ['allowBuilds: {esbuild: true, core-js: true}']));
-  const before = { allowBuilds: { esbuild: true, 'core-js': false } };
-  const check = (base, head, external = true) => review({
-    files, readConfig: (ref) => ref === 'head' ? head : base, base: 'base', head: 'head', external,
-  });
-  const message = 'changes workspace install settings';
-  const after = { allowBuilds: { esbuild: true } };
-  assert.deepEqual(check(before, after).failures.map((f) => f.message), [message]);
-  assert.ok(check(before, after, false).warnings.some((w) => w.message === message));
-  assert.deepEqual(check(before, { allowBuilds: { 'core-js': false, esbuild: true }, catalog: { typescript: '^5.0.0' } }).failures, []);
+test('workspace settings other than packages, catalog and catalogs fail for outside authors and warn for the team', () => {
+  const files = [changed('pnpm-workspace.yaml')];
+  const before = { packages: ['apps/*'], catalog: { typescript: '^7.0.2' }, nodeLinker: 'hoisted', allowBuilds: { esbuild: true } };
+  const check = (head, external = true) => reviewAs(external, files, { base: { 'pnpm-workspace.yaml': before }, head: { 'pnpm-workspace.yaml': head } });
+  const message = (keys) => `changes workspace settings other than packages and catalogs: ${keys}`;
 
-  const plugin = { ...before, configDependencies: { 'pnpm-plugin-example': '1.0.0' } };
-  for (const [base, head] of [
-    [before, plugin],
-    [plugin, { ...plugin, configDependencies: { 'pnpm-plugin-example': '2.0.0' } }],
-    [plugin, before],
-    [before, { ...before, dangerouslyAllowAllBuilds: true }],
-    [before, { ...before, pnpmfile: 'hooks.cjs' }],
-    [before, { ...before, globalPnpmfile: 'hooks.cjs' }],
-    [{ ...before, ignorePnpmfile: true }, before],
-    [before, { ...before, nodeOptions: '--no-warnings' }],
+  // The project list and the catalogs may change.
+  const open = { ...before, packages: ['apps/*', 'tools/*'], catalog: { typescript: '^7.1.0' }, catalogs: { next: { react: '^20.0.0' } } };
+  assert.deepEqual(check(open).failures, []);
+  assert.deepEqual(messages(check(open, false).warnings), ['changes dependency resolution']);
+
+  // Any other key, added, removed or changed, including settings pnpm adds in later releases.
+  for (const [head, keys] of [
+    [{ ...before, allowBuilds: { esbuild: true, 'core-js': true } }, 'allowBuilds'],
+    [{ ...before, nodeLinker: undefined }, 'nodeLinker'],
+    [{ ...before, trustLockfile: true }, 'trustLockfile'],
+    [{ ...before, enableGlobalVirtualStore: true, scriptShell: './sh' }, 'enableGlobalVirtualStore, scriptShell'],
+    [{ ...before, include: ['more-settings.yaml'] }, 'include'],
+    [{ ...before, permissions: { 'core-js': { build: true } } }, 'permissions'],
+    [{ ...before, registries: { default: 'https://registry.example.com/' } }, 'registries'],
   ]) {
-    assert.deepEqual(check(base, head).failures.map((f) => f.message), [message]);
+    assert.deepEqual(check(head).failures, [{ path: 'pnpm-workspace.yaml', message: message(keys) }]);
+    assert.deepEqual(check(head, false).failures, []);
+    assert.deepEqual(messages(check(head, false).warnings), [message(keys), 'changes dependency resolution']);
   }
+});
+
+test('a new or removed workspace file is compared with an empty one', () => {
+  const added = [changed('pnpm-workspace.yaml', 'added')];
+  assert.deepEqual(reviewAs(true, added, { head: { 'pnpm-workspace.yaml': { packages: ['apps/*'] } } }).failures, []);
+  assert.deepEqual(messages(reviewAs(true, added, { head: { 'pnpm-workspace.yaml': { packages: ['apps/*'], nodeLinker: 'hoisted' } } }).failures),
+    ['changes workspace settings other than packages and catalogs: nodeLinker']);
+  const deleted = [changed('pnpm-workspace.yaml', 'deleted')];
+  assert.deepEqual(messages(reviewAs(true, deleted, { base: { 'pnpm-workspace.yaml': { packages: ['apps/*'], allowBuilds: { esbuild: true } } } }).failures),
+    ['changes workspace settings other than packages and catalogs: allowBuilds']);
 });
 
 test('renaming away the active workspace config requires install settings review', () => {
@@ -114,13 +152,66 @@ test('renaming away the active workspace config requires install settings review
     'rename from pnpm-workspace.yaml',
     'rename to archived-workspace.yaml',
   ].join('\n'));
-  const readConfig = (ref, path) => (
-    ref === 'base' && path === 'pnpm-workspace.yaml' ? { allowBuilds: { esbuild: true } } : null
-  );
-  const check = (external) => review({ files, readConfig, base: 'base', head: 'head', external });
-  const finding = { path: 'pnpm-workspace.yaml', message: 'changes workspace install settings' };
-  assert.deepEqual(check(true).failures, [finding]);
-  assert.deepEqual(check(false), { failures: [], warnings: [finding] });
+  const refs = { base: { 'pnpm-workspace.yaml': { allowBuilds: { esbuild: true } } } };
+  const finding = { path: 'pnpm-workspace.yaml', message: 'changes workspace settings other than packages and catalogs: allowBuilds' };
+  assert.deepEqual(reviewAs(true, files, refs).failures, [finding]);
+  assert.deepEqual(reviewAs(false, files, refs).warnings.filter((w) => w.path === 'pnpm-workspace.yaml'), [finding]);
+  assert.deepEqual(reviewAs(false, files, refs).failures, []);
+});
+
+test('YAML that pnpm could read differently fails in the workspace file for outside authors and warns for the team', () => {
+  const files = [changed('pnpm-workspace.yaml')];
+  for (const [head, feature] of [
+    ['packages:\n  - &apps "apps/*"\ncatalog:\n  x: *apps\n', 'an alias'],
+    ['packages:\n  - &apps "apps/*"\n', 'an anchor'],
+    ['packages: []\n<<: {allowBuilds: {core-js: true}}\n', 'a merge key'],
+    ['catalog: {}\nallowBuilds: {core-js: true}\ncatalog: {}\n', 'a duplicate key'],
+    ['packages: []\n---\nallowBuilds: {core-js: true}\n', 'more than one YAML document'],
+    ['packages: !!seq []\n', 'an explicit tag'],
+    ['%YAML 1.2\n---\npackages: []\n', 'a YAML directive'],
+    ['? [packages]\n: []\n', 'a key that is not a plain value'],
+  ]) {
+    const refs = { base: { 'pnpm-workspace.yaml': 'packages: []\n' }, head: { 'pnpm-workspace.yaml': head } };
+    const [failure] = reviewAs(true, files, refs).failures;
+    assert.ok(failure?.message.includes(feature) && failure.message.endsWith('which pnpm could read differently from this check'), `${feature}: ${failure?.message}`);
+    const team = reviewAs(false, files, refs);
+    assert.equal(team.failures.length, 0);
+    assert.ok(team.warnings.some((w) => w.message.includes(feature)), feature);
+  }
+});
+
+test('a workspace file the guard cannot read fails for outside authors and warns for the team', () => {
+  const message = "can't be read, so its install settings can't be checked";
+  for (const [files, head] of [
+    [[changed('pnpm-workspace.yaml')], 'packages: [\n'],                       // not YAML
+    [[changed('pnpm-workspace.yaml')], '- apps/*\n'],                          // not a mapping
+    [[{ ...changed('pnpm-workspace.yaml'), symlink: true }], 'packages: []\n'],  // a symlink
+  ]) {
+    const refs = { base: { 'pnpm-workspace.yaml': 'packages: []\n' }, head: { 'pnpm-workspace.yaml': head } };
+    assert.deepEqual(messages(reviewAs(true, files, refs).failures), [message]);
+    assert.deepEqual(reviewAs(false, files, refs).failures, []);
+    assert.ok(messages(reviewAs(false, files, refs).warnings).includes(message));
+  }
+});
+
+test('pnpm files anywhere but the root workspace file and lockfile fail for outside authors and warn for the team', () => {
+  for (const [file, message] of [
+    [changed('apps/desktop/pnpm-workspace.yaml', 'added'), 'adds a pnpm workspace file'],
+    [changed('pnpm-workspace.yml', 'added'), 'adds a pnpm workspace file'],
+    [changed('packages/node/pnpm-lock.yaml', 'added'), 'adds a pnpm lockfile'],
+    [changed('pnpm-lock.main.yaml', 'added'), 'adds a pnpm lockfile'],
+    [changed('.npmrc', 'added'), 'adds an .npmrc'],
+    [changed('apps/cli/.npmrc'), 'changes an .npmrc'],
+    [changed('apps/cli/.npmrc', 'deleted'), 'deletes an .npmrc'],
+    [changed('apps/cli/package.yaml', 'added'), 'adds a package.yaml or package.json5 manifest'],
+    [changed('package.json5', 'added'), 'adds a package.yaml or package.json5 manifest'],
+    [{ ...changed('docs/old-workspace.yaml'), previousPath: 'apps/x/pnpm-workspace.yaml' }, 'renames away a pnpm workspace file'],
+  ]) {
+    const path = file.previousPath ?? file.path;
+    assert.deepEqual(reviewAs(true, [file], {}).failures, [{ path, message }], file.path);
+    assert.deepEqual(reviewAs(false, [file], {}).failures, [], file.path);
+    assert.ok(reviewAs(false, [file], {}).warnings.some((w) => w.path === path && w.message === message), file.path);
+  }
 });
 
 test('pnpmfile changes fail for outside authors and warn for the team', () => {
@@ -128,24 +219,161 @@ test('pnpmfile changes fail for outside authors and warn for the team', () => {
     ['.pnpmfile.cjs', 'added'],
     ['.pnpmfile.mjs', 'modified'],
     ['.pnpmfile.cjs', 'deleted'],
+    ['apps/cli/.pnpmfile.cjs', 'added'],
   ]) {
     const files = [{ path, status, added: [] }];
     const findings = [{ path, message: 'changes a pnpm install hook' }];
-    const check = (external) => review({ files, readConfig: () => null, base: 'base', head: 'head', external });
-    assert.deepEqual(check(true).failures, findings);
-    assert.deepEqual(check(false), { failures: [], warnings: findings });
+    assert.deepEqual(reviewAs(true, files, {}).failures, findings);
+    assert.deepEqual(reviewAs(false, files, {}).failures, []);
+    assert.ok(reviewAs(false, files, {}).warnings.some((w) => w.path === path && w.message === findings[0].message));
   }
+});
+
+test('changes to the pnpm version or a runtime pnpm downloads fail for outside authors and warn for the team', () => {
+  const before = { name: 'root', version: '1.0.0', packageManager: 'pnpm@12.26.0', engines: { node: '24.x', pnpm: '>=12.26.0' } };
+  assert.deepEqual(packageManagerChanges('package.json', before, { ...before, version: '1.0.1' }), []);
+  for (const [after, message] of [
+    [{ ...before, packageManager: 'pnpm@11.27.0' }, 'changes "packageManager" from "pnpm@12.26.0" to "pnpm@11.27.0"'],
+    [{ ...before, engines: { node: '24.x', pnpm: '>=11.0.0' } }, 'changes "engines.pnpm" from ">=12.26.0" to ">=11.0.0"'],
+    [{ ...before, devEngines: { packageManager: { name: 'pnpm', version: '11.27.0' } } }, 'changes "devEngines.packageManager" from unset to {"name":"pnpm","version":"11.27.0"}'],
+    [{ ...before, devEngines: { runtime: { name: 'node', version: '20.0.0' } } }, 'changes "devEngines.runtime" from unset to {"name":"node","version":"20.0.0"}'],
+    [{ ...before, engines: { ...before.engines, runtime: { name: 'node', version: '20.0.0' } } }, 'changes "engines.runtime" from unset to {"name":"node","version":"20.0.0"}'],
+    [{ ...before, packageManager: undefined }, 'changes "packageManager" from "pnpm@12.26.0" to unset'],
+  ]) {
+    const files = [changed('package.json')];
+    const refs = { base: { 'package.json': before }, head: { 'package.json': after } };
+    assert.deepEqual(reviewAs(true, files, refs).failures, [{ path: 'package.json', message }]);
+    assert.deepEqual(reviewAs(false, files, refs).failures, []);
+    assert.ok(reviewAs(false, files, refs).warnings.some((w) => w.message === message), message);
+  }
+});
+
+test('a change to the lockfile document that pins pnpm fails for outside authors and warns for the team', () => {
+  const message = 'changes its first document, which pins the pnpm version and config dependencies';
+  const base = lockfile('12.26.0');
+  const check = (external, head, status = 'modified') =>
+    reviewAs(external, [changed('pnpm-lock.yaml', status)], { base: { 'pnpm-lock.yaml': base }, head: { 'pnpm-lock.yaml': head } });
+
+  // A new dependency changes only the second document.
+  const added = check(false, lockfile('12.26.0', "  a@1.0.0:\n    resolution: {integrity: sha512-a}\n\n  b@2.0.0:\n    resolution: {integrity: sha512-b}\n"));
+  assert.deepEqual(added, { failures: [], warnings: [{ path: 'pnpm-lock.yaml', message: 'changes dependency resolution' }] });
+
+  for (const [head, status] of [
+    [lockfile('11.27.0'), 'modified'],                               // another pnpm version
+    [base.replace('configDependencies: {}', 'configDependencies:\n      pnpm-plugin-example:\n        specifier: 1.0.0\n        version: 1.0.0'), 'modified'],
+    [base.slice(base.indexOf('---', 3)), 'modified'],                 // the pinning document removed
+    [null, 'deleted'],
+  ]) {
+    assert.deepEqual(check(true, head, status).failures, [{ path: 'pnpm-lock.yaml', message }]);
+    assert.deepEqual(check(false, head, status).failures, []);
+    assert.deepEqual(check(false, head, status).warnings[0], { path: 'pnpm-lock.yaml', message });
+  }
+});
+
+test('lockfile packages must be registry packages fetched by their own name and version, for every author', () => {
+  const entries = (packages) => lockfileEntries('pnpm-lock.yaml', readYaml(lockfile('12.26.0', packages), YAML).documents).map((f) => f.message);
+  assert.deepEqual(entries([
+    '  a@1.0.0:\n    resolution: {integrity: sha512-a}',
+    "  '@scope/b@2.0.0-rc.1':\n    resolution: {integrity: sha512-b, tarball: https://registry.npmjs.org/@scope/b/-/b-2.0.0-rc.1.tgz}",
+  ].join('\n\n')), []);
+  for (const [entry, message] of [
+    ['  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://registry.npmjs.org/evil/-/evil-6.6.6.tgz}',
+      "fetches a@1.0.0 from https://registry.npmjs.org/evil/-/evil-6.6.6.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
+    ['  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://evil.example/a-1.0.0.tgz}',
+      "fetches a@1.0.0 from https://evil.example/a-1.0.0.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
+    // The JSON-like lockfile syntax quotes keys; the line rule above reads only `tarball:`.
+    ['  "a@1.0.0": {"resolution": {"integrity": "sha512-a", "tarball": "https://evil.example/a.tgz"}}',
+      "fetches a@1.0.0 from https://evil.example/a.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
+    ['  a@1.0.0:\n    resolution: {commit: abc, repo: https://github.com/x/a, type: git}', 'resolves a@1.0.0 by commit, repo, type, not from the npm registry'],
+    ['  a@1.0.0:\n    resolution: {url: https://github.com/x/a/releases/a.tar.gz, integrity: sha512-a}', 'resolves a@1.0.0 by url, not from the npm registry'],
+    ['  a@1.0.0:\n    resolution: {tarball: https://registry.npmjs.org/a/-/a-1.0.0.tgz}', 'has no integrity for a@1.0.0'],
+    ['  a@1.0.0:\n    version: 1.0.0', 'has no resolution the guard can read for a@1.0.0'],
+    ['  a@file:vendor/a:\n    resolution: {directory: vendor/a, type: directory}', 'has "a@file:vendor/a", which is not a registry package name and version'],
+    ['  a@work:1.0.0:\n    resolution: {integrity: sha512-a}', 'has "a@work:1.0.0", which is not a registry package name and version'],
+  ]) {
+    assert.deepEqual(entries(entry), [message], entry);
+    const files = [changed('pnpm-lock.yaml')];
+    const refs = { base: { 'pnpm-lock.yaml': lockfile('12.26.0') }, head: { 'pnpm-lock.yaml': lockfile('12.26.0', entry) } };
+    assert.deepEqual(messages(reviewAs(true, files, refs).failures), [message]);
+    assert.deepEqual(messages(reviewAs(false, files, refs).failures), [message]);
+  }
+});
+
+test('a lockfile the guard cannot read, or YAML in it that pnpm could read differently, fails for every author', () => {
+  const base = lockfile('12.26.0');
+  for (const [head, message] of [
+    ['packages: [\n', "can't be read, so where its packages come from can't be checked"],
+    [`${base}\n---\nlockfileVersion: '9.0'\n`, 'uses more than two YAML documents, which pnpm could read differently from this check'],
+    [lockfile('12.26.0', '  a@1.0.0:\n    resolution: &r {integrity: sha512-a}\n\n  b@1.0.0:\n    resolution: *r\n'),
+      'uses an anchor, an alias, which pnpm could read differently from this check'],
+  ]) {
+    for (const external of [true, false]) {
+      const result = reviewAs(external, [changed('pnpm-lock.yaml')], { base: { 'pnpm-lock.yaml': base }, head: { 'pnpm-lock.yaml': head } });
+      assert.ok(messages(result.failures).includes(message), `${message}: ${JSON.stringify(result.failures)}`);
+    }
+  }
+});
+
+test('the repository\'s own workspace file and lockfile pass the YAML and registry checks', () => {
+  const root = new URL('../', import.meta.url);
+  const workspace = readYaml(readFileSync(new URL('pnpm-workspace.yaml', root), 'utf8'), YAML);
+  assert.deepEqual(workspace.problems, []);
+  assert.equal(workspace.documents.length, 1);
+  assert.ok(workspace.documents[0] instanceof Map);
+  const lock = readYaml(readFileSync(new URL('pnpm-lock.yaml', root), 'utf8'), YAML);
+  assert.deepEqual(lock.problems, []);
+  assert.equal(lock.documents.length, 2);
+  assert.deepEqual(lockfileEntries('pnpm-lock.yaml', lock.documents), []);
 });
 
 test('a manifest the guard cannot read fails for outside authors', () => {
   const linked = parseDiff(['diff --git a/x/package.json b/x/package.json', 'new file mode 120000', '--- /dev/null',
     '+++ b/x/package.json', '@@ -0,0 +1 @@', '+../evil.json'].join('\n'));
   assert.equal(linked[0].symlink, true);
-  const outside = review({ files: linked, readConfig: () => null, base: 'b', head: 'h', external: true });
+  const outside = reviewAs(true, linked, {});
   assert.deepEqual(outside.failures.map((f) => f.message), ["is a symlink, so its install scripts can't be checked"]);
   const broken = parseDiff(['diff --git a/package.json b/package.json', '--- a/package.json', '+++ b/package.json',
     '@@ -1 +1 @@', '+{ not json'].join('\n'));
-  const team = review({ files: broken, readConfig: () => null, base: 'b', head: 'h', external: false });
+  const team = reviewAs(false, broken, { head: { 'package.json': '{ not json' } });
   assert.equal(team.failures.length, 0);
   assert.ok(team.warnings.some((w) => w.message === "is not valid JSON, so its install scripts can't be checked"));
+});
+
+test('guard reads both ends of a git diff as blobs', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pr-guard-'));
+  try {
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=Example', '-c', 'user.email=user@example.com',
+      '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const commit = (files) => {
+      for (const [path, text] of Object.entries(files)) writeFileSync(join(dir, path), text);
+      git('add', '-A');
+      git('commit', '-q', '-m', 'change');
+      return git('rev-parse', 'HEAD').trim();
+    };
+    git('init', '-q');
+    const base = commit({
+      'package.json': JSON.stringify({ name: 'root', packageManager: 'pnpm@12.26.0' }),
+      'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\nnodeLinker: hoisted\n',
+      'pnpm-lock.yaml': lockfile('12.26.0'),
+    });
+    const head = commit({
+      'package.json': JSON.stringify({ name: 'root', packageManager: 'pnpm@11.27.0' }),
+      'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\nnodeLinker: isolated\ncatalog:\n  typescript: ^7.0.2\n',
+      'pnpm-lock.yaml': lockfile('12.26.0', '  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://evil.example/a.tgz}\n'),
+    });
+    const entry = "fetches a@1.0.0 from https://evil.example/a.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz";
+    const install = ['changes workspace settings other than packages and catalogs: nodeLinker', 'changes "packageManager" from "pnpm@12.26.0" to "pnpm@11.27.0"'];
+
+    const outside = guard({ base, head, association: 'NONE', cwd: dir });
+    assert.equal(outside.external, true);
+    for (const message of [entry, 'resolves a package from https://evil.example/a.tgz', ...install]) {
+      assert.ok(messages(outside.failures).includes(message), message);
+    }
+    const team = guard({ base, head, association: 'member', cwd: dir });
+    assert.equal(team.external, false);
+    assert.deepEqual(messages(team.failures).sort(), [entry, 'resolves a package from https://evil.example/a.tgz'].sort());
+    for (const message of install) assert.ok(messages(team.warnings).includes(message), message);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

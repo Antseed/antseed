@@ -1,19 +1,28 @@
 #!/usr/bin/env node
 // pr-guard: the mechanical part of checking a pull request for a supply-chain attack. It reads only the git diff
-// between the base branch and the PR head; it runs nothing from the PR and needs no secrets.
+// between the base branch and the PR head, and the files at both ends as git blobs; it runs nothing from the PR and
+// needs no secrets.
 //
 // It FAILS on what is never needed in this repo:
 //   - bidirectional or zero-width Unicode characters added to a text file (they make code read differently from
 //     how it runs);
-//   - a lockfile package that resolves outside registry.npmjs.org (a tarball URL or a git dependency);
-//   - an install-time script (preinstall, install, postinstall, prepare) added or changed in a package.json, or
-//     a change to a pnpmfile or workspace install settings, from an author outside the team.
+//   - a lockfile package that resolves outside registry.npmjs.org (a tarball URL, a git repository or any other
+//     source), or whose tarball URL is not the registry's URL for that package's own name and version;
+//   - from an author outside the team: an install-time script (preinstall, install, postinstall, prepare) added or
+//     changed in a package.json; a workspace setting other than packages, catalog and catalogs changed in
+//     pnpm-workspace.yaml; a pnpmfile, .npmrc, pnpm workspace file, pnpm lockfile or package.yaml/package.json5
+//     anywhere but the root workspace file and lockfile; the pnpm version or a runtime pnpm downloads changed in a
+//     package.json; a change to the lockfile's first document (the pnpm version and config dependencies it pins);
+//     and YAML in the workspace file that another parser could read differently (anchors, aliases, merge keys,
+//     tags, duplicate keys, directives, more than one document).
 // It WARNS, for a maintainer to read, on changes to sensitive paths (CI, agent instructions, install and build
 // tooling, contracts, dependencies) and on added lines that look like hidden behavior (eval, child_process,
-// long encoded strings). A warning is not a verdict: it says where to look.
+// long encoded strings). For an author on the team, the outside-author failures above are warnings too. A warning
+// is not a verdict: it says where to look. A file the guard can't read or parse counts as a change it can't check.
 //
 // Usage: node scripts/pr-guard.mjs --base <ref> [--head HEAD] [--author-association MEMBER]
-// CI runs the copy on the base branch, so a PR cannot weaken the check that reviews it.
+// CI runs the copy on the base branch, so a PR cannot weaken the check that reviews it. Its YAML parser is installed
+// from scripts/pr-guard/package-lock.json (npm ci --prefix scripts/pr-guard --ignore-scripts).
 import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -23,11 +32,24 @@ import { isDeepStrictEqual } from 'node:util';
 export const TEAM_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall', 'prepare'];
 const WORKSPACE = 'pnpm-workspace.yaml';
-const PNPMFILE = /(^|\/)\.pnpmfile\.[cm]js$/i;
-const WORKSPACE_INSTALL_SETTINGS = [
-  'allowBuilds', 'dangerouslyAllowAllBuilds', 'configDependencies', 'pnpmfile', 'globalPnpmfile', 'ignorePnpmfile',
-  'nodeOptions',
+const LOCKFILE = 'pnpm-lock.yaml';
+// The only workspace settings that list projects and catalog versions. Every other key changes how pnpm installs.
+const OPEN_WORKSPACE_KEYS = new Set(['packages', 'catalog', 'catalogs']);
+const PNPMFILE = /(^|\/)\.pnpmfile\.[^/]*$/i;
+// Files pnpm reads settings, a lockfile or a project manifest from. Only the root workspace file and lockfile are
+// expected; they have rules of their own.
+const PNPM_FILES = [
+  [/(^|\/)pnpm-workspace\.ya?ml$/i, 'a pnpm workspace file'],
+  [/(^|\/)pnpm-lock[^/]*\.ya?ml$/i, 'a pnpm lockfile'],
+  [/(^|\/)\.npmrc$/i, 'an .npmrc'],
+  [/(^|\/)package\.(ya?ml|json5)$/i, 'a package.yaml or package.json5 manifest'],
 ];
+// package.json fields that choose the pnpm version, or a runtime pnpm downloads and runs.
+const PACKAGE_MANAGER_FIELDS = [
+  ['packageManager'], ['devEngines', 'packageManager'], ['engines', 'pnpm'], ['devEngines', 'runtime'], ['engines', 'runtime'],
+];
+// A lockfile key a registry package has: name@version, with an optional @scope/ and no protocol or path.
+const REGISTRY_KEY = /^((?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9._~-][a-z0-9._~-]*)@(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]*)?)$/i;
 // U+202A-U+202E and U+2066-U+2069 reorder text; U+200B-U+200D, U+2060 and U+FEFF are invisible.
 const HIDDEN_CHARS = /[\u202A-\u202E\u2066-\u2069\u200B-\u200D\u2060\uFEFF]/u;
 const ALLOWED_REGISTRY = 'https://registry.npmjs.org/';
@@ -121,12 +143,76 @@ export function hiddenCharacters(file) {
 }
 
 export function lockfileSources(file) {
-  if (file.path !== 'pnpm-lock.yaml') return [];
+  if (file.path !== LOCKFILE) return [];
   const out = [];
   for (const { text, line } of file.added) {
     const tarball = text.match(/tarball:\s*([^\s,}]+)/);
     if (tarball && !tarball[1].startsWith(ALLOWED_REGISTRY)) out.push({ path: file.path, line, message: `resolves a package from ${tarball[1]}` });
     if (/type:\s*git\b|\bcodeload\.github\.com|git\+(ssh|https?):/.test(text)) out.push({ path: file.path, line, message: 'resolves a package from a git repository' });
+  }
+  return out;
+}
+
+/** The documents of a YAML file, with Maps for mappings, and what in it another YAML parser, such as pnpm's, could
+ * read differently: { documents, problems }. `documents` is null when the file can't be parsed. */
+export function readYaml(source, YAML) {
+  const problems = new Set();
+  try {
+    if (/^%/m.test(source)) problems.add('a YAML directive');
+    const documents = [];
+    for (const doc of YAML.parseAllDocuments(source, { uniqueKeys: true, merge: false })) {
+      for (const error of [...doc.errors, ...doc.warnings]) {
+        // pnpm reads a key longer than YAML's 1024-character limit as written, and so does this parser.
+        if (error.code === 'KEY_OVER_1024_CHARS') continue;
+        if (error.code !== 'DUPLICATE_KEY') return { documents: null, problems: [] };
+        problems.add('a duplicate key');
+      }
+      YAML.visit(doc, {
+        Node(_, node) {
+          if (YAML.isAlias(node)) problems.add('an alias');
+          if (node.anchor) problems.add('an anchor');
+          if (node.tag) problems.add('an explicit tag');
+        },
+        Pair(_, pair) {
+          if (!YAML.isScalar(pair.key)) problems.add('a key that is not a plain value');
+          else if (pair.key.value === '<<') problems.add('a merge key');
+        },
+      });
+      documents.push(doc.toJS({ mapAsMap: true }));
+    }
+    return { documents, problems: [...problems] };
+  } catch {
+    return { documents: null, problems: [] };
+  }
+}
+
+/** Workspace settings, other than the project list and catalogs, that differ between two parsed workspace files. */
+export function workspaceSettingChanges(before, after) {
+  const keys = new Set([...before.keys(), ...after.keys()]);
+  return [...keys].filter((key) => !OPEN_WORKSPACE_KEYS.has(key) && !isDeepStrictEqual(before.get(key), after.get(key)))
+    .map(String).sort();
+}
+
+/** Lockfile packages that don't come from the npm registry by their own name and version. */
+export function lockfileEntries(path, documents) {
+  const out = [];
+  for (const doc of documents) {
+    const packages = doc instanceof Map ? doc.get('packages') : undefined;
+    if (packages === undefined || packages === null) continue;
+    if (!(packages instanceof Map)) { out.push({ path, message: "has a packages section the guard can't read" }); continue; }
+    for (const [key, entry] of packages) {
+      const id = String(key);
+      const match = id.match(REGISTRY_KEY);
+      const resolution = entry instanceof Map ? entry.get('resolution') : undefined;
+      if (!match) { out.push({ path, message: `has "${id}", which is not a registry package name and version` }); continue; }
+      if (!(resolution instanceof Map)) { out.push({ path, message: `has no resolution the guard can read for ${id}` }); continue; }
+      const other = [...resolution.keys()].filter((name) => name !== 'integrity' && name !== 'tarball');
+      const tarball = resolution.get('tarball');
+      const expected = `${ALLOWED_REGISTRY}${match[1]}/-/${match[1].split('/').pop()}-${match[2]}.tgz`;
+      if (other.length) out.push({ path, message: `resolves ${id} by ${other.map(String).join(', ')}, not from the npm registry` });
+      else if (typeof resolution.get('integrity') !== 'string' || !resolution.get('integrity')) out.push({ path, message: `has no integrity for ${id}` });
+      else if (tarball !== undefined && tarball !== expected) out.push({ path, message: `fetches ${id} from ${tarball}, not the registry's ${expected}` });
+    }
   }
   return out;
 }
@@ -142,6 +228,14 @@ export function installScriptChanges(path, before, after) {
     if (now !== undefined && now !== old) out.push({ path, message: `${old === undefined ? 'adds' : 'changes'} the "${name}" script: ${now}` });
   }
   return out;
+}
+
+/** package.json fields that pick the pnpm version or a runtime, added, changed or removed. */
+export function packageManagerChanges(path, before, after) {
+  const field = (pkg, keys) => keys.reduce((value, key) => (value && typeof value === 'object' ? value[key] : undefined), pkg);
+  return PACKAGE_MANAGER_FIELDS
+    .filter((keys) => !isDeepStrictEqual(field(before, keys), field(after, keys)))
+    .map((keys) => ({ path, message: `changes "${keys.join('.')}" from ${JSON.stringify(field(before, keys)) ?? 'unset'} to ${JSON.stringify(field(after, keys)) ?? 'unset'}` }));
 }
 
 /** Dependency names a package.json change adds, or whose version spec changes. */
@@ -172,23 +266,74 @@ export function suspiciousLines(file) {
   return out;
 }
 
-/** Everything the guard reports for one PR: { failures, warnings }. `readConfig(ref, path)` reads a file at a ref. */
-export function review({ files, readConfig, base, head, external }) {
+// A file that isn't there: no documents, nothing in it to read differently.
+const NO_FILE = () => ({ documents: [], problems: [] });
+
+/** Findings for a change to the root workspace file: settings outside packages and catalogs that change, YAML pnpm
+ * could read differently, or a file that can't be read. `readYamlAt(ref, path)` returns readYaml()'s result or null. */
+function workspaceFindings(file, readYamlAt, base, head) {
+  // Before: what the base branch has. After: nothing if the file left this path, null if it can't be checked.
+  const before = file.status === 'added' ? NO_FILE() : readYamlAt(base, WORKSPACE);
+  const removed = file.status === 'deleted' || file.path !== WORKSPACE;
+  const after = removed ? NO_FILE() : file.symlink ? null : readYamlAt(head, WORKSPACE);
+  // The settings mapping: empty for a missing or empty file, null for one that isn't a mapping or can't be parsed.
+  const settings = (parsed) => {
+    if (!parsed?.documents) return null;
+    const [doc] = parsed.documents;
+    if (doc === undefined || doc === null) return new Map();
+    return doc instanceof Map ? doc : null;
+  };
+  if (!settings(before) || !settings(after)) return [{ path: WORKSPACE, message: "can't be read, so its install settings can't be checked" }];
+  const problems = [...after.problems, ...(after.documents.length > 1 ? ['more than one YAML document'] : [])];
+  if (problems.length) return [{ path: WORKSPACE, message: `uses ${problems.join(', ')}, which pnpm could read differently from this check` }];
+  const changed = workspaceSettingChanges(settings(before), settings(after));
+  return changed.length ? [{ path: WORKSPACE, message: `changes workspace settings other than packages and catalogs: ${changed.join(', ')}` }] : [];
+}
+
+/** Findings for a change to the root lockfile: `failures` for every author (a package from outside the registry, a
+ * file that can't be read, YAML pnpm could read differently) and `install` for a change to the documents that pin
+ * pnpm and config dependencies. */
+function lockfileFindings(file, readYamlAt, base, head) {
+  const before = file.status === 'added' ? NO_FILE() : readYamlAt(base, LOCKFILE);
+  const removed = file.status === 'deleted' || file.path !== LOCKFILE;
+  const after = removed ? NO_FILE() : file.symlink ? null : readYamlAt(head, LOCKFILE);
+  if (!after?.documents) return { failures: [{ path: LOCKFILE, message: "can't be read, so where its packages come from can't be checked" }], install: [] };
+  const failures = [];
+  const problems = [...after.problems, ...(after.documents.length > 2 ? ['more than two YAML documents'] : [])];
+  if (problems.length) failures.push({ path: LOCKFILE, message: `uses ${problems.join(', ')}, which pnpm could read differently from this check` });
+  failures.push(...lockfileEntries(LOCKFILE, after.documents));
+  // Every document but the last pins the pnpm version and config dependencies; the last is the dependency tree.
+  const pinned = (parsed) => parsed.documents.slice(0, -1);
+  const install = before?.documents && isDeepStrictEqual(pinned(before), pinned(after)) ? []
+    : [{ path: LOCKFILE, message: 'changes its first document, which pins the pnpm version and config dependencies' }];
+  return { failures, install };
+}
+
+/** Everything the guard reports for one PR: { failures, warnings }. `read(ref, path)` returns a file's text at a ref,
+ * or null; `yaml` is the `yaml` package. */
+export function review({ files, read, yaml, base, head, external }) {
   const failures = [];
   const warnings = [];
   const installFindings = external ? failures : warnings;   // fail for outside authors, warn for the team
+  const readJson = (ref, path) => { try { return JSON.parse(read(ref, path)); } catch { return null; } };
+  const readYamlAt = (ref, path) => { const source = read(ref, path); return source === null ? null : readYaml(source, yaml); };
+  const verb = (file) => ({ added: 'adds', deleted: 'deletes' })[file.status] ?? 'changes';
   for (const file of files) {
-    if (PNPMFILE.test(file.path)) installFindings.push({ path: file.path, message: 'changes a pnpm install hook' });
-    if (file.path === WORKSPACE || file.previousPath === WORKSPACE) {
-      const before = file.status === 'added' ? {} : readConfig(base, WORKSPACE);
-      const removed = file.status === 'deleted' || file.path !== WORKSPACE;
-      const after = removed ? {} : file.symlink ? null : readConfig(head, WORKSPACE);
-      if (!before || !after) {
-        installFindings.push({ path: WORKSPACE, message: "workspace install settings can't be checked" });
-      } else if (WORKSPACE_INSTALL_SETTINGS.some(key => !isDeepStrictEqual(before[key], after[key]))) {
-        installFindings.push({ path: WORKSPACE, message: 'changes workspace install settings' });
-      }
+    const paths = [...new Set([file.path, file.previousPath].filter(Boolean))];
+    if (paths.some((path) => PNPMFILE.test(path))) installFindings.push({ path: file.path, message: 'changes a pnpm install hook' });
+    for (const path of paths) {
+      if (path === WORKSPACE || path === LOCKFILE) continue;
+      const kind = PNPM_FILES.find(([pattern]) => pattern.test(path))?.[1];
+      if (kind) installFindings.push({ path, message: `${path === file.path ? verb(file) : 'renames away'} ${kind}` });
     }
+
+    if (paths.includes(WORKSPACE)) installFindings.push(...workspaceFindings(file, readYamlAt, base, head));
+    if (paths.includes(LOCKFILE)) {
+      const lockfile = lockfileFindings(file, readYamlAt, base, head);
+      failures.push(...lockfile.failures);
+      installFindings.push(...lockfile.install);
+    }
+
     if (file.status === 'deleted') {
       const area = sensitiveArea(file.path);
       if (area) warnings.push({ path: file.path, message: `deletes ${area}` });
@@ -196,13 +341,13 @@ export function review({ files, readConfig, base, head, external }) {
     }
     failures.push(...hiddenCharacters(file), ...lockfileSources(file));
     if (/(^|\/)package\.json$/.test(file.path)) {
-      const before = file.status === 'added' ? null : readConfig(base, file.path);
-      const after = readConfig(head, file.path);
+      const before = file.status === 'added' ? null : readJson(base, file.path);
+      const after = readJson(head, file.path);
       if (file.symlink || after === null) {
         // A manifest the guard can't read can't be checked: a symlink, or a file that isn't JSON.
         installFindings.push({ path: file.path, message: `${file.symlink ? 'is a symlink' : 'is not valid JSON'}, so its install scripts can't be checked` });
       } else {
-        installFindings.push(...installScriptChanges(file.path, before, after));
+        installFindings.push(...installScriptChanges(file.path, before, after), ...packageManagerChanges(file.path, before, after));
         warnings.push(...dependencyChanges(file.path, before, after));
       }
     }
@@ -224,36 +369,36 @@ export function summary({ failures, warnings }, external) {
   return lines.join('\n');
 }
 
-// --- command line -------------------------------------------------------------------------------------------------
+// --- git and the command line -------------------------------------------------------------------------------------
+
+/** The `yaml` package, from the directory whose package-lock.json pins it. */
+export function loadYaml() {
+  return createRequire(new URL('./pr-guard/package.json', import.meta.url))('yaml');
+}
+
+/** Reviews the diff between the merge base of `base` and `head` in the git repository at `cwd`. */
+export function guard({ base, head = 'HEAD', association = '', cwd, yaml = loadYaml() }) {
+  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+  const external = !TEAM_ASSOCIATIONS.has(association.toUpperCase());
+  const mergeBase = git('merge-base', base, head).trim();
+  const files = parseDiff(git('-c', 'core.quotePath=false', 'diff', '--unified=0', '--no-color', '--no-ext-diff', '--find-renames',
+    '--src-prefix=a/', '--dst-prefix=b/', mergeBase, head));
+  const read = (ref, path) => { try { return git('show', `${ref}:${path}`); } catch { return null; } };
+  return { external, ...review({ files, read, yaml, base: mergeBase, head, external }) };
+}
 
 function arg(name, fallback) {
   const at = process.argv.indexOf(`--${name}`);
   return at >= 0 ? process.argv[at + 1] : fallback;
 }
 
-function git(...args) {
-  return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
-}
-
 function main() {
   const base = arg('base');
-  const head = arg('head', 'HEAD');
   if (!base) {
     console.error('usage: pr-guard.mjs --base <ref> [--head HEAD] [--author-association MEMBER]');
     process.exit(2);
   }
-  const { parse: parseYaml } = createRequire(import.meta.url)('yaml');
-  const association = (arg('author-association') ?? '').toUpperCase();
-  const external = !TEAM_ASSOCIATIONS.has(association);
-  const mergeBase = git('merge-base', base, head).trim();
-  const files = parseDiff(git('-c', 'core.quotePath=false', 'diff', '--unified=0', '--no-color', '--no-ext-diff', '--find-renames', mergeBase, head));
-  const readConfig = (ref, path) => {
-    try {
-      const source = git('show', `${ref}:${path}`);
-      return path === WORKSPACE ? parseYaml(source, { merge: true }) ?? {} : JSON.parse(source);
-    } catch { return null; }
-  };
-  const result = review({ files, readConfig, base: mergeBase, head, external });
+  const { external, ...result } = guard({ base, head: arg('head', 'HEAD'), association: arg('author-association') ?? '' });
   for (const f of result.failures) console.log(`::error file=${f.path}${f.line ? `,line=${f.line}` : ''}::${f.message}`);
   for (const w of result.warnings) console.log(`::warning file=${w.path}${w.line ? `,line=${w.line}` : ''}::${w.message}`);
   const text = summary(result, external);
