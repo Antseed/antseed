@@ -91,7 +91,10 @@ export function parseDiff(diff) {
   let inHunks = false;   // after a file's first @@, every line is content until the next file's `diff --git`
   for (const raw of diff.split('\n')) {
     if (raw.startsWith('diff --git ')) {
-      const match = raw.match(/ ("?)b\/(.+)\1$/);
+      // `a/P b/P` when the path is the same on both sides, even if P has spaces; otherwise the last ` b/` part.
+      const names = raw.slice('diff --git '.length);
+      const half = names.slice(2, 2 + (names.length - 5) / 2);
+      const match = names === `a/${half} b/${half}` ? ['', '', half] : raw.match(/ ("?)b\/(.+)\1$/);
       file = { path: match ? gitPath(match[1] + 'b/' + match[2] + match[1]) : '', status: 'modified', added: [] };
       files.push(file);
       inHunks = false;
@@ -119,13 +122,16 @@ export function parseDiff(diff) {
     } else if (raw.startsWith('rename to ')) {
       file.path = gitPath(raw.slice(10), false);
     } else if (raw.startsWith('--- ') && raw !== '--- /dev/null' && file.status === 'deleted') {
-      file.path = gitPath(raw.slice(4));
+      file.path = headerPath(raw);
     } else if (raw.startsWith('+++ ')) {
-      if (raw !== '+++ /dev/null') file.path = gitPath(raw.slice(4));
+      if (raw !== '+++ /dev/null') file.path = headerPath(raw);
     }
   }
   return files;
 }
+
+// The path on a `--- ` or `+++ ` line. git ends an unquoted path that contains a space with a tab there.
+const headerPath = (raw) => gitPath(raw.slice(4).replace(/\t$/, ''));
 
 /** A path as git prints it: maybe in C-style quotes (special characters, octal-escaped UTF-8 bytes), maybe with an
  * `a/` or `b/` prefix. Unquoted here so a quoted name can't slip past the path rules. */

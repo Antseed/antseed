@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -45,6 +45,15 @@ test('parseDiff numbers added lines and tracks new files', () => {
   const files = parseDiff(`${diff('a.ts', ['one', 'two'])}\n${diff('b.ts', ['x'], 'new file mode 100644')}`);
   assert.deepEqual(files.map((f) => [f.path, f.status]), [['a.ts', 'modified'], ['b.ts', 'added']]);
   assert.deepEqual(files[0].added, [{ line: 5, text: 'one' }, { line: 6, text: 'two' }]);
+});
+
+test('a path with a space is read without the tab git prints after it', () => {
+  const files = parseDiff([
+    'diff --git a/packages/a b/package.json b/packages/a b/package.json', 'new file mode 100644', '--- /dev/null',
+    '+++ b/packages/a b/package.json\t', '@@ -0,0 +1 @@', '+{}',
+    'diff --git a/a b/x.bin b/a b/x.bin', 'new file mode 100644', 'Binary files /dev/null and b/a b/x.bin differ',
+  ].join('\n'));
+  assert.deepEqual(files.map((f) => f.path), ['packages/a b/package.json', 'a b/x.bin']);
 });
 
 test('content lines that look like file headers stay content', () => {
@@ -426,6 +435,32 @@ test('guard reads a workspace change whose content looks like a file header as t
     const head = commit('packages:\n  - "apps/*"\n++ b/docs/notes.md: 1\nscriptShell: ./tools/sh\n');
     const { failures } = guard({ base, head, association: 'NONE', cwd: dir });
     assert.deepEqual(failures, [{ path: 'pnpm-workspace.yaml', message: 'changes workspace settings other than packages and catalogs: ++ b/docs/notes.md, scriptShell' }]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('guard checks a package.json in a directory with a space', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pr-guard-'));
+  try {
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=Example', '-c', 'user.email=user@example.com',
+      '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    git('init', '-q');
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'root' }));
+    git('add', '-A');
+    git('commit', '-q', '-m', 'base');
+    const base = git('rev-parse', 'HEAD').trim();
+    mkdirSync(join(dir, 'packages', 'dev tools'), { recursive: true });
+    writeFileSync(join(dir, 'packages', 'dev tools', 'package.json'), JSON.stringify({ name: 'dev-tools', scripts: { postinstall: 'node setup.mjs' } }));
+    git('add', '-A');
+    git('commit', '-q', '-m', 'head');
+    const head = git('rev-parse', 'HEAD').trim();
+    const finding = { path: 'packages/dev tools/package.json', message: 'adds the "postinstall" script: node setup.mjs' };
+    assert.deepEqual(guard({ base, head, association: 'NONE', cwd: dir }).failures, [finding]);
+    const team = guard({ base, head, association: 'MEMBER', cwd: dir });
+    assert.deepEqual(team.failures, []);
+    assert.ok(team.warnings.some((w) => w.path === finding.path && w.message === finding.message));
+    assert.ok(team.warnings.some((w) => w.path === finding.path && w.message === 'changes package manifest'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
