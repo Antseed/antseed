@@ -50,6 +50,9 @@ jobs:
         with:
           node-version: 24
 
+      - name: Install the pinned YAML parser
+        run: npm install --prefix scripts --no-save --no-package-lock --ignore-scripts --no-audit --no-fund yaml@2.9.1
+
       - name: Check the PR's diff with the base branch's guard
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
