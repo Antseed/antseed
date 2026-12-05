@@ -6,6 +6,17 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-05 — CLI 0.1.274, Node 0.2.201
+
+### Packages
+
+- `@antseed/cli@0.1.274`
+- `@antseed/node@0.2.201`
+- `@antseed/ants@0.1.87`
+- `@antseed/buyer-core@0.1.62`
+- `@antseed/payments@0.1.128`
+- `@antseed/web-sdk@0.1.56`
+
 ### Fixed
 
 - CLI: USDC amounts typed into `buyer withdraw`, `buyer deposit`, `buyer sweep` and `seller legacy stake` are now parsed exactly, without floating point. An amount that is not a plain decimal number (`5,5`, `5abc`, `1e3`), has more than 6 decimals, or rounds to 0 base units is rejected instead of being read as a different amount. `buyer sweep --amount ""` is now rejected instead of sweeping the whole balance. `buyer withdraw` now reports a bad amount instead of crashing.
