@@ -7287,6 +7287,47 @@ test('a seller far slower than usual is given up on so the next seller can answe
   }
 })
 
+for (const [name, sellerStartAfterPayment] of [
+  ['the node times the attempt the seller answers', () => Date.now()],
+  ['the seller may hold the attempt for a payment', () => null],
+] as const) {
+  test(`a payment wait does not count against the seller's own deadline when ${name}`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+    const clock = makeTestClock()
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    // A seller that answers in a second: its deadline is the 30 s floor.
+    for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 1_000, outputTokens: 0, streamed: false })
+    const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(resolve, ms)
+      signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason) }, { once: true })
+    })
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: { signal: AbortSignal; onSellerStart?: (at: number | null) => void }) => {
+      attempts.push(peer.peerId)
+      options.onSellerStart?.(Date.now())
+      // The 402 and a channel opening that takes 25 s, each within its own bounds...
+      await sleep(25_000, options.signal)
+      options.onSellerStart?.(sellerStartAfterPayment())
+      // ...then the seller answers in 8 s: 33 s in all, past the seller's 30 s.
+      await sleep(8_000, options.signal)
+      return jsonResponse(request.requestId, 200, answer())
+    }
+
+    let done = false
+    const pending = invokeProxy(proxy, modelRequest()).finally(() => { done = true })
+    for (let tick = 0; tick < 60 && !done; tick += 1) {
+      for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve))
+      t.mock.timers.tick(1_000)
+    }
+    const res = await pending
+
+    assert.equal(res.statusCode, 200)
+    assert.deepEqual(attempts, [cheap.peerId], 'the seller was given up on during the payment wait')
+    assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0)
+  })
+}
+
 test('seller health survives a restart', async () => {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-health-'))
   try {

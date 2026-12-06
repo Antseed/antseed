@@ -5997,13 +5997,30 @@ export class BuyerProxy {
     // channel it opened are not the seller's time. Null: the seller may have held it for a
     // payment, so the answer is not timed.
     let sellerStartedAt = startTime as number | null
-    const onSellerStart = (at: number | null): void => { sellerStartedAt = at }
     const attemptAbort = new AbortController()
     const attemptSignal = attemptTimeoutMs ? AbortSignal.any([requestSignal, attemptAbort.signal]) : requestSignal
-    const attemptTimer = attemptTimeoutMs
-      ? setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s, about 4x this seller's usual time`)), attemptTimeoutMs)
-      : null
-    attemptTimer?.unref?.()
+    // The seller's own deadline, from its usual time: it runs from when the attempt the seller
+    // answers went out, since that time leaves out payment waits too.
+    let attemptTimer: ReturnType<typeof setTimeout> | null = null
+    const startAttemptTimer = (): void => {
+      if (attemptTimer) clearTimeout(attemptTimer)
+      attemptTimer = null
+      if (!attemptTimeoutMs) return
+      attemptTimer = setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s, about 4x this seller's usual time`)), attemptTimeoutMs)
+      attemptTimer.unref?.()
+    }
+    startAttemptTimer()
+    const onSellerStart = (at: number | null): void => {
+      sellerStartedAt = at
+      if (at !== null) {
+        startAttemptTimer()
+      } else if (attemptTimer) {
+        // The seller may hold this attempt for a payment, which its usual time does not include:
+        // only the node's own timeouts apply.
+        clearTimeout(attemptTimer)
+        attemptTimer = null
+      }
+    }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
     try {
