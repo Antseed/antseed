@@ -3149,8 +3149,13 @@ export class BuyerProxy {
     const reason = failureReasonForStatus(statusCode)
 
     if (reason && statusCode >= 500) {
-      const now = this._now()
-      if (isCoolingDown(this._peerHealth.get(peerId), now)) {
+      // A 5xx proves the peer is reachable again only when its cooldown came
+      // from transport failures alone (it seemed gone): that cooldown is
+      // stale, and this 5xx starts a fresh streak. A peer that already
+      // answered with errors in this streak has proved nothing new, so the
+      // 5xx extends its streak.
+      const entry = this._peerHealth.get(peerId)
+      if (isCoolingDown(entry, this._now()) && entry?.streakAnswered !== true) {
         this._rememberSuccessfulPeer(peerId)
       }
       this._recordPeerFailure(peerId, reason, 'peer')
@@ -3192,6 +3197,7 @@ export class BuyerProxy {
         windowStartedAt: 0,
         episodeStartedAt: 0,
         cooldownUntil: 0,
+        streakAnswered: false,
       })
       changed = true
     }

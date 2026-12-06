@@ -128,6 +128,22 @@ test('a success clears the streak and releases the cooldown', () => {
   assert.equal(isCoolingDown(recovered, recovered.lastSuccessAt), false)
 })
 
+test('a streak remembers whether the peer answered with an error, until it ends', () => {
+  const transport = escalatingFailures(3)
+  assert.equal(transport.streakAnswered, false, 'transport failures alone')
+  const answered = recordPeerFailureEntry(transport, 'seller-5xx', NOW + 10_000, true)
+  assert.equal(answered.streakAnswered, true)
+  const thenTransport = recordPeerFailureEntry(answered, 'request-failed', NOW + 20_000, true)
+  assert.equal(thenTransport.streakAnswered, true, 'a later transport failure does not erase the answer')
+  const notCounted = recordPeerFailureEntry(transport, 'seller-5xx', NOW + 10_000, false)
+  assert.equal(notCounted.streakAnswered, false, 'a failure that does not count leaves it as it was')
+  const coalesced = recordPeerFailureEntry(transport, 'seller-timeout', NOW + 4_000 + PEER_HEALTH_COALESCE_MS - 1, true)
+  assert.equal(coalesced.streakAnswered, true, 'a coalesced answer still counts as an answer')
+  assert.equal(clearPeerHealthEntry(answered, NOW + 30_000).streakAnswered, false)
+  const lapsed = recordPeerFailureEntry(answered, 'request-failed', NOW + 10_000 + PEER_HEALTH_WINDOW_MS + 1, true)
+  assert.equal(lapsed.streakAnswered, false, 'a fresh streak starts without it')
+})
+
 test('isCoolingDown rejects an impossibly distant cooldown', () => {
   const entry: PeerHealthEntry = {
     ...escalatingFailures(3),
@@ -171,6 +187,26 @@ test('parsePersistedPeerHealth restores a live cooldown unchanged', () => {
   assert.equal(entry.cooldownUntil, cooldownUntil)
   assert.equal(entry.failureStreak, 3)
   assert.equal(entry.lastReason, 'seller-5xx')
+})
+
+test('parsePersistedPeerHealth keeps whether the streak was answered, judging older state by its last failure', () => {
+  const stored = (lastReason: string, streakAnswered?: boolean) => parsePersistedPeerHealth({
+    peerHealth: {
+      [A]: {
+        failureStreak: 3, windowStartedAt: NOW - 5_000, lastFailureAt: NOW - 1_000,
+        lastReason, cooldownUntil: NOW + 20_000, lastSuccessAt: 0,
+        ...(streakAnswered === undefined ? {} : { streakAnswered }),
+      },
+    },
+  }, NOW).get(A)?.streakAnswered
+  assert.equal(stored('request-failed', true), true)
+  assert.equal(stored('seller-5xx', false), false)
+  assert.equal(stored('seller-5xx'), true)
+  assert.equal(stored('request-failed'), false)
+  const noStreak = parsePersistedPeerHealth({
+    peerHealth: { [A]: { failureStreak: 0, lastFailureAt: NOW - 1_000, lastReason: 'seller-busy', cooldownUntil: 0, lastSuccessAt: NOW - 500 } },
+  }, NOW).get(A)
+  assert.equal(noStreak?.streakAnswered, false, 'a 429 starts no streak')
 })
 
 test('parsePersistedPeerHealth drops an expired or impossible cooldown', () => {

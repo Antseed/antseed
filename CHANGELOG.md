@@ -14,6 +14,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
 
+### Fixed
+
+- CLI: a seller cooling down after server errors (5xx) no longer has its cooldown cleared by its next server error. Any pinned or failover request that reached such a seller used to clear it, so automatic routing went back to a seller whose upstream was still broken. A 5xx still clears a cooldown that came only from the seller not answering at all (timeouts, dropped connections), since it shows the seller is reachable again.
+
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
 
 ### Packages

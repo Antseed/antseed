@@ -62,6 +62,11 @@ export type PeerHealthEntry = {
   cooldownUntil: number
   /** 0 when the peer has never answered us. */
   lastSuccessAt: number
+  /**
+   * Whether the current streak holds a failure the peer answered with (a 5xx
+   * or a 408), not only transport failures. Absent reads as false.
+   */
+  streakAnswered?: boolean
 }
 
 export function computeCooldownMs(failureStreak: number): number {
@@ -79,6 +84,7 @@ function emptyEntry(): PeerHealthEntry {
     lastReason: 'request-failed',
     cooldownUntil: 0,
     lastSuccessAt: 0,
+    streakAnswered: false,
   }
 }
 
@@ -104,7 +110,7 @@ export function recordPeerFailureEntry(
   // this they would skip a doubling step each time concurrency rises.
   const episodeStartedAt = prev.episodeStartedAt
   if (episodeStartedAt > 0 && now - episodeStartedAt < PEER_HEALTH_COALESCE_MS && now >= prev.lastFailureAt) {
-    return { ...prev, lastFailureAt: now, lastReason: reason }
+    return { ...prev, lastFailureAt: now, lastReason: reason, streakAnswered: prev.streakAnswered === true || reason !== 'request-failed' }
   }
 
   const windowLapsed = prev.lastFailureAt <= 0
@@ -123,6 +129,7 @@ export function recordPeerFailureEntry(
     lastReason: reason,
     cooldownUntil: cooldownMs > 0 ? now + cooldownMs : 0,
     lastSuccessAt: prev.lastSuccessAt,
+    streakAnswered: (!windowLapsed && prev.streakAnswered === true) || reason !== 'request-failed',
   }
 }
 
@@ -141,6 +148,7 @@ export function clearPeerHealthEntry(
     episodeStartedAt: 0,
     cooldownUntil: 0,
     lastSuccessAt: now,
+    streakAnswered: false,
   }
 }
 
@@ -228,6 +236,10 @@ export function parsePersistedPeerHealth(
       lastReason,
       cooldownUntil,
       lastSuccessAt,
+      // State written before this field existed: judge a live streak by its last failure.
+      streakAnswered: typeof entry.streakAnswered === 'boolean'
+        ? entry.streakAnswered
+        : failureStreak > 0 && (lastReason === 'seller-5xx' || lastReason === 'seller-timeout'),
     }
     if (!isEntryMeaningful(candidate, now)) continue
     result.set(peerId, candidate)
