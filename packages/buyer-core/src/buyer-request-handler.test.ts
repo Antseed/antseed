@@ -93,7 +93,7 @@ function makeHandler(
     registerPaymentMux: vi.fn(),
     ...(freeTierDelegationsHeader ? { freeTierDelegationsHeader } : {}),
   });
-  return { handler, handle402, sendProxyRequest, negotiator };
+  return { handler, handle402, sendProxyRequest, negotiator, connection };
 }
 
 describe('BuyerRequestHandler TEE connection binding', () => {
@@ -613,5 +613,37 @@ describe('BuyerRequestHandler seller timing', () => {
 
     expect((await send(handler, free, chatRequest(), starts)).statusCode).toBe(200);
     expect(starts).toEqual([12_000]);
+  });
+
+  it('sends nothing when the timing callback aborts the request', async () => {
+    const { handler, sendProxyRequest, connection } = makeHandler([], undefined, null, { answer: after(1_000, ok) });
+    const controller = new AbortController();
+
+    const err = await handler.sendRequest(chatPeer(), chatRequest(), undefined, {
+      signal: controller.signal,
+      onSellerStart: () => controller.abort(),
+    }).catch((e: unknown) => e);
+
+    expect(String(err)).toMatch(/aborted/);
+    expect(sendProxyRequest).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
+  });
+
+  it('rejects with the error of a timing callback that throws, sends nothing and leaves no timer or listener', async () => {
+    const { handler, sendProxyRequest, connection } = makeHandler([], undefined, null, { answer: after(1_000, ok) });
+    const controller = new AbortController();
+    const removeListener = vi.spyOn(controller.signal, 'removeEventListener');
+
+    const err = await handler.sendRequest(chatPeer(), chatRequest(), undefined, {
+      signal: controller.signal,
+      onSellerStart: () => { throw new Error('timing callback failed'); },
+    }).catch((e: unknown) => e);
+
+    expect((err as Error).message).toBe('timing callback failed');
+    expect(sendProxyRequest).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function));
+    expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
   });
 });

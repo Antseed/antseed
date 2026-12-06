@@ -413,9 +413,15 @@ export class BuyerRequestHandler {
       if (options?.onSellerStart) {
         // A paid request can wait at the seller for a reserve to land on-chain. When it may, the
         // wait cannot be told apart from the seller's own time.
-        const paymentPending = Boolean(negotiator) && !isFreeService
-          && (negotiator!.bpm.isOpeningReservePending(peer.peerId) || negotiator!.bpm.isTopUpInFlight(peer.peerId));
-        options.onSellerStart(paymentPending ? null : Date.now());
+        try {
+          const paymentPending = Boolean(negotiator) && !isFreeService
+            && (negotiator!.bpm.isOpeningReservePending(peer.peerId) || negotiator!.bpm.isTopUpInFlight(peer.peerId));
+          options.onSellerStart(paymentPending ? null : Date.now());
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)));
+        }
+        // The callback may have aborted the request, or failed: then nothing is sent.
+        if (settled) return;
       }
 
       requestSent = true;
