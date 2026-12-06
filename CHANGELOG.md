@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Growth guard policy (contracts): `AntseedGrowthGuardPolicy` is an optional rewards policy that keeps a seller pool's share of usage rewards from jumping within one epoch. It has three guards, each off until the owner turns it on and each with its own parameters. The same-second guard gives no points to a settlement when the buyer's deposit account was already touched in that block timestamp. The usage ramp limits a pool's rewarded points per epoch to a floor or a multiple of its best rewarded epoch in a lookback window; usage above the limit still settles in USDC and earns no points. The weight ramp limits a pool's counted weight to a floor or a multiple of its average pool power over a lookback window, so new stake counts in gradually. It is registered as the last points modifier and set as the pool weight policy; it is not deployed or enabled by this change.
+
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
 
 ### Packages
