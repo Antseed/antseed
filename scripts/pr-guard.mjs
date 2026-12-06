@@ -61,12 +61,14 @@ const HIDDEN_CHARS = /[\u202A-\u202E\u2066-\u2069\u200B-\u200D\u2060\uFEFF]/u;
 const ALLOWED_REGISTRY = 'https://registry.npmjs.org/';
 const BINARY_EXTENSIONS = /\.(png|jpe?g|gif|webp|ico|icns|pdf|woff2?|ttf|otf|mp4|mov|webm|wasm|zip|gz|tgz|node|dylib|so|dll|exe|bin)$/i;
 
+const PACKAGE_JSON = /(^|\/)package\.json$/;
+
 const SENSITIVE = [
   [/^\.github\//, 'CI and repository settings'],
   [/(^|\/)(AGENTS|CLAUDE)\.md$/, 'agent instructions'],
   [/^\.(agents|claude|codex)\//, 'agent skills and settings'],
   [/(^|\/)CODEOWNERS$/, 'code owners'],
-  [/(^|\/)package\.json$/, 'package manifest'],
+  [PACKAGE_JSON, 'package manifest'],
   [/^pnpm-lock\.yaml$|^pnpm-workspace\.yaml$|(^|\/)\.npmrc$|^patches\//, 'dependency resolution'],
   [/^scripts\/|(^|\/)Dockerfile[^/]*$|^flake\.(nix|lock)$|(^|\/)(vite|vitest|tsup|esbuild|electron-builder)\.config\.[cm]?[jt]s$/, 'build and release tooling'],
   [/^packages\/contracts\//, 'smart contracts'],
@@ -94,11 +96,7 @@ export function parseDiff(diff) {
   let inHunks = false;   // after a file's first @@, every line is content until the next file's `diff --git`
   for (const raw of diff.split('\n')) {
     if (raw.startsWith('diff --git ')) {
-      // `a/P b/P` when the path is the same on both sides, even if P has spaces; otherwise the last ` b/` part.
-      const names = raw.slice('diff --git '.length);
-      const half = names.slice(2, 2 + (names.length - 5) / 2);
-      const match = names === `a/${half} b/${half}` ? ['', '', half] : raw.match(/ ("?)b\/(.+)\1$/);
-      file = { path: match ? gitPath(match[1] + 'b/' + match[2] + match[1]) : '', status: 'modified', added: [] };
+      file = { path: diffHeaderPath(raw), status: 'modified', added: [] };
       files.push(file);
       inHunks = false;
     } else if (!file) {
@@ -135,6 +133,18 @@ export function parseDiff(diff) {
 
 // The path on a `--- ` or `+++ ` line. git ends an unquoted path that contains a space with a tab there.
 const headerPath = (raw) => gitPath(raw.slice(4).replace(/\t$/, ''));
+
+// The new path on a `diff --git` line: `a/P b/P` when the path is the same on both sides, even if P has spaces;
+// otherwise the last ` b/` part.
+function diffHeaderPath(raw) {
+  const names = raw.slice('diff --git '.length);
+  const half = names.slice(2, 2 + (names.length - 5) / 2);
+  if (names === `a/${half} b/${half}`) return gitPath(`b/${half}`);
+  const match = raw.match(/ ("?)b\/(.+)\1$/);
+  if (!match) return '';
+  const [, quote, path] = match;
+  return gitPath(`${quote}b/${path}${quote}`);
+}
 
 /** A path as git prints it: maybe in C-style quotes (special characters, octal-escaped UTF-8 bytes), maybe with an
  * `a/` or `b/` prefix. Unquoted here so a quoted name can't slip past the path rules. */
@@ -262,9 +272,14 @@ export function installScriptChanges(path, before, after) {
 /** package.json fields that pick the pnpm version or a runtime, added, changed or removed. */
 export function packageManagerChanges(path, before, after) {
   const field = (pkg, keys) => keys.reduce((value, key) => (value && typeof value === 'object' ? value[key] : undefined), pkg);
-  return PACKAGE_MANAGER_FIELDS
-    .filter((keys) => !isDeepStrictEqual(field(before, keys), field(after, keys)))
-    .map((keys) => ({ path, message: `changes "${keys.join('.')}" from ${JSON.stringify(field(before, keys)) ?? 'unset'} to ${JSON.stringify(field(after, keys)) ?? 'unset'}` }));
+  const display = (value) => JSON.stringify(value) ?? 'unset';
+  const out = [];
+  for (const keys of PACKAGE_MANAGER_FIELDS) {
+    const old = field(before, keys);
+    const now = field(after, keys);
+    if (!isDeepStrictEqual(old, now)) out.push({ path, message: `changes "${keys.join('.')}" from ${display(old)} to ${display(now)}` });
+  }
+  return out;
 }
 
 /** Dependency names a package.json change adds, or whose version spec changes. */
@@ -308,10 +323,12 @@ function workspaceFindings({ before, after }) {
     if (doc === undefined || doc === null) return new Map();
     return doc instanceof Map ? doc : null;
   };
-  if (!settings(before) || !settings(after)) return [{ path: WORKSPACE, message: "can't be read, so its install settings can't be checked" }];
+  const beforeSettings = settings(before);
+  const afterSettings = settings(after);
+  if (!beforeSettings || !afterSettings) return [{ path: WORKSPACE, message: "can't be read, so its install settings can't be checked" }];
   const problems = [...after.problems, ...(after.documents.length > 1 ? ['more than one YAML document'] : [])];
   if (problems.length) return [{ path: WORKSPACE, message: `uses ${problems.join(', ')}, which pnpm could read differently from this check` }];
-  const changed = workspaceSettingChanges(settings(before), settings(after));
+  const changed = workspaceSettingChanges(beforeSettings, afterSettings);
   return changed.length ? [{ path: WORKSPACE, message: `changes workspace settings other than packages and catalogs: ${changed.join(', ')}` }] : [];
 }
 
@@ -367,7 +384,7 @@ export function review({ files, read, yaml, base, head, external }) {
 
     // A package.json deleted or renamed away no longer pins anything at its path.
     const gone = file.status === 'deleted' ? file.path : file.previousPath !== file.path ? file.previousPath : undefined;
-    if (gone && /(^|\/)package\.json$/.test(gone)) {
+    if (gone && PACKAGE_JSON.test(gone)) {
       installFindings.push(...packageManagerChanges(gone, readJson(base, gone), null));
     }
     if (file.previousPath && file.previousPath !== file.path) {
@@ -380,7 +397,7 @@ export function review({ files, read, yaml, base, head, external }) {
       continue;
     }
     failures.push(...hiddenCharacters(file), ...lockfileSources(file));
-    if (/(^|\/)package\.json$/.test(file.path)) {
+    if (PACKAGE_JSON.test(file.path)) {
       const before = file.status === 'added' ? null : readJson(base, file.path);
       const after = readJson(head, file.path);
       if (file.symlink || after === null) {

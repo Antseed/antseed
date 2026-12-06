@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   annotation, dependencyChanges, gitPath, guard, hiddenCharacters, installScriptChanges, loadYaml, lockfileEntries, lockfileSources,
   packageManagerChanges, parseDiff, readYaml, review, sensitiveArea, suspiciousLines,
@@ -423,88 +423,70 @@ test('a manifest the guard cannot read fails for outside authors', () => {
   assert.ok(team.warnings.some((w) => w.message === "is not valid JSON, so its install scripts can't be checked"));
 });
 
-test('guard reads both ends of a git diff as blobs', () => {
+/** A temporary git repository, removed after the test: `commit(files, message)` writes the files and returns the
+ * new commit's id. */
+function gitFixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'pr-guard-'));
-  try {
-    const git = (...args) => execFileSync('git', ['-c', 'user.name=Example', '-c', 'user.email=user@example.com',
-      '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    const commit = (files) => {
-      for (const [path, text] of Object.entries(files)) writeFileSync(join(dir, path), text);
-      git('add', '-A');
-      git('commit', '-q', '-m', 'change');
-      return git('rev-parse', 'HEAD').trim();
-    };
-    git('init', '-q');
-    const base = commit({
-      'package.json': JSON.stringify({ name: 'root', packageManager: 'pnpm@12.26.0' }),
-      'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\nnodeLinker: hoisted\n',
-      'pnpm-lock.yaml': lockfile('12.26.0'),
-    });
-    const head = commit({
-      'package.json': JSON.stringify({ name: 'root', packageManager: 'pnpm@11.27.0' }),
-      'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\nnodeLinker: isolated\ncatalog:\n  typescript: ^7.0.2\n',
-      'pnpm-lock.yaml': lockfile('12.26.0', '  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://mirror.example/a.tgz}\n'),
-    });
-    const entry = "fetches a@1.0.0 from https://mirror.example/a.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz";
-    const install = ['changes workspace settings other than packages and catalogs: nodeLinker', 'changes "packageManager" from "pnpm@12.26.0" to "pnpm@11.27.0"'];
-
-    const outside = guard({ base, head, association: 'NONE', cwd: dir });
-    assert.equal(outside.external, true);
-    for (const message of [entry, 'resolves a package from https://mirror.example/a.tgz', ...install]) {
-      assert.ok(messages(outside.failures).includes(message), message);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=Example', '-c', 'user.email=user@example.com',
+    '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  git('init', '-q');
+  const commit = (files, message = 'change') => {
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, path)), { recursive: true });
+      writeFileSync(join(dir, path), text);
     }
-    const team = guard({ base, head, association: 'member', cwd: dir });
-    assert.equal(team.external, false);
-    assert.deepEqual(messages(team.failures).sort(), [entry, 'resolves a package from https://mirror.example/a.tgz'].sort());
-    for (const message of install) assert.ok(messages(team.warnings).includes(message), message);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+    git('add', '-A');
+    git('commit', '-q', '-m', message);
+    return git('rev-parse', 'HEAD').trim();
+  };
+  return { dir, commit };
+}
+
+test('guard reads both ends of a git diff as blobs', (t) => {
+  const { dir, commit } = gitFixture(t);
+  const base = commit({
+    'package.json': JSON.stringify({ name: 'root', packageManager: 'pnpm@12.26.0' }),
+    'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\nnodeLinker: hoisted\n',
+    'pnpm-lock.yaml': lockfile('12.26.0'),
+  });
+  const head = commit({
+    'package.json': JSON.stringify({ name: 'root', packageManager: 'pnpm@11.27.0' }),
+    'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\nnodeLinker: isolated\ncatalog:\n  typescript: ^7.0.2\n',
+    'pnpm-lock.yaml': lockfile('12.26.0', '  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: https://mirror.example/a.tgz}\n'),
+  });
+  const entry = "fetches a@1.0.0 from https://mirror.example/a.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz";
+  const install = ['changes workspace settings other than packages and catalogs: nodeLinker', 'changes "packageManager" from "pnpm@12.26.0" to "pnpm@11.27.0"'];
+
+  const outside = guard({ base, head, association: 'NONE', cwd: dir });
+  assert.equal(outside.external, true);
+  for (const message of [entry, 'resolves a package from https://mirror.example/a.tgz', ...install]) {
+    assert.ok(messages(outside.failures).includes(message), message);
   }
+  const team = guard({ base, head, association: 'member', cwd: dir });
+  assert.equal(team.external, false);
+  assert.deepEqual(messages(team.failures).sort(), [entry, 'resolves a package from https://mirror.example/a.tgz'].sort());
+  for (const message of install) assert.ok(messages(team.warnings).includes(message), message);
 });
 
-test('guard reads a workspace change whose content looks like a file header as the workspace file', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pr-guard-'));
-  try {
-    const git = (...args) => execFileSync('git', ['-c', 'user.name=Example', '-c', 'user.email=user@example.com',
-      '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    const commit = (text) => {
-      writeFileSync(join(dir, 'pnpm-workspace.yaml'), text);
-      git('add', '-A');
-      git('commit', '-q', '-m', 'change');
-      return git('rev-parse', 'HEAD').trim();
-    };
-    git('init', '-q');
-    const base = commit('packages:\n  - "apps/*"\n');
-    const head = commit('packages:\n  - "apps/*"\n++ b/docs/notes.md: 1\nscriptShell: ./tools/sh\n');
-    const { failures } = guard({ base, head, association: 'NONE', cwd: dir });
-    assert.deepEqual(failures, [{ path: 'pnpm-workspace.yaml', message: 'changes workspace settings other than packages and catalogs: ++ b/docs/notes.md, scriptShell' }]);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test('guard reads a workspace change whose content looks like a file header as the workspace file', (t) => {
+  const { dir, commit } = gitFixture(t);
+  const base = commit({ 'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\n' });
+  const head = commit({ 'pnpm-workspace.yaml': 'packages:\n  - "apps/*"\n++ b/docs/notes.md: 1\nscriptShell: ./tools/sh\n' });
+  const { failures } = guard({ base, head, association: 'NONE', cwd: dir });
+  assert.deepEqual(failures, [{ path: 'pnpm-workspace.yaml', message: 'changes workspace settings other than packages and catalogs: ++ b/docs/notes.md, scriptShell' }]);
 });
 
-test('guard checks a package.json in a directory with a space', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pr-guard-'));
-  try {
-    const git = (...args) => execFileSync('git', ['-c', 'user.name=Example', '-c', 'user.email=user@example.com',
-      '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    git('init', '-q');
-    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'root' }));
-    git('add', '-A');
-    git('commit', '-q', '-m', 'base');
-    const base = git('rev-parse', 'HEAD').trim();
-    mkdirSync(join(dir, 'packages', 'dev tools'), { recursive: true });
-    writeFileSync(join(dir, 'packages', 'dev tools', 'package.json'), JSON.stringify({ name: 'dev-tools', scripts: { postinstall: 'node setup.mjs' } }));
-    git('add', '-A');
-    git('commit', '-q', '-m', 'head');
-    const head = git('rev-parse', 'HEAD').trim();
-    const finding = { path: 'packages/dev tools/package.json', message: 'adds the "postinstall" script: node setup.mjs' };
-    assert.deepEqual(guard({ base, head, association: 'NONE', cwd: dir }).failures, [finding]);
-    const team = guard({ base, head, association: 'MEMBER', cwd: dir });
-    assert.deepEqual(team.failures, []);
-    assert.ok(team.warnings.some((w) => w.path === finding.path && w.message === finding.message));
-    assert.ok(team.warnings.some((w) => w.path === finding.path && w.message === 'changes package manifest'));
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test('guard checks a package.json in a directory with a space', (t) => {
+  const { dir, commit } = gitFixture(t);
+  const base = commit({ 'package.json': JSON.stringify({ name: 'root' }) }, 'base');
+  const head = commit({
+    'packages/dev tools/package.json': JSON.stringify({ name: 'dev-tools', scripts: { postinstall: 'node setup.mjs' } }),
+  }, 'head');
+  const finding = { path: 'packages/dev tools/package.json', message: 'adds the "postinstall" script: node setup.mjs' };
+  assert.deepEqual(guard({ base, head, association: 'NONE', cwd: dir }).failures, [finding]);
+  const team = guard({ base, head, association: 'MEMBER', cwd: dir });
+  assert.deepEqual(team.failures, []);
+  assert.ok(team.warnings.some((w) => w.path === finding.path && w.message === finding.message));
+  assert.ok(team.warnings.some((w) => w.path === finding.path && w.message === 'changes package manifest'));
 });
