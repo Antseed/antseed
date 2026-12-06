@@ -85,8 +85,14 @@ test('lockfile entries must come from the npm registry', () => {
     '    resolution: {tarball: https://evil.example/pkg-1.0.0.tgz}',
     '    resolution: {commit: abc, repo: https://github.com/x/y, type: git}',
     '    resolution: {tarball: https://registry.npmjs.org/a/-/a-1.0.0.tgz}',
+    "    resolution: {tarball: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz'}",
+    '    "resolution": {"tarball": "https://registry.npmjs.org/a/-/a-1.0.0.tgz"}',
+    '    resolution: {tarball: "https://evil.example/pkg-1.0.0.tgz"}',
+    '    "resolution": {"tarball": "https://evil.example/pkg-1.0.0.tgz"}',
   ]));
-  assert.deepEqual(lockfileSources(file).map((f) => f.line), [6, 7]);
+  assert.deepEqual(lockfileSources(file).map((f) => f.line), [6, 7, 11, 12]);
+  assert.deepEqual(lockfileSources(file).map((f) => f.message).filter((m) => m.includes('evil')),
+    Array(3).fill('resolves a package from https://evil.example/pkg-1.0.0.tgz'));
 });
 
 test('install script additions and changes are reported', () => {
