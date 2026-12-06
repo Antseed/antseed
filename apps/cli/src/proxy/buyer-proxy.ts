@@ -1471,15 +1471,15 @@ const MAX_WARM_TURNS = 10_000
 const MAX_WARM_TURN_KEY_LENGTH = 1_024
 
 /**
- * A chat's key in the last-answer memory, under the buyer identity that pays
- * for it.
- */
-/**
  * A turn's right to make its seller the chat's last answer, taken while the reply is open:
  * lost when the user changes or deletes the chat's route meanwhile.
  */
 type WarmTurnClaim = { live: boolean }
 
+/**
+ * A chat's key in the last-answer memory, under the buyer identity that pays
+ * for it.
+ */
 function warmTurnKey(buyerIdentity: string | undefined, conversationId: string): string {
   return `${buyerIdentity ?? ''}\0${conversationId}`
 }
