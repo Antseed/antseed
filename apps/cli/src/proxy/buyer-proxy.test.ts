@@ -4528,6 +4528,29 @@ test('a buyer-side outage rolls back the cooldowns it caused', async () => {
   }
 })
 
+test('sellers failing in turn while another seller answers between them keep their cooldowns', async () => {
+  const clock = makeTestClock()
+  const peers = ['a', 'b', 'c', 'd'].map((seed) => makePeer(seed, ['openai']))
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now)
+  ;(proxy as any)._cachedPeers = peers
+  ;(proxy as any)._node.sendRequest = async () => {
+    throw new Error('Connection to peer failed')
+  }
+
+  // Unlike an outage, the fourth seller keeps answering between the failures.
+  for (const peer of peers.slice(0, 3)) {
+    ;(proxy as any)._rememberSuccessfulPeer(peers[3]!.peerId)
+    await failRepeatedly(proxy, peer!, clock)
+  }
+
+  // A rollback would zero both; A's 30 s cooldown may simply have run out by now.
+  for (const peer of peers.slice(0, 3)) {
+    const health = healthOf(proxy, peer!)
+    assert.deepEqual({ streak: health?.failureStreak, cooled: health?.cooldownUntil > 0 }, { streak: 3, cooled: true },
+      `${peer!.peerId.slice(0, 4)} keeps its streak and cooldown`)
+  }
+})
+
 test('GET /_antseed/peer-health reports cooldowns and buyer health', async () => {
   const clock = makeTestClock()
   const peer = makePeer('a', ['openai'])

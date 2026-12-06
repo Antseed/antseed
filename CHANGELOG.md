@@ -14,6 +14,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
 
+### Fixed
+
+- CLI: when three sellers failed within a minute while another seller kept answering, the buyer took the failures for an outage of its own: it cleared those sellers' cooldowns and kept them from cooling down again, so requests were still sent to them. A seller that started failing before another seller's latest answer now has its failures counted against it; only sellers failing since that answer can still be taken for a buyer-side outage.
+
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
 
 ### Packages

@@ -126,13 +126,16 @@ export class PeerAttributionTracker {
 
     // Gate 1b: several distinct peers failing at once means the common factor
     // is us. Trip suppression and undo what this outage already recorded.
-    const distinctPeers = new Set(this._recentFailures.map((f) => f.peerId))
-    if (distinctPeers.size >= CORRELATED_DISTINCT_PEERS) {
+    // Only peers that started failing after the last answer from another peer
+    // count: one that had already failed before a peer answered failed while
+    // the buyer could demonstrably reach sellers, so that failure is its own.
+    const suspects = this._peersFailingSinceLastAnswer(now)
+    if (suspects.length >= CORRELATED_DISTINCT_PEERS) {
       this._suppressedUntil = now + CORRELATION_SUPPRESSION_MS
       this._lastSuppressedBy = 'correlated-failure'
       return {
         verdict: { escalate: false, suppressedBy: 'correlated-failure' },
-        rollbackPeerIds: [...distinctPeers],
+        rollbackPeerIds: suspects,
       }
     }
     if (now < this._suppressedUntil) {
@@ -209,6 +212,32 @@ export class PeerAttributionTracker {
       if (now - at <= CORROBORATION_WINDOW_MS && at <= now) return true
     }
     return false
+  }
+
+  /**
+   * The peers whose failures in the correlation window all came after the
+   * latest answer from another peer: the ones a buyer-side outage could
+   * explain. A peer's own answer counts only when it came after its own last
+   * failure (a cooling peer's 5xx records both at once). An answer in the same
+   * millisecond as a failure leaves that failure a suspect.
+   */
+  private _peersFailingSinceLastAnswer(now: number): string[] {
+    const firstFailureAt = new Map<string, number>()
+    const lastFailureAt = new Map<string, number>()
+    for (const f of this._recentFailures) {
+      firstFailureAt.set(f.peerId, Math.min(firstFailureAt.get(f.peerId) ?? f.at, f.at))
+      lastFailureAt.set(f.peerId, Math.max(lastFailureAt.get(f.peerId) ?? f.at, f.at))
+    }
+    let lastAnswerAt = 0
+    for (const [peerId, at] of this._lastSuccessByPeer) {
+      if (at > now) continue
+      const ownLastFailure = lastFailureAt.get(peerId)
+      if (ownLastFailure !== undefined && at <= ownLastFailure) continue
+      if (at > lastAnswerAt) lastAnswerAt = at
+    }
+    return [...firstFailureAt]
+      .filter(([, at]) => at >= lastAnswerAt)
+      .map(([peerId]) => peerId)
   }
 
   private _pruneFailures(now: number): void {
