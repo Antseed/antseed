@@ -175,9 +175,9 @@ export function lockfileSources(file) {
   if (file.path !== LOCKFILE) return [];
   const out = [];
   for (const { text, line } of file.added) {
-    // The URL without the quotes YAML may put around it.
-    const tarball = text.match(/tarball['"]?\s*:\s*['"]?([^\s,}'"]+)/);
-    if (tarball && !tarball[1].startsWith(ALLOWED_REGISTRY)) out.push({ path: file.path, line, message: `resolves a package from ${tarball[1]}` });
+    // A `tarball` key, quoted or not, and its URL without the quotes YAML may put around it.
+    const tarball = text.match(/(?:^|[\s{,])(['"]?)tarball\1\s*:\s*['"]?([^\s,}'"]*)/);
+    if (tarball && !tarball[2].startsWith(ALLOWED_REGISTRY)) out.push({ path: file.path, line, message: `resolves a package from ${tarball[2] || 'an empty URL'}` });
     if (/type:\s*git\b|\bcodeload\.github\.com|git\+(ssh|https?):/.test(text)) out.push({ path: file.path, line, message: 'resolves a package from a git repository' });
   }
   return out;

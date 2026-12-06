@@ -89,8 +89,11 @@ test('lockfile entries must come from the npm registry', () => {
     '    "resolution": {"tarball": "https://registry.npmjs.org/a/-/a-1.0.0.tgz"}',
     '    resolution: {tarball: "https://evil.example/pkg-1.0.0.tgz"}',
     '    "resolution": {"tarball": "https://evil.example/pkg-1.0.0.tgz"}',
+    "      '@scope/tarball': 1.0.0",
+    "    resolution: {tarball: ''}",
   ]));
-  assert.deepEqual(lockfileSources(file).map((f) => f.line), [6, 7, 11, 12]);
+  assert.deepEqual(lockfileSources(file).map((f) => f.line), [6, 7, 11, 12, 14]);
+  assert.equal(lockfileSources(file).at(-1).message, 'resolves a package from an empty URL');
   assert.deepEqual(lockfileSources(file).map((f) => f.message).filter((m) => m.includes('evil')),
     Array(3).fill('resolves a package from https://evil.example/pkg-1.0.0.tgz'));
 });
