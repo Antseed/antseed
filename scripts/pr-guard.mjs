@@ -445,11 +445,18 @@ export function annotation(level, { path, line, message }) {
   return `::${level} file=${property(path)}${line ? `,line=${line}` : ''}::${data(message)}`;
 }
 
+/** Text from the PR as literal Markdown on one line: every ASCII punctuation character escaped, and line breaks and
+ * control characters shown as \u escapes. */
+export function markdownText(text) {
+  return String(text).replace(/[!-/:-@[-`{-~]/g, '\\$&')
+    .replace(/[\x00-\x1f\x7f\x85\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+}
+
 export function summary({ failures, warnings }, external) {
   const lines = ['## pr-guard', '', external
     ? 'The author is outside the team: a maintainer reads every warning below before this PR merges.'
     : 'The author is on the team.'];
-  const list = (items) => items.map((i) => `- \`${i.path}${i.line ? `:${i.line}` : ''}\` ${i.message}`);
+  const list = (items) => items.map((i) => `- ${markdownText(i.path)}${i.line ? `:${i.line}` : ''} ${markdownText(i.message)}`);
   lines.push('', failures.length ? `### Failed (${failures.length})` : '### No failures', ...list(failures));
   lines.push('', warnings.length ? `### Look here (${warnings.length})` : '### Nothing to look at', ...list(warnings.slice(0, 200)));
   if (warnings.length > 200) lines.push(`- ...and ${warnings.length - 200} more`);

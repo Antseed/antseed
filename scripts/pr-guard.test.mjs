@@ -5,8 +5,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
-  annotation, dependencyChanges, gitPath, guard, hiddenCharacters, installScriptChanges, loadYaml, lockfileEntries,
-  npmLockfileEntries, packageManagerChanges, parseDiff, readYaml, review, sensitiveArea, suspiciousLines,
+  annotation, dependencyChanges, gitPath, guard, hiddenCharacters, installScriptChanges, loadYaml, lockfileEntries, markdownText,
+  npmLockfileEntries, packageManagerChanges, parseDiff, readYaml, review, sensitiveArea, summary, suspiciousLines,
 } from './pr-guard.mjs';
 
 const YAML = loadYaml();
@@ -443,6 +443,15 @@ test('the guard\'s own npm lockfile must fetch registry packages by their own na
     ["fetches yaml@2.9.1 from https://mirror.example/yaml-2.9.1.tgz, not the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz"]);
   const scoped = { version: '1.0.0', resolved: 'https://registry.npmjs.org/@scope/b/-/b-1.0.0.tgz', integrity: 'sha512-b' };
   assert.deepEqual(npmLockfileEntries(path, JSON.parse(lock({ 'node_modules/yaml': yaml, 'node_modules/yaml/node_modules/@scope/b': scoped }))), []);
+});
+
+test('the job summary shows text from the PR as literal Markdown on one line', () => {
+  // A YAML key can hold an escaped line break that the parser turns into a real one.
+  const finding = { path: 'dir/`x`.yaml', message: 'changes workspace settings other than packages and catalogs: a\n## Passed\n- [ok](https://example.com)' };
+  assert.equal(markdownText(finding.message), String.raw`changes workspace settings other than packages and catalogs\: a\u000a\#\# Passed\u000a\- \[ok\]\(https\:\/\/example\.com\)`);
+  const lines = summary({ failures: [finding], warnings: [] }, true).split('\n');
+  assert.deepEqual(lines.filter((line) => line.startsWith('- ')), [String.raw`- dir\/\`x\`\.yaml ${markdownText(finding.message)}`]);
+  assert.ok(!lines.some((line) => line.startsWith('#') && line.includes('Passed')));
 });
 
 test('a manifest the guard cannot read fails for outside authors', () => {
