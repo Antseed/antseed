@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   annotation, dependencyChanges, gitPath, guard, hiddenCharacters, installScriptChanges, loadYaml, lockfileEntries,
-  packageManagerChanges, parseDiff, readYaml, review, sensitiveArea, suspiciousLines,
+  npmLockfileEntries, packageManagerChanges, parseDiff, readYaml, review, sensitiveArea, suspiciousLines,
 } from './pr-guard.mjs';
 
 const YAML = loadYaml();
@@ -402,7 +402,7 @@ test('a lockfile the guard cannot read, or YAML in it that pnpm could read diffe
   }
 });
 
-test('the repository\'s own workspace file and lockfile pass the YAML and registry checks', () => {
+test('the repository\'s own workspace file and lockfiles pass the YAML and registry checks', () => {
   const root = new URL('../', import.meta.url);
   const workspace = readYaml(readFileSync(new URL('pnpm-workspace.yaml', root), 'utf8'), YAML);
   assert.deepEqual(workspace.problems, []);
@@ -412,6 +412,37 @@ test('the repository\'s own workspace file and lockfile pass the YAML and regist
   assert.deepEqual(lock.problems, []);
   assert.equal(lock.documents.length, 2);
   assert.deepEqual(lockfileEntries('pnpm-lock.yaml', lock.documents), []);
+  const guardLock = JSON.parse(readFileSync(new URL('scripts/pr-guard/package-lock.json', root), 'utf8'));
+  assert.deepEqual(npmLockfileEntries('scripts/pr-guard/package-lock.json', guardLock), []);
+});
+
+test('the guard\'s own npm lockfile must fetch registry packages by their own name and version, for every author', () => {
+  const path = 'scripts/pr-guard/package-lock.json';
+  const lock = (entry) => JSON.stringify({ lockfileVersion: 3, packages: { '': { dependencies: { yaml: '2.9.1' } }, ...entry } });
+  const yaml = { version: '2.9.1', resolved: 'https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz', integrity: 'sha512-y' };
+  const base = lock({ 'node_modules/yaml': yaml });
+  for (const [head, message] of [
+    [lock({ 'node_modules/yaml': { ...yaml, resolved: 'https://mirror.example/yaml-2.9.1.tgz' } }),
+      "fetches yaml@2.9.1 from https://mirror.example/yaml-2.9.1.tgz, not the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz"],
+    [lock({ 'node_modules/yaml': { ...yaml, resolved: 'https://registry.npmjs.org/yaml/-/yaml-2.8.0.tgz' } }),
+      "fetches yaml@2.9.1 from https://registry.npmjs.org/yaml/-/yaml-2.8.0.tgz, not the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz"],
+    [lock({ 'node_modules/yaml': { version: '2.9.1' } }),
+      "fetches yaml@2.9.1 from no URL, not the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz"],
+    [lock({ 'node_modules/yaml': { ...yaml, integrity: '' } }), 'has no integrity for yaml@2.9.1'],
+    [lock({ 'node_modules/yaml': { resolved: '../vendor/yaml', link: true } }), 'has "node_modules/yaml", which is not a registry package name and version'],
+    [lock({ 'vendor/yaml': yaml }), 'has "vendor/yaml", which is not a registry package name and version'],
+    ['{ not json', "can't be read, so where its packages come from can't be checked"],
+  ]) {
+    const files = [changed(path)];
+    const refs = { base: { [path]: base }, head: { [path]: head } };
+    for (const external of [true, false]) assert.deepEqual(messages(reviewAs(external, files, refs).failures), [message], `${message} (external: ${external})`);
+  }
+  const shrinkwrap = 'scripts/pr-guard/npm-shrinkwrap.json';
+  const mirrored = lock({ 'node_modules/yaml': { ...yaml, resolved: 'https://mirror.example/yaml-2.9.1.tgz' } });
+  assert.deepEqual(messages(reviewAs(false, [changed(shrinkwrap, 'added')], { head: { [shrinkwrap]: mirrored } }).failures),
+    ["fetches yaml@2.9.1 from https://mirror.example/yaml-2.9.1.tgz, not the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz"]);
+  const scoped = { version: '1.0.0', resolved: 'https://registry.npmjs.org/@scope/b/-/b-1.0.0.tgz', integrity: 'sha512-b' };
+  assert.deepEqual(npmLockfileEntries(path, JSON.parse(lock({ 'node_modules/yaml': yaml, 'node_modules/yaml/node_modules/@scope/b': scoped }))), []);
 });
 
 test('a manifest the guard cannot read fails for outside authors', () => {

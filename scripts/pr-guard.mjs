@@ -37,6 +37,8 @@ export const TEAM_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall', 'preprepare', 'prepare', 'postprepare', 'pnpm:devPreinstall'];
 const WORKSPACE = 'pnpm-workspace.yaml';
 const LOCKFILE = 'pnpm-lock.yaml';
+// The npm lockfiles the guard's own YAML parser is installed from (npm ci, on the base branch, prefers a shrinkwrap).
+const GUARD_LOCKFILE = /^scripts\/pr-guard\/(package-lock|npm-shrinkwrap)\.json$/;
 // The only workspace settings that list projects and catalog versions. Every other key changes how pnpm installs.
 const OPEN_WORKSPACE_KEYS = new Set(['packages', 'catalog', 'catalogs']);
 const PNPMFILE = /(^|\/)\.pnpmfile\.[^/]*$/i;
@@ -217,6 +219,9 @@ export function workspaceSettingChanges(before, after) {
     .map(String).sort();
 }
 
+/** The registry's tarball URL for a package name and version. */
+const registryTarball = (name, version) => `${ALLOWED_REGISTRY}${name}/-/${name.split('/').pop()}-${version}.tgz`;
+
 /** Why one lockfile package entry is not a registry package fetched by its own name and version, or undefined. */
 function registryEntryProblem(id, entry) {
   const match = id.match(REGISTRY_KEY);
@@ -229,8 +234,7 @@ function registryEntryProblem(id, entry) {
   if (typeof integrity !== 'string' || !integrity) return `has no integrity for ${id}`;
   const tarball = resolution.get('tarball');
   if (tarball === undefined) return undefined;
-  const [, name, version] = match;
-  const expected = `${ALLOWED_REGISTRY}${name}/-/${name.split('/').pop()}-${version}.tgz`;
+  const expected = registryTarball(match[1], match[2]);
   if (tarball !== expected) return `fetches ${id} from ${tarball === '' ? 'an empty URL' : tarball}, not the registry's ${expected}`;
   return undefined;
 }
@@ -247,6 +251,24 @@ export function lockfileEntries(path, documents) {
       const message = registryEntryProblem(String(key), entry);
       if (message) out.push({ path, message });
     }
+  }
+  return out;
+}
+
+/** Packages in the guard's npm lockfile that don't come from the npm registry by their own name and version, with an
+ * integrity. `lock` is the parsed file, or null if it isn't JSON. */
+export function npmLockfileEntries(path, lock) {
+  const packages = lock?.packages;
+  if (!packages || typeof packages !== 'object' || Array.isArray(packages)) return [{ path, message: "can't be read, so where its packages come from can't be checked" }];
+  const out = [];
+  for (const [key, entry] of Object.entries(packages)) {
+    if (key === '') continue;   // the guard's own package.json
+    const id = `${key.replace(/^(.*\/)?node_modules\//, '')}@${entry?.version}`;
+    const match = key.startsWith('node_modules/') ? id.match(REGISTRY_KEY) : null;
+    if (!match) { out.push({ path, message: `has "${key}", which is not a registry package name and version` }); continue; }
+    const expected = registryTarball(match[1], match[2]);
+    if (entry.resolved !== expected) out.push({ path, message: `fetches ${id} from ${entry.resolved ?? 'no URL'}, not the registry's ${expected}` });
+    else if (typeof entry.integrity !== 'string' || !entry.integrity) out.push({ path, message: `has no integrity for ${id}` });
   }
   return out;
 }
@@ -396,6 +418,7 @@ export function review({ files, read, yaml, base, head, external }) {
       continue;
     }
     failures.push(...hiddenCharacters(file));
+    if (GUARD_LOCKFILE.test(file.path)) failures.push(...npmLockfileEntries(file.path, readJson(head, file.path)));
     if (PACKAGE_JSON.test(file.path)) {
       const before = file.status === 'added' ? null : readJson(base, file.path);
       const after = readJson(head, file.path);
