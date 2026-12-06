@@ -7,29 +7,19 @@ import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 
 import { IAntseedPointsModifier } from "../interfaces/IAntseedPointsModifier.sol";
 import { IAntseedPoolWeightPolicy } from "../interfaces/IAntseedPoolWeightPolicy.sol";
+import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
+import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.sol";
 
-interface IStakeBackedPools {
-    function agentIdForSeller(address seller) external view returns (uint256);
-    function poolActiveStakeAtEpoch(uint256 agentId, uint256 epoch) external view returns (uint256);
-    function totalActiveStakeAtEpoch(uint256 epoch) external view returns (uint256);
-}
-
-interface IStakeBackedAccounting {
-    struct SellerUsage {
-        uint256 points;
-        uint256 weightedPoints;
-    }
-
-    function sellerPools() external view returns (IStakeBackedPools);
+/// @dev The accounting getters this policy reads that the shared interface does not declare.
+interface IStakeBackedAccounting is IAntseedUsageAccounting {
+    function sellerPools() external view returns (IAntseedSellerPools);
     function pointsPolicy() external view returns (address);
-    function currentEpoch() external view returns (uint256);
     function firstRewardedEpoch() external view returns (uint256);
-    function agentEpochUsage(uint256 epoch, uint256 agentId) external view returns (SellerUsage memory);
-    function totalSellerPointsByEpoch(uint256 epoch) external view returns (uint256);
 }
 
 interface IStakeBackedPolicyRegistry {
-    function isPolicyRegistered(address policy) external view returns (bool);
+    function policyCount() external view returns (uint256);
+    function policyAt(uint256 index) external view returns (address);
 }
 
 /// @title AntseedStakeBackedUsagePolicy
@@ -45,9 +35,13 @@ interface IStakeBackedPolicyRegistry {
 ///            - `capacity` is `capacityMultiple x` the network's rewarded points per committed
 ///              ANTS in the previous epoch, and never below `minCapacityPointsPerAnts`. It uses no
 ///              price: it follows what the network actually did.
-///            - Committed stake is the ANTS active in the pool now that will still be locked
-///              `commitmentEpochs` from now. A shorter lock counts for nothing, a longer one adds
-///              nothing, and adding stake to a pool can never lower the figure.
+///            - Committed stake is the smallest of three pool totals: the stake active now, the
+///              stake active `commitmentEpochs` from now, and the lock time behind the stake
+///              active now (its power above one epoch per ANTS, divided by `commitmentEpochs`).
+///              A pool whose every position is active and locked that far gets exactly its
+///              stake. The third total keeps stake that has not activated yet from being counted
+///              next to short stake that is about to expire. Adding stake to a pool can never
+///              lower the figure.
 ///
 ///         2. Every pool gets the same weight, so reward weight is the rewarded usage itself.
 ///            Stakers inside a pool still share by their position weights.
@@ -59,10 +53,27 @@ interface IStakeBackedPolicyRegistry {
 ///
 ///         To install: register this contract as the LAST points modifier in
 ///         `AntseedPointsPolicyRegistry`, set it as `poolWeightPolicy` on `AntseedUsageAccounting`,
-///         then enable it. Enabling reverts unless it is a registered points modifier, because the
-///         flat weight without the capacity limit would reward usage with no stake behind it.
+///         then enable it. The flat weight without the capacity limit would reward usage with no
+///         stake behind it, so enabling reverts unless this contract is the last modifier, and
+///         the flat weight is returned only while it still is. To change the modifier list
+///         later, do it in one transaction that leaves this contract last.
+///
+///         Turning the policy on or off takes effect at the start of the next epoch. Flat
+///         weights and pool-power weights are on different scales, and an epoch's rewards are
+///         split by the sum of both, so one epoch must not hold a mix. The other three settings
+///         apply at once.
 /// @dev Starts disabled. Every external read fails open (points returned unchanged): a reverting
 ///      modifier would otherwise zero rewards for the whole network.
+///
+///      Known limits, all following from reading pool totals of the existing seller pools:
+///      - Stake figures are position weights. A restaked reward carries a weight bonus (5% at
+///        the longest lock today, 20% at most), so it backs that much more usage than the same
+///        ANTS staked directly. The network figure includes the same bonus.
+///      - Positions are not matched one by one, so spare lock time on a long position can stand
+///        behind a shorter one in the same pool. The figure never exceeds the stake active now.
+///      - The limit is measured on seller points. Every current modifier scales buyer and seller
+///        points together; a modifier that zeroed only the seller side would leave that usage
+///        uncounted against the limit.
 contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWeightPolicy, Ownable2Step {
     uint256 public constant BPS = 10_000;
     /// @notice The capacity multiple is bounded to [1x, 100x].
@@ -75,6 +86,7 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWe
     uint256 internal constant ONE_ANTS = 1e18;
 
     struct Config {
+        /// @dev Applies from the next epoch when it differs from the current state.
         bool enabled;
         /// @dev Capacity per ANTS = network points per committed ANTS last epoch x this / BPS.
         uint32 capacityMultipleBps;
@@ -86,23 +98,37 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWe
         uint256 minCapacityPointsPerAnts;
     }
 
+    /// @dev `Config` plus the epoch its `enabled` flag applies from, in one slot with the flag.
+    ///      Before `enabledFromEpoch` the policy is in the opposite state.
+    struct Settings {
+        bool enabled;
+        uint64 enabledFromEpoch;
+        uint32 capacityMultipleBps;
+        uint16 commitmentEpochs;
+        uint256 minCapacityPointsPerAnts;
+    }
+
     IStakeBackedAccounting public immutable usageAccounting;
     /// @dev Copied from the accounting contract, where it is immutable: usage before this epoch is
     ///      booked under it, and this policy has to look at the same epoch.
     uint256 public immutable firstRewardedEpoch;
 
-    Config public config;
+    Settings private _settings;
     /// @notice Capacity per ANTS stored for an epoch by `checkpointCapacity`, plus one (0 = none).
     mapping(uint256 epoch => uint256 capacityPlusOne) public capacityCheckpoint;
 
     event ConfigSet(
-        bool enabled, uint32 capacityMultipleBps, uint16 commitmentEpochs, uint256 minCapacityPointsPerAnts
+        bool enabled,
+        uint256 enabledFromEpoch,
+        uint32 capacityMultipleBps,
+        uint16 commitmentEpochs,
+        uint256 minCapacityPointsPerAnts
     );
     event CapacityCheckpointed(uint256 indexed epoch, uint256 capacityPointsPerAnts);
 
     error InvalidAddress();
     error InvalidValue();
-    error NotRegisteredAsPointsModifier();
+    error NotLastPointsModifier();
 
     constructor(address usageAccounting_, address initialOwner) Ownable(initialOwner) {
         if (usageAccounting_.code.length == 0) revert InvalidAddress();
@@ -114,21 +140,54 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWe
     //                            CONFIGURATION
     // ═══════════════════════════════════════════════════════════════════
 
+    /// @notice Set the four settings. A change to `enabled` applies from the next epoch; setting
+    ///         it back within the same epoch cancels the change. The other three apply at once.
     function setConfig(Config calldata c) external onlyOwner {
         if (c.capacityMultipleBps < MIN_MULTIPLE_BPS || c.capacityMultipleBps > MAX_MULTIPLE_BPS) revert InvalidValue();
         if (c.commitmentEpochs >= MAX_STAKE_EPOCHS) revert InvalidValue();
         if (c.enabled) {
             // With no minimum, an empty network would have zero capacity and never leave it.
             if (c.minCapacityPointsPerAnts == 0) revert InvalidValue();
-            address registry = usageAccounting.pointsPolicy();
-            if (registry.code.length == 0 || !IStakeBackedPolicyRegistry(registry).isPolicyRegistered(address(this))) {
-                revert NotRegisteredAsPointsModifier();
-            }
+            if (!isLastPointsModifier()) revert NotLastPointsModifier();
         }
-        config = c;
+        uint256 epoch = _epoch(usageAccounting);
+        uint256 fromEpoch = c.enabled == enabledAt(epoch) ? epoch : epoch + 1;
+        _settings = Settings({
+            enabled: c.enabled,
+            enabledFromEpoch: uint64(fromEpoch),
+            capacityMultipleBps: c.capacityMultipleBps,
+            commitmentEpochs: c.commitmentEpochs,
+            minCapacityPointsPerAnts: c.minCapacityPointsPerAnts
+        });
         // A capacity stored for this epoch was computed with the old parameters.
-        delete capacityCheckpoint[_epoch(usageAccounting)];
-        emit ConfigSet(c.enabled, c.capacityMultipleBps, c.commitmentEpochs, c.minCapacityPointsPerAnts);
+        delete capacityCheckpoint[epoch];
+        emit ConfigSet(c.enabled, fromEpoch, c.capacityMultipleBps, c.commitmentEpochs, c.minCapacityPointsPerAnts);
+    }
+
+    /// @notice The settings as last set. `enabled` is the state from `enabledFromEpoch` on.
+    function config() external view returns (Config memory) {
+        Settings storage s = _settings;
+        return Config(s.enabled, s.capacityMultipleBps, s.commitmentEpochs, s.minCapacityPointsPerAnts);
+    }
+
+    /// @notice The epoch from which `config().enabled` applies.
+    function enabledFromEpoch() external view returns (uint256) {
+        return _settings.enabledFromEpoch;
+    }
+
+    /// @notice Whether the policy is on for usage booked under `epoch`.
+    function enabledAt(uint256 epoch) public view returns (bool) {
+        Settings storage s = _settings;
+        return epoch >= s.enabledFromEpoch ? s.enabled : !s.enabled;
+    }
+
+    /// @notice Whether this contract is the last modifier in the accounting contract's points
+    ///         registry, so nothing runs after the capacity limit.
+    function isLastPointsModifier() public view returns (bool) {
+        address registry = usageAccounting.pointsPolicy();
+        if (registry.code.length == 0) return false;
+        uint256 count = IStakeBackedPolicyRegistry(registry).policyCount();
+        return count != 0 && IStakeBackedPolicyRegistry(registry).policyAt(count - 1) == address(this);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -142,7 +201,6 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWe
         returns (uint256, uint256)
     {
         if (sellerPoints == 0 && buyerPoints == 0) return (0, 0);
-        if (!config.enabled) return (sellerPoints, buyerPoints);
 
         uint256 limit;
         uint256 used;
@@ -160,19 +218,20 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWe
         return (Math.mulDiv(sellerPoints, remaining, basis), Math.mulDiv(buyerPoints, remaining, basis));
     }
 
-    /// @notice A seller pool's rewarded-points limit for the current epoch and what it has used.
+    /// @notice A seller pool's rewarded-points limit for the current epoch and the seller points
+    ///         it has used. The limit is `type(uint256).max` while the policy is off.
     ///         Reverts if an underlying read reverts; `points` treats that as "no limit".
     function usageLimit(address seller) external view returns (uint256 limit, uint256 used) {
         IStakeBackedAccounting accounting = usageAccounting;
-        IStakeBackedPools pools = accounting.sellerPools();
-        uint256 agentId = pools.agentIdForSeller(seller);
         uint256 epoch = _epoch(accounting);
-        Config memory c = config;
+        if (!enabledAt(epoch)) return (type(uint256).max, 0);
 
-        used = accounting.agentEpochUsage(epoch, agentId).points;
+        IAntseedSellerPools pools = accounting.sellerPools();
+        uint256 agentId = pools.agentIdForSeller(seller);
+        used = accounting.agentPoolPointsByEpoch(epoch, agentId);
         limit = Math.mulDiv(
-            _committedStake(pools.poolActiveStakeAtEpoch(agentId, epoch), c.commitmentEpochs, pools, agentId, epoch),
-            _capacity(accounting, pools, epoch, c),
+            _committedStake(pools, agentId, epoch, _settings.commitmentEpochs),
+            _capacity(accounting, pools, epoch),
             ONE_ANTS
         );
     }
@@ -180,23 +239,24 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWe
     /// @notice Capacity for `epoch`, in points per whole committed ANTS.
     function capacityPointsPerAnts(uint256 epoch) external view returns (uint256) {
         IStakeBackedAccounting accounting = usageAccounting;
-        return _capacity(accounting, accounting.sellerPools(), epoch, config);
+        return _capacity(accounting, accounting.sellerPools(), epoch);
     }
 
     /// @notice Committed stake of a pool in `epoch`, in ANTS wei.
     function committedStake(uint256 agentId, uint256 epoch) external view returns (uint256) {
-        IStakeBackedPools pools = usageAccounting.sellerPools();
-        return _committedStake(
-            pools.poolActiveStakeAtEpoch(agentId, epoch), config.commitmentEpochs, pools, agentId, epoch
-        );
+        return _committedStake(usageAccounting.sellerPools(), agentId, epoch, _settings.commitmentEpochs);
     }
 
-    /// @notice Store the current epoch's capacity so settlements read one slot instead of
-    ///         recomputing it. Anyone can call this. `setConfig` clears the stored figure.
+    /// @notice Store the capacity for the epoch accounting books usage under, so settlements
+    ///         read one slot instead of recomputing it and every settlement after this call uses
+    ///         the same figure. Anyone can call this. The first call in an epoch sets the figure
+    ///         and later calls return it unchanged; only `setConfig` clears it.
     function checkpointCapacity() external returns (uint256 capacity) {
         IStakeBackedAccounting accounting = usageAccounting;
         uint256 epoch = _epoch(accounting);
-        capacity = _computeCapacity(accounting, accounting.sellerPools(), epoch, config);
+        uint256 stored = capacityCheckpoint[epoch];
+        if (stored != 0) return stored - 1;
+        capacity = _computeCapacity(accounting, accounting.sellerPools(), epoch);
         capacityCheckpoint[epoch] = capacity + 1;
         emit CapacityCheckpointed(epoch, capacity);
     }
@@ -206,9 +266,15 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWe
     // ═══════════════════════════════════════════════════════════════════
 
     /// @inheritdoc IAntseedPoolWeightPolicy
-    function poolWeight(uint256, uint256, uint256 poolPower) external view returns (uint256) {
-        if (!config.enabled || poolPower == 0) return poolPower;
-        return FLAT_WEIGHT;
+    /// @dev Flat only while the capacity limit is the last points modifier. If it is not, or the
+    ///      check cannot be made, pools keep their own power as weight.
+    function poolWeight(uint256, uint256 epoch, uint256 poolPower) external view returns (uint256) {
+        if (poolPower == 0 || !enabledAt(epoch)) return poolPower;
+        try this.isLastPointsModifier() returns (bool last) {
+            return last ? FLAT_WEIGHT : poolPower;
+        } catch {
+            return poolPower;
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -221,55 +287,69 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWe
         if (epoch < firstRewardedEpoch) epoch = firstRewardedEpoch;
     }
 
-    function _capacity(IStakeBackedAccounting accounting, IStakeBackedPools pools, uint256 epoch, Config memory c)
+    function _capacity(IStakeBackedAccounting accounting, IAntseedSellerPools pools, uint256 epoch)
         private
         view
         returns (uint256)
     {
         uint256 stored = capacityCheckpoint[epoch];
         if (stored != 0) return stored - 1;
-        return _computeCapacity(accounting, pools, epoch, c);
+        return _computeCapacity(accounting, pools, epoch);
     }
 
     /// @dev capacityMultiple x (network points last epoch / network committed stake last epoch),
     ///      floored at the configured minimum.
-    function _computeCapacity(
-        IStakeBackedAccounting accounting,
-        IStakeBackedPools pools,
-        uint256 epoch,
-        Config memory c
-    ) private view returns (uint256 capacity) {
-        if (epoch != 0) {
-            uint256 networkStake = pools.totalActiveStakeAtEpoch(epoch - 1);
-            if (c.commitmentEpochs != 0) {
-                uint256 later = pools.totalActiveStakeAtEpoch(epoch - 1 + c.commitmentEpochs);
-                if (later < networkStake) networkStake = later;
-            }
-            if (networkStake != 0) {
-                capacity = Math.mulDiv(
-                    Math.mulDiv(accounting.totalSellerPointsByEpoch(epoch - 1), ONE_ANTS, networkStake),
-                    c.capacityMultipleBps,
-                    BPS
-                );
-            }
+    ///
+    ///      Network committed stake is the smaller of the stake active last epoch and the stake
+    ///      active `commitmentEpochs` after it. The later figure moves during the epoch as stake
+    ///      is added or withdrawn, which is why `checkpointCapacity` stores the result once.
+    ///      Stake that has not activated yet can add to it, up to the stake active last epoch;
+    ///      that lowers capacity no more than the same ANTS staked long and left idle would, and
+    ///      the minimum bounds both.
+    function _computeCapacity(IStakeBackedAccounting accounting, IAntseedSellerPools pools, uint256 epoch)
+        private
+        view
+        returns (uint256)
+    {
+        Settings storage s = _settings;
+        uint256 minCapacity = s.minCapacityPointsPerAnts;
+        if (epoch == 0) return minCapacity;
+
+        uint256 previousEpoch = epoch - 1;
+        uint256 commitmentEpochs = s.commitmentEpochs;
+        uint256 networkStake = pools.totalActiveStakeAtEpoch(previousEpoch);
+        if (commitmentEpochs != 0) {
+            networkStake = Math.min(networkStake, pools.totalActiveStakeAtEpoch(previousEpoch + commitmentEpochs));
         }
-        if (capacity < c.minCapacityPointsPerAnts) capacity = c.minCapacityPointsPerAnts;
+        if (networkStake == 0) return minCapacity;
+
+        // Points per ANTS round down before the multiple is applied.
+        uint256 pointsPerAnts = Math.mulDiv(accounting.totalSellerPointsByEpoch(previousEpoch), ONE_ANTS, networkStake);
+        return Math.max(Math.mulDiv(pointsPerAnts, s.capacityMultipleBps, BPS), minCapacity);
     }
 
-    /// @dev min(active now, active at epoch + commitmentEpochs). SellerPools answers the second
-    ///      read from the lock schedule of today's positions, so it is the stake whose lock runs
-    ///      at least that far. Both terms can only rise when stake is added, which keeps a third
-    ///      party from lowering a pool's figure. The minimum with "active now" keeps stake that
-    ///      has not activated yet from counting early.
-    function _committedStake(
-        uint256 activeNow,
-        uint256 commitmentEpochs,
-        IStakeBackedPools pools,
-        uint256 agentId,
-        uint256 epoch
-    ) private view returns (uint256) {
+    /// @dev The smallest of three aggregate reads, each an upper bound on the stake that is both
+    ///      active now and still locked `commitmentEpochs` from now:
+    ///      - the stake active now;
+    ///      - the stake active at `epoch + commitmentEpochs`, which also counts positions that
+    ///        have not activated yet;
+    ///      - (power now - stake now) / commitmentEpochs. Power is stake x lock epochs remaining
+    ///        over the positions active now, and a committed position has more than
+    ///        `commitmentEpochs` remaining, so it contributes at least its own amount here.
+    ///        Positions that have not activated yet contribute nothing.
+    ///      All three can only rise when stake is added, which keeps a third party from lowering
+    ///      a pool's figure. The reads are pool totals; individual positions are not matched.
+    function _committedStake(IAntseedSellerPools pools, uint256 agentId, uint256 epoch, uint256 commitmentEpochs)
+        private
+        view
+        returns (uint256 committed)
+    {
+        uint256 activeNow = pools.poolActiveStakeAtEpoch(agentId, epoch);
         if (commitmentEpochs == 0 || activeNow == 0) return activeNow;
-        uint256 later = pools.poolActiveStakeAtEpoch(agentId, epoch + commitmentEpochs);
-        return later < activeNow ? later : activeNow;
+        committed = Math.min(activeNow, pools.poolActiveStakeAtEpoch(agentId, epoch + commitmentEpochs));
+        if (committed == 0) return 0;
+        uint256 power = pools.poolWeightAtEpoch(agentId, epoch);
+        uint256 lockBacked = power > activeNow ? (power - activeNow) / commitmentEpochs : 0;
+        return Math.min(committed, lockBacked);
     }
 }

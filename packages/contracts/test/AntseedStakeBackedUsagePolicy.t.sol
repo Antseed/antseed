@@ -47,6 +47,16 @@ contract StakeBackedPoolsMock {
         return _sum(_network, epoch);
     }
 
+    /// Pool power: stake x lock epochs remaining, over the positions active at `epoch`.
+    function poolWeightAtEpoch(uint256 agentId, uint256 epoch) external view returns (uint256 power) {
+        Range[] storage ranges = _pool[agentId];
+        for (uint256 i = 0; i < ranges.length; ++i) {
+            if (epoch >= ranges[i].start && epoch < ranges[i].end) {
+                power += ranges[i].amount * (ranges[i].end - epoch);
+            }
+        }
+    }
+
     function _sum(Range[] storage ranges, uint256 epoch) private view returns (uint256 total) {
         for (uint256 i = 0; i < ranges.length; ++i) {
             if (epoch >= ranges[i].start && epoch < ranges[i].end) total += ranges[i].amount;
@@ -56,16 +66,11 @@ contract StakeBackedPoolsMock {
 
 /// Stand-in for AntseedUsageAccounting: per-pool and network rewarded points per epoch.
 contract StakeBackedAccountingMock {
-    struct SellerUsage {
-        uint256 points;
-        uint256 weightedPoints;
-    }
-
     StakeBackedPoolsMock public sellerPools;
     address public pointsPolicy;
     uint256 public currentEpoch;
     uint256 public firstRewardedEpoch;
-    mapping(uint256 => mapping(uint256 => SellerUsage)) internal _usage;
+    mapping(uint256 => mapping(uint256 => uint256)) internal _usage;
     mapping(uint256 => uint256) public totalSellerPointsByEpoch;
     bool public broken;
 
@@ -86,7 +91,7 @@ contract StakeBackedAccountingMock {
     }
 
     function setUsage(uint256 epoch, uint256 agentId, uint256 points) external {
-        _usage[epoch][agentId] = SellerUsage(points, points);
+        _usage[epoch][agentId] = points;
     }
 
     function setTotal(uint256 epoch, uint256 points) external {
@@ -97,7 +102,7 @@ contract StakeBackedAccountingMock {
         broken = value;
     }
 
-    function agentEpochUsage(uint256 epoch, uint256 agentId) external view returns (SellerUsage memory) {
+    function agentPoolPointsByEpoch(uint256 epoch, uint256 agentId) external view returns (uint256) {
         require(!broken, "broken");
         return _usage[epoch][agentId];
     }
@@ -145,8 +150,16 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
     }
 
     function _enable() internal {
+        _apply(_config());
+    }
+
+    /// Set the config one epoch back, so a change to `enabled` is in effect in the current epoch.
+    function _apply(AntseedStakeBackedUsagePolicy.Config memory c) internal {
+        uint256 epoch = accounting.currentEpoch();
+        accounting.setEpoch(epoch - 1);
         vm.prank(owner);
-        policy.setConfig(_config());
+        policy.setConfig(c);
+        accounting.setEpoch(epoch);
     }
 
     function _points(uint256 sellerPoints, uint256 buyerPoints) internal view returns (uint256, uint256) {
@@ -238,8 +251,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         accounting.setTotal(EPOCH - 1, 0);
         AntseedStakeBackedUsagePolicy.Config memory c = _config();
         c.minCapacityPointsPerAnts = 5_000;
-        vm.prank(owner);
-        policy.setConfig(c);
+        _apply(c);
         assertEq(policy.capacityPointsPerAnts(EPOCH), 5_000);
         pools.setPool(AGENT, EPOCH, 100_000 * ANTS, 104);
         assertEq(_limit(), 500 * USD);
@@ -248,8 +260,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
     function test_capacity_minimumHoldsWhenALargeIdleStakeDilutesTheNetwork() public {
         AntseedStakeBackedUsagePolicy.Config memory c = _config();
         c.minCapacityPointsPerAnts = 10_000;
-        vm.prank(owner);
-        policy.setConfig(c);
+        _apply(c);
         pools.setNetwork(EPOCH - 1, 10 * NET_STAKE, 104); // 10x the stake, same usage
         assertEq(policy.capacityPointsPerAnts(EPOCH), 10_000);
     }
@@ -297,11 +308,36 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         assertEq(policy.committedStake(AGENT, EPOCH + 1), 100_000 * ANTS);
     }
 
+    function test_stake_pendingLongStakeNextToExpiringShortStakeDoesNotCount() public {
+        _enable();
+        // Short stake active now, gone next epoch; long stake scheduled from next epoch.
+        pools.setPool(AGENT, EPOCH, 100_000 * ANTS, 1);
+        pools.addStake(AGENT, EPOCH + 1, 100_000 * ANTS, 104);
+        assertEq(policy.committedStake(AGENT, EPOCH), 0);
+        // Once it is active it counts in full.
+        assertEq(policy.committedStake(AGENT, EPOCH + 1), 100_000 * ANTS);
+    }
+
+    function test_stake_shortStakeIsBackedOnlyByItsOwnLockTime() public {
+        _enable();
+        // 3 epochs remaining: (3 - 1) / 26 of the short stake can stand in for the pending one.
+        pools.setPool(AGENT, EPOCH, 260_000 * ANTS, 3);
+        pools.addStake(AGENT, EPOCH + 1, 260_000 * ANTS, 104);
+        assertEq(policy.committedStake(AGENT, EPOCH), 20_000 * ANTS);
+    }
+
+    function testFuzz_stake_everyPositionCommittedCountsInFull(uint256 amount, uint256 lock) public {
+        _enable();
+        amount = bound(amount, 1, 1e27);
+        lock = bound(lock, 27, 104);
+        pools.setPool(AGENT, EPOCH, amount, lock);
+        assertEq(policy.committedStake(AGENT, EPOCH), amount);
+    }
+
     function test_stake_zeroCommitmentCountsEveryActiveStake() public {
         AntseedStakeBackedUsagePolicy.Config memory c = _config();
         c.commitmentEpochs = 0;
-        vm.prank(owner);
-        policy.setConfig(c);
+        _apply(c);
         pools.setPool(AGENT, EPOCH, 100_000 * ANTS, 1);
         assertEq(policy.committedStake(AGENT, EPOCH), 100_000 * ANTS);
     }
@@ -316,8 +352,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         vm.assume(commitment < 104 && lock <= 104 && extraLock <= 104);
         AntseedStakeBackedUsagePolicy.Config memory c = _config();
         c.commitmentEpochs = commitment;
-        vm.prank(owner);
-        policy.setConfig(c);
+        _apply(c);
         pools.setPool(AGENT, EPOCH, amount, lock);
         uint256 before = policy.committedStake(AGENT, EPOCH);
         assertLe(before, amount);
@@ -360,9 +395,23 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         // The stored figure is what settlements read, even if the inputs were to change.
         accounting.setTotal(EPOCH - 1, 2 * NET_USAGE);
         assertEq(policy.capacityPointsPerAnts(EPOCH), 20_000);
-        _enable(); // new parameters clear it
+        vm.prank(owner);
+        policy.setConfig(_config()); // new parameters clear it
         assertEq(policy.capacityCheckpoint(EPOCH), 0);
         assertEq(policy.capacityPointsPerAnts(EPOCH), 40_000);
+    }
+
+    function test_checkpoint_firstCallInAnEpochSetsTheFigure() public {
+        _enable();
+        assertEq(policy.checkpointCapacity(), 20_000);
+        // The network's later stake halves mid-epoch: a second call does not replace the figure.
+        pools.setNetwork(EPOCH - 1, NET_STAKE / 2, 80);
+        assertEq(policy.checkpointCapacity(), 20_000);
+        assertEq(policy.capacityPointsPerAnts(EPOCH), 20_000);
+        // The next epoch gets its own.
+        accounting.setEpoch(EPOCH + 1);
+        accounting.setTotal(EPOCH, NET_USAGE);
+        assertEq(policy.checkpointCapacity(), 40_000);
     }
 
     // ─── flat pool weight ────────────────────────────────────────────
@@ -374,27 +423,100 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         assertEq(policy.poolWeight(AGENT, EPOCH, 0), 0);
     }
 
-    function test_weight_returnsToPoolPowerWhenDisabled() public {
+    function test_weight_fallsBackToPoolPowerWhenTheLimitIsNotTheLastModifier() public {
         _enable();
+        // Another modifier is appended after the limit.
+        AntseedStakeBackedUsagePolicy other = new AntseedStakeBackedUsagePolicy(address(accounting), owner);
+        policies.registerPolicy(address(other));
+        assertEq(policy.poolWeight(AGENT, EPOCH, 5e24), 5e24);
+        policies.removePolicy(address(other));
+        assertEq(policy.poolWeight(AGENT, EPOCH, 5e24), policy.FLAT_WEIGHT());
+        // The limit is removed from the registry.
+        policies.removePolicy(address(policy));
+        assertEq(policy.poolWeight(AGENT, EPOCH, 5e24), 5e24);
+        // Accounting is pointed at something that is not a registry.
+        accounting.setPointsPolicy(address(pools));
+        assertEq(policy.poolWeight(AGENT, EPOCH, 5e24), 5e24);
+        accounting.setPointsPolicy(address(0));
+        assertEq(policy.poolWeight(AGENT, EPOCH, 5e24), 5e24);
+    }
+
+    // ─── turning on and off ──────────────────────────────────────────
+
+    function test_enablingTakesEffectNextEpoch() public {
+        pools.setPool(AGENT, EPOCH, 100_000 * ANTS, 104);
+        vm.prank(owner);
+        policy.setConfig(_config());
+        assertEq(policy.enabledFromEpoch(), EPOCH + 1);
+        // This epoch already has usage booked at pool-power weights: nothing changes in it.
+        assertFalse(policy.enabledAt(EPOCH));
+        (uint256 s,) = _points(9_000 * USD, 9_000 * USD);
+        assertEq(s, 9_000 * USD);
+        assertEq(policy.poolWeight(AGENT, EPOCH, 5e24), 5e24);
+        // From the next epoch both the limit and the flat weight apply.
+        accounting.setEpoch(EPOCH + 1);
+        accounting.setTotal(EPOCH, NET_USAGE);
+        pools.setNetwork(EPOCH, NET_STAKE, 80);
+        (s,) = _points(9_000 * USD, 9_000 * USD);
+        assertEq(s, 2_000 * USD);
+        assertEq(policy.poolWeight(AGENT, EPOCH + 1, 5e24), policy.FLAT_WEIGHT());
+    }
+
+    function test_disablingTakesEffectNextEpoch() public {
+        _enable();
+        pools.setPool(AGENT, EPOCH, 100_000 * ANTS, 104);
         AntseedStakeBackedUsagePolicy.Config memory c = _config();
         c.enabled = false;
         vm.prank(owner);
         policy.setConfig(c);
-        assertEq(policy.poolWeight(AGENT, EPOCH, 5e24), 5e24);
+        (uint256 s,) = _points(9_000 * USD, 9_000 * USD);
+        assertEq(s, 2_000 * USD);
+        assertEq(policy.poolWeight(AGENT, EPOCH, 5e24), policy.FLAT_WEIGHT());
+        accounting.setEpoch(EPOCH + 1);
+        (s,) = _points(9_000 * USD, 9_000 * USD);
+        assertEq(s, 9_000 * USD);
+        assertEq(policy.poolWeight(AGENT, EPOCH + 1, 5e24), 5e24);
+    }
+
+    function test_settingEnabledBackInTheSameEpochCancelsTheChange() public {
+        AntseedStakeBackedUsagePolicy.Config memory c = _config();
+        vm.startPrank(owner);
+        policy.setConfig(c);
+        c.enabled = false;
+        policy.setConfig(c);
+        vm.stopPrank();
+        assertFalse(policy.enabledAt(EPOCH));
+        assertFalse(policy.enabledAt(EPOCH + 1));
+    }
+
+    function test_otherSettingsApplyAtOnce() public {
+        _enable();
+        AntseedStakeBackedUsagePolicy.Config memory c = _config();
+        c.capacityMultipleBps = 30_000;
+        vm.prank(owner);
+        policy.setConfig(c);
+        assertTrue(policy.enabledAt(EPOCH));
+        assertEq(policy.capacityPointsPerAnts(EPOCH), 30_000);
     }
 
     // ─── install guard ───────────────────────────────────────────────
 
-    function test_enablingRequiresRegistrationAsAPointsModifier() public {
+    function test_enablingRequiresBeingTheLastPointsModifier() public {
+        // Registered, but another modifier runs after it: refused.
+        AntseedStakeBackedUsagePolicy other = new AntseedStakeBackedUsagePolicy(address(accounting), owner);
+        policies.registerPolicy(address(other));
+        vm.prank(owner);
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.NotLastPointsModifier.selector);
+        policy.setConfig(_config());
         // Registered in a registry the accounting contract does not use: refused.
         accounting.setPointsPolicy(address(new AntseedPointsPolicyRegistry(address(this))));
         vm.prank(owner);
-        vm.expectRevert(AntseedStakeBackedUsagePolicy.NotRegisteredAsPointsModifier.selector);
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.NotLastPointsModifier.selector);
         policy.setConfig(_config());
         // No registry at all: refused.
         accounting.setPointsPolicy(address(0));
         vm.prank(owner);
-        vm.expectRevert(AntseedStakeBackedUsagePolicy.NotRegisteredAsPointsModifier.selector);
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.NotLastPointsModifier.selector);
         policy.setConfig(_config());
     }
 

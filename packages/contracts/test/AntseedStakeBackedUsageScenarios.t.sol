@@ -10,7 +10,7 @@ import { AntseedPointsPolicyRegistry } from "../policies/AntseedPointsPolicyRegi
 import { AntseedSellerPools } from "../sellers/AntseedSellerPools.sol";
 import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
 import { MockERC8004Registry } from "./mocks/MockERC8004Registry.sol";
-import { MockLegacySellerStaking } from "./AntseedPositionInit.t.sol";
+import { MockLegacySellerStaking } from "./mocks/MockLegacySellerStaking.sol";
 
 /// Attack scenarios for the stake-backed usage policy, run against the real seller pools, seller registry,
 /// usage accounting and policy registry. Only the identity registry, the legacy staking contract
@@ -57,6 +57,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         accounting.setPointsPolicy(address(policies));
         accounting.setPoolWeightPolicy(address(policy));
         _setConfig(20_000); // $0.02 per ANTS while the network has no history
+        _next(); // turning the policy on takes effect from the next epoch
 
         (honestA, agentA) = _seller("honestA");
         (honestB, agentB) = _seller("honestB");
@@ -316,7 +317,8 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         vm.prank(whale);
         pools.withdrawStake(pos);
         console2.log("s6  ANTS burned by the whale's early exit:", 30_000_000 - token.balanceOf(whale) / ANTS);
-        // The pinned figure stays for the rest of the epoch.
+        // The pinned figure stays for the rest of the epoch, and a second checkpoint returns it.
+        assertEq(policy.checkpointCapacity(), during);
         uint256 honestRewarded = _use(honestA, agentA, 20_000);
         console2.log("s6  honest pool A rewarded out of $20,000 that epoch:", honestRewarded);
         assertLt(honestRewarded, 20_000);
@@ -336,5 +338,76 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         uint256 after_ = _use(honestB, agentB, 30_000);
         console2.log("s7  hot pool rewarded before / after a committed backer ($):", clipped, after_);
         assertGt(after_, clipped);
+    }
+
+    // ═════════════════════════════════════════════════════════════════
+    // 8. One long stake moved through several pools that hold short stake
+    // ═════════════════════════════════════════════════════════════════
+
+    /// A moved or new stake is scheduled in the destination before it is active there. Next to
+    /// short stake that is active now, the two pool totals alone would count it in every pool it
+    /// passes through. The lock time behind the active stake is what stops that.
+    function test_s8_longStakeCycledThroughPoolsWithShortStake() public {
+        (address sA, uint256 pA) = _seller("cycleA");
+        (address sB, uint256 pB) = _seller("cycleB");
+        (address sC, uint256 pC) = _seller("cycleC");
+        address attacker = makeAddr("cycler");
+        _stake(attacker, pA, 1_000_000, 1);
+        _stake(attacker, pB, 1_000_000, 1);
+        _stake(attacker, pC, 1_000_000, 1);
+        _honestEpoch();
+        _next();
+
+        uint256 long = _stake(attacker, pA, 1_000_000, 104); // active from the next epoch
+        uint256 usedA = _use(sA, pA, 10_000_000);
+        vm.prank(attacker);
+        long = pools.moveStake(long, pB);
+        uint256 usedB = _use(sB, pB, 10_000_000);
+        vm.prank(attacker);
+        long = pools.moveStake(long, pC);
+        uint256 usedC = _use(sC, pC, 10_000_000);
+        console2.log("s8  rewarded while the long stake is not active anywhere ($):", usedA, usedB, usedC);
+        assertEq(usedA + usedB + usedC, 0);
+        _honestEpoch();
+        _next();
+
+        // Active in the last pool now; restake the short stake and cycle again.
+        _stake(attacker, pA, 1_000_000, 1);
+        _stake(attacker, pB, 1_000_000, 1);
+        _honestEpoch();
+        _next();
+        uint256 limit = _limit(sC);
+        usedC = _use(sC, pC, 10_000_000);
+        vm.prank(attacker);
+        long = pools.moveStake(long, pA);
+        usedA = _use(sA, pA, 10_000_000);
+        vm.prank(attacker);
+        long = pools.moveStake(long, pB);
+        usedB = _use(sB, pB, 10_000_000);
+        console2.log("s8  one pool's limit / rewarded in the three pools ($):", limit, usedC, usedA + usedB);
+        assertEq(usedC, limit);
+        assertEq(usedA + usedB, 0);
+    }
+
+    /// What the pool totals cannot rule out: a long position's spare lock time can stand behind
+    /// short stake in the same pool while another long stake is on its way in. The total stays
+    /// within the stake active in the pool and within its lock time.
+    function test_s8_spareLockTimeBoundsWhatShortStakeCanBack() public {
+        (, uint256 pA) = _seller("anchorA");
+        address attacker = makeAddr("anchorStaker");
+        _stake(attacker, pA, 250_000, 104);
+        _stake(attacker, pA, 1_000_000, 1);
+        _honestEpoch();
+        _next();
+
+        assertEq(_eff(pA), 250_000);
+        _stake(attacker, pA, 1_000_000, 104); // not active yet
+        uint256 counted = _eff(pA);
+        uint256 e = currentEpoch();
+        uint256 active = pools.poolActiveStakeAtEpoch(pA, e) / ANTS;
+        uint256 power = pools.poolWeightAtEpoch(pA, e) / ANTS;
+        console2.log("s8  truly committed / counted / active now (ANTS):", uint256(250_000), counted, active);
+        assertLe(counted, active);
+        assertLe(counted * (COMMITMENT + 1), power);
     }
 }

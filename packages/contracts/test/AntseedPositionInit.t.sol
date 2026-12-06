@@ -9,27 +9,7 @@ import { AntseedPositionInit } from "../sellers/AntseedPositionInit.sol";
 import { AntseedSellerPools } from "../sellers/AntseedSellerPools.sol";
 import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
 import { MockERC8004Registry } from "./mocks/MockERC8004Registry.sol";
-
-contract MockLegacySellerStaking {
-    mapping(address => uint256) public sellerAgentId;
-    mapping(address => bool) public stakedAboveMin;
-
-    function setAgent(address seller, uint256 agentId) external {
-        sellerAgentId[seller] = agentId;
-    }
-
-    function setStakedAboveMin(address seller, bool value) external {
-        stakedAboveMin[seller] = value;
-    }
-
-    function getAgentId(address seller) external view returns (uint256) {
-        return sellerAgentId[seller];
-    }
-
-    function isStakedAboveMin(address seller) external view returns (bool) {
-        return stakedAboveMin[seller];
-    }
-}
+import { MockLegacySellerStaking } from "./mocks/MockLegacySellerStaking.sol";
 
 contract MockSellerOperatorsForInit {
     mapping(address => bool) public isOperator;
