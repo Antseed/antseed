@@ -6868,6 +6868,92 @@ const answer = (content = 'ok') => ({ choices: [{ message: { content }, finish_r
 const modelRequest = () => makeProxyRequest({ body: { model: 'gpt-5', messages: [] } })
 const sellerHealthOf = (proxy: BuyerProxy, peer: PeerInfo, now: number) => (proxy as any)._sellerHealth.stats(peer.peerId, (proxy as any)._healthServiceKey('gpt-5'), now)
 
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+/** What the payment wait below adds when it is wrongly timed as the seller's. */
+const PAYMENT_WAIT_MS = 400
+
+test('the seller is timed from when the node says it began, not from before a payment wait', async () => {
+  const clock = makeTestClock()
+  const { cheap } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }, options: { onSellerStart?: (at: number | null) => void }) => {
+    // The 402 and the channel it opens, before the attempt the seller answers goes out.
+    await wait(PAYMENT_WAIT_MS)
+    options.onSellerStart?.(Date.now())
+    return jsonResponse(request.requestId, 200, answer())
+  }
+
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  const health = sellerHealthOf(proxy, cheap, clock.now())
+  assert.equal(health.successes, 1)
+  assert.ok(health.firstTokenMs < PAYMENT_WAIT_MS / 2, `the payment wait was timed as the seller's: ${health.firstTokenMs} ms`)
+})
+
+test('a streamed answer is timed from when the node says the seller began', async () => {
+  const clock = makeTestClock()
+  const { cheap } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: SerializedHttpRequest,
+    callbacks: {
+      onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void
+      onResponseChunk: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void
+    },
+    options: { onSellerStart?: (at: number | null) => void },
+  ) => {
+    await wait(PAYMENT_WAIT_MS)
+    options.onSellerStart?.(Date.now())
+    const headers = { 'content-type': 'text/event-stream' }
+    const text = Buffer.from('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+    callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    callbacks.onResponseChunk({ requestId: request.requestId, data: text, done: false })
+    callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true })
+    return { requestId: request.requestId, statusCode: 200, headers, body: text }
+  }
+
+  await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', messages: [], stream: true } }))
+  const health = sellerHealthOf(proxy, cheap, clock.now())
+  assert.equal(health.successes, 1)
+  assert.ok(health.firstTokenMs < PAYMENT_WAIT_MS / 2, `the payment wait was timed as the seller's: ${health.firstTokenMs} ms`)
+})
+
+test('an answer the node cannot time still counts as a success, with no time recorded', async () => {
+  const clock = makeTestClock()
+  const { cheap } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }, options: { onSellerStart?: (at: number | null) => void }) => {
+    await wait(PAYMENT_WAIT_MS)
+    options.onSellerStart?.(null)
+    return jsonResponse(request.requestId, 200, answer())
+  }
+
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  const health = sellerHealthOf(proxy, cheap, clock.now())
+  assert.equal(health.successes, 1)
+  assert.equal(health.firstTokenMs, null)
+})
+
+test('a free seller is timed', async () => {
+  const clock = makeTestClock()
+  const free = makePeer('d', ['openai'])
+  free.reputationScore = 80
+  const zero = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
+  free.providerPricing = { openai: { defaults: zero, services: { 'gpt-5': zero } } }
+  free.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } }
+  const proxy = makeBuyerProxyWithPeers([free], [free], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }, options: { onSellerStart?: (at: number | null) => void }) => {
+    options.onSellerStart?.(Date.now())
+    await wait(PAYMENT_WAIT_MS)
+    return jsonResponse(request.requestId, 200, answer())
+  }
+
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  const health = sellerHealthOf(proxy, free, clock.now())
+  assert.equal(health.successes, 1)
+  assert.ok(health.firstTokenMs >= PAYMENT_WAIT_MS - 50, `a free seller's own time is recorded: ${health.firstTokenMs} ms`)
+})
+
 test('a seller that rejects a request another seller serves loses its place to a slightly pricier seller', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()

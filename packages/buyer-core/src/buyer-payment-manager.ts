@@ -1547,6 +1547,11 @@ export class BuyerPaymentManager {
     this._readChannelDeposit = reader;
   }
 
+  /** Whether a reserve top-up for this seller is queued or running. */
+  isTopUpInFlight(sellerPeerId: string): boolean {
+    return (this._topUpsQueued.get(sellerPeerId) ?? 0) > 0;
+  }
+
   /**
    * Whether this seller has a paid request running or a reserve top-up queued
    * or running. The channel reconcile pass leaves such a seller's session alone.

@@ -92,6 +92,15 @@ export interface RequestExecutionOptions {
    * bound to. A request that would go out on any other connection is refused before sending.
    */
   channelBinding?: string;
+  /**
+   * Called as each attempt goes out, with the time to measure the seller's answer from: the
+   * attempt's send, so a 402 and the channel it opens are not timed. Null when the seller may hold
+   * the attempt for a payment (its opening reserve is not confirmed yet, or the buyer's step of a
+   * top-up for it is queued or running), so the answer is not timed. The state is read as the
+   * attempt goes out; a request the seller holds while its own top-up transaction mines is still
+   * timed. The last call is for the answer returned.
+   */
+  onSellerStart?: (startedAt: number | null) => void;
 }
 
 export interface BuyerRequestHandlerConfig {
@@ -400,6 +409,14 @@ export class BuyerRequestHandler {
         cleanupConnectionListener();
         reject(error);
       };
+
+      if (options?.onSellerStart) {
+        // A paid request can wait at the seller for a reserve to land on-chain. When it may, the
+        // wait cannot be told apart from the seller's own time.
+        const paymentPending = Boolean(negotiator) && !isFreeService
+          && (negotiator!.bpm.isOpeningReservePending(peer.peerId) || negotiator!.bpm.isTopUpInFlight(peer.peerId));
+        options.onSellerStart(paymentPending ? null : Date.now());
+      }
 
       requestSent = true;
       mux.sendProxyRequest(

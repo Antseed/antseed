@@ -1951,7 +1951,7 @@ export class BuyerProxy {
   }
 
   /** A seller answered: count the success and how fast the answer came. */
-  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: { firstTokenMs: number; streamMs?: number; outputTokens: number; streamed: boolean }): void {
+  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing?: { firstTokenMs: number; streamMs?: number; outputTokens: number; streamed: boolean }): void {
     this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), this._now(), timing)
     this._schedulePeerStatePersist()
   }
@@ -5852,9 +5852,11 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, modelNotFound, responseFault, isVideo }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo }: {
         telemetry: ResponseTelemetry
         latencyMs: number
+        /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
+        sellerMs: number | null
         modelNotFound: boolean
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
@@ -5876,7 +5878,7 @@ export class BuyerProxy {
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
-        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: latencyMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
+        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, sellerMs === null ? undefined : { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
@@ -5991,6 +5993,11 @@ export class BuyerProxy {
         ? adaptPeerFaultErrorResponse(response, requestProtocol, { pinned, peerId: selectedPeer.peerId })
         : null
     const startTime = Date.now()
+    // When the attempt the seller answered went out, as the node reports it: the 402 and the
+    // channel it opened are not the seller's time. Null: the seller may have held it for a
+    // payment, so the answer is not timed.
+    let sellerStartedAt = startTime as number | null
+    const onSellerStart = (at: number | null): void => { sellerStartedAt = at }
     const attemptAbort = new AbortController()
     const attemptSignal = attemptTimeoutMs ? AbortSignal.any([requestSignal, attemptAbort.signal]) : requestSignal
     const attemptTimer = attemptTimeoutMs
@@ -6062,6 +6069,7 @@ export class BuyerProxy {
         }, {
           signal: attemptSignal,
           pinned,
+          onSellerStart,
           captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
           ...(buyerIdentity ? { buyerIdentity } : {}),
           ...(teeBinding ? { channelBinding: teeBinding } : {}),
@@ -6121,10 +6129,10 @@ export class BuyerProxy {
             estimatedCostUsd: fullTelemetry.estimatedCostUsd,
           })
         }
-        let streamTiming: { firstTokenMs: number; streamMs: number; outputTokens: number; streamed: true } | null = null
-        if (streamed && responseForClient.statusCode < 400) {
-          streamTiming = { firstTokenMs: firstFrameAt - startTime, streamMs: finishedAt - firstFrameAt, outputTokens: telemetry.usage.outputTokens, streamed: true }
-        }
+        const streamAnswered = streamed && responseForClient.statusCode < 400
+        const streamTiming = streamAnswered && sellerStartedAt !== null
+          ? { firstTokenMs: firstFrameAt - sellerStartedAt, streamMs: finishedAt - firstFrameAt, outputTokens: telemetry.usage.outputTokens, streamed: true }
+          : undefined
         const responseFault = responseFaultAttribution(responseForClient)
         const modelNotFound = !streamed
           && !isControlPlaneServicesPath(requestForPeer.path)
@@ -6165,7 +6173,7 @@ export class BuyerProxy {
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
               this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'stream interrupted')
             }
-          } else if (streamTiming) this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, streamTiming)
+          } else if (streamAnswered) this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, streamTiming)
           // Headers already sent to client, can't retry
           if (!res.writableEnded) {
             res.end()
@@ -6185,12 +6193,15 @@ export class BuyerProxy {
         }
 
         // Non-streamed response — check if retryable
-        return finishBufferedResponse(responseForClient, { telemetry, latencyMs, modelNotFound, responseFault, isVideo: false })
+        return finishBufferedResponse(responseForClient, {
+          telemetry, latencyMs, sellerMs: sellerStartedAt === null ? null : finishedAt - sellerStartedAt, modelNotFound, responseFault, isVideo: false,
+        })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
         const upstreamResponse = await this._node.sendRequest(selectedPeer, requestForPeer, {
           signal: attemptSignal,
           pinned,
+          onSellerStart,
           captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
           ...(buyerIdentity ? { buyerIdentity } : {}),
           ...(maxVideoCostUsdc !== null ? { maxVideoCostUsdc } : {}),
@@ -6228,7 +6239,8 @@ export class BuyerProxy {
         if (response.statusCode === 402) {
           response = inject402PeerId(response, selectedPeer.peerId)
         }
-        const latencyMs = Date.now() - startTime
+        const answeredAt = Date.now()
+        const latencyMs = answeredAt - startTime
         this._markModelActivity()
         traceFor(res)?.noteAnswered(Date.now(), response.statusCode, freeTierRefusal !== null, {
           body: response.body,
@@ -6272,7 +6284,9 @@ export class BuyerProxy {
           this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
         }
 
-        return finishBufferedResponse(response, { telemetry, latencyMs, modelNotFound, responseFault, isVideo: Boolean(videoRoute) })
+        return finishBufferedResponse(response, {
+          telemetry, latencyMs, sellerMs: sellerStartedAt === null ? null : answeredAt - sellerStartedAt, modelNotFound, responseFault, isVideo: Boolean(videoRoute),
+        })
       }
     } catch (err) {
       const latencyMs = Date.now() - startTime

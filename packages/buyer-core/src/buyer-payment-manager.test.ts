@@ -106,3 +106,18 @@ describe('BuyerPaymentManager opening reserve', () => {
     expect(manager.isOpeningReservePending(SELLER)).toBe(false);
   });
 });
+
+describe('BuyerPaymentManager top-up in flight', () => {
+  it('counts a top-up only while it is queued or running, including one that ends without topping up', async () => {
+    const manager = newPaymentManager();
+    const mux = { sendSpendingAuth: () => {} } as unknown as PaymentMux;
+    expect(manager.isTopUpInFlight(SELLER)).toBe(false);
+
+    // No session to top up: the top-up is skipped.
+    const first = manager.topUpReserve(SELLER, mux);
+    const second = manager.topUpReserve(SELLER, mux);
+    expect(manager.isTopUpInFlight(SELLER)).toBe(true);
+    await Promise.all([first, second]);
+    expect(manager.isTopUpInFlight(SELLER)).toBe(false);
+  });
+});
