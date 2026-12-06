@@ -82,6 +82,29 @@ describe('HttpRelay user agent', () => {
     expect(sent['user-agent']).toBe('example-seller/2');
   });
 
+  it("forwards the buyer's user agent when it is the client the plugin forwards", async () => {
+    const sent = await relayFrom({ 'User-Agent': 'claude-cli/1.0.0 (external, cli)' }, { forwardClientUserAgent: /^claude-cli\// });
+    expect(sent['user-agent']).toBe('claude-cli/1.0.0 (external, cli)');
+  });
+
+  it("drops any other buyer user agent even when the plugin forwards one client's", async () => {
+    const sent = await relayFrom({ 'user-agent': 'Python-urllib/3.12' }, { forwardClientUserAgent: /^claude-cli\// });
+    expect(sent['user-agent']).toBe(SELLER_UA);
+  });
+
+  it("sends the seller's user agent when a forwarding plugin's buyer sent none", async () => {
+    const sent = await relayFrom({}, { forwardClientUserAgent: /^claude-cli\// });
+    expect(sent['user-agent']).toBe(SELLER_UA);
+  });
+
+  it('prefers a user agent the plugin forces in extraHeaders over a forwarded client', async () => {
+    const sent = await relayFrom(
+      { 'user-agent': 'claude-cli/1.0.0 (external, cli)' },
+      { forwardClientUserAgent: /^claude-cli\//, extraHeaders: { 'User-Agent': 'claude-cli/2.0.0' } },
+    );
+    expect(sent['user-agent']).toBe('claude-cli/2.0.0');
+  });
+
   it("sends the seller's user agent to a fallback upstream too", async () => {
     const primary = createServer((req, res) => { req.resume(); res.writeHead(503); res.end(); });
     await new Promise<void>((resolve) => primary.listen(0, '127.0.0.1', resolve));

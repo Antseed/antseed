@@ -76,6 +76,8 @@ const plugin: AntseedProviderPlugin = {
         allowedServices,
         serviceRewriteMap,
         extraHeaders: { 'anthropic-beta': 'oauth-2025-04-20' },
+        // Anthropic rejects newer models by the Claude Code version in the buyer's `claude-cli/<version>`.
+        forwardClientUserAgent: /^claude-cli\//,
       },
     });
   },

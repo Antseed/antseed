@@ -42,6 +42,14 @@ export interface RelayConfig {
   /** Headers set only when the request does not carry them (any case; a blank value counts as missing). */
   defaultHeaders?: Record<string, string>;
   /**
+   * A buyer User-Agent that matches is sent upstream instead of the seller's; any other buyer
+   * User-Agent is still dropped. Only for a login that belongs to one client app, whose upstream
+   * reads that app's User-Agent (Anthropic rejects newer models by the Claude Code version in
+   * `claude-cli/<version>`). A public API never sets it: bot protection in front of it may refuse
+   * a buyer's client. A User-Agent the plugin sets in `extraHeaders` or `extraHeadersProvider` wins.
+   */
+  forwardClientUserAgent?: RegExp;
+  /**
    * Top-level JSON body fields to drop, given the path sent upstream (no query string) and the
    * model the upstream will see (after alias rewrite and pin). For fields the upstream's own
    * standard rejects for that model. Runs before `injectJsonFields`.
@@ -169,7 +177,7 @@ function findNonBlankHeader(headers: Record<string, string> | undefined, name: s
 
 /**
  * Resolves the upstream User-Agent case-insensitively across seller sources
- * (dynamic override > static override > configured default > built-in default),
+ * (dynamic override > static override > forwarded client > configured default > built-in default),
  * removing all existing case variants before writing the selected header.
  */
 function applySellerUserAgent(
@@ -484,7 +492,12 @@ export class HttpRelay {
     for (const [name, value] of Object.entries(this._config.defaultHeaders ?? {})) {
       setHeaderDefault(headers, name, value);
     }
-    applySellerUserAgent(headers, [providedHeaders, this._config.extraHeaders, this._config.defaultHeaders]);
+    // Only a buyer that is the login's own client app keeps its User-Agent (`forwardClientUserAgent`).
+    const clientUserAgent = getHeader(request.headers, 'user-agent').trim();
+    const forwardedClient = clientUserAgent && this._config.forwardClientUserAgent?.test(clientUserAgent)
+      ? { 'user-agent': clientUserAgent }
+      : undefined;
+    applySellerUserAgent(headers, [providedHeaders, this._config.extraHeaders, forwardedClient, this._config.defaultHeaders]);
     const pinnedModel = pinnedUpstreamModel(request);
 
     // Normalize the requested service into the upstream model for both JSON
@@ -680,7 +693,7 @@ export class HttpRelay {
         }
       }
       // A refresh that names no User-Agent keeps the one the plugin supplied for the first attempt.
-      applySellerUserAgent(retryHeaders, [refreshedHeaders, providedHeaders, this._config.extraHeaders, this._config.defaultHeaders]);
+      applySellerUserAgent(retryHeaders, [refreshedHeaders, providedHeaders, this._config.extraHeaders, forwardedClient, this._config.defaultHeaders]);
       // The same filter as the first request, so the retry sends upstream only what it would.
       currentHeaders = stripRelayRequestHeaders(retryHeaders, {
         stripHeaderPrefixes: stripPrefixes,
