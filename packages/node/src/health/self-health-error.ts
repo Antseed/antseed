@@ -107,13 +107,23 @@ function upstreamErrorMessage(body: string): string {
  * about the seller's account. Cloudflare answers a script client with
  * `error code: 1010` as text. Its HTML page says "used Cloudflare to restrict
  * access" in the title (its firewall's older page: "Attention Required! |
- * Cloudflare"), near the top of the body the seller reads, and its code further
- * down. A JSON error is the upstream's own, even with Cloudflare in front of it.
+ * Cloudflare"; its challenge page: "Just a moment..."), near the top of the body
+ * the seller reads, and its code further down. A client that accepts JSON gets
+ * the block as JSON with `cloudflare_error: true` and its `error_code`; any other
+ * JSON error is the upstream's own, even with Cloudflare in front of it.
  */
 export function upstreamBotBlock(statusCode: number, body: string): string | null {
-  if (statusCode !== 403 || tryParseJsonObject(new TextEncoder().encode(body))) return null;
+  if (statusCode !== 403) return null;
+  const json = tryParseJsonObject(new TextEncoder().encode(body));
+  if (json) {
+    const jsonCode = json['error_code'];
+    return json['cloudflare_error'] === true && typeof jsonCode === 'number' && jsonCode >= 1000 && jsonCode <= 1999
+      ? `Cloudflare error ${jsonCode}`
+      : null;
+  }
   const code = /^\s*error code:\s*(1\d{3})\s*$/i.exec(body)?.[1];
   if (code) return `Cloudflare error ${code}`;
+  if (/<title>\s*Just a moment\.\.\.\s*<\/title>/i.test(body)) return 'Cloudflare challenge page';
   if (!/<title>[^<]*(?:used Cloudflare to restrict access|Attention Required! \| Cloudflare)/i.test(body)) return null;
   const pageCode = /cf-error-code[^>]*>\s*(1\d{3})\s*</i.exec(body)?.[1];
   return pageCode ? `Cloudflare error ${pageCode}` : 'Cloudflare error page';

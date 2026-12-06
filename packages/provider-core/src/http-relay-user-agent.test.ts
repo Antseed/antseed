@@ -105,6 +105,28 @@ describe('HttpRelay user agent', () => {
     expect(sent['user-agent']).toBe('claude-cli/2.0.0');
   });
 
+  it('forwards a matching buyer user agent on every request when the pattern has a g flag', async () => {
+    const { baseUrl, seen } = await upstream();
+    const relay = new HttpRelay({
+      baseUrl,
+      authHeaderName: 'authorization',
+      authHeaderValue: 'Bearer sk-seller',
+      maxConcurrency: 1,
+      allowedServices: [],
+      forwardClientUserAgent: /^claude-cli\//g,
+    }, { onResponse: () => undefined });
+    for (const requestId of ['req-ua-1', 'req-ua-2']) {
+      await relay.handleRequest({
+        requestId,
+        method: 'POST',
+        path: '/v1/chat/completions',
+        headers: { 'content-type': 'application/json', 'user-agent': 'claude-cli/1.0.0 (external, cli)' },
+        body: new TextEncoder().encode(JSON.stringify({ model: 'example-model', messages: [] })),
+      });
+    }
+    expect(seen.map((headers) => headers['user-agent'])).toEqual(['claude-cli/1.0.0 (external, cli)', 'claude-cli/1.0.0 (external, cli)']);
+  });
+
   it("sends the seller's user agent to a fallback upstream too", async () => {
     const primary = createServer((req, res) => { req.resume(); res.writeHead(503); res.end(); });
     await new Promise<void>((resolve) => primary.listen(0, '127.0.0.1', resolve));

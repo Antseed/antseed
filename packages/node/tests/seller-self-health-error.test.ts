@@ -131,11 +131,19 @@ describe('seller self health error', () => {
     const shortPage = `${title}</head><body><h1>Error <span class="cf-error-code">1010</span></h1></body></html>`;
     // The firewall's older block page has its own title.
     const firewallPage = '<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body><span class="cf-error-code">1020</span></body></html>';
+    const challengePage = '<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title></head><body></body></html>';
+    // What Cloudflare sends a client that accepts JSON (RFC 9457 problem details).
+    const problemJson = JSON.stringify({
+      type: 'https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1010/',
+      title: 'Error 1010: Access denied', status: 403, error_code: 1010, cloudflare_error: true, retryable: false,
+    });
     for (const [headers, body, block] of [
       [{ 'content-type': 'text/plain' }, 'error code: 1010', 'Cloudflare error 1010'],
       [{ 'content-type': 'text/html' }, shortPage, 'Cloudflare error 1010'],
       [{ 'content-type': 'text/html' }, cutPage, 'Cloudflare error page'],
       [{ 'content-type': 'text/html' }, firewallPage, 'Cloudflare error 1020'],
+      [{ 'content-type': 'text/html' }, challengePage, 'Cloudflare challenge page'],
+      [{ 'content-type': 'application/problem+json' }, problemJson, 'Cloudflare error 1010'],
     ] as const) {
       const provider = makeProvider('p', 403);
       provider.handleRequest = vi.fn(async (req) => ({

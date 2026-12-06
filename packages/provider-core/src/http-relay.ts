@@ -494,7 +494,9 @@ export class HttpRelay {
     }
     // Only a buyer that is the login's own client app keeps its User-Agent (`forwardClientUserAgent`).
     const clientUserAgent = getHeader(request.headers, 'user-agent').trim();
-    const forwardedClient = clientUserAgent && this._config.forwardClientUserAgent?.test(clientUserAgent)
+    // `search`, not `test`: `test` moves the `lastIndex` of a `g` or `y` regex, so every other request would miss.
+    const forwardPattern = this._config.forwardClientUserAgent;
+    const forwardedClient = clientUserAgent && forwardPattern && clientUserAgent.search(forwardPattern) >= 0
       ? { 'user-agent': clientUserAgent }
       : undefined;
     applySellerUserAgent(headers, [providedHeaders, this._config.extraHeaders, forwardedClient, this._config.defaultHeaders]);

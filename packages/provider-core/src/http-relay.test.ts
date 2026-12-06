@@ -173,6 +173,38 @@ describe('HttpRelay', () => {
     }
   });
 
+  it("keeps a forwarded buyer's User-Agent on a 401 retry", async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    const relay = new HttpRelay(
+      makeConfig({
+        authHeaderName: 'authorization',
+        authHeaderValue: '',
+        retryOn401: true,
+        tokenProvider: {
+          getToken: async () => 'token-1',
+          forceRefresh: async () => 'token-2',
+        },
+        extraHeadersProvider: async () => ({ 'chatgpt-account-id': 'account-1' }),
+        forwardClientUserAgent: /^codex/i,
+      }),
+      { onResponse: () => undefined },
+    );
+
+    await relay.handleRequest(makeRequest({
+      headers: { 'content-type': 'application/json', 'User-Agent': 'codex_cli_rs/0.1.0' },
+    }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const call of fetchMock.mock.calls) {
+      const sent = (call as [string, RequestInit])[1].headers as Record<string, string>;
+      expect(Object.keys(sent).filter((key) => key.toLowerCase() === 'user-agent')).toHaveLength(1);
+      expect(new Headers(sent).get('user-agent')).toBe('codex_cli_rs/0.1.0');
+    }
+  });
+
   it.each([
     ['non-blank static', 'static-plugin/1.0'],
     ['blank static', '   '],
