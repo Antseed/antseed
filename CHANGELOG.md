@@ -16,7 +16,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Desktop: on macOS the app icon is now an `824x824` shape on a `1024x1024` canvas, the size Apple's macOS app icon template uses, instead of `928x928`, so it no longer looks larger than other apps in the Dock. Packaged macOS builds no longer replace the app's own bundle icon with a bitmap at launch (`app.dock.setIcon`); development runs still do, since they would otherwise show Electron's icon. Windows and Linux icons are unchanged.
+- Desktop: on macOS the Dock icon no longer grows when the app starts. Packaged builds used to replace the app's own icon, which macOS draws at the size of other apps, with a larger bitmap at launch (`app.dock.setIcon`); they now keep it, and only development runs still set one. The macOS icon is also redrawn as an `824x824` shape on a `1024x1024` canvas, the size Apple's macOS app icon template uses, instead of `928x928`, so it is the right size where macOS shows it as is. Windows and Linux icons are unchanged.
 
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
 

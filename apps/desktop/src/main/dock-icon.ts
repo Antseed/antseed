@@ -1,21 +1,37 @@
 /**
- * macOS Dock and app icon selection rules.
+ * macOS Dock and app icon selection.
  *
- * Packaged macOS `.app` bundles already ship `Contents/Resources/icon.icns` via
- * `CFBundleIconFile`. Calling `app.dock.setIcon()` at runtime replaces that
- * native bundle icon with a raw bitmap and bypasses macOS IconServices (which
- * breaks system squircle/Liquid Glass styling on macOS 26+ and causes the Dock
- * icon to jump size on launch). Only set the Dock icon at runtime in unpackaged
- * dev runs where the host bundle is still Electron.app.
+ * A packaged `.app` already carries its icon (`Contents/Resources/icon.icns`,
+ * named by `CFBundleIconFile`), and macOS draws the Dock tile from it.
+ * `app.dock.setIcon()` replaces that tile with a bitmap for as long as the app
+ * runs, so it is only used in unpackaged development runs, where the bundle is
+ * Electron.app and the Dock would otherwise show Electron's icon.
  */
 export function shouldSetMacDockIcon(platform: NodeJS.Platform, isPackaged: boolean): boolean {
   return platform === 'darwin' && !isPackaged;
 }
 
+/** The part of Electron's `app.dock` this module uses. */
+export interface DockIconSetter {
+  setIcon(image: string): void;
+}
+
+/** Sets the Dock icon when {@link shouldSetMacDockIcon} allows it. Returns whether it did. */
+export function applyMacDockIcon(
+  dock: DockIconSetter | undefined,
+  platform: NodeJS.Platform,
+  isPackaged: boolean,
+  iconPath: string | undefined,
+): boolean {
+  if (!dock || !iconPath || !shouldSetMacDockIcon(platform, isPackaged)) return false;
+  dock.setIcon(iconPath);
+  return true;
+}
+
 /**
- * Asset filename preference order for the app icon on a given platform.
- * macOS uses a dedicated 1024x1024 asset with Apple's 824x824 squircle grid
- * (100px inset on every side); Windows and Linux keep `antseed-dock-icon.png`.
+ * Asset file names to try for the app icon, in order. macOS uses a 1024x1024
+ * asset with the shape at 824x824 (a 100px margin on every side), the size of
+ * Apple's macOS app icon template; Windows and Linux keep `antseed-dock-icon.png`.
  */
 export function appIconAssetCandidates(platform: NodeJS.Platform): readonly string[] {
   return platform === 'darwin'
