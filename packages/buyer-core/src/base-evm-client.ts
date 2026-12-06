@@ -291,6 +291,11 @@ export const ERC20_ABI = [
 const GAS_BUFFER_NUMERATOR = 130n;
 const GAS_BUFFER_DENOMINATOR = 100n;
 
+/** The gas limit a write is sent with: `eth_estimateGas` plus the 30% buffer. */
+export function bufferedGasLimit(estimated: bigint): bigint {
+  return (estimated * GAS_BUFFER_NUMERATOR) / GAS_BUFFER_DENOMINATOR;
+}
+
 /** Tip used when no RPC reports one: about a normal Base tip (0.001 gwei), not ethers' 1 gwei fallback. */
 export const DEFAULT_PRIORITY_FEE_WEI = 1_000_000n;
 
@@ -567,7 +572,7 @@ export abstract class BaseEvmClient {
     return this._sendWithNonce(signerAddress, async (nonce) => {
       populated.nonce = nonce;
       const estimated = await connected.estimateGas(populated);
-      populated.gasLimit = (estimated * GAS_BUFFER_NUMERATOR) / GAS_BUFFER_DENOMINATOR;
+      populated.gasLimit = bufferedGasLimit(estimated);
       if (populated.maxFeePerGas == null && populated.gasPrice == null) Object.assign(populated, await this._feeFields());
       return connected.sendTransaction(populated);
     }, owner);

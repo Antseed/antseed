@@ -6,13 +6,32 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Protocol, Node: sellers can announce the reasoning efforts a service supports, as `capabilities.reasoningEfforts` (their upstream's own labels, at most 32, each 1 to 64 visible ASCII characters): the values a request may send as `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses or `output_config.effort` on Anthropic Messages. Metadata version 19 carries the list; buyers on older releases keep seeing the service without it. An empty list means none.
+
 ### Changed
 
+- Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
 - Building from source needs pnpm 12 (`packageManager` pins 12.26.0; pnpm 9 no longer gets fixes). The settings that were in `package.json#pnpm` and `.npmrc` now live in `pnpm-workspace.yaml`, and the dependencies allowed to run install scripts are the ones set to `true` under its `allowBuilds`. The Nix flake builds the same pnpm release. The `PR guard` check now also fails, for authors outside the team, on a change to a workspace setting other than `packages`, `catalog` and `catalogs`, on a pnpm settings file, lockfile, `.npmrc` or pnpmfile anywhere but the root workspace file and lockfile, on a change to the pnpm version or a runtime in a `package.json` or in the lockfile, and on YAML in the workspace file that pnpm could read differently. For every author, it fails on a lockfile package whose tarball URL is not the npm registry's URL for that package.
+
+## 2026-12-05 — CLI 0.1.274, Node 0.2.201
+
+### Packages
+
+- `@antseed/cli@0.1.274`
+- `@antseed/node@0.2.201`
+- `@antseed/ants@0.1.87`
+- `@antseed/buyer-core@0.1.62`
+- `@antseed/payments@0.1.128`
+- `@antseed/web-sdk@0.1.56`
 
 ### Fixed
 
 - CLI: USDC amounts typed into `buyer withdraw`, `buyer deposit`, `buyer sweep` and `seller legacy stake` are now parsed exactly, without floating point. An amount that is not a plain decimal number (`5,5`, `5abc`, `1e3`), has more than 6 decimals, or rounds to 0 base units is rejected instead of being read as a different amount. `buyer sweep --amount ""` is now rejected instead of sweeping the whole balance. `buyer withdraw` now reports a bad amount instead of crashing.
+- Buyers (`@antseed/node`, and the CLI, desktop and gateway through it): a connection to a seller is no longer closed with "Keepalive timeout" while a large response is still arriving. The seller's keepalive Pong waits behind the response, so on a slow link a response that took longer than about 35 seconds to arrive was cut although data was moving. A Ping now counts as missed only when no bytes arrived from the seller since the last Pong or Pong timeout. Bytes count as they arrive, also before an encrypted record is complete. A seller that is really gone is still detected, even while the buyer keeps sending to it.
+- Deposit sweeps (`@antseed/node`, and the CLI, desktop and gateway through it): a buyer's USDC top-up no longer sits unswept for many minutes when a relayer accepts the sweep and then cannot send it. A buyer used to stop offering the sweep at the first relayer that answered "submitted" and wait for its next retry, so a few relayers whose wallets were too low on ETH for gas could stall a top-up round after round. The buyer now offers the same sweep to the next relayer when the one that accepted it reports a failure within a few seconds.
+- Sellers (`@antseed/node`, CLI): a seller whose wallet holds too little ETH to pay the gas for a buyer's deposit sweep now declines the sweep instead of accepting it and failing, so the buyer moves on to another relayer at once. `antseed seller start` prints a line when it declines a sweep for lack of ETH, or when sending a relayed sweep fails, so the operator knows to add ETH on Base.
 
 ## 2026-12-03 — provider-openai-responses 0.1.62
 
