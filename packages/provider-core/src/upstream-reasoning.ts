@@ -118,9 +118,10 @@ export function listingHost(url: string): string {
 
 /**
  * One log line for an upstream that could not be read at start, so a seller sees
- * why no list is announced. It names the host and a fixed `endpoint` label, never
- * the configured path, which can hold a credential.
+ * why no list is announced for the services that read would have filled (services
+ * filled from another answer keep theirs). It names the host and a fixed `endpoint`
+ * label, never the configured path, which can hold a credential.
  */
 export function warnUnreadListing(baseUrl: string, endpoint: string): void {
-  console.warn(`reasoning efforts: could not read ${endpoint} on ${listingHost(baseUrl)}; announcing no list`);
+  console.warn(`reasoning efforts: could not read ${endpoint} on ${listingHost(baseUrl)}; announcing no list for the services it would have filled`);
 }

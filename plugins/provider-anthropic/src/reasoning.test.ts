@@ -157,7 +157,7 @@ describe('reasoning efforts from the Models API', () => {
       expect(provider.serviceCapabilities?.['model-a']?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
       expect(provider.serviceCapabilities?.unknown).toBeUndefined();
       expect(warn.mock.calls.map((call) => String(call[0])))
-        .toEqual(['reasoning efforts: could not read /v1/models/{model_id} for 1 model on api.anthropic.com; announcing no list']);
+        .toEqual(['reasoning efforts: could not read /v1/models/{model_id} for 1 model on api.anthropic.com; announcing no list for the services it would have filled']);
 
       warn.mockClear();
       const fetchMock = mockFetch(() => json({ type: 'error', error: { type: 'api_error' } }, 500));
@@ -187,7 +187,7 @@ describe('reasoning efforts from the Models API', () => {
         });
         expect(provider.serviceCapabilities?.['model-a']).toEqual({ contextWindow: 200000 });
         const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('reasoning efforts:'));
-        expect(lines).toEqual(['reasoning efforts: could not read /v1/models on api.anthropic.com; announcing no list']);
+        expect(lines).toEqual(['reasoning efforts: could not read /v1/models on api.anthropic.com; announcing no list for the services it would have filled']);
         expect(lines[0]).not.toContain('sk-ant-test');
       }
     } finally {
@@ -204,7 +204,7 @@ describe('reasoning efforts from the Models API', () => {
       const provider = await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'model-a,model-b' });
       expect(provider.serviceCapabilities?.['model-a']?.reasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
       expect(provider.serviceCapabilities?.['model-b']).toBeUndefined();
-      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual(['reasoning efforts: could not read /v1/models on api.anthropic.com; announcing no list']);
+      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual(['reasoning efforts: could not read /v1/models on api.anthropic.com; announcing no list for the services it would have filled']);
     } finally {
       warn.mockRestore();
     }

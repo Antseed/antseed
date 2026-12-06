@@ -133,7 +133,7 @@ describe('a local server that does not answer', () => {
         expect(provider.serviceCapabilities?.example).toEqual({ contextWindow: 32000 });
         // One line for the server however many models failed, with the host only.
         const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('reasoning efforts:'));
-        expect(lines).toEqual(['reasoning efforts: could not read /props or /api/show on localhost:11434; announcing no list']);
+        expect(lines).toEqual(['reasoning efforts: could not read /props or /api/show on localhost:11434; announcing no list for the services it would have filled']);
         expect(lines[0]).not.toContain('local-key');
       }
     } finally {
@@ -144,9 +144,10 @@ describe('a local server that does not answer', () => {
   it('never logs the configured base path, which can hold a key', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
-      mockServer({});
+      // Every request under the base path fails, so the read is reported.
+      globalThis.fetch = vi.fn().mockImplementation(async () => json({ error: 'boom' }, 500)) as unknown as typeof fetch;
       await startedProvider({ LOCAL_LLM_BASE_URL: 'http://localhost:8080/key-sk-path-secret', ANTSEED_ALLOWED_SERVICES: 'example' });
-      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual(['reasoning efforts: could not read /props or /api/show on localhost:8080; announcing no list']);
+      expect(warn.mock.calls.map((call) => String(call[0]))).toEqual(['reasoning efforts: could not read /props or /api/show on localhost:8080; announcing no list for the services it would have filled']);
     } finally {
       warn.mockRestore();
     }
@@ -160,6 +161,36 @@ describe('a local server that does not answer', () => {
     expect(provider.serviceCapabilities).toEqual({});
     await provider.fillCapabilities?.();
     expect(provider.serviceCapabilities?.example?.reasoningEfforts).toEqual(['none', 'low', 'medium', 'high']);
+  });
+
+  it('logs nothing for a server with neither endpoint (vLLM, SGLang): both answer 404 or 405', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      for (const missing of [notFound, () => new Response('Method Not Allowed', { status: 405 })]) {
+        warn.mockClear();
+        mockServer({ props: missing, show: missing });
+        const provider = await startedProvider({
+          ANTSEED_ALLOWED_SERVICES: 'example',
+          ANTSEED_SERVICE_CAPABILITIES_JSON: '{"example":{"contextWindow":32000}}',
+        });
+        expect(provider.serviceCapabilities?.example).toEqual({ contextWindow: 32000 });
+        expect(warn.mock.calls.filter((call) => String(call[0]).startsWith('reasoning efforts:'))).toEqual([]);
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('still logs when one endpoint is missing and the other fails', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      mockServer({ props: notFound, show: () => json({ error: 'boom' }, 500) });
+      await startedProvider({ ANTSEED_ALLOWED_SERVICES: 'example' });
+      expect(warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('reasoning efforts:')))
+        .toEqual(['reasoning efforts: could not read /props or /api/show on localhost:11434; announcing no list for the services it would have filled']);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('logs nothing when the server answers without levels', async () => {

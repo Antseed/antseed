@@ -150,7 +150,7 @@ describe('reasoning efforts from the upstream model listing', () => {
         expect(fetchMock).not.toHaveBeenCalled();
         expect(provider.serviceCapabilities?.['reasoner-c']).toBeUndefined();
         expect(warn.mock.calls.map((call) => String(call[0]))).toEqual([
-          'reasoning efforts: could not read the model listing (its path rewrite is not a path on the base URL) on upstream.example; announcing no list',
+          'reasoning efforts: could not read the model listing (its path rewrite is not a path on the base URL) on upstream.example; announcing no list for the services it would have filled',
         ]);
       }
     } finally {
@@ -166,7 +166,7 @@ describe('reasoning efforts from the upstream model listing', () => {
       mockFetch(() => json({ error: 'unauthorized' }, 401));
       await startedProvider({ OPENAI_BASE_URL: 'https://upstream.example/key-sk-path-secret', ANTSEED_ALLOWED_SERVICES: 'reasoner-c' });
       const lines = warn.mock.calls.map((call) => String(call[0]));
-      expect(lines).toEqual(['reasoning efforts: could not read the model listing on upstream.example; announcing no list']);
+      expect(lines).toEqual(['reasoning efforts: could not read the model listing on upstream.example; announcing no list for the services it would have filled']);
     } finally {
       warn.mockRestore();
     }
@@ -307,6 +307,28 @@ describe('reasoning efforts from the upstream model listing', () => {
     expect(on.serviceCapabilities?.['qwen3-5-397b-a17b']?.reasoningEfforts).toEqual(['none', 'low', 'medium', 'high']);
   });
 
+  it('fills nothing when the body injection turns thinking off the way other upstreams do', async () => {
+    const fetchMock = mockFetch(() => json(effortListing));
+    const start = (inject: unknown) => startedProvider({
+      OPENAI_BASE_URL: 'https://upstream.example',
+      ANTSEED_ALLOWED_SERVICES: 'reasoner-c',
+      OPENAI_BODY_INJECT_JSON: JSON.stringify(inject),
+    });
+    for (const off of [
+      { thinking: { type: 'disabled' } },
+      { enable_thinking: false },
+      { chat_template_kwargs: { enable_thinking: false } },
+      { chat_template_kwargs: { thinking: false } },
+    ]) {
+      const provider = await start(off);
+      expect(provider.fillCapabilities, JSON.stringify(off)).toBeUndefined();
+      expect(provider.serviceCapabilities?.['reasoner-c'], JSON.stringify(off)).toBeUndefined();
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    const on = await start({ thinking: { type: 'enabled' }, enable_thinking: true, chat_template_kwargs: { enable_thinking: true } });
+    expect(on.serviceCapabilities?.['reasoner-c']?.reasoningEfforts).toEqual(['low', 'high', 'max']);
+  });
+
   it('keeps what the seller configured and never fills reasoning false', async () => {
     mockFetch(() => json(effortListing));
     const provider = await startedProvider({
@@ -357,7 +379,7 @@ describe('reasoning efforts from the upstream model listing', () => {
         expect(provider.serviceCapabilities?.['reasoner-c']).toEqual({ contextWindow: 64000 });
         // A read that failed says so in one line, with the host only; an answer without levels is not a failure.
         const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith('reasoning efforts:'));
-        expect(lines).toEqual(index < 4 ? ['reasoning efforts: could not read the model listing on upstream.example; announcing no list'] : []);
+        expect(lines).toEqual(index < 4 ? ['reasoning efforts: could not read the model listing on upstream.example; announcing no list for the services it would have filled'] : []);
         expect(lines.join('\n')).not.toContain('sk-test-key');
       }
     } finally {

@@ -73,9 +73,11 @@ one list covers them all: an `openai` service that also offers Messages is not f
 that a fallback upstream may serve is not filled, and no service is when
 `OPENAI_BODY_INJECT_JSON` sets `model`. Nor is a service that offers a format whose effort
 field the injection sets (`reasoning_effort`, `reasoning.effort`), Chat Completions when the
-injection turns Venice's thinking off (`venice_parameters.disable_thinking: true`), or
-Responses on a path other than the one next to the listing (`/v3/models` with
-`/v3/responses`). A chat path rewrite that does not end in `/chat/completions` has no
+injection turns Venice's thinking off (`venice_parameters.disable_thinking: true`), any
+service when it turns thinking off with another upstream's switch (`thinking: {"type":
+"disabled"}`, `enable_thinking: false`, or `chat_template_kwargs` `enable_thinking` or
+`thinking` set to false), or Responses on a path other than the one next to the listing
+(`/v3/models` with `/v3/responses`). A chat path rewrite that does not end in `/chat/completions` has no
 listing next to it, so nothing is read unless `/v1/models` is rewritten too. A
 `/v1/models` path rewrite must be a path on the base URL; otherwise nothing is requested.
 A list the seller configured always wins, and nothing is filled for a service with
@@ -118,7 +120,8 @@ capabilities.
 
 Not read: OpenRouter's catalogue (it lists levels per model in `reasoning.supported_efforts`,
 but not per host, and the host that serves a request may accept others), and vLLM or
-SGLang (they publish no levels).
+SGLang (they publish no levels; `provider-local-llm` finds neither of its endpoints there,
+404 or 405 on both, and logs nothing).
 
 ## Wire format
 

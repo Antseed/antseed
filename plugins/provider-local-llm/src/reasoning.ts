@@ -36,7 +36,14 @@ export function llamaCppReasoning(props: unknown): UpstreamReasoning | null {
   return { efforts: levels, reasons: namesReasoningLevel(levels) };
 }
 
-/** The server's reasoning levels for one model; `unread` when neither endpoint answered. */
+/** Statuses that say a server has no such endpoint, rather than that it failed. */
+const MISSING_ENDPOINT_STATUSES = new Set([404, 405]);
+
+/**
+ * The server's reasoning levels for one model; null when both endpoints are missing
+ * (a 404 or 405, as on vLLM or SGLang, which publish no levels); `unread` when
+ * neither endpoint answered otherwise.
+ */
 async function upstreamReasoning(
   base: string,
   model: string,
@@ -44,19 +51,25 @@ async function upstreamReasoning(
   fetchImpl: typeof fetch,
   signal: AbortSignal,
 ): Promise<UpstreamReasoning | null | 'unread'> {
+  let missing = 0;
+  const noteMissing: typeof fetch = async (input, init) => {
+    const response = await fetchImpl(input, init);
+    if (MISSING_ENDPOINT_STATUSES.has(response.status)) missing += 1;
+    return response;
+  };
   // llama.cpp: one model per server, or `?model=` in router mode; `autoload=false` never loads a model to answer.
   const props = await fetchUpstreamJson(
     `${base}/props?${new URLSearchParams({ model, autoload: 'false' })}`,
     { headers, signal },
-    fetchImpl,
+    noteMissing,
   );
   if (asJsonObject(asJsonObject(props)?.chat_template_caps)) return llamaCppReasoning(props);
   const show = await fetchUpstreamJson(
     `${base}/api/show`,
     { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ model }), signal },
-    fetchImpl,
+    noteMissing,
   );
-  if (props === undefined && show === undefined) return 'unread';
+  if (props === undefined && show === undefined) return missing === 2 ? null : 'unread';
   return ollamaReasoning(show);
 }
 

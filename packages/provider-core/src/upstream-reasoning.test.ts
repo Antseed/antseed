@@ -147,7 +147,7 @@ describe('warnUnreadListing', () => {
       // An upstream that takes its key in the base path.
       warnUnreadListing('http://localhost:8080/key-sk-secret/v1', '/props or /api/show');
       expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn.mock.calls[0]![0]).toBe('reasoning efforts: could not read /props or /api/show on localhost:8080; announcing no list');
+      expect(warn.mock.calls[0]![0]).toBe('reasoning efforts: could not read /props or /api/show on localhost:8080; announcing no list for the services it would have filled');
       expect(String(warn.mock.calls[0]![0])).not.toContain('sk-secret');
     } finally {
       warn.mockRestore();

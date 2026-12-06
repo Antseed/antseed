@@ -130,4 +130,20 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     assert.deepEqual(filling.serviceCapabilities, configured)
     assert.doesNotThrow(() => assertSameNameUpstreamsAgree([plain, filling]))
   })
+
+  it('never throws when a filled map cannot be put back, and leaves the disagreement for the node to refuse', async () => {
+    const configured = { m: { contextWindow: 64000 } }
+    // A third-party fill that freezes its map after filling `m`, beside a same-name provider that fills nothing.
+    const frozen = makeProvider('openai', structuredClone(configured), (caps) => {
+      caps.m = { ...caps.m, ...filled }
+      Object.freeze(caps)
+    })
+    const plain = makeProvider('openai', structuredClone(configured), () => {})
+    let warnings: string[] = []
+    await assert.doesNotReject(async () => { ({ warnings } = await startProviders([frozen, plain])) })
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0]!, /could not put back the configured capabilities for m/)
+    assert.deepEqual(plain.serviceCapabilities, configured)
+    assert.throws(() => assertSameNameUpstreamsAgree([frozen, plain]), /sharing the name "openai" offer "m"/)
+  })
 })
