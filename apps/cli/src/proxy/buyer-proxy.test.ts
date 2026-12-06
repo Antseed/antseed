@@ -6868,28 +6868,42 @@ const answer = (content = 'ok') => ({ choices: [{ message: { content }, finish_r
 const modelRequest = () => makeProxyRequest({ body: { model: 'gpt-5', messages: [] } })
 const sellerHealthOf = (proxy: BuyerProxy, peer: PeerInfo, now: number) => (proxy as any)._sellerHealth.stats(peer.peerId, (proxy as any)._healthServiceKey('gpt-5'), now)
 
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+/** The first-token times the proxy records for a seller (before seller health estimates anything from them). */
+function recordedFirstTokenMs(proxy: BuyerProxy): Array<number | undefined> {
+  const times: Array<number | undefined> = []
+  const record = (proxy as any)._recordSellerSuccess.bind(proxy)
+  ;(proxy as any)._recordSellerSuccess = (peerId: string, serviceId: string | null, timing?: { firstTokenMs: number }) => {
+    times.push(timing?.firstTokenMs)
+    record(peerId, serviceId, timing)
+  }
+  return times
+}
 /** What the payment wait below adds when it is wrongly timed as the seller's. */
 const PAYMENT_WAIT_MS = 400
+/** The seller's own time to answer. */
+const SELLER_MS = 120
 
-test('the seller is timed from when the node says it began, not from before a payment wait', async () => {
+test('the seller is timed from when the node says it began, not from before a payment wait', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const clock = makeTestClock()
   const { cheap } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const recorded = recordedFirstTokenMs(proxy)
   ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }, options: { onSellerStart?: (at: number | null) => void }) => {
     // The 402 and the channel it opens, before the attempt the seller answers goes out.
-    await wait(PAYMENT_WAIT_MS)
+    t.mock.timers.setTime(Date.now() + PAYMENT_WAIT_MS)
     options.onSellerStart?.(Date.now())
+    t.mock.timers.setTime(Date.now() + SELLER_MS)
     return jsonResponse(request.requestId, 200, answer())
   }
 
   assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
-  const health = sellerHealthOf(proxy, cheap, clock.now())
-  assert.equal(health.successes, 1)
-  assert.ok(health.firstTokenMs < PAYMENT_WAIT_MS / 2, `the payment wait was timed as the seller's: ${health.firstTokenMs} ms`)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).successes, 1)
+  assert.deepEqual(recorded, [SELLER_MS])
 })
 
-test('a streamed answer is timed from when the node says the seller began', async () => {
+test('a streamed answer is timed from when the node says the seller began', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const clock = makeTestClock()
   const { cheap } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
@@ -6902,8 +6916,9 @@ test('a streamed answer is timed from when the node says the seller began', asyn
     },
     options: { onSellerStart?: (at: number | null) => void },
   ) => {
-    await wait(PAYMENT_WAIT_MS)
+    t.mock.timers.setTime(Date.now() + PAYMENT_WAIT_MS)
     options.onSellerStart?.(Date.now())
+    t.mock.timers.setTime(Date.now() + SELLER_MS)
     const headers = { 'content-type': 'text/event-stream' }
     const text = Buffer.from('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
     callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
@@ -6915,16 +6930,18 @@ test('a streamed answer is timed from when the node says the seller began', asyn
   await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', messages: [], stream: true } }))
   const health = sellerHealthOf(proxy, cheap, clock.now())
   assert.equal(health.successes, 1)
-  assert.ok(health.firstTokenMs < PAYMENT_WAIT_MS / 2, `the payment wait was timed as the seller's: ${health.firstTokenMs} ms`)
+  assert.equal(health.firstTokenMs, SELLER_MS)
 })
 
-test('an answer the node cannot time still counts as a success, with no time recorded', async () => {
+test('an answer the node cannot time still counts as a success, with no time recorded', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const clock = makeTestClock()
   const { cheap } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
   ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }, options: { onSellerStart?: (at: number | null) => void }) => {
-    await wait(PAYMENT_WAIT_MS)
+    t.mock.timers.setTime(Date.now() + PAYMENT_WAIT_MS)
     options.onSellerStart?.(null)
+    t.mock.timers.setTime(Date.now() + SELLER_MS)
     return jsonResponse(request.requestId, 200, answer())
   }
 
@@ -6934,7 +6951,8 @@ test('an answer the node cannot time still counts as a success, with no time rec
   assert.equal(health.firstTokenMs, null)
 })
 
-test('a free seller is timed', async () => {
+test('a free seller is timed', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const clock = makeTestClock()
   const free = makePeer('d', ['openai'])
   free.reputationScore = 80
@@ -6942,16 +6960,16 @@ test('a free seller is timed', async () => {
   free.providerPricing = { openai: { defaults: zero, services: { 'gpt-5': zero } } }
   free.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } }
   const proxy = makeBuyerProxyWithPeers([free], [free], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const recorded = recordedFirstTokenMs(proxy)
   ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }, options: { onSellerStart?: (at: number | null) => void }) => {
     options.onSellerStart?.(Date.now())
-    await wait(PAYMENT_WAIT_MS)
+    t.mock.timers.setTime(Date.now() + SELLER_MS)
     return jsonResponse(request.requestId, 200, answer())
   }
 
   assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
-  const health = sellerHealthOf(proxy, free, clock.now())
-  assert.equal(health.successes, 1)
-  assert.ok(health.firstTokenMs >= PAYMENT_WAIT_MS - 50, `a free seller's own time is recorded: ${health.firstTokenMs} ms`)
+  assert.equal(sellerHealthOf(proxy, free, clock.now()).successes, 1)
+  assert.deepEqual(recorded, [SELLER_MS])
 })
 
 test('a seller that rejects a request another seller serves loses its place to a slightly pricier seller', async () => {

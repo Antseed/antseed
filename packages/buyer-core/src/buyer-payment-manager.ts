@@ -1557,7 +1557,7 @@ export class BuyerPaymentManager {
    * or running. The channel reconcile pass leaves such a seller's session alone.
    */
   hasPaymentInFlight(sellerPeerId: string): boolean {
-    return (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) > 0 || (this._topUpsQueued.get(sellerPeerId) ?? 0) > 0;
+    return (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) > 0 || this.isTopUpInFlight(sellerPeerId);
   }
 
   /** Count a paid request to this seller as in flight until endPaidRequest. */

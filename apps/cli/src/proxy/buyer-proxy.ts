@@ -52,6 +52,7 @@ import {
   type ServiceHealth,
   type ResponseAuthEvent,
   type AdaptiveRouteScore,
+  type SellerSuccessTiming,
   type RouteRequestShape,
   type PeerInfo,
   buildNetworkServiceOffers,
@@ -1951,7 +1952,7 @@ export class BuyerProxy {
   }
 
   /** A seller answered: count the success and how fast the answer came. */
-  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing?: { firstTokenMs: number; streamMs?: number; outputTokens: number; streamed: boolean }): void {
+  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing?: SellerSuccessTiming): void {
     this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), this._now(), timing)
     this._schedulePeerStatePersist()
   }
@@ -6010,6 +6011,8 @@ export class BuyerProxy {
       attemptTimer.unref?.()
     }
     startAttemptTimer()
+    /** The seller's own time up to `at`; null when the answer cannot be timed. */
+    const sellerElapsedMs = (at: number): number | null => sellerStartedAt === null ? null : at - sellerStartedAt
     const onSellerStart = (at: number | null): void => {
       sellerStartedAt = at
       if (at !== null) {
@@ -6147,8 +6150,9 @@ export class BuyerProxy {
           })
         }
         const streamAnswered = streamed && responseForClient.statusCode < 400
-        const streamTiming = streamAnswered && sellerStartedAt !== null
-          ? { firstTokenMs: firstFrameAt - sellerStartedAt, streamMs: finishedAt - firstFrameAt, outputTokens: telemetry.usage.outputTokens, streamed: true }
+        const firstTokenMs = streamAnswered ? sellerElapsedMs(firstFrameAt) : null
+        const streamTiming = firstTokenMs !== null
+          ? { firstTokenMs, streamMs: finishedAt - firstFrameAt, outputTokens: telemetry.usage.outputTokens, streamed: true }
           : undefined
         const responseFault = responseFaultAttribution(responseForClient)
         const modelNotFound = !streamed
@@ -6211,7 +6215,7 @@ export class BuyerProxy {
 
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
-          telemetry, latencyMs, sellerMs: sellerStartedAt === null ? null : finishedAt - sellerStartedAt, modelNotFound, responseFault, isVideo: false,
+          telemetry, latencyMs, sellerMs: sellerElapsedMs(finishedAt), modelNotFound, responseFault, isVideo: false,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -6302,7 +6306,7 @@ export class BuyerProxy {
         }
 
         return finishBufferedResponse(response, {
-          telemetry, latencyMs, sellerMs: sellerStartedAt === null ? null : answeredAt - sellerStartedAt, modelNotFound, responseFault, isVideo: Boolean(videoRoute),
+          telemetry, latencyMs, sellerMs: sellerElapsedMs(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute),
         })
       }
     } catch (err) {
