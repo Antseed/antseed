@@ -365,7 +365,8 @@ export function review({ files, read, yaml, base, head, external }) {
   });
   const verb = (file) => ({ added: 'adds', deleted: 'deletes' })[file.status] ?? 'changes';
   for (const file of files) {
-    const paths = [...new Set([file.path, file.previousPath].filter(Boolean))];
+    const renamedFrom = file.previousPath && file.previousPath !== file.path ? file.previousPath : undefined;
+    const paths = [file.path, renamedFrom].filter(Boolean);
     if (paths.some((path) => PNPMFILE.test(path))) installFindings.push({ path: file.path, message: 'changes a pnpm install hook' });
     for (const path of paths) {
       if (path === WORKSPACE || path === LOCKFILE) continue;
@@ -381,13 +382,13 @@ export function review({ files, read, yaml, base, head, external }) {
     }
 
     // A package.json deleted or renamed away no longer pins anything at its path.
-    const gone = file.status === 'deleted' ? file.path : file.previousPath !== file.path ? file.previousPath : undefined;
+    const gone = file.status === 'deleted' ? file.path : renamedFrom;
     if (gone && PACKAGE_JSON.test(gone)) {
       installFindings.push(...packageManagerChanges(gone, readJson(base, gone), null));
     }
-    if (file.previousPath && file.previousPath !== file.path) {
-      const area = sensitiveArea(file.previousPath);
-      if (area) warnings.push({ path: file.previousPath, message: `renames away ${area}` });
+    if (renamedFrom) {
+      const area = sensitiveArea(renamedFrom);
+      if (area) warnings.push({ path: renamedFrom, message: `renames away ${area}` });
     }
     if (file.status === 'deleted') {
       const area = sensitiveArea(file.path);
