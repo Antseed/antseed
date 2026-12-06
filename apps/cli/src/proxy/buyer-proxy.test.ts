@@ -2835,6 +2835,122 @@ test('conversation routing keeps the actual peer as a soft preference and fails 
   assert.equal(JSON.parse(route.body).conversation.lastModel, `${rankedFirst.peerId}@Kimi K3`)
 })
 
+/** Two sellers of one model, `ranked` ranked first; chat turns record which seller each went to. */
+function makeTwoSellerChatProxy(now?: () => number) {
+  const ranked = makePeer('d', ['openai'])
+  ranked.reputationScore = 95
+  ranked.providerServiceApiProtocols = { openai: { services: { 'kimi-k3': ['openai-chat-completions'] } } }
+  const other = makePeer('c', ['openai'])
+  other.reputationScore = 70
+  other.providerServiceApiProtocols = { openai: { services: { 'kimi-k3': ['openai-chat-completions'] } } }
+  const proxy = makeBuyerProxyWithPeers([ranked, other], [ranked, other], permissiveRouter(), now)
+  ;(proxy as any)._mayUseBuyerIdentity = () => true
+  ;(proxy as any)._resolveBuyerIdentity = async (name: string | undefined) => name ?? null
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    attempts.push(peer.peerId)
+    return {
+      requestId: request.requestId,
+      statusCode: 200,
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' } }] })),
+    }
+  }
+  const turn = async (session: string, headers: Record<string, string> = {}, model = 'kimi-k3'): Promise<string | undefined> => {
+    attempts.length = 0
+    const response = await invokeProxy(proxy, makeProxyRequest({
+      headers: { 'x-vpr-session-id': session, ...headers },
+      body: { model, messages: [{ role: 'user', content: 'hello' }] },
+    }))
+    assert.equal(response.statusCode, 200, response.body)
+    return attempts[0]
+  }
+  /** One turn in each of 50 other chats, so the conversation store no longer holds the earlier ones. */
+  const crowdOut = async (prefix: string): Promise<void> => {
+    for (let i = 0; i < 50; i += 1) await turn(`${prefix}-${i}`)
+  }
+  return { proxy, ranked, other, turn, crowdOut }
+}
+
+test('a chat the conversation store dropped still goes to the seller that answered its last turn', async () => {
+  const clock = makeTestClock()
+  const { proxy, ranked, other, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
+  assert.equal(await turn('kept-chat', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  assert.equal(await turn('expired-chat', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  await crowdOut('crowd')
+  assert.equal((proxy as any)._conversations.get('vpr:kept-chat'), null)
+
+  // The 51st live chat's next turn.
+  assert.equal(await turn('kept-chat'), other.peerId)
+
+  // A last answer five minutes old is forgotten, and old answers are dropped as new ones come.
+  clock.advance(5 * 60_000)
+  assert.equal(await turn('expired-chat'), ranked.peerId)
+  await crowdOut('crowd-later')
+  assert.ok((proxy as any)._warmTurns.size <= 51, `old answers kept: ${(proxy as any)._warmTurns.size}`)
+})
+
+test('a chat answered through a pin is remembered with the pinned seller', async () => {
+  const { other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
+  assert.equal(await turn('pinned-chat'), ranked.peerId)
+  assert.equal(await turn('pinned-chat', {}, `${other.peerId}@kimi-k3`), other.peerId)
+  await crowdOut('crowd')
+  assert.equal(await turn('pinned-chat'), other.peerId)
+})
+
+test('a chat whose route the user cleared is not steered to its last seller', async () => {
+  const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+  assert.equal(await turn('cleared-chat', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  const cleared = await invokeProxy(proxy, makeProxyRequest({
+    path: '/_antseed/conversations/update',
+    body: { id: 'vpr:cleared-chat', pinnedModel: '' },
+  }))
+  assert.equal(cleared.statusCode, 200, cleared.body)
+  assert.equal(await turn('cleared-chat'), ranked.peerId)
+})
+
+test('a dropped chat\'s last seller is remembered per buyer identity', async () => {
+  const { other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
+  const teamA = { 'x-antseed-buyer-identity': 'team-a' }
+  const teamB = { 'x-antseed-buyer-identity': 'team-b' }
+  assert.equal(await turn('shared-key', { ...teamA, 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  await crowdOut('crowd-a')
+
+  // Each identity's chat keeps its own last seller.
+  assert.equal(await turn('shared-key', teamB), ranked.peerId)
+  await crowdOut('crowd-b')
+  assert.equal(await turn('shared-key'), ranked.peerId)
+  await crowdOut('crowd-c')
+  assert.equal(await turn('shared-key', teamA), other.peerId)
+})
+
+test('an answer that comes after the user cleared the chat\'s route does not bring it back', async () => {
+  const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+  assert.equal(await turn('cleared-in-flight', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  const send = (proxy as any)._node.sendRequest
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    const cleared = await invokeProxy(proxy, makeProxyRequest({
+      path: '/_antseed/conversations/update',
+      body: { id: 'vpr:cleared-in-flight', pinnedModel: '' },
+    }))
+    assert.equal(cleared.statusCode, 200, cleared.body)
+    ;(proxy as any)._node.sendRequest = send
+    return send(peer, request)
+  }
+  assert.equal(await turn('cleared-in-flight'), other.peerId)
+  assert.equal(await turn('cleared-in-flight'), ranked.peerId)
+})
+
+test('the last-answer memory keeps at most 10,000 chats and skips very long keys', () => {
+  const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter())
+  const warmTurns = (proxy as any)._warmTurns as Map<string, unknown>
+  for (let i = 0; i <= 10_000; i += 1) (proxy as any)._noteAnsweredTurn(`\0vpr:chat-${i}`, 'a'.repeat(40))
+  assert.equal(warmTurns.size, 10_000)
+  assert.equal(warmTurns.has('\0vpr:chat-0'), false)
+  ;(proxy as any)._noteAnsweredTurn(`\0vpr:${'x'.repeat(1_025)}`, 'a'.repeat(40))
+  assert.equal(warmTurns.has(`\0vpr:${'x'.repeat(1_025)}`), false)
+})
+
 test('BuyerProxy does not forward the Expect header to the seller', async () => {
   const peer = makePeer('c', ['openai'])
   peer.providerServiceApiProtocols = {
