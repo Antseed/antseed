@@ -14,6 +14,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
 
+### Fixed
+
+- Payment channels (`@antseed/node`, `@antseed/buyer-core`): a payment channel's stored deadline now follows the latest reserve. The channel store kept the deadline from the channel's opening, so the buyer's channel list API (`GET /_antseed/channels`) returned that deadline after a top-up had extended it, and the gateway console could call a channel expired while a re-signed opening reserve could still land. A SpendingAuth passed in the `x-antseed-spending-auth` header no longer replaces the stored deadline with a guessed one.
+
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
 
 ### Packages

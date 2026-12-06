@@ -90,6 +90,46 @@ describe('BuyerPaymentNegotiator', () => {
     });
   });
 
+  describe('external spending auth header, stored deadline', () => {
+    const channelId = `0x${'1'.repeat(64)}`;
+    const peer: BuyerPeerView = { peerId: toPeerId('4'.repeat(40)) };
+    const connection = { state: ConnectionState.Connected, send: vi.fn(), on: vi.fn(), off: vi.fn() } as unknown as BuyerConnection;
+    const header = (value: Record<string, unknown>): string => {
+      const bytes = new TextEncoder().encode(JSON.stringify(value));
+      return btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''));
+    };
+
+    it('keeps the reserve\'s deadline when a later header carries only a SpendingAuth', async () => {
+      // Replaces the whole row on write, like the browser buyer's stores.
+      const rows = new Map<string, { deadline: number }>();
+      const store = {
+        getChannel: (id: string) => rows.get(id) ?? null,
+        commitAuthorization: vi.fn(async (row: { sessionId: string; deadline: number }) => { rows.set(row.sessionId, row); }),
+      };
+      const negotiator = Object.create(BuyerPaymentNegotiator.prototype) as BuyerPaymentNegotiator;
+      Object.assign(negotiator as object, {
+        getOrCreatePaymentMux: () => ({ sendSpendingAuth: vi.fn() }),
+        _resolveSellerAddr: async () => `0x${'3'.repeat(40)}`,
+        _channelStore: store,
+        _identity: { wallet: { address: `0x${'5'.repeat(40)}` } },
+        _bpm: { adoptPersistedAuthorization: vi.fn() },
+        _waitForLockConfirmation: async () => {},
+        _lockedPeers: new Set(),
+        _paymentWork: new Map(),
+        _emit: { emit: vi.fn() },
+      });
+      const reserveDeadline = Math.floor(Date.now() / 1000) + 900;
+      const base = { channelId, metadataHash: `0x${'2'.repeat(64)}`, metadata: '0x00', spendingAuthSig: '0x1234' };
+
+      await negotiator.applyExternalSpendingAuth(peer, connection, header({
+        ...base, cumulativeAmount: '0', reserveSalt: `0x${'6'.repeat(64)}`, reserveMaxAmount: '1000000', reserveDeadline,
+      }));
+      await negotiator.applyExternalSpendingAuth(peer, connection, header({ ...base, cumulativeAmount: '1000' }));
+
+      expect(rows.get(channelId)?.deadline).toBe(reserveDeadline);
+    });
+  });
+
   describe('one-off video channels', () => {
     const peer: BuyerPeerView = { peerId: toPeerId('5'.repeat(40)) };
     const connection = { state: ConnectionState.Connected } as BuyerConnection;

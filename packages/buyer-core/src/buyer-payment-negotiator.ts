@@ -1348,7 +1348,11 @@ export class BuyerPaymentNegotiator {
 
     // Store session so handleAuthAck can find it
     if (this._channelStore) {
-      const reserveDeadline = payload.reserveDeadline ?? (Math.floor(Date.now() / 1000) + 3600);
+      // A header without a reserve keeps the deadline already stored for the
+      // channel: only a reserve sets one.
+      const reserveDeadline = payload.reserveDeadline
+        ?? this._channelStore.getChannel(payload.channelId)?.deadline
+        ?? (Math.floor(Date.now() / 1000) + 3600);
       const externalChannel: StoredChannel = {
         sessionId: payload.channelId,
         peerId: peer.peerId,
