@@ -6,6 +6,14 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Protocol, Node: sellers can announce the reasoning efforts a service supports, as `capabilities.reasoningEfforts` (their upstream's own labels, at most 32, each 1 to 64 visible ASCII characters): the values a request may send as `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses or `output_config.effort` on Anthropic Messages. Metadata version 19 carries the list; buyers on older releases keep seeing the service without it. An empty list means none.
+
+### Changed
+
+- Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
+
 ### Fixed
 
 - CLI buyer (`@antseed/cli`, `@antseed/buyer-core`, and the desktop and gateway through it): a seller's first-token time is measured from when the attempt it answered went out, so the 402 and the channel opening before it no longer count as the seller's time. A seller whose opening was timed as its first answer could get no traffic until that record expired. An answer to a request sent while the seller's opening reserve is not yet confirmed, or while a reserve top-up for it is queued or running, counts as a success but is not timed. Free sellers are timed from when the request went out.
