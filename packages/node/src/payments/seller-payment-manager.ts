@@ -2295,6 +2295,15 @@ export class SellerPaymentManager {
         this._storePendingTopUp(channelId, pendingTopUp);
         return 'retryable-failure';
       }
+      // A write reported as failed may have landed: the wait can call a mined tx dropped or
+      // replaced, and a resubmission after a restart reverts once the first submission landed.
+      if (failureKind === 'non-retryable' && await this._topUpLandedOnChain(channelId, pendingTopUp.newMaxAmount)) {
+        debugWarn(
+          `[SellerPayment] Deferred topUp reported failed but landed on chain: channel=${channelId.slice(0, 18)}... ` +
+          `new ceiling=${this._reserveMax.get(channelId)} error=${this._formatError(retryErr)}`,
+        );
+        return 'succeeded';
+      }
 
       debugWarn(
         `[SellerPayment] Deferred topUp failed permanently: channel=${channelId.slice(0, 18)}... ` +
@@ -3106,6 +3115,28 @@ export class SellerPaymentManager {
     });
     this._reserveRefreshes.set(channelId, refresh);
     return refresh;
+  }
+
+  /**
+   * Whether a top-up to `newMaxAmount` is on chain: the channel is active, not asked to close
+   * (unless the seller serves while a close is pending), and its deposit covers the amount. If so,
+   * the ceiling and deadline are taken from the chain and the stored top-up is cleared. A failed
+   * read counts as not landed.
+   */
+  private async _topUpLandedOnChain(channelId: string, newMaxAmount: bigint): Promise<boolean> {
+    let state: ReturnType<typeof classifyOnChainChannel>;
+    try {
+      state = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
+    } catch (err) {
+      debugWarn(`[SellerPayment] Could not read a failed topUp's channel: channel=${channelId.slice(0, 18)}... error=${this._formatError(err)}`);
+      return false;
+    }
+    if (!state.exists || state.status !== 'active' || state.channel.deposit < newMaxAmount) return false;
+    if (state.channel.closeRequestedAt > 0n && !this._serveWhileClosePending) return false;
+    const current = this._reserveMax.get(channelId) ?? 0n;
+    this._updateReserveCeiling(channelId, state.channel.deposit > current ? state.channel.deposit : current, Number(state.channel.deadline));
+    this._clearPersistedTopUp(channelId, newMaxAmount);
+    return true;
   }
 
   /** Raise the ceiling to the on-chain deposit when it is behind. Returns whether the read succeeded. */
