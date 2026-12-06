@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
-import { SellerRequestHandler, assertSameNameUpstreamsAgree } from '../src/seller-request-handler.js';
+import { SellerRequestHandler, assertSameNameUpstreamsAgree, sameNameCapabilitiesKey } from '../src/seller-request-handler.js';
 import { describeUpstreamError } from '../src/health/self-health-error.js';
 import { MessageType } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
@@ -205,6 +205,22 @@ describe('upstreams sharing a provider name', () => {
     images.serviceApiProtocols = { 'test-model': ['openai-images'] };
     expect(() => assertSameNameUpstreamsAgree([cheap, images])).toThrow(/from one of them only, or on the same terms/);
     expect(() => assertSameNameUpstreamsAgree([cheap, { ...images, name: 'fal-video' }])).not.toThrow();
+  });
+
+  it('compares reasoning efforts as a set, and every other list in order', () => {
+    const withCaps = (capabilities: NonNullable<Provider['serviceCapabilities']>[string] | undefined) =>
+      ({ ...makeProvider('openai', 200), ...(capabilities ? { serviceCapabilities: { 'test-model': capabilities } } : {}) });
+    expect(() => assertSameNameUpstreamsAgree([
+      withCaps({ reasoning: true, reasoningEfforts: ['low', 'high'] }),
+      withCaps({ reasoning: true, reasoningEfforts: ['high', 'low'] }),
+    ])).not.toThrow();
+    expect(() => assertSameNameUpstreamsAgree([withCaps({ reasoningEfforts: ['low'] }), withCaps({ reasoningEfforts: ['low', 'high'] })])).toThrow();
+    // Empty (takes none) and absent (unknown) stay different.
+    expect(() => assertSameNameUpstreamsAgree([withCaps({ reasoningEfforts: [] }), withCaps({})])).toThrow();
+    expect(() => assertSameNameUpstreamsAgree([withCaps({ reasoningEfforts: [] }), withCaps(undefined)])).toThrow();
+    expect(() => assertSameNameUpstreamsAgree([withCaps({ inputs: ['text', 'image'] }), withCaps({ inputs: ['image', 'text'] })])).toThrow();
+    expect(sameNameCapabilitiesKey({ reasoningEfforts: ['b', 'a'], inputs: ['text', 'image'] }))
+      .toBe(sameNameCapabilitiesKey({ inputs: ['text', 'image'], reasoningEfforts: ['a', 'b'] }));
   });
 
   it('refuses two same-name upstreams for one video service, even on the same terms', () => {
