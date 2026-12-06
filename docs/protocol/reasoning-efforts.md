@@ -24,8 +24,19 @@ the CLI reads the map shown above from that variable.
 ## What the list means
 
 A label is a value the service accepts as a request's reasoning effort: `reasoning_effort`
-on Chat Completions, `reasoning.effort` on Responses. A service that takes no such value
-lists none.
+on Chat Completions, `reasoning.effort` on Responses, `output_config.effort` on Anthropic
+Messages. A service that takes no such value lists none.
+
+A service has one list for every API format it offers. When it offers more than one
+natively, list only the labels that work in each of them: an upstream whose
+OpenAI-compatible endpoint ignores `reasoning_effort` while its Messages endpoint takes
+`output_config.effort` lists nothing for a service that offers both. A format the
+seller does not speak itself reaches the upstream through Antseed's translation, which
+carries the effort into the upstream's own field.
+
+On Messages, thinking is switched on and off with `thinking.type`, not with an effort,
+so only `output_config.effort` values belong in the list there (for example `low`,
+`medium`, `high`, `xhigh`, `max`).
 
 - **Absent:** unknown. The seller has not said which efforts the service takes.
 - **Empty:** the service takes none.
