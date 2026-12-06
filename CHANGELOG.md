@@ -6,6 +6,14 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Protocol, Node: sellers can announce the reasoning efforts a service supports, as `capabilities.reasoningEfforts` (their upstream's own labels, at most 32, each 1 to 64 visible ASCII characters): the values a request may send as `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses or `output_config.effort` on Anthropic Messages. Metadata version 19 carries the list; buyers on older releases keep seeing the service without it. An empty list means none.
+
+### Changed
+
+- Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
+
 ### Fixed
 
 - CLI buyer (and the desktop and gateway through it): a chat's next turn goes back to the seller that answered its last turn even when more than 50 chats are active. The buyer keeps the routes of its latest 50 chats only, so with more chats running at once a chat's route could be dropped between its turns and the next turn could go to a different seller, losing the seller's prompt cache. The buyer now also remembers, per buyer identity, the seller that answered each chat in the past 5 minutes, and prefers it when the chat has no stored route. A chat's own stored route still comes first, and changing or clearing a chat's route forgets it.
