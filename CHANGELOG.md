@@ -6,6 +6,14 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Protocol, Node: sellers can announce the reasoning efforts a service supports, as `capabilities.reasoningEfforts` (their upstream's own labels, at most 32, each 1 to 64 visible ASCII characters): the values a request may send as `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses or `output_config.effort` on Anthropic Messages. Metadata version 19 carries the list; buyers on older releases keep seeing the service without it. An empty list means none.
+
+### Changed
+
+- Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
+
 ### Fixed
 
 - `@antseed/buyer-core` (sellers and buyers through `@antseed/node`, CLI): a seller could block and close a buyer's channel whose top-up had landed, because a mined transaction was reported as dropped or replaced when one receipt read came back empty, as a load-balanced RPC or the read cache can answer just after a block. It now counts as dropped only after two nonce checks in a row, about 10 seconds apart, find its nonce used and no receipt. A transaction that really was dropped is reported about 10 seconds later.
