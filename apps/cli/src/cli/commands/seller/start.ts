@@ -30,17 +30,20 @@ import {
   type Prover,
   type ConfigField,
   type ReserveFailure,
+  type SweepRelayFailure,
   resolveChainConfig,
   loadOrCreateIdentity,
 } from '@antseed/node'
 import type { PaymentConfig } from '@antseed/node/payments'
-import { checkSellerReadiness, DEFAULT_MIN_SETTLE_DELTA_STR, probeRpcEndpoint } from '@antseed/node/payments'
+import { checkSellerReadiness, DEFAULT_MIN_SETTLE_DELTA_STR, probeRpcEndpoint, redactRpcUrls } from '@antseed/node/payments'
 import {
   ANTSEED_BASE_RPC_URL_ENV,
   createIdentityClient,
   createStakingClient,
   requireCryptoConfig,
+  resolveBaseFallbackRpcUrls,
   resolveBaseRpcUrlOverride,
+  type CryptoConfigOverrides,
 } from '../../payment-utils.js'
 import type { AntseedConfig, SellerCLIConfig, SellerProviderConfig } from '../../../config/types.js'
 import { ANTSEED_VERIFIER_SDKS_ENV, buildVerifierCapabilities, normalizeVerifierIds } from '../../../plugins/verifier.js'
@@ -148,6 +151,16 @@ export function describeBaseRpc(rpcUrl: string, source: 'runtime override' | 'co
   return lines
 }
 
+/** What the unreachable-RPC failure shows: the primary's redacted origin and the number of fallbacks, never a fallback, which can be a secret. */
+export interface UnreachableRpcSummary {
+  primaryDisplay: string
+  fallbackCount: number
+}
+
+export function summarizeUnreachableRpc(urls: string[]): UnreachableRpcSummary {
+  return { primaryDisplay: redact(urls[0] ?? ''), fallbackCount: Math.max(0, urls.length - 1) }
+}
+
 /**
  * Gate `antseed seller start` on required prerequisites:
  *   1. At least one service is configured for the selected provider.
@@ -166,9 +179,9 @@ export async function assertSellerPrerequisites(input: {
   paymentsEnabled: boolean
   runtimePricingOverride: boolean
   skipChainChecks: boolean
-  baseRpcUrlOverride?: string
+  rpcOverrides?: CryptoConfigOverrides
   /** Set when the startup probe got no answer from any RPC: the chain checks fail without querying. */
-  unreachableRpc?: { urls: string[]; pricedServiceIds: string[] }
+  unreachableRpc?: UnreachableRpcSummary & { pricedServiceIds: string[] }
 }): Promise<void> {
   const {
     dataDir,
@@ -178,7 +191,7 @@ export async function assertSellerPrerequisites(input: {
     paymentsEnabled,
     runtimePricingOverride,
     skipChainChecks,
-    baseRpcUrlOverride,
+    rpcOverrides,
     unreachableRpc,
   } = input
 
@@ -208,19 +221,22 @@ export async function assertSellerPrerequisites(input: {
   }
 
   // 3. On-chain readiness — only when payments are actually on.
-  if (paymentsEnabled && config.payments.crypto && !skipChainChecks && unreachableRpc) {
+  const shouldCheckChain = paymentsEnabled && Boolean(config.payments.crypto) && !skipChainChecks
+  if (shouldCheckChain && unreachableRpc) {
     // A priced seller must not fall back to serving for free: fail closed.
+    const { primaryDisplay, fallbackCount } = unreachableRpc
+    const fallbackSummary = fallbackCount > 0 ? ` and ${fallbackCount} fallback${fallbackCount === 1 ? '' : 's'}` : ''
     failures.push({
       title: 'Base RPC unreachable',
-      detail: `No answer from ${unreachableRpc.urls.map(redact).join(', ')} after ${RPC_PROBE_ATTEMPTS} tries (${RPC_PROBE_TIMEOUT_MS / 1000} s each). `
+      detail: `No answer from ${primaryDisplay}${fallbackSummary} after ${RPC_PROBE_ATTEMPTS} tries (${RPC_PROBE_TIMEOUT_MS / 1000} s each). `
         + `This seller charges for ${unreachableRpc.pricedServiceIds.join(', ')}, so it needs the chain to check registration and gas and to settle payments. `
         + 'Check the network, or set a working RPC with --base-rpc-url or payments.crypto.rpcUrl. To run without payments (local testing only), set ANTSEED_ENABLE_SETTLEMENT=false.',
     })
-  } else if (paymentsEnabled && config.payments.crypto && !skipChainChecks) {
+  } else if (shouldCheckChain) {
     try {
       const identity = await loadOrCreateIdentity(dataDir)
-      const identityClient = createIdentityClient(config, { rpcUrl: baseRpcUrlOverride })
-      const stakingClient = createStakingClient(config, { rpcUrl: baseRpcUrlOverride })
+      const identityClient = createIdentityClient(config, rpcOverrides)
+      const stakingClient = createStakingClient(config, rpcOverrides)
       const sellerContract = config.payments.sellerContract?.address
       const checks = await checkSellerReadiness(identity, identityClient, stakingClient, sellerContract)
       for (const check of checks) {
@@ -237,7 +253,8 @@ export async function assertSellerPrerequisites(input: {
       // silently skipping — that's what broke testnet-together earlier today.
       failures.push({
         title: 'On-chain readiness check failed',
-        detail: `Could not query the configured chain (${redactUrlsIn((err as Error).message)}). Set payments.crypto.rpcUrl or pass --skip-prereq-check to bypass.`,
+        // No URL, not even an origin: the failing endpoint may be a secret fallback.
+        detail: `Could not query the configured chain (${redactRpcUrls((err as Error).message)}). Set payments.crypto.rpcUrl or pass --skip-prereq-check to bypass.`,
       })
     }
   }
@@ -270,18 +287,19 @@ const RPC_PROBE_RETRY_DELAY_MS = 1_000
  */
 export async function probeRpcUrls(
   rpcUrls: readonly string[],
-  options: { timeoutMs?: number; attempts?: number; retryDelayMs?: number } = {},
+  options: { timeoutMs?: number; attempts?: number; retryDelayMs?: number; expectedChainId?: number } = {},
 ): Promise<boolean> {
   const {
     timeoutMs = RPC_PROBE_TIMEOUT_MS,
     attempts = RPC_PROBE_ATTEMPTS,
     retryDelayMs = RPC_PROBE_RETRY_DELAY_MS,
+    expectedChainId,
   } = options
   const urls = [...new Set(rpcUrls.filter((url) => url.length > 0))]
   if (urls.length === 0) return false
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     const answered = await Promise.any(urls.map(async (url) => {
-      if (await probeRpcEndpoint(url, timeoutMs)) return true
+      if (await probeRpcEndpoint(url, timeoutMs, expectedChainId)) return true
       throw new Error('no answer')
     })).catch(() => false)
     if (answered) return true
@@ -302,13 +320,15 @@ export async function resolveSellerPaymentsAfterRpcProbe(input: {
   settlementEnv: boolean | null
   rpcUrls: readonly string[]
   pricedServiceIds: readonly string[]
-  probe?: (rpcUrls: readonly string[]) => Promise<boolean>
+  /** The chain an answering RPC must be on. */
+  expectedChainId?: number | undefined
+  probe?: (rpcUrls: readonly string[], options: { expectedChainId?: number }) => Promise<boolean>
 }): Promise<{ paymentsEnabled: boolean; rpcReachable: boolean | null }> {
-  const { paymentsEnabled, settlementEnv, rpcUrls, pricedServiceIds, probe = probeRpcUrls } = input
+  const { paymentsEnabled, settlementEnv, rpcUrls, pricedServiceIds, expectedChainId, probe = probeRpcUrls } = input
   if (!paymentsEnabled || settlementEnv !== null || rpcUrls.length === 0) {
     return { paymentsEnabled, rpcReachable: null }
   }
-  if (await probe(rpcUrls)) return { paymentsEnabled: true, rpcReachable: true }
+  if (await probe(rpcUrls, expectedChainId === undefined ? {} : { expectedChainId })) return { paymentsEnabled: true, rpcReachable: true }
   return { paymentsEnabled: pricedServiceIds.length > 0, rpcReachable: false }
 }
 
@@ -724,7 +744,9 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       const sellerWalletAddress = process.env['ANTSEED_SELLER_WALLET_ADDRESS']
 
       let paymentConfig: PaymentConfig | null = null
+      let evmChainId: number | undefined
       let depositRelayAddress: string | undefined
+      let ethUsdPriceFeedAddress: string | undefined
       let sellerPoolsAddress: string | undefined
       if (preferredMethod === 'crypto') {
         const cc = resolveChainConfig({
@@ -741,7 +763,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           depositRelayAddress: config.payments.crypto?.depositRelayAddress,
           sellerPoolsAddress: config.payments.crypto?.sellerPoolsAddress,
         })
+        const fallbackRpcUrls = resolveBaseFallbackRpcUrls(cc)
+        evmChainId = cc.evmChainId
         depositRelayAddress = cc.depositRelayAddress
+        ethUsdPriceFeedAddress = cc.ethUsdPriceFeedAddress
         sellerPoolsAddress = cc.sellerPoolsAddress || undefined
         const defaultLockAmountUSDCBaseUnits = toUSDCBaseUnits(
           config.payments.crypto?.defaultLockAmountUSDC ?? defaultDepositAmountUSDC,
@@ -750,7 +775,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         const cryptoConfig: NonNullable<PaymentConfig['crypto']> = {
           chainId: cc.chainId,
           rpcUrl: cc.rpcUrl,
-          ...(cc.fallbackRpcUrls ? { fallbackRpcUrls: cc.fallbackRpcUrls } : {}),
+          ...(fallbackRpcUrls ? { fallbackRpcUrls } : {}),
           depositsContractAddress: cc.depositsContractAddress,
           channelsContractAddress: cc.channelsContractAddress,
           ...(cc.freeUsageContractAddress ? { freeUsageContractAddress: cc.freeUsageContractAddress } : {}),
@@ -765,13 +790,16 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
 
       const settlementEnv = parseOptionalBoolEnv(process.env['ANTSEED_ENABLE_SETTLEMENT'])
       const cryptoRpcUrl = paymentConfig?.crypto?.rpcUrl
-      const rpcUrls = cryptoRpcUrl ? [cryptoRpcUrl, ...(paymentConfig?.crypto?.fallbackRpcUrls ?? [])] : []
+      const fallbackRpcUrls = paymentConfig?.crypto?.fallbackRpcUrls
+      const rpcUrls = cryptoRpcUrl ? [cryptoRpcUrl, ...(fallbackRpcUrls ?? [])] : []
+      const rpcOverrides = { rpcUrl: baseRpcUrlOverride, fallbackRpcUrls }
       const pricedServiceIds = announcedPricedServices(effectiveSellerConfig, selectedProviderNames, providers)
       const rpcProbe = await resolveSellerPaymentsAfterRpcProbe({
         paymentsEnabled: settlementEnv ?? paymentConfig !== null,
         settlementEnv,
         rpcUrls,
         pricedServiceIds,
+        expectedChainId: evmChainId,
       })
       const paymentsEnabled = rpcProbe.paymentsEnabled
       if (rpcProbe.rpcReachable === false && !paymentsEnabled) {
@@ -796,8 +824,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           paymentsEnabled,
           runtimePricingOverride: forcePricingOverride,
           skipChainChecks: Boolean(options.skipPrereqCheck),
-          baseRpcUrlOverride,
-          ...(rpcProbe.rpcReachable === false ? { unreachableRpc: { urls: rpcUrls, pricedServiceIds } } : {}),
+          rpcOverrides,
+          ...(rpcProbe.rpcReachable === false ? { unreachableRpc: { ...summarizeUnreachableRpc(rpcUrls), pricedServiceIds } } : {}),
         })
       } catch {
         process.exit(1)
@@ -940,6 +968,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       if (maxInboundConnectionsPerIp !== undefined) {
         console.log(chalk.dim(`  max inbound connections per IP: ${maxInboundConnectionsPerIp}`))
       }
+      const metadataRequestsPerIpPerMinute = effectiveSellerConfig.metadataRequestsPerIpPerMinute
+      if (metadataRequestsPerIpPerMinute !== undefined) {
+        console.log(chalk.dim(`  metadata requests per IP per minute: ${metadataRequestsPerIpPerMinute || 'no limit'}`))
+      }
       const announceProviderIds = effectiveSellerConfig.announceProviderIds === true
       if (announceProviderIds) {
         console.log(chalk.dim('  providers announced by ID'))
@@ -1016,6 +1048,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         ...(blockedBuyers.length > 0 ? { blockedBuyers } : {}),
         ...(maxInboundConnections !== undefined ? { maxInboundConnections } : {}),
         ...(maxInboundConnectionsPerIp !== undefined ? { maxInboundConnectionsPerIp } : {}),
+        ...(metadataRequestsPerIpPerMinute !== undefined ? { metadataRequestsPerIpPerMinute } : {}),
         ...(announceProviderIds ? { announceProviderIds } : {}),
         ...(inboundIdleTimeoutMs !== undefined ? { inboundIdleTimeoutMs } : {}),
         ...(sellerFreeTier ? { freeTier: sellerFreeTier } : {}),
@@ -1049,6 +1082,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
             chainId: resolveChainConfig({ chainId: paymentConfig.crypto.chainId }).evmChainId,
             ...(sellerPoolsAddress ? { sellerPoolsAddress } : {}),
             ...(depositRelayAddress ? { depositRelayAddress } : {}),
+            ...(ethUsdPriceFeedAddress ? { ethUsdPriceFeedAddress } : {}),
           } : {}),
         },
         ...(config.relayer ? { relayer: config.relayer } : {}),
@@ -1372,6 +1406,13 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         const reason = redactUrlsIn(error).replace(/\s+/g, ' ').slice(0, 300)
         console.log(chalk.yellow(`Could not open a payment channel on-chain for buyer ${buyerPeerId.slice(0, 12)}… (channel ${channelId.slice(0, 10)}…): ${reason}`))
       })
+      // Relaying buyer deposits needs ETH for gas; without this line a dry wallet only shows up as buyers' stuck top-ups.
+      node.on('sweep:relay-failed', ({ buyer, reason, detail }: SweepRelayFailure) => {
+        const text = redactUrlsIn(detail).replace(/\s+/g, ' ').slice(0, 300)
+        console.log(chalk.yellow(reason === 'insufficient-gas'
+          ? `Declined to relay a deposit for buyer wallet ${buyer.slice(0, 10)}…: ${text}. Add ETH on Base to this seller's wallet to relay deposits.`
+          : `Could not send a relayed deposit for buyer wallet ${buyer.slice(0, 10)}…: ${text}`))
+      })
       node.on('connection', scheduleDaemonStateWrite)
       node.on('session:updated', scheduleDaemonStateWrite)
       node.on('session:finalized', scheduleDaemonStateWrite)
@@ -1394,8 +1435,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         const gasWalletAddress = node.identity.wallet.address
         try {
           // Balance reads go through the process's shared provider (coalescing, back-off), tagged for the RPC counters.
-          const gasCrypto = requireCryptoConfig(config, { rpcUrl: baseRpcUrlOverride })
-          const gasProvider = sharedChainProvider({ rpcUrl: gasCrypto.rpcUrl, evmChainId: gasCrypto.evmChainId, ...(gasCrypto.fallbackRpcUrls ? { fallbackRpcUrls: gasCrypto.fallbackRpcUrls } : {}) })
+          const gasCrypto = requireCryptoConfig(config, rpcOverrides)
+          const gasProvider = sharedChainProvider(gasCrypto)
           // Auto-refuel: swap some of the wallet's USDC earnings for ETH before it runs dry (Base mainnet only).
           const usdcAddress = gasCrypto.usdcContractAddress
           const swapDeployment = usdcEthSwapDeployment(resolveChainConfig({ chainId: gasCrypto.chainId }), { evmChainId: gasCrypto.evmChainId, usdcAddress })

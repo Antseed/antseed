@@ -25,7 +25,7 @@ test('stale-while-revalidate answers at once and refreshes in the background, wi
   await cache.read('k', { ttlMs: 100, staleWhileRevalidateMs: 1_000 }, load)
   now = 500
   const served = await cache.read('k', { ttlMs: 100, staleWhileRevalidateMs: 1_000 }, load)
-  assert.deepEqual([served.value, served.stale], [1, false])
+  assert.deepEqual([served.value, served.stale, served.revalidating], [1, false, true])
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(loads, 2)
   assert.equal(cache.peek('k')?.value, 2)

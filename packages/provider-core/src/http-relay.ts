@@ -630,17 +630,20 @@ export class HttpRelay {
       const refreshedToken = await this._config.tokenProvider.forceRefresh();
       const isBearer = this._config.authHeaderName === 'authorization';
       const newHeaderValue = isBearer ? `Bearer ${refreshedToken}` : refreshedToken;
-      currentHeaders = { ...currentHeaders };
-      currentHeaders[this._config.authHeaderName] = newHeaderValue;
+      let retryHeaders: Record<string, string> = {
+        ...currentHeaders,
+        [this._config.authHeaderName]: newHeaderValue,
+      };
       if (this._config.extraHeadersProvider) {
         const providedHeaders = await this._config.extraHeadersProvider();
         if (providedHeaders) {
-          currentHeaders = {
-            ...currentHeaders,
-            ...providedHeaders,
-          };
+          retryHeaders = { ...retryHeaders, ...providedHeaders };
         }
       }
+      // The same filter as the first request, so the retry sends upstream only what it would.
+      currentHeaders = stripRelayRequestHeaders(retryHeaders, {
+        stripHeaderPrefixes: stripPrefixes,
+      });
       result = await fetchWithRetries();
     }
 

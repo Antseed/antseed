@@ -5,7 +5,7 @@ import {
 } from '@antseed/fingerprints'
 import { decodeHttpRequest, decodeHttpResponse } from '@antseed/node'
 import { assertBoundToSeller, sellerBindingOf } from './audit-checks.js'
-import { NO_THINKING_SETTING, isDiscoveryMember, isDiscoveryPrefill, requestCarries, strategySetting, type ThinkingSetting } from './audit-thinking.js'
+import { NO_THINKING_SETTING, isDiscoveryMember, isDiscoveryPrefill, requestApiOf, requestCarries, strategySetting, type RequestApi, type ThinkingSetting } from './audit-thinking.js'
 import { THINKING_TABLE_RULE, chatStrategyForLevel } from './thinking-suppression.js'
 import { auditThinkingFor } from './audit-thinking-table.js'
 import { isRecord, parseObject } from './methods/shared/output-usage.js'
@@ -44,20 +44,24 @@ export function assertQuestionsFromSignedBytes(evidence: ProxyAuditEvidenceV1): 
     if (!auth.signedPreimages) refuse('an answered batch holds no signed bytes')
     const batch = exchange.probeIds.map((id) => probes.get(id) ?? refuse('a batch asks a question that is not in its question set'))
     let request: Uint8Array
+    let api: RequestApi
     let response: Uint8Array
     try {
-      request = decodeHttpRequest(Buffer.from(auth.signedPreimages!.requestBase64, 'base64')).body
+      const sent = decodeHttpRequest(Buffer.from(auth.signedPreimages!.requestBase64, 'base64'))
+      request = sent.body
+      // The API the seller was asked in, from the path it signed: a thinking setting counts only in that API's fields.
+      api = requestApiOf(sent.path)
       response = decodeHttpResponse(Buffer.from(auth.signedPreimages!.responseBase64, 'base64')).body
     } catch {
       return refuse('a batch\'s signed bytes cannot be read')
     }
     const asked = buildKbfChatRequestBody(evidence.target.service, batch, { maxTokens: 1, variantId: exchange.promptVariantId }).messages
-    if (!requestIsQuestionBatch(request, { messages: asked, temperature: evidence.reference.queryProfile.auditTemperature })) {
+    if (!requestIsQuestionBatch(request, { messages: asked, temperature: evidence.reference.queryProfile.auditTemperature }, api)) {
       refuse('a batch\'s signed request is not the audit\'s request for the questions the batch names')
     }
     if (tableSetting) {
       const expected = exchange.omittedThinkingSuppression === true ? NO_THINKING_SETTING : tableSetting
-      if (!requestCarries(parseObject(request), expected)) refuse('a batch\'s signed request does not carry the seller\'s thinking setting')
+      if (!requestCarries(parseObject(request), expected, api)) refuse('a batch\'s signed request does not carry the seller\'s thinking setting')
     }
     // Scored by the run's own function, so stored evidence is read exactly as the audit that made it read its replies.
     const { answers, matches } = scoreQuestionBatch(response, batch)
@@ -104,19 +108,24 @@ function tableQuestionsSetting(evidence: ProxyAuditEvidenceV1): ThinkingSetting 
  * Whether the request a seller signed is the audit's own request for one batch, in any API shape the buyer proxy
  * translates to, and nothing more: the batch's system text (a system turn, Messages' `system`, Responses'
  * `instructions`), then the one user turn with the batch's prompt, then at most the thinking prefill; only known
- * members; the audit's temperature when one is sent; and a thinking setting only as the audit sends one. A request
- * that carries the prompt among other instructions or turns is a different question, and its answer is no audit answer.
+ * members; the audit's temperature when one is sent; and a thinking setting only as the audit sends one, in the fields
+ * of the API the request was sent in (`api`, from its signed path): in a Messages request, as the buyer proxy translates
+ * it there (a level in `output_config: {effort}` or the thinking switch, `isDiscoveryMember`).
+ * A request that carries the prompt among other instructions or turns is a different question, and its answer is no
+ * audit answer.
  */
 export function requestIsQuestionBatch(
   requestBody: Uint8Array,
   expected: { messages: ReadonlyArray<{ role: string; content: string }>; temperature: number },
+  api: RequestApi,
 ): boolean {
   const body = parseObject(requestBody)
   if (!body) return false
   for (const [member, value] of Object.entries(body)) {
     if (QUESTION_REQUEST_MEMBERS.has(member)) continue
-    // A thinking setting only as discovery sends one: the questions' declaration is the seller's own (`QUESTIONS_CHECK`).
-    if (!isDiscoveryMember(member, value)) return false
+    // A thinking setting only as discovery sends one, in the request's own API: the questions' declaration is the
+    // seller's own (`QUESTIONS_CHECK`).
+    if (!isDiscoveryMember(member, value, api)) return false
   }
   if (body['temperature'] !== undefined && body['temperature'] !== expected.temperature) return false
   if (body['messages'] !== undefined && body['input'] !== undefined) return false

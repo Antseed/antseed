@@ -30,7 +30,7 @@ test('media runtime configuration maps each seller endpoint to its credentials a
 });
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolveEffectiveSellerConfig } from '../../../config/effective.js';
-import { requireCryptoConfig, resolveBaseRpcUrlOverride } from '../../payment-utils.js';
+import { requireCryptoConfig, resolveBaseFallbackRpcUrls, resolveBaseRpcUrlOverride } from '../../payment-utils.js';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
@@ -50,6 +50,7 @@ import {
   parseOptionalPositiveIntegerEnv,
   restartSupervisor,
   selectSellerProviderNames,
+  summarizeUnreachableRpc,
 } from './start.js';
 
 test('seller runtime passes extraProtocols per service without changing the default', () => {
@@ -561,6 +562,40 @@ test('requireCryptoConfig applies ANTSEED_BASE_RPC_URL over config rpcUrl', () =
   assert.equal(crypto.rpcUrl, 'https://env-rpc.example');
 });
 
+test('seller start prepends unique runtime RPC fallbacks', () => {
+  const primary = 'https://primary.example';
+  const shared = 'https://shared.example';
+  const configured = 'https://configured.example';
+  const secret = 'https://fallback.example/v2/example-key';
+  const chain = { rpcUrl: primary, fallbackRpcUrls: [shared, configured] };
+
+  const fallbacks = resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: ` ${secret}, ${shared}, ${secret}, , ${primary} `,
+  });
+
+  assert.deepEqual(fallbacks, [secret, shared, configured]);
+  assert.deepEqual(chain.fallbackRpcUrls, [shared, configured]);
+});
+
+test('seller start rejects invalid runtime RPC fallbacks without echoing them', () => {
+  const chain = { rpcUrl: 'https://primary.example' };
+  assert.throws(() => resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: 'invalid-example-key',
+  }), { message: 'ANTSEED_BASE_FALLBACK_RPC_URLS must be a valid http(s) URL' });
+});
+
+test('seller start allows HTTP runtime RPC fallbacks only on loopback', () => {
+  const chain = { rpcUrl: 'https://primary.example' };
+  assert.throws(() => resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: 'http://fallback.example/v2/example-key',
+  }), { message: 'ANTSEED_BASE_FALLBACK_RPC_URLS must use HTTPS except on loopback' });
+
+  const loopback = ['http://localhost:8545', 'http://127.0.0.2:8545', 'http://[::1]:8545'];
+  assert.deepEqual(resolveBaseFallbackRpcUrls(chain, {
+    ANTSEED_BASE_FALLBACK_RPC_URLS: loopback.join(','),
+  }), loopback);
+});
+
 test('selectSellerProviderNames defaults to all configured providers', () => {
   const config = createDefaultConfig();
   config.seller.providers = {
@@ -796,7 +831,7 @@ test('assertSellerPrerequisites refuses a priced seller whose RPC did not answer
     paymentsEnabled: true,
     runtimePricingOverride: false,
     skipChainChecks: false,
-    unreachableRpc: { urls: ['http://10.255.255.1:8545'], pricedServiceIds: ['kimi-k2.6'] },
+    unreachableRpc: { ...summarizeUnreachableRpc(['http://10.255.255.1:8545']), pricedServiceIds: ['kimi-k2.6'] },
   };
   const errors: string[] = [];
   const originalError = console.error;
@@ -840,14 +875,39 @@ test('the unreachable-RPC prerequisite failure never prints the secret parts of 
     runtimePricingOverride: false,
     skipChainChecks: false,
     unreachableRpc: {
-      urls: ['https://lb.drpc.live/primary-secret-key', 'https://rpc-user-secret:rpc-pass-secret@fallback.example.test/?apikey=fallback-secret-key'],
+      ...summarizeUnreachableRpc(['https://lb.drpc.live/primary-secret-key', 'https://rpc-user-secret:rpc-pass-secret@fallback.example.test/?apikey=fallback-secret-key']),
       pricedServiceIds: ['kimi-k2.6'],
     },
   });
-  assert.match(output, /No answer from https:\/\/lb\.drpc\.live\/…, https:\/\/fallback\.example\.test\/… after/);
+  assert.match(output, /No answer from https:\/\/lb\.drpc\.live\/… and 1 fallback after/);
   for (const secret of ['primary-secret-key', 'rpc-user-secret', 'rpc-pass-secret', 'apikey', 'fallback-secret-key']) {
     assert.ok(!output.includes(secret), `${JSON.stringify(secret)} leaked in: ${output}`);
   }
+});
+
+test('seller startup omits fallback origins when all RPC probes fail', async (t) => {
+  const config = createDefaultConfig();
+  const pricedServiceIds = ['priced-model'];
+  const rpcUrls = [
+    'https://primary.example.test/v2/primary-key',
+    'https://private-fallback-a.example.test/v2/example-key',
+    'https://private-fallback-b.example.test/v2/example-key',
+  ];
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }));
+  const decision = await resolveSellerPaymentsAfterRpcProbe({
+    paymentsEnabled: true, settlementEnv: null, rpcUrls, pricedServiceIds,
+    probe: (urls) => probeRpcUrls(urls, { attempts: 1 }),
+  });
+  assert.deepEqual(decision, { paymentsEnabled: true, rpcReachable: false });
+  assert.equal(fetch.mock.callCount(), rpcUrls.length);
+
+  const output = await capturePrerequisiteErrors({
+    dataDir: '/tmp/no-identity-here', config, effectiveSeller: config.seller, providerNames: [],
+    paymentsEnabled: decision.paymentsEnabled, runtimePricingOverride: false, skipChainChecks: false,
+    unreachableRpc: { ...summarizeUnreachableRpc(rpcUrls), pricedServiceIds },
+  });
+  assert.equal(output.includes('private-fallback-'), false);
+  assert.match(output, /No answer from https:\/\/primary\.example\.test\/… and 2 fallbacks after/);
 });
 
 test('the on-chain readiness failure never prints the secret parts of the RPC URLs in the chain error', async (t) => {
@@ -874,7 +934,7 @@ test('the on-chain readiness failure never prints the secret parts of the RPC UR
     paymentsEnabled: true,
     runtimePricingOverride: false,
     skipChainChecks: false,
-    baseRpcUrlOverride: `${origin}/v2/primary-secret-key?apikey=query-secret-key`,
+    rpcOverrides: { rpcUrl: `${origin}/v2/primary-secret-key?apikey=query-secret-key` },
   });
   assert.match(output, /On-chain readiness check failed[\s\S]*401 Unauthorized/);
   for (const secret of ['primary-secret-key', 'apikey', 'query-secret-key']) {
@@ -917,7 +977,7 @@ test('a plugin unit price with zero token defaults and no config pricing keeps p
       paymentsEnabled: decision.paymentsEnabled,
       runtimePricingOverride: false,
       skipChainChecks: false,
-      unreachableRpc: { urls: rpcUrls, pricedServiceIds },
+      unreachableRpc: { ...summarizeUnreachableRpc(rpcUrls), pricedServiceIds },
     }), /seller prerequisites not met/);
   } finally {
     console.error = originalError;
