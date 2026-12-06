@@ -137,6 +137,42 @@ describe('HttpRelay', () => {
     expect(new Headers(retryHeaders).get('user-agent')).toBe('refreshed-plugin/3.0');
   });
 
+  it('keeps the extraHeadersProvider User-Agent on a 401 retry when the refresh names none', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }));
+
+    const extraHeadersProvider = vi.fn()
+      .mockResolvedValueOnce({ 'User-Agent': 'dynamic-plugin/1.0' })
+      .mockResolvedValue({});
+
+    const relay = new HttpRelay(
+      makeConfig({
+        authHeaderName: 'authorization',
+        authHeaderValue: '',
+        retryOn401: true,
+        tokenProvider: {
+          getToken: async () => 'token-1',
+          forceRefresh: async () => 'token-2',
+        },
+        extraHeaders: { 'user-agent': 'static-plugin/1.0' },
+        extraHeadersProvider,
+      }),
+      { onResponse: () => undefined },
+    );
+
+    await relay.handleRequest(makeRequest({
+      headers: { 'content-type': 'application/json', 'user-agent': 'Python-urllib/3.12' },
+    }));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const call of fetchMock.mock.calls) {
+      const sent = (call as [string, RequestInit])[1].headers as Record<string, string>;
+      expect(Object.keys(sent).filter((key) => key.toLowerCase() === 'user-agent')).toHaveLength(1);
+      expect(new Headers(sent).get('user-agent')).toBe('dynamic-plugin/1.0');
+    }
+  });
+
   it.each([
     ['non-blank static', 'static-plugin/1.0'],
     ['blank static', '   '],

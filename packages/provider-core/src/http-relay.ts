@@ -476,10 +476,10 @@ export class HttpRelay {
       }
     }
 
-    // Swap auth headers and drop the buyer's User-Agent so script UAs (e.g.
-    // Python-urllib) never reach upstreams behind Cloudflare, while letting
-    // seller plugins supply their own via extraHeadersProvider/extraHeaders/defaultHeaders.
-    let swappedRequest = swapAuthHeader(request, { ...effectiveConfig, stripBuyerUserAgent: true });
+    // Swap auth headers. applySellerUserAgent then replaces the buyer's User-Agent so script UAs
+    // (e.g. Python-urllib) never reach upstreams behind Cloudflare, while letting seller plugins
+    // supply their own via extraHeadersProvider/extraHeaders/defaultHeaders.
+    let swappedRequest = swapAuthHeader(request, effectiveConfig);
     const headers = swappedRequest.headers;
     for (const [name, value] of Object.entries(this._config.defaultHeaders ?? {})) {
       setHeaderDefault(headers, name, value);
@@ -679,7 +679,8 @@ export class HttpRelay {
           retryHeaders = { ...retryHeaders, ...refreshedHeaders };
         }
       }
-      applySellerUserAgent(retryHeaders, [refreshedHeaders, this._config.extraHeaders, this._config.defaultHeaders]);
+      // A refresh that names no User-Agent keeps the one the plugin supplied for the first attempt.
+      applySellerUserAgent(retryHeaders, [refreshedHeaders, providedHeaders, this._config.extraHeaders, this._config.defaultHeaders]);
       // The same filter as the first request, so the retry sends upstream only what it would.
       currentHeaders = stripRelayRequestHeaders(retryHeaders, {
         stripHeaderPrefixes: stripPrefixes,

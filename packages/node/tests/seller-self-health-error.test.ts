@@ -129,10 +129,13 @@ describe('seller self health error', () => {
     // The seller reads the first 2,000 bytes; on a real page the code comes after a long head.
     const cutPage = `${title}<style>${'x'.repeat(2_500)}</style></head><body><span class="cf-error-code">1010</span></body></html>`.slice(0, 2_000);
     const shortPage = `${title}</head><body><h1>Error <span class="cf-error-code">1010</span></h1></body></html>`;
+    // The firewall's older block page has its own title.
+    const firewallPage = '<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body><span class="cf-error-code">1020</span></body></html>';
     for (const [headers, body, block] of [
       [{ 'content-type': 'text/plain' }, 'error code: 1010', 'Cloudflare error 1010'],
       [{ 'content-type': 'text/html' }, shortPage, 'Cloudflare error 1010'],
       [{ 'content-type': 'text/html' }, cutPage, 'Cloudflare error page'],
+      [{ 'content-type': 'text/html' }, firewallPage, 'Cloudflare error 1020'],
     ] as const) {
       const provider = makeProvider('p', 403);
       provider.handleRequest = vi.fn(async (req) => ({
