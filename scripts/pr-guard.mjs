@@ -140,8 +140,8 @@ const headerPath = (raw) => gitPath(raw.slice(4).replace(/\t$/, ''));
 // otherwise the last ` b/` part.
 function diffHeaderPath(raw) {
   const names = raw.slice('diff --git '.length);
-  const half = names.slice(2, 2 + (names.length - 5) / 2);
-  if (names === `a/${half} b/${half}`) return gitPath(`b/${half}`);
+  const samePath = names.match(/^a\/([\s\S]*) b\/\1$/);
+  if (samePath) return gitPath(`b/${samePath[1]}`);
   const match = raw.match(/ ("?)b\/(.+)\1$/);
   if (!match) return '';
   const [, quote, path] = match;
@@ -273,6 +273,9 @@ export function npmLockfileEntries(path, lock) {
   return out;
 }
 
+/** A package.json value in a message: as JSON, or `unset`. */
+const display = (value) => JSON.stringify(value) ?? 'unset';
+
 /** Install-time scripts a package.json change adds or alters. */
 export function installScriptChanges(path, before, after) {
   const out = [];
@@ -284,15 +287,15 @@ export function installScriptChanges(path, before, after) {
     if (now !== undefined && now !== old) out.push({ path, message: `${old === undefined ? 'adds' : 'changes'} the "${name}" script: ${now}` });
   }
   // gypfile: false turns off the node-gyp build pnpm runs for a project with a binding.gyp.
-  const gypfile = (pkg) => JSON.stringify(pkg?.gypfile) ?? 'unset';
-  if (gypfile(before) !== gypfile(after)) out.push({ path, message: `changes "gypfile" from ${gypfile(before)} to ${gypfile(after)}` });
+  const oldGypfile = display(before?.gypfile);
+  const newGypfile = display(after?.gypfile);
+  if (oldGypfile !== newGypfile) out.push({ path, message: `changes "gypfile" from ${oldGypfile} to ${newGypfile}` });
   return out;
 }
 
 /** package.json fields that pick the pnpm version or a runtime, added, changed or removed. */
 export function packageManagerChanges(path, before, after) {
   const field = (pkg, keys) => keys.reduce((value, key) => (value && typeof value === 'object' ? value[key] : undefined), pkg);
-  const display = (value) => JSON.stringify(value) ?? 'unset';
   const out = [];
   for (const keys of PACKAGE_MANAGER_FIELDS) {
     const old = field(before, keys);
