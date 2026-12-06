@@ -323,8 +323,54 @@ describe('BaseEvmClient._waitForReceipt', () => {
 
       const waiting = client.waitFor(tx);
       const settled = expect(waiting).rejects.toThrow(/dropped or replaced/);
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(20_000);
       await settled;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('counts nonce checks toward a drop only in a row: a check that finds the nonce unused starts over', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new TestEvmClient();
+      vi.mocked(client.provider.getTransactionReceipt).mockResolvedValue(null);
+      // Checks at polls 5, 10, 15 and 20: used, not used, used, used.
+      vi.spyOn(client.provider, 'getTransactionCount')
+        .mockResolvedValueOnce(tx.nonce + 1)
+        .mockResolvedValueOnce(tx.nonce)
+        .mockResolvedValue(tx.nonce + 1);
+
+      let outcome: unknown = 'pending';
+      void client.waitFor(tx).then((r) => { outcome = r; }, (error: unknown) => { outcome = error; });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(outcome).toBe('pending');
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(outcome).toBeInstanceOf(Error);
+      expect((outcome as Error).message).toMatch(/dropped or replaced/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not call a mined tx dropped when one RPC node has its nonce and another not yet its receipt', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new TestEvmClient();
+      // A load-balanced RPC: the nonce read reaches a node with the new block, the receipt reads
+      // (polls 1-5 and the nonce check's own) reach one that is still a block behind.
+      vi.mocked(client.provider.getTransactionReceipt)
+        .mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce(null)
+        .mockResolvedValue(receipt(1));
+      vi.spyOn(client.provider, 'getTransactionCount').mockResolvedValue(tx.nonce + 1);
+
+      const waiting = client.waitFor(tx);
+      const settled = waiting.then((r) => r, (error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(12_000);
+
+      expect(await settled).toMatchObject({ hash: tx.hash, status: 1 });
     } finally {
       vi.useRealTimers();
     }

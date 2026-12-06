@@ -30,6 +30,14 @@ const JSON_RPC_REQUEST_TIMEOUT_MS = 10_000;
 const RECEIPT_POLL_MS = 2_000;
 /** Polls between checks that the tx's nonce was not taken by another tx. */
 const NONCE_CHECK_EVERY_POLLS = 5;
+/**
+ * Nonce checks in a row that must find the tx's nonce mined and none of its versions' receipts
+ * before it counts as dropped. A load-balanced RPC can answer the nonce from a node that has the
+ * block and the receipt from one that does not have it yet, and against a fast RPC the check's own
+ * receipt read is answered from ethers' 250 ms read cache, so it repeats the poll's empty answer.
+ * The polls between two checks ask again, past the cache.
+ */
+const DROPPED_AFTER_NONCE_CHECKS = 2;
 /** A tx not mined after this long is sent again on its nonce with higher fees. */
 const SPEED_UP_AFTER_MS = 30_000;
 const MAX_SPEED_UPS = 4;
@@ -418,7 +426,8 @@ export abstract class BaseEvmClient {
    * receipts from a block listener whose promise nobody handles, so a single
    * RPC timeout there is an unhandled rejection that exits the process. Here
    * read errors are retried; a revert throws CALL_EXCEPTION like `wait()`,
-   * and a tx whose nonce was used by another tx throws as dropped/replaced.
+   * and a tx whose nonce was used by another tx (on DROPPED_AFTER_NONCE_CHECKS
+   * checks in a row) throws as dropped/replaced.
    * With `speedUp`, a tx still not mined after SPEED_UP_AFTER_MS is sent
    * again on its nonce with higher fees, and whichever version mines counts.
    */
@@ -430,6 +439,7 @@ export abstract class BaseEvmClient {
     const startedAt = Date.now();
     let lastSentAt = startedAt;
     let speedUps = 0;
+    let nonceChecksWithoutReceipt = 0;
     for (let poll = 1; ; poll += 1) {
       if (this._receiptWaitLimitMs !== null && poll > 1 && Date.now() - startedAt >= this._receiptWaitLimitMs) {
         throw new ReceiptWaitTimeoutError(hashes, Date.now() - startedAt);
@@ -441,8 +451,10 @@ export abstract class BaseEvmClient {
           if (receipt.status === 0) throw revertError(receipt);
           return receipt;
         }
-        if (poll % NONCE_CHECK_EVERY_POLLS === 0 && await this._nonceUsedElsewhere(tx, hashes)) {
-          throw new Error('Transaction was dropped or replaced');
+        if (poll % NONCE_CHECK_EVERY_POLLS === 0) {
+          // A check whose read throws neither counts nor resets: it says nothing either way.
+          nonceChecksWithoutReceipt = await this._nonceUsedElsewhere(tx, hashes) ? nonceChecksWithoutReceipt + 1 : 0;
+          if (nonceChecksWithoutReceipt >= DROPPED_AFTER_NONCE_CHECKS) throw new Error('Transaction was dropped or replaced');
         }
         if (speedUp && speedUps < MAX_SPEED_UPS && Date.now() - lastSentAt >= SPEED_UP_AFTER_MS) {
           speedUps += 1;

@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- `@antseed/buyer-core` (sellers and buyers through `@antseed/node`, CLI): a seller could block and close a buyer's channel whose top-up had landed, because a mined transaction was reported as dropped or replaced when one receipt read came back empty, as a load-balanced RPC or the read cache can answer just after a block. It now counts as dropped only after two nonce checks in a row, about 10 seconds apart, find its nonce used and no receipt. A transaction that really was dropped is reported about 10 seconds later.
+
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
 
 ### Packages
