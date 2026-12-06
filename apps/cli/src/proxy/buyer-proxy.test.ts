@@ -2941,6 +2941,51 @@ test('an answer that comes after the user cleared the chat\'s route does not bri
   assert.equal(await turn('cleared-in-flight'), ranked.peerId)
 })
 
+test('an unfinished reply does not replace the seller of a chat\'s last whole reply', async () => {
+  const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
+  assert.equal(await turn('cut-chat', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  // The ranked seller streams some text and stops without an end signal.
+  let streamedBy: string | null = null
+  ;(proxy as any)._node.sendRequestStream = async (
+    peer: PeerInfo,
+    request: { requestId: string },
+    callbacks: { onResponseStart: (...args: unknown[]) => void; onResponseChunk: (chunk: unknown) => void },
+  ) => {
+    streamedBy = peer.peerId
+    const headers = { 'content-type': 'text/event-stream' }
+    callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    const frame = `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: 'Half an' }, finish_reason: null }] })}\n\n`
+    callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from(frame), done: true })
+    return { requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }
+  }
+  const cut = await invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'cut-chat', 'x-antseed-prefer-peer': ranked.peerId },
+    body: { model: 'kimi-k3', stream: true, messages: [{ role: 'user', content: 'hello' }] },
+  }))
+  assert.equal(cut.statusCode, 200, cut.body)
+  assert.equal(streamedBy, ranked.peerId)
+  await crowdOut('crowd')
+  assert.equal((proxy as any)._conversations.get('vpr:cut-chat'), null)
+  assert.equal(await turn('cut-chat'), other.peerId)
+})
+
+test('an answer that comes after the user deleted the chat does not bring its seller back', async () => {
+  const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+  assert.equal(await turn('deleted-in-flight', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  const send = (proxy as any)._node.sendRequest
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    const deleted = await invokeProxy(proxy, makeProxyRequest({
+      path: '/_antseed/conversations/update',
+      body: { id: 'vpr:deleted-in-flight', delete: true },
+    }))
+    assert.equal(deleted.statusCode, 200, deleted.body)
+    ;(proxy as any)._node.sendRequest = send
+    return send(peer, request)
+  }
+  assert.equal(await turn('deleted-in-flight'), other.peerId)
+  assert.equal(await turn('deleted-in-flight'), ranked.peerId)
+})
+
 test('the last-answer memory keeps at most 10,000 chats and skips very long keys', () => {
   const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter())
   const warmTurns = (proxy as any)._warmTurns as Map<string, unknown>
