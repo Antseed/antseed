@@ -171,18 +171,6 @@ export function hiddenCharacters(file) {
     .map(({ line }) => ({ path: file.path, line, message: 'adds a bidirectional or zero-width Unicode character' }));
 }
 
-export function lockfileSources(file) {
-  if (file.path !== LOCKFILE) return [];
-  const out = [];
-  for (const { text, line } of file.added) {
-    // A `tarball` key, quoted or not, and its URL without the quotes YAML may put around it.
-    const tarball = text.match(/(?:^|[\s{,])(['"]?)tarball\1\s*:\s*['"]?([^\s,}'"]*)/);
-    if (tarball && !tarball[2].startsWith(ALLOWED_REGISTRY)) out.push({ path: file.path, line, message: `resolves a package from ${tarball[2] || 'an empty URL'}` });
-    if (/type:\s*git\b|\bcodeload\.github\.com|git\+(ssh|https?):/.test(text)) out.push({ path: file.path, line, message: 'resolves a package from a git repository' });
-  }
-  return out;
-}
-
 /** The documents of a YAML file, with Maps for mappings, and what in it another YAML parser, such as pnpm's, could
  * read differently: { documents, problems }. `documents` is null when the file can't be parsed. */
 export function readYaml(source, YAML) {
@@ -229,7 +217,26 @@ export function workspaceSettingChanges(before, after) {
     .map(String).sort();
 }
 
-/** Lockfile packages that don't come from the npm registry by their own name and version. */
+/** Why one lockfile package entry is not a registry package fetched by its own name and version, or undefined. */
+function registryEntryProblem(id, entry) {
+  const match = id.match(REGISTRY_KEY);
+  if (!match) return `has "${id}", which is not a registry package name and version`;
+  const resolution = entry instanceof Map ? entry.get('resolution') : undefined;
+  if (!(resolution instanceof Map)) return `has no resolution the guard can read for ${id}`;
+  const other = [...resolution.keys()].filter((name) => name !== 'integrity' && name !== 'tarball');
+  if (other.length) return `resolves ${id} by ${other.map(String).join(', ')}, not from the npm registry`;
+  const integrity = resolution.get('integrity');
+  if (typeof integrity !== 'string' || !integrity) return `has no integrity for ${id}`;
+  const tarball = resolution.get('tarball');
+  if (tarball === undefined) return undefined;
+  const [, name, version] = match;
+  const expected = `${ALLOWED_REGISTRY}${name}/-/${name.split('/').pop()}-${version}.tgz`;
+  if (tarball !== expected) return `fetches ${id} from ${tarball === '' ? 'an empty URL' : tarball}, not the registry's ${expected}`;
+  return undefined;
+}
+
+/** Lockfile packages that don't come from the npm registry by their own name and version. pnpm fetches a package
+ * only by the resolution of its entry here, so these parsed entries, not the text of the file, are what is checked. */
 export function lockfileEntries(path, documents) {
   const out = [];
   for (const doc of documents) {
@@ -237,17 +244,8 @@ export function lockfileEntries(path, documents) {
     if (packages === undefined || packages === null) continue;
     if (!(packages instanceof Map)) { out.push({ path, message: "has a packages section the guard can't read" }); continue; }
     for (const [key, entry] of packages) {
-      const id = String(key);
-      const match = id.match(REGISTRY_KEY);
-      const resolution = entry instanceof Map ? entry.get('resolution') : undefined;
-      if (!match) { out.push({ path, message: `has "${id}", which is not a registry package name and version` }); continue; }
-      if (!(resolution instanceof Map)) { out.push({ path, message: `has no resolution the guard can read for ${id}` }); continue; }
-      const other = [...resolution.keys()].filter((name) => name !== 'integrity' && name !== 'tarball');
-      const tarball = resolution.get('tarball');
-      const expected = `${ALLOWED_REGISTRY}${match[1]}/-/${match[1].split('/').pop()}-${match[2]}.tgz`;
-      if (other.length) out.push({ path, message: `resolves ${id} by ${other.map(String).join(', ')}, not from the npm registry` });
-      else if (typeof resolution.get('integrity') !== 'string' || !resolution.get('integrity')) out.push({ path, message: `has no integrity for ${id}` });
-      else if (tarball !== undefined && tarball !== expected) out.push({ path, message: `fetches ${id} from ${tarball}, not the registry's ${expected}` });
+      const message = registryEntryProblem(String(key), entry);
+      if (message) out.push({ path, message });
     }
   }
   return out;
@@ -396,7 +394,7 @@ export function review({ files, read, yaml, base, head, external }) {
       if (area) warnings.push({ path: file.path, message: `deletes ${area}` });
       continue;
     }
-    failures.push(...hiddenCharacters(file), ...lockfileSources(file));
+    failures.push(...hiddenCharacters(file));
     if (PACKAGE_JSON.test(file.path)) {
       const before = file.status === 'added' ? null : readJson(base, file.path);
       const after = readJson(head, file.path);

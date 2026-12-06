@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
-  annotation, dependencyChanges, gitPath, guard, hiddenCharacters, installScriptChanges, loadYaml, lockfileEntries, lockfileSources,
+  annotation, dependencyChanges, gitPath, guard, hiddenCharacters, installScriptChanges, loadYaml, lockfileEntries,
   packageManagerChanges, parseDiff, readYaml, review, sensitiveArea, suspiciousLines,
 } from './pr-guard.mjs';
 
@@ -79,23 +79,20 @@ test('hidden characters fail, a leading byte-order mark does not', () => {
   assert.equal(hiddenCharacters({ path: 'logo.png', added: [{ line: 3, text: '\u200B' }] }).length, 0);
 });
 
-test('lockfile entries must come from the npm registry', () => {
-  const [file] = parseDiff(diff('pnpm-lock.yaml', [
-    '    resolution: {integrity: sha512-abc}',
-    '    resolution: {tarball: https://evil.example/pkg-1.0.0.tgz}',
-    '    resolution: {commit: abc, repo: https://github.com/x/y, type: git}',
-    '    resolution: {tarball: https://registry.npmjs.org/a/-/a-1.0.0.tgz}',
-    "    resolution: {tarball: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz'}",
-    '    "resolution": {"tarball": "https://registry.npmjs.org/a/-/a-1.0.0.tgz"}',
-    '    resolution: {tarball: "https://evil.example/pkg-1.0.0.tgz"}',
-    '    "resolution": {"tarball": "https://evil.example/pkg-1.0.0.tgz"}',
-    "      '@scope/tarball': 1.0.0",
-    "    resolution: {tarball: ''}",
-  ]));
-  assert.deepEqual(lockfileSources(file).map((f) => f.line), [6, 7, 11, 12, 14]);
-  assert.equal(lockfileSources(file).at(-1).message, 'resolves a package from an empty URL');
-  assert.deepEqual(lockfileSources(file).map((f) => f.message).filter((m) => m.includes('evil')),
-    Array(3).fill('resolves a package from https://evil.example/pkg-1.0.0.tgz'));
+test('a valid lockfile passes however its YAML writes a package name or a registry URL', () => {
+  // Added lines that only a parser reads right: a workspace dependency named `tarball` (its value on the next line),
+  // and registry URLs in single quotes and in double quotes with a YAML escape (\x68 is "h").
+  const packages = [
+    '  tarball@1.0.0:', '    resolution: {integrity: sha512-t}', '',
+    '  a@1.0.0:', "    resolution: {integrity: sha512-a, tarball: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz'}", '',
+    '  b@1.0.0:', '    resolution: {integrity: sha512-b, tarball: "\\x68ttps://registry.npmjs.org/b/-/b-1.0.0.tgz"}', '',
+    'importers:', '', '  apps/x:', '    dependencies:', '      tarball:', '        specifier: ^1.0.0', '        version: 1.0.0', '',
+  ];
+  const head = lockfile('12.26.0', packages.join('\n'));
+  assert.deepEqual(lockfileEntries('pnpm-lock.yaml', readYaml(head, YAML).documents), []);
+  const files = parseDiff(diff('pnpm-lock.yaml', packages));
+  const refs = { base: { 'pnpm-lock.yaml': lockfile('12.26.0') }, head: { 'pnpm-lock.yaml': head } };
+  for (const external of [true, false]) assert.deepEqual(reviewAs(external, files, refs).failures, [], `external: ${external}`);
 });
 
 test('install script additions and changes are reported', () => {
@@ -364,6 +361,10 @@ test('lockfile packages must be registry packages fetched by their own name and 
     // Quoted keys, as the JSON-like lockfile format writes them.
     ['  "a@1.0.0": {"resolution": {"integrity": "sha512-a", "tarball": "https://mirror.example/a.tgz"}}',
       "fetches a@1.0.0 from https://mirror.example/a.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
+    ['  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: "https://mirror.example/a-1.0.0.tgz"}',
+      "fetches a@1.0.0 from https://mirror.example/a-1.0.0.tgz, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
+    ["  a@1.0.0:\n    resolution: {integrity: sha512-a, tarball: ''}",
+      "fetches a@1.0.0 from an empty URL, not the registry's https://registry.npmjs.org/a/-/a-1.0.0.tgz"],
     ['  a@1.0.0:\n    resolution: {commit: abc, repo: https://github.com/x/a, type: git}', 'resolves a@1.0.0 by commit, repo, type, not from the npm registry'],
     ['  a@1.0.0:\n    resolution: {url: https://github.com/x/a/releases/a.tar.gz, integrity: sha512-a}', 'resolves a@1.0.0 by url, not from the npm registry'],
     ['  a@1.0.0:\n    resolution: {tarball: https://registry.npmjs.org/a/-/a-1.0.0.tgz}', 'has no integrity for a@1.0.0'],
@@ -463,12 +464,12 @@ test('guard reads both ends of a git diff as blobs', (t) => {
 
   const outside = guard({ base, head, association: 'NONE', cwd: dir });
   assert.equal(outside.external, true);
-  for (const message of [entry, 'resolves a package from https://mirror.example/a.tgz', ...install]) {
+  for (const message of [entry, ...install]) {
     assert.ok(messages(outside.failures).includes(message), message);
   }
   const team = guard({ base, head, association: 'member', cwd: dir });
   assert.equal(team.external, false);
-  assert.deepEqual(messages(team.failures).sort(), [entry, 'resolves a package from https://mirror.example/a.tgz'].sort());
+  assert.deepEqual(messages(team.failures), [entry]);
   for (const message of install) assert.ok(messages(team.warnings).includes(message), message);
 });
 
