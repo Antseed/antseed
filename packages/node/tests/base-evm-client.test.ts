@@ -359,18 +359,86 @@ describe('BaseEvmClient._waitForReceipt', () => {
     try {
       const client = new TestEvmClient();
       // A load-balanced RPC: the nonce read reaches a node with the new block, the receipt reads
-      // (polls 1-5 and the nonce check's own) reach one that is still a block behind.
-      vi.mocked(client.provider.getTransactionReceipt)
-        .mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce(null)
-        .mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce(null)
-        .mockResolvedValue(receipt(1));
-      vi.spyOn(client.provider, 'getTransactionCount').mockResolvedValue(tx.nonce + 1);
+      // reach one that is still a block behind until after the first nonce check.
+      const readReceipt = vi.mocked(client.provider.getTransactionReceipt);
+      readReceipt.mockResolvedValue(null);
+      const readNonce = vi.spyOn(client.provider, 'getTransactionCount').mockResolvedValue(tx.nonce + 1);
 
-      const waiting = client.waitFor(tx);
-      const settled = waiting.then((r) => r, (error: unknown) => error);
+      const settled = client.waitFor(tx).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(8_000); // The first nonce check, on poll 5.
+      expect(readNonce).toHaveBeenCalledTimes(1);
+
+      readReceipt.mockResolvedValue(receipt(1));
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(await settled).toMatchObject({ hash: tx.hash, status: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('with a read cache longer than the time between nonce checks, counts a check only past the cache window of the last', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new TestEvmClient({ cacheTimeout: 30_000 });
+      const startedAt = Date.now();
+      // The first poll's empty receipt is cached for 30 s, so every receipt read before then
+      // repeats it; the tx mined before the first nonce check.
+      vi.mocked(client.provider.getTransactionReceipt).mockImplementation(async () =>
+        Date.now() - startedAt < 30_000 ? null : receipt(1));
+      const readNonce = vi.spyOn(client.provider, 'getTransactionCount').mockResolvedValue(tx.nonce + 1);
+
+      const settled = client.waitFor(tx).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(20_000); // Nonce checks on polls 5 and 10, both within the window.
+      expect(readNonce).toHaveBeenCalledTimes(2);
       await vi.advanceTimersByTimeAsync(12_000);
 
       expect(await settled).toMatchObject({ hash: tx.hash, status: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('sends no fee bump while a used nonce waits for its confirming check, and returns the receipt that comes', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new TestEvmClient();
+      const startedAt = Date.now();
+      // The nonce shows used from the check on poll 15 (28 s); the speed-up is due on poll 16 (30 s);
+      // the receipt is readable from poll 17 (32 s).
+      vi.mocked(client.provider.getTransactionReceipt).mockImplementation(async () =>
+        Date.now() - startedAt < 32_000 ? null : receipt(1));
+      vi.spyOn(client.provider, 'getTransactionCount').mockImplementation(async () =>
+        Date.now() - startedAt < 28_000 ? tx.nonce : tx.nonce + 1);
+      const speedUp = vi.fn(async () => ({ hash: '0xfaster' }));
+
+      const settled = client.waitFor(tx, speedUp).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(34_000);
+
+      expect(await settled).toMatchObject({ hash: tx.hash, status: 1 });
+      expect(speedUp).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('sends the held fee bump once a later nonce check finds the nonce unused', async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new TestEvmClient();
+      const startedAt = Date.now();
+      vi.mocked(client.provider.getTransactionReceipt).mockResolvedValue(null);
+      // Used at the check on poll 15 (28 s) only: a node ahead of the others, then not.
+      vi.spyOn(client.provider, 'getTransactionCount').mockImplementation(async () => {
+        const at = Date.now() - startedAt;
+        return at >= 28_000 && at < 30_000 ? tx.nonce + 1 : tx.nonce;
+      });
+      const speedUp = vi.fn(async () => ({ hash: '0xfaster' }));
+
+      void client.waitFor(tx, speedUp).catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(37_000);
+      expect(speedUp).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2_000); // The check on poll 20 (38 s) finds it unused.
+      expect(speedUp).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }

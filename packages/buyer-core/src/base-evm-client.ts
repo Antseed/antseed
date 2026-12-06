@@ -38,6 +38,8 @@ const NONCE_CHECK_EVERY_POLLS = 5;
  * The polls between two checks ask again, past the cache.
  */
 const DROPPED_AFTER_NONCE_CHECKS = 2;
+/** ethers' read cache when none is configured, in milliseconds. */
+const ETHERS_DEFAULT_CACHE_MS = 250;
 /** A tx not mined after this long is sent again on its nonce with higher fees. */
 const SPEED_UP_AFTER_MS = 30_000;
 const MAX_SPEED_UPS = 4;
@@ -327,6 +329,8 @@ export abstract class BaseEvmClient {
   protected readonly _contractAddress: string;
   private readonly _nonceScope: string;
   private readonly _receiptWaitLimitMs: number | null;
+  /** Longest a read can be answered from earlier reads: two caches in a row with fallback RPCs. */
+  private readonly _readCacheMs: number;
 
   constructor(
     rpcUrl: string, contractAddress: string, fallbackRpcUrls?: string[], evmChainId?: number, options?: BaseEvmClientOptions,
@@ -335,6 +339,8 @@ export abstract class BaseEvmClient {
     this._contractAddress = contractAddress;
     this._nonceScope = evmChainId ? `chain:${evmChainId}` : `rpc:${rpcUrl}`;
     this._receiptWaitLimitMs = options?.receiptWaitLimitMs ?? null;
+    const cacheMs = Math.max(0, options?.cacheTimeout ?? ETHERS_DEFAULT_CACHE_MS);
+    this._readCacheMs = fallbackRpcUrls && fallbackRpcUrls.length > 0 ? 2 * cacheMs : cacheMs;
   }
 
   get provider(): AbstractProvider { return this._provider; }
@@ -440,6 +446,7 @@ export abstract class BaseEvmClient {
     let lastSentAt = startedAt;
     let speedUps = 0;
     let nonceChecksWithoutReceipt = 0;
+    let lastCountedCheckAt = 0;
     for (let poll = 1; ; poll += 1) {
       if (this._receiptWaitLimitMs !== null && poll > 1 && Date.now() - startedAt >= this._receiptWaitLimitMs) {
         throw new ReceiptWaitTimeoutError(hashes, Date.now() - startedAt);
@@ -453,10 +460,20 @@ export abstract class BaseEvmClient {
         }
         if (poll % NONCE_CHECK_EVERY_POLLS === 0) {
           // A check whose read throws neither counts nor resets: it says nothing either way.
-          nonceChecksWithoutReceipt = await this._nonceUsedElsewhere(tx, hashes) ? nonceChecksWithoutReceipt + 1 : 0;
+          const checkStartedAt = Date.now();
+          if (!await this._nonceUsedElsewhere(tx, hashes)) {
+            nonceChecksWithoutReceipt = 0;
+          } else if (nonceChecksWithoutReceipt === 0 || checkStartedAt - lastCountedCheckAt > this._readCacheMs) {
+            // A check within the read cache window of the last one counted can be answered from
+            // that one's reads, so it does not count: each counted check rests on reads of its own.
+            nonceChecksWithoutReceipt += 1;
+            lastCountedCheckAt = Date.now();
+          }
           if (nonceChecksWithoutReceipt >= DROPPED_AFTER_NONCE_CHECKS) throw new Error('Transaction was dropped or replaced');
         }
-        if (speedUp && speedUps < MAX_SPEED_UPS && Date.now() - lastSentAt >= SPEED_UP_AFTER_MS) {
+        // No fee bump while a used nonce waits for its confirming check: a replacement can't use
+        // that nonce, and its fee reads and broadcast would hold up the next receipt read.
+        if (speedUp && nonceChecksWithoutReceipt === 0 && speedUps < MAX_SPEED_UPS && Date.now() - lastSentAt >= SPEED_UP_AFTER_MS) {
           speedUps += 1;
           lastSentAt = Date.now();
           // A failed speed-up (the tx just mined, fees at the cap) leaves the versions already sent to mine.
