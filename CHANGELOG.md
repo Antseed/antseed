@@ -10,6 +10,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Protocol, Node: sellers can announce the reasoning efforts a service supports, as `capabilities.reasoningEfforts` (their upstream's own labels, at most 32, each 1 to 64 visible ASCII characters): the values a request may send as `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses or `output_config.effort` on Anthropic Messages. Metadata version 19 carries the list; buyers on older releases keep seeing the service without it. An empty list means none.
 
+### Changed
+
+- Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
+
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
 
 ### Packages
