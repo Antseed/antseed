@@ -10,10 +10,15 @@ import { IAntseedPoolWeightPolicy } from "../interfaces/IAntseedPoolWeightPolicy
 import { IAntseedSellerPools } from "../interfaces/IAntseedSellerPools.sol";
 
 interface IGrowthGuardAccounting {
+    struct SellerUsage {
+        uint256 points;
+        uint256 weightedPoints;
+    }
+
     function sellerPools() external view returns (IAntseedSellerPools);
     function currentEpoch() external view returns (uint256);
     function firstRewardedEpoch() external view returns (uint256);
-    function agentPoolPointsByEpoch(uint256 epoch, uint256 agentId) external view returns (uint256);
+    function agentEpochUsage(uint256 epoch, uint256 agentId) external view returns (SellerUsage memory);
     function totalSellerPointsByEpoch(uint256 epoch) external view returns (uint256);
 }
 
@@ -45,13 +50,19 @@ interface IGrowthGuardDeposits {
 ///            made it, so it can never earn points.
 ///
 ///         2. Usage ramp (points). A pool's rewarded points in an epoch are limited to
-///            max(floor, growth x the pool's best rewarded epoch in the lookback window). Usage
-///            above the limit still settles in USDC; it earns no points. History counts rewarded
-///            points only, so an unrewarded burst cannot raise a later limit.
+///            max(floor, growth x its rewarded points in the previous epoch). Usage above the
+///            limit still settles in USDC; it earns no points.
 ///
 ///         3. Weight ramp (pool weight). A pool's counted weight is limited to
-///            max(floor, growth x the average of its raw pool power over the lookback window),
-///            and never exceeds its raw power. New stake therefore counts in gradually.
+///            max(floor, growth x the weight it was counted at in the previous epoch), and never
+///            exceeds its raw pool power. New stake therefore counts in gradually.
+///
+///         Both ramps compound from what the accounting contract actually recorded for the pool in
+///         the previous epoch (`agentEpochUsage`): its rewarded points, and its weighted points
+///         divided by its points, which is the weight it was counted at. Those figures already
+///         reflect this policy, so unrewarded usage or uncounted stake cannot raise a later limit,
+///         and a pool with no recorded usage in the previous epoch starts again from the floors.
+///         Each ramp costs one read of that record; there is no loop over past epochs.
 ///
 ///         Register this contract as the LAST points modifier in `AntseedPointsPolicyRegistry`
 ///         (guards 1 and 2) and set it as `poolWeightPolicy` on `AntseedUsageAccounting` (guard 3).
@@ -61,17 +72,14 @@ interface IGrowthGuardDeposits {
 ///      unchanged): a reverting modifier would otherwise zero rewards for the whole network.
 contract AntseedGrowthGuardPolicy is IAntseedPointsModifier, IAntseedPoolWeightPolicy, Ownable2Step {
     uint256 public constant BPS = 10_000;
-    /// @notice Growth multipliers are bounded to [1x, 100x].
+    /// @notice Growth multipliers are bounded to [1x, 100x] per epoch.
     uint256 public constant MIN_GROWTH_BPS = 10_000;
     uint256 public constant MAX_GROWTH_BPS = 1_000_000;
-    /// @notice Lookback windows are bounded so the per-settlement read count stays small.
-    uint256 public constant MAX_LOOKBACK_EPOCHS = 12;
 
     struct UsageRamp {
         bool enabled;
-        /// @dev Limit = best rewarded epoch in the window x growthBps / BPS.
+        /// @dev Limit = previous epoch's rewarded points x growthBps / BPS.
         uint32 growthBps;
-        uint8 lookbackEpochs;
         /// @dev Network-relative floor: previous epoch's total rewarded points x this / BPS. 0 disables.
         uint16 floorNetworkBps;
         /// @dev Absolute floor in points (1 point = 1 micro-USDC settled).
@@ -80,25 +88,25 @@ contract AntseedGrowthGuardPolicy is IAntseedPointsModifier, IAntseedPoolWeightP
 
     struct WeightRamp {
         bool enabled;
-        /// @dev Limit = average raw pool power over the window x growthBps / BPS.
+        /// @dev Limit = weight the pool was counted at in the previous epoch x growthBps / BPS.
         uint32 growthBps;
-        uint8 lookbackEpochs;
         /// @dev Absolute floor in pool-power units (staked wei x epochs remaining).
         uint256 floorWeight;
     }
 
     IGrowthGuardAccounting public immutable usageAccounting;
     IGrowthGuardRegistry public immutable registry;
+    /// @dev Copied from the accounting contract, where it is immutable: usage before this epoch is
+    ///      booked under it, and the usage ramp has to look at the same epoch.
+    uint256 public immutable firstRewardedEpoch;
 
     bool public sameSecondGuardEnabled;
     UsageRamp public usageRamp;
     WeightRamp public weightRamp;
 
     event SameSecondGuardSet(bool enabled);
-    event UsageRampSet(
-        bool enabled, uint32 growthBps, uint8 lookbackEpochs, uint256 floorPoints, uint16 floorNetworkBps
-    );
-    event WeightRampSet(bool enabled, uint32 growthBps, uint8 lookbackEpochs, uint256 floorWeight);
+    event UsageRampSet(bool enabled, uint32 growthBps, uint256 floorPoints, uint16 floorNetworkBps);
+    event WeightRampSet(bool enabled, uint32 growthBps, uint256 floorWeight);
 
     error InvalidAddress();
     error InvalidValue();
@@ -107,10 +115,10 @@ contract AntseedGrowthGuardPolicy is IAntseedPointsModifier, IAntseedPoolWeightP
         if (usageAccounting_.code.length == 0 || registry_.code.length == 0) revert InvalidAddress();
         usageAccounting = IGrowthGuardAccounting(usageAccounting_);
         registry = IGrowthGuardRegistry(registry_);
+        firstRewardedEpoch = IGrowthGuardAccounting(usageAccounting_).firstRewardedEpoch();
         // Inert defaults: guards are off until the owner enables them.
-        usageRamp =
-            UsageRamp({ enabled: false, growthBps: 20_000, lookbackEpochs: 4, floorNetworkBps: 0, floorPoints: 0 });
-        weightRamp = WeightRamp({ enabled: false, growthBps: 20_000, lookbackEpochs: 4, floorWeight: 0 });
+        usageRamp = UsageRamp({ enabled: false, growthBps: 20_000, floorNetworkBps: 0, floorPoints: 0 });
+        weightRamp = WeightRamp({ enabled: false, growthBps: 20_000, floorWeight: 0 });
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -122,42 +130,29 @@ contract AntseedGrowthGuardPolicy is IAntseedPointsModifier, IAntseedPoolWeightP
         emit SameSecondGuardSet(enabled);
     }
 
-    function setUsageRamp(
-        bool enabled,
-        uint32 growthBps,
-        uint8 lookbackEpochs,
-        uint256 floorPoints,
-        uint16 floorNetworkBps
-    ) external onlyOwner {
-        _checkRamp(growthBps, lookbackEpochs);
+    function setUsageRamp(bool enabled, uint32 growthBps, uint256 floorPoints, uint16 floorNetworkBps)
+        external
+        onlyOwner
+    {
+        _checkGrowth(growthBps);
         if (floorNetworkBps > BPS) revert InvalidValue();
         usageRamp = UsageRamp({
             enabled: enabled,
             growthBps: growthBps,
-            lookbackEpochs: lookbackEpochs,
             floorNetworkBps: floorNetworkBps,
             floorPoints: floorPoints
         });
-        emit UsageRampSet(enabled, growthBps, lookbackEpochs, floorPoints, floorNetworkBps);
+        emit UsageRampSet(enabled, growthBps, floorPoints, floorNetworkBps);
     }
 
-    function setWeightRamp(bool enabled, uint32 growthBps, uint8 lookbackEpochs, uint256 floorWeight)
-        external
-        onlyOwner
-    {
-        _checkRamp(growthBps, lookbackEpochs);
-        weightRamp = WeightRamp({
-            enabled: enabled,
-            growthBps: growthBps,
-            lookbackEpochs: lookbackEpochs,
-            floorWeight: floorWeight
-        });
-        emit WeightRampSet(enabled, growthBps, lookbackEpochs, floorWeight);
+    function setWeightRamp(bool enabled, uint32 growthBps, uint256 floorWeight) external onlyOwner {
+        _checkGrowth(growthBps);
+        weightRamp = WeightRamp({ enabled: enabled, growthBps: growthBps, floorWeight: floorWeight });
+        emit WeightRampSet(enabled, growthBps, floorWeight);
     }
 
-    function _checkRamp(uint32 growthBps, uint8 lookbackEpochs) private pure {
+    function _checkGrowth(uint32 growthBps) private pure {
         if (growthBps < MIN_GROWTH_BPS || growthBps > MAX_GROWTH_BPS) revert InvalidValue();
-        if (lookbackEpochs == 0 || lookbackEpochs > MAX_LOOKBACK_EPOCHS) revert InvalidValue();
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -219,38 +214,32 @@ contract AntseedGrowthGuardPolicy is IAntseedPointsModifier, IAntseedPoolWeightP
         view
         returns (bool ok, uint256 limit, uint256 used)
     {
-        try this.usageLimitFor(seller, ramp.growthBps, ramp.lookbackEpochs, ramp.floorPoints, ramp.floorNetworkBps)
-        returns (uint256 limit_, uint256 used_) {
+        try this.usageLimitFor(seller, ramp.growthBps, ramp.floorPoints, ramp.floorNetworkBps) returns (
+            uint256 limit_, uint256 used_
+        ) {
             return (true, limit_, used_);
         } catch {
             return (false, 0, 0);
         }
     }
 
-    /// @notice Pure read of a seller pool's limit and usage under the given parameters. External so
-    ///         the guard can wrap every underlying read in one try/catch; it changes no state.
-    function usageLimitFor(
-        address seller,
-        uint32 growthBps,
-        uint8 lookbackEpochs,
-        uint256 floorPoints,
-        uint16 floorNetworkBps
-    ) external view returns (uint256 limit, uint256 used) {
+    /// @notice Read of a seller pool's limit and usage under the given parameters. External so the
+    ///         guard can wrap every underlying read in one try/catch; it changes no state.
+    function usageLimitFor(address seller, uint32 growthBps, uint256 floorPoints, uint16 floorNetworkBps)
+        external
+        view
+        returns (uint256 limit, uint256 used)
+    {
         IGrowthGuardAccounting accounting = usageAccounting;
         uint256 agentId = accounting.sellerPools().agentIdForSeller(seller);
         // Mirror the accounting contract: usage before the first rewarded epoch is booked under it.
         uint256 epoch = accounting.currentEpoch();
-        uint256 firstEpoch = accounting.firstRewardedEpoch();
-        if (epoch < firstEpoch) epoch = firstEpoch;
+        if (epoch < firstRewardedEpoch) epoch = firstRewardedEpoch;
 
-        used = accounting.agentPoolPointsByEpoch(epoch, agentId);
-
-        uint256 best;
-        for (uint256 i = 1; i <= lookbackEpochs && i <= epoch; ++i) {
-            uint256 past = accounting.agentPoolPointsByEpoch(epoch - i, agentId);
-            if (past > best) best = past;
+        used = accounting.agentEpochUsage(epoch, agentId).points;
+        if (epoch != 0) {
+            limit = Math.mulDiv(accounting.agentEpochUsage(epoch - 1, agentId).points, growthBps, BPS);
         }
-        limit = Math.mulDiv(best, growthBps, BPS);
 
         uint256 floor = floorPoints;
         if (floorNetworkBps != 0 && epoch != 0) {
@@ -268,9 +257,7 @@ contract AntseedGrowthGuardPolicy is IAntseedPointsModifier, IAntseedPoolWeightP
     function poolWeight(uint256 agentId, uint256 epoch, uint256 poolPower) external view returns (uint256) {
         WeightRamp memory ramp = weightRamp;
         if (!ramp.enabled || poolPower == 0) return poolPower;
-        try this.weightLimitFor(agentId, epoch, ramp.growthBps, ramp.lookbackEpochs, ramp.floorWeight) returns (
-            uint256 limit
-        ) {
+        try this.weightLimitFor(agentId, epoch, ramp.growthBps, ramp.floorWeight) returns (uint256 limit) {
             return poolPower < limit ? poolPower : limit;
         } catch {
             return poolPower;
@@ -278,19 +265,20 @@ contract AntseedGrowthGuardPolicy is IAntseedPointsModifier, IAntseedPoolWeightP
     }
 
     /// @notice The most weight a pool can be counted at in `epoch` under the given parameters:
-    ///         max(floor, growth x average raw pool power over the previous `lookbackEpochs`).
-    ///         Epochs before the pool existed count as zero, which is what makes new stake ramp in.
-    function weightLimitFor(uint256 agentId, uint256 epoch, uint32 growthBps, uint8 lookbackEpochs, uint256 floorWeight)
+    ///         max(floor, growth x the weight it was counted at in `epoch - 1`). That weight is the
+    ///         pool's recorded weighted points divided by its recorded points; a pool with no
+    ///         recorded usage in `epoch - 1` gets the floor.
+    function weightLimitFor(uint256 agentId, uint256 epoch, uint32 growthBps, uint256 floorWeight)
         external
         view
         returns (uint256 limit)
     {
-        IAntseedSellerPools pools = usageAccounting.sellerPools();
-        uint256 sum;
-        for (uint256 i = 1; i <= lookbackEpochs && i <= epoch; ++i) {
-            sum += pools.poolWeightAtEpoch(agentId, epoch - i);
+        if (epoch != 0) {
+            IGrowthGuardAccounting.SellerUsage memory previous = usageAccounting.agentEpochUsage(epoch - 1, agentId);
+            if (previous.points != 0) {
+                limit = Math.mulDiv(previous.weightedPoints / previous.points, growthBps, BPS);
+            }
         }
-        limit = Math.mulDiv(sum, growthBps, BPS * uint256(lookbackEpochs));
         if (floorWeight > limit) limit = floorWeight;
     }
 }
