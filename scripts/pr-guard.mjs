@@ -37,8 +37,9 @@ export const TEAM_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 const INSTALL_SCRIPTS = ['preinstall', 'install', 'postinstall', 'preprepare', 'prepare', 'postprepare', 'pnpm:devPreinstall'];
 const WORKSPACE = 'pnpm-workspace.yaml';
 const LOCKFILE = 'pnpm-lock.yaml';
-// The npm lockfiles the guard's own YAML parser is installed from (npm ci, on the base branch, prefers a shrinkwrap).
-const GUARD_LOCKFILE = /^scripts\/pr-guard\/(package-lock|npm-shrinkwrap)\.json$/;
+// npm lockfiles that CI installs from with npm ci (which prefers a shrinkwrap): the guard's own YAML parser, and the TEE
+// seller image. Every entry they install must come from the registry under its own name and version.
+const NPM_LOCKFILES = /^(scripts\/pr-guard|deploy\/tee-seller)\/(package-lock|npm-shrinkwrap)\.json$/;
 // The only workspace settings that list projects and catalog versions. Every other key changes how pnpm installs.
 const OPEN_WORKSPACE_KEYS = new Set(['packages', 'catalog', 'catalogs']);
 const PNPMFILE = /(^|\/)\.pnpmfile\.[^/]*$/i;
@@ -255,7 +256,7 @@ export function lockfileEntries(path, documents) {
   return out;
 }
 
-/** Packages in the guard's npm lockfile that don't come from the npm registry by their own name and version, with an
+/** Packages in an npm lockfile that don't come from the npm registry by their own name and version, with an
  * integrity. `lock` is the parsed file, or null if it isn't JSON. */
 export function npmLockfileEntries(path, lock) {
   const packages = lock?.packages;
@@ -421,7 +422,7 @@ export function review({ files, read, yaml, base, head, external }) {
       continue;
     }
     failures.push(...hiddenCharacters(file));
-    if (GUARD_LOCKFILE.test(file.path)) failures.push(...npmLockfileEntries(file.path, readJson(head, file.path)));
+    if (NPM_LOCKFILES.test(file.path)) failures.push(...npmLockfileEntries(file.path, readJson(head, file.path)));
     if (PACKAGE_JSON.test(file.path)) {
       const before = file.status === 'added' ? null : readJson(base, file.path);
       const after = readJson(head, file.path);

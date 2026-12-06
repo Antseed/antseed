@@ -412,11 +412,12 @@ test('the repository\'s own workspace file and lockfiles pass the YAML and regis
   assert.deepEqual(lock.problems, []);
   assert.equal(lock.documents.length, 2);
   assert.deepEqual(lockfileEntries('pnpm-lock.yaml', lock.documents), []);
-  const guardLock = JSON.parse(readFileSync(new URL('scripts/pr-guard/package-lock.json', root), 'utf8'));
-  assert.deepEqual(npmLockfileEntries('scripts/pr-guard/package-lock.json', guardLock), []);
+  for (const path of ['scripts/pr-guard/package-lock.json', 'deploy/tee-seller/package-lock.json']) {
+    assert.deepEqual(npmLockfileEntries(path, JSON.parse(readFileSync(new URL(path, root), 'utf8'))), [], path);
+  }
 });
 
-test('the guard\'s own npm lockfile must fetch registry packages by their own name and version, for every author', () => {
+test('the npm lockfiles CI installs from must fetch registry packages by their own name and version, for every author', () => {
   const path = 'scripts/pr-guard/package-lock.json';
   const lock = (entry) => JSON.stringify({ lockfileVersion: 3, packages: { '': { dependencies: { yaml: '2.9.1' } }, ...entry } });
   const yaml = { version: '2.9.1', resolved: 'https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz', integrity: 'sha512-y' };
@@ -437,10 +438,13 @@ test('the guard\'s own npm lockfile must fetch registry packages by their own na
     const refs = { base: { [path]: base }, head: { [path]: head } };
     for (const external of [true, false]) assert.deepEqual(messages(reviewAs(external, files, refs).failures), [message], `${message} (external: ${external})`);
   }
-  const shrinkwrap = 'scripts/pr-guard/npm-shrinkwrap.json';
   const mirrored = lock({ 'node_modules/yaml': { ...yaml, resolved: 'https://mirror.example/yaml-2.9.1.tgz' } });
-  assert.deepEqual(messages(reviewAs(false, [changed(shrinkwrap, 'added')], { head: { [shrinkwrap]: mirrored } }).failures),
-    ["fetches yaml@2.9.1 from https://mirror.example/yaml-2.9.1.tgz, not the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz"]);
+  for (const other of ['scripts/pr-guard/npm-shrinkwrap.json', 'deploy/tee-seller/package-lock.json']) {
+    for (const external of [true, false]) {
+      assert.deepEqual(messages(reviewAs(external, [changed(other, 'added')], { head: { [other]: mirrored } }).failures),
+        ["fetches yaml@2.9.1 from https://mirror.example/yaml-2.9.1.tgz, not the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz"], other);
+    }
+  }
   const scoped = { version: '1.0.0', resolved: 'https://registry.npmjs.org/@scope/b/-/b-1.0.0.tgz', integrity: 'sha512-b' };
   assert.deepEqual(npmLockfileEntries(path, JSON.parse(lock({ 'node_modules/yaml': yaml, 'node_modules/yaml/node_modules/@scope/b': scoped }))), []);
 });
@@ -449,9 +453,11 @@ test('the job summary shows text from the PR as literal Markdown on one line', (
   // A YAML key can hold an escaped line break that the parser turns into a real one.
   const finding = { path: 'dir/`x`.yaml', message: 'changes workspace settings other than packages and catalogs: a\n## Passed\n- [ok](https://example.com)' };
   assert.equal(markdownText(finding.message), String.raw`changes workspace settings other than packages and catalogs\: a\u000a\#\# Passed\u000a\- \[ok\]\(https\:\/\/example\.com\)`);
-  const lines = summary({ failures: [finding], warnings: [] }, true).split('\n');
-  assert.deepEqual(lines.filter((line) => line.startsWith('- ')), [String.raw`- dir\/\`x\`\.yaml ${markdownText(finding.message)}`]);
-  assert.ok(!lines.some((line) => line.startsWith('#') && line.includes('Passed')));
+  for (const external of [true, false]) {
+    const lines = summary({ failures: [finding], warnings: [] }, external).split('\n');
+    assert.deepEqual(lines.filter((line) => line.startsWith('- ')), [String.raw`- dir\/\`x\`\.yaml ${markdownText(finding.message)}`]);
+    assert.ok(!lines.some((line) => line.startsWith('#') && line.includes('Passed')));
+  }
 });
 
 test('a manifest the guard cannot read fails for outside authors', () => {
