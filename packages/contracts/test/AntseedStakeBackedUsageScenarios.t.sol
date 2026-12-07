@@ -14,9 +14,6 @@ import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
 import { MockERC8004Registry } from "./mocks/MockERC8004Registry.sol";
 import { MockLegacySellerStaking } from "./mocks/MockLegacySellerStaking.sol";
 
-/// Attack scenarios for the stake-backed usage policy, run against the real seller pools, seller registry,
-/// usage accounting and policy registry. Only the identity registry, the legacy staking contract
-/// and the emissions gate (this contract) are stand-ins.
 /// Stand-in for the verification results layer: verified and DIFF service counts per agent.
 contract VerificationCountsMock {
     mapping(uint256 => IAntseedVerificationResults.AgentStatus) internal _status;
@@ -30,6 +27,10 @@ contract VerificationCountsMock {
     }
 }
 
+/// Attack scenarios for the stake-backed usage policy, run against the real seller pools, seller
+/// registry, usage accounting, policy registry and verification points policy. The identity
+/// registry, the legacy staking contract, the emissions gate (this contract) and the verification
+/// results are stand-ins.
 contract AntseedStakeBackedUsageScenariosTest is Test {
     ANTSToken token;
     AntseedSellerPools pools;
@@ -293,8 +294,11 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     // 6. Moving the network ratio that sets everyone's capacity
     // ═════════════════════════════════════════════════════════════════
     function test_s6_shortStakeCannotMoveTheNetworkRatio() public {
+        // No minimum to fall back on: if the short stake were counted, capacity would drop.
+        _setConfig(1);
         _honestEpoch();
         uint256 before = policy.capacityPointsPerAnts(currentEpoch());
+        assertEq(before, 20_000);
         (, uint256 agent) = _seller("idle");
         _stake(makeAddr("whale"), agent, 30_000_000, 1); // 10x the network, one epoch
         _next();
@@ -424,6 +428,43 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         console2.log("s8  truly committed / counted / active now (ANTS):", uint256(250_000), counted, active);
         assertLe(counted, active);
         assertLe(counted * (COMMITMENT + 1), power);
+    }
+
+    /// The same limit across two pools: the stake active later is a live read, so one long stake
+    /// that is on its way in can be moved and fill that figure in both pools in one epoch. Each
+    /// pool still counts no more than its own active stake and its own lock time, so the short
+    /// stake has to be staked and active in every pool it is counted in.
+    function test_s8_aMovedStakeFillsTwoPoolsOnlyWithinTheirOwnStakeAndLockTime() public {
+        (address sA, uint256 pA) = _seller("anchorA");
+        (address sB, uint256 pB) = _seller("anchorB");
+        address attacker = makeAddr("anchorStaker");
+        _stake(attacker, pA, 250_000, 104);
+        _stake(attacker, pA, 1_000_000, 1);
+        _stake(attacker, pB, 250_000, 104);
+        _stake(attacker, pB, 1_000_000, 1);
+        _honestEpochAndAdvance();
+        assertEq(_eff(pA) + _eff(pB), 500_000);
+
+        uint256 e = currentEpoch();
+        uint256 long = _stake(attacker, pA, 1_000_000, 104); // not active yet
+        uint256 countedA = _eff(pA);
+        uint256 usedA = _use(sA, pA, 10_000_000);
+        vm.prank(attacker);
+        pools.moveStake(long, pB);
+        uint256 countedB = _eff(pB);
+        uint256 usedB = _use(sB, pB, 10_000_000);
+        console2.log("s8  truly committed / counted in the two pools (ANTS):", uint256(500_000), countedA + countedB);
+        console2.log("s8  rewarded in the two pools ($):", usedA + usedB);
+
+        // Known limit: more than the committed 250,000 counts in each pool.
+        assertGt(countedA, 250_000);
+        assertGt(countedB, 250_000);
+        // The bound: each pool's own active stake and lock time.
+        assertLe(countedA, pools.poolActiveStakeAtEpoch(pA, e) / ANTS);
+        assertLe(countedB, pools.poolActiveStakeAtEpoch(pB, e) / ANTS);
+        assertLe(countedA * (COMMITMENT + 1), pools.poolWeightAtEpoch(pA, e) / ANTS);
+        assertLe(countedB * (COMMITMENT + 1), pools.poolWeightAtEpoch(pB, e) / ANTS);
+        assertLe(usedA + usedB, (countedA + countedB) * policy.capacityPointsPerAnts(e) / USD);
     }
 
     // ═════════════════════════════════════════════════════════════════

@@ -5,6 +5,7 @@ import { Test } from "forge-std/Test.sol";
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { AntseedStakeBackedUsagePolicy } from "../policies/AntseedStakeBackedUsagePolicy.sol";
 import { AntseedPointsPolicyRegistry } from "../policies/AntseedPointsPolicyRegistry.sol";
+import { IAntseedUsageAccounting } from "../interfaces/IAntseedUsageAccounting.sol";
 
 /// Stand-in for AntseedSellerPools: stake is a set of lock ranges, so a read for a future epoch
 /// returns the stake still locked then, as the real contract's lock schedule does.
@@ -87,23 +88,18 @@ contract StakeBackedAccountingMock {
     mapping(address => mapping(uint256 => uint256)) internal _buyerWithPool;
     bool public broken;
 
-    struct BuyerUsage {
-        uint256 points;
-        uint256 weightedPoints;
-    }
-
     /// A buyer's lifetime rewarded points with one pool and with all other pools.
     function setBuyer(address buyer, uint256 agentId, uint256 withPool, uint256 withOthers) external {
         _buyerWithPool[buyer][agentId] = withPool;
         _buyerTotal[buyer] = withPool + withOthers;
     }
 
-    function buyerUsageTotal(address buyer) external view returns (BuyerUsage memory) {
-        return BuyerUsage(_buyerTotal[buyer], 0);
+    function buyerUsageTotal(address buyer) external view returns (IAntseedUsageAccounting.BuyerUsage memory) {
+        return IAntseedUsageAccounting.BuyerUsage(_buyerTotal[buyer], 0);
     }
 
-    function buyerAgentUsageTotal(address buyer, uint256 agentId) external view returns (BuyerUsage memory) {
-        return BuyerUsage(_buyerWithPool[buyer][agentId], 0);
+    function buyerAgentUsageTotal(address buyer, uint256 agentId) external view returns (IAntseedUsageAccounting.BuyerUsage memory) {
+        return IAntseedUsageAccounting.BuyerUsage(_buyerWithPool[buyer][agentId], 0);
     }
 
     constructor(StakeBackedPoolsMock pools) {
@@ -643,7 +639,9 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     function test_earlierBonus_isKeptAtTheLimit() public {
         _withEarlierModifier(12_000);
-        assertEq(policy.earlierModifiersMultiplier(bytes32(0), buyer, seller), 1.2e18);
+        (uint256 before, uint256 all) = policy.otherModifiersMultipliers(bytes32(0), buyer, seller);
+        assertEq(before, 1.2e18);
+        assertEq(all, 1.2e18);
         // $5,000 of usage against a $2,000 limit: $2,000 is rewarded, with the 20% bonus on top.
         assertEq(_throughRegistry(5_000), 2_400 * USD);
         // Under the limit the bonus applies as it does without this policy.
@@ -668,7 +666,8 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     function test_earlierZero_staysZero() public {
         _withEarlierModifier(0);
-        assertEq(policy.earlierModifiersMultiplier(bytes32(0), buyer, seller), 0);
+        (uint256 before,) = policy.otherModifiersMultipliers(bytes32(0), buyer, seller);
+        assertEq(before, 0);
         assertEq(_throughRegistry(5_000), 0);
         // Called directly with points an earlier modifier would have zeroed: no room.
         (uint256 s, uint256 b) = _points(5_000 * USD, 5_000 * USD);
@@ -685,9 +684,123 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     function test_noEarlierModifier_multiplierIsOne() public {
         _enable();
-        assertEq(policy.earlierModifiersMultiplier(bytes32(0), buyer, seller), 1e18);
+        (uint256 before, uint256 all) = policy.otherModifiersMultipliers(bytes32(0), buyer, seller);
+        assertEq(before, 1e18);
+        assertEq(all, 1e18);
         accounting.setPointsPolicy(address(0));
-        assertEq(policy.earlierModifiersMultiplier(bytes32(0), buyer, seller), 1e18);
+        (before, all) = policy.otherModifiersMultipliers(bytes32(0), buyer, seller);
+        assertEq(before, 1e18);
+        assertEq(all, 1e18);
+    }
+
+    // ─── a modifier appended after the limit ─────────────────────────
+
+    /// Enable with a $2,000 limit, then append a scaling modifier after this contract.
+    function _withLaterModifier(uint256 multiplierBps) internal returns (ScalingModifierMock later) {
+        _enable();
+        pools.setPool(AGENT, EPOCH, 100_000 * ANTS, 104);
+        later = new ScalingModifierMock();
+        later.set(multiplierBps);
+        policies.registerPolicy(address(later));
+        assertFalse(policy.isLastPointsModifier());
+    }
+
+    /// Settle `usd` of raw usage and book the result, as the accounting contract would.
+    function _settle(uint256 usd) internal returns (uint256 booked) {
+        booked = _throughRegistry(usd);
+        accounting.setUsage(EPOCH, AGENT, accounting.agentPoolPointsByEpoch(EPOCH, AGENT) + booked);
+    }
+
+    function test_laterBonus_isKeptAtTheLimit() public {
+        _withLaterModifier(15_000);
+        (uint256 before, uint256 all) = policy.otherModifiersMultipliers(bytes32(0), buyer, seller);
+        assertEq(before, 1e18);
+        assertEq(all, 1.5e18);
+        // $2,000 is rewarded, with the 50% bonus on top.
+        assertEq(_throughRegistry(5_000), 3_000 * USD);
+        assertEq(_throughRegistry(1_000), 1_500 * USD);
+    }
+
+    function test_laterModifier_totalDoesNotDependOnHowUsageIsSplit() public {
+        _withLaterModifier(15_000);
+        uint256 inOne = _throughRegistry(2_400);
+        uint256 inTwo = _settle(1_200) + _settle(1_200);
+        assertEq(inOne, 3_000 * USD);
+        assertEq(inTwo, inOne);
+        // Nothing is left after that.
+        assertEq(_settle(1_000), 0);
+    }
+
+    function test_laterPenalty_isNotMadeUpForWithMoreUsage() public {
+        _withLaterModifier(5_000);
+        assertEq(_settle(1_000), 500 * USD);
+        assertEq(_settle(50_000), 500 * USD);
+        assertEq(_settle(50_000), 0);
+    }
+
+    function test_laterZero_bookedPointsAreZero() public {
+        _withLaterModifier(0);
+        assertEq(_throughRegistry(5_000), 0);
+    }
+
+    function test_modifiersOnBothSides_keepTheirEffect() public {
+        ScalingModifierMock earlier = _withEarlierModifier(12_000);
+        ScalingModifierMock later = new ScalingModifierMock();
+        later.set(5_000);
+        policies.registerPolicy(address(later));
+        (uint256 before, uint256 all) = policy.otherModifiersMultipliers(bytes32(0), buyer, seller);
+        assertEq(before, 1.2e18);
+        assertEq(all, 0.6e18);
+        // $2,000 limit x 1.2 x 0.5, however the usage arrives.
+        assertEq(_settle(1_000), 600 * USD);
+        assertEq(_settle(50_000), 600 * USD);
+        assertEq(_settle(50_000), 0);
+        earlier.set(10_000);
+    }
+
+    // ─── before the first rewarded epoch ─────────────────────────────
+
+    function test_cutover_usageBeforeTheFirstRewardedEpochIsLimitedInThatEpoch() public {
+        // Accounting books usage from the epoch before under the first rewarded epoch.
+        accounting.setFirstRewardedEpoch(EPOCH);
+        accounting.setEpoch(EPOCH - 1);
+        AntseedStakeBackedUsagePolicy cutover = new AntseedStakeBackedUsagePolicy(address(accounting), owner);
+        assertEq(cutover.firstRewardedEpoch(), EPOCH);
+        policies.removePolicy(address(policy));
+        policies.registerPolicy(address(cutover));
+        vm.prank(owner);
+        cutover.setConfig(_config());
+        // The pool's stake activates in the first rewarded epoch: a $2,000 limit there, and
+        // nothing in the epoch the clock still shows.
+        pools.setPool(AGENT, EPOCH, 100_000 * ANTS, 104);
+
+        (uint256 first,) = cutover.points(bytes32(0), buyer, seller, 1_500 * USD, 1_500 * USD);
+        assertEq(first, 1_500 * USD);
+        accounting.setUsage(EPOCH, AGENT, first);
+        (uint256 second,) = cutover.points(bytes32(0), buyer, seller, 1_500 * USD, 1_500 * USD);
+        assertEq(second, 500 * USD);
+    }
+
+    // ─── largest accepted settings ───────────────────────────────────
+
+    function test_largestMinimumCapacity_doesNotBypassTheBuyerRule() public {
+        AntseedStakeBackedUsagePolicy.Config memory c = _config();
+        c.minCapacityPointsPerAnts = policy.MAX_POINTS();
+        c.otherSellersMultipleBps = 30_000;
+        c.buyerFreePoints = 20 * USD;
+        _apply(c);
+        pools.setPool(AGENT, EPOCH, 100_000_000 * ANTS, 104);
+        assertEq(policy.checkpointCapacity(), policy.MAX_POINTS());
+        // A buyer that uses nobody else still earns the free allowance and no more.
+        (uint256 s,) = _points(5_000 * USD, 5_000 * USD);
+        assertEq(s, 20 * USD);
+    }
+
+    function test_largestFreeAllowance_usageWithOthersNeverLowersTheRoom() public {
+        _enableBuyerRule(1_000_000, policy.MAX_POINTS());
+        uint256 alone = policy.buyerRoom(buyer, seller);
+        accounting.setBuyer(buyer, AGENT, 0, type(uint256).max / 100);
+        assertGe(policy.buyerRoom(buyer, seller), alone);
     }
 
     // ─── failure handling, fuzz ──────────────────────────────────────
@@ -742,6 +855,15 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         policy.setConfig(c);
         c = _config();
         c.otherSellersMultipleBps = 1_000_001; // above 100x
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidValue.selector);
+        policy.setConfig(c);
+        c = _config();
+        c.minCapacityPointsPerAnts = uint256(type(uint128).max) + 1; // above the supported range
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidValue.selector);
+        policy.setConfig(c);
+        c = _config();
+        c.otherSellersMultipleBps = 30_000;
+        c.buyerFreePoints = uint256(type(uint128).max) + 1; // above the supported range
         vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidValue.selector);
         policy.setConfig(c);
         c = _config();
