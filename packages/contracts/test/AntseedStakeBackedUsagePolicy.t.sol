@@ -430,25 +430,25 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     // ─── the bound: share of rewarded usage <= capacity multiple x stake share ───
 
-    /// An attacker holding a fifth of the network's stake pays itself unlimited usage every epoch.
-    /// Honest pools run at the network average. Its share of rewarded usage settles at twice its
-    /// stake share (the capacity multiple) and never goes beyond.
-    function test_bound_attackerUsageShareIsCappedByStakeShare() public {
+    /// A pool holding a fifth of the network's stake has unlimited usage every epoch. The other
+    /// pools run at the network average. Its share of rewarded usage settles at twice its stake
+    /// share (the capacity multiple) and never goes beyond.
+    function test_bound_usageShareIsCappedByStakeShare() public {
         _enable();
-        uint256 honestStake = 4_000_000 * ANTS;
-        uint256 attackerStake = 1_000_000 * ANTS; // 20% of the network
-        uint256 honestUsage = 40_000 * USD; // $0.01 per honest ANTS
-        uint256 lastNetworkUsage = honestUsage;
-        uint256 attackerUsage;
+        uint256 otherStake = 4_000_000 * ANTS;
+        uint256 poolStake = 1_000_000 * ANTS; // 20% of the network
+        uint256 otherUsage = 40_000 * USD; // $0.01 per ANTS
+        uint256 lastNetworkUsage = otherUsage;
+        uint256 poolUsage;
         for (uint256 e = EPOCH; e < EPOCH + 60; ++e) {
             accounting.setEpoch(e);
             accounting.setTotal(e - 1, lastNetworkUsage);
-            pools.setNetwork(e - 1, honestStake + attackerStake, 104);
-            pools.setPool(AGENT, e, attackerStake, 104);
-            (attackerUsage,) = _points(type(uint128).max, type(uint128).max);
-            lastNetworkUsage = honestUsage + attackerUsage;
+            pools.setNetwork(e - 1, otherStake + poolStake, 104);
+            pools.setPool(AGENT, e, poolStake, 104);
+            (poolUsage,) = _points(type(uint128).max, type(uint128).max);
+            lastNetworkUsage = otherUsage + poolUsage;
         }
-        uint256 shareBps = (attackerUsage * 10_000) / (honestUsage + attackerUsage);
+        uint256 shareBps = (poolUsage * 10_000) / (otherUsage + poolUsage);
         assertLe(shareBps, 4_000); // 2 x 20%
         assertGe(shareBps, 3_950); // and it does reach the bound
     }

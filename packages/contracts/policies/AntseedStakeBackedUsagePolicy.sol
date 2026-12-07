@@ -48,19 +48,19 @@ interface IStakeBackedPolicyRegistry {
 ///         2. Optional, off while `otherSellersMultipleBps` is 0: a buyer's rewarded points with
 ///            one pool may not exceed `otherSellersMultiple x` its rewarded points with all other
 ///            pools, plus `buyerFreePoints`. Both figures are lifetime totals from the accounting
-///            contract, which counts rewarded points only. Usage a seller pays itself through
-///            buyers that use nobody else then earns the free allowance and no more; to be
-///            rewarded, those buyers have to pay other sellers, and that money does not come
-///            back. The free allowance must be positive while the rule is on: it is what lets a
-///            new buyer earn its first points.
+///            contract, which counts rewarded points only. A buyer that uses a single seller
+///            then earns the free allowance and no more; what it is rewarded for with one
+///            seller grows with what it is rewarded for with the others. The free allowance
+///            must be positive while the rule is on: it is what lets a new buyer earn its
+///            first points.
 ///
 ///         Capacity is linear in stake, so splitting a stake across pools gains nothing. The
 ///         limit is an absolute number of points set from the previous epoch. While the
 ///         network's usage and stake hold steady and the minimum is not what sets capacity, a
-///         party holding a fraction `f` of the network's committed stake can have at most about
-///         `capacityMultiple x f` of the network's usage rewarded, however much usage it pays
-///         itself; in an epoch where the rest of the network's usage falls, the same points are
-///         a larger share. The estimate stops holding once `capacityMultiple x f` reaches 1. It
+///         pool holding a fraction `f` of the network's committed stake can have at most about
+///         `capacityMultiple x f` of the network's usage rewarded, whatever its usage; in an
+///         epoch where the rest of the network's usage falls, the same points are a larger
+///         share. The estimate stops holding once `capacityMultiple x f` reaches 1. It
 ///         is a bound on rewarded usage: reward share is still that usage x pool power, so a
 ///         pool with more stake or a longer lock earns more per rewarded point, as it does
 ///         without this policy.
@@ -95,10 +95,10 @@ interface IStakeBackedPolicyRegistry {
 ///        not a plain multiplier is only approximated. Capacity follows the network's points
 ///        after those modifiers, and a seller whose multiplier is above the network's average
 ///        gets that much more than the estimate above.
-///      - The buyer rule counts wallets and pools, not owners. A party that runs two pools can
-///        alternate its buyers between them, and the free allowance is per wallet per pool. It
-///        raises the cost of self-paid usage; it does not prove usage is real. It also holds
-///        back rewards for an honest buyer who uses a single seller.
+///      - The buyer rule counts wallets and pools, not owners. Buyers that alternate between
+///        two pools satisfy it, and the free allowance is per wallet per pool. It is a
+///        balancing rule, not a proof that usage is independent, and it holds back rewards for
+///        a buyer who uses a single seller.
 contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     uint256 public constant BPS = 10_000;
     /// @notice The capacity multiple is bounded to [1x, 100x].

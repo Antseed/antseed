@@ -27,7 +27,7 @@ contract VerificationCountsMock {
     }
 }
 
-/// Attack scenarios for the stake-backed usage policy, run against the real seller pools, seller
+/// Scenarios for the stake-backed usage policy, run against the real seller pools, seller
 /// registry, usage accounting, policy registry and verification points policy. The identity
 /// registry, the legacy staking contract, the emissions gate (this contract) and the verification
 /// results are stand-ins.
@@ -46,9 +46,9 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     uint256 constant ANTS = 1e18;
     uint16 constant COMMITMENT = 26;
 
-    // Two honest pools: 2M and 1M ANTS at max lock, using $0.01 per ANTS each epoch.
-    address honestA;
-    address honestB;
+    // Two steady pools: 2M and 1M ANTS at max lock, using $0.01 per ANTS each epoch.
+    address steadyA;
+    address steadyB;
     uint256 agentA;
     uint256 agentB;
 
@@ -73,14 +73,14 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         accounting.setPointsPolicy(address(policies));
         _setConfig(20_000); // $0.02 per ANTS while the network has no history
 
-        (honestA, agentA) = _seller("honestA");
-        (honestB, agentB) = _seller("honestB");
+        (steadyA, agentA) = _seller("steadyA");
+        (steadyB, agentB) = _seller("steadyB");
         _stake(makeAddr("stakerA"), agentA, 2_000_000, 104);
         _stake(makeAddr("stakerB"), agentB, 1_000_000, 104);
         _next();
         // Two epochs of ordinary usage so capacity is derived from real network figures.
         for (uint256 i = 0; i < 2; ++i) {
-            _honestEpochAndAdvance();
+            _steadyEpochAndAdvance();
         }
     }
 
@@ -143,13 +143,13 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         rewarded = (accounting.agentPoolPointsByEpoch(e, agentId) - before) / USD;
     }
 
-    function _honestEpoch() internal {
-        _use(honestA, agentA, 20_000);
-        _use(honestB, agentB, 10_000);
+    function _steadyEpoch() internal {
+        _use(steadyA, agentA, 20_000);
+        _use(steadyB, agentB, 10_000);
     }
 
-    function _honestEpochAndAdvance() internal {
-        _honestEpoch();
+    function _steadyEpochAndAdvance() internal {
+        _steadyEpoch();
         _next();
     }
 
@@ -167,15 +167,15 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     // ═════════════════════════════════════════════════════════════════
     function test_s1_bigShortStakeIntoAnotherPool() public {
         uint256 effBefore = _eff(agentA);
-        uint256 limitBefore = _limit(honestA);
+        uint256 limitBefore = _limit(steadyA);
         address whale = makeAddr("whale");
         uint256 pos = _stake(whale, agentA, 10_000_000, 1); // 5x the pool, for one epoch
-        _honestEpochAndAdvance();
+        _steadyEpochAndAdvance();
 
         // The stake is active now. The pool's capacity is exactly what it was.
         assertEq(_eff(agentA), effBefore);
-        assertEq(_limit(honestA), limitBefore);
-        assertEq(_use(honestA, agentA, 20_000), 20_000);
+        assertEq(_limit(steadyA), limitBefore);
+        assertEq(_use(steadyA, agentA, 20_000), 20_000);
 
         // What it does do: it takes a slice of this pool's staker rewards for the epoch.
         uint256 e = currentEpoch();
@@ -187,7 +187,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         );
 
         // And it leaves a week later with everything.
-        _use(honestB, agentB, 10_000);
+        _use(steadyB, agentB, 10_000);
         _next();
         vm.prank(whale);
         pools.withdrawStake(pos);
@@ -199,70 +199,70 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     // 2. Stake long enough to count, use the capacity, pull the stake out
     // ═════════════════════════════════════════════════════════════════
     function test_s2_stakeUseCapacityThenWithdrawEarly() public {
-        (address attacker, uint256 agent) = _seller("attacker");
-        uint256 pos = _stake(attacker, agent, 1_000_000, COMMITMENT + 1); // the shortest lock that counts
-        _honestEpochAndAdvance();
+        (address entrant, uint256 agent) = _seller("entrant");
+        uint256 pos = _stake(entrant, agent, 1_000_000, COMMITMENT + 1); // the shortest lock that counts
+        _steadyEpochAndAdvance();
 
-        uint256 limit = _limit(attacker);
-        uint256 rewarded = _use(attacker, agent, 1_000_000);
+        uint256 limit = _limit(entrant);
+        uint256 rewarded = _use(entrant, agent, 1_000_000);
         assertEq(rewarded, limit);
-        _honestEpoch();
+        _steadyEpoch();
 
         // Same epoch: withdraw. The rewarded usage stays; the exit burns part of the stake.
-        vm.prank(attacker);
+        vm.prank(entrant);
         pools.withdrawStake(pos);
-        uint256 back = token.balanceOf(attacker) / ANTS;
+        uint256 back = token.balanceOf(entrant) / ANTS;
         console2.log("s2  rewarded usage that epoch ($):", rewarded);
         console2.log("s2  ANTS back out of 1,000,000 after early exit:", back);
         assertLt(back, 1_000_000);
-        assertEq(_limit(attacker), 0); // nothing more this epoch
+        assertEq(_limit(entrant), 0); // nothing more this epoch
 
-        // Next epoch it has no stake, so no capacity, however much usage it pays itself.
+        // Next epoch it has no stake, so no capacity, whatever its usage.
         _next();
-        assertEq(_use(attacker, agent, 1_000_000), 0);
+        assertEq(_use(entrant, agent, 1_000_000), 0);
     }
 
     // ═════════════════════════════════════════════════════════════════
     // 3. The lock that just meets the commitment counts for one epoch only
     // ═════════════════════════════════════════════════════════════════
     function test_s3_minimumLockCountsOnceThenLapses() public {
-        (address attacker, uint256 agent) = _seller("attacker");
-        _stake(attacker, agent, 1_000_000, COMMITMENT + 1);
-        _honestEpochAndAdvance();
+        (address entrant, uint256 agent) = _seller("entrant");
+        _stake(entrant, agent, 1_000_000, COMMITMENT + 1);
+        _steadyEpochAndAdvance();
         assertEq(_eff(agent), 1_000_000);
-        _use(attacker, agent, 1_000_000);
-        _honestEpochAndAdvance();
+        _use(entrant, agent, 1_000_000);
+        _steadyEpochAndAdvance();
         // One epoch on, the lock no longer reaches the commitment horizon.
         assertEq(_eff(agent), 0);
-        assertEq(_use(attacker, agent, 1_000_000), 0);
+        assertEq(_use(entrant, agent, 1_000_000), 0);
     }
 
     // ═════════════════════════════════════════════════════════════════
     // 4. Use one pool's capacity, move the stake, use another's
     // ═════════════════════════════════════════════════════════════════
-    function test_s4_moveStakeBetweenOwnPools() public {
-        (address attackerA, uint256 poolA) = _seller("attackerA");
-        (address attackerB, uint256 poolB) = _seller("attackerB");
-        uint256 pos = _stake(attackerA, poolA, 1_000_000, 104);
-        _honestEpochAndAdvance();
+    function test_s4_moveStakeBetweenTwoPools() public {
+        (address entrantA, uint256 poolA) = _seller("entrantA");
+        (address entrantB, uint256 poolB) = _seller("entrantB");
+        uint256 pos = _stake(entrantA, poolA, 1_000_000, 104);
+        _steadyEpochAndAdvance();
 
-        uint256 capacity = _limit(attackerA);
-        uint256 usedA = _use(attackerA, poolA, 1_000_000);
-        vm.prank(attackerA);
+        uint256 capacity = _limit(entrantA);
+        uint256 usedA = _use(entrantA, poolA, 1_000_000);
+        vm.prank(entrantA);
         pools.moveStake(pos, poolB);
         // Same epoch: the second pool has no active stake yet.
-        uint256 usedB = _use(attackerB, poolB, 1_000_000);
+        uint256 usedB = _use(entrantB, poolB, 1_000_000);
         console2.log("s4  one pool's capacity ($):", capacity);
         console2.log("s4  rewarded in the move epoch, first pool / second pool ($):", usedA, usedB);
         assertEq(usedB, 0);
         assertLe(usedA + usedB, capacity);
-        _honestEpochAndAdvance();
+        _steadyEpochAndAdvance();
 
         // Next epoch the stake counts in the second pool only.
-        uint256 limitB = _limit(attackerB);
+        uint256 limitB = _limit(entrantB);
         assertGt(limitB, 0);
-        uint256 nextA = _use(attackerA, poolA, 1_000_000);
-        uint256 nextB = _use(attackerB, poolB, 1_000_000);
+        uint256 nextA = _use(entrantA, poolA, 1_000_000);
+        uint256 nextB = _use(entrantB, poolB, 1_000_000);
         console2.log("s4  rewarded the epoch after, first pool / second pool ($):", nextA, nextB);
         assertEq(nextA, 0);
         assertEq(nextB, limitB);
@@ -280,7 +280,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
             (many[i], manyAgents[i]) = _seller(string.concat("split", vm.toString(i)));
             _stake(many[i], manyAgents[i], 100_000, 104);
         }
-        _honestEpochAndAdvance();
+        _steadyEpochAndAdvance();
         uint256 whole = _use(single, singleAgent, 10_000_000);
         uint256 parts;
         for (uint256 i = 0; i < 10; ++i) {
@@ -296,42 +296,42 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     function test_s6_shortStakeCannotMoveTheNetworkRatio() public {
         // No minimum to fall back on: if the short stake were counted, capacity would drop.
         _setConfig(1);
-        _honestEpoch();
+        _steadyEpoch();
         uint256 before = policy.capacityPointsPerAnts(currentEpoch());
         assertEq(before, 20_000);
         (, uint256 agent) = _seller("idle");
         _stake(makeAddr("whale"), agent, 30_000_000, 1); // 10x the network, one epoch
         _next();
-        _honestEpochAndAdvance();
+        _steadyEpochAndAdvance();
         // The epoch in which it was active is now "last epoch". The ratio has not moved.
         assertEq(policy.capacityPointsPerAnts(currentEpoch()), before);
-        assertEq(_use(honestA, agentA, 20_000), 20_000);
+        assertEq(_use(steadyA, agentA, 20_000), 20_000);
     }
 
     /// A whale stakes 10x the network, committed, into an idle pool. That dilutes the network
-    /// ratio. The minimum capacity is what stops honest pools from being squeezed.
-    function test_s6_idleCommittedWhale_minimumCapacityProtectsHonestPools() public {
-        _honestEpoch();
+    /// ratio. The minimum capacity is what keeps the other pools' limits from shrinking.
+    function test_s6_idleCommittedWhale_minimumCapacityHoldsTheOtherPoolsLimits() public {
+        _steadyEpoch();
         (, uint256 agent) = _seller("idle");
         _stake(makeAddr("whale"), agent, 30_000_000, 104);
         _next();
-        _honestEpochAndAdvance();
+        _steadyEpochAndAdvance();
         // The raw ratio would be 2 x $30,000 / 33M ANTS; the $0.02 minimum holds instead.
         assertEq(policy.capacityPointsPerAnts(currentEpoch()), 20_000);
-        assertEq(_use(honestA, agentA, 20_000), 20_000);
+        assertEq(_use(steadyA, agentA, 20_000), 20_000);
     }
 
-    /// The same whale with the minimum set too low to help: honest pools are squeezed, the low
+    /// The same whale with the minimum set too low to help: every pool's limit shrinks, the low
     /// figure can be pinned for the epoch by a checkpoint, and leaving early burns the whale.
-    function test_s6_idleCommittedWhale_withoutAMinimumItSqueezesEveryone() public {
+    function test_s6_idleCommittedWhale_withoutAMinimumEveryLimitShrinks() public {
         _setConfig(1);
-        _honestEpoch();
+        _steadyEpoch();
         uint256 before = policy.capacityPointsPerAnts(currentEpoch());
         (, uint256 agent) = _seller("idle");
         address whale = makeAddr("whale");
         uint256 pos = _stake(whale, agent, 30_000_000, 104);
         _next();
-        _honestEpochAndAdvance();
+        _steadyEpochAndAdvance();
         uint256 during = policy.checkpointCapacity(); // anyone can pin the epoch's figure
         console2.log("s6  capacity per ANTS before / with the whale (micro-USDC):", before, during);
         assertLt(during, before / 5);
@@ -342,9 +342,9 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         console2.log("s6  ANTS burned by the whale's early exit:", 30_000_000 - token.balanceOf(whale) / ANTS);
         // The pinned figure stays for the rest of the epoch, and a second checkpoint returns it.
         assertEq(policy.checkpointCapacity(), during);
-        uint256 honestRewarded = _use(honestA, agentA, 20_000);
-        console2.log("s6  honest pool A rewarded out of $20,000 that epoch:", honestRewarded);
-        assertLt(honestRewarded, 20_000);
+        uint256 steadyRewarded = _use(steadyA, agentA, 20_000);
+        console2.log("s6  steady pool A rewarded out of $20,000 that epoch:", steadyRewarded);
+        assertLt(steadyRewarded, 20_000);
     }
 
     // ═════════════════════════════════════════════════════════════════
@@ -352,13 +352,13 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     // ═════════════════════════════════════════════════════════════════
     function test_s7_committedStakeRaisesAHotPoolsCapacityNextEpoch() public {
         // Pool B's real usage triples; only its capacity is rewarded.
-        uint256 clipped = _use(honestB, agentB, 30_000);
-        _use(honestA, agentA, 20_000);
+        uint256 clipped = _use(steadyB, agentB, 30_000);
+        _use(steadyA, agentA, 20_000);
         _stake(makeAddr("backer"), agentB, 1_000_000, 104);
         // Not this epoch: the new stake is not active yet.
-        assertEq(_use(honestB, agentB, 30_000), 0);
+        assertEq(_use(steadyB, agentB, 30_000), 0);
         _next();
-        uint256 after_ = _use(honestB, agentB, 30_000);
+        uint256 after_ = _use(steadyB, agentB, 30_000);
         console2.log("s7  hot pool rewarded before / after a committed backer ($):", clipped, after_);
         assertGt(after_, clipped);
     }
@@ -374,34 +374,34 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         (address sA, uint256 pA) = _seller("cycleA");
         (address sB, uint256 pB) = _seller("cycleB");
         (address sC, uint256 pC) = _seller("cycleC");
-        address attacker = makeAddr("cycler");
-        _stake(attacker, pA, 1_000_000, 1);
-        _stake(attacker, pB, 1_000_000, 1);
-        _stake(attacker, pC, 1_000_000, 1);
-        _honestEpochAndAdvance();
+        address staker = makeAddr("cycler");
+        _stake(staker, pA, 1_000_000, 1);
+        _stake(staker, pB, 1_000_000, 1);
+        _stake(staker, pC, 1_000_000, 1);
+        _steadyEpochAndAdvance();
 
-        uint256 long = _stake(attacker, pA, 1_000_000, 104); // active from the next epoch
+        uint256 long = _stake(staker, pA, 1_000_000, 104); // active from the next epoch
         uint256 usedA = _use(sA, pA, 10_000_000);
-        vm.prank(attacker);
+        vm.prank(staker);
         long = pools.moveStake(long, pB);
         uint256 usedB = _use(sB, pB, 10_000_000);
-        vm.prank(attacker);
+        vm.prank(staker);
         long = pools.moveStake(long, pC);
         uint256 usedC = _use(sC, pC, 10_000_000);
         console2.log("s8  rewarded while the long stake is not active anywhere ($):", usedA, usedB, usedC);
         assertEq(usedA + usedB + usedC, 0);
-        _honestEpochAndAdvance();
+        _steadyEpochAndAdvance();
 
         // Active in the last pool now; restake the short stake and cycle again.
-        _stake(attacker, pA, 1_000_000, 1);
-        _stake(attacker, pB, 1_000_000, 1);
-        _honestEpochAndAdvance();
+        _stake(staker, pA, 1_000_000, 1);
+        _stake(staker, pB, 1_000_000, 1);
+        _steadyEpochAndAdvance();
         uint256 limit = _limit(sC);
         usedC = _use(sC, pC, 10_000_000);
-        vm.prank(attacker);
+        vm.prank(staker);
         long = pools.moveStake(long, pA);
         usedA = _use(sA, pA, 10_000_000);
-        vm.prank(attacker);
+        vm.prank(staker);
         long = pools.moveStake(long, pB);
         usedB = _use(sB, pB, 10_000_000);
         console2.log("s8  one pool's limit / rewarded in the three pools ($):", limit, usedC, usedA + usedB);
@@ -414,13 +414,13 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     /// within the stake active in the pool and within its lock time.
     function test_s8_spareLockTimeBoundsWhatShortStakeCanBack() public {
         (, uint256 pA) = _seller("anchorA");
-        address attacker = makeAddr("anchorStaker");
-        _stake(attacker, pA, 250_000, 104);
-        _stake(attacker, pA, 1_000_000, 1);
-        _honestEpochAndAdvance();
+        address staker = makeAddr("anchorStaker");
+        _stake(staker, pA, 250_000, 104);
+        _stake(staker, pA, 1_000_000, 1);
+        _steadyEpochAndAdvance();
 
         assertEq(_eff(pA), 250_000);
-        _stake(attacker, pA, 1_000_000, 104); // not active yet
+        _stake(staker, pA, 1_000_000, 104); // not active yet
         uint256 counted = _eff(pA);
         uint256 e = currentEpoch();
         uint256 active = pools.poolActiveStakeAtEpoch(pA, e) / ANTS;
@@ -437,19 +437,19 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     function test_s8_aMovedStakeFillsTwoPoolsOnlyWithinTheirOwnStakeAndLockTime() public {
         (address sA, uint256 pA) = _seller("anchorA");
         (address sB, uint256 pB) = _seller("anchorB");
-        address attacker = makeAddr("anchorStaker");
-        _stake(attacker, pA, 250_000, 104);
-        _stake(attacker, pA, 1_000_000, 1);
-        _stake(attacker, pB, 250_000, 104);
-        _stake(attacker, pB, 1_000_000, 1);
-        _honestEpochAndAdvance();
+        address staker = makeAddr("anchorStaker");
+        _stake(staker, pA, 250_000, 104);
+        _stake(staker, pA, 1_000_000, 1);
+        _stake(staker, pB, 250_000, 104);
+        _stake(staker, pB, 1_000_000, 1);
+        _steadyEpochAndAdvance();
         assertEq(_eff(pA) + _eff(pB), 500_000);
 
         uint256 e = currentEpoch();
-        uint256 long = _stake(attacker, pA, 1_000_000, 104); // not active yet
+        uint256 long = _stake(staker, pA, 1_000_000, 104); // not active yet
         uint256 countedA = _eff(pA);
         uint256 usedA = _use(sA, pA, 10_000_000);
-        vm.prank(attacker);
+        vm.prank(staker);
         pools.moveStake(long, pB);
         uint256 countedB = _eff(pB);
         uint256 usedB = _use(sB, pB, 10_000_000);
@@ -473,8 +473,8 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     function test_s9_stakeAndLockStillMultiplyRewardedUsage() public {
         uint256 e = currentEpoch();
         // The same $1,000 of usage in a 2M pool and in a 1M pool, both at the longest lock.
-        assertEq(_use(honestA, agentA, 1_000), 1_000);
-        assertEq(_use(honestB, agentB, 1_000), 1_000);
+        assertEq(_use(steadyA, agentA, 1_000), 1_000);
+        assertEq(_use(steadyB, agentB, 1_000), 1_000);
         uint256 weightA = accounting.weightedPoolPointsByEpoch(e, agentA);
         uint256 weightB = accounting.weightedPoolPointsByEpoch(e, agentB);
         assertEq(weightA, 1_000 * USD * pools.poolWeightAtEpoch(agentA, e));
@@ -496,74 +496,74 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         policies.registerPolicy(address(verification));
         policies.registerPolicy(address(policy));
 
-        assertEq(_limit(honestA), 40_000);
-        assertEq(_limit(honestB), 20_000);
+        assertEq(_limit(steadyA), 40_000);
+        assertEq(_limit(steadyB), 20_000);
         counts.set(agentA, 2, 0); // 1.2x
         counts.set(agentB, 0, 1); // 0.96x
 
         // Both pools are offered far more usage than their limit.
-        assertEq(_use(honestA, agentA, 100_000), 48_000); // the limit, with the bonus on top
-        assertEq(_use(honestB, agentB, 100_000), 19_200); // the limit, less the penalty
-        assertEq(_use(honestA, agentA, 100_000), 0);
-        assertEq(_use(honestB, agentB, 100_000), 0);
+        assertEq(_use(steadyA, agentA, 100_000), 48_000); // the limit, with the bonus on top
+        assertEq(_use(steadyB, agentB, 100_000), 19_200); // the limit, less the penalty
+        assertEq(_use(steadyA, agentA, 100_000), 0);
+        assertEq(_use(steadyB, agentB, 100_000), 0);
 
         // Five DIFF services remove everything, at any volume.
         _next();
         counts.set(agentB, 0, 5);
-        assertGt(_limit(honestB), 0);
-        assertEq(_use(honestB, agentB, 100_000), 0);
+        assertGt(_limit(steadyB), 0);
+        assertEq(_use(steadyB, agentB, 100_000), 0);
     }
 
     // ═════════════════════════════════════════════════════════════════
-    // 11. Usage a seller pays itself through buyers that use nobody else
+    // 11. Buyers that use a single seller
     // ═════════════════════════════════════════════════════════════════
-    function _selfDealer() internal returns (address seller, uint256 agentId) {
-        (seller, agentId) = _seller("selfDealer");
-        _stake(makeAddr("selfDealerStaker"), agentId, 1_000_000, 104);
-        _honestEpochAndAdvance();
+    function _singleSellerPool() internal returns (address seller, uint256 agentId) {
+        (seller, agentId) = _seller("pool");
+        _stake(makeAddr("poolStaker"), agentId, 1_000_000, 104);
+        _steadyEpochAndAdvance();
         // A buyer's points with one pool: at most 3x its points with other pools, plus $10.
         _setConfig(20_000, 30_000, 10 * USD);
     }
 
     function test_s11_buyersThatUseNobodyElseEarnOnlyTheFreeAllowance() public {
-        (address dealer, uint256 agentX) = _selfDealer();
-        assertGe(_limit(dealer), 20_000);
+        (address first, uint256 agentX) = _singleSellerPool();
+        assertGe(_limit(first), 20_000);
 
-        // His own wallets pay him $10,000 each: every wallet earns the free $10 and no more.
+        // Ten wallets that use nobody else pay $10,000 each: every wallet earns the free $10 and no more.
         uint256 rewarded;
         for (uint256 i = 0; i < 10; ++i) {
-            rewarded += _useAs(makeAddr(string.concat("sock", vm.toString(i))), dealer, agentX, 10_000);
+            rewarded += _useAs(makeAddr(string.concat("buyer", vm.toString(i))), first, agentX, 10_000);
         }
         assertEq(rewarded, 100);
 
-        // A buyer with real usage elsewhere is rewarded in full with the same seller.
-        assertEq(_use(dealer, agentX, 5_000), 5_000);
+        // A buyer with usage elsewhere is rewarded in full with the same seller.
+        assertEq(_use(first, agentX, 5_000), 5_000);
     }
 
-    function test_s11_toBeRewardedHisBuyersHaveToPayOtherSellers() public {
-        (address dealer, uint256 agentX) = _selfDealer();
-        address sock = makeAddr("sock");
-        assertEq(_useAs(sock, dealer, agentX, 10_000), 10);
-        // $1,000 paid to an honest seller, which keeps it: $40 of that is rewarded there
-        // (3 x the $10 he has elsewhere, plus the free $10).
-        assertEq(_useAs(sock, honestB, agentB, 1_000), 40);
-        // Back at his own pool that buys $120 of rewarded usage, not $10,000.
-        assertEq(_useAs(sock, dealer, agentX, 10_000), 120);
+    function test_s11_usageWithOtherSellersOpensRoomWithTheFirst() public {
+        (address first, uint256 agentX) = _singleSellerPool();
+        address buyer = makeAddr("buyer");
+        assertEq(_useAs(buyer, first, agentX, 10_000), 10);
+        // $1,000 of usage with another seller: $40 of that is rewarded there (3 x the $10 it
+        // has elsewhere, plus the free $10).
+        assertEq(_useAs(buyer, steadyB, agentB, 1_000), 40);
+        // Back at the first pool that opens $120 of rewarded usage, not $10,000.
+        assertEq(_useAs(buyer, first, agentX, 10_000), 120);
     }
 
     /// Known limit: the rule counts pools, not owners.
-    function test_s11_twoOwnPoolsGetAroundTheBuyerRule() public {
-        (address dealer, uint256 agentX) = _selfDealer();
-        (address second, uint256 agentY) = _seller("selfDealer2");
-        _stake(makeAddr("selfDealerStaker2"), agentY, 1_000_000, 104);
+    function test_s11_alternatingBetweenTwoPoolsSatisfiesTheBuyerRule() public {
+        (address first, uint256 agentX) = _singleSellerPool();
+        (address second, uint256 agentY) = _seller("secondPool");
+        _stake(makeAddr("secondPoolStaker"), agentY, 1_000_000, 104);
         _next();
 
-        address sock = makeAddr("sock");
+        address buyer = makeAddr("buyer");
         uint256 last;
         for (uint256 i = 0; i < 6; ++i) {
-            last = i % 2 == 0 ? _useAs(sock, dealer, agentX, 10_000) : _useAs(sock, second, agentY, 10_000);
+            last = i % 2 == 0 ? _useAs(buyer, first, agentX, 10_000) : _useAs(buyer, second, agentY, 10_000);
         }
-        // Alternating between his two pools roughly triples what counts on each hop.
+        // Alternating between the two pools roughly triples what counts on each hop.
         assertGt(last, 1_000);
     }
 }
