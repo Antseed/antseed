@@ -2301,7 +2301,10 @@ export class SellerPaymentManager {
       }
       // A write reported as failed may have landed: the wait can call a mined tx dropped or
       // replaced, and a resubmission after a restart reverts once the first submission landed.
-      if (failureKind === 'non-retryable') {
+      // A channel the contract calls not active is never adopted, so that revert blocks at once.
+      const retryText = this._flattenErrorText(retryErr);
+      const channelNotActive = retryText.includes('ChannelNotActive') || retryText.includes(CHANNEL_NOT_ACTIVE_SELECTOR);
+      if (failureKind === 'non-retryable' && !channelNotActive) {
         const landed = await this._landedTopUpChannel(channelId, pendingTopUp.newMaxAmount);
         // The reads can outlast this channel (closed when its buyer disconnected, say): nothing is left to adopt or close.
         if (this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER)?.sessionId !== channelId) {

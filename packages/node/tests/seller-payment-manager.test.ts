@@ -1252,6 +1252,47 @@ describe('SellerPaymentManager', () => {
     });
   }
 
+  it('blocks and closes at once, without a chain read, on a top-up that reverts ChannelNotActive', async () => {
+    const channelId = makeChannelId(111);
+
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      isReserve: true,
+      reserveMaxAmount: '1000000',
+    }), mux);
+    const auth900k = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 900_000n,
+      reserveMaxAmount: '1000000',
+    });
+    await manager.handleSpendingAuth(buyerIdentity.peerId, auth900k, mux);
+    manager.recordSpend(channelId, 900_000n);
+
+    // The contract says the channel is not active: a read could not make it adoptable, so none is made.
+    vi.spyOn(manager.channelsClient, 'topUp').mockRejectedValue(new Error('execution reverted: ChannelNotActive()'));
+    const reads = vi.spyOn(manager.channelsClient, 'getSession')
+      .mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 2_000_000n, settled: 900_000n }));
+
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      isReserve: true,
+      reserveMaxAmount: '2000000',
+      salt: '0x' + '0e'.repeat(32),
+    }), mux)).toBe('accepted');
+    await manager.waitForTopUp(channelId);
+
+    expect({
+      reads: reads.mock.calls.length,
+      closes: vi.mocked(manager.channelsClient.close).mock.calls.map((args) => [args[1], args[2], args[4]]),
+      pendingTopUp: manager.hasPendingTopUp(channelId),
+      session: manager.hasSession(buyerIdentity.peerId),
+      status: store.getChannel(channelId)!.status,
+    }).toEqual({
+      reads: 0,
+      closes: [[channelId, 900_000n, auth900k.spendingAuthSig]],
+      pendingTopUp: false,
+      session: false,
+      status: CHANNEL_STATUS.SETTLED,
+    });
+  });
+
   it('leaves a channel closed during a failed top-up\'s chain read as it is: no ceiling, stored row or second close', async () => {
     const channelId = makeChannelId(110);
 
