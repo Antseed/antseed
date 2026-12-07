@@ -124,7 +124,7 @@ describe('BuyerPaymentManager top-up in flight', () => {
 describe('BuyerPaymentManager top-up awaiting an answer', () => {
   async function sessionToppedUp() {
     const { manager, mux } = await sessionSignedUpTo(1_000n);
-    vi.spyOn(manager, 'getBalance').mockResolvedValue({ available: 100_000_000n } as never);
+    vi.spyOn(manager, 'getBalance').mockResolvedValue({ available: 100_000_000n, reserved: 0n });
     const oldDeposit = manager.getReserveCeiling(SELLER);
     expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
     await manager.topUpReserve(SELLER, mux);
@@ -228,7 +228,7 @@ describe('BuyerPaymentManager seller timing state', () => {
   it('says a request may wait for a payment while the opening reserve, a top-up in flight or a sent top-up is pending', async () => {
     const manager = newPaymentManager();
     const mux = { sendSpendingAuth: () => {}, sendReserveAuth: () => {} } as unknown as PaymentMux;
-    vi.spyOn(manager, 'getBalance').mockResolvedValue({ available: 100_000_000n } as never);
+    vi.spyOn(manager, 'getBalance').mockResolvedValue({ available: 100_000_000n, reserved: 0n });
     expect(manager.sellerTimingState(SELLER)).toEqual({ mayWaitForPayment: false });
 
     const channelId = await manager.authorizeSpending(SELLER, mux, 10_000n);
