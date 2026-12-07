@@ -6951,6 +6951,42 @@ test('an answer the node cannot time still counts as a success, with no time rec
   assert.equal(health.firstTokenMs, null)
 })
 
+test('a streamed answer the node cannot time still gives the seller its speed, but no first-token time', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const clock = makeTestClock()
+  const { cheap } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: SerializedHttpRequest,
+    callbacks: {
+      onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void
+      onResponseChunk: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void
+    },
+    options: { onSellerStart?: (at: number | null) => void },
+  ) => {
+    t.mock.timers.setTime(Date.now() + PAYMENT_WAIT_MS)
+    options.onSellerStart?.(null)
+    t.mock.timers.setTime(Date.now() + SELLER_MS)
+    const headers = { 'content-type': 'text/event-stream' }
+    const text = Buffer.from(
+      'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":40,"total_tokens":45}}\n\ndata: [DONE]\n\n',
+    )
+    callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    // 40 tokens over 2 s from the first frame.
+    t.mock.timers.setTime(Date.now() + 2_000)
+    callbacks.onResponseChunk({ requestId: request.requestId, data: text, done: false })
+    callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true })
+    return { requestId: request.requestId, statusCode: 200, headers, body: text }
+  }
+
+  await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', messages: [], stream: true } }))
+  const health = sellerHealthOf(proxy, cheap, clock.now())
+  assert.equal(health.successes, 1)
+  assert.equal(health.firstTokenMs, null)
+  assert.equal(health.tokensPerSecond, 20)
+})
+
 test('a free seller is timed', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const clock = makeTestClock()

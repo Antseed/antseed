@@ -77,8 +77,11 @@ export type SellerHealthStats = {
 }
 
 export type SellerSuccessTiming = {
-  /** Time until the answer started. For a non-streamed answer, the whole request. */
-  firstTokenMs: number
+  /**
+   * Time until the answer started. For a non-streamed answer, the whole request. Null when it is
+   * unknown (the seller may have held the request for a payment): a stream still gives its speed.
+   */
+  firstTokenMs: number | null
   /** Time from the first frame to the end, for a streamed answer. */
   streamMs?: number
   outputTokens?: number
@@ -137,14 +140,14 @@ export class SellerHealthBook {
   recordSuccess(peerId: string, serviceId: string | null, now: number, timing?: SellerSuccessTiming): void {
     this._update(peerId, serviceId, now, (stats) => {
       const next = { ...stats, successes: stats.successes + 1, lastSuccessAt: now }
-      if (!timing || !finiteNonNegative(timing.firstTokenMs)) return next
+      if (!timing) return next
       const outputTokens = timing.outputTokens ?? 0
       if (timing.streamed) {
-        next.firstTokenMs = ema(stats.firstTokenMs, timing.firstTokenMs)
+        if (finiteNonNegative(timing.firstTokenMs)) next.firstTokenMs = ema(stats.firstTokenMs, timing.firstTokenMs)
         if (outputTokens >= MIN_THROUGHPUT_TOKENS && finiteNonNegative(timing.streamMs) && timing.streamMs > 0) {
           next.tokensPerSecond = ema(stats.tokensPerSecond, outputTokens / (timing.streamMs / 1000))
         }
-      } else {
+      } else if (finiteNonNegative(timing.firstTokenMs)) {
         // Only the whole duration is known: take out the generation time at
         // the speed seen so far to estimate when the answer would have started.
         const tokensPerSecond = stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND

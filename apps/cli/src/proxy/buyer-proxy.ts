@@ -6152,9 +6152,9 @@ export class BuyerProxy {
           })
         }
         const streamAnswered = streamed && responseForClient.statusCode < 400
-        const firstTokenMs = streamAnswered ? sellerElapsedMs(firstFrameAt) : null
-        const streamTiming = firstTokenMs !== null
-          ? { firstTokenMs, streamMs: finishedAt - firstFrameAt, outputTokens: telemetry.usage.outputTokens, streamed: true }
+        // An answer that could not be timed still gives its speed, from the first frame to the end.
+        const streamTiming = streamAnswered
+          ? { firstTokenMs: sellerElapsedMs(firstFrameAt), streamMs: finishedAt - firstFrameAt, outputTokens: telemetry.usage.outputTokens, streamed: true }
           : undefined
         const responseFault = responseFaultAttribution(responseForClient)
         const modelNotFound = !streamed
