@@ -677,7 +677,8 @@ export function normalizeOpenAIChatResponseBody(
     ? firstChoice.message as Record<string, unknown>
     : {};
 
-  const text = toStringContent(message.content);
+  // A refusal is the model's answer: it is carried as text, as a streamed one is.
+  const text = toStringContent(message.content) + (typeof message.refusal === 'string' ? message.refusal : '');
   const reasoning = chatReasoningText(message);
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   const output: CanonicalOutputItem[] = [];

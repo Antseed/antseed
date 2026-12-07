@@ -8,7 +8,17 @@ import {
   renderCanonicalResponseToOpenAIResponsesBody,
   type CanonicalLlmResponse,
 } from './canonical.js';
-import { encodeJson, encodeText, extractErrorMessage, parseJsonObject, reasoningUsageFields, type ReportedUsage } from './utils.js';
+import {
+  encodeJson,
+  encodeText,
+  endedWithoutAnswer,
+  extractErrorMessage,
+  NO_ANSWER_ERROR,
+  parseJsonObject,
+  reasoningUsageFields,
+  type EmptyAnswerEnding,
+  type ReportedUsage,
+} from './utils.js';
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
@@ -17,6 +27,8 @@ export interface ServiceApiResponseTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
+  /** How a streaming Responses client's answer ends when the model gave no answer (default `failed`). */
+  emptyAnswer?: EmptyAnswerEnding;
 }
 
 type ResponseNormalizer = (
@@ -67,7 +79,7 @@ export function transformResponse(
     return {
       ...response,
       headers: streamHeaders(response.headers),
-      body: renderCanonicalResponseStream(options.to, body, canonical),
+      body: renderCanonicalResponseStream(options.to, body, canonical, options.emptyAnswer ?? 'failed'),
     };
   }
 
@@ -146,12 +158,19 @@ function renderCanonicalResponseStream(
   targetProtocol: ServiceApiProtocol,
   body: Record<string, unknown>,
   canonical: CanonicalLlmResponse,
+  emptyAnswer: EmptyAnswerEnding,
 ): Uint8Array {
   if (targetProtocol === 'anthropic-messages') {
     return buildAnthropicMessagesStream(body, canonical.usage);
   }
   if (targetProtocol === 'openai-chat-completions') {
     return buildOpenAIChatStream(canonical);
+  }
+  // The same rule as a streamed answer: no answer ends a Responses stream as failed, so an agent retries.
+  const text = canonical.output.map((item) => (item.type === 'text' ? item.text : '')).join('');
+  const toolCalls = canonical.output.filter((item) => item.type === 'function_call').length;
+  if (emptyAnswer === 'failed' && endedWithoutAnswer(text, toolCalls, canonical.stopReason)) {
+    return buildOpenAIResponsesStream({ ...body, status: 'failed', error: NO_ANSWER_ERROR, output: [], output_text: '' });
   }
   return buildOpenAIResponsesStream(body);
 }
@@ -265,7 +284,7 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
   };
 
   // The answer's ending is the final event's to tell.
-  const { incomplete_details: _ending, ...started } = body;
+  const { incomplete_details: _ending, error: _error, ...started } = body;
   pushEvent('response.created', {
     response: { ...started, status: 'in_progress', output: [], output_text: '' },
   });
@@ -342,6 +361,8 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
   }
 
   pushEvent(`response.${body.status}`, { response: body });
+  // A failed stream ends at its failure, as a streamed one does.
+  if (body.status === 'failed') return encodeText(sseEvents.join(''));
   sseEvents.push('data: [DONE]\n\n');
 
   return encodeText(sseEvents.join(''));

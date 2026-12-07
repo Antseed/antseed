@@ -9,7 +9,16 @@ const decoder = new TextDecoder();
 export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
+  /**
+   * Present when the adapter judges the answer itself (a Responses client): once the stream has
+   * ended with no answer, `empty` (the model stopped normally) or `cut_off` (the stream failed or
+   * was cut off, which always ends as failed); otherwise null.
+   */
+  noAnswer?(): NoAnswer | null;
 }
+
+/** How a stream ended with no answer: the model stopped normally (`empty`), or the stream failed or was cut off (`cut_off`). */
+export type NoAnswer = 'empty' | 'cut_off';
 
 export interface ParsedSseEvent {
   event: string | null;
@@ -933,7 +942,9 @@ export function createChatStreamParser(
           if (reasoningDelta.length > 0 || delta.reasoning_encrypted === true) onReasoningDelta(delta, reasoningDelta);
         }
 
-        const textDelta = typeof delta?.content === 'string' ? delta.content : '';
+        // A refusal is the model's answer: it is carried as text, as a refusal in a whole response is.
+        const textDelta = (typeof delta?.content === 'string' ? delta.content : '')
+          + (typeof delta?.refusal === 'string' ? delta.refusal : '');
         const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
         if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
@@ -992,4 +1003,23 @@ export function createChatStreamParser(
       }
     },
   };
+}
+
+/**
+ * What a Responses client is told when the model gave no answer: `failed`, which an agent retries,
+ * or `completed`, which ends its turn (the caller's choice once a retry got no answer either).
+ */
+export type EmptyAnswerEnding = 'failed' | 'completed';
+
+/** The error a Responses `failed` carries when the model gave no answer. */
+export const NO_ANSWER_ERROR = { code: 'server_error', message: 'The upstream sent no answer' } as const;
+
+/**
+ * True when a model stopped normally (`stop`, `tool_calls` or no reason) with no tool call and no
+ * text but whitespace: nothing an agent can act on, though reasoning may have come before it. Any
+ * other stop (the output limit, a refusal, a content filter, a pause) is the model's own outcome.
+ */
+export function endedWithoutAnswer(text: string, toolCalls: number, finishReason: string | null): boolean {
+  return text.trim().length === 0 && toolCalls === 0
+    && (finishReason === null || finishReason === 'stop' || finishReason === 'tool_calls');
 }

@@ -60,6 +60,8 @@ export {
   type SpeechRequestFacts,
   toNonNegativeInt,
   isEncryptedReasoning,
+  type EmptyAnswerEnding,
+  type NoAnswer,
   type StreamingResponseAdapter,
 } from './utils.js';
 
