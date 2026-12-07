@@ -168,7 +168,8 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { hasStreamError, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
+import type { CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
 import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
@@ -805,23 +806,7 @@ type BuyerDispatchContext = {
 }
 
 type PeerDispatchResult =
-  /**
-   * `emptyAnswer`: the answer sent to the client had no text and no tool call.
-   * `interrupted`: the answer never completed (a stream broke after its headers,
-   * the seller's stream ended without its protocol's end signal, or the client
-   * went away), so it is no proof the seller served the request;
-   * the value says whose side the break was on.
-   * `sellerInterruption`: why the seller interrupted it, where a stream did not
-   * break: `missing-end-signal` (its stream ended without its protocol's end signal).
-   * `clientAnswer`: how the answer the client got fell short where the checks
-   * above do not say so, for answer attribution: `empty` (no body, no events,
-   * or emptied by the protocol adapter) or `unfinished` (a stream that ended
-   * without its protocol's end signal).
-   */
-  | {
-    done: true; emptyAnswer?: boolean; interrupted?: 'seller' | 'buyer' | 'cancelled'
-    sellerInterruption?: 'missing-end-signal'; clientAnswer?: 'empty' | 'unfinished'
-  }
+  | CompletedPeerDispatch
   | {
     done: false; statusCode: number; responseBody: Buffer; responseHeaders: Record<string, string>; errorMessage: string | null
     /** The seller no longer serves the model: a stale catalog entry, not a rejected request. */
@@ -4948,22 +4933,6 @@ export class BuyerProxy {
   }
 
   /**
-   * How a streamed completion the client got fell short of a whole answer:
-   * nothing in it, or no end signal. `client` is the state of what the client
-   * got. `upstream` is the state of the seller's own stream when an adapter
-   * rewrote it: the adapter ends a stream the seller left unfinished, so the
-   * seller's own end signal is required too.
-   */
-  private _clientStreamAnswer(
-    client: StreamAnswerState,
-    upstream: StreamAnswerState | null,
-  ): { clientAnswer?: 'empty' | 'unfinished' } {
-    if (client === 'empty' || client === 'no_events') return { clientAnswer: 'empty' }
-    if (client === 'unfinished' || upstream === 'unfinished') return { clientAnswer: 'unfinished' }
-    return {}
-  }
-
-  /**
    * Records the chat's route, and makes it the chat's last answer when the
    * dispatch was a complete answer, once Node has finished writing the reply:
    * one cut off on its way is not an answer.
@@ -6152,18 +6121,11 @@ export class BuyerProxy {
         }
         // A stream the seller started with a success status: the checks below read it.
         const streamedOk = streamed && responseForClient.statusCode < 300
-        // What that stream amounts to, checked in this order. `error`: the
-        // seller's provider failed after the stream started (the wire ends
-        // normally, but the answer never completed). `empty`: no text or tool
-        // call. `unfinished`: the seller's own stream ended without its
-        // protocol's end signal and without an error, so the answer was cut
-        // off, a failure like an error event; not if the client left first,
-        // which is not the seller's doing.
-        const sellerStream: 'error' | 'empty' | 'unfinished' | 'other' = !streamedOk ? 'other'
-          : hasStreamError(response.headers['content-type'], fullBody) ? 'error'
-            : isEmptyAnswer(response.headers['content-type'], fullBody) ? 'empty'
-              : !requestSignal.aborted && readSellerStreamState() === 'unfinished' ? 'unfinished'
-                : 'other'
+        // What that stream amounts to. A cut-off answer is a failure like an
+        // error event, unless the client left first.
+        const sellerStream = streamedOk
+          ? classifySellerStream(response.headers['content-type'], fullBody, () => !requestSignal.aborted && readSellerStreamState() === 'unfinished')
+          : 'other'
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
             // A stream cut off without its end signal is a failure here too; one
@@ -6214,10 +6176,13 @@ export class BuyerProxy {
           const clientState = clientBody === fullBody && clientContentType === inspectionContentType
             ? readSellerStreamState()
             : streamAnswerState(clientContentType, clientBody)
-          return {
-            ...streamResult,
-            ...this._clientStreamAnswer(clientState, streamResponseAdapter ? readSellerStreamState() : null),
+          // How it fell short of a whole answer: nothing in it, or no end signal.
+          if (clientState === 'empty' || clientState === 'no_events') return { ...streamResult, clientAnswer: 'empty' }
+          // An adapter ends a stream the seller left unfinished, so the seller's own end signal is required too.
+          if (clientState === 'unfinished' || (streamResponseAdapter && readSellerStreamState() === 'unfinished')) {
+            return { ...streamResult, clientAnswer: 'unfinished' }
           }
+          return streamResult
         }
 
         // Non-streamed response — check if retryable

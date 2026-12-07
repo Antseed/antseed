@@ -133,19 +133,18 @@ function endsStream(event: Json): boolean {
 
 /** The choices of a chat stream: it has ended when each choice in it has its finish reason (`length` included). */
 class ChatChoices {
-  private readonly seen = new Set<number>()
-  private readonly finished = new Set<number>()
+  /** Whether each choice seen has finished; a later chunk never reopens a finished one. */
+  private readonly finishedByIndex = new Map<number, boolean>()
 
   /** One choice of a streamed chunk. */
   feed(choice: Json): void {
     const index = typeof choice['index'] === 'number' ? choice['index'] : 0
-    this.seen.add(index)
-    if (typeof choice['finish_reason'] === 'string') this.finished.add(index)
+    if (typeof choice['finish_reason'] === 'string') this.finishedByIndex.set(index, true)
+    else if (!this.finishedByIndex.has(index)) this.finishedByIndex.set(index, false)
   }
 
   get ended(): boolean {
-    // Every finished choice was also seen.
-    return this.seen.size > 0 && this.seen.size === this.finished.size
+    return this.finishedByIndex.size > 0 && [...this.finishedByIndex.values()].every(Boolean)
   }
 }
 
@@ -172,12 +171,12 @@ function completeSseEventData(text: string): string[] {
  * What a client got from an SSE stream, to tell a whole answer from one that is
  * not. For answer attribution; only `unfinished`, read on the seller's own
  * stream, also counts against the seller (the buyer proxy's streamed branch):
- * `empty` (recognised, with no text, refusal or tool call, and not cut at the
- * output cap), `no_events` (no complete event with a JSON payload at all),
- * `unfinished` (content or a cut at the output cap, but no complete end event:
- * a finish reason on each of a chat stream's choices, `[DONE]`, Anthropic's
- * stop reason or `message_stop`, or the Responses API's last event) or
- * `answered`. A stream too long to read, or in a format this does not
+ * `unfinished` (recognised, with or without content, but no complete end
+ * event: a finish reason on each of a chat stream's choices, `[DONE]`,
+ * Anthropic's stop reason or `message_stop`, or the Responses API's last
+ * event), `empty` (ended with no text, refusal or tool call, and not cut at
+ * the output cap), `no_events` (no complete event with a JSON payload at
+ * all) or `answered`. A stream too long to read, or in a format this does not
  * recognise, counts as `answered`.
  */
 export function streamAnswerState(contentType: string | undefined, body: Uint8Array): 'answered' | 'empty' | 'no_events' | 'unfinished' {
@@ -206,10 +205,9 @@ export function streamAnswerState(contentType: string | undefined, body: Uint8Ar
   }
   if (events === 0) return 'no_events'
   if (!(content.recognised || anthropicStream)) return 'answered'
-  // A cut at the output cap is not judged empty (the request's own max_tokens may
-  // have caused it), but every choice of it must still have ended.
-  if (!content.answered && !content.truncated) return 'empty'
-  return ended || choices.ended ? 'answered' : 'unfinished'
+  if (!ended && !choices.ended) return 'unfinished'
+  // A cut at the output cap is not judged empty: the request's own max_tokens may have caused it.
+  return content.answered || content.truncated ? 'answered' : 'empty'
 }
 
 /**
@@ -281,4 +279,24 @@ export function hasStreamError(contentType: string | undefined, body: Uint8Array
 /** Receipt failures that can only be the seller's: the signed response differs from what arrived. */
 export function isSellerVerificationFailure(verificationError: string | null | undefined): boolean {
   return verificationError === 'response_hash_mismatch' || verificationError === 'invalid_signature'
+}
+
+/**
+ * What a seller's stream, started with a success status, amounts to, checked in
+ * this order: `error` (its provider failed after the stream started: the wire
+ * ends normally, but the answer never completed), `unfinished` (it ended
+ * without its protocol's end signal and without an error, so the answer was
+ * cut off, before or after any text; `isUnfinished` says so, and says no when
+ * the client left first, which is not the seller's doing), `empty` (no text
+ * or tool call) or `other`.
+ */
+export function classifySellerStream(
+  contentType: string | undefined,
+  body: Uint8Array,
+  isUnfinished: () => boolean,
+): 'error' | 'unfinished' | 'empty' | 'other' {
+  if (hasStreamError(contentType, body)) return 'error'
+  if (isUnfinished()) return 'unfinished'
+  if (isEmptyAnswer(contentType, body)) return 'empty'
+  return 'other'
 }

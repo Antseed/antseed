@@ -7584,6 +7584,20 @@ const pinnedStreamCases: Array<{ name: string; frames: string[]; headers?: Recor
     routerSuccess: true,
   },
   {
+    name: 'a pinned seller whose stream ends after its opening frame, before any text, has it counted against it',
+    frames: [ROLE_FRAME],
+    failures: 1,
+    successes: 0,
+    routerSuccess: false,
+  },
+  {
+    name: 'a pinned seller whose stream ends after a text event split over several data lines has it counted against it',
+    frames: [ROLE_FRAME, 'data: {"choices":[{"delta":{"content":\ndata: "half an answer"}}]}\n\n'],
+    failures: 1,
+    successes: 0,
+    routerSuccess: false,
+  },
+  {
     name: 'a stream with two choices, one of them cut off, counts against its seller',
     frames: [choiceFrame(0, { content: 'one' }), choiceFrame(1, { content: 'two' }), choiceFrame(0, {}, 'stop')],
     failures: 1,
