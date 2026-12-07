@@ -241,6 +241,16 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         assertEq(_limit(), 2_000 * USD);
     }
 
+    function test_capacity_multipleAppliesBeforeRounding() public {
+        // 0.9 points per committed ANTS last epoch, at 100x: 90 points per ANTS, not the minimum.
+        AntseedStakeBackedUsagePolicy.Config memory c = _config();
+        c.capacityMultipleBps = 1_000_000;
+        _apply(c);
+        accounting.setTotal(EPOCH - 1, 900_000);
+        pools.setNetwork(EPOCH - 1, 1_000_000 * ANTS, 80);
+        assertEq(policy.capacityPointsPerAnts(EPOCH), 90);
+    }
+
     function test_capacity_tracksTheNetworkWithoutAPrice() public {
         _enable();
         // Usage per committed ANTS doubles (more usage, or less ANTS staked): capacity doubles.
@@ -617,6 +627,30 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         vm.prank(owner);
         vm.expectRevert(AntseedStakeBackedUsagePolicy.NotLastPointsModifier.selector);
         policy.setConfig(_config());
+    }
+
+    function test_onlyOneInstanceCanBeEnabledInARegistry() public {
+        _enable();
+        // A replacement appended after the enabled instance is last, but cannot enable yet.
+        AntseedStakeBackedUsagePolicy next = new AntseedStakeBackedUsagePolicy(address(accounting), owner);
+        policies.registerPolicy(address(next));
+        vm.prank(owner);
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.AnotherInstanceEnabled.selector);
+        next.setConfig(_config());
+
+        // Settlements keep working with both registered.
+        pools.setPool(AGENT, EPOCH, 100_000 * ANTS, 104);
+        (uint256 rewarded,) = _points(5_000 * USD, 5_000 * USD);
+        assertEq(rewarded, 2_000 * USD);
+
+        // Disable the old one, then the replacement enables.
+        AntseedStakeBackedUsagePolicy.Config memory off = _config();
+        off.enabled = false;
+        _apply(off);
+        vm.prank(owner);
+        next.setConfig(_config());
+        assertTrue(next.stakeBackedUsageEnabled());
+        assertFalse(policy.stakeBackedUsageEnabled());
     }
 
     // ─── earlier modifiers keep their effect at the limit ────────────

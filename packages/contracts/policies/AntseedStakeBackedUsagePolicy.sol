@@ -66,7 +66,9 @@ interface IStakeBackedPolicyRegistry {
 ///         without this policy.
 ///
 ///         To install: register this contract as the LAST points modifier in
-///         `AntseedPointsPolicyRegistry`, then enable it. Enabling reverts unless it is last.
+///         `AntseedPointsPolicyRegistry`, then enable it. Enabling reverts unless it is last,
+///         and while another instance in the registry is enabled: to replace an instance,
+///         disable the old one first.
 ///         The limit is taken on the points finally booked: it is scaled by every other
 ///         registered modifier, so one appended after this contract later keeps its effect too
 ///         and the rewarded total does not depend on how usage is split into settlements.
@@ -154,6 +156,7 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     error InvalidAddress();
     error InvalidValue();
     error NotLastPointsModifier();
+    error AnotherInstanceEnabled();
 
     constructor(address usageAccounting_, address initialOwner) Ownable(initialOwner) {
         if (usageAccounting_.code.length == 0) revert InvalidAddress();
@@ -177,6 +180,8 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         // new buyer could never earn its first point anywhere.
         if (c.otherSellersMultipleBps != 0 && c.buyerFreePoints == 0) revert InvalidValue();
         if (c.enabled && !isLastPointsModifier()) revert NotLastPointsModifier();
+        // Two enabled instances would each send points through the other to measure it.
+        if (c.enabled && _anotherInstanceEnabled()) revert AnotherInstanceEnabled();
         _config = c;
         // A capacity stored for this epoch was computed with the old parameters.
         delete capacityCheckpoint[_epoch(usageAccounting)];
@@ -192,6 +197,12 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
 
     function config() external view returns (Config memory) {
         return _config;
+    }
+
+    /// @notice Whether this instance is enabled. Another instance reads it before it enables:
+    ///         only one may be enabled in a registry at a time.
+    function stakeBackedUsageEnabled() external view returns (bool) {
+        return _config.enabled;
     }
 
     /// @notice Whether this contract is the last modifier in the accounting contract's points
@@ -382,6 +393,19 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         return Math.saturatingSub(allowed, withPool);
     }
 
+    /// @dev Whether another modifier in the registry is an enabled instance of this contract.
+    function _anotherInstanceEnabled() private view returns (bool) {
+        IStakeBackedPolicyRegistry registry = IStakeBackedPolicyRegistry(usageAccounting.pointsPolicy());
+        uint256 count = registry.policyCount();
+        for (uint256 index = 0; index < count; ++index) {
+            address modifier_ = registry.policyAt(index);
+            if (modifier_ == address(this)) continue;
+            (bool ok, bytes memory result) = modifier_.staticcall(abi.encodeCall(this.stakeBackedUsageEnabled, ()));
+            if (ok && result.length == 32 && abi.decode(result, (uint256)) != 0) return true;
+        }
+        return false;
+    }
+
     function _capacity(IStakeBackedAccounting accounting, IAntseedSellerPools pools, uint256 epoch)
         private
         view
@@ -421,9 +445,10 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         }
         if (networkStake == 0) return minCapacity;
 
-        // Points per ANTS round down before the multiple is applied.
-        uint256 pointsPerAnts = Math.mulDiv(accounting.totalSellerPointsByEpoch(previousEpoch), ONE_ANTS, networkStake);
-        return Math.max(Math.mulDiv(pointsPerAnts, c.capacityMultipleBps, BPS), minCapacity);
+        // The multiple is applied before the division, so a ratio below one point per ANTS is
+        // not rounded away first.
+        uint256 scaledPoints = accounting.totalSellerPointsByEpoch(previousEpoch) * c.capacityMultipleBps;
+        return Math.max(Math.mulDiv(scaledPoints, ONE_ANTS, networkStake * BPS), minCapacity);
     }
 
     function _committedStake(IAntseedSellerPools pools, uint256 agentId, uint256 epoch, uint256 commitmentEpochs)

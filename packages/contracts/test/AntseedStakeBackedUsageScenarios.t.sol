@@ -131,16 +131,34 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         vm.warp(block.timestamp + 1 weeks);
     }
 
-    /// Offer `usd` of usage to a seller; returns how much of it was rewarded.
+    /// Offer `usd` of usage to a seller; returns how much of it was rewarded, in whole dollars.
     function _use(address seller, uint256 agentId, uint256 usd) internal returns (uint256 rewarded) {
-        return _useAs(buyer, seller, agentId, usd);
+        return _usePointsAs(buyer, seller, agentId, usd) / USD;
     }
 
     function _useAs(address from, address seller, uint256 agentId, uint256 usd) internal returns (uint256 rewarded) {
+        return _usePointsAs(from, seller, agentId, usd) / USD;
+    }
+
+    /// The same, in points, for assertions that have to be exact.
+    function _usePoints(address seller, uint256 agentId, uint256 usd) internal returns (uint256 booked) {
+        return _usePointsAs(buyer, seller, agentId, usd);
+    }
+
+    /// Returns the seller points booked and checks that the buyer's totals, which the
+    /// other-sellers rule reads, moved by the same amount.
+    function _usePointsAs(address from, address seller, uint256 agentId, uint256 usd)
+        internal
+        returns (uint256 booked)
+    {
         uint256 e = currentEpoch();
         uint256 before = accounting.agentPoolPointsByEpoch(e, agentId);
+        uint256 withPool = accounting.buyerAgentUsageTotal(from, agentId).points;
+        uint256 inTotal = accounting.buyerUsageTotal(from).points;
         accounting.accruePoints(bytes32(0), from, seller, usd * USD);
-        rewarded = (accounting.agentPoolPointsByEpoch(e, agentId) - before) / USD;
+        booked = accounting.agentPoolPointsByEpoch(e, agentId) - before;
+        assertEq(accounting.buyerAgentUsageTotal(from, agentId).points - withPool, booked, "buyer points with the pool");
+        assertEq(accounting.buyerUsageTotal(from).points - inTotal, booked, "buyer points in total");
     }
 
     function _steadyEpoch() internal {
@@ -175,7 +193,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         // The stake is active now. The pool's capacity is exactly what it was.
         assertEq(_eff(agentA), effBefore);
         assertEq(_limit(steadyA), limitBefore);
-        assertEq(_use(steadyA, agentA, 20_000), 20_000);
+        assertEq(_usePoints(steadyA, agentA, 20_000), 20_000 * USD);
 
         // What it does do: it takes a slice of this pool's staker rewards for the epoch.
         uint256 e = currentEpoch();
@@ -219,7 +237,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
 
         // Next epoch it has no stake, so no capacity, whatever its usage.
         _next();
-        assertEq(_use(entrant, agent, 1_000_000), 0);
+        assertEq(_usePoints(entrant, agent, 1_000_000), 0);
     }
 
     // ═════════════════════════════════════════════════════════════════
@@ -234,7 +252,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         _steadyEpochAndAdvance();
         // One epoch on, the lock no longer reaches the commitment horizon.
         assertEq(_eff(agent), 0);
-        assertEq(_use(entrant, agent, 1_000_000), 0);
+        assertEq(_usePoints(entrant, agent, 1_000_000), 0);
     }
 
     // ═════════════════════════════════════════════════════════════════
@@ -305,7 +323,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         _steadyEpochAndAdvance();
         // The epoch in which it was active is now "last epoch". The ratio has not moved.
         assertEq(policy.capacityPointsPerAnts(currentEpoch()), before);
-        assertEq(_use(steadyA, agentA, 20_000), 20_000);
+        assertEq(_usePoints(steadyA, agentA, 20_000), 20_000 * USD);
     }
 
     /// A whale stakes 10x the network, committed, into an idle pool. That dilutes the network
@@ -318,7 +336,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         _steadyEpochAndAdvance();
         // The raw ratio would be 2 x $30,000 / 33M ANTS; the $0.02 minimum holds instead.
         assertEq(policy.capacityPointsPerAnts(currentEpoch()), 20_000);
-        assertEq(_use(steadyA, agentA, 20_000), 20_000);
+        assertEq(_usePoints(steadyA, agentA, 20_000), 20_000 * USD);
     }
 
     /// The same whale with the minimum set too low to help: every pool's limit shrinks, the low
@@ -356,7 +374,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         _use(steadyA, agentA, 20_000);
         _stake(makeAddr("backer"), agentB, 1_000_000, 104);
         // Not this epoch: the new stake is not active yet.
-        assertEq(_use(steadyB, agentB, 30_000), 0);
+        assertEq(_usePoints(steadyB, agentB, 30_000), 0);
         _next();
         uint256 after_ = _use(steadyB, agentB, 30_000);
         console2.log("s7  hot pool rewarded before / after a committed backer ($):", clipped, after_);
@@ -473,8 +491,8 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     function test_s9_stakeAndLockStillMultiplyRewardedUsage() public {
         uint256 e = currentEpoch();
         // The same $1,000 of usage in a 2M pool and in a 1M pool, both at the longest lock.
-        assertEq(_use(steadyA, agentA, 1_000), 1_000);
-        assertEq(_use(steadyB, agentB, 1_000), 1_000);
+        assertEq(_usePoints(steadyA, agentA, 1_000), 1_000 * USD);
+        assertEq(_usePoints(steadyB, agentB, 1_000), 1_000 * USD);
         uint256 weightA = accounting.weightedPoolPointsByEpoch(e, agentA);
         uint256 weightB = accounting.weightedPoolPointsByEpoch(e, agentB);
         assertEq(weightA, 1_000 * USD * pools.poolWeightAtEpoch(agentA, e));
@@ -502,16 +520,16 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         counts.set(agentB, 0, 1); // 0.96x
 
         // Both pools are offered far more usage than their limit.
-        assertEq(_use(steadyA, agentA, 100_000), 48_000); // the limit, with the bonus on top
-        assertEq(_use(steadyB, agentB, 100_000), 19_200); // the limit, less the penalty
-        assertEq(_use(steadyA, agentA, 100_000), 0);
-        assertEq(_use(steadyB, agentB, 100_000), 0);
+        assertEq(_usePoints(steadyA, agentA, 100_000), 48_000 * USD); // the limit, with the bonus on top
+        assertEq(_usePoints(steadyB, agentB, 100_000), 19_200 * USD); // the limit, less the penalty
+        assertEq(_usePoints(steadyA, agentA, 100_000), 0);
+        assertEq(_usePoints(steadyB, agentB, 100_000), 0);
 
         // Five DIFF services remove everything, at any volume.
         _next();
         counts.set(agentB, 0, 5);
         assertGt(_limit(steadyB), 0);
-        assertEq(_use(steadyB, agentB, 100_000), 0);
+        assertEq(_usePoints(steadyB, agentB, 100_000), 0);
     }
 
     // ═════════════════════════════════════════════════════════════════
@@ -532,23 +550,23 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         // Ten wallets that use nobody else pay $10,000 each: every wallet earns the free $10 and no more.
         uint256 rewarded;
         for (uint256 i = 0; i < 10; ++i) {
-            rewarded += _useAs(makeAddr(string.concat("buyer", vm.toString(i))), first, agentX, 10_000);
+            rewarded += _usePointsAs(makeAddr(string.concat("buyer", vm.toString(i))), first, agentX, 10_000);
         }
-        assertEq(rewarded, 100);
+        assertEq(rewarded, 100 * USD);
 
         // A buyer with usage elsewhere is rewarded in full with the same seller.
-        assertEq(_use(first, agentX, 5_000), 5_000);
+        assertEq(_usePoints(first, agentX, 5_000), 5_000 * USD);
     }
 
     function test_s11_usageWithOtherSellersOpensRoomWithTheFirst() public {
         (address first, uint256 agentX) = _singleSellerPool();
-        address buyer = makeAddr("buyer");
-        assertEq(_useAs(buyer, first, agentX, 10_000), 10);
+        address loneBuyer = makeAddr("loneBuyer");
+        assertEq(_usePointsAs(loneBuyer, first, agentX, 10_000), 10 * USD);
         // $1,000 of usage with another seller: $40 of that is rewarded there (3 x the $10 it
         // has elsewhere, plus the free $10).
-        assertEq(_useAs(buyer, steadyB, agentB, 1_000), 40);
+        assertEq(_usePointsAs(loneBuyer, steadyB, agentB, 1_000), 40 * USD);
         // Back at the first pool that opens $120 of rewarded usage, not $10,000.
-        assertEq(_useAs(buyer, first, agentX, 10_000), 120);
+        assertEq(_usePointsAs(loneBuyer, first, agentX, 10_000), 120 * USD);
     }
 
     /// Known limit: the rule counts pools, not owners.
@@ -558,10 +576,10 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         _stake(makeAddr("secondPoolStaker"), agentY, 1_000_000, 104);
         _next();
 
-        address buyer = makeAddr("buyer");
+        address loneBuyer = makeAddr("loneBuyer");
         uint256 last;
         for (uint256 i = 0; i < 6; ++i) {
-            last = i % 2 == 0 ? _useAs(buyer, first, agentX, 10_000) : _useAs(buyer, second, agentY, 10_000);
+            last = i % 2 == 0 ? _useAs(loneBuyer, first, agentX, 10_000) : _useAs(loneBuyer, second, agentY, 10_000);
         }
         // Alternating between the two pools roughly triples what counts on each hop.
         assertGt(last, 1_000);
