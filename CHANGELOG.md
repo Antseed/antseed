@@ -16,6 +16,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Desktop: on macOS the Dock icon no longer grows when the app starts. Packaged builds used to replace the app's own icon, which macOS draws at the size of other apps, with a larger bitmap at launch (`app.dock.setIcon`); they now keep it, and only development runs still set one. The macOS icon is also redrawn as an `824x824` shape on a `1024x1024` canvas, the size Apple's macOS app icon template uses, instead of `928x928`, so it is the right size where macOS shows it as is. Windows and Linux icons are unchanged.
 - CLI: a seller cooling down after server errors (5xx) no longer has its cooldown cleared by its next server error. Any pinned or failover request that reached such a seller used to clear it, so automatic routing went back to a seller whose upstream was still broken. A 5xx still clears a cooldown that came only from the seller not answering at all (timeouts, dropped connections), since it shows the seller is reachable again. A failure while a cooldown is still live also continues the seller's failure streak even after the 5-minute failure window, so a cooldown of up to 8 minutes is no longer cut short by the seller's next error.
 
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
