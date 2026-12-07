@@ -3205,7 +3205,7 @@ export class BuyerProxy {
     this._peerHealth.set(peerId, entry)
 
     if (rollbackPeerIds.length > 0) {
-      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected')
+      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', now - CORRELATION_WINDOW_MS)
     }
 
     if (verdict.escalate && isCoolingDown(entry, now)) {
@@ -3273,7 +3273,7 @@ export class BuyerProxy {
    * a dropped network — the failures recorded during that window blamed the
    * wrong party, so the streaks they created are wound back to zero.
    */
-  private _rollbackPeerHealth(peerIds: readonly string[], why: string): void {
+  private _rollbackPeerHealth(peerIds: readonly string[], why: string, avoidanceCutoff?: number): void {
     let changed = false
     for (const peerId of peerIds) {
       const entry = this._peerHealth.get(peerId)
@@ -3291,13 +3291,13 @@ export class BuyerProxy {
       log(`Cleared peer cooldowns for ${peerIds.length} peer(s): ${why}.`)
       this._schedulePeerStatePersist()
     }
-    // Also undo empty-answer avoidance recorded during the same buyer-side outage window.
-    if (this._emptyAnswerSellers.size > 0 && peerIds.length > 0) {
+    // When rolling back a detected buyer-side outage or suspend, also undo empty-answer
+    // avoidance recorded since `avoidanceCutoff`. Manual peer-health clears omit the cutoff.
+    if (avoidanceCutoff !== undefined && this._emptyAnswerSellers.size > 0 && peerIds.length > 0) {
       const rolledBack = new Set(peerIds.map((peerId) => peerId.toLowerCase()))
-      const cutoff = this._now() - CORRELATION_WINDOW_MS
       for (const [key, sellers] of this._emptyAnswerSellers) {
         for (const [peerId, notedAt] of sellers) {
-          if (rolledBack.has(peerId) && notedAt >= cutoff) sellers.delete(peerId)
+          if (rolledBack.has(peerId) && notedAt >= avoidanceCutoff) sellers.delete(peerId)
         }
         if (sellers.size === 0) this._emptyAnswerSellers.delete(key)
       }
@@ -3364,17 +3364,19 @@ export class BuyerProxy {
    * On wake every pending timeout and keepalive fires at once, so without this
    * a single closed lid would cool down every peer the buyer knows.
    */
+  private _checkSuspendHeartbeat(): void {
+    const result = this._attribution.onHeartbeat(this._now())
+    if (result && result.rollbackPeerIds.length > 0) {
+      this._rollbackPeerHealth(result.rollbackPeerIds, 'machine resumed from sleep', result.untrustedFrom)
+    } else if (result) {
+      log('Detected a wall-clock jump; suspending peer cooldowns briefly.')
+    }
+  }
+
   private _startSuspendHeartbeat(): void {
     if (this._heartbeatHandle) return
     this._attribution.onHeartbeat(this._now())
-    this._heartbeatHandle = setInterval(() => {
-      const result = this._attribution.onHeartbeat(this._now())
-      if (result && result.rollbackPeerIds.length > 0) {
-        this._rollbackPeerHealth(result.rollbackPeerIds, 'machine resumed from sleep')
-      } else if (result) {
-        log('Detected a wall-clock jump; suspending peer cooldowns briefly.')
-      }
-    }, HEARTBEAT_MS)
+    this._heartbeatHandle = setInterval(() => this._checkSuspendHeartbeat(), HEARTBEAT_MS)
     this._heartbeatHandle.unref?.()
   }
 

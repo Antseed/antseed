@@ -7752,9 +7752,38 @@ test('a correlated buyer-side outage rolls back recently remembered empty-answer
   attempts.length = 0
   assert.equal(await turnEnd(proxy, { key: 'outage-conv' }), 'response.completed')
   assert.deepEqual(attempts, [cheap.peerId])
+})
 
-  // The older legitimate empty answer from 2 minutes ago is untouched, so a separate turn on old-conv
-  // (using a fresh session without a user pin) is checked via the preserved map entry above.
+test('suspend rollback clears empty-answer avoidance from before sleep while manual peer-health clear leaves it intact', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const roleOnly = `data: ${JSON.stringify({ id: 'chatcmpl-x', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    const headers = { 'content-type': 'text/event-stream' }
+    callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(roleOnly), done: false })
+    throw new Error('ECONNRESET')
+  }
+
+  // First heartbeat establishes baseline; a drop lands right before the machine sleeps for 2 minutes (> 60s correlation window).
+  ;(proxy as any)._attribution.onHeartbeat(clock.now())
+  assert.equal(await turnEnd(proxy, { key: 'sleep-conv', headers: { 'x-antseed-pin-peer': cheap.peerId } }), 'response.failed')
+  assert.equal((proxy as any)._emptyAnswerSellers.size, 1)
+
+  // Manual peer-health clear must not alter empty-answer avoidance.
+  const clearRes = await invokeProxy(proxy, makeProxyRequest({
+    method: 'POST',
+    path: '/_antseed/peer-health/clear',
+    body: { peerId: cheap.peerId },
+  }))
+  assert.equal(clearRes.statusCode, 200)
+  assert.equal((proxy as any)._emptyAnswerSellers.size, 1)
+
+  // Machine wakes 2 minutes later: suspend heartbeat rolls back the pre-sleep drop via untrustedFrom.
+  clock.advance(2 * 60_000)
+  ;(proxy as any)._checkSuspendHeartbeat()
+  assert.equal((proxy as any)._emptyAnswerSellers.size, 0)
 })
 
 test('a buffered Chat reply with empty choices to a streaming Responses client is retried and its seller remembered', async () => {

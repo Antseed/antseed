@@ -163,7 +163,7 @@ export class PeerAttributionTracker {
    *
    * Returns the peers to roll back, or null when nothing unusual happened.
    */
-  onHeartbeat(now: number): { rollbackPeerIds: string[] } | null {
+  onHeartbeat(now: number): { rollbackPeerIds: string[]; untrustedFrom: number } | null {
     const previous = this._lastHeartbeatAt
     this._lastHeartbeatAt = now
     if (previous === null) return null
@@ -185,7 +185,7 @@ export class PeerAttributionTracker {
       ),
     ]
     this._recentFailures = []
-    return { rollbackPeerIds }
+    return { rollbackPeerIds, untrustedFrom }
   }
 
   snapshot(now: number): AttributionSnapshot {
