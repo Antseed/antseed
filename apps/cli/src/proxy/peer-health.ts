@@ -46,14 +46,9 @@ const FAILURE_REASONS: readonly PeerFailureReason[] = [
   'request-failed', 'seller-5xx', 'seller-timeout', 'seller-busy', 'buyer-local',
 ]
 
-/** Whether the peer itself answered with this failure (a 5xx or a 408). */
-export function isAnsweredFailure(reason: PeerFailureReason): boolean {
-  return reason === 'seller-5xx' || reason === 'seller-timeout'
-}
-
 /** Whether a reason is even a candidate for cooling a peer down. */
 export function reasonEscalates(reason: PeerFailureReason): boolean {
-  return reason === 'request-failed' || isAnsweredFailure(reason)
+  return reason === 'request-failed' || reason === 'seller-5xx' || reason === 'seller-timeout'
 }
 
 export type PeerHealthEntry = {
@@ -67,11 +62,6 @@ export type PeerHealthEntry = {
   cooldownUntil: number
   /** 0 when the peer has never answered us. */
   lastSuccessAt: number
-  /**
-   * Whether the current streak holds a failure the peer answered with (a 5xx
-   * or a 408), not only transport failures.
-   */
-  streakAnswered: boolean
 }
 
 export function computeCooldownMs(failureStreak: number): number {
@@ -89,7 +79,6 @@ function emptyEntry(): PeerHealthEntry {
     lastReason: 'request-failed',
     cooldownUntil: 0,
     lastSuccessAt: 0,
-    streakAnswered: false,
   }
 }
 
@@ -110,13 +99,12 @@ export function recordPeerFailureEntry(
   if (!escalate) {
     return { ...prev, lastFailureAt: now, lastReason: reason }
   }
-  const answered = isAnsweredFailure(reason)
 
   // Two requests to the same dead peer failing together are one episode; without
   // this they would skip a doubling step each time concurrency rises.
   const episodeStartedAt = prev.episodeStartedAt
   if (episodeStartedAt > 0 && now - episodeStartedAt < PEER_HEALTH_COALESCE_MS && now >= prev.lastFailureAt) {
-    return { ...prev, lastFailureAt: now, lastReason: reason, streakAnswered: prev.streakAnswered || answered }
+    return { ...prev, lastFailureAt: now, lastReason: reason }
   }
 
   const windowLapsed = prev.lastFailureAt <= 0
@@ -137,7 +125,6 @@ export function recordPeerFailureEntry(
     lastReason: reason,
     cooldownUntil: cooldownMs > 0 ? now + cooldownMs : 0,
     lastSuccessAt: prev.lastSuccessAt,
-    streakAnswered: (!windowLapsed && prev.streakAnswered) || answered,
   }
 }
 
@@ -150,10 +137,9 @@ export function markPeerAnswered(
 }
 
 /**
- * An answer that shows the peer recovered from the failures behind its streak:
- * wipe the streak and release the cooldown. `lastSuccessAt` is kept for
- * diagnostics. A 5xx after 5xx shows reach but not recovery, so it only gets
- * `markPeerAnswered`.
+ * An answer that proves the peer is serving again: wipe the streak and release
+ * the cooldown. `lastSuccessAt` is kept for diagnostics. A 5xx or 408 shows
+ * reachability but not recovery, so it only gets `markPeerAnswered`.
  */
 export function clearPeerHealthEntry(
   previous: PeerHealthEntry | undefined,
@@ -170,7 +156,6 @@ export function resetPeerFailureStreak(entry: PeerHealthEntry): PeerHealthEntry 
     windowStartedAt: 0,
     episodeStartedAt: 0,
     cooldownUntil: 0,
-    streakAnswered: false,
   }
 }
 
@@ -258,9 +243,6 @@ export function parsePersistedPeerHealth(
       lastReason,
       cooldownUntil,
       lastSuccessAt,
-      // State written before this field existed counts as transport failures
-      // only, so its cooldown ends on the next answer, as it did then.
-      streakAnswered: entry.streakAnswered === true,
     }
     if (!isEntryMeaningful(candidate, now)) continue
     result.set(peerId, candidate)

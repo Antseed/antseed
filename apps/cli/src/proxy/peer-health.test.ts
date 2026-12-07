@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   recordPeerFailureEntry,
+  markPeerAnswered,
   clearPeerHealthEntry,
   isCoolingDown,
   parsePersistedPeerHealth,
@@ -134,26 +135,22 @@ test('a success clears the streak and releases the cooldown', () => {
   assert.equal(isCoolingDown(recovered, recovered.lastSuccessAt), false)
 })
 
-test('a streak remembers whether the peer answered with an error, until it ends', () => {
-  const transport = escalatingFailures(3)
-  assert.equal(transport.streakAnswered, false, 'transport failures alone')
-  const answered = recordPeerFailureEntry(transport, 'seller-5xx', NOW + 10_000, true)
-  assert.equal(answered.streakAnswered, true)
-  const thenTransport = recordPeerFailureEntry(answered, 'request-failed', NOW + 20_000, true)
-  assert.equal(thenTransport.streakAnswered, true, 'a later transport failure does not erase the answer')
-  const notCounted = recordPeerFailureEntry(transport, 'seller-5xx', NOW + 10_000, false)
-  assert.equal(notCounted.streakAnswered, false, 'a failure that does not count leaves it as it was')
-  const coalesced = recordPeerFailureEntry(transport, 'seller-timeout', NOW + 4_000 + PEER_HEALTH_COALESCE_MS - 1, true)
-  assert.equal(coalesced.streakAnswered, true, 'a coalesced answer still counts as an answer')
-  assert.equal(clearPeerHealthEntry(answered, NOW + 30_000).streakAnswered, false)
-  const lapsed = recordPeerFailureEntry(answered, 'request-failed', NOW + 10_000 + PEER_HEALTH_WINDOW_MS + 1, true)
-  assert.equal(lapsed.streakAnswered, false, 'a fresh streak starts without it')
+test('markPeerAnswered stamps lastSuccessAt without clearing the streak or cooldown', () => {
+  const fresh = markPeerAnswered(undefined, NOW)
+  assert.equal(fresh.lastSuccessAt, NOW)
+  assert.equal(fresh.failureStreak, 0)
+  assert.equal(fresh.cooldownUntil, 0)
+
+  const cooling = escalatingFailures(3)
+  const answeredAt = cooling.lastFailureAt + 1_000
+  const reached = markPeerAnswered(cooling, answeredAt)
+  assert.equal(reached.lastSuccessAt, answeredAt)
+  assert.equal(reached.failureStreak, cooling.failureStreak)
+  assert.equal(reached.cooldownUntil, cooling.cooldownUntil)
 })
 
 test('a failure during a cooldown that outlasts the window continues the streak', () => {
-  // Timeouts on a cooldown built from timeouts, and 5xx on one built from 5xx
-  // (the proxy clears a timeout-only cooldown before it counts a 5xx).
-  for (const reason of ['request-failed', 'seller-5xx'] as const) {
+  for (const reason of ['request-failed', 'seller-5xx', 'seller-timeout'] as const) {
     const cooling = escalatingFailures(7, NOW, 2_000, reason)
     assert.equal(cooling.cooldownUntil - cooling.lastFailureAt, PEER_HEALTH_MAX_COOLDOWN_MS, reason)
     const at = cooling.lastFailureAt + PEER_HEALTH_WINDOW_MS + 60_000
@@ -210,22 +207,6 @@ test('parsePersistedPeerHealth restores a live cooldown unchanged', () => {
   assert.equal(entry.cooldownUntil, cooldownUntil)
   assert.equal(entry.failureStreak, 3)
   assert.equal(entry.lastReason, 'seller-5xx')
-})
-
-test('parsePersistedPeerHealth keeps whether the streak was answered, reading older state as transport failures only', () => {
-  const stored = (lastReason: string, streakAnswered?: boolean) => parsePersistedPeerHealth({
-    peerHealth: {
-      [A]: {
-        failureStreak: 3, windowStartedAt: NOW - 5_000, lastFailureAt: NOW - 1_000,
-        lastReason, cooldownUntil: NOW + 20_000, lastSuccessAt: 0,
-        ...(streakAnswered === undefined ? {} : { streakAnswered }),
-      },
-    },
-  }, NOW).get(A)?.streakAnswered
-  assert.equal(stored('request-failed', true), true)
-  assert.equal(stored('seller-5xx', false), false)
-  assert.equal(stored('seller-5xx'), false, 'state saved before the field existed')
-  assert.equal(stored('request-failed'), false)
 })
 
 test('parsePersistedPeerHealth drops an expired or impossible cooldown', () => {
@@ -288,7 +269,7 @@ test('prunePeerHealth caps the map keeping the most recently active peers', () =
     entries.set(peerId, {
       failureStreak: 1, windowStartedAt: 0, lastFailureAt: NOW - (total - i) * 1_000,
       episodeStartedAt: NOW - (total - i) * 1_000,
-      lastReason: 'request-failed', cooldownUntil: 0, lastSuccessAt: 0, streakAnswered: false,
+      lastReason: 'request-failed', cooldownUntil: 0, lastSuccessAt: 0,
     })
   }
 

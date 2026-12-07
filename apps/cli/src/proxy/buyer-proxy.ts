@@ -3150,22 +3150,6 @@ export class BuyerProxy {
 
     const reason = failureReasonForStatus(statusCode)
 
-    if (reason && statusCode >= 500) {
-      // A 5xx from a peer cooling down shows the buyer can reach it. It
-      // releases the cooldown only when that cooldown came from transport
-      // failures alone (the peer seemed gone): this 5xx then starts a fresh
-      // streak. A peer that already answered with errors in this streak has
-      // proved nothing new about itself, so the 5xx extends its streak, but
-      // its answer still counts as the buyer reaching a seller.
-      const entry = this._peerHealth.get(peerId)
-      if (isCoolingDown(entry, this._now())) {
-        if (entry?.streakAnswered === true) this._rememberReachedPeer(peerId, this._now())
-        else this._rememberSuccessfulPeer(peerId)
-      }
-      this._recordPeerFailure(peerId, reason, 'peer')
-      return
-    }
-
     if (isProofOfLife(statusCode)) {
       // A 402, a 400, even a 429 — the peer answered, so it is alive and any
       // cooldown is stale. Throttling still gets stamped as the last reason so
@@ -3180,7 +3164,13 @@ export class BuyerProxy {
       return
     }
 
-    if (reason) this._recordPeerFailure(peerId, reason, 'peer')
+    if (reason) {
+      // A 5xx or 408 shows the buyer can reach the peer, so stamp reachability
+      // and buyer connectivity proof, but never clear a cooldown — the peer is
+      // still failing.
+      this._rememberReachedPeer(peerId, this._now())
+      this._recordPeerFailure(peerId, reason, 'peer')
+    }
   }
 
   /**
@@ -3231,10 +3221,9 @@ export class BuyerProxy {
   }
 
   /**
-   * The recovery path: an answer that shows the peer recovered from the
-   * failures behind its streak, so the streak ends and any cooldown is
-   * released. An answer that shows reach but not recovery (a 5xx after 5xx)
-   * goes to `_rememberReachedPeer` alone.
+   * The recovery path: an answer that shows the peer is serving again, so the
+   * streak ends and any cooldown is released. An answer that shows reach but
+   * not recovery (a 5xx or 408) goes to `_rememberReachedPeer` alone.
    */
   private _rememberSuccessfulPeer(peerId: string): void {
     const now = this._now()
