@@ -26,6 +26,8 @@ import {
   type SerializedHttpRequest,
   type PeerInfo,
   type SerializedHttpResponse,
+  type RequestStreamCallbacks,
+  type NodeRequestOptions,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 
@@ -6883,6 +6885,24 @@ const PAYMENT_WAIT_MS = 400
 /** The seller's own time to answer. */
 const SELLER_MS = 120
 
+/**
+ * A node stream after a payment wait: it reports the seller's start as `sellerStart` gives it,
+ * sends the first frame SELLER_MS later and the rest of `text` `streamMs` after that.
+ */
+function streamAfterPaymentWait(t: TestContext, sellerStart: () => number | null, text: Buffer, streamMs = 0) {
+  return async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks, options: NodeRequestOptions = {}): Promise<SerializedHttpResponse> => {
+    t.mock.timers.setTime(Date.now() + PAYMENT_WAIT_MS)
+    options.onSellerStart?.(sellerStart())
+    t.mock.timers.setTime(Date.now() + SELLER_MS)
+    const headers = { 'content-type': 'text/event-stream' }
+    callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    t.mock.timers.setTime(Date.now() + streamMs)
+    await callbacks.onResponseChunk?.({ requestId: request.requestId, data: text, done: false })
+    await callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(0), done: true })
+    return { requestId: request.requestId, statusCode: 200, headers, body: text }
+  }
+}
+
 test('the seller is timed from when the node says it began, not from before a payment wait', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const clock = makeTestClock()
@@ -6907,25 +6927,8 @@ test('a streamed answer is timed from when the node says the seller began', asyn
   const clock = makeTestClock()
   const { cheap } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  ;(proxy as any)._node.sendRequestStream = async (
-    _peer: PeerInfo,
-    request: SerializedHttpRequest,
-    callbacks: {
-      onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void
-      onResponseChunk: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void
-    },
-    options: { onSellerStart?: (at: number | null) => void },
-  ) => {
-    t.mock.timers.setTime(Date.now() + PAYMENT_WAIT_MS)
-    options.onSellerStart?.(Date.now())
-    t.mock.timers.setTime(Date.now() + SELLER_MS)
-    const headers = { 'content-type': 'text/event-stream' }
-    const text = Buffer.from('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
-    callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
-    callbacks.onResponseChunk({ requestId: request.requestId, data: text, done: false })
-    callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true })
-    return { requestId: request.requestId, statusCode: 200, headers, body: text }
-  }
+  const text = Buffer.from('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+  ;(proxy as any)._node.sendRequestStream = streamAfterPaymentWait(t, () => Date.now(), text)
 
   await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', messages: [], stream: true } }))
   const health = sellerHealthOf(proxy, cheap, clock.now())
@@ -6956,29 +6959,11 @@ test('a streamed answer the node cannot time still gives the seller its speed, b
   const clock = makeTestClock()
   const { cheap } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  ;(proxy as any)._node.sendRequestStream = async (
-    _peer: PeerInfo,
-    request: SerializedHttpRequest,
-    callbacks: {
-      onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void
-      onResponseChunk: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void
-    },
-    options: { onSellerStart?: (at: number | null) => void },
-  ) => {
-    t.mock.timers.setTime(Date.now() + PAYMENT_WAIT_MS)
-    options.onSellerStart?.(null)
-    t.mock.timers.setTime(Date.now() + SELLER_MS)
-    const headers = { 'content-type': 'text/event-stream' }
-    const text = Buffer.from(
-      'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":40,"total_tokens":45}}\n\ndata: [DONE]\n\n',
-    )
-    callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
-    // 40 tokens over 2 s from the first frame.
-    t.mock.timers.setTime(Date.now() + 2_000)
-    callbacks.onResponseChunk({ requestId: request.requestId, data: text, done: false })
-    callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true })
-    return { requestId: request.requestId, statusCode: 200, headers, body: text }
-  }
+  const text = Buffer.from(
+    'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":40,"total_tokens":45}}\n\ndata: [DONE]\n\n',
+  )
+  // 40 tokens over 2 s from the first frame.
+  ;(proxy as any)._node.sendRequestStream = streamAfterPaymentWait(t, () => null, text, 2_000)
 
   await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', messages: [], stream: true } }))
   const health = sellerHealthOf(proxy, cheap, clock.now())
