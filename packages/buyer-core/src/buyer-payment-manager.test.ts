@@ -178,3 +178,24 @@ describe('BuyerPaymentManager top-up awaiting an answer', () => {
     }
   });
 });
+
+describe('BuyerPaymentManager seller timing state', () => {
+  it('says a request may wait for a payment while the opening reserve, a top-up in flight or a sent top-up is pending', async () => {
+    const manager = newPaymentManager();
+    const mux = { sendSpendingAuth: () => {}, sendReserveAuth: () => {} } as unknown as PaymentMux;
+    vi.spyOn(manager, 'getBalance').mockResolvedValue({ available: 100_000_000n } as never);
+    expect(manager.sellerTimingState(SELLER)).toEqual({ mayWaitForPayment: false });
+
+    const channelId = await manager.authorizeSpending(SELLER, mux, 10_000n);
+    expect(manager.sellerTimingState(SELLER)).toEqual({ mayWaitForPayment: true });
+    await manager.handleAuthAck(SELLER, { channelId });
+    expect(manager.sellerTimingState(SELLER)).toEqual({ mayWaitForPayment: false });
+
+    const topUp = manager.topUpReserve(SELLER, mux);
+    expect(manager.sellerTimingState(SELLER)).toEqual({ mayWaitForPayment: true });
+    await topUp;
+    const mark = manager.topUpAwaitingAnswer(SELLER);
+    expect(mark).toBeDefined();
+    expect(manager.sellerTimingState(SELLER)).toEqual({ mayWaitForPayment: true, topUp: { mark, acceptedAtSend: 0n } });
+  });
+});

@@ -295,10 +295,8 @@ export class BuyerRequestHandler {
     let startTime = Date.now();
     // Whether the latest attempt reached the wire: a create given up before it is sent was never the seller's to accept.
     let attemptSent = false;
-    // The seller's top-up the latest attempt went out under, if any (see BuyerPaymentManager.topUpAwaitingAnswer),
-    // and what the seller had reported accepting then.
-    let attemptTopUpMark: number | undefined;
-    let attemptAcceptedAtSend = 0n;
+    // The seller's top-up the latest attempt went out under, if any (see BuyerPaymentManager.sellerTimingState).
+    let attemptTopUp: { mark: number; acceptedAtSend: bigint } | undefined;
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
       const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
@@ -420,16 +418,13 @@ export class BuyerRequestHandler {
         reject(error);
       };
 
-      attemptTopUpMark = isFreeService ? undefined : negotiator?.bpm?.topUpAwaitingAnswer(peer.peerId);
-      if (attemptTopUpMark !== undefined) attemptAcceptedAtSend = negotiator!.bpm.getSellerAcceptedCumulative(peer.peerId);
+      // A paid request can wait at the seller for a reserve to land on-chain. When it may, the
+      // wait cannot be told apart from the seller's own time.
+      const timing = isFreeService ? undefined : negotiator?.bpm?.sellerTimingState(peer.peerId);
+      attemptTopUp = timing?.topUp;
       if (options?.onSellerStart) {
-        // A paid request can wait at the seller for a reserve to land on-chain: the opening
-        // reserve, or a top-up the buyer is sending or has sent and seen no answer since. When it
-        // may, the wait cannot be told apart from the seller's own time.
         try {
-          const paymentPending = Boolean(negotiator) && !isFreeService
-            && (negotiator!.bpm.isOpeningReservePending(peer.peerId) || negotiator!.bpm.isTopUpInFlight(peer.peerId) || attemptTopUpMark !== undefined);
-          options.onSellerStart(paymentPending ? null : Date.now());
+          options.onSellerStart(timing?.mayWaitForPayment ? null : Date.now());
         } catch (error) {
           fail(error instanceof Error ? error : new Error(String(error)));
         }
@@ -569,7 +564,7 @@ export class BuyerRequestHandler {
         if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
           this._estimatePaidCost(negotiator, peer, req, answer, requestedService);
           // Served while the top-up it went out under was pending: if it needed the top-up, later attempts are timed again.
-          if (attemptTopUpMark !== undefined && answer.statusCode < 400) bpm?.noteAnsweredAfterTopUp(peer.peerId, attemptTopUpMark, attemptAcceptedAtSend);
+          if (attemptTopUp && answer.statusCode < 400) bpm?.noteAnsweredAfterTopUp(peer.peerId, attemptTopUp.mark, attemptTopUp.acceptedAtSend);
         }
         return answer;
       } finally {

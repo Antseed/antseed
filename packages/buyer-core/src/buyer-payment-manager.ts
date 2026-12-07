@@ -1582,6 +1582,20 @@ export class BuyerPaymentManager {
   }
 
   /**
+   * What may hold a request sent to this seller now, read as it goes out. The seller may wait for
+   * a payment to land on-chain when its opening reserve is not confirmed, a top-up for it is
+   * queued or running, or one was sent and is not seen in use yet (`topUp`, with what the seller
+   * had reported accepting, for noteAnsweredAfterTopUp). Only seller timing reads it.
+   */
+  sellerTimingState(sellerPeerId: string): { mayWaitForPayment: boolean; topUp?: { mark: number; acceptedAtSend: bigint } } {
+    const mark = this.topUpAwaitingAnswer(sellerPeerId);
+    if (mark !== undefined) {
+      return { mayWaitForPayment: true, topUp: { mark, acceptedAtSend: this.getSellerAcceptedCumulative(sellerPeerId) } };
+    }
+    return { mayWaitForPayment: this.isOpeningReservePending(sellerPeerId) || this.isTopUpInFlight(sellerPeerId) };
+  }
+
+  /**
    * A paid request sent under `mark` (see topUpAwaitingAnswer) was answered. When the seller had
    * already reported accepting (`acceptedAtSend`, see getSellerAcceptedCumulative) up to the
    * deposit locked before that top-up, it could serve the request only on the new reserve: the
