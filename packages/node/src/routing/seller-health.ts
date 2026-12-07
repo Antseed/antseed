@@ -54,6 +54,11 @@ export const MAX_REPORTED_SUCCESS_PRIOR = 0.95
 const SELLER_WIDE_WEIGHT = 0.5
 const DEFAULT_FIRST_TOKEN_MS = 4_000
 const DEFAULT_TOKENS_PER_SECOND = 50
+/**
+ * Of a non-streamed answer's time, the least counted as waiting for its start: half while the seller's speed is a
+ * default guess (which can exceed a fast seller's whole answer), a tenth once its speed is measured.
+ */
+const NON_STREAMED_MIN_START_SHARE = { guessedSpeed: 0.5, measuredSpeed: 0.1 }
 const LATENCY_EMA_ALPHA = 0.3
 const MIN_THROUGHPUT_TOKENS = 20
 const MAX_ENTRIES = 2_048
@@ -147,8 +152,12 @@ export class SellerHealthBook {
       } else {
         // Only the whole duration is known: take out the generation time at
         // the speed seen so far to estimate when the answer would have started.
-        const tokensPerSecond = stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND
-        next.firstTokenMs = ema(stats.firstTokenMs, Math.max(0, timing.firstTokenMs - (outputTokens / tokensPerSecond) * 1000))
+        // At least a share of the answer's time counts as its start, so a
+        // generation time that exceeds the whole answer never makes it 0 ms.
+        const durationMs = timing.firstTokenMs
+        const generationMs = (outputTokens / (stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND)) * 1000
+        const minShare = stats.tokensPerSecond === null ? NON_STREAMED_MIN_START_SHARE.guessedSpeed : NON_STREAMED_MIN_START_SHARE.measuredSpeed
+        next.firstTokenMs = ema(stats.firstTokenMs, Math.max(durationMs * minShare, durationMs - generationMs))
       }
       return next
     })

@@ -133,6 +133,40 @@ describe('seller health', () => {
     expect(adaptiveFirstTokenTimeoutMs(book.stats(id('d'), 'm', NOW), 200, true)).toBe(120_000);
   });
 
+  it('a fast seller answering without a stream does not read as starting in 0 ms', () => {
+    const book = new SellerHealthBook();
+    // 64 tokens in 600 ms: at the default 50 tokens a second the generation alone would be 1.28 s, more than the
+    // whole answer. Without a measured speed at most half of it counts as generation.
+    for (let i = 0; i < 3; i += 1) book.recordSuccess(id('a'), 'm', NOW, { firstTokenMs: 600, streamed: false, outputTokens: 64 });
+    expect(book.stats(id('a'), 'm', NOW)!.firstTokenMs).toBe(300);
+  });
+
+  it('with a measured speed, at least a tenth of an answer without a stream counts as its start', () => {
+    const book = new SellerHealthBook();
+    // 25 tokens a second measured on a stream, so 64 tokens would take 2.56 s: more than the 2 s answer.
+    book.recordSuccess(id('b'), 'm', NOW, { firstTokenMs: 500, streamed: true, streamMs: 4000, outputTokens: 100 });
+    book.recordSuccess(id('b'), 'm', NOW, { firstTokenMs: 2000, streamed: false, outputTokens: 64 });
+    expect(book.stats(id('b'), 'm', NOW)!.firstTokenMs).toBeCloseTo(500 * 0.7 + 200 * 0.3);
+  });
+
+  it('a first-token time stuck at 0 ms comes back up with the next answers without a stream', () => {
+    const book = new SellerHealthBook();
+    book.recordSuccess(id('a'), 'm', NOW, { firstTokenMs: 0, streamed: true });
+    book.recordSuccess(id('a'), 'm', NOW, { firstTokenMs: 600, streamed: false, outputTokens: 64 });
+    expect(book.stats(id('a'), 'm', NOW)!.firstTokenMs).toBeCloseTo(300 * 0.3);
+  });
+
+  it('an answer without a stream whose generation fits well inside it is split as before', () => {
+    const book = new SellerHealthBook();
+    // Default speed: 50 tokens take 1 s of a 23 s answer.
+    book.recordSuccess(id('a'), 'm', NOW, { firstTokenMs: 23_000, streamed: false, outputTokens: 50 });
+    expect(book.stats(id('a'), 'm', NOW)!.firstTokenMs).toBe(22_000);
+    // Measured 25 tokens a second: 10 tokens take 400 ms of a 2 s answer.
+    book.recordSuccess(id('b'), 'm', NOW, { firstTokenMs: 500, streamed: true, streamMs: 4000, outputTokens: 100 });
+    book.recordSuccess(id('b'), 'm', NOW, { firstTokenMs: 2000, streamed: false, outputTokens: 10 });
+    expect(book.stats(id('b'), 'm', NOW)!.firstTokenMs).toBeCloseTo(500 * 0.7 + 1600 * 0.3);
+  });
+
   it('keeps each conversation on one seller while different conversations spread', () => {
     const book = new SellerHealthBook();
     const sellers = [seller('a', 0.1, 0.3), seller('b', 0.11, 0.33), seller('c', 0.105, 0.31)];
