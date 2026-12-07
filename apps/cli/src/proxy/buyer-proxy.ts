@@ -161,6 +161,7 @@ import {
   recordPeerFailureEntry,
   clearPeerHealthEntry,
   markPeerAnswered,
+  resetPeerFailureStreak,
   isCoolingDown,
   parsePersistedPeerHealth,
   prunePeerHealth,
@@ -3191,15 +3192,6 @@ export class BuyerProxy {
 
     const reason = failureReasonForStatus(statusCode)
 
-    if (reason && statusCode >= 500) {
-      const now = this._now()
-      if (isCoolingDown(this._peerHealth.get(peerId), now)) {
-        this._rememberSuccessfulPeer(peerId)
-      }
-      this._recordPeerFailure(peerId, reason, 'peer')
-      return
-    }
-
     if (isProofOfLife(statusCode)) {
       // A stream that carried an error or was cut off reached the peer, but
       // shows no recovery: its streak and cooldown stay as they are.
@@ -3223,7 +3215,15 @@ export class BuyerProxy {
       return
     }
 
-    if (reason) this._recordPeerFailure(peerId, reason, 'peer')
+    if (reason) {
+      // A 5xx or 408 shows the buyer can reach the peer, so stamp reachability
+      // and buyer connectivity proof, but never clear a cooldown — the peer is
+      // still failing.
+      const answeredAt = this._now()
+      this._rememberReachedPeer(peerId, answeredAt)
+      this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), answeredAt))
+      this._recordPeerFailure(peerId, reason, 'peer')
+    }
   }
 
   /**
@@ -3238,13 +3238,7 @@ export class BuyerProxy {
     for (const peerId of peerIds) {
       const entry = this._peerHealth.get(peerId)
       if (!entry || (entry.failureStreak === 0 && entry.cooldownUntil === 0)) continue
-      this._peerHealth.set(peerId, {
-        ...entry,
-        failureStreak: 0,
-        windowStartedAt: 0,
-        episodeStartedAt: 0,
-        cooldownUntil: 0,
-      })
+      this._peerHealth.set(peerId, resetPeerFailureStreak(entry))
       changed = true
     }
     if (changed) {
@@ -3280,10 +3274,10 @@ export class BuyerProxy {
   }
 
   /**
-   * A peer answered and so recovered from the failures behind its streak:
-   * stamp its reach (`_rememberReachedPeer`), wipe the streak and release the
-   * cooldown. An answer that shows reach but not recovery (a stream that
-   * carried an error or was cut off) only stamps the reach and the answer
+   * The recovery path: an answer that shows the peer is serving again, so the
+   * streak ends and any cooldown is released. An answer that shows reach but
+   * not recovery (a 5xx, a 408, or a stream that carried an error or was cut
+   * off) only stamps reach (`_rememberReachedPeer`) and the answer
    * (`markPeerAnswered`), in `_recordPeerResponseHealth`.
    */
   private _rememberSuccessfulPeer(peerId: string): void {
@@ -3309,7 +3303,7 @@ export class BuyerProxy {
    * wallet are working, which is what lets other peers' failures be attributed
    * to them rather than to us.
    *
-   * The caller writes the peer's health entry once, then schedules the state write.
+   * The caller owns the peer-health update and schedules the state write.
    */
   private _rememberReachedPeer(peerId: string, now: number): void {
     this._attribution.recordSuccess(peerId, now)
