@@ -6019,6 +6019,12 @@ export class BuyerProxy {
       sellerStartedAt = at
       startAttemptTimer()
     }
+    // While the buyer negotiates a 402 (signs, reserves, waits for the lock) no attempt is out:
+    // the seller's deadline stops, and starts again with the retry.
+    const onPaymentWait = (): void => {
+      if (attemptTimer) clearTimeout(attemptTimer)
+      attemptTimer = null
+    }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
     try {
@@ -6085,6 +6091,7 @@ export class BuyerProxy {
           signal: attemptSignal,
           pinned,
           onSellerStart,
+          onPaymentWait,
           captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
           ...(buyerIdentity ? { buyerIdentity } : {}),
           ...(teeBinding ? { channelBinding: teeBinding } : {}),
@@ -6218,6 +6225,7 @@ export class BuyerProxy {
           signal: attemptSignal,
           pinned,
           onSellerStart,
+          onPaymentWait,
           captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
           ...(buyerIdentity ? { buyerIdentity } : {}),
           ...(maxVideoCostUsdc !== null ? { maxVideoCostUsdc } : {}),

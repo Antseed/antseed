@@ -101,6 +101,12 @@ export interface RequestExecutionOptions {
    * timed. The last call is for the answer returned.
    */
   onSellerStart?: (startedAt: number | null) => void;
+  /**
+   * Called when the seller's answer was a 402 the buyer is about to negotiate (sign, reserve and
+   * wait for it), before the retry and its onSellerStart. A callback that aborts the request or
+   * throws stops it before anything is negotiated.
+   */
+  onPaymentWait?: () => void;
 }
 
 export interface BuyerRequestHandlerConfig {
@@ -601,6 +607,11 @@ export class BuyerRequestHandler {
       let paymentResponse = response;
       let retriedResponse: SerializedHttpResponse;
       for (let retry = 1; ; retry++) {
+        if (options?.onPaymentWait) {
+          // A throw rejects the request here, before anything is signed or reserved.
+          options.onPaymentWait();
+          if (options.signal?.aborted) throw new Error(`Request ${req.requestId} aborted`);
+        }
         const result = await negotiator.handle402(paymentResponse, peer, conn, req, mux.activeRequestCount() + 1);
         if (result.action === 'return') {
           return adaptPeerResponse(result.response);

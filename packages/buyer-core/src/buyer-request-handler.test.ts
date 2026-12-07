@@ -615,6 +615,41 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(starts).toEqual([12_000]);
   });
 
+  it('tells the caller when it starts negotiating a 402, before the retry, and not for a plain answer', async () => {
+    const answers = [after(50, sellerWantsPayment), after(1_000, ok)];
+    const { handler, handle402 } = makeHandler([], undefined, null, { answer: (n, onResponse) => answers[n]!(n, onResponse) });
+    handle402.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve({ action: 'retry' }), 6_000)));
+    const events: string[] = [];
+    const sent = handler.sendRequest(chatPeer(), chatRequest(), undefined, {
+      onSellerStart: (at) => events.push(`send ${at}`),
+      onPaymentWait: () => events.push(`payment ${Date.now()}`),
+    });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect((await sent).statusCode).toBe(200);
+    expect(events).toEqual(['send 10000', 'payment 10050', 'send 16050']);
+
+    const plain = makeHandler([], undefined, null, { answer: after(1_000, ok) });
+    const onPaymentWait = vi.fn();
+    const answered = plain.handler.sendRequest(chatPeer(), chatRequest('plain'), undefined, { onPaymentWait });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect((await answered).statusCode).toBe(200);
+    expect(onPaymentWait).not.toHaveBeenCalled();
+  });
+
+  it('negotiates nothing when the payment-wait callback aborts the request', async () => {
+    const { handler, handle402, sendProxyRequest } = makeHandler([], undefined, null, { answer: after(50, sellerWantsPayment) });
+    const controller = new AbortController();
+    const failed = handler.sendRequest(chatPeer(), chatRequest(), undefined, {
+      signal: controller.signal,
+      onPaymentWait: () => controller.abort(),
+    }).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(String(await failed)).toMatch(/aborted/);
+    expect(handle402).not.toHaveBeenCalled();
+    expect(sendProxyRequest).toHaveBeenCalledOnce();
+  });
+
   it('sends nothing when the timing callback aborts the request', async () => {
     const { handler, sendProxyRequest, connection } = makeHandler([], undefined, null, { answer: after(1_000, ok) });
     const controller = new AbortController();
