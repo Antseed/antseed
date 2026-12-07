@@ -6895,6 +6895,19 @@ test('a seller that rejects a request another seller serves loses its place to a
   assert.match(entry?.lastFailureReason ?? '', /HTTP 422/)
 })
 
+test('peer health lists the speed a seller proved beside the one measured on its streams', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  // 60 tokens in 600 ms without a stream: at least 100 tokens a second, and no speed measured on a stream.
+  ;(proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 600, outputTokens: 60, streamed: false })
+
+  const health = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/peer-health' }))
+  const entry = JSON.parse(health.body).sellerHealth.find((row: { peerId: string }) => row.peerId === cheap.peerId)
+  assert.equal(entry?.provenTokensPerSecond, 100)
+  assert.equal(entry?.tokensPerSecond, null)
+})
+
 test('a stream that breaks after its headers does not prove an earlier rejection, and counts against the broken seller', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()

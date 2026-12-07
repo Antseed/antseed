@@ -56,10 +56,15 @@ const DEFAULT_FIRST_TOKEN_MS = 4_000
 const DEFAULT_TOKENS_PER_SECOND = 50
 /**
  * Of a non-streamed answer's time, the least counted as waiting for its start, so a generation time estimated
- * at a speed slower than the seller's (the default guess can be) never makes the start 0 ms. Small, so the
- * expected time routing builds on it rises by at most this share of the answer's time.
+ * at a speed no higher than the answer itself proves (it then fills the whole answer, or more) never makes the
+ * start 0 ms. Small, so the expected time routing builds on it rises by at most this share of the answer's time.
  */
 const NON_STREAMED_MIN_START_SHARE = 0.1
+/**
+ * One answer proves at most this many times the speed already counted for the seller, so a single answer that
+ * came back in no time (a cached or canned one) cannot make the seller look many times faster.
+ */
+const MAX_PROVEN_SPEED_STEP = 2
 const LATENCY_EMA_ALPHA = 0.3
 const MIN_THROUGHPUT_TOKENS = 20
 const MAX_ENTRIES = 2_048
@@ -77,6 +82,12 @@ export type SellerHealthStats = {
   firstTokenMs: number | null
   /** Typical output speed once the answer streams. */
   tokensPerSecond: number | null
+  /**
+   * Typical output tokens per second over an answer's whole time, streamed or not. That time includes the wait
+   * for the start, so the seller generates at least this fast: it can raise the speed counted for the seller
+   * and never lowers it. It is what a seller whose answers are not streamed shows of its speed.
+   */
+  provenTokensPerSecond: number | null
   lastSuccessAt: number
   lastFailureAt: number
   lastFailureReason: string | null
@@ -98,6 +109,7 @@ function emptyStats(now: number): SellerHealthStats {
     decayedAt: now,
     firstTokenMs: null,
     tokensPerSecond: null,
+    provenTokensPerSecond: null,
     lastSuccessAt: 0,
     lastFailureAt: 0,
     lastFailureReason: null,
@@ -145,6 +157,14 @@ export class SellerHealthBook {
       const next = { ...stats, successes: stats.successes + 1, lastSuccessAt: now }
       if (!timing || !finiteNonNegative(timing.firstTokenMs)) return next
       const outputTokens = timing.outputTokens ?? 0
+      // The answer's tokens over its whole time are a speed the seller at
+      // least reached, since part of that time was the wait for the start.
+      const streamMs = timing.streamed ? timing.streamMs : 0
+      const wholeMs = finiteNonNegative(streamMs) ? timing.firstTokenMs + streamMs : 0
+      if (outputTokens >= MIN_THROUGHPUT_TOKENS && wholeMs > 0) {
+        const most = MAX_PROVEN_SPEED_STEP * countedTokensPerSecond(stats, DEFAULT_TOKENS_PER_SECOND)
+        next.provenTokensPerSecond = ema(stats.provenTokensPerSecond, Math.min(outputTokens / (wholeMs / 1000), most))
+      }
       if (timing.streamed) {
         next.firstTokenMs = ema(stats.firstTokenMs, timing.firstTokenMs)
         if (outputTokens >= MIN_THROUGHPUT_TOKENS && finiteNonNegative(timing.streamMs) && timing.streamMs > 0) {
@@ -152,11 +172,12 @@ export class SellerHealthBook {
         }
       } else {
         // Only the whole duration is known: take out the generation time at
-        // the speed seen so far to estimate when the answer would have started.
-        // At least a share of the answer's time counts as its start, so a
-        // generation time that exceeds the whole answer never makes it 0 ms.
+        // the speed counted for the seller to estimate when the answer would
+        // have started. At least a share of the answer's time counts as its
+        // start, so a generation time that fills the whole answer never makes
+        // it 0 ms.
         const durationMs = timing.firstTokenMs
-        const generationMs = estimateGenerationMs(outputTokens, stats.tokensPerSecond)
+        const generationMs = estimateGenerationMs(outputTokens, countedTokensPerSecond(next, DEFAULT_TOKENS_PER_SECOND))
         next.firstTokenMs = ema(stats.firstTokenMs, Math.max(durationMs * NON_STREAMED_MIN_START_SHARE, durationMs - generationMs))
       }
       return next
@@ -254,6 +275,7 @@ export class SellerHealthBook {
         decayedAt,
         firstTokenMs: finiteNonNegative(value.firstTokenMs) ? value.firstTokenMs : null,
         tokensPerSecond: finiteNonNegative(value.tokensPerSecond) && value.tokensPerSecond > 0 ? value.tokensPerSecond : null,
+        provenTokensPerSecond: finiteNonNegative(value.provenTokensPerSecond) && value.provenTokensPerSecond > 0 ? value.provenTokensPerSecond : null,
         lastSuccessAt,
         lastFailureAt,
         lastFailureReason: typeof value.lastFailureReason === 'string' ? value.lastFailureReason.slice(0, 200) : null,
@@ -349,7 +371,7 @@ export function scoreAdaptiveRoute(
 ): AdaptiveRouteScore {
   const probability = successProbability(stats, reportedSuccessPrior(input.reported) ?? SELLER_SUCCESS_PRIOR)
   const firstTokenMs = stats?.firstTokenMs ?? input.reported?.firstTokenMsP50 ?? network.firstTokenMs
-  const tokensPerSecond = stats?.tokensPerSecond ?? input.reported?.tokensPerSecondP50 ?? network.tokensPerSecond
+  const tokensPerSecond = countedTokensPerSecond(stats, input.reported?.tokensPerSecondP50 ?? network.tokensPerSecond)
   const expectedSeconds = firstTokenMs / 1000 + shape.outputTokens / Math.max(1, tokensPerSecond)
     + (input.channelOpen === false ? NEW_RESERVE_SECONDS : 0)
   const expectedPriceUsd = finiteNonNegative(input.requestUsd)
@@ -520,11 +542,22 @@ function rendezvousPick<T>(pool: T[], weights: number[], peerId: (candidate: T) 
  */
 export function adaptiveFirstTokenTimeoutMs(stats: SellerHealthStats | null, expectedOutputTokens: number, streamed: boolean): number | null {
   if (!stats || stats.firstTokenMs === null || stats.successes < 2) return null
-  const generationMs = streamed ? 0 : estimateGenerationMs(expectedOutputTokens, stats.tokensPerSecond)
+  // A timeout that is too short fails an answer that would have come, and the
+  // expected tokens are a guess: count only a speed measured on streams, not
+  // the higher one the seller's answers may prove.
+  const generationMs = streamed ? 0 : estimateGenerationMs(expectedOutputTokens, stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND)
   return Math.round(Math.min(120_000, Math.max(30_000, 4 * (stats.firstTokenMs + generationMs))))
 }
 
-/** How long a seller takes to generate an answer's tokens, at its measured speed or the default one. */
-function estimateGenerationMs(outputTokens: number, tokensPerSecond: number | null): number {
-  return (outputTokens / (tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND)) * 1000
+/**
+ * The output speed counted for a seller: the one measured on its streams, or `fallback` while it has none, and
+ * never less than the speed its answers prove.
+ */
+function countedTokensPerSecond(stats: SellerHealthStats | null, fallback: number): number {
+  return Math.max(stats?.tokensPerSecond ?? fallback, stats?.provenTokensPerSecond ?? 0)
+}
+
+/** How long an answer's tokens take to generate at a speed. */
+function estimateGenerationMs(outputTokens: number, tokensPerSecond: number): number {
+  return (outputTokens / tokensPerSecond) * 1000
 }

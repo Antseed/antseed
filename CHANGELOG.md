@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- CLI, Node: routing no longer underrates a fast seller whose answers are not streamed. Such an answer only tells the buyer its whole time, so the buyer splits it into a start and a generation time at the seller's speed. That speed was only measured on streamed answers, so a seller that answers 60 tokens in 0.6 s without a stream stayed at the default 50 tokens a second, and its start read as 0 ms. An answer's tokens over its whole time are a speed the seller at least reaches. The buyer now keeps the typical value, and routing's expected time counts the seller at it whenever it is higher than the speed routing would otherwise use; it never lowers that speed, and one answer raises it to at most twice the speed counted before. At least a tenth of a non-streamed answer's time also counts as its start, so the first token in the seller's routing explanation no longer drops to 0. The first-token timeout does not use the new speed: for such a seller it can be longer than before, never shorter. `GET /_antseed/peer-health` lists the speed as `provenTokensPerSecond`.
+
 ## 2026-12-07 — Desktop 0.2.107
 
 ### Desktop
@@ -23,8 +27,6 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - Desktop: on macOS the Dock icon no longer grows when the app starts. Packaged builds used to replace the app's own icon, which macOS draws at the size of other apps, with a larger bitmap at launch (`app.dock.setIcon`); they now keep it, and only development runs still set one. The macOS icon is also redrawn as an `824x824` shape on a `1024x1024` canvas, the size Apple's macOS app icon template uses, instead of `928x928`, so it is the right size where macOS shows it as is. Windows and Linux icons are unchanged.
-
-- Node: a fast seller's answers that are not streamed no longer read as starting in 0 ms. The buyer estimated their start by taking out the generation time at the seller's measured speed, or a default one, which can be longer than the whole answer. At least a tenth of the answer's time now counts as its start. The first token shown in the seller's routing explanation, and the start that routing's expected time counts for it, no longer drop to 0. The first-token timeout built on this estimate can be longer than before for such a seller, never shorter.
 
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
 
