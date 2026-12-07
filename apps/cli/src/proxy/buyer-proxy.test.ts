@@ -7562,8 +7562,31 @@ test('a stream that ends without its end signal counts against its seller, not a
   assert.equal(served[0]! + served[1]!, 1)
 })
 
-const pinnedStreamCases: Array<{ name: string; frames: string[]; headers?: Record<string, string>; failures: number; successes: number }> = [
-  { name: 'a pinned seller whose stream ends unfinished has it counted against it', frames: [ROLE_FRAME, TEXT_FRAME], failures: 1, successes: 0 },
+const choiceFrame = (index: number, delta: object, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index, delta, finish_reason: finish }] })}\n\n`
+
+/** `routerSuccess`: what the router plugin is told, where the case checks it. */
+const pinnedStreamCases: Array<{ name: string; frames: string[]; headers?: Record<string, string>; failures: number; successes: number; routerSuccess?: boolean }> = [
+  {
+    name: 'a pinned seller whose stream ends unfinished has it counted against it, and the router is told it failed',
+    frames: [ROLE_FRAME, TEXT_FRAME],
+    failures: 1,
+    successes: 0,
+    routerSuccess: false,
+  },
+  {
+    name: 'a stream with its finish reason and [DONE] is an answer, and the router is told so',
+    frames: [ROLE_FRAME, TEXT_FRAME, FINISH_FRAME, 'data: [DONE]\n\n'],
+    failures: 0,
+    successes: 1,
+    routerSuccess: true,
+  },
+  {
+    name: 'a stream with two choices, one of them cut off, counts against its seller',
+    frames: [choiceFrame(0, { content: 'one' }), choiceFrame(1, { content: 'two' }), choiceFrame(0, {}, 'stop')],
+    failures: 1,
+    successes: 0,
+    routerSuccess: false,
+  },
   { name: 'a stream sent without a content type and cut off also counts against its seller', frames: [ROLE_FRAME, TEXT_FRAME], headers: {}, failures: 1, successes: 0 },
   {
     name: 'a stream that stops at the output cap, with its finish reason, is an answer',
@@ -7585,18 +7608,14 @@ async function pinnedStream(frames: string[], headers?: Record<string, string>) 
   return { health: sellerHealthOf(proxy, cheap, clock.now()), routerResults }
 }
 
-for (const { name, frames, headers, failures, successes } of pinnedStreamCases) {
+for (const { name, frames, headers, failures, successes, routerSuccess } of pinnedStreamCases) {
   test(name, async () => {
-    const { health } = await pinnedStream(frames, headers)
+    const { health, routerResults } = await pinnedStream(frames, headers)
     assert.equal(health.failures, failures)
     assert.equal(health.successes, successes)
+    if (routerSuccess !== undefined) assert.deepEqual(routerResults, [routerSuccess])
   })
 }
-
-test('the router is told a stream that ends without its end signal failed', async () => {
-  assert.deepEqual((await pinnedStream([ROLE_FRAME, TEXT_FRAME])).routerResults, [false])
-  assert.deepEqual((await pinnedStream([ROLE_FRAME, TEXT_FRAME, FINISH_FRAME, 'data: [DONE]\n\n'])).routerResults, [true])
-})
 
 test('a seller a routing service named, whose stream ends unfinished, does not become the chat\'s route', async () => {
   const { proxy, peers, store } = makeConversationRoutingFixture()

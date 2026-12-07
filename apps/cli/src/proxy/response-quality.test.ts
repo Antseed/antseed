@@ -112,3 +112,11 @@ test('what a client got from a stream: a whole answer, an empty one, no events, 
   assert.equal(streamAnswerState(SSE_TYPE, Buffer.alloc(4 * 1024 * 1024 + 1, 0x20)), 'answered')
   assert.equal(streamAnswerState(SSE_TYPE, sse(chat({ content: '' }, 'length'))), 'answered')
 })
+
+test('a chat stream with several choices ends only when each of them has its finish reason', () => {
+  const choice = (index: number, delta: object, finish: string | null = null) => ({ choices: [{ index, delta, finish_reason: finish }] })
+  const bothWrote = [choice(0, { content: 'one' }), choice(1, { content: 'two' })]
+  assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(0, {}, 'stop'))), 'unfinished', 'the second choice was cut off')
+  assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(0, {}, 'stop'), choice(1, {}, 'length'))), 'answered')
+  assert.equal(streamAnswerState(SSE_TYPE, sse(...bothWrote, choice(0, {}, 'stop'), '[DONE]')), 'answered', '[DONE] ends every choice')
+})

@@ -4758,7 +4758,7 @@ export class BuyerProxy {
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, request.requestId)
-      const result = await this._dispatchInference(res, context, attempt, conversationId, true)
+      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
       if (result.done) return
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
@@ -4946,17 +4946,14 @@ export class BuyerProxy {
   /**
    * How a streamed completion the client got fell short of a whole answer:
    * nothing in it, or no end signal. `client` is the state of what the client
-   * got (null when it was too long to read). `upstream` is the state of the
-   * seller's own stream when an adapter rewrote it: the adapter ends a stream
-   * the seller left unfinished, so the seller's own end signal is required too.
+   * got. `upstream` is the state of the seller's own stream when an adapter
+   * rewrote it: the adapter ends a stream the seller left unfinished, so the
+   * seller's own end signal is required too.
    */
   private _clientStreamAnswer(
-    statusCode: number,
-    path: string,
-    client: StreamAnswerState | null,
+    client: StreamAnswerState,
     upstream: StreamAnswerState | null,
   ): { clientAnswer?: 'empty' | 'unfinished' } {
-    if (statusCode >= 300 || client === null || !isCompletionRequestPath(path)) return {}
     if (client === 'empty' || client === 'no_events') return { clientAnswer: 'empty' }
     if (client === 'unfinished' || upstream === 'unfinished') return { clientAnswer: 'unfinished' }
     return {}
@@ -4986,7 +4983,7 @@ export class BuyerProxy {
     if (!prepared) return
     // No router chose this turn's model.
     if (prepared.conversationId) this._conversations.setLastRouter(prepared.conversationId, null)
-    const result = await this._dispatchInference(res, context, prepared.request, prepared.conversationId)
+    const result = await this._dispatchInference(res, context, prepared.request, prepared.conversationId, 'direct')
     if (!result.done) writeDispatchFailure(res, result)
   }
 
@@ -4999,8 +4996,8 @@ export class BuyerProxy {
     context: BuyerDispatchContext,
     request: SerializedHttpRequest,
     trackedConversationId: string | null,
-    /** A routing service's recommendation: a seller it names is pinned, but not by the user. */
-    recommended = false,
+    /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
+    source: 'direct' | 'recommendation',
   ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
@@ -5636,7 +5633,7 @@ export class BuyerProxy {
     // pinned seller, but only a whole answer makes it the one that answered last.
     // A seller a routing service named is no pin of the user's: as for an
     // automatic pick, only a seller that answered becomes the chat's route.
-    if (result.done && trackedConversationId && pinnedServiceId && (!recommended || isDispatchAnswer(result, res.statusCode))) {
+    if (result.done && trackedConversationId && pinnedServiceId && (source === 'direct' || isDispatchAnswer(result, res.statusCode))) {
       this._recordConversationRoute(res, trackedConversationId, `${selectedPeer.peerId}@${pinnedServiceId}`, conversationPinAtRouting, result)
     }
     // A pinned peer is never retried against another peer; the caller reports
@@ -6202,23 +6199,19 @@ export class BuyerProxy {
             if (pinned) log(`Peer ${selectedPeer.peerId.slice(0, 12)}... ended its stream without finishing the answer; counted as a failed answer.`)
             return { done: true, interrupted: 'seller', clientAnswer: 'unfinished' }
           }
+          const streamResult = { done: true as const, emptyAnswer: streamedEmpty }
+          // Only a completion streamed with a success status is checked further.
+          if (!streamedOk || !isCompletionRequestPath(requestForPeer.path)) return streamResult
           // What the client got: the seller's own stream, unless an adapter rewrote it.
-          // Too long to read (null): an answer, as the check counts any stream it does not read.
-          // Not read at all when the status or the path already rules the check out.
-          const clientBody = !streamedOk || !isCompletionRequestPath(requestForPeer.path) ? null
-            : !streamResponseAdapter ? fullBody : clientStream && Buffer.concat(clientStream, clientStreamBytes)
-          const clientState = clientBody === null ? null
-            : clientBody === fullBody && clientContentType === inspectionContentType ? readSellerStreamState()
-              : streamAnswerState(clientContentType, clientBody)
+          const clientBody = streamResponseAdapter ? clientStream && Buffer.concat(clientStream, clientStreamBytes) : fullBody
+          // Too long to read: an answer, as the check counts any stream it does not read.
+          if (clientBody === null) return streamResult
+          const clientState = clientBody === fullBody && clientContentType === inspectionContentType
+            ? readSellerStreamState()
+            : streamAnswerState(clientContentType, clientBody)
           return {
-            done: true,
-            emptyAnswer: streamedEmpty,
-            ...this._clientStreamAnswer(
-              responseForClient.statusCode,
-              requestForPeer.path,
-              clientState,
-              streamedOk && streamResponseAdapter ? readSellerStreamState() : null,
-            ),
+            ...streamResult,
+            ...this._clientStreamAnswer(clientState, streamResponseAdapter ? readSellerStreamState() : null),
           }
         }
 

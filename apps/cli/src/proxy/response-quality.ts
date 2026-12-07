@@ -114,15 +114,37 @@ class AnswerContent {
   }
 }
 
-/** True for an event that ends its protocol's stream: a finish or stop reason, Anthropic's `message_stop`, or the Responses API's last event. */
+/**
+ * True for an event that ends its protocol's stream: Anthropic's `message_stop` or stop reason, or the
+ * Responses API's last event. A chat stream ends choice by choice (`ChatChoices`).
+ */
 function endsStream(event: Json): boolean {
-  if (Array.isArray(event['choices'])) {
-    return event['choices'].some((choice) => typeof asObject(choice)?.['finish_reason'] === 'string')
-  }
+  if (Array.isArray(event['choices'])) return false
   const type = event['type']
   if (type === 'message_stop') return true
   if (type === 'message_delta') return typeof asObject(event['delta'])?.['stop_reason'] === 'string'
   return type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed'
+}
+
+/** The choices of a chat stream: it has ended when each choice in it has its finish reason (`length` included). */
+class ChatChoices {
+  private readonly seen = new Set<number>()
+  private readonly finished = new Set<number>()
+
+  feed(event: Json): void {
+    if (!Array.isArray(event['choices'])) return
+    for (const choice of event['choices']) {
+      const parsed = asObject(choice)
+      if (!parsed) continue
+      const index = typeof parsed['index'] === 'number' ? parsed['index'] : 0
+      this.seen.add(index)
+      if (typeof parsed['finish_reason'] === 'string') this.finished.add(index)
+    }
+  }
+
+  get ended(): boolean {
+    return this.finished.size > 0 && [...this.seen].every((index) => this.finished.has(index))
+  }
 }
 
 /** Event types of an Anthropic message stream: one of them makes the stream recognised, even with no content block in it. */
@@ -150,14 +172,16 @@ function completeSseEventData(text: string): string[] {
  * stream, also counts against the seller (the buyer proxy's streamed branch):
  * `empty` (recognised, with no text, refusal or tool call), `no_events` (no
  * complete event with a JSON payload at all), `unfinished` (content, but no
- * complete end event: a finish or stop reason, `[DONE]`, Anthropic's
- * `message_stop` or the Responses API's last event) or `answered`. A stream
+ * complete end event: a finish reason on each of a chat stream's choices,
+ * `[DONE]`, Anthropic's stop reason or `message_stop`, or the Responses
+ * API's last event) or `answered`. A stream
  * too long to read, or in a format this does not recognise, counts as
  * `answered`.
  */
 export function streamAnswerState(contentType: string | undefined, body: Uint8Array): 'answered' | 'empty' | 'no_events' | 'unfinished' {
   if (body.length > MAX_INSPECTED_ANSWER_BYTES || !(contentType ?? '').toLowerCase().includes('text/event-stream')) return 'answered'
   const content = new AnswerContent()
+  const choices = new ChatChoices()
   let events = 0
   let anthropicStream = false
   let ended = false
@@ -173,6 +197,7 @@ export function streamAnswerState(contentType: string | undefined, body: Uint8Ar
       events += 1
       if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) anthropicStream = true
       content.feed(event)
+      choices.feed(event)
       if (endsStream(event)) ended = true
     } catch {
       // Not JSON: judge on the rest.
@@ -181,7 +206,7 @@ export function streamAnswerState(contentType: string | undefined, body: Uint8Ar
   if (events === 0) return 'no_events'
   if (!(content.recognised || anthropicStream) || content.truncated) return 'answered'
   if (!content.answered) return 'empty'
-  return ended ? 'answered' : 'unfinished'
+  return ended || choices.ended ? 'answered' : 'unfinished'
 }
 
 /**
