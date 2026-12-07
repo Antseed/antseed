@@ -6003,9 +6003,12 @@ export class BuyerProxy {
     // The seller's own deadline, from its usual time: it runs from when the attempt the seller
     // answers went out, since that time leaves out payment waits too.
     let attemptTimer: ReturnType<typeof setTimeout> | null = null
-    const startAttemptTimer = (): void => {
+    const stopAttemptTimer = (): void => {
       if (attemptTimer) clearTimeout(attemptTimer)
       attemptTimer = null
+    }
+    const startAttemptTimer = (): void => {
+      stopAttemptTimer()
       if (!attemptTimeoutMs) return
       attemptTimer = setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s, about 4x this seller's usual time`)), attemptTimeoutMs)
       attemptTimer.unref?.()
@@ -6021,9 +6024,15 @@ export class BuyerProxy {
     }
     // While the buyer negotiates a 402 (signs, reserves, waits for the lock) no attempt is out:
     // the seller's deadline stops, and starts again with the retry.
-    const onPaymentWait = (): void => {
-      if (attemptTimer) clearTimeout(attemptTimer)
-      attemptTimer = null
+    const onPaymentWait = stopAttemptTimer
+    const nodeRequestOptions = {
+      signal: attemptSignal,
+      pinned,
+      onSellerStart,
+      onPaymentWait,
+      captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
+      ...(buyerIdentity ? { buyerIdentity } : {}),
+      ...(teeBinding ? { channelBinding: teeBinding } : {}),
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
@@ -6051,7 +6060,7 @@ export class BuyerProxy {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
             // The seller is answering: from here a slow answer is still an answer.
-            if (attemptTimer) clearTimeout(attemptTimer)
+            stopAttemptTimer()
             streamed = true
             firstFrameAt = Date.now()
             traceFor(res)?.noteFirstByte(firstFrameAt)
@@ -6087,15 +6096,7 @@ export class BuyerProxy {
               }
             }
           },
-        }, {
-          signal: attemptSignal,
-          pinned,
-          onSellerStart,
-          onPaymentWait,
-          captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
-          ...(buyerIdentity ? { buyerIdentity } : {}),
-          ...(teeBinding ? { channelBinding: teeBinding } : {}),
-        })
+        }, nodeRequestOptions)
 
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
@@ -6151,11 +6152,6 @@ export class BuyerProxy {
             estimatedCostUsd: fullTelemetry.estimatedCostUsd,
           })
         }
-        const streamAnswered = streamed && responseForClient.statusCode < 400
-        // An answer that could not be timed still gives its speed, from the first frame to the end.
-        const streamTiming = streamAnswered
-          ? { firstTokenMs: sellerElapsedMs(firstFrameAt), streamMs: finishedAt - firstFrameAt, outputTokens: telemetry.usage.outputTokens, streamed: true }
-          : undefined
         const responseFault = responseFaultAttribution(responseForClient)
         const modelNotFound = !streamed
           && !isControlPlaneServicesPath(requestForPeer.path)
@@ -6196,7 +6192,15 @@ export class BuyerProxy {
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
               this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'stream interrupted')
             }
-          } else if (streamAnswered) this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, streamTiming)
+          } else if (responseForClient.statusCode < 400) {
+            // An answer that could not be timed still gives its speed, from the first frame to the end.
+            this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, {
+              firstTokenMs: sellerElapsedMs(firstFrameAt),
+              streamMs: finishedAt - firstFrameAt,
+              outputTokens: telemetry.usage.outputTokens,
+              streamed: true,
+            })
+          }
           // Headers already sent to client, can't retry
           if (!res.writableEnded) {
             res.end()
@@ -6222,14 +6226,8 @@ export class BuyerProxy {
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
         const upstreamResponse = await this._node.sendRequest(selectedPeer, requestForPeer, {
-          signal: attemptSignal,
-          pinned,
-          onSellerStart,
-          onPaymentWait,
-          captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
-          ...(buyerIdentity ? { buyerIdentity } : {}),
+          ...nodeRequestOptions,
           ...(maxVideoCostUsdc !== null ? { maxVideoCostUsdc } : {}),
-          ...(teeBinding ? { channelBinding: teeBinding } : {}),
         })
         if (upstreamResponse.statusCode >= 400 && !adaptResponse) {
           log(`Upstream raw error detail: ${summarizeErrorResponse(upstreamResponse)}`)
@@ -6412,7 +6410,7 @@ export class BuyerProxy {
         timedOut,
       }
     } finally {
-      if (attemptTimer) clearTimeout(attemptTimer)
+      stopAttemptTimer()
       const remaining = (this._inFlightBySeller.get(sellerKey) ?? 1) - 1
       if (remaining > 0) this._inFlightBySeller.set(sellerKey, remaining)
       else this._inFlightBySeller.delete(sellerKey)
