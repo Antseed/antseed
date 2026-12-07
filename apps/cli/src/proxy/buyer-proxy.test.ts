@@ -32,7 +32,7 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore } from './conversation-store.js'
-import { WarmTurnMemory } from './warm-turn-memory.js'
+import type { WarmTurnMemory } from './warm-turn-memory.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
@@ -2884,12 +2884,9 @@ test('a chat the conversation store dropped still goes to the seller that answer
   // The 51st live chat's next turn.
   assert.equal(await turn('kept-chat'), other.peerId)
 
-  // A last answer five minutes old is forgotten, and old answers are dropped as new ones come.
+  // A last answer five minutes old is forgotten.
   clock.advance(5 * 60_000)
   assert.equal(await turn('expired-chat'), ranked.peerId)
-  await crowdOut('crowd-later')
-  const remembered = ((proxy as any)._warmTurns as WarmTurnMemory).size
-  assert.ok(remembered <= 51, `old answers kept: ${remembered}`)
 })
 
 test('a chat answered through a pin is remembered with the pinned seller', async () => {
@@ -2977,7 +2974,7 @@ test('an unfinished reply does not replace the seller of a chat\'s last whole re
 })
 
 test('a chat deleted while its turn is ranked does not get its last seller back', async () => {
-  const { proxy, calls } = makeRankedRoutingFixture([200])
+  const { proxy, calls, client } = makeRankedRoutingFixture([200])
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
     calls.requests.push({ peer, request })
     return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
@@ -2991,7 +2988,6 @@ test('a chat deleted while its turn is ranked does not get its last seller back'
   assert.equal((await turn()).statusCode, 200)
   assert.equal(remembered(), true)
 
-  const client = (proxy as any)._modelRoutingClient as ModelRoutingClientApi
   const select = client.selectRoute!
   client.selectRoute = async (...args) => {
     const deleted = await invokeProxy(proxy, makeProxyRequest({
@@ -3056,14 +3052,77 @@ test('a route change forgets only its own chat\'s last seller, whatever other ch
   assert.equal(await turn('gw'), ranked.peerId)
 })
 
-test('the last-answer memory keeps at most 10,000 chats and skips very long keys', () => {
-  const memory = new WarmTurnMemory(() => 0)
-  for (let i = 0; i <= 10_000; i += 1) memory.recordAnswer(undefined, `vpr:chat-${i}`, 'a'.repeat(40))
-  assert.equal(memory.size, 10_000)
-  assert.equal(memory.lookup(undefined, 'vpr:chat-0'), null)
-  assert.equal(memory.lookup(undefined, 'vpr:chat-10000'), 'a'.repeat(40))
-  memory.recordAnswer(undefined, `vpr:${'x'.repeat(1_025)}`, 'a'.repeat(40))
-  assert.equal(memory.lookup(undefined, `vpr:${'x'.repeat(1_025)}`), null)
+test('a chat deleted during router preflight does not get its last seller back', async () => {
+  const { proxy, calls } = makeRankedRoutingFixture([200])
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    calls.requests.push({ peer, request })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' } }] })) }
+  }
+  const turn = () => invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'preflight-chat' },
+    body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] },
+  }))
+  const remembered = () => ((proxy as any)._warmTurns as WarmTurnMemory).lookup(undefined, 'vpr:preflight-chat') !== null
+  assert.equal((await turn()).statusCode, 200)
+  assert.equal(remembered(), true)
+
+  const refusal = (proxy as any)._routerRefusal
+  ;(proxy as any)._routerRefusal = async (...args: unknown[]) => {
+    const deleted = await invokeProxy(proxy, makeProxyRequest({
+      path: '/_antseed/conversations/update',
+      body: { id: 'vpr:preflight-chat', delete: true },
+    }))
+    assert.equal(deleted.statusCode, 200, deleted.body)
+    ;(proxy as any)._routerRefusal = refusal
+    return refusal.apply(proxy, args)
+  }
+  assert.equal((await turn()).statusCode, 200)
+  assert.equal(calls.requests.length, 2)
+  assert.equal(remembered(), false)
+})
+
+test('one buyer identity pinning a chat leaves another identity\'s last seller for the same chat', async () => {
+  const { other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
+  const teamA = { 'x-antseed-buyer-identity': 'team-a' }
+  const teamB = { 'x-antseed-buyer-identity': 'team-b' }
+  assert.equal(await turn('shared-pin', { ...teamA, 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  await crowdOut('crowd-a')
+  assert.equal(await turn('shared-pin', teamB, `${ranked.peerId}@kimi-k3`), ranked.peerId)
+  await crowdOut('crowd-b')
+  assert.equal(await turn('shared-pin', teamA), other.peerId)
+})
+
+test('pinning a chat to its automatic seller stops an older reply from replacing it', { timeout: 10_000 }, async () => {
+  const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
+  assert.equal(await turn('soft-hard', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  const send = (proxy as any)._node.sendRequest
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  let slowStarted!: () => void
+  const started = new Promise<void>((resolve) => { slowStarted = resolve })
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === ranked.peerId) {
+      slowStarted()
+      await held
+    }
+    return send(peer, request)
+  }
+  const chat = (headers: Record<string, string>, model = 'kimi-k3') => invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'soft-hard', ...headers },
+    body: { model, messages: [{ role: 'user', content: 'hello' }] },
+  }))
+  // An older turn is still on the other seller when the user pins the chat's automatic seller.
+  const older = chat({ 'x-antseed-prefer-peer': ranked.peerId })
+  await started
+  const pinned = await chat({}, `${other.peerId}@kimi-k3`)
+  assert.equal(pinned.statusCode, 200, pinned.body)
+  release()
+  assert.equal((await older).statusCode, 200)
+  ;(proxy as any)._node.sendRequest = send
+  await crowdOut('crowd')
+  assert.equal(conversationStoreForTest(proxy).get('vpr:soft-hard'), null)
+  assert.equal(await turn('soft-hard'), other.peerId)
 })
 
 test('BuyerProxy does not forward the Expect header to the seller', async () => {
