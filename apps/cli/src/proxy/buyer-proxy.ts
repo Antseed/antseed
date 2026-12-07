@@ -52,6 +52,7 @@ import {
   type ServiceHealth,
   type ResponseAuthEvent,
   type AdaptiveRouteScore,
+  type SellerSuccessSample,
   type RouteRequestShape,
   type PeerInfo,
   buildNetworkServiceOffers,
@@ -168,7 +169,8 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { hasStreamError, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
+import type { CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
 import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
@@ -553,6 +555,52 @@ function requestShape(request: SerializedHttpRequest): RouteRequestShape {
     outputTokens: Math.min(cap ?? 400, 2_000),
   }
 }
+/**
+ * One dispatch's clock for the seller: when the attempt the seller answers went out, and the
+ * seller's own deadline from its usual time (`attemptTimeoutMs`; none without it).
+ */
+function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal, attemptTimeoutMs: number | null) {
+  // When the attempt the seller answered went out, as the node reports it: the 402 and the
+  // channel it opened are not the seller's time. Null: the seller may have held it for an opening
+  // reserve, so the answer is not timed (timing attribution only — the deadline still runs).
+  let sellerStartedAt: number | null = startTime
+  const attemptAbort = new AbortController()
+  // The seller's own deadline, from its usual time: it runs from when the attempt the seller
+  // answers went out, pausing only while the buyer negotiates a 402.
+  let attemptTimer: ReturnType<typeof setTimeout> | null = null
+  const stopDeadline = (): void => {
+    if (attemptTimer) clearTimeout(attemptTimer)
+    attemptTimer = null
+  }
+  const startAttempt = (at: number | null): void => {
+    sellerStartedAt = at
+    stopDeadline()
+    if (!attemptTimeoutMs) return
+    attemptTimer = setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s, about 4x this seller's usual time`)), attemptTimeoutMs)
+    attemptTimer.unref?.()
+  }
+  startAttempt(startTime)
+  return {
+    /** The request's signal, ended also when the seller misses its deadline. */
+    signal: attemptTimeoutMs ? AbortSignal.any([requestSignal, attemptAbort.signal]) : requestSignal,
+    /** Aborted, with the reason, when the seller missed its deadline. */
+    deadlineSignal: attemptAbort.signal,
+    /**
+     * An attempt went out. Restarts the deadline, so payment waits before it don't count. A null
+     * start skips first-token timing only; the seller's deadline still runs.
+     */
+    startAttempt,
+    /**
+     * Stops the deadline: when the seller starts answering, at the end, and while the buyer
+     * negotiates a 402 (signs, reserves, waits for the lock), when no attempt is out; the retry
+     * starts it again.
+     */
+    stopDeadline,
+    /** The seller's own time up to `at`; null when the answer cannot be timed. */
+    elapsedAt: (at: number): number | null => sellerStartedAt === null ? null : at - sellerStartedAt,
+  }
+}
+
 const MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER = 3
 const MODEL_RATE_LIMIT_RETRY_DELAYS_MS = [250, 750] as const
 const MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS = 2_000
@@ -807,17 +855,7 @@ type BuyerDispatchContext = {
 }
 
 type PeerDispatchResult =
-  /**
-   * `emptyAnswer`: the answer sent to the client had no text and no tool call.
-   * `interrupted`: the answer never completed (a stream broke after its headers,
-   * or the client went away), so it is no proof the seller served the request;
-   * the value says whose side the break was on.
-   * `clientAnswer`: how the answer the client got fell short where the checks
-   * above do not say so, for answer attribution only (never retries or seller
-   * health): `empty` (no body, no events, or emptied by the protocol adapter)
-   * or `unfinished` (a stream that ended without its protocol's end signal).
-   */
-  | { done: true; emptyAnswer?: boolean; interrupted?: 'seller' | 'buyer' | 'cancelled'; clientAnswer?: 'empty' | 'unfinished' }
+  | CompletedPeerDispatch
   | {
     done: false; statusCode: number; responseBody: Buffer; responseHeaders: Record<string, string>; errorMessage: string | null
     /** The seller no longer serves the model: a stale catalog entry, not a rejected request. */
@@ -864,6 +902,13 @@ function isBodilessCompletion(statusCode: number, body: Uint8Array, path: string
 /** A stream the upstream sent without a content type is served, and read, as SSE. */
 function streamContentType(value: string | undefined): string {
   return value || 'text/event-stream'
+}
+
+type StreamAnswerState = ReturnType<typeof streamAnswerState>
+
+/** How a seller failure reads when its stream broke, or ended without its end signal. */
+function streamFailureDescription(unfinished: boolean): string {
+  return unfinished ? 'stream ended unfinished' : 'stream interrupted'
 }
 
 function isBuyerFault(result: DispatchFailure): boolean {
@@ -1966,7 +2011,7 @@ export class BuyerProxy {
   }
 
   /** A seller answered: count the success and how fast the answer came. */
-  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: { firstTokenMs: number; streamMs?: number; outputTokens: number; streamed: boolean }): void {
+  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessSample): void {
     this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), this._now(), timing)
     this._schedulePeerStatePersist()
   }
@@ -4800,7 +4845,7 @@ export class BuyerProxy {
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, request.requestId, undefined, buyerIdentity)
-      const result = await this._dispatchInference(res, context, attempt, chat)
+      const result = await this._dispatchInference(res, context, attempt, chat, 'recommendation')
       if (result.done) return
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
@@ -5012,28 +5057,6 @@ export class BuyerProxy {
   }
 
   /**
-   * How a streamed completion the client got fell short of a whole answer:
-   * nothing in it, or no end signal. `client` is what the client got (`body`
-   * null when it was too long to read). `upstream` is the seller's own stream
-   * when an adapter rewrote it: the adapter ends a stream the seller left
-   * unfinished, so the seller's own end signal is required too.
-   */
-  private _clientStreamAnswer(
-    statusCode: number,
-    path: string,
-    client: { contentType: string; body: Uint8Array | null },
-    upstream: { contentType: string; body: Uint8Array } | null,
-  ): { clientAnswer?: 'empty' | 'unfinished' } {
-    if (statusCode >= 300 || client.body === null || !isCompletionRequestPath(path)) return {}
-    const state = streamAnswerState(client.contentType, client.body)
-    if (state === 'empty' || state === 'no_events') return { clientAnswer: 'empty' }
-    if (state === 'unfinished' || (upstream && streamAnswerState(upstream.contentType, upstream.body) === 'unfinished')) {
-      return { clientAnswer: 'unfinished' }
-    }
-    return {}
-  }
-
-  /**
    * Records the chat's route, and makes it the chat's last answer when the
    * dispatch was a complete answer, once Node has finished writing the reply:
    * one cut off on its way is not an answer. Both writes check the turn's
@@ -5064,7 +5087,7 @@ export class BuyerProxy {
     if (prepared.chat) {
       this._conversations.setLastRouter(prepared.chat.conversationId, null, prepared.request.headers[BUYER_IDENTITY_HEADER])
     }
-    const result = await this._dispatchInference(res, context, prepared.request, prepared.chat)
+    const result = await this._dispatchInference(res, context, prepared.request, prepared.chat, 'direct')
     if (!result.done) writeDispatchFailure(res, result)
   }
 
@@ -5078,6 +5101,8 @@ export class BuyerProxy {
     request: SerializedHttpRequest,
     /** The tracked chat and its route generation when the request arrived. */
     chat: { conversationId: string; generation: number } | null,
+    /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
+    source: 'direct' | 'recommendation',
   ): Promise<PeerDispatchResult> {
     const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
     const turn: TrackedTurn | null = chat
@@ -5433,13 +5458,13 @@ export class BuyerProxy {
           trace?.noteAttemptResult(result, res.statusCode, Date.now())
           if (result.done) {
             if (trace && result.interrupted) trace.interrupted = result.interrupted
-            // A stream that broke after its headers proves nothing for the
-            // sellers before it, and counts against this one like any other
-            // transport failure.
+            // A stream that broke after its headers, or ended without its end
+            // signal, proves nothing for the sellers before it, and counts
+            // against this one like any other transport failure.
             if (result.interrupted === 'seller') {
               failedSellers.set(selected.peer.peerId, {
                 serviceId: selected.serviceId,
-                failure: { description: 'stream interrupted', sellerOnly: true, weight: 1 },
+                failure: { description: streamFailureDescription(result.sellerInterruption === 'missing-end-signal'), sellerOnly: true, weight: 1 },
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
@@ -5712,9 +5737,11 @@ export class BuyerProxy {
     )
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     if (trace && result.done && result.interrupted) trace.interrupted = result.interrupted
-    if (result.done && turn && pinnedServiceId) {
-      // A cancelled, broken, empty or failed answer still leaves the chat on its
-      // pinned seller, but only a whole answer makes it the one that answered last.
+    // A cancelled, broken, empty or failed answer still leaves the chat on its
+    // pinned seller, but only a whole answer makes it the one that answered last.
+    // A seller a routing service named is no pin of the user's: as for an
+    // automatic pick, only a seller that answered becomes the chat's route.
+    if (result.done && turn && pinnedServiceId && (source === 'direct' || isDispatchAnswer(result, res.statusCode))) {
       this._recordConversationRoute(res, turn, selectedPeer.peerId, pinnedServiceId, result)
     }
     // A pinned peer is never retried against another peer; the caller reports
@@ -5940,9 +5967,11 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, modelNotFound, responseFault, isVideo }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo }: {
         telemetry: ResponseTelemetry
         latencyMs: number
+        /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
+        sellerMs: number | null
         modelNotFound: boolean
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
@@ -5964,7 +5993,7 @@ export class BuyerProxy {
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
-        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: latencyMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
+        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
@@ -6079,12 +6108,16 @@ export class BuyerProxy {
         ? adaptPeerFaultErrorResponse(response, requestProtocol, { pinned, peerId: selectedPeer.peerId })
         : null
     const startTime = Date.now()
-    const attemptAbort = new AbortController()
-    const attemptSignal = attemptTimeoutMs ? AbortSignal.any([requestSignal, attemptAbort.signal]) : requestSignal
-    const attemptTimer = attemptTimeoutMs
-      ? setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s, about 4x this seller's usual time`)), attemptTimeoutMs)
-      : null
-    attemptTimer?.unref?.()
+    const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
+    const nodeRequestOptions = {
+      signal: sellerClock.signal,
+      pinned,
+      onSellerStart: sellerClock.startAttempt,
+      onPaymentWait: sellerClock.stopDeadline,
+      captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
+      ...(buyerIdentity ? { buyerIdentity } : {}),
+      ...(teeBinding ? { channelBinding: teeBinding } : {}),
+    }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
     try {
@@ -6111,7 +6144,7 @@ export class BuyerProxy {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
             // The seller is answering: from here a slow answer is still an answer.
-            if (attemptTimer) clearTimeout(attemptTimer)
+            sellerClock.stopDeadline()
             streamed = true
             firstFrameAt = Date.now()
             traceFor(res)?.noteFirstByte(firstFrameAt)
@@ -6147,13 +6180,7 @@ export class BuyerProxy {
               }
             }
           },
-        }, {
-          signal: attemptSignal,
-          pinned,
-          captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
-          ...(buyerIdentity ? { buyerIdentity } : {}),
-          ...(teeBinding ? { channelBinding: teeBinding } : {}),
-        })
+        }, nodeRequestOptions)
 
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
@@ -6190,14 +6217,21 @@ export class BuyerProxy {
 
         const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
         // The finish reason (telemetry only) reads the seller's frames with the
-        // same SSE fallback as the client-facing headers; the seller-health
-        // checks below read the seller's own header, as they always have.
+        // same SSE fallback as the client-facing headers. Of the seller-health
+        // checks below, the error and empty-answer checks read the seller's own
+        // header, as they always have; the end-signal check uses the fallback
+        // too, so a stream sent without a content type and cut off still counts
+        // against its seller (a body with no SSE events is never 'unfinished').
         const inspectionContentType = streamed ? streamContentType(response.headers['content-type']) : response.headers['content-type']
         // A stream's first frame (Anthropic's message_start) can carry the
         // input and cache counts, so a stream is read whole.
         const fullBody = streamed && streamStartBody.length > 0
           ? Buffer.concat([streamStartBody, response.body])
           : response.body
+        // The seller's own stream, read once for the end-signal check and for
+        // what the client got.
+        let sellerStreamState: StreamAnswerState | undefined
+        const readSellerStreamState = (): StreamAnswerState => (sellerStreamState ??= streamAnswerState(inspectionContentType, fullBody))
         const usageTrace = responseForClient.statusCode < 400 ? traceFor(res) : undefined
         if (usageTrace) {
           const fullTelemetry = fullBody === response.body
@@ -6209,10 +6243,6 @@ export class BuyerProxy {
             estimatedCostUsd: fullTelemetry.estimatedCostUsd,
           })
         }
-        let streamTiming: { firstTokenMs: number; streamMs: number; outputTokens: number; streamed: true } | null = null
-        if (streamed && responseForClient.statusCode < 400) {
-          streamTiming = { firstTokenMs: firstFrameAt - startTime, streamMs: finishedAt - firstFrameAt, outputTokens: telemetry.usage.outputTokens, streamed: true }
-        }
         const responseFault = responseFaultAttribution(responseForClient)
         const modelNotFound = !streamed
           && !isControlPlaneServicesPath(requestForPeer.path)
@@ -6220,9 +6250,18 @@ export class BuyerProxy {
         if (modelNotFound) {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
+        // A stream the seller started with a success status: the checks below read it.
+        const streamedOk = streamed && responseForClient.statusCode < 300
+        // What that stream amounts to. A cut-off answer is a failure like an
+        // error event, unless the client left first.
+        const sellerStream = streamedOk
+          ? classifySellerStream(response.headers['content-type'], fullBody, () => !requestSignal.aborted && readSellerStreamState() === 'unfinished')
+          : 'other'
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
-            success: !modelNotFound
+            // A stream cut off without its end signal is a failure here too; one
+            // with an error event still reports success, as it always has.
+            success: !modelNotFound && sellerStream !== 'unfinished'
               && isRouterSuccess(responseForClient.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
             latencyMs,
             tokens: telemetry.usage.totalTokens,
@@ -6238,51 +6277,62 @@ export class BuyerProxy {
         }
 
         if (streamed) {
-          // The seller's provider failed after the stream started: the wire
-          // ends normally, but the answer never completed.
-          const streamFailed = responseForClient.statusCode < 300
-            && hasStreamError(response.headers['content-type'], fullBody)
-          const streamedEmpty = !streamFailed && responseForClient.statusCode < 300
-            && isEmptyAnswer(response.headers['content-type'], fullBody)
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
-          if (streamedEmpty && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
-          else if (streamFailed) {
+          if (sellerStream === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
+          else if (sellerStream === 'error' || sellerStream === 'unfinished') {
             // Auto-routing attributes it with the other attempts; a pinned
             // request has no other attempts, so count it here.
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
-              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'stream interrupted')
+              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(sellerStream === 'unfinished'))
             }
-          } else if (streamTiming) this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, streamTiming)
+          } else if (responseForClient.statusCode < 400) {
+            // An answer that could not be timed still gives its speed, from the first frame to the end.
+            this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, {
+              firstTokenMs: sellerClock.elapsedAt(firstFrameAt),
+              streamMs: finishedAt - firstFrameAt,
+              outputTokens: telemetry.usage.outputTokens,
+              streamed: true,
+            })
+          }
           // Headers already sent to client, can't retry
           if (!res.writableEnded) {
             res.end()
           }
-          if (streamFailed) return { done: true, interrupted: 'seller' }
-          return {
-            done: true,
-            emptyAnswer: streamedEmpty,
-            ...this._clientStreamAnswer(
-              responseForClient.statusCode,
-              requestForPeer.path,
-              // Too long to read (null): an answer, as the check counts any stream it does not read.
-              { contentType: clientContentType, body: !streamResponseAdapter ? fullBody : clientStream && Buffer.concat(clientStream, clientStreamBytes) },
-              streamResponseAdapter ? { contentType: streamContentType(response.headers['content-type']), body: fullBody } : null,
-            ),
+          if (sellerStream === 'error') return { done: true, interrupted: 'seller' }
+          // Auto-routing logs it with the other attempts' failures.
+          if (sellerStream === 'unfinished') {
+            if (pinned) log(`Peer ${selectedPeer.peerId.slice(0, 12)}... ended its stream without finishing the answer; counted as a failed answer.`)
+            return { done: true, interrupted: 'seller', sellerInterruption: 'missing-end-signal' }
           }
+          const streamResult = { done: true as const, emptyAnswer: sellerStream === 'empty' }
+          // Only a completion streamed with a success status is checked further.
+          if (!streamedOk || !isCompletionRequestPath(requestForPeer.path)) return streamResult
+          // What the client got: the seller's own stream, unless an adapter rewrote it.
+          const clientBody = streamResponseAdapter ? clientStream && Buffer.concat(clientStream, clientStreamBytes) : fullBody
+          // Too long to read: an answer, as the check counts any stream it does not read.
+          if (clientBody === null) return streamResult
+          const clientState = clientBody === fullBody && clientContentType === inspectionContentType
+            ? readSellerStreamState()
+            : streamAnswerState(clientContentType, clientBody)
+          // How it fell short of a whole answer: nothing in it, or no end signal.
+          if (clientState === 'empty' || clientState === 'no_events') return { ...streamResult, clientAnswer: 'empty' }
+          // An adapter ends a stream the seller left unfinished, so the seller's own end signal is required too.
+          if (clientState === 'unfinished' || (streamResponseAdapter && readSellerStreamState() === 'unfinished')) {
+            return { ...streamResult, clientAnswer: 'unfinished' }
+          }
+          return streamResult
         }
 
         // Non-streamed response — check if retryable
-        return finishBufferedResponse(responseForClient, { telemetry, latencyMs, modelNotFound, responseFault, isVideo: false })
+        return finishBufferedResponse(responseForClient, {
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false,
+        })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
         const upstreamResponse = await this._node.sendRequest(selectedPeer, requestForPeer, {
-          signal: attemptSignal,
-          pinned,
-          captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
-          ...(buyerIdentity ? { buyerIdentity } : {}),
+          ...nodeRequestOptions,
           ...(maxVideoCostUsdc !== null ? { maxVideoCostUsdc } : {}),
-          ...(teeBinding ? { channelBinding: teeBinding } : {}),
         })
         if (upstreamResponse.statusCode >= 400 && !adaptResponse) {
           log(`Upstream raw error detail: ${summarizeErrorResponse(upstreamResponse)}`)
@@ -6316,7 +6366,8 @@ export class BuyerProxy {
         if (response.statusCode === 402) {
           response = inject402PeerId(response, selectedPeer.peerId)
         }
-        const latencyMs = Date.now() - startTime
+        const answeredAt = Date.now()
+        const latencyMs = answeredAt - startTime
         this._markModelActivity()
         traceFor(res)?.noteAnswered(Date.now(), response.statusCode, freeTierRefusal !== null, {
           body: response.body,
@@ -6360,13 +6411,15 @@ export class BuyerProxy {
           this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
         }
 
-        return finishBufferedResponse(response, { telemetry, latencyMs, modelNotFound, responseFault, isVideo: Boolean(videoRoute) })
+        return finishBufferedResponse(response, {
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute),
+        })
       }
     } catch (err) {
       const latencyMs = Date.now() - startTime
-      const timedOut = attemptAbort.signal.aborted && !requestSignal.aborted
+      const timedOut = sellerClock.deadlineSignal.aborted && !requestSignal.aborted
       const message = timedOut
-        ? (attemptAbort.signal.reason as Error).message
+        ? (sellerClock.deadlineSignal.reason as Error).message
         : err instanceof Error ? err.message : String(err)
       const abortedLocally = requestSignal.aborted
       log(`Request failed after ${latencyMs}ms: ${message}`)
@@ -6462,7 +6515,7 @@ export class BuyerProxy {
         timedOut,
       }
     } finally {
-      if (attemptTimer) clearTimeout(attemptTimer)
+      sellerClock.stopDeadline()
       const remaining = (this._inFlightBySeller.get(sellerKey) ?? 1) - 1
       if (remaining > 0) this._inFlightBySeller.set(sellerKey, remaining)
       else this._inFlightBySeller.delete(sellerKey)
