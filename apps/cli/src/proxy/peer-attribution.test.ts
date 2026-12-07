@@ -149,6 +149,20 @@ test('a peer reset outside a failure has no earlier health to go back to', () =>
   }
 })
 
+test('a second trip after the first mark leaves the window restores what the first trip restored', () => {
+  const tracker = new PeerAttributionTracker<string>()
+  tracker.recordSuccess(D, 900_000)
+  fail(tracker, A, 1_000_000, 'A before the outage')
+  fail(tracker, A, 1_010_000, 'A cooling from the outage')
+  fail(tracker, B, 1_020_000, 'B clean')
+  const first = fail(tracker, C, 1_030_000)
+  assert.deepEqual([...first.undoByPeer], [[A, 'A before the outage'], [B, 'B clean']])
+  // The outage goes on after A's first failure has left the window.
+  const second = fail(tracker, B, 1_061_000, 'B clean')
+  assert.deepEqual(second.rollbackPeerIds, [A, B, C])
+  assert.deepEqual([...second.undoByPeer], [[A, 'A before the outage'], [B, 'B clean']])
+})
+
 test('two sellers that failed and then answered count as new when they fail again with a third', () => {
   const tracker = new PeerAttributionTracker()
   tracker.recordSuccess(D, 900_000)

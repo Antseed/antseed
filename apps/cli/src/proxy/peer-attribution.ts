@@ -179,6 +179,16 @@ export class PeerAttributionTracker<Undo = unknown> {
       for (const [id, first] of outage) {
         if (first.undo !== undefined) undoByPeer.set(id, first.undo)
       }
+      // Each peer goes back to its first mark's value, so its later marks,
+      // recorded over health this rollback undoes, take that value too: a
+      // later trip, once the first mark has left the window, must not restore
+      // what this one removed.
+      for (const mark of this._recentFailures) {
+        const first = outage.get(mark.peerId)
+        if (!first || mark.seq <= first.seq) continue
+        if (first.undo === undefined) delete mark.undo
+        else mark.undo = first.undo
+      }
       return {
         verdict: { escalate: false, suppressedBy: 'correlated-failure' },
         rollbackPeerIds: [...outage.keys()],

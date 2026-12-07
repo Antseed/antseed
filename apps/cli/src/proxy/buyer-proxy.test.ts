@@ -4638,6 +4638,31 @@ test("a buyer-side outage does not bring back a streak that a cooling seller's 5
   assert.deepEqual({ streak: healthOf(proxy, a)?.failureStreak, cooldownUntil: healthOf(proxy, a)?.cooldownUntil }, { streak: 0, cooldownUntil: 0 })
 })
 
+test('a second rollback in a long outage does not bring back a cooldown the first one removed', async () => {
+  const clock = makeTestClock()
+  const [a, b, c] = ['a', 'b', 'c'].map((seed) => makePeer(seed, ['openai'])) as [PeerInfo, PeerInfo, PeerInfo]
+  const answeringPeer = makePeer('d', ['openai'])
+  const peers = [a, b, c, answeringPeer]
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now)
+  ;(proxy as any)._cachedPeers = peers
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Connection to peer failed') }
+  ;(proxy as any)._rememberSuccessfulPeer(answeringPeer.peerId)
+  // A fails four times on its own (streak 4, cooling for 60 s), and D answers.
+  await failRepeatedly(proxy, a, clock, 4)
+  ;(proxy as any)._rememberSuccessfulPeer(answeringPeer.peerId)
+  const before = { streak: healthOf(proxy, a)?.failureStreak, cooldownUntil: healthOf(proxy, a)?.cooldownUntil }
+  // The network drops: A fails twice more, then B and C, and the first rollback puts A back.
+  await failRepeatedly(proxy, a, clock, 2)
+  await failRepeatedly(proxy, b, clock, 1)
+  await failRepeatedly(proxy, c, clock, 1)
+  assert.deepEqual({ streak: healthOf(proxy, a)?.failureStreak, cooldownUntil: healthOf(proxy, a)?.cooldownUntil }, before)
+  // A minute after A's first outage failure, the outage goes on and trips again.
+  clock.advance(41_000)
+  await failRepeatedly(proxy, b, clock, 1)
+
+  assert.deepEqual({ streak: healthOf(proxy, a)?.failureStreak, cooldownUntil: healthOf(proxy, a)?.cooldownUntil }, before)
+})
+
 test('a buyer-side outage does not bring back a streak cleared by request', async () => {
   const clock = makeTestClock()
   const [a, b, c] = ['a', 'b', 'c'].map((seed) => makePeer(seed, ['openai'])) as [PeerInfo, PeerInfo, PeerInfo]
