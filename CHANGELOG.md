@@ -17,7 +17,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - Desktop: on macOS the Dock icon no longer grows when the app starts. Packaged builds used to replace the app's own icon, which macOS draws at the size of other apps, with a larger bitmap at launch (`app.dock.setIcon`); they now keep it, and only development runs still set one. The macOS icon is also redrawn as an `824x824` shape on a `1024x1024` canvas, the size Apple's macOS app icon template uses, instead of `928x928`, so it is the right size where macOS shows it as is. Windows and Linux icons are unchanged.
-- CLI: when three sellers failed within a minute while another seller kept answering, the buyer took the failures for an outage of its own: it cleared those sellers' cooldowns and kept them from cooling down again, so requests were still sent to them. A seller that started failing before another seller's latest answer now has its failures counted against it, unless two other sellers start failing after that answer; only sellers that started failing since that answer are rolled back.
+- CLI: when three sellers failed within a minute while another seller kept answering, the buyer took the failures for an outage of its own: it cleared those sellers' cooldowns and kept them from cooling down again, so requests were still sent to them. Failures from before another seller's latest answer now count against their seller. When three sellers fail after that answer, at least two of them for the first time, the buyer still detects a local outage, and it undoes only the failures recorded after that answer.
 
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
 

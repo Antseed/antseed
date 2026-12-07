@@ -167,7 +167,7 @@ import {
   type PeerFailureReason,
   type PeerHealthEntry,
 } from './peer-health.js'
-import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
+import { PeerAttributionTracker, HEARTBEAT_MS, type RecordSuccessOptions } from './peer-attribution.js'
 import { hasStreamError, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
@@ -1532,7 +1532,7 @@ export class BuyerProxy {
    */
   private _peerHealth: Map<string, PeerHealthEntry> = new Map()
   /** Decides whether a failure is the peer's fault at all. */
-  private readonly _attribution = new PeerAttributionTracker()
+  private readonly _attribution = new PeerAttributionTracker<PeerHealthEntry>()
   /**
    * What this buyer has seen of each seller and model: how often requests
    * succeed and how fast answers come. Automatic routing ranks by it.
@@ -3101,19 +3101,20 @@ export class BuyerProxy {
     fault: FaultAttribution = 'unknown',
   ): void {
     const now = this._now()
-    const { verdict, rollbackPeerIds } = this._attribution.classify({
+    const previous = this._peerHealth.get(peerId)
+    const { verdict, rollbackPeerIds, undoByPeer } = this._attribution.classify({
       peerId,
       reasonEscalates: reasonEscalates(reason),
       fault,
       now,
+      undo: previous,
     })
 
-    const previous = this._peerHealth.get(peerId)
     const entry = recordPeerFailureEntry(previous, reason, now, verdict.escalate)
     this._peerHealth.set(peerId, entry)
 
     if (rollbackPeerIds.length > 0) {
-      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected')
+      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', undoByPeer)
     }
 
     if (verdict.escalate && isCoolingDown(entry, now)) {
@@ -3180,24 +3181,33 @@ export class BuyerProxy {
    *
    * When the attribution gates conclude the buyer itself was down — a suspend,
    * a dropped network — the failures recorded during that window blamed the
-   * wrong party, so the streaks they created are wound back to zero.
+   * wrong party, so the streaks they created are wound back. With `restoreTo`
+   * (a buyer-side outage) a peer goes back to its health from before the
+   * outage's first failure, keeping a streak it had earned before; a peer
+   * without one there, and every peer without `restoreTo`, goes back to zero.
    */
-  private _rollbackPeerHealth(peerIds: readonly string[], why: string): void {
+  private _rollbackPeerHealth(
+    peerIds: readonly string[],
+    why: string,
+    restoreTo?: ReadonlyMap<string, PeerHealthEntry>,
+  ): void {
     let changed = false
     for (const peerId of peerIds) {
       const entry = this._peerHealth.get(peerId)
-      if (!entry || (entry.failureStreak === 0 && entry.cooldownUntil === 0)) continue
-      this._peerHealth.set(peerId, {
-        ...entry,
-        failureStreak: 0,
-        windowStartedAt: 0,
-        episodeStartedAt: 0,
-        cooldownUntil: 0,
-      })
+      if (!entry) continue
+      const before = restoreTo?.get(peerId)
+      const streak = {
+        failureStreak: before?.failureStreak ?? 0,
+        windowStartedAt: before?.windowStartedAt ?? 0,
+        episodeStartedAt: before?.episodeStartedAt ?? 0,
+        cooldownUntil: before?.cooldownUntil ?? 0,
+      }
+      if ((Object.keys(streak) as (keyof typeof streak)[]).every((key) => entry[key] === streak[key])) continue
+      this._peerHealth.set(peerId, { ...entry, ...streak })
       changed = true
     }
     if (changed) {
-      log(`Cleared peer cooldowns for ${peerIds.length} peer(s): ${why}.`)
+      log(`Rolled back peer health for ${peerIds.length} peer(s): ${why}.`)
       this._schedulePeerStatePersist()
     }
   }
@@ -3237,7 +3247,7 @@ export class BuyerProxy {
    * wallet are working, which is what lets other peers' failures be attributed
    * to them rather than to us.
    */
-  private _rememberSuccessfulPeer(peerId: string, options: { withOwnFailure?: boolean } = {}): void {
+  private _rememberSuccessfulPeer(peerId: string, options: RecordSuccessOptions = {}): void {
     const now = this._now()
     this._attribution.recordSuccess(peerId, now, options)
 
@@ -3627,6 +3637,7 @@ export class BuyerProxy {
       }
       // Deliberately does not stamp a success: the user is asking us to give
       // the peer another chance, not asserting that it answered.
+      this._attribution.forgetUndo(normalized)
       this._rollbackPeerHealth([normalized], 'cleared by request')
       this._sellerHealth.forget(normalized)
       this._queuePeerStateWrite()
