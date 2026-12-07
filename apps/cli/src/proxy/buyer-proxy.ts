@@ -160,6 +160,8 @@ import { DepositLog, type DepositLogEntry } from './deposit-log.js'
 import {
   recordPeerFailureEntry,
   clearPeerHealthEntry,
+  markPeerAnswered,
+  resetPeerFailureStreak,
   isCoolingDown,
   parsePersistedPeerHealth,
   prunePeerHealth,
@@ -3192,15 +3194,6 @@ export class BuyerProxy {
 
     const reason = failureReasonForStatus(statusCode)
 
-    if (reason && statusCode >= 500) {
-      const now = this._now()
-      if (isCoolingDown(this._peerHealth.get(peerId), now)) {
-        this._rememberSuccessfulPeer(peerId)
-      }
-      this._recordPeerFailure(peerId, reason, 'peer')
-      return
-    }
-
     if (isProofOfLife(statusCode)) {
       // A 402, a 400, even a 429 — the peer answered, so it is alive and any
       // cooldown is stale. Throttling still gets stamped as the last reason so
@@ -3215,7 +3208,15 @@ export class BuyerProxy {
       return
     }
 
-    if (reason) this._recordPeerFailure(peerId, reason, 'peer')
+    if (reason) {
+      // A 5xx or 408 shows the buyer can reach the peer, so stamp reachability
+      // and buyer connectivity proof, but never clear a cooldown — the peer is
+      // still failing.
+      const answeredAt = this._now()
+      this._rememberReachedPeer(peerId, answeredAt)
+      this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), answeredAt))
+      this._recordPeerFailure(peerId, reason, 'peer')
+    }
   }
 
   /**
@@ -3230,13 +3231,7 @@ export class BuyerProxy {
     for (const peerId of peerIds) {
       const entry = this._peerHealth.get(peerId)
       if (!entry || (entry.failureStreak === 0 && entry.cooldownUntil === 0)) continue
-      this._peerHealth.set(peerId, {
-        ...entry,
-        failureStreak: 0,
-        windowStartedAt: 0,
-        episodeStartedAt: 0,
-        cooldownUntil: 0,
-      })
+      this._peerHealth.set(peerId, resetPeerFailureStreak(entry))
       changed = true
     }
     if (changed) {
@@ -3272,17 +3267,13 @@ export class BuyerProxy {
   }
 
   /**
-   * Stamp `lastReachedAt` on a peer after a successful request so the
-   * carry-forward heuristic can trust local transport liveness even when the
-   * DHT record grows stale. Persisted so the signal survives restarts.
-   *
-   * A response is also proof that the buyer's own network, DHT, chain RPC and
-   * wallet are working, which is what lets other peers' failures be attributed
-   * to them rather than to us.
+   * The recovery path: an answer that shows the peer is serving again, so the
+   * streak ends and any cooldown is released. An answer that shows reach but
+   * not recovery (a 5xx or 408) goes to `_rememberReachedPeer` alone.
    */
   private _rememberSuccessfulPeer(peerId: string): void {
     const now = this._now()
-    this._attribution.recordSuccess(peerId, now)
+    this._rememberReachedPeer(peerId, now)
 
     const previous = this._peerHealth.get(peerId)
     if (previous && (previous.failureStreak > 0 || previous.cooldownUntil > 0)) {
@@ -3292,6 +3283,21 @@ export class BuyerProxy {
     // Every answered request lands here: the state file is megabytes, so it
     // is written at most every PEER_STATE_PERSIST_INTERVAL_MS, never once per request.
     this._schedulePeerStatePersist()
+  }
+
+  /**
+   * Stamp `lastReachedAt` on a peer that answered so the carry-forward
+   * heuristic can trust local transport liveness even when the DHT record
+   * grows stale. Persisted so the signal survives restarts.
+   *
+   * A response is also proof that the buyer's own network, DHT, chain RPC and
+   * wallet are working, which is what lets other peers' failures be attributed
+   * to them rather than to us.
+   *
+   * The caller owns the peer-health update and schedules the state write.
+   */
+  private _rememberReachedPeer(peerId: string, now: number): void {
+    this._attribution.recordSuccess(peerId, now)
 
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)
     if (cached) {
