@@ -70,14 +70,25 @@ export function computeCooldownMs(failureStreak: number): number {
   return Math.min(BASE_COOLDOWN_MS * (2 ** penaltyPower), PEER_HEALTH_MAX_COOLDOWN_MS)
 }
 
+/** The streak fields of a peer with no failures counted against it. */
+const EMPTY_FAILURE_STREAK = {
+  failureStreak: 0,
+  windowStartedAt: 0,
+  episodeStartedAt: 0,
+  cooldownUntil: 0,
+} as const satisfies Partial<PeerHealthEntry>
+
+/** The fields a rollback restores: the streak and the time of its last counted failure. */
+const RESTORED_STREAK_KEYS = [
+  ...(Object.keys(EMPTY_FAILURE_STREAK) as (keyof typeof EMPTY_FAILURE_STREAK)[]),
+  'lastFailureAt',
+] as const satisfies readonly (keyof PeerHealthEntry)[]
+
 function emptyEntry(): PeerHealthEntry {
   return {
-    failureStreak: 0,
-    windowStartedAt: 0,
-    episodeStartedAt: 0,
+    ...EMPTY_FAILURE_STREAK,
     lastFailureAt: 0,
     lastReason: 'request-failed',
-    cooldownUntil: 0,
     lastSuccessAt: 0,
   }
 }
@@ -126,14 +137,6 @@ export function recordPeerFailureEntry(
   }
 }
 
-/** The streak fields of a peer with no failures counted against it. */
-const EMPTY_FAILURE_STREAK = {
-  failureStreak: 0,
-  windowStartedAt: 0,
-  episodeStartedAt: 0,
-  cooldownUntil: 0,
-} as const
-
 /**
  * Any response from a peer is proof of life, so a success wipes the streak and
  * releases the cooldown. `lastSuccessAt` is kept for diagnostics.
@@ -150,26 +153,21 @@ export function clearPeerHealthEntry(
 }
 
 /**
- * Put a peer's failure streak and cooldown back to those of `before`, or to
- * none without it, keeping the other fields. Returns `entry` itself when
- * nothing changes.
+ * Put a peer's failure streak and cooldown back to those of `before`, with the
+ * time of its last counted failure, or to none without it, keeping the other
+ * fields. Returns `entry` itself when nothing changes.
  */
 export function restorePeerFailureStreak(
   entry: PeerHealthEntry,
   before: PeerHealthEntry | undefined,
 ): PeerHealthEntry {
-  const streak = before
-    ? {
-        failureStreak: before.failureStreak,
-        windowStartedAt: before.windowStartedAt,
-        episodeStartedAt: before.episodeStartedAt,
-        cooldownUntil: before.cooldownUntil,
-      }
-    : EMPTY_FAILURE_STREAK
-  const unchanged = entry.failureStreak === streak.failureStreak
-    && entry.windowStartedAt === streak.windowStartedAt
-    && entry.episodeStartedAt === streak.episodeStartedAt
-    && entry.cooldownUntil === streak.cooldownUntil
+  let streak: Partial<PeerHealthEntry> = EMPTY_FAILURE_STREAK
+  if (before) {
+    // The streak's window runs from its last counted failure, so that goes back too.
+    streak = {}
+    for (const key of RESTORED_STREAK_KEYS) streak[key] = before[key]
+  }
+  const unchanged = (Object.keys(streak) as (keyof PeerHealthEntry)[]).every((key) => entry[key] === streak[key])
   return unchanged ? entry : { ...entry, ...streak }
 }
 

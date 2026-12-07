@@ -1464,11 +1464,6 @@ function sendUnknownBuyerIdentity(res: ServerResponse): void {
   sendJson(res, 404, { ok: false, error: 'Unknown buyer identity' })
 }
 
-/** A rollback that puts each of these peers back to zero. */
-function toZero(peerIds: readonly string[]): Map<string, undefined> {
-  return new Map(peerIds.map((peerId) => [peerId, undefined]))
-}
-
 export class BuyerProxy {
   private readonly _server: Server
   private readonly _node: AntseedNode
@@ -3194,6 +3189,7 @@ export class BuyerProxy {
    */
   private _rollbackPeerHealth(rollback: ReadonlyMap<string, PeerHealthEntry | undefined>, why: string): void {
     let changed = false
+    let reset = 0
     for (const [peerId, before] of rollback) {
       const entry = this._peerHealth.get(peerId)
       if (!entry) continue
@@ -3201,11 +3197,11 @@ export class BuyerProxy {
       if (next === entry) continue
       this._peerHealth.set(peerId, next)
       changed = true
+      // Moving only the last failure's time back is not worth a log line.
+      if (next.failureStreak !== entry.failureStreak || next.cooldownUntil !== entry.cooldownUntil) reset += 1
     }
-    if (changed) {
-      log(`Rolled back peer health for ${rollback.size} peer(s): ${why}.`)
-      this._schedulePeerStatePersist()
-    }
+    if (reset > 0) log(`Rolled back peer health for ${reset} peer(s): ${why}.`)
+    if (changed) this._schedulePeerStatePersist()
   }
 
   /**
@@ -3273,8 +3269,8 @@ export class BuyerProxy {
     this._attribution.onHeartbeat(this._now())
     this._heartbeatHandle = setInterval(() => {
       const result = this._attribution.onHeartbeat(this._now())
-      if (result && result.rollbackPeerIds.length > 0) {
-        this._rollbackPeerHealth(toZero(result.rollbackPeerIds), 'machine resumed from sleep')
+      if (result && result.size > 0) {
+        this._rollbackPeerHealth(result, 'machine resumed from sleep')
       } else if (result) {
         log('Detected a wall-clock jump; suspending peer cooldowns briefly.')
       }
@@ -3634,7 +3630,7 @@ export class BuyerProxy {
       // Deliberately does not stamp a success: the user is asking us to give
       // the peer another chance, not asserting that it answered.
       this._attribution.forgetUndo(normalized)
-      this._rollbackPeerHealth(toZero([normalized]), 'cleared by request')
+      this._rollbackPeerHealth(new Map([[normalized, undefined]]), 'cleared by request')
       this._sellerHealth.forget(normalized)
       this._queuePeerStateWrite()
       res.writeHead(200, { 'content-type': 'application/json' })

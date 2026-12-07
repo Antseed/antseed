@@ -20,6 +20,12 @@ export const CORROBORATION_WINDOW_MS = 10 * 60_000
 export const CORRELATED_DISTINCT_PEERS = 3
 /** How close together those failures must land to count as one outage. */
 export const CORRELATION_WINDOW_MS = 60_000
+/**
+ * A peer whose failures span this many stretches between other peers'
+ * answers, each failure within the correlation window of its last one, is
+ * failing on its own: such peers do not make an outage by themselves.
+ */
+export const ESTABLISHED_FAILURE_STRETCHES = 3
 /** How long we keep suppressing after concluding the buyer is the problem. */
 export const CORRELATION_SUPPRESSION_MS = 60_000
 /** Heartbeat cadence used to notice the wall clock jumping forward. */
@@ -80,8 +86,11 @@ export type AttributionResult<Undo = unknown> = {
   rollbackByPeer?: ReadonlyMap<string, Undo | undefined>
 }
 
-/** `seq` orders failures and answers that share a millisecond. */
-type FailureMark<Undo> = { peerId: string; at: number; seq: number; undo?: Undo }
+/**
+ * `seq` orders failures and answers that share a millisecond. `stretches`
+ * counts the stretches between answers that the peer's failures span.
+ */
+type FailureMark<Undo> = { peerId: string; at: number; seq: number; stretches: number; undo?: Undo }
 type AnswerStamp = { at: number; seq: number }
 
 export type AttributionSnapshot = {
@@ -103,18 +112,23 @@ const MAX_TRACKED_SUCCESS_PEERS = 512
  */
 export class PeerAttributionTracker<Undo = unknown> {
   private _lastAnySuccessAt = 0
-  private readonly _lastSuccessByPeer = new Map<string, number>()
-  /** Like `_lastSuccessByPeer`, without answers recorded together with the peer's own failure. Read by gate 1b only. */
-  private readonly _lastAnswerByPeer = new Map<string, AnswerStamp>()
+  /** Every recorded response: proof the buyer could reach the peer. Read by gate 1a. */
+  private readonly _lastReachableAtByPeer = new Map<string, number>()
+  /** Responses recorded without the peer's own failure: they move the outage correlation cutoff. Read by gate 1b. */
+  private readonly _lastCorrelationAnswerByPeer = new Map<string, AnswerStamp>()
   private _recentFailures: FailureMark<Undo>[] = []
   private _seq = 0
+  /** `seq` of the latest answer recorded without its own failure. */
+  private _answerSeq = 0
   private _suppressedUntil = 0
   private _lastSuppressedBy: AttributionSuppressionReason | null = null
   private _lastHeartbeatAt: number | null = null
 
   /**
-   * Record proof of life. Any HTTP response from a peer counts, including error
-   * statuses — the peer answered, so our network, DHT, RPC and wallet are fine.
+   * Record a response from a peer. Every response the caller records, error
+   * statuses included, is proof the buyer could reach the peer (gate 1a). Only
+   * one recorded without `withOwnFailure` moves the outage correlation
+   * cutoff (gate 1b).
    *
    * Either kind of answer clears the caller's streak for the peer. One
    * without its own failure also ends the peer's stretch of failures, so its
@@ -122,11 +136,12 @@ export class PeerAttributionTracker<Undo = unknown> {
    * still failing, but drops their undo values (`forgetUndo`).
    */
   recordSuccess(peerId: string, now: number, options: RecordSuccessOptions = {}): void {
-    remember(this._lastSuccessByPeer, peerId, now)
+    remember(this._lastReachableAtByPeer, peerId, now)
     if (options.withOwnFailure) {
       this.forgetUndo(peerId)
     } else {
-      remember(this._lastAnswerByPeer, peerId, { at: now, seq: ++this._seq })
+      this._answerSeq = ++this._seq
+      remember(this._lastCorrelationAnswerByPeer, peerId, { at: now, seq: this._answerSeq })
       this._recentFailures = this._recentFailures.filter((f) => f.peerId !== peerId)
     }
     if (now > this._lastAnySuccessAt) this._lastAnySuccessAt = now
@@ -159,7 +174,10 @@ export class PeerAttributionTracker<Undo = unknown> {
     }
 
     this._pruneFailures(now)
-    this._recentFailures.push({ peerId, at: now, seq: ++this._seq, undo: input.undo })
+    let previous: FailureMark<Undo> | undefined
+    for (const mark of this._recentFailures) if (mark.peerId === peerId) previous = mark
+    const stretches = previous ? previous.stretches + (this._answerSeq > previous.seq ? 1 : 0) : 1
+    this._recentFailures.push({ peerId, at: now, seq: ++this._seq, stretches, undo: input.undo })
 
     // Gate 1c: the machine slept. Nothing recorded around the wake-up is
     // trustworthy, including failures that landed just before we noticed.
@@ -210,9 +228,10 @@ export class PeerAttributionTracker<Undo = unknown> {
    * process was suspended; every pending timeout and keepalive fires at once on
    * wake, so quarantine and roll back the resulting storm.
    *
-   * Returns the peers to roll back, or null when nothing unusual happened.
+   * Returns the peers to roll back, each to zero (possibly none), or null when
+   * nothing unusual happened.
    */
-  onHeartbeat(now: number): { rollbackPeerIds: string[] } | null {
+  onHeartbeat(now: number): ReadonlyMap<string, undefined> | null {
     const previous = this._lastHeartbeatAt
     this._lastHeartbeatAt = now
     if (previous === null) return null
@@ -226,15 +245,12 @@ export class PeerAttributionTracker<Undo = unknown> {
     // Everything recorded since the last trustworthy tick is suspect: the
     // suspend itself is what killed those requests, not the peers.
     const untrustedFrom = previous - ROLLBACK_LOOKBACK_MS
-    const rollbackPeerIds = [
-      ...new Set(
-        this._recentFailures
-          .filter((f) => f.at >= untrustedFrom)
-          .map((f) => f.peerId),
-      ),
-    ]
+    const rollback = new Map<string, undefined>()
+    for (const mark of this._recentFailures) {
+      if (mark.at >= untrustedFrom) rollback.set(mark.peerId, undefined)
+    }
     this._recentFailures = []
-    return { rollbackPeerIds }
+    return rollback
   }
 
   snapshot(now: number): AttributionSnapshot {
@@ -253,7 +269,7 @@ export class PeerAttributionTracker<Undo = unknown> {
   }
 
   private _hasCorroboratingSuccess(failedPeerId: string, now: number): boolean {
-    for (const [peerId, at] of this._lastSuccessByPeer) {
+    for (const [peerId, at] of this._lastReachableAtByPeer) {
       if (peerId === failedPeerId) continue
       if (now - at <= CORROBORATION_WINDOW_MS && at <= now) return true
     }
@@ -265,31 +281,34 @@ export class PeerAttributionTracker<Undo = unknown> {
    * the peers to roll back, each with its first failure since the last answer;
    * else null. T is the latest answer from any peer, ordered by event, so an
    * answer and failures in the same millisecond keep the order they came in.
-   * A peer is failing since T when it has a failure after T, and new since T
-   * when it has none before. It is an outage when at least three peers are
-   * failing since T and at least two of them are new: one peer that was
-   * already failing can be the third of an outage, but peers that had failed
-   * before T and fail again are failing on their own, as when the same dead
-   * sellers are tried in turn on every request. Every peer failing since T is
-   * rolled back to where it stood before its first failure since T that is
-   * still in the window, so a failure from before T is kept.
+   * A peer is failing since T when it has a failure after T. It was already
+   * failing when its first failure since T spans `ESTABLISHED_FAILURE_STRETCHES`
+   * stretches between answers, as when the same dead sellers are tried in turn
+   * on every request. It is an outage when at least three peers are failing
+   * since T and at least two of them were not already failing: a failure
+   * before T on one or two of the peers does not hide an outage, and a peer
+   * that answers between its failures starts its count again, so it cannot make
+   * dead sellers look like an outage on each of its failures. Every peer
+   * failing since T is rolled back to where it stood before its first
+   * failure since T that is still in the window, so a failure from before T
+   * is kept.
    */
   private _outageSuspects(now: number): Map<string, FailureMark<Undo>> | null {
     if (this._recentFailures.length < CORRELATED_DISTINCT_PEERS) return null
     let lastAnswerSeq = 0
-    for (const { at, seq } of this._lastAnswerByPeer.values()) {
+    for (const { at, seq } of this._lastCorrelationAnswerByPeer.values()) {
       if (at <= now && seq > lastAnswerSeq) lastAnswerSeq = seq
     }
-    const failedBefore = new Set<string>()
     const firstSince = new Map<string, FailureMark<Undo>>()
     for (const mark of this._recentFailures) {
-      if (mark.seq < lastAnswerSeq) failedBefore.add(mark.peerId)
-      else if (!firstSince.has(mark.peerId)) firstSince.set(mark.peerId, mark)
+      if (mark.seq > lastAnswerSeq && !firstSince.has(mark.peerId)) firstSince.set(mark.peerId, mark)
     }
     if (firstSince.size < CORRELATED_DISTINCT_PEERS) return null
-    let fresh = 0
-    for (const peerId of firstSince.keys()) if (!failedBefore.has(peerId)) fresh += 1
-    return fresh >= CORRELATED_DISTINCT_PEERS - 1 ? firstSince : null
+    let notAlreadyFailing = 0
+    for (const first of firstSince.values()) {
+      if (first.stretches < ESTABLISHED_FAILURE_STRETCHES) notAlreadyFailing += 1
+    }
+    return notAlreadyFailing >= CORRELATED_DISTINCT_PEERS - 1 ? firstSince : null
   }
 
   private _pruneFailures(now: number): void {

@@ -139,6 +139,20 @@ test('a seller that failed before the answer counts toward an outage with two ne
     'every seller failing since the answer; A goes back to where it stood after its earlier failure; C passed no value')
 })
 
+test('two sellers with one earlier failure each count toward an outage with one new one', () => {
+  const tracker = new PeerAttributionTracker<string>()
+  tracker.recordSuccess(D, 900_000)
+  fail(tracker, A, 1_000_000, 'A clean')
+  fail(tracker, B, 1_001_000, 'B clean')
+  tracker.recordSuccess(D, 1_005_000) // then the buyer's network drops
+  fail(tracker, A, 1_020_000, 'A after its own failure')
+  fail(tracker, B, 1_021_000, 'B after its own failure')
+  const third = fail(tracker, C, 1_022_000)
+  assert.deepEqual(third.verdict, { escalate: false, suppressedBy: 'correlated-failure' })
+  assert.deepEqual([...third.rollbackByPeer ?? []], [[A, 'A after its own failure'], [B, 'B after its own failure'], [C, undefined]],
+    'A and B go back to their own earlier failure')
+})
+
 test('a peer reset outside a failure has no earlier health to go back to', () => {
   for (const reset of ['its answer with its own failure', 'forgetUndo'] as const) {
     const tracker = new PeerAttributionTracker<string>()
@@ -199,23 +213,70 @@ test('failures and an answer in the same millisecond keep the order they came in
   assert.deepEqual(third.verdict, { escalate: false, suppressedBy: 'correlated-failure' }, 'all three failed after D answered')
 })
 
-test('the same sellers tried in turn on each request, the live one answering last, are blamed after the first trip', () => {
+test('the same sellers tried in turn on each request, the live one answering last, are blamed after the second trip', () => {
   const tracker = new PeerAttributionTracker()
   tracker.recordSuccess(D, 1_000_000)
   const round = (start: number) => [A, B, C].map((peerId, i) => fail(tracker, peerId, start + i * 3_000))
 
   const first = round(1_000_000)
-  assert.deepEqual(first[2]!.verdict, { escalate: false, suppressedBy: 'correlated-failure' }, 'no answer yet: could be the buyer')
-  const suppressedUntil = tracker.snapshot(1_006_000).suppressedUntil
+  assert.deepEqual(first[2]!.verdict, { escalate: false, suppressedBy: 'correlated-failure' }, 'could be the buyer')
 
   tracker.recordSuccess(D, 1_007_000)
-  const second = round(1_030_000)
-  assert.deepEqual(second.map(rolledBack), [[], [], []])
-  assert.equal(tracker.snapshot(1_036_000).suppressedUntil, suppressedUntil, 'not renewed')
+  const second = round(1_010_000)
+  assert.deepEqual(rolledBack(second[2]!), [A, B, C], 'one failure each before the answer can still be an outage')
+  const suppressedUntil = tracker.snapshot(1_016_000).suppressedUntil
 
-  tracker.recordSuccess(D, 1_037_000)
-  const third = round(suppressedUntil + 4_000)
-  assert.deepEqual(third.map((r) => r.verdict), [{ escalate: true }, { escalate: true }, { escalate: true }])
+  tracker.recordSuccess(D, 1_017_000)
+  const third = round(1_020_000)
+  assert.deepEqual(third.map(rolledBack), [[], [], []], 'failing across two answers: their own failures')
+  assert.equal(tracker.snapshot(1_026_000).suppressedUntil, suppressedUntil, 'not renewed')
+
+  tracker.recordSuccess(D, 1_027_000)
+  const fourth = round(suppressedUntil + 1_000)
+  assert.deepEqual(fourth.map((r) => r.verdict), [{ escalate: true }, { escalate: true }, { escalate: true }])
+})
+
+test('the same sellers tried in turn by a buyer sending a request every 40 s are blamed after the second trip', () => {
+  const tracker = new PeerAttributionTracker()
+  const round = (start: number) => {
+    const last = [A, B, C].map((peerId, i) => fail(tracker, peerId, start + i * 1_000))[2]!
+    tracker.recordSuccess(D, start + 3_000)
+    return last
+  }
+  tracker.recordSuccess(D, 999_000)
+
+  const results = [round(1_000_000), round(1_040_000), round(1_080_000), round(1_120_000)]
+  assert.deepEqual(results.map((r) => r.verdict), [
+    { escalate: false, suppressedBy: 'correlated-failure' },
+    { escalate: false, suppressedBy: 'correlated-failure' },
+    { escalate: false, suppressedBy: 'correlated-failure' },
+    { escalate: true },
+  ])
+  assert.deepEqual(results.map((r) => rolledBack(r).length), [3, 3, 0, 0], 'the third request no longer trips the gate')
+})
+
+test('two dead sellers and a third that answers between its failures are blamed after the first trip', () => {
+  const tracker = new PeerAttributionTracker()
+  tracker.recordSuccess(D, 1_000_000)
+  // A and B are down. C fails now and then, and answers in between.
+  fail(tracker, A, 1_000_000)
+  fail(tracker, B, 1_001_000)
+  tracker.recordSuccess(C, 1_002_000)
+  fail(tracker, A, 1_010_000)
+  fail(tracker, B, 1_011_000)
+  const first = fail(tracker, C, 1_012_000)
+  assert.deepEqual(rolledBack(first), [A, B, C], 'one failure each before the answer can still be an outage')
+
+  // Until C answers again, nothing tells this from the same outage going on.
+  fail(tracker, A, 1_020_000)
+  fail(tracker, B, 1_021_000)
+  const suppressedUntil = tracker.snapshot(1_021_000).suppressedUntil
+  tracker.recordSuccess(C, 1_022_000)
+  fail(tracker, A, 1_030_000)
+  fail(tracker, B, 1_031_000)
+  const second = fail(tracker, C, 1_032_000)
+  assert.deepEqual(rolledBack(second), [], 'A and B are failing on their own; C alone is no outage')
+  assert.equal(tracker.snapshot(1_032_000).suppressedUntil, suppressedUntil, 'not renewed')
 })
 
 test('once another seller answers, suppression is no longer renewed and lapses', () => {
@@ -299,7 +360,7 @@ test('a wall-clock jump reads as suspend, quarantines, and rolls back the storm'
   const wake = 1_000_200 + HEARTBEAT_MS + SUSPEND_JUMP_MS + 1_000
   const result = tracker.onHeartbeat(wake)
   assert.ok(result, 'expected the clock jump to be detected')
-  assert.deepEqual([...result.rollbackPeerIds].sort(), [A, B].sort())
+  assert.deepEqual([...result.keys()].sort(), [A, B].sort())
 
   const afterWake = fail(tracker, C, wake + 100)
   assert.deepEqual(afterWake.verdict, { escalate: false, suppressedBy: 'suspend-detected' })

@@ -129,23 +129,33 @@ test('a success clears the streak and releases the cooldown', () => {
   assert.equal(isCoolingDown(recovered, recovered.lastSuccessAt), false)
 })
 
-test('restorePeerFailureStreak puts back the streak and cooldown only', () => {
+test('restorePeerFailureStreak puts back the streak, its cooldown and its last counted failure only', () => {
   const before = escalatingFailures(3)
-  const after = recordPeerFailureEntry(before, 'request-failed', NOW + 10_000, true)
+  const after = recordPeerFailureEntry(before, 'seller-timeout', NOW + 10_000, true)
   const streakOf = (entry: PeerHealthEntry) => ({
     failureStreak: entry.failureStreak,
     windowStartedAt: entry.windowStartedAt,
     episodeStartedAt: entry.episodeStartedAt,
     cooldownUntil: entry.cooldownUntil,
+    lastFailureAt: entry.lastFailureAt,
   })
 
   const restored = restorePeerFailureStreak(after, before)
   assert.deepEqual(streakOf(restored), streakOf(before))
-  assert.equal(restored.lastFailureAt, after.lastFailureAt, 'diagnostics stay')
+  assert.equal(restored.lastReason, 'seller-timeout', 'diagnostics stay')
   assert.equal(restorePeerFailureStreak(restored, before), restored, 'an entry with nothing to change is kept as it is')
-  assert.deepEqual(streakOf(restorePeerFailureStreak(after, undefined)), {
-    failureStreak: 0, windowStartedAt: 0, episodeStartedAt: 0, cooldownUntil: 0,
-  })
+  const { lastFailureAt: _kept, ...zeroed } = streakOf(restorePeerFailureStreak(after, undefined))
+  assert.deepEqual(zeroed, { failureStreak: 0, windowStartedAt: 0, episodeStartedAt: 0, cooldownUntil: 0 })
+})
+
+test('after a rollback, the failure window runs from the last counted failure', () => {
+  const before = escalatingFailures(2) // the second counted failure at NOW + 2 s
+  const outage = recordPeerFailureEntry(before, 'request-failed', NOW + 240_000, true)
+  const restored = restorePeerFailureStreak(outage, before)
+
+  // Past five minutes from the last counted failure, within five of the rolled-back one.
+  const next = recordPeerFailureEntry(restored, 'request-failed', before.lastFailureAt + PEER_HEALTH_WINDOW_MS + 1_000, true)
+  assert.deepEqual({ streak: next.failureStreak, cooldownUntil: next.cooldownUntil }, { streak: 1, cooldownUntil: 0 })
 })
 
 test('isCoolingDown rejects an impossibly distant cooldown', () => {
