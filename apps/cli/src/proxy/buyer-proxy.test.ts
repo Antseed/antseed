@@ -2986,6 +2986,70 @@ test('an answer that comes after the user deleted the chat does not bring its se
   assert.equal(await turn('deleted-in-flight'), ranked.peerId)
 })
 
+test('a chat deleted while its turn is ranked does not get its last seller back', async () => {
+  const { proxy, calls } = makeRankedRoutingFixture([200])
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    calls.requests.push({ peer, request })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' } }] })) }
+  }
+  const turn = () => invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'ranked-chat' },
+    body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] },
+  }))
+  const remembered = () => [...((proxy as any)._warmTurns as Map<string, unknown>).keys()].some(key => key.endsWith('\0vpr:ranked-chat'))
+  assert.equal((await turn()).statusCode, 200)
+  assert.equal(remembered(), true)
+
+  const client = (proxy as any)._modelRoutingClient as ModelRoutingClientApi
+  const select = client.selectRoute!
+  client.selectRoute = async (...args) => {
+    const deleted = await invokeProxy(proxy, makeProxyRequest({
+      path: '/_antseed/conversations/update',
+      body: { id: 'vpr:ranked-chat', delete: true },
+    }))
+    assert.equal(deleted.statusCode, 200, deleted.body)
+    client.selectRoute = select
+    return select(...args)
+  }
+  assert.equal((await turn()).statusCode, 200)
+  assert.equal(calls.requests.length, 2)
+  assert.equal(remembered(), false)
+})
+
+test('of two overlapping turns of a chat, the seller whose whole reply finished last is remembered', { timeout: 10_000 }, async () => {
+  const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
+  assert.equal(await turn('overlap', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  const send = (proxy as any)._node.sendRequest
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  let slowStarted!: () => void
+  const started = new Promise<void>((resolve) => { slowStarted = resolve })
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === other.peerId) {
+      slowStarted()
+      await held
+    }
+    return send(peer, request)
+  }
+  const chat = (headers: Record<string, string> = {}) => invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'overlap', ...headers },
+    body: { model: 'kimi-k3', messages: [{ role: 'user', content: 'hello' }] },
+  }))
+  // The chat's own seller is slow; a turn sent meanwhile to the other seller finishes first.
+  const slow = chat()
+  await started
+  const quick = await chat({ 'x-antseed-prefer-peer': ranked.peerId })
+  assert.equal(quick.statusCode, 200, quick.body)
+  release()
+  const late = await slow
+  assert.equal(late.statusCode, 200, late.body)
+  ;(proxy as any)._node.sendRequest = send
+  await crowdOut('crowd')
+  assert.equal((proxy as any)._conversations.get('vpr:overlap'), null)
+  assert.equal(await turn('overlap'), other.peerId)
+})
+
 test('the last-answer memory keeps at most 10,000 chats and skips very long keys', () => {
   const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter())
   const warmTurns = (proxy as any)._warmTurns as Map<string, unknown>
