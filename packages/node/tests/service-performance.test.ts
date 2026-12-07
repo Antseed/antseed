@@ -300,3 +300,29 @@ describe('seller request handler', () => {
     expect(performance.firstTokenMsP50).toBeGreaterThanOrEqual(55);
   });
 });
+
+describe('SellerHealthBook samples without a first-token time', () => {
+  it('takes a stream speed from an answer whose start is unknown, and leaves the first-token time alone', () => {
+    const book = new SellerHealthBook();
+    book.recordSuccess('a'.repeat(40), 'm1', NOW, { firstTokenMs: 1_000, streamed: true });
+
+    book.recordSuccess('a'.repeat(40), 'm1', NOW, { firstTokenMs: null, streamMs: 10_000, outputTokens: 100, streamed: true });
+
+    const stats = book.stats('a'.repeat(40), 'm1', NOW)!;
+    expect(stats.successes).toBe(2);
+    expect(stats.firstTokenMs).toBe(1_000);
+    expect(stats.tokensPerSecond).toBe(10);
+  });
+
+  it('learns nothing but the success from an unstreamed answer whose start is unknown', () => {
+    const book = new SellerHealthBook();
+    book.recordSuccess('a'.repeat(40), 'm1', NOW, { firstTokenMs: 1_000, streamed: true });
+
+    book.recordSuccess('a'.repeat(40), 'm1', NOW, { firstTokenMs: null, outputTokens: 100, streamed: false });
+
+    const stats = book.stats('a'.repeat(40), 'm1', NOW)!;
+    expect(stats.successes).toBe(2);
+    expect(stats.firstTokenMs).toBe(1_000);
+    expect(stats.tokensPerSecond).toBeNull();
+  });
+});
