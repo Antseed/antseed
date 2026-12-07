@@ -637,7 +637,7 @@ export default function Chat() {
   const chatKeyId = context.data?.key.id ?? null
   const preview = useQuery({
     queryKey: ['chat-route-preview', workspace.id, chatKeyId, modelId],
-    queryFn: () => api.network.routePreview({ model: modelId!, key: chatKeyId! }),
+    queryFn: () => api.network.routePreview({ model: modelId!, key: chatKeyId!, stream: true }),
     enabled: Boolean(modelId && chatKeyId),
     staleTime: 30_000,
   })

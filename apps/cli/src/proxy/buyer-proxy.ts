@@ -1,4 +1,4 @@
-import { headerValue, isMultipartFormData, nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -551,13 +551,12 @@ function conversationKeySource(
  */
 function requestShape(request: SerializedHttpRequest): RouteRequestShape & { streamed: boolean } {
   const fields = extractRequestBodyFields(request.headers, request.body)
-  const parsedJson = isMultipartFormData(headerValue(request.headers, 'content-type')) ? undefined : fields
   const cap = [fields?.['max_tokens'], fields?.['max_completion_tokens'], fields?.['max_output_tokens']]
     .find((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
   return {
     inputTokens: Math.round(request.body.length / 4),
     outputTokens: Math.min(cap ?? 400, 2_000),
-    streamed: requestWantsStreaming(request.headers, request.body, parsedJson),
+    streamed: requestWantsStreaming(request.headers, request.body, fields),
   }
 }
 /**
@@ -1969,10 +1968,6 @@ export class BuyerProxy {
     return serviceId ? policyModelKey(serviceId) : null
   }
 
-  private _peerLatency(peerId: string, serviceId: string | null, streamed = false): number | null {
-    return observedFirstTokenMs(this._sellerHealth.stats(peerId, this._healthServiceKey(serviceId), this._now()), streamed)
-  }
-
   private _peerThroughput(peerId: string, serviceId: string | null): number | null {
     return this._sellerHealth.stats(peerId, this._healthServiceKey(serviceId), this._now())?.tokensPerSecond ?? null
   }
@@ -2196,6 +2191,8 @@ export class BuyerProxy {
       ? adaptive.ordered
       : [...candidates].sort((a, b) => Number(adaptive.scores.get(a)!.unhealthy) - Number(adaptive.scores.get(b)!.unhealthy))
     const healthOf = (candidate: (typeof ranked)[number]): AdaptiveRouteScore => adaptive.scores.get(candidate)!
+    const latencyOf = (candidate: (typeof ranked)[number]): number | null =>
+      observedFirstTokenMs(healthOf(candidate).stats, shape.streamed)
     let chainPosition: Map<string, number> | null = null
     // Without a gateway policy the buyer's own `preferFreePeers` still puts
     // free sellers first, as it does under one (where it is part of the
@@ -2207,7 +2204,7 @@ export class BuyerProxy {
         peerId: (candidate) => candidate.peerId,
         totalPrice: (candidate) => modelRouteTotalPrice(candidate),
         trustScore: (candidate) => this._modelTrust(candidate.peer, candidate.serviceId).trust,
-        latencyMs: (candidate) => this._peerLatency(candidate.peerId, candidate.serviceId, shape.streamed),
+        latencyMs: latencyOf,
         coolingDown: isCooling,
         unhealthy: (candidate) => healthOf(candidate).unhealthy,
       })
@@ -2261,7 +2258,7 @@ export class BuyerProxy {
         basis = reported && reportedSuccessPrior(reported) !== null ? ` (seller reports ${reported.requests} requests in the last hour)` : ' (no data yet)'
       }
       verdict.reasons.push(`success ~${Math.round(health.successProbability * 100)}%${basis}`)
-      const latency = this._peerLatency(candidate.peerId, candidate.serviceId, shape.streamed)
+      const latency = latencyOf(candidate)
       if (latency !== null) verdict.reasons.push(`first token ~${Math.round(latency)}ms`)
       const throughput = this._peerThroughput(candidate.peerId, candidate.serviceId)
       if (throughput !== null) verdict.reasons.push(`~${Math.round(throughput)} tok/s`)
@@ -2366,9 +2363,9 @@ export class BuyerProxy {
   }
 
   /** `GET /_antseed/route-preview`: what routing would do for a model-only request, ineligible sellers included. */
-  private async _routePreview(model: string, requestPolicy: RoutingPolicy | null): Promise<RoutePreviewCandidate[]> {
+  private async _routePreview(model: string, requestPolicy: RoutingPolicy | null, streamed = false): Promise<RoutePreviewCandidate[]> {
     const peers = await this._getPeers()
-    const plan = this._planChatModelRoutes(peers, model, requestPolicy)
+    const plan = this._planChatModelRoutes(peers, model, requestPolicy, null, undefined, streamed)
     const effective = plan.effectivePolicy
     const modelAllowed = policyAllowsModel(effective, model)
     // Routing never considers a service its seller announces as failing, so
@@ -2498,10 +2495,11 @@ export class BuyerProxy {
       }
       if (Object.keys(meaningfulPolicy(policy)).length === 0) policy = null
     }
+    const streamed = url.searchParams.get('stream') === 'true'
     // `buyer`: the top level of the chain (hard limits plus routing
     // preferences), so the console can show it (max pricing lives in the
     // router plugin's config).
-    sendJson(res, 200, { model, candidates: await this._routePreview(model, policy), buyer: this._buyerPolicy() })
+    sendJson(res, 200, { model, candidates: await this._routePreview(model, policy, streamed), buyer: this._buyerPolicy() })
   }
 
   /** `GET /_antseed/balances?identity=<name>`: on-chain balances of a buyer identity. */
@@ -4335,13 +4333,20 @@ export class BuyerProxy {
    * mean by routable. Without a protocol it covers every kind of model (images,
    * video, speech); with one it resolves the provider a request of that kind uses.
    */
-  private _planChatModelRoutes(peers: PeerInfo[], model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, openChannels?: () => Set<string> | null) {
+  private _planChatModelRoutes(
+    peers: PeerInfo[],
+    model: string,
+    requestPolicy: RoutingPolicy | null,
+    requestProtocol: ServiceApiProtocol | null = null,
+    openChannels?: () => Set<string> | null,
+    streamed = false,
+  ) {
     const request: SerializedHttpRequest = {
       requestId: randomUUID(),
       method: 'POST',
       path: '/v1/chat/completions',
       headers: { 'content-type': 'application/json' },
-      body: new TextEncoder().encode(JSON.stringify({ model })),
+      body: new TextEncoder().encode(JSON.stringify(streamed ? { model, stream: true } : { model })),
     }
     const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, 'strict')
     return this._planModelRoutes({

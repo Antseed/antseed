@@ -1,5 +1,5 @@
 import { isRouterOptions, shouldEmitDebugLine, type PeerInfo, type RouterOptions, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
-import { extractRequestBodyFields, nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter'
+import { extractRequestBodyFields, headerValue, isMultipartFormData, nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter'
 
 function isTruthyDebugValue(value: string | undefined): boolean {
   return ['1', 'true', 'yes', 'on'].includes((value ?? '').trim().toLowerCase())
@@ -223,7 +223,7 @@ export function summarizeErrorResponse(response: SerializedHttpResponse): string
 export function requestWantsStreaming(
   headers: Record<string, string>,
   body: Uint8Array,
-  parsedJson?: Record<string, unknown> | null,
+  bodyFields?: Record<string, unknown> | null,
 ): boolean {
   if (getHeader(headers, 'accept').toLowerCase().includes('text/event-stream')) {
     return true
@@ -233,7 +233,9 @@ export function requestWantsStreaming(
     return false
   }
 
-  const parsed = parsedJson === undefined ? parseJsonObject(body) : parsedJson
+  const parsed = bodyFields !== undefined && !isMultipartFormData(headerValue(headers, 'content-type'))
+    ? bodyFields
+    : parseJsonObject(body)
   return parsed?.stream === true
 }
 

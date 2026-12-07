@@ -7,6 +7,7 @@ import {
   scoreAdaptiveRoute,
   type AdaptiveOrderOptions,
   type AdaptiveRouteInput,
+  type RouteRequestShape,
   type SellerHealthStats,
 } from './seller-health.js';
 
@@ -18,9 +19,16 @@ type Seller = AdaptiveRouteInput;
 const seller = (seed: string, input: number, output: number, overrides: Partial<Seller> = {}): Seller => ({
   peerId: id(seed), serviceId: 'model-x', inputUsdPerMillion: input, outputUsdPerMillion: output, trustScore: 70, coolingDown: false, ...overrides,
 });
-const order = (sellers: Seller[], book: SellerHealthBook, random = () => 0, now = NOW) =>
-  orderAdaptiveRoutes(sellers, (s) => s, book, SHAPE, { now, random, explorationRate: 0 });
-const first = (sellers: Seller[], book: SellerHealthBook, random?: () => number) => order(sellers, book, random).ordered[0]!.peerId[0];
+const order = (
+  sellers: Seller[],
+  book: SellerHealthBook,
+  options: Partial<AdaptiveOrderOptions> = {},
+  shape: RouteRequestShape = SHAPE,
+) => orderAdaptiveRoutes(sellers, (s) => s, book, shape, {
+  now: NOW, random: () => 0, explorationRate: 0, ...options,
+});
+const first = (sellers: Seller[], book: SellerHealthBook, random?: () => number) =>
+  order(sellers, book, random ? { random } : {}).ordered[0]!.peerId[0];
 /** What routing makes of free sellers for a 500-token answer: their order, best first, the sharing pool, and the seconds it expects of each. */
 const for500Tokens = (
   book: SellerHealthBook,
@@ -28,12 +36,11 @@ const for500Tokens = (
   spread: Pick<AdaptiveOrderOptions, 'spreadTolerance'> = { spreadTolerance: 0 },
   streamed?: boolean,
 ) => {
-  const result = orderAdaptiveRoutes(
+  const result = order(
     sellers,
-    (s) => s,
     book,
+    spread,
     { inputTokens: 1_000, outputTokens: 500, ...(streamed !== undefined ? { streamed } : {}) },
-    { now: NOW, random: () => 0, explorationRate: 0, ...spread },
   );
   return {
     order: result.ordered.map((s) => s.peerId[0]),
@@ -74,7 +81,7 @@ describe('seller health', () => {
     const broken = new SellerHealthBook();
     for (let i = 0; i < 6; i += 1) broken.recordFailure(cheap.peerId, 'model-x', NOW, 'HTTP 403');
     expect(order([cheap, pricier], broken).scores.get(cheap)!.unhealthy).toBe(true);
-    expect(order([cheap, pricier], broken, () => 0, NOW + 4 * SELLER_HEALTH_HALF_LIFE_MS).scores.get(cheap)!.unhealthy).toBe(false);
+    expect(order([cheap, pricier], broken, { now: NOW + 4 * SELLER_HEALTH_HALF_LIFE_MS }).scores.get(cheap)!.unhealthy).toBe(false);
   });
 
   it('a recovered seller comes back as soon as it serves again', () => {
@@ -323,6 +330,28 @@ describe('seller health', () => {
     expect(adaptiveFirstTokenTimeoutMs(book.stats(c.peerId, c.serviceId, NOW), 400, true)).toBe(40_000);
   });
 
+  it('the first fast stream after restoring legacy state does not cut an established streaming deadline to the minimum', () => {
+    const legacy = [[`${id('a')}|model-x`, {
+      successes: 10,
+      failures: 0,
+      decayedAt: NOW,
+      firstTokenMs: 20_000,
+      tokensPerSecond: 50,
+      lastSuccessAt: NOW,
+      lastFailureAt: 0,
+      lastFailureReason: null,
+    }]];
+    const book = SellerHealthBook.parse(legacy, NOW);
+    const a = seller('a', 0, 0);
+    // One fast post-upgrade stream (1 s): blended EMA moves from 20 s to 14.3 s (57.2 s deadline),
+    // and streamFirstTokenMs has only 1 sample so it cannot cut the deadline to 30 s.
+    streamedAt(book, a, 50, 1_000);
+    expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, a.serviceId, NOW), 400, true)).toBe(57_200);
+    // A second fast stream establishes the new streaming baseline.
+    streamedAt(book, a, 50, 1_000);
+    expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, a.serviceId, NOW), 400, true)).toBe(30_000);
+  });
+
   it('network start-time fallback follows the request mode so unmeasured sellers do not jump ahead on buffered requests', () => {
     const book = new SellerHealthBook();
     const known = seller('a', 0, 0), unknown = seller('b', 0, 0);
@@ -428,6 +457,7 @@ describe('seller health', () => {
     const restored = () => SellerHealthBook.parse(raw, NOW).stats(id('a'), 'model-x', NOW)!;
     expect(restored().provenTokensPerSecond).toBeCloseTo(100);
     expect(restored().streamFirstTokenMs).toBeCloseTo(500);
+    expect(restored().streamFirstTokenSamples).toBe(1);
     for (const malformed of [0, -5, 'fast', null]) {
       raw[0]![1]['provenTokensPerSecond'] = malformed;
       expect(restored().provenTokensPerSecond).toBeNull();
@@ -435,12 +465,15 @@ describe('seller health', () => {
     for (const malformed of [-5, 'fast', null]) {
       raw[0]![1]['streamFirstTokenMs'] = malformed;
       expect(restored().streamFirstTokenMs).toBeNull();
+      expect(restored().streamFirstTokenSamples).toBe(0);
     }
     // A state file written before these figures existed.
     delete raw[0]![1]['provenTokensPerSecond'];
     delete raw[0]![1]['streamFirstTokenMs'];
+    delete raw[0]![1]['streamFirstTokenSamples'];
     expect(restored().provenTokensPerSecond).toBeNull();
     expect(restored().streamFirstTokenMs).toBeNull();
+    expect(restored().streamFirstTokenSamples).toBe(0);
   });
 
   it('keeps each conversation on one seller while different conversations spread', () => {
@@ -469,7 +502,7 @@ describe('seller health', () => {
     const book = new SellerHealthBook();
     const open = seller('a', 0.11, 0.33, { channelOpen: true });
     const closedCheaper = seller('b', 0.1, 0.3, { channelOpen: false });
-    const firsts = new Set(Array.from({ length: 50 }, (_, i) => order([open, closedCheaper], book, () => i / 50).ordered[0]!.peerId[0]));
+    const firsts = new Set(Array.from({ length: 50 }, (_, i) => order([open, closedCheaper], book, { random: () => i / 50 }).ordered[0]!.peerId[0]));
     expect([...firsts]).toEqual(['a']);
     const closedMuchCheaper = seller('c', 0.001, 0.001, { channelOpen: false });
     const shape = { inputTokens: 500_000, outputTokens: 200 };
@@ -503,7 +536,7 @@ describe('seller health', () => {
     const roomy = seller('b', 0.105, 0.31);
     const roomier = seller('c', 0.106, 0.31);
     for (let i = 0; i < 20; i += 1) {
-      const ordered = order([full, roomy, roomier], book, () => i / 20).ordered.map((s) => s.peerId[0]);
+      const ordered = order([full, roomy, roomier], book, { random: () => i / 20 }).ordered.map((s) => s.peerId[0]);
       expect(ordered[0]).not.toBe('a');
       expect(ordered.indexOf('a')).toBe(2);
     }

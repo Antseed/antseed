@@ -666,6 +666,10 @@ test('GET route-preview sends the resolved policy and enriches candidates', asyn
   const sent = lastRequest(buyer, (url) => url.startsWith('/_antseed/route-preview'))
   assert.equal(sent?.url, '/_antseed/route-preview?model=open-model-a')
   assert.deepEqual(decodePolicyHeader(String(sent?.headers[ROUTING_POLICY_HEADER])), preview.policy)
+
+  await call(setup(), 'GET', '/route-preview?model=open-model-a&key=key_team&stream=true', member)
+  const sentStreamed = lastRequest(buyer, (url) => url.startsWith('/_antseed/route-preview'))
+  assert.equal(sentStreamed?.url, '/_antseed/route-preview?model=open-model-a&stream=true')
 })
 
 test('candidate enrichment passes the buyer\'s selection numbers through and drops malformed ones', () => {

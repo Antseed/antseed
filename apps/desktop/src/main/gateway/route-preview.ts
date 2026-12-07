@@ -98,7 +98,7 @@ export async function fetchRoutePreview(endpoint: GatewayEndpoint, model: string
   if (!options.force && cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.preview;
 
   const request = async (renew: boolean): Promise<Response> => fetch(
-    `${endpoint.origin}/console/api/route-preview?model=${encodeURIComponent(modelId)}`,
+    `${endpoint.origin}/console/api/route-preview?model=${encodeURIComponent(modelId)}&stream=true`,
     {
       headers: { cookie: await sessionCookie(endpoint, renew), accept: 'application/json' },
       redirect: 'error',

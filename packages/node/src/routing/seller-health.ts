@@ -83,6 +83,8 @@ export type SellerHealthStats = {
    * the 10% floor) do not displace directly measured streaming latency.
    */
   streamFirstTokenMs?: number | null
+  /** Number of timed streaming answers reflected in `streamFirstTokenMs`. */
+  streamFirstTokenSamples?: number
   /** Typical output speed once the answer streams. */
   tokensPerSecond: number | null
   /**
@@ -119,6 +121,7 @@ function emptyStats(now: number): SellerHealthStats {
     decayedAt: now,
     firstTokenMs: null,
     streamFirstTokenMs: null,
+    streamFirstTokenSamples: 0,
     tokensPerSecond: null,
     provenTokensPerSecond: null,
     lastSuccessAt: 0,
@@ -189,6 +192,7 @@ export class SellerHealthBook {
         if (firstTokenMs !== null) {
           next.firstTokenMs = ema(stats.firstTokenMs, firstTokenMs)
           next.streamFirstTokenMs = ema(stats.streamFirstTokenMs ?? null, firstTokenMs)
+          next.streamFirstTokenSamples = Math.min(1e6, (stats.streamFirstTokenSamples ?? 0) + 1)
         }
         if (enoughOutput && streamMs !== null && streamMs > 0) {
           next.tokensPerSecond = ema(stats.tokensPerSecond, outputTokens / (streamMs / 1000))
@@ -289,12 +293,17 @@ export class SellerHealthBook {
       const lastSuccessAt = finiteNonNegative(value.lastSuccessAt) ? Math.min(value.lastSuccessAt, now) : 0
       const lastFailureAt = finiteNonNegative(value.lastFailureAt) ? Math.min(value.lastFailureAt, now) : 0
       if (now - Math.max(lastSuccessAt, lastFailureAt) >= RETENTION_MS) continue
+      const streamFirstTokenMs = finiteNonNegative(value.streamFirstTokenMs) ? value.streamFirstTokenMs : null
+      const streamFirstTokenSamples = streamFirstTokenMs !== null && finiteNonNegative(value.streamFirstTokenSamples)
+        ? Math.min(Math.floor(value.streamFirstTokenSamples), 1e6)
+        : 0
       book._entries.set(item[0], {
         successes: finiteNonNegative(value.successes) ? Math.min(value.successes, 1e6) : 0,
         failures: finiteNonNegative(value.failures) ? Math.min(value.failures, 1e6) : 0,
         decayedAt,
         firstTokenMs: finiteNonNegative(value.firstTokenMs) ? value.firstTokenMs : null,
-        streamFirstTokenMs: finiteNonNegative(value.streamFirstTokenMs) ? value.streamFirstTokenMs : null,
+        streamFirstTokenMs,
+        streamFirstTokenSamples,
         tokensPerSecond: positiveThroughputOrNull(value.tokensPerSecond),
         provenTokensPerSecond: positiveThroughputOrNull(value.provenTokensPerSecond),
         lastSuccessAt,
@@ -574,7 +583,11 @@ function rendezvousPick<T>(pool: T[], weights: number[], peerId: (candidate: T) 
  */
 export function adaptiveFirstTokenTimeoutMs(stats: SellerHealthStats | null, expectedOutputTokens: number, streamed: boolean): number | null {
   if (!stats || stats.successes < 2) return null
-  const firstTokenMs = observedFirstTokenMs(stats, streamed)
+  // Require at least two timed streams before letting streamFirstTokenMs replace
+  // the persisted baseline, so one fast post-upgrade stream cannot cut an
+  // established seller's deadline to the minimum.
+  const useStreamStart = streamed && (stats.streamFirstTokenSamples ?? 0) >= 2
+  const firstTokenMs = observedFirstTokenMs(stats, useStreamStart)
   if (firstTokenMs === null) return null
   // A timeout that is too short fails an answer that would have come, and the
   // expected tokens are a guess: count only a speed measured on streams, not

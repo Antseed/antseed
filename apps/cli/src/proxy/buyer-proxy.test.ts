@@ -7154,7 +7154,7 @@ test('peer health lists the speed a seller proved beside the one measured on its
   assert.equal(entry?.tokensPerSecond, null)
 })
 
-test('latency policy sorting and route explanations use measured streaming start time for streaming requests', () => {
+test('latency policy sorting and route explanations use measured streaming start time for streaming requests', async () => {
   const clock = makeTestClock()
   const { cheap: fastStreamer, pricier: slowStreamer } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([fastStreamer, slowStreamer], [fastStreamer, slowStreamer], permissiveRouter(), clock.now, priceAndTrustPreferences)
@@ -7191,6 +7191,13 @@ test('latency policy sorting and route explanations use measured streaming start
   const fastVerdict = planned.verdicts.find((v) => v.peer.peerId === fastStreamer.peerId)
   assert.equal(fastVerdict?.selection?.firstTokenMs, 500)
   assert.ok(fastVerdict?.reasons.includes('first token ~500ms'))
+
+  // A streaming route preview matches deterministic streaming dispatch, while the default preview stays buffered.
+  const streamedPreview = await proxy['_routePreview']('gpt-5', { sort: 'latency' }, true)
+  assert.deepEqual(streamedPreview.map((c) => c.peerId), planned.candidates.map((c) => c.peerId))
+  assert.equal(streamedPreview[0]?.selection?.firstTokenMs, 500)
+  const bufferedPreview = await proxy['_routePreview']('gpt-5', { sort: 'latency' })
+  assert.equal(bufferedPreview[0]?.peerId, slowStreamer.peerId)
 })
 
 test('a stream that breaks after its headers does not prove an earlier rejection, and counts against the broken seller', async () => {
@@ -7628,7 +7635,7 @@ test('seller health survives a restart', async () => {
     await (first as any).stop()
     const second = new BuyerProxy({ port: 0, dataDir, node: { router: null } as any, now: clock.now })
     await (second as any)._hydratePeersFromStateFile()
-    assert.equal((second as any)._peerLatency('a'.repeat(40), 'gpt-5'), null)
+    assert.equal((second as any)._sellerHealth.stats('a'.repeat(40), (second as any)._healthServiceKey('gpt-5'), clock.now())?.firstTokenMs ?? null, null)
     assert.equal((second as any)._sellerHealth.stats('a'.repeat(40), (second as any)._healthServiceKey('gpt-5'), clock.now()).failures, 1)
   } finally {
     await rm(dataDir, { recursive: true, force: true })
