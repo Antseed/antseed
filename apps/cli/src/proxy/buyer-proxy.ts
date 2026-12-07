@@ -168,6 +168,7 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
+import { WarmTurnMemory, type WarmTurnClaim } from './warm-turn-memory.js'
 import { hasStreamError, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
@@ -1463,26 +1464,16 @@ function sendUnknownBuyerIdentity(res: ServerResponse): void {
   sendJson(res, 404, { ok: false, error: 'Unknown buyer identity' })
 }
 
-/** How long a chat's last answering seller is remembered for its next turn. */
-const WARM_TURN_TTL_MS = 5 * 60_000
-/** Most chats remembered at once; the oldest go first. */
-const MAX_WARM_TURNS = 10_000
-/** A chat with a longer key (identity and session key) is not remembered. */
-const MAX_WARM_TURN_KEY_LENGTH = 1_024
-
 /**
- * A turn's right to make its seller the chat's last answer, held from before the turn is ranked
- * or sent until its reply closes: lost when the user changes or deletes the chat's route meanwhile.
+ * A tracked chat's turn as dispatch records it: the chat, the pin it was routed under
+ * (a chat switched while the turn is in flight keeps the new route), who pays for it,
+ * and its claim on the chat's last answer.
  */
-type WarmTurnClaim = { live: boolean }
-
-/**
- * A chat's key in the last-answer memory, under the buyer identity that pays
- * for it. Encoded so that no identity or chat id, whatever it contains, gives
- * another pair's key.
- */
-function warmTurnKey(buyerIdentity: string | undefined, conversationId: string): string {
-  return JSON.stringify([buyerIdentity ?? '', conversationId])
+type TrackedTurn = {
+  conversationId: string
+  pinAtRouting: string | null
+  buyerIdentity: string | undefined
+  claim: WarmTurnClaim
 }
 
 export class BuyerProxy {
@@ -1562,10 +1553,8 @@ export class BuyerProxy {
   private _sellerHealth = new SellerHealthBook()
   /** Requests in flight per seller, to stop sending a seller more than it says it can take at once. */
   private readonly _inFlightBySeller = new Map<string, number>()
-  /** Each chat's last answered turn (by warmTurnKey): the chat, which seller answered it, and when (_now). Oldest first. */
-  private readonly _warmTurns = new Map<string, { conversationId: string; seller: string; at: number }>()
-  /** The claims of the replies still open, by conversation id (see _claimWarmTurn). */
-  private readonly _warmTurnClaims = new Map<string, Set<WarmTurnClaim>>()
+  /** Which seller answered each chat's last turn, beyond the conversation store's latest chats. */
+  private readonly _warmTurns = new WarmTurnMemory(() => this._now())
   private _peerStatePersistTimer: ReturnType<typeof setTimeout> | null = null
   /** performance.now() when the last peer state write was queued, so a wall-clock jump can't stretch the interval. */
   private _lastPeerStateQueuedAt: number | null = null
@@ -3770,7 +3759,7 @@ export class BuyerProxy {
         return
       }
       if (parsed.delete === true) {
-        this._forgetWarmTurns(id)
+        this._warmTurns.forgetConversation(id)
         const removed = this._conversations.remove(id)
         res.writeHead(removed ? 200 : 404, { 'content-type': 'application/json' })
         res.end(JSON.stringify(removed ? { ok: true } : { ok: false, error: 'Unknown conversation' }))
@@ -3796,7 +3785,7 @@ export class BuyerProxy {
         }
         const selection = parsed.routingSelection as ConversationRouterSelection | null
         conversation = this._conversations.setRoutingSelection(id, selection)!
-        this._forgetWarmTurns(id)
+        this._warmTurns.forgetConversation(id)
       }
       if ('pinnedModel' in parsed) {
         const pin = typeof parsed.pinnedModel === 'string' ? parsed.pinnedModel.trim() : ''
@@ -3809,7 +3798,7 @@ export class BuyerProxy {
         // desktop's re-point sweep skips those; everything else stays 'auto'.
         const peerSource = parsed.peerSource === 'user' ? 'user' : 'auto'
         conversation = this._conversations.setPinnedModel(id, pin.length > 0 ? pin : null, peerSource)
-        this._forgetWarmTurns(id)
+        this._warmTurns.forgetConversation(id)
         log(`Conversation ${id.slice(0, 40)} pin: ${pin || 'cleared'}${pin ? ` (${peerSource})` : ''}`)
       }
       if ('label' in parsed) {
@@ -4715,8 +4704,8 @@ export class BuyerProxy {
   ): Promise<void> {
     const { request, requiredParameters, requestPolicy, signal, routingConversationKey, spendAttributionTag } = context
     const conversationId = this._trackRouterConversation(context)
-    // Taken before ranking, so a chat deleted meanwhile does not get its last seller back.
-    const warmClaim = conversationId ? this._claimWarmTurn(res, conversationId) : null
+    // Claimed before ranking, so a chat deleted meanwhile does not get its last seller back.
+    const chat = conversationId ? { conversationId, claim: this._warmTurns.claimReply(conversationId, res) } : null
     if (conversationId && selection.service) this._conversations.setLastRouter(conversationId, `${selection.service.peerId}@${selection.service.serviceId}`)
     // Merged into whatever answer this request gets, so a gateway can tell routed requests (and failed rankings) apart.
     if (selection.service) {
@@ -4780,7 +4769,7 @@ export class BuyerProxy {
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, request.requestId)
-      const result = await this._dispatchInference(res, context, attempt, conversationId, warmClaim)
+      const result = await this._dispatchInference(res, context, attempt, chat)
       if (result.done) return
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
@@ -4955,7 +4944,7 @@ export class BuyerProxy {
         )
         if (explicitConversationPin) {
           // A new pin is the user's route change: turns still open must not overwrite it in the last-answer memory.
-          if (known?.pinnedModel !== resolvedModel) this._forgetWarmTurns(tracked.id)
+          if (known?.pinnedModel !== resolvedModel) this._warmTurns.forgetConversation(tracked.id)
           this._conversations.setPinnedModel(tracked.id, resolvedModel, 'user')
         }
         trackedConversationId = tracked.id
@@ -4990,83 +4979,25 @@ export class BuyerProxy {
   }
 
   /**
-   * The seller that answered a chat's last turn within WARM_TURN_TTL_MS, or
-   * null. Kept apart from the conversation store, which holds only the latest
-   * MAX_CONVERSATIONS chats, and forgotten when the user changes the chat's
-   * route. `key` is from warmTurnKey.
-   */
-  private _warmSeller(key: string): string | null {
-    const last = this._warmTurns.get(key)
-    return last !== undefined && this._now() - last.at < WARM_TURN_TTL_MS ? last.seller : null
-  }
-
-  private _noteAnsweredTurn(key: string, conversationId: string, peerId: string): void {
-    if (key.length > MAX_WARM_TURN_KEY_LENGTH) return
-    const now = this._now()
-    this._warmTurns.delete(key)
-    for (const [oldKey, last] of this._warmTurns) {
-      if (now - last.at < WARM_TURN_TTL_MS && this._warmTurns.size < MAX_WARM_TURNS) break
-      this._warmTurns.delete(oldKey)
-    }
-    this._warmTurns.set(key, { conversationId, seller: peerId.toLowerCase(), at: now })
-  }
-
-  /**
-   * Forget a chat's last answer under every buyer identity, once the user changes or deletes its
-   * route, and any its open replies would write.
-   */
-  private _forgetWarmTurns(conversationId: string): void {
-    for (const [key, last] of this._warmTurns) {
-      if (last.conversationId === conversationId) this._warmTurns.delete(key)
-    }
-    for (const claim of this._warmTurnClaims.get(conversationId) ?? []) claim.live = false
-  }
-
-  /**
-   * A claim for this turn on its chat's last answer, taken before the turn is ranked or sent and held
-   * until its reply closes. Only the user's own route changes and deletion drop it: a deleted chat
-   * looks the same as one the store dropped, and a pin another turn of the chat set is no change by
-   * the user.
-   */
-  private _claimWarmTurn(res: ServerResponse, conversationId: string): WarmTurnClaim {
-    if (res.closed) return { live: false }
-    const claim: WarmTurnClaim = { live: true }
-    let claims = this._warmTurnClaims.get(conversationId)
-    if (!claims) {
-      claims = new Set()
-      this._warmTurnClaims.set(conversationId, claims)
-    }
-    claims.add(claim)
-    const held = claims
-    res.once('close', () => {
-      held.delete(claim)
-      if (held.size === 0 && this._warmTurnClaims.get(conversationId) === held) this._warmTurnClaims.delete(conversationId)
-    })
-    return claim
-  }
-
-  /**
    * Records the chat's route, and makes it the chat's last answer when the
    * dispatch was a complete answer, once Node has finished writing the reply:
    * one cut off on its way is not an answer. That answer also goes to the
-   * last-answer memory (`warm`: its key and this turn's claim), unless the
-   * user changed or deleted the chat's route meanwhile.
+   * last-answer memory, unless the user changed or deleted the chat's route
+   * meanwhile (the turn's claim).
    */
   private _recordConversationRoute(
     res: ServerResponse,
-    conversationId: string,
+    turn: TrackedTurn,
     peerId: string,
     serviceId: string,
-    pinAtRouting: string | null,
     result: Extract<PeerDispatchResult, { done: true }>,
-    warm: { key: string; claim: WarmTurnClaim } | null,
   ): void {
     const route = `${peerId}@${serviceId}`
-    this._conversations.recordRoutedModel(conversationId, route, pinAtRouting)
+    this._conversations.recordRoutedModel(turn.conversationId, route, turn.pinAtRouting)
     if (!isCompleteDispatchAnswer(result, res.statusCode)) return
     const recordAnswer = (): void => {
-      this._conversations.recordAnswer(conversationId, route)
-      if (warm?.claim.live) this._noteAnsweredTurn(warm.key, conversationId, peerId)
+      this._conversations.recordAnswer(turn.conversationId, route)
+      if (turn.claim.live) this._warmTurns.recordAnswer(turn.buyerIdentity, turn.conversationId, peerId)
     }
     if (res.writableFinished) recordAnswer()
     else res.once('finish', recordAnswer)
@@ -5078,8 +5009,10 @@ export class BuyerProxy {
     if (!prepared) return
     // No router chose this turn's model.
     if (prepared.conversationId) this._conversations.setLastRouter(prepared.conversationId, null)
-    const warmClaim = prepared.conversationId ? this._claimWarmTurn(res, prepared.conversationId) : null
-    const result = await this._dispatchInference(res, context, prepared.request, prepared.conversationId, warmClaim)
+    const chat = prepared.conversationId
+      ? { conversationId: prepared.conversationId, claim: this._warmTurns.claimReply(prepared.conversationId, res) }
+      : null
+    const result = await this._dispatchInference(res, context, prepared.request, chat)
     if (!result.done) writeDispatchFailure(res, result)
   }
 
@@ -5091,25 +5024,24 @@ export class BuyerProxy {
     res: ServerResponse,
     context: BuyerDispatchContext,
     request: SerializedHttpRequest,
-    trackedConversationId: string | null,
-    /** The turn's claim on the chat's last answer (_claimWarmTurn), for a tracked chat. */
-    warmClaim: WarmTurnClaim | null,
+    /** The tracked chat, with the turn's claim on its last answer (WarmTurnMemory.claimReply). */
+    chat: { conversationId: string; claim: WarmTurnClaim } | null,
   ): Promise<PeerDispatchResult> {
-    // A chat switched while this request is in flight must keep the new route.
-    const conversationPinAtRouting = trackedConversationId
-      ? this._conversations.get(trackedConversationId)?.pinnedModel ?? null
+    const turn: TrackedTurn | null = chat
+      ? {
+        ...chat,
+        pinAtRouting: this._conversations.get(chat.conversationId)?.pinnedModel ?? null,
+        buyerIdentity: request.headers[BUYER_IDENTITY_HEADER],
+      }
       : null
 
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
     const { requiredParameters, requestPolicy, signal, effectivePinnedPeer, routingConversationKey } = context
-    const warm = trackedConversationId && warmClaim
-      ? { key: warmTurnKey(request.headers[BUYER_IDENTITY_HEADER], trackedConversationId), claim: warmClaim }
-      : null
     // A chat's turn prefers its stored route, else the seller that answered its
     // last turn: the store keeps only the latest MAX_CONVERSATIONS chats.
     const preferredConversationPeerId = context.preferredConversationPeerId
-      ?? (warm ? this._warmSeller(warm.key) : null)
+      ?? (turn ? this._warmTurns.lookup(turn.buyerIdentity, turn.conversationId) : null)
     const {
       body: servicePinBody,
       headers: servicePinHeaders,
@@ -5465,8 +5397,8 @@ export class BuyerProxy {
             countFailures(answered ? selected.peer.peerId : null)
             // Only a seller that answered becomes the chat's route: an error
             // must not pin later turns to it.
-            if (trackedConversationId && answered) {
-              this._recordConversationRoute(res, trackedConversationId, selected.peer.peerId, selected.serviceId, conversationPinAtRouting, result, warm)
+            if (turn && answered) {
+              this._recordConversationRoute(res, turn, selected.peer.peerId, selected.serviceId, result)
             }
             return result
           }
@@ -5731,10 +5663,10 @@ export class BuyerProxy {
     )
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     if (trace && result.done && result.interrupted) trace.interrupted = result.interrupted
-    if (result.done && trackedConversationId && pinnedServiceId) {
+    if (result.done && turn && pinnedServiceId) {
       // A cancelled, broken, empty or failed answer still leaves the chat on its
       // pinned seller, but only a whole answer makes it the one that answered last.
-      this._recordConversationRoute(res, trackedConversationId, selectedPeer.peerId, pinnedServiceId, conversationPinAtRouting, result, warm)
+      this._recordConversationRoute(res, turn, selectedPeer.peerId, pinnedServiceId, result)
     }
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it.

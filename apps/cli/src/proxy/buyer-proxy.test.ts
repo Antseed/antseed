@@ -32,6 +32,7 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore } from './conversation-store.js'
+import { WarmTurnMemory } from './warm-turn-memory.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
@@ -2878,7 +2879,7 @@ test('a chat the conversation store dropped still goes to the seller that answer
   assert.equal(await turn('kept-chat', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
   assert.equal(await turn('expired-chat', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
   await crowdOut('crowd')
-  assert.equal((proxy as any)._conversations.get('vpr:kept-chat'), null)
+  assert.equal(conversationStoreForTest(proxy).get('vpr:kept-chat'), null)
 
   // The 51st live chat's next turn.
   assert.equal(await turn('kept-chat'), other.peerId)
@@ -2887,7 +2888,8 @@ test('a chat the conversation store dropped still goes to the seller that answer
   clock.advance(5 * 60_000)
   assert.equal(await turn('expired-chat'), ranked.peerId)
   await crowdOut('crowd-later')
-  assert.ok((proxy as any)._warmTurns.size <= 51, `old answers kept: ${(proxy as any)._warmTurns.size}`)
+  const remembered = ((proxy as any)._warmTurns as WarmTurnMemory).size
+  assert.ok(remembered <= 51, `old answers kept: ${remembered}`)
 })
 
 test('a chat answered through a pin is remembered with the pinned seller', async () => {
@@ -2924,22 +2926,27 @@ test('a dropped chat\'s last seller is remembered per buyer identity', async () 
   assert.equal(await turn('shared-key', teamA), other.peerId)
 })
 
-test('an answer that comes after the user cleared the chat\'s route does not bring it back', async () => {
-  const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
-  assert.equal(await turn('cleared-in-flight', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
-  const send = (proxy as any)._node.sendRequest
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
-    const cleared = await invokeProxy(proxy, makeProxyRequest({
-      path: '/_antseed/conversations/update',
-      body: { id: 'vpr:cleared-in-flight', pinnedModel: '' },
-    }))
-    assert.equal(cleared.statusCode, 200, cleared.body)
-    ;(proxy as any)._node.sendRequest = send
-    return send(peer, request)
-  }
-  assert.equal(await turn('cleared-in-flight'), other.peerId)
-  assert.equal(await turn('cleared-in-flight'), ranked.peerId)
-})
+for (const [name, session, update] of [
+  ['an answer that comes after the user cleared the chat\'s route does not bring it back', 'cleared-in-flight', { pinnedModel: '' }],
+  ['an answer that comes after the user deleted the chat does not bring its seller back', 'deleted-in-flight', { delete: true }],
+] as const) {
+  test(name, async () => {
+    const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+    assert.equal(await turn(session, { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+    const send = (proxy as any)._node.sendRequest
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      const updated = await invokeProxy(proxy, makeProxyRequest({
+        path: '/_antseed/conversations/update',
+        body: { id: `vpr:${session}`, ...update },
+      }))
+      assert.equal(updated.statusCode, 200, updated.body)
+      ;(proxy as any)._node.sendRequest = send
+      return send(peer, request)
+    }
+    assert.equal(await turn(session), other.peerId)
+    assert.equal(await turn(session), ranked.peerId)
+  })
+}
 
 test('an unfinished reply does not replace the seller of a chat\'s last whole reply', async () => {
   const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
@@ -2965,25 +2972,8 @@ test('an unfinished reply does not replace the seller of a chat\'s last whole re
   assert.equal(cut.statusCode, 200, cut.body)
   assert.equal(streamedBy, ranked.peerId)
   await crowdOut('crowd')
-  assert.equal((proxy as any)._conversations.get('vpr:cut-chat'), null)
+  assert.equal(conversationStoreForTest(proxy).get('vpr:cut-chat'), null)
   assert.equal(await turn('cut-chat'), other.peerId)
-})
-
-test('an answer that comes after the user deleted the chat does not bring its seller back', async () => {
-  const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
-  assert.equal(await turn('deleted-in-flight', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
-  const send = (proxy as any)._node.sendRequest
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
-    const deleted = await invokeProxy(proxy, makeProxyRequest({
-      path: '/_antseed/conversations/update',
-      body: { id: 'vpr:deleted-in-flight', delete: true },
-    }))
-    assert.equal(deleted.statusCode, 200, deleted.body)
-    ;(proxy as any)._node.sendRequest = send
-    return send(peer, request)
-  }
-  assert.equal(await turn('deleted-in-flight'), other.peerId)
-  assert.equal(await turn('deleted-in-flight'), ranked.peerId)
 })
 
 test('a chat deleted while its turn is ranked does not get its last seller back', async () => {
@@ -2997,7 +2987,7 @@ test('a chat deleted while its turn is ranked does not get its last seller back'
     headers: { 'x-vpr-session-id': 'ranked-chat' },
     body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] },
   }))
-  const remembered = () => [...((proxy as any)._warmTurns as Map<string, { conversationId: string }>).values()].some(last => last.conversationId === 'vpr:ranked-chat')
+  const remembered = () => ((proxy as any)._warmTurns as WarmTurnMemory).lookup(undefined, 'vpr:ranked-chat') !== null
   assert.equal((await turn()).statusCode, 200)
   assert.equal(remembered(), true)
 
@@ -3046,7 +3036,7 @@ test('of two overlapping turns of a chat, the seller whose whole reply finished 
   assert.equal(late.statusCode, 200, late.body)
   ;(proxy as any)._node.sendRequest = send
   await crowdOut('crowd')
-  assert.equal((proxy as any)._conversations.get('vpr:overlap'), null)
+  assert.equal(conversationStoreForTest(proxy).get('vpr:overlap'), null)
   assert.equal(await turn('overlap'), other.peerId)
 })
 
@@ -3061,19 +3051,19 @@ test('a route change forgets only its own chat\'s last seller, whatever other ch
   }))
   assert.equal(cleared.statusCode, 200, cleared.body)
   await crowdOut('crowd')
-  assert.equal((proxy as any)._conversations.get('vpr:lookalike\0vpr:gw'), null)
+  assert.equal(conversationStoreForTest(proxy).get('vpr:lookalike\0vpr:gw'), null)
   assert.equal(await turn('lookalike\0vpr:gw'), other.peerId)
   assert.equal(await turn('gw'), ranked.peerId)
 })
 
 test('the last-answer memory keeps at most 10,000 chats and skips very long keys', () => {
-  const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter())
-  const warmTurns = (proxy as any)._warmTurns as Map<string, unknown>
-  for (let i = 0; i <= 10_000; i += 1) (proxy as any)._noteAnsweredTurn(`key-${i}`, `vpr:chat-${i}`, 'a'.repeat(40))
-  assert.equal(warmTurns.size, 10_000)
-  assert.equal(warmTurns.has('key-0'), false)
-  ;(proxy as any)._noteAnsweredTurn('x'.repeat(1_025), 'vpr:long', 'a'.repeat(40))
-  assert.equal(warmTurns.has('x'.repeat(1_025)), false)
+  const memory = new WarmTurnMemory(() => 0)
+  for (let i = 0; i <= 10_000; i += 1) memory.recordAnswer(undefined, `vpr:chat-${i}`, 'a'.repeat(40))
+  assert.equal(memory.size, 10_000)
+  assert.equal(memory.lookup(undefined, 'vpr:chat-0'), null)
+  assert.equal(memory.lookup(undefined, 'vpr:chat-10000'), 'a'.repeat(40))
+  memory.recordAnswer(undefined, `vpr:${'x'.repeat(1_025)}`, 'a'.repeat(40))
+  assert.equal(memory.lookup(undefined, `vpr:${'x'.repeat(1_025)}`), null)
 })
 
 test('BuyerProxy does not forward the Expect header to the seller', async () => {
