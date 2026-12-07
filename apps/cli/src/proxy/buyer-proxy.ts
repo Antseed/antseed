@@ -553,6 +553,7 @@ function requestShape(request: SerializedHttpRequest): RouteRequestShape {
   return {
     inputTokens: Math.round(request.body.length / 4),
     outputTokens: Math.min(cap ?? 400, 2_000),
+    streamed: requestWantsStreaming(request.headers, request.body),
   }
 }
 /**
@@ -3634,7 +3635,7 @@ export class BuyerProxy {
           failures: Math.round(stats.failures * 100) / 100,
           firstTokenMs: stats.firstTokenMs === null ? null : Math.round(stats.firstTokenMs),
           tokensPerSecond: stats.tokensPerSecond === null ? null : Math.round(stats.tokensPerSecond),
-          provenTokensPerSecond: stats.provenTokensPerSecond === null ? null : Math.round(stats.provenTokensPerSecond),
+          provenTokensPerSecond: stats.provenTokensPerSecond == null ? null : Math.round(stats.provenTokensPerSecond),
           lastSuccessAt: stats.lastSuccessAt,
           lastFailureAt: stats.lastFailureAt,
           lastFailureReason: stats.lastFailureReason,

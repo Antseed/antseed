@@ -4,7 +4,10 @@ import {
   SellerHealthBook,
   adaptiveFirstTokenTimeoutMs,
   orderAdaptiveRoutes,
+  scoreAdaptiveRoute,
+  type AdaptiveOrderOptions,
   type AdaptiveRouteInput,
+  type SellerHealthStats,
 } from './seller-health.js';
 
 const NOW = 1_800_000_000_000;
@@ -18,10 +21,25 @@ const seller = (seed: string, input: number, output: number, overrides: Partial<
 const order = (sellers: Seller[], book: SellerHealthBook, random = () => 0, now = NOW) =>
   orderAdaptiveRoutes(sellers, (s) => s, book, SHAPE, { now, random, explorationRate: 0 });
 const first = (sellers: Seller[], book: SellerHealthBook, random?: () => number) => order(sellers, book, random).ordered[0]!.peerId[0];
-/** What routing makes of free sellers for a 500-token answer: their order, best first, and the seconds it expects of each. */
-const for500Tokens = (book: SellerHealthBook, sellers: Seller[]) => {
-  const result = orderAdaptiveRoutes(sellers, (s) => s, book, { inputTokens: 1_000, outputTokens: 500 }, { now: NOW, spreadTolerance: 0, explorationRate: 0 });
-  return { order: result.ordered.map((s) => s.peerId[0]), seconds: (s: Seller): number => result.scores.get(s)!.expectedSeconds };
+/** What routing makes of free sellers for a 500-token answer: their order, best first, the sharing pool, and the seconds it expects of each. */
+const for500Tokens = (
+  book: SellerHealthBook,
+  sellers: Seller[],
+  spread: Pick<AdaptiveOrderOptions, 'spreadTolerance'> = { spreadTolerance: 0 },
+  streamed?: boolean,
+) => {
+  const result = orderAdaptiveRoutes(
+    sellers,
+    (s) => s,
+    book,
+    { inputTokens: 1_000, outputTokens: 500, ...(streamed !== undefined ? { streamed } : {}) },
+    { now: NOW, random: () => 0, explorationRate: 0, ...spread },
+  );
+  return {
+    order: result.ordered.map((s) => s.peerId[0]),
+    pool: result.pool,
+    seconds: (s: Seller): number => result.scores.get(s)!.expectedSeconds,
+  };
 };
 /** The part of those seconds that is generation: 500 tokens at the speed counted for the seller. */
 const generationSeconds = (book: SellerHealthBook, s: Seller): number =>
@@ -171,17 +189,15 @@ describe('seller health', () => {
 
   it('a seller answering without a stream at about the default speed keeps its lead over a slower one', () => {
     const book = new SellerHealthBook();
-    const shape = { inputTokens: 1_000, outputTokens: 500 };
-    const free = (seed: string): Seller => seller(seed, 0, 0);
+    const a = seller('a', 0, 0), b = seller('b', 0, 0);
     // A answered 500 tokens without a stream in 10.5 s; at the default 50 tokens a second, 10 s of it is generation.
     // B streamed its first token after 1.5 s, with no measured speed. For a 500-token answer A expects about 11 s,
     // B 11.5 s.
-    book.recordSuccess(id('a'), 'model-x', NOW, { firstTokenMs: 10_500, streamed: false, outputTokens: 500 });
-    book.recordSuccess(id('b'), 'model-x', NOW, { firstTokenMs: 1_500, streamed: true });
-    const result = orderAdaptiveRoutes([free('a'), free('b')], (s) => s, book, shape, { now: NOW, random: () => 0, explorationRate: 0 });
-    const expected = (seed: string): number => [...result.scores].find(([s]) => s.peerId === id(seed))![1].expectedSeconds;
-    expect(expected('a')).toBeLessThan(expected('b'));
-    expect(result.pool.map((s) => s.peerId[0]).sort()).toEqual(['a', 'b']);
+    book.recordSuccess(a.peerId, 'model-x', NOW, { firstTokenMs: 10_500, streamed: false, outputTokens: 500 });
+    book.recordSuccess(b.peerId, 'model-x', NOW, { firstTokenMs: 1_500, streamed: true });
+    const routed = for500Tokens(book, [a, b], {}); // Keep the production spread default.
+    expect(routed.seconds(a)).toBeLessThan(routed.seconds(b));
+    expect(routed.pool.map((s) => s.peerId[0]).sort()).toEqual(['a', 'b']);
   });
 
   it('an answer without a stream whose generation fits well inside it is split as before', () => {
@@ -251,6 +267,46 @@ describe('seller health', () => {
     expect(generationSeconds(book, a)).toBeCloseTo(500 / 25);
   });
 
+  it('a streaming request prefers a seller’s measured stream speed over faster buffered answers', () => {
+    const book = new SellerHealthBook();
+    const a = seller('a', 0, 0), b = seller('b', 0, 0);
+    // A alternates between 25 tok/s streams and 100 tok/s buffered answers; B streams at 40 tok/s.
+    for (let i = 0; i < 6; i += 1) {
+      streamedAt(book, a, 25);
+      unstreamed(book, a, 60, 600);
+      streamedAt(book, b, 40);
+    }
+    expect(book.stats(a.peerId, 'model-x', NOW)!.provenTokensPerSecond).toBeGreaterThan(40);
+    // A streaming request trusts A's measured 25 tok/s stream speed and prefers B (40 tok/s).
+    const streamed = for500Tokens(book, [a, b], { spreadTolerance: 0 }, true);
+    expect(streamed.order).toEqual(['b', 'a']);
+    // A non-streamed request uses A's higher proven throughput and prefers A.
+    const buffered = for500Tokens(book, [a, b], { spreadTolerance: 0 }, false);
+    expect(buffered.order).toEqual(['a', 'b']);
+  });
+
+  it('accepts caller-constructed SellerHealthStats without provenTokensPerSecond', () => {
+    const legacyStats: SellerHealthStats = {
+      successes: 4,
+      failures: 0,
+      decayedAt: NOW,
+      firstTokenMs: 1_000,
+      tokensPerSecond: 50,
+      lastSuccessAt: NOW,
+      lastFailureAt: 0,
+      lastFailureReason: null,
+    };
+    const score = scoreAdaptiveRoute(
+      seller('a', 0, 0),
+      legacyStats,
+      { inputTokens: 1_000, outputTokens: 500, streamed: false },
+      { firstTokenMs: 4_000, tokensPerSecond: 50 },
+      NOW,
+    );
+    expect(score.expectedSeconds).toBeCloseTo(1 + 10);
+    expect(adaptiveFirstTokenTimeoutMs(legacyStats, 400, false)).toBe(36_000);
+  });
+
   it('a seller that slows down stops being counted at the speed it proved earlier', () => {
     const book = new SellerHealthBook();
     const a = seller('a', 0, 0), b = seller('b', 0, 0);
@@ -299,7 +355,7 @@ describe('seller health', () => {
     const book = new SellerHealthBook();
     unstreamed(book, seller('a', 0, 0), 60, 600);
     const raw = JSON.parse(JSON.stringify(book.serialize(NOW))) as Array<[string, Record<string, unknown>]>;
-    const restored = (): number | null => SellerHealthBook.parse(raw, NOW).stats(id('a'), 'model-x', NOW)!.provenTokensPerSecond;
+    const restored = (): number | null | undefined => SellerHealthBook.parse(raw, NOW).stats(id('a'), 'model-x', NOW)!.provenTokensPerSecond;
     expect(restored()).toBeCloseTo(100);
     for (const malformed of [0, -5, 'fast', null]) {
       raw[0]![1]['provenTokensPerSecond'] = malformed;

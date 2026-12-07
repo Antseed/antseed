@@ -7026,7 +7026,7 @@ test('peer health lists the speed a seller proved beside the one measured on its
   const { cheap, pricier } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
   // 60 tokens in 600 ms without a stream: at least 100 tokens a second, and no speed measured on a stream.
-  ;(proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 600, outputTokens: 60, streamed: false })
+  proxy['_recordSellerSuccess'](cheap.peerId, 'gpt-5', { firstTokenMs: 600, outputTokens: 60, streamed: false })
 
   const health = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/peer-health' }))
   const entry = JSON.parse(health.body).sellerHealth.find((row: { peerId: string }) => row.peerId === cheap.peerId)
