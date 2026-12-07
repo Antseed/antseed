@@ -78,12 +78,6 @@ const EMPTY_FAILURE_STREAK = {
   cooldownUntil: 0,
 } as const satisfies Partial<PeerHealthEntry>
 
-/** The fields a rollback restores: the streak and the time of its last counted failure. */
-const RESTORED_STREAK_KEYS = [
-  ...(Object.keys(EMPTY_FAILURE_STREAK) as (keyof typeof EMPTY_FAILURE_STREAK)[]),
-  'lastFailureAt',
-] as const satisfies readonly (keyof PeerHealthEntry)[]
-
 function emptyEntry(): PeerHealthEntry {
   return {
     ...EMPTY_FAILURE_STREAK,
@@ -153,22 +147,27 @@ export function clearPeerHealthEntry(
 }
 
 /**
- * Put a peer's failure streak and cooldown back to those of `before`, with the
- * time of its last counted failure, or to none without it, keeping the other
- * fields. Returns `entry` itself when nothing changes.
+ * Put a peer's failure streak and cooldown back to those of `before`, with its
+ * last counted failure's time and reason, or to none without it, keeping the
+ * last failure's time and reason. Returns `entry` itself when nothing changes.
  */
 export function restorePeerFailureStreak(
   entry: PeerHealthEntry,
   before: PeerHealthEntry | undefined,
 ): PeerHealthEntry {
-  let streak: Partial<PeerHealthEntry> = EMPTY_FAILURE_STREAK
-  if (before) {
-    // The streak's window runs from its last counted failure, so that goes back too.
-    streak = {}
-    for (const key of RESTORED_STREAK_KEYS) streak[key] = before[key]
-  }
-  const unchanged = (Object.keys(streak) as (keyof PeerHealthEntry)[]).every((key) => entry[key] === streak[key])
-  return unchanged ? entry : { ...entry, ...streak }
+  // The streak's window runs from its last counted failure, so that goes back
+  // too, and its reason with it.
+  const { failureStreak, windowStartedAt, episodeStartedAt, cooldownUntil, lastFailureAt, lastReason } =
+    before ?? { ...EMPTY_FAILURE_STREAK, lastFailureAt: entry.lastFailureAt, lastReason: entry.lastReason }
+  if (
+    entry.failureStreak === failureStreak
+    && entry.windowStartedAt === windowStartedAt
+    && entry.episodeStartedAt === episodeStartedAt
+    && entry.cooldownUntil === cooldownUntil
+    && entry.lastFailureAt === lastFailureAt
+    && entry.lastReason === lastReason
+  ) return entry
+  return { ...entry, failureStreak, windowStartedAt, episodeStartedAt, cooldownUntil, lastFailureAt, lastReason }
 }
 
 export function isCoolingDown(entry: PeerHealthEntry | undefined, now: number): boolean {

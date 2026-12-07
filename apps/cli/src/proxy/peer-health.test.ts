@@ -129,7 +129,7 @@ test('a success clears the streak and releases the cooldown', () => {
   assert.equal(isCoolingDown(recovered, recovered.lastSuccessAt), false)
 })
 
-test('restorePeerFailureStreak puts back the streak, its cooldown and its last counted failure only', () => {
+test('restorePeerFailureStreak puts back the streak, its cooldown and its last counted failure with its reason', () => {
   const before = escalatingFailures(3)
   const after = recordPeerFailureEntry(before, 'seller-timeout', NOW + 10_000, true)
   const streakOf = (entry: PeerHealthEntry) => ({
@@ -138,14 +138,22 @@ test('restorePeerFailureStreak puts back the streak, its cooldown and its last c
     episodeStartedAt: entry.episodeStartedAt,
     cooldownUntil: entry.cooldownUntil,
     lastFailureAt: entry.lastFailureAt,
+    lastReason: entry.lastReason,
   })
 
   const restored = restorePeerFailureStreak(after, before)
-  assert.deepEqual(streakOf(restored), streakOf(before))
-  assert.equal(restored.lastReason, 'seller-timeout', 'diagnostics stay')
+  assert.notEqual(after.lastReason, before.lastReason)
+  assert.deepEqual(streakOf(restored), streakOf(before), 'the time and reason stay one failure\'s')
+  assert.equal(restored.lastSuccessAt, after.lastSuccessAt)
   assert.equal(restorePeerFailureStreak(restored, before), restored, 'an entry with nothing to change is kept as it is')
-  const { lastFailureAt: _kept, ...zeroed } = streakOf(restorePeerFailureStreak(after, undefined))
-  assert.deepEqual(zeroed, { failureStreak: 0, windowStartedAt: 0, episodeStartedAt: 0, cooldownUntil: 0 })
+  assert.deepEqual(streakOf(restorePeerFailureStreak(after, undefined)), {
+    failureStreak: 0,
+    windowStartedAt: 0,
+    episodeStartedAt: 0,
+    cooldownUntil: 0,
+    lastFailureAt: after.lastFailureAt,
+    lastReason: after.lastReason,
+  })
 })
 
 test('after a rollback, the failure window runs from the last counted failure', () => {

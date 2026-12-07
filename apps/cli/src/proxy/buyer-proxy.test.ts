@@ -2045,7 +2045,8 @@ function makeOutageFixture(extra: PeerInfo[] = []) {
   const [a, b, c, d] = ['a', 'b', 'c', 'd'].map((seed) => makePeer(seed, ['openai'])) as [PeerInfo, PeerInfo, PeerInfo, PeerInfo]
   const peers = [a, b, c, ...extra, d]
   const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now)
-  ;(proxy as any)._cachedPeers = peers
+  proxy['_cachedPeers'] = peers
+  const healthEntry = (peer: PeerInfo) => proxy['_peerHealth'].get(peer.peerId)
   return {
     proxy,
     clock,
@@ -2053,11 +2054,16 @@ function makeOutageFixture(extra: PeerInfo[] = []) {
     b,
     c,
     /** D answers. */
-    answer: () => { (proxy as any)._rememberSuccessfulPeer(d.peerId) },
-    sellersReply: (send: typeof answer503 | typeof dropConnection) => { (proxy as any)._node.sendRequest = send },
+    answer: () => proxy['_rememberSuccessfulPeer'](d.peerId),
+    sellersReply: (send: BuyerProxyConfig['node']['sendRequest']) => {
+      proxy['_node'].sendRequest = send
+    },
     fail: (peer: PeerInfo, times?: number) => failRepeatedly(proxy, peer, clock, times),
-    health: (peer: PeerInfo) => ({ streak: healthOf(proxy, peer)?.failureStreak, cooldownUntil: healthOf(proxy, peer)?.cooldownUntil }),
-    cooling: (peer: PeerInfo) => healthOf(proxy, peer)?.cooldownUntil > clock.now(),
+    health: (peer: PeerInfo) => {
+      const entry = healthEntry(peer)
+      return { streak: entry?.failureStreak, cooldownUntil: entry?.cooldownUntil }
+    },
+    cooling: (peer: PeerInfo) => (healthEntry(peer)?.cooldownUntil ?? 0) > clock.now(),
   }
 }
 
@@ -4568,7 +4574,7 @@ test('sellers failing in turn while another seller answers between them keep the
   // A rollback would zero both; A's 30 s cooldown may simply have run out by now.
   for (const peer of [a, b, c]) {
     const { streak, cooldownUntil } = health(peer)
-    assert.deepEqual({ streak, cooled: cooldownUntil > 0 }, { streak: 3, cooled: true },
+    assert.deepEqual({ streak, cooled: (cooldownUntil ?? 0) > 0 }, { streak: 3, cooled: true },
       `${peer.peerId.slice(0, 4)} keeps its streak and cooldown`)
   }
 })
@@ -4635,6 +4641,51 @@ test('a buyer-side outage is caught when two of its sellers had one failure each
     [a, b, c].map(health),
     [{ streak: 1, cooldownUntil: 0 }, { streak: 1, cooldownUntil: 0 }, { streak: 0, cooldownUntil: 0 }],
   )
+})
+
+test('a buyer-side outage is caught when two of its sellers failed in two earlier stretches', async () => {
+  const { a, b, c, answer, sellersReply, fail, health, cooling } = makeOutageFixture()
+  sellersReply(dropConnection)
+  answer()
+  // A and B fail once each, D answers, and again.
+  await fail(a, 1)
+  await fail(b, 1)
+  answer()
+  await fail(a, 1)
+  await fail(b, 1)
+  answer()
+  // Then the buyer's network drops: a third failure each cools A and B down before C fails.
+  await fail(a, 1)
+  await fail(b, 1)
+  assert.ok(cooling(a) && cooling(b), 'A and B are cooling down')
+  await fail(c, 1)
+
+  assert.deepEqual(
+    [a, b, c].map(health),
+    [{ streak: 2, cooldownUntil: 0 }, { streak: 2, cooldownUntil: 0 }, { streak: 0, cooldownUntil: 0 }],
+  )
+})
+
+test('sellers that fail on each request a little over a minute apart, while another seller answers, cool down after the third trip', async () => {
+  const { a, b, c, clock, answer, sellersReply, fail, health, cooling } = makeOutageFixture()
+  sellersReply(dropConnection)
+  answer()
+  // Each request tries A, B and C before D answers it, 75 s apart, so each
+  // starts after the suppression of the one before has run out.
+  const round = async (i: number) => {
+    if (i > 0) clock.advance(60_000)
+    for (const peer of [a, b, c]) await fail(peer, 1)
+    answer()
+  }
+  for (let i = 0; i < 3; i += 1) await round(i)
+  assert.deepEqual([a, b, c].map((peer) => health(peer).streak), [0, 0, 0], 'the first three requests trip the gate')
+  for (let i = 3; i < 6; i += 1) await round(i)
+
+  assert.deepEqual([a, b, c].map((peer) => ({ streak: health(peer).streak, cooling: cooling(peer) })), [
+    { streak: 3, cooling: true },
+    { streak: 3, cooling: true },
+    { streak: 3, cooling: true },
+  ])
 })
 
 test("a buyer-side outage does not bring back a streak that a cooling seller's 5xx cleared", async () => {

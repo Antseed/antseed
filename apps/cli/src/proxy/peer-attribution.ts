@@ -14,6 +14,8 @@
  * enough to stop a buyer-side outage from mass-penalizing innocent peers.
  */
 
+import { PEER_HEALTH_WINDOW_MS } from './peer-health.js'
+
 /** A success on another peer older than this no longer vouches for the buyer. */
 export const CORROBORATION_WINDOW_MS = 10 * 60_000
 /** Distinct peers that must fail together before we blame ourselves instead. */
@@ -21,11 +23,17 @@ export const CORRELATED_DISTINCT_PEERS = 3
 /** How close together those failures must land to count as one outage. */
 export const CORRELATION_WINDOW_MS = 60_000
 /**
- * A peer whose failures span this many stretches between other peers'
- * answers, each failure within the correlation window of its last one, is
- * failing on its own: such peers do not make an outage by themselves.
+ * A peer that has failed in this many stretches, each ended by another peer's
+ * answer, with no answer of its own since, is failing on its own: such peers
+ * do not make an outage by themselves. Three is what a cooldown takes. The
+ * stretch of the failure being classified is not counted.
  */
 export const ESTABLISHED_FAILURE_STRETCHES = 3
+/**
+ * How long a peer's count of failing stretches lasts after its last failure:
+ * as long as peer health keeps its failure streak.
+ */
+export const FAILURE_STRETCH_MEMORY_MS = PEER_HEALTH_WINDOW_MS
 /** How long we keep suppressing after concluding the buyer is the problem. */
 export const CORRELATION_SUPPRESSION_MS = 60_000
 /** Heartbeat cadence used to notice the wall clock jumping forward. */
@@ -87,11 +95,16 @@ export type AttributionResult<Undo = unknown> = {
 }
 
 /**
- * `seq` orders failures and answers that share a millisecond. `stretches`
- * counts the stretches between answers that the peer's failures span.
+ * `seq` orders failures and answers that share a millisecond.
+ * `completedStretches` is the peer's count when the failure was recorded.
  */
-type FailureMark<Undo> = { peerId: string; at: number; seq: number; stretches: number; undo?: Undo }
+type FailureMark<Undo> = { peerId: string; at: number; seq: number; completedStretches: number; undo: Undo | undefined }
 type AnswerStamp = { at: number; seq: number }
+/**
+ * A peer's latest failure, and the stretches of its failing that another
+ * peer's answer has ended (the stretch of that failure is not counted).
+ */
+type FailureStretches = { at: number; seq: number; completed: number }
 
 export type AttributionSnapshot = {
   lastAnySuccessAt: number
@@ -100,7 +113,7 @@ export type AttributionSnapshot = {
   lastSuppressedBy: AttributionSuppressionReason | null
 }
 
-/** Bound on remembered per-peer successes; only the freshest ones matter. */
+/** Bound on remembered per-peer stamps; only the freshest ones matter. */
 const MAX_TRACKED_SUCCESS_PEERS = 512
 
 /**
@@ -116,10 +129,22 @@ export class PeerAttributionTracker<Undo = unknown> {
   private readonly _lastReachableAtByPeer = new Map<string, number>()
   /** Responses recorded without the peer's own failure: they move the outage correlation cutoff. Read by gate 1b. */
   private readonly _lastCorrelationAnswerByPeer = new Map<string, AnswerStamp>()
+  /**
+   * Each peer's latest failure and its count of failing stretches, kept apart
+   * from the outage buffer, which forgets failures after a minute. A suspend
+   * clears it; `forgetUndo` leaves it, since a reset by the caller is no
+   * answer from the peer.
+   */
+  private readonly _failureStretchesByPeer = new Map<string, FailureStretches>()
   private _recentFailures: FailureMark<Undo>[] = []
   private _seq = 0
-  /** `seq` of the latest answer recorded without its own failure. */
-  private _answerSeq = 0
+  /**
+   * `seq` of the latest answer recorded without its own failure, in event
+   * order. It ends failure stretches even if the wall clock has moved
+   * backwards; outage correlation instead takes the latest one not ahead of
+   * `now`.
+   */
+  private _lastRecordedAnswerSeq = 0
   private _suppressedUntil = 0
   private _lastSuppressedBy: AttributionSuppressionReason | null = null
   private _lastHeartbeatAt: number | null = null
@@ -131,18 +156,20 @@ export class PeerAttributionTracker<Undo = unknown> {
    * cutoff (gate 1b).
    *
    * Either kind of answer clears the caller's streak for the peer. One
-   * without its own failure also ends the peer's stretch of failures, so its
-   * failure marks go. One with its own failure keeps them, since the peer is
-   * still failing, but drops their undo values (`forgetUndo`).
+   * without its own failure also ends the peer's failing, so its failure
+   * marks and its count of failing stretches go. One with its own failure
+   * keeps them, since the peer is still failing, but drops their undo values
+   * (`forgetUndo`).
    */
   recordSuccess(peerId: string, now: number, options: RecordSuccessOptions = {}): void {
     remember(this._lastReachableAtByPeer, peerId, now)
     if (options.withOwnFailure) {
       this.forgetUndo(peerId)
     } else {
-      this._answerSeq = ++this._seq
-      remember(this._lastCorrelationAnswerByPeer, peerId, { at: now, seq: this._answerSeq })
+      this._lastRecordedAnswerSeq = ++this._seq
+      remember(this._lastCorrelationAnswerByPeer, peerId, { at: now, seq: this._lastRecordedAnswerSeq })
       this._recentFailures = this._recentFailures.filter((f) => f.peerId !== peerId)
+      this._failureStretchesByPeer.delete(peerId)
     }
     if (now > this._lastAnySuccessAt) this._lastAnySuccessAt = now
   }
@@ -154,7 +181,7 @@ export class PeerAttributionTracker<Undo = unknown> {
    */
   forgetUndo(peerId: string): void {
     for (const mark of this._recentFailures) {
-      if (mark.peerId === peerId) delete mark.undo
+      if (mark.peerId === peerId) mark.undo = undefined
     }
   }
 
@@ -174,10 +201,12 @@ export class PeerAttributionTracker<Undo = unknown> {
     }
 
     this._pruneFailures(now)
-    let previous: FailureMark<Undo> | undefined
-    for (const mark of this._recentFailures) if (mark.peerId === peerId) previous = mark
-    const stretches = previous ? previous.stretches + (this._answerSeq > previous.seq ? 1 : 0) : 1
-    this._recentFailures.push({ peerId, at: now, seq: ++this._seq, stretches, undo: input.undo })
+    const seq = ++this._seq
+    // Every failure counts here, suppressed and rolled-back ones included: a
+    // rollback cannot tell an outage from dead sellers tried in turn, and the
+    // count is what tells them apart on the next requests.
+    const completedStretches = this._countFailureStretches(peerId, now, seq)
+    this._recentFailures.push({ peerId, at: now, seq, completedStretches, undo: input.undo })
 
     // Gate 1c: the machine slept. Nothing recorded around the wake-up is
     // trustworthy, including failures that landed just before we noticed.
@@ -193,19 +222,9 @@ export class PeerAttributionTracker<Undo = unknown> {
     if (outage) {
       this._suppressedUntil = now + CORRELATION_SUPPRESSION_MS
       this._lastSuppressedBy = 'correlated-failure'
-      // Each peer goes back to its first mark's value, so its later marks,
-      // recorded over health this rollback undoes, take that value too: a
-      // later trip, once the first mark has left the window, must not restore
-      // what this one removed.
-      for (const mark of this._recentFailures) {
-        const first = outage.get(mark.peerId)
-        if (!first || mark.seq <= first.seq) continue
-        if (first.undo === undefined) delete mark.undo
-        else mark.undo = first.undo
-      }
       return {
         verdict: { escalate: false, suppressedBy: 'correlated-failure' },
-        rollbackByPeer: new Map([...outage].map(([id, first]) => [id, first.undo])),
+        rollbackByPeer: this._rebaseUndoForOutage(outage),
       }
     }
     if (now < this._suppressedUntil) {
@@ -249,6 +268,7 @@ export class PeerAttributionTracker<Undo = unknown> {
     for (const mark of this._recentFailures) {
       if (mark.at >= untrustedFrom) rollback.set(mark.peerId, undefined)
     }
+    this._failureStretchesByPeer.clear()
     this._recentFailures = []
     return rollback
   }
@@ -279,36 +299,66 @@ export class PeerAttributionTracker<Undo = unknown> {
   /**
    * When the failures in the correlation window look like a buyer-side outage,
    * the peers to roll back, each with its first failure since the last answer;
-   * else null. T is the latest answer from any peer, ordered by event, so an
-   * answer and failures in the same millisecond keep the order they came in.
-   * A peer is failing since T when it has a failure after T. It was already
-   * failing when its first failure since T spans `ESTABLISHED_FAILURE_STRETCHES`
-   * stretches between answers, as when the same dead sellers are tried in turn
-   * on every request. It is an outage when at least three peers are failing
-   * since T and at least two of them were not already failing: a failure
-   * before T on one or two of the peers does not hide an outage, and a peer
-   * that answers between its failures starts its count again, so it cannot make
-   * dead sellers look like an outage on each of its failures. Every peer
-   * failing since T is rolled back to where it stood before its first
-   * failure since T that is still in the window, so a failure from before T
-   * is kept.
+   * else null. For outage correlation, T is the answer with the highest `seq`
+   * whose time is not ahead of `now`, so an answer and failures in the same
+   * millisecond keep the order they came in. A peer is failing since T when it
+   * has a failure after T. It was already failing when, at its first failure
+   * since T, it had failed in `ESTABLISHED_FAILURE_STRETCHES` stretches ended
+   * by another peer's answer, as when the same dead sellers are tried in turn
+   * on every request; the stretch of the current failures is not counted, so
+   * an outage cannot make a peer look as if it was already failing. It is an
+   * outage when at least three peers are failing since T and at least two of
+   * them were not already failing: a failure before T on one or two of the
+   * peers does not hide an outage, and a peer that answers between its
+   * failures starts its count again, so it cannot make dead sellers look like
+   * an outage on each of its failures. Every peer failing since T is rolled
+   * back to where it stood before its first failure since T that is still in
+   * the window, so a failure from before T is kept.
    */
   private _outageSuspects(now: number): Map<string, FailureMark<Undo>> | null {
     if (this._recentFailures.length < CORRELATED_DISTINCT_PEERS) return null
-    let lastAnswerSeq = 0
+    let lastEligibleAnswerSeq = 0
     for (const { at, seq } of this._lastCorrelationAnswerByPeer.values()) {
-      if (at <= now && seq > lastAnswerSeq) lastAnswerSeq = seq
+      if (at <= now && seq > lastEligibleAnswerSeq) lastEligibleAnswerSeq = seq
     }
     const firstSince = new Map<string, FailureMark<Undo>>()
     for (const mark of this._recentFailures) {
-      if (mark.seq > lastAnswerSeq && !firstSince.has(mark.peerId)) firstSince.set(mark.peerId, mark)
+      if (mark.seq > lastEligibleAnswerSeq && !firstSince.has(mark.peerId)) firstSince.set(mark.peerId, mark)
     }
     if (firstSince.size < CORRELATED_DISTINCT_PEERS) return null
     let notAlreadyFailing = 0
     for (const first of firstSince.values()) {
-      if (first.stretches < ESTABLISHED_FAILURE_STRETCHES) notAlreadyFailing += 1
+      if (first.completedStretches < ESTABLISHED_FAILURE_STRETCHES) notAlreadyFailing += 1
     }
     return notAlreadyFailing >= CORRELATED_DISTINCT_PEERS - 1 ? firstSince : null
+  }
+
+  /**
+   * Record a failure in the peer's count of failing stretches and return the
+   * stretches completed before it. A stretch is completed when another peer
+   * answered after the peer's previous failure. The count starts again when
+   * the previous failure is older than `FAILURE_STRETCH_MEMORY_MS`.
+   */
+  private _countFailureStretches(peerId: string, now: number, seq: number): number {
+    const previous = this._failureStretchesByPeer.get(peerId)
+    const live = previous !== undefined && previous.at <= now && now - previous.at <= FAILURE_STRETCH_MEMORY_MS
+    const completed = live ? previous.completed + (this._lastRecordedAnswerSeq > previous.seq ? 1 : 0) : 0
+    remember(this._failureStretchesByPeer, peerId, { at: now, seq, completed })
+    return completed
+  }
+
+  /**
+   * The rollback for an outage: each peer goes back to its first mark's value.
+   * Its later marks, recorded over health this rollback undoes, take that
+   * value too, so a later trip, once the first mark has left the window, does
+   * not restore what this one removed.
+   */
+  private _rebaseUndoForOutage(outage: ReadonlyMap<string, FailureMark<Undo>>): ReadonlyMap<string, Undo | undefined> {
+    for (const mark of this._recentFailures) {
+      const first = outage.get(mark.peerId)
+      if (first && mark.seq > first.seq) mark.undo = first.undo
+    }
+    return new Map([...outage].map(([peerId, first]) => [peerId, first.undo]))
   }
 
   private _pruneFailures(now: number): void {
