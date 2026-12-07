@@ -63,10 +63,6 @@ export interface BuyerSellerStack {
   reserve: ReturnType<typeof vi.fn>;
   chat(requestId: string, service?: string): SerializedHttpRequest;
   send(request: SerializedHttpRequest, options?: RequestExecutionOptions): ReturnType<BuyerRequestHandler['sendRequest']>;
-  /** Sends the seller a reserve top-up, as the buyer does when its channel runs low. */
-  topUp(): Promise<void>;
-  /** The buyer's periodic pass over its channels on the chain. */
-  reconcile(): ReturnType<BuyerPaymentNegotiator['reconcileChannelsWithChain']>;
   /** Lets the seller's NeedAuth prompts and the buyer's answers finish. */
   settle(): Promise<void>;
   /** Highest cumulative the buyer signed, per channel. */
@@ -198,8 +194,6 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
   return {
     chain, sentAuths, reserve, chat,
     send: (request, requestOptions) => buyerHandler.sendRequest(peer, request, undefined, requestOptions),
-    topUp: () => buyer.topUpReserve(sellerIdentity.peerId, buyerPayment),
-    reconcile: () => negotiator.reconcileChannelsWithChain(),
     settle: async () => {
       for (let round = 0; round < 4; round += 1) {
         await negotiator.drainPendingNeedAuth();

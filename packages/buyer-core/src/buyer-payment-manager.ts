@@ -238,15 +238,6 @@ interface OneOffChannelState {
   ackWaiters: Array<(confirmed: boolean) => void>;
 }
 
-/**
- * The top-up a request went out under while the buyer had not seen it in use, and what the seller
- * had reported accepting then (see BuyerPaymentManager.sellerTimingState).
- */
-export interface TopUpAtSend {
-  mark: number;
-  acceptedAtSend: bigint;
-}
-
 interface PendingReserveAuthorization {
   signature: string;
   salt: string;
@@ -323,13 +314,6 @@ export class BuyerPaymentManager {
   private readonly _topUpLocks = new Map<string, Promise<unknown>>();
   /** Per seller: top-ups queued or running, so one that waited can tell. */
   private readonly _topUpsQueued = new Map<string, number>();
-  /**
-   * Per seller: a top-up was sent and the buyer has not seen it in use. The seller may hold
-   * requests while it mines; only seller timing reads this (see _topUpAwaitingAnswer).
-   */
-  // `acceptedThresholdForEvidence`: what the seller must have accepted before an answer shows the top-up in use.
-  private readonly _topUpsAwaitingAnswer = new Map<string, { mark: number; channelId: string; pending: PendingReserveAuthorization; acceptedThresholdForEvidence: bigint }>();
-  private _topUpSends = 0;
   /** Reads a channel's locked deposit on-chain (set by the negotiator when it has a channels client). */
   private _readChannelDeposit: ((channelId: string) => Promise<bigint>) | null = null;
   /**
@@ -609,7 +593,6 @@ export class BuyerPaymentManager {
     this._confirmedPeers.delete(sellerPeerId);
     this._rejectedPeers.delete(sellerPeerId);
     this._responseTokenTotals.delete(sellerPeerId);
-    this._topUpsAwaitingAnswer.delete(sellerPeerId);
     this._clearRequestBillingForSeller(sellerPeerId);
   }
 
@@ -943,15 +926,6 @@ export class BuyerPaymentManager {
     }
 
     if (!await this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux)) throw writeDropped(sellerPeerId);
-    if (pending.confirmedAmount > 0n) {
-      // The seller may hold requests for a replayed top-up too. The ceiling it was signed over is
-      // known only from its first send here; a restored authorization does not keep it, so its
-      // threshold is the new maximum: no answer shows it in use, and it stays marked until it is
-      // seen on-chain or its authorization expires.
-      const sent = this._topUpsAwaitingAnswer.get(sellerPeerId);
-      const acceptedThresholdForEvidence = sent?.pending === existing ? sent.acceptedThresholdForEvidence : pending.maxAmount;
-      this._markTopUpSent(sellerPeerId, session.sessionId, pending, acceptedThresholdForEvidence);
-    }
     return session.sessionId;
   }
 
@@ -1573,81 +1547,12 @@ export class BuyerPaymentManager {
     this._readChannelDeposit = reader;
   }
 
-  /** Whether a reserve top-up for this seller is queued or running. */
-  private _isTopUpInFlight(sellerPeerId: string): boolean {
-    return (this._topUpsQueued.get(sellerPeerId) ?? 0) > 0;
-  }
-
-  /**
-   * A mark for the top-up last sent to this seller while the buyer has not seen it in use: the
-   * seller may hold a request until it mines. It goes once a chain read confirms the top-up (or
-   * the authorization is replaced, or the session ends), once a request that needed it was
-   * answered (noteAnsweredAfterTopUp), once the periodic channel pass reads a deposit that covers it
-   * (noteChannelDepositRead), and once the authorization's deadline has passed, as the
-   * seller can no longer submit it. Time since the send says nothing: the seller may submit a
-   * top-up only once its spend reaches its settlement threshold. Undefined otherwise. It only decides which answers are timed; nothing paid depends on it.
-   */
-  private _topUpAwaitingAnswer(sellerPeerId: string): number | undefined {
-    const awaiting = this._topUpsAwaitingAnswer.get(sellerPeerId);
-    if (!awaiting) return undefined;
-    if (this._pendingReserveAuth.get(sellerPeerId) !== awaiting.pending || Math.floor(Date.now() / 1000) > awaiting.pending.deadline) {
-      this._topUpsAwaitingAnswer.delete(sellerPeerId);
-      return undefined;
-    }
-    return awaiting.mark;
-  }
-
-  /**
-   * What may hold a request sent to this seller now, read as it goes out. The seller may wait for
-   * a payment to land on-chain when its opening reserve is not confirmed, a top-up for it is
-   * queued or running, or one was sent and is not seen in use yet (`topUp`, with what the seller
-   * had reported accepting, for noteAnsweredAfterTopUp). Only seller timing reads it.
-   */
-  sellerTimingState(sellerPeerId: string): { mayWaitForPayment: boolean; topUp?: TopUpAtSend } {
-    const mark = this._topUpAwaitingAnswer(sellerPeerId);
-    if (mark !== undefined) {
-      return { mayWaitForPayment: true, topUp: { mark, acceptedAtSend: this.getSellerAcceptedCumulative(sellerPeerId) } };
-    }
-    return { mayWaitForPayment: this.isOpeningReservePending(sellerPeerId) || this._isTopUpInFlight(sellerPeerId) };
-  }
-
-  /**
-   * A paid request sent under `topUp` (from sellerTimingState) was answered after the seller's
-   * reserve check. When the seller had already reported accepting (`acceptedAtSend`, see
-   * getSellerAcceptedCumulative) up to the ceiling that top-up was signed over, including any
-   * top-up still pending under it, it could serve the request only on the new reserve: the top-up
-   * is in use. One sent earlier may have fit the reserve below, so it says nothing.
-   */
-  noteAnsweredAfterTopUp(sellerPeerId: string, { mark, acceptedAtSend }: TopUpAtSend): void {
-    const awaiting = this._topUpsAwaitingAnswer.get(sellerPeerId);
-    if (awaiting?.mark === mark && acceptedAtSend >= awaiting.acceptedThresholdForEvidence) this._topUpsAwaitingAnswer.delete(sellerPeerId);
-  }
-
-  /**
-   * A chain read of the seller's live channel `channelId` (the periodic pass over the buyer's
-   * channels) found `deposit`. Once that covers the top-up marked for the channel, the top-up has
-   * landed and the seller no longer holds requests for it: they are timed again. Only seller timing
-   * reads the mark; the reserve itself is reconciled where it always was.
-   */
-  noteChannelDepositRead(sellerPeerId: string, channelId: string, deposit: bigint): void {
-    const awaiting = this._topUpsAwaitingAnswer.get(sellerPeerId);
-    if (
-      awaiting?.channelId === channelId
-      && this._pendingReserveAuth.get(sellerPeerId) === awaiting.pending
-      && deposit >= awaiting.pending.maxAmount
-    ) this._topUpsAwaitingAnswer.delete(sellerPeerId);
-  }
-
-  private _markTopUpSent(sellerPeerId: string, channelId: string, pending: PendingReserveAuthorization, acceptedThresholdForEvidence: bigint): void {
-    this._topUpsAwaitingAnswer.set(sellerPeerId, { mark: ++this._topUpSends, channelId, pending, acceptedThresholdForEvidence });
-  }
-
   /**
    * Whether this seller has a paid request running or a reserve top-up queued
    * or running. The channel reconcile pass leaves such a seller's session alone.
    */
   hasPaymentInFlight(sellerPeerId: string): boolean {
-    return (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) > 0 || this._isTopUpInFlight(sellerPeerId);
+    return (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) > 0 || (this._topUpsQueued.get(sellerPeerId) ?? 0) > 0;
   }
 
   /** Count a paid request to this seller as in flight until endPaidRequest. */
@@ -2547,10 +2452,7 @@ export class BuyerPaymentManager {
     const sent = await this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux, {
       initialReserveAmount: session.initialReserveAmount ?? prevCeiling.toString(),
     });
-    if (sent) {
-      this._markTopUpSent(sellerPeerId, session.sessionId, pending, prevCeiling);
-      debugLog(`[BuyerPayment] topUpReserve sent: newCeiling=${newCeiling}`);
-    }
+    if (sent) debugLog(`[BuyerPayment] topUpReserve sent: newCeiling=${newCeiling}`);
   }
 
   // ── Queries ───────────────────────────────────────────────────

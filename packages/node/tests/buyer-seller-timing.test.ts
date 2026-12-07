@@ -15,7 +15,7 @@ afterEach(() => {
 });
 
 describe('seller timing with the real payment manager', () => {
-  it('times the paid retry after a channel opens, not an attempt sent after a top-up was sent, and again once a chain read shows the top-up', async () => {
+  it('pauses on 402 negotiation and times the paid retry once the channel opens', async () => {
     const stack = setupBuyerSellerStack({
       sellerPricing: { defaults: PRICE },
       announced: { providerPricing: { venice: { defaults: PRICE, services: { 'chat-model': PRICE } } } },
@@ -24,31 +24,16 @@ describe('seller timing with the real payment manager', () => {
       maxReserveAmountUsdc: 1_000_000n,
     });
     stacks.push(stack);
-    const starts: Array<number | null> = [];
-    const send = async (requestId: string): Promise<number> => {
-      const response = await stack.send(stack.chat(requestId), { onSellerStart: (at) => starts.push(at) });
-      await stack.settle();
-      return response.statusCode;
-    };
+    const events: string[] = [];
+    const response = await stack.send(stack.chat('opening'), {
+      onSellerStart: (at) => events.push(at === null ? 'start:null' : 'start:ts'),
+      onPaymentWait: () => events.push('payment-wait'),
+    });
+    await stack.settle();
 
-    // The first attempt is answered with a 402; the paid retry goes out once the channel is open.
-    expect(await send('opening')).toBe(200);
+    // First attempt gets 402, negotiation pauses the clock, then the paid retry is timed once open.
+    expect(response.statusCode).toBe(200);
     expect(stack.reserve).toHaveBeenCalledOnce();
-    expect(starts).toEqual([expect.any(Number), expect.any(Number)]);
-
-    // The seller may hold a request until the top-up mines: the next attempt is not timed.
-    await stack.topUp();
-    starts.length = 0;
-    expect(await send('after-top-up')).toBe(200);
-    expect(starts).toEqual([null]);
-
-    // The top-up mines while the seller has accepted less than the old reserve, so no answer can
-    // show it in use. The buyer's periodic pass over its channels sees the new deposit.
-    const [channel] = [...stack.chain.values()];
-    channel!.deposit += 1_000_000n;
-    await stack.reconcile();
-    starts.length = 0;
-    expect(await send('after-reconcile')).toBe(200);
-    expect(starts).toEqual([expect.any(Number)]);
+    expect(events).toEqual(['start:ts', 'payment-wait', 'start:ts']);
   }, 60_000);
 });

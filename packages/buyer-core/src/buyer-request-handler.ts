@@ -35,7 +35,6 @@ import {
 } from '@antseed/api-adapter';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import { buyerFault, peerFault } from './errors.js';
-import type { BuyerPaymentManager, TopUpAtSend } from './buyer-payment-manager.js';
 import { adaptPeerFaultErrorResponse } from './peer-error-response.js';
 
 export interface RequestStreamResponseMetadata {
@@ -95,11 +94,10 @@ export interface RequestExecutionOptions {
   channelBinding?: string;
   /**
    * Called as each attempt goes out, with the time to measure the seller's answer from: the
-   * attempt's send, so a 402 and the channel it opens are not timed. Null when the seller may hold
-   * the attempt for a payment (its opening reserve is not confirmed yet, a top-up for it is queued
-   * or running, or one was sent and the buyer has not seen it in use yet), so the answer is not
-   * timed. The state is read as the attempt goes out. Called before each attempt goes out; if a
-   * 402 negotiation returns an answer without retrying, there is no further call.
+   * attempt's send, so a 402 and the channel it opens are not timed. Null when the seller's opening
+   * reserve is not confirmed yet, so the seller may hold the attempt while it mines and the answer
+   * is not timed. The state is read as the attempt goes out. Called before each attempt goes out;
+   * if a 402 negotiation returns an answer without retrying, there is no further call.
    */
   onSellerStart?: (startedAt: number | null) => void;
   /**
@@ -296,9 +294,7 @@ export class BuyerRequestHandler {
     let startTime = Date.now();
     // Whether the latest attempt reached the wire: a create given up before it is sent was never the seller's to accept.
     let attemptSent = false;
-    // The seller's top-up the latest attempt went out under, if any (see BuyerPaymentManager.sellerTimingState).
-    let attemptTopUp: TopUpAtSend | undefined;
-    // Payment state for paid work: request counts, top-up marks (see beginPaidRequest, sellerTimingState).
+    // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest) and flags unconfirmed opening reserves.
     const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
@@ -421,20 +417,21 @@ export class BuyerRequestHandler {
         reject(error);
       };
 
-      // A paid request can wait at the seller for a reserve to land on-chain. When it may, the
-      // wait cannot be told apart from the seller's own time. The read serves timing only: if it
-      // fails, the request still goes out, untimed and with no evidence about a top-up.
-      let timing: ReturnType<BuyerPaymentManager['sellerTimingState']> | undefined;
-      try {
-        timing = negotiator ? bpm?.sellerTimingState(peer.peerId) : undefined;
-      } catch (error) {
-        debugWarn(`[BuyerRequest] Could not read the payment state to time ${req.requestId.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`);
-        timing = { mayWaitForPayment: true };
+      // A paid request can wait at the seller while an opening reserve lands on-chain. When it
+      // may, that wait cannot be told apart from the seller's own time. The read serves timing
+      // only: if it fails, the request still goes out, untimed.
+      let openingReservePending = false;
+      if (negotiator && bpm) {
+        try {
+          openingReservePending = bpm.isOpeningReservePending(peer.peerId);
+        } catch (error) {
+          debugWarn(`[BuyerRequest] Could not read the payment state to time ${req.requestId.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`);
+          openingReservePending = true;
+        }
       }
-      attemptTopUp = timing?.topUp;
       if (options?.onSellerStart) {
         try {
-          options.onSellerStart(timing?.mayWaitForPayment ? null : Date.now());
+          options.onSellerStart(openingReservePending ? null : Date.now());
         } catch (error) {
           fail(error instanceof Error ? error : new Error(String(error)));
         }
@@ -571,14 +568,7 @@ export class BuyerRequestHandler {
         // for it is the next frame, travels on another mux, and is judged
         // against this. A 402 the buyer retries leaves nothing to charge.
         if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
-          const coveredByAllowance = isCoveredByFreeAllowance(answer);
-          this._estimatePaidCost(negotiator, peer, req, answer, requestedService, coveredByAllowance);
-          // Served while the top-up it went out under was pending: if it needed the top-up, later
-          // attempts are timed again. The seller skips its reserve check for an answer its free
-          // allowance covers and for a video create (a one-off channel pays it), so those say nothing.
-          if (attemptTopUp && answer.statusCode < 400 && !coveredByAllowance && videoRoute?.action !== 'create') {
-            bpm?.noteAnsweredAfterTopUp(peer.peerId, attemptTopUp);
-          }
+          this._estimatePaidCost(negotiator, peer, req, answer, requestedService);
         }
         return answer;
       } finally {
@@ -711,10 +701,9 @@ export class BuyerRequestHandler {
     request: SerializedHttpRequest,
     response: SerializedHttpResponse,
     service: string | undefined,
-    coveredByAllowance: boolean,
   ): void {
     const { requestId } = request;
-    if (coveredByAllowance) {
+    if (isCoveredByFreeAllowance(response)) {
       debugLog(`[BuyerRequest] ${peer.peerId.slice(0, 12)}... served ${service ?? 'request'} from its free allowance`);
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
       return;

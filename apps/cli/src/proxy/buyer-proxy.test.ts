@@ -28,6 +28,7 @@ import {
   type SerializedHttpResponse,
   type RequestStreamCallbacks,
   type NodeRequestOptions,
+  type SellerSuccessSample,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 
@@ -6871,11 +6872,11 @@ const modelRequest = () => makeProxyRequest({ body: { model: 'gpt-5', messages: 
 const sellerHealthOf = (proxy: BuyerProxy, peer: PeerInfo, now: number) => (proxy as any)._sellerHealth.stats(peer.peerId, (proxy as any)._healthServiceKey('gpt-5'), now)
 
 /** The first-token times the proxy records for a seller (before seller health estimates anything from them). */
-function recordedFirstTokenMs(proxy: BuyerProxy): Array<number | undefined> {
-  const times: Array<number | undefined> = []
+function recordedFirstTokenMs(proxy: BuyerProxy): Array<SellerSuccessSample['firstTokenMs']> {
+  const times: Array<SellerSuccessSample['firstTokenMs']> = []
   const record = (proxy as any)._recordSellerSuccess.bind(proxy)
-  ;(proxy as any)._recordSellerSuccess = (peerId: string, serviceId: string | null, timing?: { firstTokenMs: number }) => {
-    times.push(timing?.firstTokenMs)
+  ;(proxy as any)._recordSellerSuccess = (peerId: string, serviceId: string | null, timing: SellerSuccessSample) => {
+    times.push(timing.firstTokenMs)
     record(peerId, serviceId, timing)
   }
   return times
@@ -7392,16 +7393,16 @@ for (const [name, sellerStartAfterPayment] of [
   })
 }
 
-test(`an attempt the seller may hold for a payment is not given up on at the seller's own deadline, however long its payment checks take`, async (t) => {
+test(`an untimed attempt to a silent seller still fails over at the seller's own deadline`, async (t) => {
   // A seller that usually starts in a second: its own deadline is 30 s.
-  const { clock, cheap, proxy } = proxyWithSeller(t)
+  const { clock, cheap, pricier, proxy } = proxyWithSeller(t)
   const attempts: string[] = []
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
     attempts.push(peer.peerId)
     if (peer.peerId === cheap.peerId) {
+      // Skipping first-token attribution must never disable adaptive failover.
       options.onSellerStart?.(null)
-      // The seller waits 14 s for a top-up to land and 5 s to read the new reserve, then answers in 27 s: 46 s in all.
-      await abortableSleep(14_000 + 5_000 + 27_000, options.signal)
+      await abortableSleep(5 * 60_000, options.signal)
     } else {
       options.onSellerStart?.(Date.now())
     }
@@ -7411,32 +7412,8 @@ test(`an attempt the seller may hold for a payment is not given up on at the sel
   const res = await invokeOnSellerDeadlineClock(t, proxy)
 
   assert.equal(res.statusCode, 200)
-  assert.deepEqual(attempts, [cheap.peerId], 'the seller was given up on while its payment checks ran')
-  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0)
-})
-
-test(`a seller holding an attempt for a top-up, then answering within its own deadline, is not given up on`, async (t) => {
-  // A seller that usually starts in 10 s: its own deadline is 40 s.
-  const { clock, cheap, proxy } = proxyWithSeller(t, 10_000)
-  const attempts: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
-    attempts.push(peer.peerId)
-    if (peer.peerId === cheap.peerId) {
-      // The seller may hold this attempt while a top-up mines.
-      options.onSellerStart?.(null)
-      // It holds it the full 15 s, then answers in 30 s: 45 s from the send.
-      await abortableSleep(15_000 + 30_000, options.signal)
-    } else {
-      options.onSellerStart?.(Date.now())
-    }
-    return jsonResponse(request.requestId, 200, answer())
-  }
-
-  const res = await invokeOnSellerDeadlineClock(t, proxy)
-
-  assert.equal(res.statusCode, 200)
-  assert.deepEqual(attempts, [cheap.peerId], 'the seller was given up on while it held the attempt for a top-up')
-  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0)
+  assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+  assert.match(sellerHealthOf(proxy, cheap, clock.now()).lastFailureReason, /no answer within 30s/)
 })
 
 test(`the seller's own deadline stops while the buyer negotiates its 402`, async (t) => {

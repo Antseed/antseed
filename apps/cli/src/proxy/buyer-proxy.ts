@@ -560,40 +560,35 @@ function requestShape(request: SerializedHttpRequest): RouteRequestShape {
  */
 function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal, attemptTimeoutMs: number | null) {
   // When the attempt the seller answered went out, as the node reports it: the 402 and the
-  // channel it opened are not the seller's time. Null: the seller may have held it for a
-  // payment, so the answer is not timed.
-  let sellerStartedAt = startTime as number | null
+  // channel it opened are not the seller's time. Null: the seller may have held it for an opening
+  // reserve, so the answer is not timed (timing attribution only — the deadline still runs).
+  let sellerStartedAt: number | null = startTime
   const attemptAbort = new AbortController()
   // The seller's own deadline, from its usual time: it runs from when the attempt the seller
-  // answers went out, since that time leaves out payment waits too.
+  // answers went out, pausing only while the buyer negotiates a 402.
   let attemptTimer: ReturnType<typeof setTimeout> | null = null
   const stopDeadline = (): void => {
     if (attemptTimer) clearTimeout(attemptTimer)
     attemptTimer = null
   }
-  const startDeadline = (): void => {
+  const startAttempt = (at: number | null): void => {
+    sellerStartedAt = at
     stopDeadline()
     if (!attemptTimeoutMs) return
     attemptTimer = setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s, about 4x this seller's usual time`)), attemptTimeoutMs)
     attemptTimer.unref?.()
   }
-  startDeadline()
+  startAttempt(startTime)
   return {
     /** The request's signal, ended also when the seller misses its deadline. */
     signal: attemptTimeoutMs ? AbortSignal.any([requestSignal, attemptAbort.signal]) : requestSignal,
     /** Aborted, with the reason, when the seller missed its deadline. */
     deadlineSignal: attemptAbort.signal,
     /**
-     * An attempt went out. Restarts the deadline, so payment waits before it don't count. One the
-     * seller may hold for a payment (`null`, not timed) gets no deadline from the seller's usual
-     * time: the seller's payment checks have no bound the buyer knows, so only the request's own
-     * timeout ends it.
+     * An attempt went out. Restarts the deadline, so payment waits before it don't count. A null
+     * start skips first-token timing only; the seller's deadline still runs.
      */
-    startAttempt: (at: number | null): void => {
-      sellerStartedAt = at
-      if (at === null) stopDeadline()
-      else startDeadline()
-    },
+    startAttempt,
     /**
      * Stops the deadline: when the seller starts answering, at the end, and while the buyer
      * negotiates a 402 (signs, reserves, waits for the lock), when no attempt is out; the retry
