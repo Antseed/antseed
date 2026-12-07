@@ -253,6 +253,42 @@ test('route edits keep lastActiveAt, unchanged routes do not wipe lastAnsweredBy
   assert.notEqual(store.recordRoutedModel(recreated.id, route, null, undefined, liveGen), null)
 })
 
+test('deleting, recreating, evicting, and recreating a chat rejects answers and routes from the original incarnation', () => {
+  const store = new ConversationStore()
+  const oldRoute = `${'a'.repeat(40)}@gpt-5`
+  const newRoute = `${'b'.repeat(40)}@gpt-5`
+  const { id } = store.touch({ tool: 'vpr', sessionKey: 'reincarnated' })
+  const origGen = store.generation(id)
+  const origIncarnation = store.incarnation(id)
+  assert.notEqual(origIncarnation, null)
+
+  // Delete, recreate (consuming the delete tombstone), evict at the hard cap, and recreate again.
+  assert.equal(store.remove(id), true)
+  store.touch({ tool: 'vpr', sessionKey: 'reincarnated' })
+  for (let i = 0; i <= MAX_CONVERSATIONS; i += 1) {
+    store.touch({ tool: 'vpr', sessionKey: `evict-${i}` })
+  }
+  assert.equal(store.get(id), null)
+  store.touch({ tool: 'vpr', sessionKey: 'reincarnated' })
+  const newIncarnation = store.incarnation(id)
+  assert.notEqual(newIncarnation, null)
+  assert.notEqual(newIncarnation, origIncarnation)
+
+  // Even after eviction, the original turn cannot write its route, pin, or answer onto the new incarnation.
+  assert.equal(
+    store.touch({ tool: 'vpr', sessionKey: 'reincarnated', lastModel: oldRoute, expectedGeneration: origGen, expectedIncarnation: origIncarnation }),
+    null,
+  )
+  assert.equal(store.recordRoutedModel(id, oldRoute, null, undefined, origGen, origIncarnation), null)
+  store.recordAnswer(id, oldRoute, undefined, origGen, origIncarnation)
+  assert.equal(store.lastAnsweredBy(id), null)
+  assert.equal(store.get(id)?.pinnedModel, null)
+
+  // A turn on the current incarnation records normally.
+  store.recordAnswer(id, newRoute, undefined, store.generation(id), newIncarnation)
+  assert.equal(store.lastAnsweredBy(id), newRoute)
+})
+
 test('list returns newest activity first', (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000 })
   const store = new ConversationStore()
