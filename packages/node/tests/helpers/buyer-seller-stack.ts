@@ -20,7 +20,7 @@ import { DepositsClient } from '../../src/payments/evm/deposits-client.js';
 import { PaymentMux } from '../../src/p2p/payment-mux.js';
 import { ProxyMux } from '../../src/proxy/proxy-mux.js';
 import { VerificationMux } from '../../src/verification/verification-mux.js';
-import { BuyerRequestHandler } from '../../src/buyer-request-handler.js';
+import { BuyerRequestHandler, type RequestExecutionOptions } from '../../src/buyer-request-handler.js';
 import { SellerRequestHandler } from '../../src/seller-request-handler.js';
 import { ResourceOwnershipStore } from '../../src/resources/resource-ownership-store.js';
 import { connectionPair, wireFrames } from './framed-connection.js';
@@ -62,7 +62,9 @@ export interface BuyerSellerStack {
   /** The seller's `reserve()` on the fake chain: one call per channel opened. */
   reserve: ReturnType<typeof vi.fn>;
   chat(requestId: string, service?: string): SerializedHttpRequest;
-  send(request: SerializedHttpRequest): ReturnType<BuyerRequestHandler['sendRequest']>;
+  send(request: SerializedHttpRequest, options?: RequestExecutionOptions): ReturnType<BuyerRequestHandler['sendRequest']>;
+  /** Sends the seller a reserve top-up, as the buyer does when its channel runs low. */
+  topUp(): Promise<void>;
   /** Lets the seller's NeedAuth prompts and the buyer's answers finish. */
   settle(): Promise<void>;
   /** Highest cumulative the buyer signed, per channel. */
@@ -193,7 +195,8 @@ export function setupBuyerSellerStack(options: BuyerSellerStackOptions): BuyerSe
 
   return {
     chain, sentAuths, reserve, chat,
-    send: (request) => buyerHandler.sendRequest(peer, request),
+    send: (request, requestOptions) => buyerHandler.sendRequest(peer, request, undefined, requestOptions),
+    topUp: () => buyer.topUpReserve(sellerIdentity.peerId, buyerPayment),
     settle: async () => {
       for (let round = 0; round < 4; round += 1) {
         await negotiator.drainPendingNeedAuth();
