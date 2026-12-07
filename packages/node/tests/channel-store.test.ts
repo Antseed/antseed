@@ -117,13 +117,9 @@ describe('ChannelStore', () => {
     const opened = makeChannel({ role: CHANNEL_ROLE.SELLER, previousConsumption: '1000000' });
     store.upsertChannel(opened);
 
-    // As the seller records a top-up that landed: new ceiling and deadline on the stored session.
-    const session = store.getChannel(opened.sessionId)!;
+    // As the seller records a top-up that landed: a write of the same row with its new ceiling and deadline.
     const newDeadline = opened.deadline + 3600;
-    session.previousConsumption = '2000000';
-    session.deadline = newDeadline;
-    session.updatedAt = Date.now();
-    store.upsertChannel(session);
+    store.upsertChannel({ ...opened, previousConsumption: '2000000', deadline: newDeadline, updatedAt: Date.now() });
 
     expect(store.getChannel(opened.sessionId)).toMatchObject({ previousConsumption: '2000000', deadline: newDeadline });
   });
@@ -135,7 +131,7 @@ describe('ChannelStore', () => {
     // As the buyer commits a top-up ReserveAuth: deadline and latestReserveDeadline both take its deadline.
     const newDeadline = opened.deadline + 3600;
     store.commitAuthorization({
-      ...store.getChannel(opened.sessionId)!,
+      ...opened,
       deadline: newDeadline,
       reserveMaxAmount: '2000000',
       latestReserveAuthSig: '0x' + '11'.repeat(65),

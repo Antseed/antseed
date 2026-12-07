@@ -3036,6 +3036,42 @@ describe('SellerPaymentManager', () => {
       expect(store.getChannel(channelId)).toMatchObject({ previousConsumption: '4000000', deadline: topUpDeadline, latestReserveAuthSig: null });
     });
 
+    it('repairs a stored deadline that differs from the chain\'s for the same deposit', async () => {
+      const channelId = makeChannelId(42);
+      const openingDeadline = Math.floor(Date.now() / 1000) + 3600;
+      const topUpDeadline = openingDeadline + 3600;
+      // A top-up stored by an older release: its ceiling, without its deadline.
+      seedChannel(store, channelId, buyerIdentity, sellerIdentity, {
+        deadline: openingDeadline, authMax: '1900000', previousConsumption: '4000000',
+      });
+
+      const mgr = makeFreshManager();
+      vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(
+        makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 4_000_000n, settled: 0n, deadline: BigInt(topUpDeadline) }),
+      );
+      await mgr.validateHydratedChannels();
+
+      expect(store.getChannel(channelId)).toMatchObject({ previousConsumption: '4000000', deadline: topUpDeadline });
+    });
+
+    it('keeps the stored reserve when a chain read shows a smaller deposit', async () => {
+      const channelId = makeChannelId(43);
+      const openingDeadline = Math.floor(Date.now() / 1000) + 3600;
+      const topUpDeadline = openingDeadline + 3600;
+      seedChannel(store, channelId, buyerIdentity, sellerIdentity, {
+        deadline: topUpDeadline, authMax: '1900000', previousConsumption: '4000000',
+      });
+
+      const mgr = makeFreshManager();
+      // A lagging read, from before the top-up landed.
+      vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(
+        makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 2_000_000n, settled: 0n, deadline: BigInt(openingDeadline) }),
+      );
+      await mgr.validateHydratedChannels();
+
+      expect(store.getChannel(channelId)).toMatchObject({ previousConsumption: '4000000', deadline: topUpDeadline });
+    });
+
     it('drops a stored top-up whose deadline passed instead of resubmitting it', async () => {
       const channelId = makeChannelId(39);
       seedChannel(store, channelId, buyerIdentity, sellerIdentity, {
