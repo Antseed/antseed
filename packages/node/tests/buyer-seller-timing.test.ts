@@ -15,7 +15,7 @@ afterEach(() => {
 });
 
 describe('seller timing with the real payment manager', () => {
-  it('times the paid retry after a channel opens, and not an attempt sent after a top-up was sent', async () => {
+  it('times the paid retry after a channel opens, not an attempt sent after a top-up was sent, and again once a chain read shows the top-up', async () => {
     const stack = setupBuyerSellerStack({
       sellerPricing: { defaults: PRICE },
       announced: { providerPricing: { venice: { defaults: PRICE, services: { 'chat-model': PRICE } } } },
@@ -41,5 +41,14 @@ describe('seller timing with the real payment manager', () => {
     starts.length = 0;
     expect(await send('after-top-up')).toBe(200);
     expect(starts).toEqual([null]);
+
+    // The top-up mines while the seller has accepted less than the old reserve, so no answer can
+    // show it in use. The buyer's periodic pass over its channels sees the new deposit.
+    const [channel] = [...stack.chain.values()];
+    channel!.deposit += 1_000_000n;
+    await stack.reconcile();
+    starts.length = 0;
+    expect(await send('after-reconcile')).toBe(200);
+    expect(starts).toEqual([expect.any(Number)]);
   }, 60_000);
 });

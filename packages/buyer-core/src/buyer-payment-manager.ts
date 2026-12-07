@@ -328,7 +328,7 @@ export class BuyerPaymentManager {
    * requests while it mines; only seller timing reads this (see _topUpAwaitingAnswer).
    */
   // `stackedOn`: the ceiling the top-up was signed over; an answer needed it once the seller had accepted that much.
-  private readonly _topUpsAwaitingAnswer = new Map<string, { mark: number; pending: PendingReserveAuthorization; stackedOn: bigint }>();
+  private readonly _topUpsAwaitingAnswer = new Map<string, { mark: number; channelId: string; pending: PendingReserveAuthorization; stackedOn: bigint }>();
   private _topUpSends = 0;
   /** Reads a channel's locked deposit on-chain (set by the negotiator when it has a channels client). */
   private _readChannelDeposit: ((channelId: string) => Promise<bigint>) | null = null;
@@ -948,7 +948,7 @@ export class BuyerPaymentManager {
       // only from its first send here: one restored after a restart stays marked until it is seen
       // on-chain or its authorization expires.
       const sent = this._topUpsAwaitingAnswer.get(sellerPeerId);
-      this._markTopUpSent(sellerPeerId, pending, sent?.pending === existing ? sent.stackedOn : pending.maxAmount);
+      this._markTopUpSent(sellerPeerId, session.sessionId, pending, sent?.pending === existing ? sent.stackedOn : pending.maxAmount);
     }
     return session.sessionId;
   }
@@ -1580,7 +1580,8 @@ export class BuyerPaymentManager {
    * A mark for the top-up last sent to this seller while the buyer has not seen it in use: the
    * seller may hold a request until it mines. It goes once a chain read confirms the top-up (or
    * the authorization is replaced, or the session ends), once a request that needed it was
-   * answered (noteAnsweredAfterTopUp), and once the authorization's deadline has passed, as the
+   * answered (noteAnsweredAfterTopUp), once the periodic channel pass reads a deposit that covers it
+   * (noteChannelDepositRead), and once the authorization's deadline has passed, as the
    * seller can no longer submit it. Time since the send says nothing: the seller may submit a
    * top-up only once its spend reaches its settlement threshold. Undefined otherwise. It only decides which answers are timed; nothing paid depends on it.
    */
@@ -1620,8 +1621,23 @@ export class BuyerPaymentManager {
     if (awaiting?.mark === mark && acceptedAtSend >= awaiting.stackedOn) this._topUpsAwaitingAnswer.delete(sellerPeerId);
   }
 
-  private _markTopUpSent(sellerPeerId: string, pending: PendingReserveAuthorization, stackedOn: bigint): void {
-    this._topUpsAwaitingAnswer.set(sellerPeerId, { mark: ++this._topUpSends, pending, stackedOn });
+  /**
+   * A chain read of the seller's live channel `channelId` (the periodic pass over the buyer's
+   * channels) found `deposit`. Once that covers the top-up marked for the channel, the top-up has
+   * landed and the seller no longer holds requests for it: they are timed again. Only seller timing
+   * reads the mark; the reserve itself is reconciled where it always was.
+   */
+  noteChannelDepositRead(sellerPeerId: string, channelId: string, deposit: bigint): void {
+    const awaiting = this._topUpsAwaitingAnswer.get(sellerPeerId);
+    if (
+      awaiting?.channelId === channelId
+      && this._pendingReserveAuth.get(sellerPeerId) === awaiting.pending
+      && deposit >= awaiting.pending.maxAmount
+    ) this._topUpsAwaitingAnswer.delete(sellerPeerId);
+  }
+
+  private _markTopUpSent(sellerPeerId: string, channelId: string, pending: PendingReserveAuthorization, stackedOn: bigint): void {
+    this._topUpsAwaitingAnswer.set(sellerPeerId, { mark: ++this._topUpSends, channelId, pending, stackedOn });
   }
 
   /**
@@ -2530,7 +2546,7 @@ export class BuyerPaymentManager {
       initialReserveAmount: session.initialReserveAmount ?? prevCeiling.toString(),
     });
     if (sent) {
-      this._markTopUpSent(sellerPeerId, pending, prevCeiling);
+      this._markTopUpSent(sellerPeerId, session.sessionId, pending, prevCeiling);
       debugLog(`[BuyerPayment] topUpReserve sent: newCeiling=${newCeiling}`);
     }
   }

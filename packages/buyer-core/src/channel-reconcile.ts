@@ -41,6 +41,8 @@ export interface LivePaymentSessions {
   sessionEnded(peerId: string): void;
   /** A one-off row was retired: drop its in-memory state. */
   oneOffEnded(channelId: string): void;
+  /** The seller's current channel reads active on-chain with this deposit. */
+  channelDepositRead?(peerId: string, channelId: string, deposit: bigint): void;
 }
 
 export interface ReconcileStoredChannelsOptions {
@@ -146,6 +148,8 @@ function applyReadings(o: ReconcileStoredChannelsOptions, readings: Map<string, 
       else olderSurvives = true;
     }
     if (!current) continue;
+    const reading = readings.get(current.sessionId);
+    if (reading?.state.status === CHANNEL_STATUS.ACTIVE) o.sessions?.channelDepositRead?.(peerId, current.sessionId, reading.state.channel.deposit);
     const closure = closureOf(current);
     // I1: with an older active row left, retiring the current one would make
     // that row "the session" while per-peer memory still describes the retired

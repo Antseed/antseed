@@ -1472,6 +1472,8 @@ export class BuyerPaymentNegotiator {
           this._forgetSellerSession(peerId);
         },
         oneOffEnded: (channelId) => this._bpm.forgetOneOffChannel(channelId),
+        // Only seller timing uses it: a top-up seen landed stops leaving answers untimed.
+        channelDepositRead: (peerId, channelId, deposit) => this._bpm.noteChannelDepositRead(peerId, channelId, deposit),
       },
     });
     if (result.readError !== undefined) this._onChainReadFailure?.();
