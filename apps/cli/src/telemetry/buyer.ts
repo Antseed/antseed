@@ -35,6 +35,7 @@ import {
 import { CLI_EVENT_CATALOG, CLIENT_TOOLS, CONNECTED_APP_TOOLS, REQUEST_PROTOCOLS, ROUTING_VERSION, SELLER_ID_PATTERN, type SellerChoice } from './catalog.js'
 import { posthogConfig, resolveCliConsent } from './settings.js'
 import { detectInstallMethod } from '../update/install-method.js'
+import type { CompletedPeerDispatch } from '../proxy/dispatch-result.js'
 import pkg from '../../package.json' with { type: 'json' }
 
 export type RouteMode = 'auto' | 'pinned' | 'router'
@@ -78,7 +79,7 @@ export type AttemptFailureReason = FailureReason | 'empty_answer'
 
 /** What `_dispatchToPeer` returned for one attempt (the proxy's own result type, structurally). */
 export type AttemptResultInput =
-  | { done: true; emptyAnswer?: boolean; interrupted?: 'seller' | 'buyer' | 'cancelled'; clientAnswer?: 'empty' | 'unfinished' }
+  | CompletedPeerDispatch
   | { done: false; statusCode: number; responseBody: Buffer; errorMessage: string | null; emptyAnswer?: boolean; timedOut?: boolean }
 
 type AttemptRecord = {
@@ -233,7 +234,7 @@ export class RequestTrace {
     let httpStatus: number | undefined
     // An answer the client got empty is empty, whatever made it so.
     const emptyAnswer = result.emptyAnswer === true || (result.done && result.clientAnswer === 'empty')
-    const unfinished = result.done && result.clientAnswer === 'unfinished'
+    const unfinished = result.done && (result.clientAnswer === 'unfinished' || result.sellerInterruption === 'missing-end-signal')
     if (result.done) {
       // A video download marks the trace itself instead of returning this.
       const interrupted = result.interrupted ?? this.interrupted
