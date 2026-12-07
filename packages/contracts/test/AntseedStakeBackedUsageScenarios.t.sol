@@ -7,6 +7,8 @@ import { AntseedRegistry } from "../core/AntseedRegistry.sol";
 import { AntseedUsageAccounting } from "../emissions/AntseedUsageAccounting.sol";
 import { AntseedStakeBackedUsagePolicy } from "../policies/AntseedStakeBackedUsagePolicy.sol";
 import { AntseedPointsPolicyRegistry } from "../policies/AntseedPointsPolicyRegistry.sol";
+import { AntseedVerificationPointsPolicy } from "../policies/AntseedVerificationPointsPolicy.sol";
+import { IAntseedVerificationResults } from "../interfaces/IAntseedVerificationResults.sol";
 import { AntseedSellerPools } from "../sellers/AntseedSellerPools.sol";
 import { AntseedSellerRegistry } from "../sellers/AntseedSellerRegistry.sol";
 import { MockERC8004Registry } from "./mocks/MockERC8004Registry.sol";
@@ -15,6 +17,19 @@ import { MockLegacySellerStaking } from "./mocks/MockLegacySellerStaking.sol";
 /// Attack scenarios for the stake-backed usage policy, run against the real seller pools, seller registry,
 /// usage accounting and policy registry. Only the identity registry, the legacy staking contract
 /// and the emissions gate (this contract) are stand-ins.
+/// Stand-in for the verification results layer: verified and DIFF service counts per agent.
+contract VerificationCountsMock {
+    mapping(uint256 => IAntseedVerificationResults.AgentStatus) internal _status;
+
+    function set(uint256 agentId, uint16 verified, uint16 diff) external {
+        _status[agentId] = IAntseedVerificationResults.AgentStatus(verified, diff);
+    }
+
+    function agentStatus(uint256 agentId) external view returns (IAntseedVerificationResults.AgentStatus memory) {
+        return _status[agentId];
+    }
+}
+
 contract AntseedStakeBackedUsageScenariosTest is Test {
     ANTSToken token;
     AntseedSellerPools pools;
@@ -422,5 +437,37 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         policies.removePolicy(address(other));
         assertEq(_use(honestA, agentA, 1_000), 1_000);
         assertEq(accounting.totalWeightedPoolPointsByEpoch(e), 2 * weighted);
+    }
+
+    // ═════════════════════════════════════════════════════════════════
+    // 10. Verification bonus and penalty for pools at their limit
+    // ═════════════════════════════════════════════════════════════════
+    function test_s10_verificationKeepsItsEffectAtTheLimit() public {
+        // The real verification policy runs before the limit: +10% per verified service,
+        // -4% x (DIFF services)^2.
+        VerificationCountsMock counts = new VerificationCountsMock();
+        AntseedVerificationPointsPolicy verification =
+            new AntseedVerificationPointsPolicy(address(counts), address(accounting), 1_000, address(this));
+        verification.setPenaltyBps(400);
+        policies.removePolicy(address(policy));
+        policies.registerPolicy(address(verification));
+        policies.registerPolicy(address(policy));
+
+        assertEq(_limit(honestA), 40_000);
+        assertEq(_limit(honestB), 20_000);
+        counts.set(agentA, 2, 0); // 1.2x
+        counts.set(agentB, 0, 1); // 0.96x
+
+        // Both pools are offered far more usage than their limit.
+        assertEq(_use(honestA, agentA, 100_000), 48_000); // the limit, with the bonus on top
+        assertEq(_use(honestB, agentB, 100_000), 19_200); // the limit, less the penalty
+        assertEq(_use(honestA, agentA, 100_000), 0);
+        assertEq(_use(honestB, agentB, 100_000), 0);
+
+        // Five DIFF services remove everything, at any volume.
+        _next();
+        counts.set(agentB, 0, 5);
+        assertGt(_limit(honestB), 0);
+        assertEq(_use(honestB, agentB, 100_000), 0);
     }
 }

@@ -119,6 +119,29 @@ contract StakeBackedAccountingMock {
     }
 }
 
+/// Stand-in for a verification or wash-trading modifier: scales both sides by a fixed multiplier.
+contract ScalingModifierMock {
+    uint256 public multiplierBps = 10_000;
+    bool public broken;
+
+    function set(uint256 multiplierBps_) external {
+        multiplierBps = multiplierBps_;
+    }
+
+    function setBroken(bool value) external {
+        broken = value;
+    }
+
+    function points(bytes32, address, address, uint256 sellerPoints, uint256 buyerPoints)
+        external
+        view
+        returns (uint256, uint256)
+    {
+        require(!broken, "broken");
+        return (sellerPoints * multiplierBps / 10_000, buyerPoints * multiplierBps / 10_000);
+    }
+}
+
 contract AntseedStakeBackedUsagePolicyTest is Test {
     StakeBackedPoolsMock pools;
     StakeBackedAccountingMock accounting;
@@ -552,6 +575,73 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         vm.prank(owner);
         vm.expectRevert(AntseedStakeBackedUsagePolicy.NotLastPointsModifier.selector);
         policy.setConfig(_config());
+    }
+
+    // ─── earlier modifiers keep their effect at the limit ────────────
+
+    /// Put a scaling modifier in front of the limit and give the pool a $2,000 limit.
+    function _withEarlierModifier(uint256 multiplierBps) internal returns (ScalingModifierMock earlier) {
+        earlier = new ScalingModifierMock();
+        earlier.set(multiplierBps);
+        policies.removePolicy(address(policy));
+        policies.registerPolicy(address(earlier));
+        policies.registerPolicy(address(policy));
+        _enable();
+        pools.setPool(AGENT, EPOCH, 100_000 * ANTS, 104);
+    }
+
+    /// What the accounting contract would book for `usd` of raw usage.
+    function _throughRegistry(uint256 usd) internal view returns (uint256 sellerPoints) {
+        (sellerPoints,) = policies.points(bytes32(0), buyer, seller, usd * USD);
+    }
+
+    function test_earlierBonus_isKeptAtTheLimit() public {
+        _withEarlierModifier(12_000);
+        assertEq(policy.earlierModifiersMultiplier(bytes32(0), buyer, seller), 1.2e18);
+        // $5,000 of usage against a $2,000 limit: $2,000 is rewarded, with the 20% bonus on top.
+        assertEq(_throughRegistry(5_000), 2_400 * USD);
+        // Under the limit the bonus applies as it does without this policy.
+        assertEq(_throughRegistry(1_000), 1_200 * USD);
+    }
+
+    function test_earlierPenalty_isKeptAtTheLimit() public {
+        _withEarlierModifier(5_000);
+        // More usage does not make up for the penalty: $2,000 is rewarded, at half.
+        assertEq(_throughRegistry(5_000), 1_000 * USD);
+        assertEq(_throughRegistry(50_000), 1_000 * USD);
+        assertEq(_throughRegistry(1_000), 500 * USD);
+    }
+
+    function test_earlierModifier_countsUsageAlreadyBookedOnTheSameScale() public {
+        _withEarlierModifier(12_000);
+        // $1,500 of the $2,000 limit is used, booked with the bonus as $1,800.
+        accounting.setUsage(EPOCH, AGENT, 1_800 * USD);
+        // $500 of room is left, worth $600 with the bonus.
+        assertEq(_throughRegistry(5_000), 600 * USD);
+    }
+
+    function test_earlierZero_staysZero() public {
+        _withEarlierModifier(0);
+        assertEq(policy.earlierModifiersMultiplier(bytes32(0), buyer, seller), 0);
+        assertEq(_throughRegistry(5_000), 0);
+        // Called directly with points an earlier modifier would have zeroed: no room.
+        (uint256 s, uint256 b) = _points(5_000 * USD, 5_000 * USD);
+        assertEq(s, 0);
+        assertEq(b, 0);
+    }
+
+    function test_earlierModifier_unreadableLeavesTheLimitUnscaled() public {
+        ScalingModifierMock earlier = _withEarlierModifier(12_000);
+        earlier.setBroken(true);
+        (uint256 s,) = _points(5_000 * USD, 5_000 * USD);
+        assertEq(s, 2_000 * USD);
+    }
+
+    function test_noEarlierModifier_multiplierIsOne() public {
+        _enable();
+        assertEq(policy.earlierModifiersMultiplier(bytes32(0), buyer, seller), 1e18);
+        accounting.setPointsPolicy(address(0));
+        assertEq(policy.earlierModifiersMultiplier(bytes32(0), buyer, seller), 1e18);
     }
 
     // ─── failure handling, fuzz ──────────────────────────────────────

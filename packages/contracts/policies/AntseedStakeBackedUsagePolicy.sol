@@ -42,6 +42,9 @@ interface IStakeBackedPolicyRegistry {
 ///              stake. The third total keeps stake that has not activated yet from being counted
 ///              next to short stake that is about to expire. Adding stake to a pool can never
 ///              lower the figure.
+///            - Modifiers that run before this one (verification, wash trading) keep their
+///              effect at the limit: the limit is scaled by the multiplier they apply to the
+///              seller, so a bonus raises it, a penalty lowers it and a zero stays zero.
 ///
 ///         2. Every pool gets the same weight, so reward weight is the rewarded usage itself.
 ///            Stakers inside a pool still share by their position weights.
@@ -78,6 +81,10 @@ interface IStakeBackedPolicyRegistry {
 ///      - The limit is measured on seller points. Every current modifier scales buyer and seller
 ///        points together; a modifier that zeroed only the seller side would leave that usage
 ///        uncounted against the limit.
+///      - The earlier modifiers' multiplier is read at each settlement and applied to the whole
+///        epoch's limit, so a multiplier that changes mid-epoch applies to usage already booked.
+///        Capacity follows the network's points after those modifiers, and a seller whose
+///        multiplier is above the network's average gets that much more than the bound above.
 contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWeightPolicy, Ownable2Step {
     uint256 public constant BPS = 10_000;
     /// @notice The capacity multiple is bounded to [1x, 100x].
@@ -88,6 +95,8 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWe
     /// @notice Weight returned for every pool while the policy is enabled.
     uint256 public constant FLAT_WEIGHT = 1e18;
     uint256 internal constant ONE_ANTS = 1e18;
+    /// @dev Points sent through the earlier modifiers to measure the multiplier they apply.
+    uint256 internal constant PROBE_POINTS = 1e18;
 
     struct Config {
         /// @dev Applies from the next epoch when it differs from the current state.
@@ -199,7 +208,7 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWe
     // ═══════════════════════════════════════════════════════════════════
 
     /// @inheritdoc IAntseedPointsModifier
-    function points(bytes32, address, address seller, uint256 sellerPoints, uint256 buyerPoints)
+    function points(bytes32 channelId, address buyer, address seller, uint256 sellerPoints, uint256 buyerPoints)
         external
         view
         returns (uint256, uint256)
@@ -213,6 +222,14 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWe
         } catch {
             return (sellerPoints, buyerPoints);
         }
+        if (limit == type(uint256).max) return (sellerPoints, buyerPoints);
+
+        // The incoming points and `used` already carry the earlier modifiers' multiplier, so the
+        // limit has to carry it too. Otherwise a pool at its limit would lose a bonus and
+        // shrug off a penalty.
+        try this.earlierModifiersMultiplier(channelId, buyer, seller) returns (uint256 multiplier) {
+            limit = Math.mulDiv(limit, multiplier, PROBE_POINTS);
+        } catch { }
         uint256 remaining = Math.saturatingSub(limit, used);
 
         // Both sides shrink by the same ratio, sized on the larger side so neither exceeds the room left.
@@ -222,8 +239,9 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWe
         return (Math.mulDiv(sellerPoints, remaining, basis), Math.mulDiv(buyerPoints, remaining, basis));
     }
 
-    /// @notice A seller pool's rewarded-points limit for the current epoch and the seller points
-    ///         it has used. The limit is `type(uint256).max` while the policy is off.
+    /// @notice A seller pool's rewarded-points limit for the current epoch, before the earlier
+    ///         modifiers' multiplier, and the seller points it has used. The limit is
+    ///         `type(uint256).max` while the policy is off.
     ///         Reverts if an underlying read reverts; `points` treats that as "no limit".
     function usageLimit(address seller) external view returns (uint256 limit, uint256 used) {
         IStakeBackedAccounting accounting = usageAccounting;
@@ -238,6 +256,32 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, IAntseedPoolWe
             _capacity(accounting, pools, epoch),
             ONE_ANTS
         );
+    }
+
+    /// @notice The multiplier the points modifiers registered before this one apply to `seller`
+    ///         on this settlement, scaled by 1e18. 1e18 when this contract is first or the
+    ///         accounting contract has no registry.
+    function earlierModifiersMultiplier(bytes32 channelId, address buyer, address seller)
+        external
+        view
+        returns (uint256 sellerPoints)
+    {
+        sellerPoints = PROBE_POINTS;
+        address registry = usageAccounting.pointsPolicy();
+        if (registry.code.length == 0) return sellerPoints;
+
+        // Same walk as the registry's own, stopping at this contract.
+        uint256 buyerPoints = PROBE_POINTS;
+        uint256 count = IStakeBackedPolicyRegistry(registry).policyCount();
+        for (uint256 index = 0; index < count; ++index) {
+            address modifier_ = IStakeBackedPolicyRegistry(registry).policyAt(index);
+            if (modifier_ == address(this)) break;
+            (uint256 nextSellerPoints, uint256 nextBuyerPoints) =
+                IAntseedPointsModifier(modifier_).points(channelId, buyer, seller, sellerPoints, buyerPoints);
+            if (buyerPoints != 0) buyerPoints = nextBuyerPoints;
+            sellerPoints = nextSellerPoints;
+            if (sellerPoints == 0) return 0;
+        }
     }
 
     /// @notice Capacity for `epoch`, in points per whole committed ANTS.
