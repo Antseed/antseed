@@ -70,9 +70,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         policy = new AntseedStakeBackedUsagePolicy(address(accounting), address(this));
         policies.registerPolicy(address(policy));
         accounting.setPointsPolicy(address(policies));
-        accounting.setPoolWeightPolicy(address(policy));
         _setConfig(20_000); // $0.02 per ANTS while the network has no history
-        _next(); // turning the policy on takes effect from the next epoch
 
         (honestA, agentA) = _seller("honestA");
         (honestB, agentB) = _seller("honestB");
@@ -96,12 +94,18 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
 
     // ─── helpers ─────────────────────────────────────────────────────
     function _setConfig(uint256 minCapacity) internal {
+        _setConfig(minCapacity, 0, 0);
+    }
+
+    function _setConfig(uint256 minCapacity, uint32 otherSellersMultipleBps, uint256 buyerFreePoints) internal {
         policy.setConfig(
             AntseedStakeBackedUsagePolicy.Config({
                 enabled: true,
                 capacityMultipleBps: 20_000,
                 commitmentEpochs: COMMITMENT,
-                minCapacityPointsPerAnts: minCapacity
+                otherSellersMultipleBps: otherSellersMultipleBps,
+                minCapacityPointsPerAnts: minCapacity,
+                buyerFreePoints: buyerFreePoints
             })
         );
     }
@@ -128,9 +132,13 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
 
     /// Offer `usd` of usage to a seller; returns how much of it was rewarded.
     function _use(address seller, uint256 agentId, uint256 usd) internal returns (uint256 rewarded) {
+        return _useAs(buyer, seller, agentId, usd);
+    }
+
+    function _useAs(address from, address seller, uint256 agentId, uint256 usd) internal returns (uint256 rewarded) {
         uint256 e = currentEpoch();
         uint256 before = accounting.agentPoolPointsByEpoch(e, agentId);
-        accounting.accruePoints(bytes32(0), buyer, seller, usd * USD);
+        accounting.accruePoints(bytes32(0), from, seller, usd * USD);
         rewarded = (accounting.agentPoolPointsByEpoch(e, agentId) - before) / USD;
     }
 
@@ -419,24 +427,18 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     }
 
     // ═════════════════════════════════════════════════════════════════
-    // 9. The modifier list is changed while the policy is on
+    // 9. Reward weight is still rewarded usage x pool power
     // ═════════════════════════════════════════════════════════════════
-    function test_s9_usageIsNotBookedWhileTheLimitIsNotTheLastModifier() public {
+    function test_s9_stakeAndLockStillMultiplyRewardedUsage() public {
         uint256 e = currentEpoch();
+        // The same $1,000 of usage in a 2M pool and in a 1M pool, both at the longest lock.
         assertEq(_use(honestA, agentA, 1_000), 1_000);
-        uint256 weighted = accounting.totalWeightedPoolPointsByEpoch(e);
-        assertEq(weighted, 1_000 * USD * policy.FLAT_WEIGHT());
-
-        // Another modifier is appended after the limit: usage is skipped, not booked at pool power.
-        AntseedStakeBackedUsagePolicy other = new AntseedStakeBackedUsagePolicy(address(accounting), address(this));
-        policies.registerPolicy(address(other));
-        assertEq(_use(honestA, agentA, 1_000), 0);
-        assertEq(accounting.totalWeightedPoolPointsByEpoch(e), weighted);
-
-        // Once the list is fixed the epoch carries on, still on one weight scale.
-        policies.removePolicy(address(other));
-        assertEq(_use(honestA, agentA, 1_000), 1_000);
-        assertEq(accounting.totalWeightedPoolPointsByEpoch(e), 2 * weighted);
+        assertEq(_use(honestB, agentB, 1_000), 1_000);
+        uint256 weightA = accounting.weightedPoolPointsByEpoch(e, agentA);
+        uint256 weightB = accounting.weightedPoolPointsByEpoch(e, agentB);
+        assertEq(weightA, 1_000 * USD * pools.poolWeightAtEpoch(agentA, e));
+        assertEq(weightB, 1_000 * USD * pools.poolWeightAtEpoch(agentB, e));
+        assertEq(weightA, 2 * weightB);
     }
 
     // ═════════════════════════════════════════════════════════════════
@@ -469,5 +471,58 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         counts.set(agentB, 0, 5);
         assertGt(_limit(honestB), 0);
         assertEq(_use(honestB, agentB, 100_000), 0);
+    }
+
+    // ═════════════════════════════════════════════════════════════════
+    // 11. Usage a seller pays itself through buyers that use nobody else
+    // ═════════════════════════════════════════════════════════════════
+    function _selfDealer() internal returns (address seller, uint256 agentId) {
+        (seller, agentId) = _seller("selfDealer");
+        _stake(makeAddr("selfDealerStaker"), agentId, 1_000_000, 104);
+        _honestEpochAndAdvance();
+        // A buyer's points with one pool: at most 3x its points with other pools, plus $10.
+        _setConfig(20_000, 30_000, 10 * USD);
+    }
+
+    function test_s11_buyersThatUseNobodyElseEarnOnlyTheFreeAllowance() public {
+        (address dealer, uint256 agentX) = _selfDealer();
+        assertGe(_limit(dealer), 20_000);
+
+        // His own wallets pay him $10,000 each: every wallet earns the free $10 and no more.
+        uint256 rewarded;
+        for (uint256 i = 0; i < 10; ++i) {
+            rewarded += _useAs(makeAddr(string.concat("sock", vm.toString(i))), dealer, agentX, 10_000);
+        }
+        assertEq(rewarded, 100);
+
+        // A buyer with real usage elsewhere is rewarded in full with the same seller.
+        assertEq(_use(dealer, agentX, 5_000), 5_000);
+    }
+
+    function test_s11_toBeRewardedHisBuyersHaveToPayOtherSellers() public {
+        (address dealer, uint256 agentX) = _selfDealer();
+        address sock = makeAddr("sock");
+        assertEq(_useAs(sock, dealer, agentX, 10_000), 10);
+        // $1,000 paid to an honest seller, which keeps it: $40 of that is rewarded there
+        // (3 x the $10 he has elsewhere, plus the free $10).
+        assertEq(_useAs(sock, honestB, agentB, 1_000), 40);
+        // Back at his own pool that buys $120 of rewarded usage, not $10,000.
+        assertEq(_useAs(sock, dealer, agentX, 10_000), 120);
+    }
+
+    /// Known limit: the rule counts pools, not owners.
+    function test_s11_twoOwnPoolsGetAroundTheBuyerRule() public {
+        (address dealer, uint256 agentX) = _selfDealer();
+        (address second, uint256 agentY) = _seller("selfDealer2");
+        _stake(makeAddr("selfDealerStaker2"), agentY, 1_000_000, 104);
+        _next();
+
+        address sock = makeAddr("sock");
+        uint256 last;
+        for (uint256 i = 0; i < 6; ++i) {
+            last = i % 2 == 0 ? _useAs(sock, dealer, agentX, 10_000) : _useAs(sock, second, agentY, 10_000);
+        }
+        // Alternating between his two pools roughly triples what counts on each hop.
+        assertGt(last, 1_000);
     }
 }
