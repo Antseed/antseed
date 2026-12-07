@@ -6,9 +6,13 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- CLI: a seller whose streamed answer ends without its protocol's end signal (no finish reason or end marker, and no error event) is no longer counted as having answered. The buyer proxy counts it against the seller like a broken stream: automatic routing moves away from a seller that cuts answers off, an automatically routed chat no longer takes that seller as its route, and telemetry and the buyer's router plugin see the request as failed.
+
 ### Fixed
 
-- CLI, Node: routing no longer underrates a fast seller whose answers are not streamed. Such an answer only tells the buyer its whole time, so the buyer splits it into a start and a generation time at the seller's speed. That speed was only measured on streamed answers, so a seller that answers 60 tokens in 0.6 s without a stream stayed at the default 50 tokens a second, and its start read as 0 ms. An answer's tokens over its whole time are a speed the seller at least reaches. The buyer now keeps the typical value, and routing's expected time counts the seller at it whenever it is higher than the speed routing would otherwise use; it never lowers that speed, and one answer raises it to at most twice the speed counted before. At least a tenth of a non-streamed answer's time also counts as its start, so the first token in the seller's routing explanation no longer drops to 0. The first-token timeout does not use the new speed: for such a seller it can be longer than before, never shorter. `GET /_antseed/peer-health` lists the speed as `provenTokensPerSecond`.
+- CLI, Node: routing no longer underrates a fast seller whose answers are not streamed. Such an answer only tells the buyer its whole time, so the buyer splits it into a start and a generation time at the seller's speed. That speed was only measured on streamed answers, so a seller that answers 60 tokens in 0.6 s without a stream stayed at the default 50 tokens a second, and its start read as 0 ms. An answer's tokens over its whole time are a speed the seller at least reaches. The buyer now keeps the typical value, and routing's expected time counts the seller at it whenever it is higher than the speed routing would otherwise use; it never lowers that speed. One answer counts for at most twice the speed the buyer's own record of the seller gave before it: the measured speed, or the default while there is none, and what its answers had proved. At least a tenth of a non-streamed answer's time also counts as its start, so the first token in the seller's routing explanation no longer drops to 0. The first-token timeout does not use the new speed: for such a seller it can be longer than before, never shorter. `GET /_antseed/peer-health` lists the speed as `provenTokensPerSecond`.
 
 ## 2026-12-07 — Desktop 0.2.107
 
@@ -23,8 +27,6 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Changed
 
 - Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
-
-- CLI: a seller whose streamed answer ends without its protocol's end signal (no finish reason or end marker, and no error event) is no longer counted as having answered. The buyer proxy counts it against the seller like a broken stream: automatic routing moves away from a seller that cuts answers off, an automatically routed chat no longer takes that seller as its route, and telemetry and the buyer's router plugin see the request as failed.
 
 ### Fixed
 

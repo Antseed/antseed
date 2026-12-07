@@ -61,8 +61,9 @@ const DEFAULT_TOKENS_PER_SECOND = 50
  */
 const NON_STREAMED_MIN_START_SHARE = 0.1
 /**
- * One answer proves at most this many times the speed already counted for the seller, so a single answer that
- * came back in no time (a cached or canned one) cannot make the seller look many times faster.
+ * One answer proves at most this many times the speed the buyer's record already counted for the seller (its
+ * measured speed, or the default while it has none, and what its answers proved), so a single answer that came
+ * back in no time (a cached or canned one) cannot make the seller look many times faster.
  */
 const MAX_PROVEN_SPEED_STEP = 2
 const LATENCY_EMA_ALPHA = 0.3

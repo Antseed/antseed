@@ -238,6 +238,10 @@ describe('seller health', () => {
     const book = new SellerHealthBook();
     const a = seller('a', 0, 0);
     streamedAt(book, a, 25);
+    // The stream proved 25 tokens in 1.5 s, 16.7 a second. 60 tokens in 600 ms prove 100, but one answer counts
+    // for at most twice the 25 counted so far.
+    unstreamed(book, a, 60, 600);
+    expect(book.stats(a.peerId, 'model-x', NOW)!.provenTokensPerSecond).toBeCloseTo(0.7 * (25 / 1.5) + 0.3 * 50);
     unstreamed(book, a, 60, 600, 30);
     expect(book.stats(a.peerId, 'model-x', NOW)!.tokensPerSecond).toBeCloseTo(25);
     expect(generationSeconds(book, a)).toBeCloseTo(500 / 100);
