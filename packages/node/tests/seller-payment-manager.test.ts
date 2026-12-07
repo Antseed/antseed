@@ -1252,6 +1252,52 @@ describe('SellerPaymentManager', () => {
     });
   }
 
+  it('leaves a channel closed during a failed top-up\'s chain read as it is: no ceiling, stored row or second close', async () => {
+    const channelId = makeChannelId(110);
+
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      isReserve: true,
+      reserveMaxAmount: '1000000',
+    }), mux);
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 900_000n,
+      reserveMaxAmount: '1000000',
+    }), mux);
+    manager.recordSpend(channelId, 900_000n);
+
+    // The recovery read is held open; the channel closes meanwhile, then the read answers with the earlier, active snapshot.
+    vi.spyOn(manager.channelsClient, 'topUp').mockRejectedValue(new Error('Transaction was dropped or replaced'));
+    let answerRead: (channel: ReturnType<typeof makeOnChainChannel>) => void = () => {};
+    const reads = vi.spyOn(manager.channelsClient, 'getSession')
+      .mockImplementation(() => new Promise((resolve) => { answerRead = resolve as typeof answerRead; }));
+
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      isReserve: true,
+      reserveMaxAmount: '2000000',
+      salt: '0x' + '0d'.repeat(32),
+    }), mux)).toBe('accepted');
+    await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
+
+    await manager.settleSession(buyerIdentity.peerId);
+    const closedRow = { ...store.getChannel(channelId)! };
+    expect(closedRow.status).toBe(CHANNEL_STATUS.SETTLED);
+
+    answerRead(makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 2_000_000n, settled: 900_000n }));
+    await manager.waitForTopUp(channelId);
+
+    expect({
+      reserveEntry: manager['_reserveMax'].has(channelId),
+      blocked: manager.isChannelBlocked(channelId),
+      closes: vi.mocked(manager.channelsClient.close).mock.calls.length,
+      row: store.getChannel(channelId),
+    }).toEqual({
+      reserveEntry: false,
+      blocked: false,
+      closes: 1,
+      row: closedRow,
+    });
+  });
+
   it('keeps serving when a failed top-up\'s first chain read still shows the old deposit and the second shows it landed', async () => {
     const channelId = makeChannelId(109);
 

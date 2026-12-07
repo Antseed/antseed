@@ -2301,12 +2301,23 @@ export class SellerPaymentManager {
       }
       // A write reported as failed may have landed: the wait can call a mined tx dropped or
       // replaced, and a resubmission after a restart reverts once the first submission landed.
-      if (failureKind === 'non-retryable' && await this._topUpLandedOnChain(channelId, pendingTopUp.newMaxAmount)) {
-        debugWarn(
-          `[SellerPayment] Deferred topUp reported failed but landed on chain: channel=${channelId.slice(0, 18)}... ` +
-          `new ceiling=${this._reserveMax.get(channelId)} error=${this._formatError(retryErr)}`,
-        );
-        return 'succeeded';
+      if (failureKind === 'non-retryable') {
+        const landed = await this._landedTopUpChannel(channelId, pendingTopUp.newMaxAmount);
+        // The reads can outlast this channel (closed when its buyer disconnected, say): nothing is left to adopt or close.
+        if (this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER)?.sessionId !== channelId) {
+          debugLog(`[SellerPayment] Failed topUp's channel ended meanwhile: channel=${channelId.slice(0, 18)}...`);
+          return 'permanent-failure';
+        }
+        if (landed) {
+          const current = this._reserveMax.get(channelId) ?? 0n;
+          this._updateReserveCeiling(channelId, landed.deposit > current ? landed.deposit : current, Number(landed.deadline));
+          this._clearPersistedTopUp(channelId, pendingTopUp.newMaxAmount);
+          debugWarn(
+            `[SellerPayment] Deferred topUp reported failed but landed on chain: channel=${channelId.slice(0, 18)}... ` +
+            `new ceiling=${this._reserveMax.get(channelId)} error=${this._formatError(retryErr)}`,
+          );
+          return 'succeeded';
+        }
       }
 
       debugWarn(
@@ -3122,25 +3133,20 @@ export class SellerPaymentManager {
   }
 
   /**
-   * Whether a top-up to `newMaxAmount` is on chain: the channel is active, not asked to close
-   * (unless the seller serves while a close is pending), and its deposit covers the amount. If so,
-   * the ceiling and deadline are taken from the chain and the stored top-up is cleared. A failed
-   * read counts as not landed. A deposit still short of the amount is read once more after a short
-   * wait, since the RPC backend that answered may not have the top-up's block yet; a stopping
-   * seller does not wait.
+   * The channel as read on chain if a top-up to `newMaxAmount` is there: the channel is active, not
+   * asked to close (unless the seller serves while a close is pending), and its deposit covers the
+   * amount; null otherwise, or if the read fails. A deposit still short of the amount is read once
+   * more after a short wait, since the RPC backend that answered may not have the top-up's block
+   * yet; a stopping seller does not wait. Only reads: the caller adopts the result.
    */
-  private async _topUpLandedOnChain(channelId: string, newMaxAmount: bigint): Promise<boolean> {
+  private async _landedTopUpChannel(channelId: string, newMaxAmount: bigint): Promise<ChannelInfo | null> {
     let channel = await this._readServableChannel(channelId);
     if (channel && channel.deposit < newMaxAmount && !this._connectionsClosed) {
       debugWarn(`[SellerPayment] Failed topUp's channel deposit ${channel.deposit} is below ${newMaxAmount}; reading it again: channel=${channelId.slice(0, 18)}...`);
       await new Promise((resolve) => setTimeout(resolve, this._landedTopUpRecheckMs));
       channel = await this._readServableChannel(channelId);
     }
-    if (!channel || channel.deposit < newMaxAmount) return false;
-    const current = this._reserveMax.get(channelId) ?? 0n;
-    this._updateReserveCeiling(channelId, channel.deposit > current ? channel.deposit : current, Number(channel.deadline));
-    this._clearPersistedTopUp(channelId, newMaxAmount);
-    return true;
+    return channel && channel.deposit >= newMaxAmount ? channel : null;
   }
 
   /** The channel as read on chain if it is active and not asked to close (unless the seller serves while a close is pending); null otherwise or if the read fails. */
