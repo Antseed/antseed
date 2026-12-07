@@ -3194,9 +3194,11 @@ export class SellerPaymentManager {
     try {
       const state = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
       const current = this._reserveMax.get(channelId) ?? 0n;
-      if (state.exists && state.status === 'active'
-        && this._syncReserveWithChain(channelId, state.channel.deposit, Number(state.channel.deadline))) {
-        debugLog(`[SellerPayment] Reserve ceiling ${current} behind on-chain deposit ${state.channel.deposit}: channel=${channelId.slice(0, 18)}...`);
+      if (state.exists && state.status === 'active') {
+        const ceilingRaised = this._syncReserveWithChain(channelId, state.channel.deposit, Number(state.channel.deadline));
+        if (ceilingRaised) {
+          debugLog(`[SellerPayment] Reserve ceiling ${current} behind on-chain deposit ${state.channel.deposit}: channel=${channelId.slice(0, 18)}...`);
+        }
       }
       return true;
     } catch (err) {
@@ -3222,9 +3224,7 @@ export class SellerPaymentManager {
     if (onChainDeposit === current && onChainDeposit > 0n && onChainDeadline > 0) {
       const session = this._channelStore.getChannel(channelId);
       if (session && session.deadline !== onChainDeadline) {
-        session.deadline = onChainDeadline;
-        session.updatedAt = Date.now();
-        this._channelStore.upsertChannel(session);
+        this._updateReserveCeiling(channelId, onChainDeposit, onChainDeadline);
       }
     }
     return false;

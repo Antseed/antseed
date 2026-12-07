@@ -1167,10 +1167,11 @@ describe('SellerPaymentManager', () => {
 
       await openChannelSpent900k(channelId);
 
-      // The write's receipt wait gave up on the tx, but the chain has the new deposit.
+      // The write's receipt wait gave up on the tx, but the chain has the new deposit and deadline.
+      const topUpDeadline = Math.floor(Date.now() / 1000) + 7200;
       const topUp = vi.spyOn(manager.channelsClient, 'topUp').mockRejectedValue(new Error(error));
       vi.spyOn(manager.channelsClient, 'getSession').mockResolvedValue(
-        makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 2_000_000n, settled: 900_000n }),
+        makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 2_000_000n, settled: 900_000n, deadline: BigInt(topUpDeadline) }),
       );
 
       expect(await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
@@ -1190,6 +1191,7 @@ describe('SellerPaymentManager', () => {
         closed: vi.mocked(manager.channelsClient.close).mock.calls.length,
         status: stored.status,
         storedCeiling: stored.previousConsumption,
+        storedDeadline: stored.deadline,
         storedTopUpAuth: stored.latestReserveAuthSig ?? null,
       }).toEqual({
         topUps: 1,
@@ -1200,6 +1202,7 @@ describe('SellerPaymentManager', () => {
         closed: 0,
         status: CHANNEL_STATUS.ACTIVE,
         storedCeiling: '2000000',
+        storedDeadline: topUpDeadline,
         storedTopUpAuth: null,
       });
     });
