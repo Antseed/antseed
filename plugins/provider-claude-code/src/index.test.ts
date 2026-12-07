@@ -138,4 +138,34 @@ describe('provider-claude-code plugin', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  describe('reasoning efforts from the Models API', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    it('fills the levels when the host asks, with the relay token and headers, and reads nothing before', async () => {
+      const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({
+        data: [{ id: 'claude-x', capabilities: { effort: { supported: true, low: { supported: true }, high: { supported: true }, max: { supported: false } }, thinking: { supported: true } } }],
+        has_more: false,
+      }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      vi.stubGlobal('fetch', fetchMock);
+      const provider = plugin.createProvider({ ANTSEED_ALLOWED_SERVICES: 'claude-x' });
+      expect(fetchMock).not.toHaveBeenCalled();
+      await provider.fillCapabilities!();
+      expect(provider.serviceCapabilities?.['claude-x']).toEqual({ reasoning: true, reasoningEfforts: ['low', 'high'] });
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url.startsWith('https://api.anthropic.com/v1/models?')).toBe(true);
+      expect(init.headers).toEqual({ authorization: 'Bearer test-token', 'anthropic-beta': 'oauth-2025-04-20', 'anthropic-version': '2023-06-01' });
+    });
+
+    it('offers no fill when every list is configured', () => {
+      const provider = plugin.createProvider({
+        ANTSEED_ALLOWED_SERVICES: 'claude-x',
+        ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({ 'claude-x': { reasoningEfforts: ['high'] } }),
+      });
+      expect(provider.fillCapabilities).toBeUndefined();
+    });
+  });
 });

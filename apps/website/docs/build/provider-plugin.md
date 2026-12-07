@@ -98,6 +98,7 @@ interface Provider {
   handleRequest(req: SerializedHttpRequest): Promise<SerializedHttpResponse>
   handleRequestStream?(req: SerializedHttpRequest, callbacks: ProviderStreamCallbacks): Promise<SerializedHttpResponse>
   init?(): Promise<void>                // validate credentials, warm caches
+  fillCapabilities?(): Promise<void>    // fill unset serviceCapabilities from the upstream; the host calls it after init()
   getCapacity(): { current: number; max: number }
 }
 

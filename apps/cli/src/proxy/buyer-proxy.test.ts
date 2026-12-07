@@ -4308,7 +4308,7 @@ test('a clean 4xx counts as proof of life and clears a cooldown', async () => {
   assert.equal(health?.failureStreak, 0)
 })
 
-test('a non-standard seller 5xx proves reachability and restarts the failure streak', async () => {
+test('a non-standard seller 5xx after transport failures proves reachability without clearing the cooldown', async () => {
   const clock = makeTestClock()
   const peer = makePeer('a', ['openai'])
   const other = makePeer('b', ['openai'])
@@ -4317,7 +4317,8 @@ test('a non-standard seller 5xx proves reachability and restarts the failure str
   ;(proxy as any)._rememberSuccessfulPeer(other.peerId)
   ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
   await failRepeatedly(proxy, peer, clock)
-  assert.ok(healthOf(proxy, peer)?.cooldownUntil > clock.now())
+  const cooling = healthOf(proxy, peer)
+  assert.ok(cooling?.cooldownUntil > clock.now())
 
   ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
     requestId: request.requestId,
@@ -4327,8 +4328,127 @@ test('a non-standard seller 5xx proves reachability and restarts the failure str
   })
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peer.peerId } }))
 
-  assert.equal(healthOf(proxy, peer)?.cooldownUntil, 0)
-  assert.equal(healthOf(proxy, peer)?.failureStreak, 1)
+  const after = healthOf(proxy, peer)
+  assert.deepEqual(
+    {
+      cooldownUntil: after?.cooldownUntil,
+      failureStreak: after?.failureStreak,
+      lastReason: after?.lastReason,
+      lastSuccessAt: after?.lastSuccessAt,
+      lastReachedAt: peer.lastReachedAt,
+    },
+    {
+      cooldownUntil: clock.now() + 60_000,
+      failureStreak: cooling.failureStreak + 1,
+      lastReason: 'seller-5xx',
+      lastSuccessAt: clock.now(),
+      lastReachedAt: clock.now(),
+    },
+  )
+})
+
+/** Seller A answers 503 to everything; by default seller B has answered to vouch for the buyer against A. */
+function make503Fixture({ seedCorroboration = true } = {}) {
+  const clock = makeTestClock()
+  const peer = makePeer('a', ['openai'])
+  const other = makePeer('b', ['openai'])
+  const proxy = makeBuyerProxyWithPeers([peer, other], [peer, other], permissiveRouter(), clock.now)
+  ;(proxy as any)._cachedPeers = [peer, other]
+  if (seedCorroboration) (proxy as any)._rememberSuccessfulPeer(other.peerId)
+  const answer503 = async (_peer: PeerInfo, request: { requestId: string }) => ({
+    requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream down'),
+  })
+  ;(proxy as any)._node.sendRequest = answer503
+  return { proxy, peer, other, clock, answer503 }
+}
+
+test('a 5xx from a seller cooling down after 5xx keeps and lengthens its cooldown', async () => {
+  const { proxy, peer, clock } = make503Fixture()
+  // failRepeatedly leaves 5 s after the third failure: past the 1 s coalescing, inside the 30 s cooldown.
+  await failRepeatedly(proxy, peer, clock)
+  const cooling = healthOf(proxy, peer)
+  assert.ok(cooling?.cooldownUntil > clock.now(), 'three 503s start a cooldown')
+  // A pinned chat (or a failover) still reaches it, and it answers 503 again.
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peer.peerId } }))
+  const after = healthOf(proxy, peer)
+  assert.deepEqual({ cooldownUntil: after?.cooldownUntil, streak: after?.failureStreak, lastSuccessAt: after?.lastSuccessAt },
+    { cooldownUntil: clock.now() + 60_000, streak: cooling.failureStreak + 1, lastSuccessAt: clock.now() })
+
+  // A real answer still clears it.
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => jsonResponse(request.requestId, 200, { choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })
+  clock.advance(5_000)
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peer.peerId } }))
+  assert.deepEqual({ cooldownUntil: healthOf(proxy, peer)?.cooldownUntil, streak: healthOf(proxy, peer)?.failureStreak },
+    { cooldownUntil: 0, streak: 0 })
+})
+
+test('a 5xx keeps the cooldown of a seller that answered 5xx and then timed out', async () => {
+  const { proxy, peer, clock, answer503 } = make503Fixture()
+  await failRepeatedly(proxy, peer, clock)
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await failRepeatedly(proxy, peer, clock, 1)
+  assert.equal(healthOf(proxy, peer)?.lastReason, 'request-failed')
+  ;(proxy as any)._node.sendRequest = answer503
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peer.peerId } }))
+  const after = healthOf(proxy, peer)
+  assert.deepEqual({ cooling: after?.cooldownUntil > clock.now(), streak: after?.failureStreak }, { cooling: true, streak: 5 })
+})
+
+test("a 5xx that keeps a seller's cooldown still shows the buyer can reach sellers", async () => {
+  // Only B has answered so far, and a peer's own answer never vouches for it.
+  const { proxy, peer, other, clock } = make503Fixture()
+  await failRepeatedly(proxy, peer, clock)
+  // A answers 503 while cooling down: it keeps its cooldown, but it answered.
+  const answeredAt = clock.now()
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peer.peerId } }))
+  assert.equal(peer.lastReachedAt, answeredAt)
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await failRepeatedly(proxy, other, clock)
+  assert.deepEqual(
+    { aCooling: healthOf(proxy, peer)?.cooldownUntil > clock.now(), bCooling: healthOf(proxy, other)?.cooldownUntil > clock.now() },
+    { aCooling: true, bCooling: true },
+  )
+})
+
+test('a 5xx outside cooldown and a 408 both stamp reachability and corroborate the buyer without clearing cooldowns', async () => {
+  // A fresh 503 (no cooldown yet) still stamps reachability and corroborates the buyer for other peers.
+  const { proxy, peer, other, clock } = make503Fixture({ seedCorroboration: false })
+  const firstAt = clock.now()
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peer.peerId } }))
+  assert.deepEqual(
+    { lastReachedAt: peer.lastReachedAt, lastSuccessAt: healthOf(proxy, peer)?.lastSuccessAt, cooling: healthOf(proxy, peer)?.cooldownUntil > firstAt },
+    { lastReachedAt: firstAt, lastSuccessAt: firstAt, cooling: false },
+  )
+
+  // Peer A's 503 proved the buyer can reach sellers, so Peer B's timeouts now cool B down.
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await failRepeatedly(proxy, other, clock)
+  const bCooling = healthOf(proxy, other)
+  assert.ok(bCooling?.cooldownUntil > clock.now())
+
+  // Peer B then answers 408 while cooling down: reachability is stamped, cooldown is kept and extended.
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+    requestId: request.requestId, statusCode: 408, headers: { 'content-type': 'text/plain' }, body: Buffer.from('request timeout'),
+  })
+  const timeoutAt = clock.now()
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': other.peerId } }))
+  const bAfter = healthOf(proxy, other)
+  assert.deepEqual(
+    {
+      cooldownUntil: bAfter?.cooldownUntil,
+      failureStreak: bAfter?.failureStreak,
+      lastReason: bAfter?.lastReason,
+      lastSuccessAt: bAfter?.lastSuccessAt,
+      lastReachedAt: other.lastReachedAt,
+    },
+    {
+      cooldownUntil: timeoutAt + 60_000,
+      failureStreak: bCooling.failureStreak + 1,
+      lastReason: 'seller-timeout',
+      lastSuccessAt: timeoutAt,
+      lastReachedAt: timeoutAt,
+    },
+  )
 })
 
 function makeNetworkModelPeers(): PeerInfo[] {
