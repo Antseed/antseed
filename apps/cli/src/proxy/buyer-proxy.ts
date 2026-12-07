@@ -79,9 +79,10 @@ import {
   detectRequestServiceApiProtocol,
   extractRequestBodyFields,
   type ServiceApiProtocol,
+  type ServiceApiResponseTransformResult,
   type StreamingResponseAdapter,
   transformRequest,
-  transformResponse,
+  transformResponseWithOutcome,
   withoutAdapterReasoningItems,
   withoutAdapterThinkingBlocks,
 } from './service-api-adapter.js'
@@ -2235,11 +2236,11 @@ export class BuyerProxy {
     }
     // Conversation affinity is a soft preference: it only reorders sellers the
     // policy already allows, and yields to an explicit per-model route.
-    const avoidPeerIds = input.avoidPeerIds ?? new Set<string>()
-    const isAvoided = (candidate: (typeof candidates)[number]): boolean => avoidPeerIds.has(candidate.peer.peerId.toLowerCase())
-    const preferredPeerId = input.preferredPeerId && avoidPeerIds.has(input.preferredPeerId.toLowerCase()) ? null : input.preferredPeerId
+    const hasExplicitModelRoute = Boolean(findModelRoute(effectivePolicy, requestedService))
+    const avoidPeerIds = input.avoidPeerIds
+    const preferredPeerId = input.preferredPeerId && avoidPeerIds?.has(input.preferredPeerId.toLowerCase()) ? null : input.preferredPeerId
     let conversationFirst = false
-    if (preferredPeerId && !findModelRoute(effectivePolicy, requestedService)) {
+    if (preferredPeerId && !hasExplicitModelRoute) {
       const preferredIndex = candidates.findIndex((candidate) => (
         candidate.peer.peerId.toLowerCase() === preferredPeerId
         && !isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now)
@@ -2255,15 +2256,19 @@ export class BuyerProxy {
     // with nothing; affinity would send the retry straight back to one. They go
     // after the other ready sellers (before any cooling down or failing). Like
     // affinity, this yields to an explicit per-model route.
-    const isReady = (candidate: (typeof candidates)[number]): boolean => !isCooling(candidate) && !healthOf(candidate).unhealthy
-    const movedBack = new Set(candidates.filter((candidate) => isAvoided(candidate) && isReady(candidate)))
-    if (movedBack.size > 0 && candidates.some((candidate) => isReady(candidate) && !movedBack.has(candidate))
-      && !findModelRoute(effectivePolicy, requestedService)) {
-      const others = candidates.filter((candidate) => !movedBack.has(candidate))
-      const firstNotReady = others.findIndex((candidate) => !isReady(candidate))
-      others.splice(firstNotReady < 0 ? others.length : firstNotReady, 0, ...movedBack)
-      candidates = others
-    } else movedBack.clear()
+    const movedBack = new Set<(typeof candidates)[number]>()
+    if (avoidPeerIds?.size && !hasExplicitModelRoute) {
+      const isReady = (candidate: (typeof candidates)[number]): boolean => !isCooling(candidate) && !healthOf(candidate).unhealthy
+      for (const candidate of candidates) {
+        if (avoidPeerIds.has(candidate.peer.peerId.toLowerCase()) && isReady(candidate)) movedBack.add(candidate)
+      }
+      if (movedBack.size > 0 && candidates.some((candidate) => isReady(candidate) && !movedBack.has(candidate))) {
+        const others = candidates.filter((candidate) => !movedBack.has(candidate))
+        const firstNotReady = others.findIndex((candidate) => !isReady(candidate))
+        others.splice(firstNotReady < 0 ? others.length : firstNotReady, 0, ...movedBack)
+        candidates = others
+      } else movedBack.clear()
+    }
     // How the eligible sellers were put in order. Only the buyer's adaptive
     // order, unsorted by the policy and with no route chain, spreads traffic.
     const policySort = effectivePolicy?.sort && effectivePolicy.sort !== 'balanced' ? effectivePolicy.sort : null
@@ -4795,8 +4800,8 @@ export class BuyerProxy {
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()))
-      const select = (offered: typeof candidates) => executeRouterSelection({
-        node: this._node, client, request, peers, candidates: offered,
+      recommendations = await executeRouterSelection({
+        node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
         ...(request.headers[BUYER_IDENTITY_HEADER] ? { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] } : {}),
         ...(routerBinding ? { channelBinding: routerBinding } : {}),
@@ -4806,17 +4811,17 @@ export class BuyerProxy {
           if (conversationId) this._trackRequestConversation(requestId, conversationId, undefined, 'routing')
         },
       })
-      // A seller that just answered this conversation empty is not offered
-      // again, unless the router can rank no one else (its models, allow list
-      // and price limits are applied after this). Its models go with it.
+      // A seller that just answered this conversation empty stays a fallback,
+      // not an exclusion: move its recommendations stably behind the others.
       const avoided = this._avoidedSellers(context.emptyAnswerKey)
-      const others = candidates.filter((candidate) => !avoided.has(candidate.peer.peerId.toLowerCase()))
-      recommendations = others.length > 0 && others.length < candidates.length
-        ? await select(others).catch((error: unknown) => {
-          if (error instanceof NoEligibleCandidatesError) return select(candidates)
-          throw error
-        })
-        : await select(candidates)
+      if (avoided.size > 0 && recommendations.length > 1) {
+        const isAvoided = (recommendation: RouteRecommendation): boolean =>
+          Boolean(recommendation.peerId && avoided.has(recommendation.peerId.toLowerCase()))
+        recommendations = [
+          ...recommendations.filter((recommendation) => !isAvoided(recommendation)),
+          ...recommendations.filter(isAvoided),
+        ]
+      }
     } catch (error) {
       // Report routing failures rather than silently choosing a model for the user.
       const message = error instanceof Error ? error.message : String(error)
@@ -5046,25 +5051,30 @@ export class BuyerProxy {
     else res.once('finish', () => this._conversations.recordAnswer(conversationId, route))
   }
 
+  private _activeEmptyAnswerEntry(key: string): { peerIds: string[]; notedAt: number } | null {
+    const entry = this._emptyAnswerSellers.get(key)
+    if (!entry) return null
+    if (this._now() - entry.notedAt > EMPTY_ANSWER_MEMORY_MS) {
+      this._emptyAnswerSellers.delete(key)
+      return null
+    }
+    return entry
+  }
+
   /** Sellers whose answers to the conversation the client got empty in the last few minutes. */
   private _avoidedSellers(key: string | null): Set<string> {
-    const entry = key ? this._emptyAnswerSellers.get(key) : undefined
-    if (!entry) return new Set()
-    if (this._now() - entry.notedAt > EMPTY_ANSWER_MEMORY_MS) {
-      this._emptyAnswerSellers.delete(key!)
-      return new Set()
-    }
-    return new Set(entry.peerIds)
+    const entry = key ? this._activeEmptyAnswerEntry(key) : null
+    return entry ? new Set(entry.peerIds) : new Set()
   }
 
   /** Adds a seller to the conversation's avoided sellers (`avoid`), or takes it back once it answers. */
   private _setAvoidedSeller(key: string | null, peerId: string, avoid: boolean): void {
     if (!key) return
     const seller = peerId.toLowerCase()
-    const avoided = this._avoidedSellers(key)
-    if (!avoid && !avoided.has(seller)) return
-    const notedAt = avoid ? this._now() : this._emptyAnswerSellers.get(key)?.notedAt ?? this._now()
-    const peerIds = [...avoided].filter((id) => id !== seller)
+    const entry = this._activeEmptyAnswerEntry(key)
+    if (!avoid && !entry?.peerIds.includes(seller)) return
+    const notedAt = avoid ? this._now() : entry!.notedAt
+    const peerIds = (entry?.peerIds ?? []).filter((id) => id !== seller)
     if (avoid) peerIds.push(seller)
     this._emptyAnswerSellers.delete(key)
     if (peerIds.length === 0) return
@@ -5106,9 +5116,9 @@ export class BuyerProxy {
     const emptyAnswerSellers = this._avoidedSellers(emptyAnswerKey)
     // The client got no answer from this seller: its next requests try others first.
     const onNoAnswer = (peerId: string): void => this._setAvoidedSeller(emptyAnswerKey, peerId, true)
-    // Afterwards: an answer takes the seller back.
+    // Afterwards: a complete answer takes the seller back.
     const noteOutcome = (peerId: string, result: PeerDispatchResult): void => {
-      if (result.done && isDispatchAnswer(result, res.statusCode)) this._setAvoidedSeller(emptyAnswerKey, peerId, false)
+      if (result.done && isCompleteDispatchAnswer(result, res.statusCode)) this._setAvoidedSeller(emptyAnswerKey, peerId, false)
     }
     const {
       body: servicePinBody,
@@ -5346,8 +5356,7 @@ export class BuyerProxy {
         }))
       }
 
-      let lastRetry: PeerDispatchResult | null = null
-      let lastRetrySeller: string | null = null
+      let lastRetry: DispatchFailure | null = null
       let lastVerificationError: string | null = null
       // Set once a seller refused for lack of deposits: every other paid
       // seller would too, so only free ones are still worth trying.
@@ -5478,7 +5487,6 @@ export class BuyerProxy {
           // started (and been charged), and follow-ups only exist on one seller.
           if (nativeVideo) return result
           lastRetry = result
-          lastRetrySeller = selected.peer.peerId
           if (!isBuyerFault(result) && !result.modelNotFound && result.statusCode !== 402) {
             const failure = classifyFailedAttempt(result)
             failedSellers.set(selected.peer.peerId, { serviceId: selected.serviceId, failure })
@@ -5512,10 +5520,6 @@ export class BuyerProxy {
       }
 
       countFailures(null)
-      // An empty answer held back for another seller reaches the client after all.
-      if (lastRetry && !lastRetry.done && lastRetry.emptyAnswer && lastRetrySeller) {
-        onNoAnswer(lastRetrySeller)
-      }
       return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
           type: 'peer_verification_failed',
@@ -5969,14 +5973,14 @@ export class BuyerProxy {
       requestForPeer = withRoutedModel(requestForPeer, selectedRoutePlan.serviceId)
     }
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
-    let adaptResponse: ((response: SerializedHttpResponse) => SerializedHttpResponse) | null = null
+    let adaptResponse: ((response: SerializedHttpResponse) => ServiceApiResponseTransformResult) | null = null
     let streamResponseAdapter: StreamingResponseAdapter | null = null
     // The end of a reply that was not streamed, on either path: whether to ask
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
       upstream: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer }: {
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -5984,14 +5988,21 @@ export class BuyerProxy {
         modelNotFound: boolean
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
+        adaptedNoAnswer?: boolean
       },
     ): PeerDispatchResult => {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
-      // The seller's own answer is read too: a translation loses why an answer
-      // is empty (the output limit, a refusal), and those are not the seller's.
-      const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo
-        && isEmptyAnswer(response.headers['content-type'], response.body)
-        && (upstream === response || isEmptyAnswer(upstream.headers['content-type'], upstream.body))
+      // A translated Responses reply follows the adapter's canonical no-answer verdict
+      // (`endedWithoutAnswer`); native and other replies use the raw emptiness check
+      // (reading the seller's own answer too so a translation never loses an output-limit or refusal stop).
+      const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && (
+        adaptedNoAnswer !== undefined
+          ? adaptedNoAnswer
+          : isEmptyAnswer(response.headers['content-type'], response.body)
+            && (upstream === response || isEmptyAnswer(upstream.headers['content-type'], upstream.body))
+      )
+      // Remember the seller whenever it answered empty, whether held back for retry or sent to the client.
+      if (recognizedEmptyAnswer) onNoAnswer()
       // Only an automatically chosen seller's empty answer is retried or counted against it.
       const emptyAutoRoutedAnswer = recognizedEmptyAnswer && !pinned
       const retryEmptyAnswer = extraAttempt && emptyAutoRoutedAnswer
@@ -6007,7 +6018,6 @@ export class BuyerProxy {
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
-      if (recognizedEmptyAnswer) onNoAnswer()
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
       // A reply with no body is no answer for the client either; it is
@@ -6044,13 +6054,13 @@ export class BuyerProxy {
         },
       }
       adaptResponse = (response: SerializedHttpResponse) =>
-        transformResponse(response, {
+        transformResponseWithOutcome(response, {
           from: strategy.to,
           to: strategy.from,
           streamRequested: transformed.streamRequested,
           fallbackModel: transformed.requestedModel,
           includeReasoning: transformed.includeReasoning,
-        }) ?? response
+        }) ?? { response }
       if (transformed.streamRequested) {
         streamResponseAdapter = createStreamingAdapter({
           from: strategy.to,
@@ -6131,6 +6141,16 @@ export class BuyerProxy {
       ...(buyerIdentity ? { buyerIdentity } : {}),
       ...(teeBinding ? { channelBinding: teeBinding } : {}),
     }
+    // A Responses client's adapter judges the answer: its verdict is noted
+    // before the end it chose is written, as the client may ask again at once.
+    // Non-2xx streams and client-cancelled requests never count against the seller.
+    let noAnswer = false
+    let streamedStatusCode = 0
+    const noteNoAnswer = (): void => {
+      if (noAnswer || !streamResponseAdapter?.noAnswer || streamedStatusCode <= 0 || streamedStatusCode >= 300 || requestSignal.aborted) return
+      noAnswer = streamResponseAdapter.noAnswer()
+      if (noAnswer) onNoAnswer()
+    }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
     try {
@@ -6145,14 +6165,6 @@ export class BuyerProxy {
         // Null once a stream outgrows what the check reads, so its start is not kept for nothing.
         let clientStream: Buffer[] | null = streamResponseAdapter ? [] : null
         let clientStreamBytes = 0
-        // A Responses client's adapter judges the answer: its verdict is noted
-        // before the end it chose is written, as the client may ask again at once.
-        let noAnswer = false
-        const noteNoAnswer = (): void => {
-          if (noAnswer || !streamResponseAdapter?.noAnswer) return
-          noAnswer = streamResponseAdapter.noAnswer()
-          if (noAnswer) onNoAnswer()
-        }
         const writeToClient = (bytes: Uint8Array): void => {
           const chunk = Buffer.from(bytes)
           res.write(chunk)
@@ -6173,6 +6185,7 @@ export class BuyerProxy {
             const adaptedStartResponse = streamResponseAdapter
               ? streamResponseAdapter.adaptStart(startResponse)
               : startResponse
+            streamedStatusCode = adaptedStartResponse.statusCode
             const streamingHeaders = attachStreamingAntseedHeaders(
               adaptedStartResponse.headers,
               selectedPeer,
@@ -6210,13 +6223,16 @@ export class BuyerProxy {
         let responseForClient = adaptBuyerFaultErrorResponse(response, requestProtocol)
         const freeTierRefusal = adaptFreeTierRefusal(responseForClient)
         responseForClient = freeTierRefusal ?? adaptPeerResponse(responseForClient)
+        let adaptedNoAnswer: boolean | undefined
         if (
           !streamed
           && !freeTierRefusal
           && adaptResponse
           && responseForClient.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() !== 'buyer'
         ) {
-          responseForClient = adaptResponse(responseForClient)
+          const adapted = adaptResponse(responseForClient)
+          responseForClient = adapted.response
+          adaptedNoAnswer = adapted.noAnswer
         }
         responseForClient = adaptOpenAICompatibleErrorResponse(responseForClient, requestProtocol)
         responseForClient = this._withFriendlyUploadLimitError(responseForClient, requestForPeer.body.length, requestedService)
@@ -6275,16 +6291,16 @@ export class BuyerProxy {
         }
         // A stream the seller started with a success status: the checks below read it.
         const streamedOk = streamed && responseForClient.statusCode < 300
-        // What that stream amounts to. A cut-off answer is a failure like an
+        // What that stream amounts to. A cut-off or empty answer is a failure like an
         // error event, unless the client left first.
-        const sellerStreamAsSent = streamedOk
-          ? classifySellerStream(response.headers['content-type'], fullBody, () => !requestSignal.aborted && readSellerStreamState() === 'unfinished')
+        const sellerStreamAsSent = streamedOk && !requestSignal.aborted
+          ? classifySellerStream(response.headers['content-type'], fullBody, () => readSellerStreamState() === 'unfinished')
           : 'other'
         // "Empty" is judged two ways. A Responses client's adapter says what
         // the client was told (its rule, endedWithoutAnswer, leaves out an
         // answer stopped by the output limit or a filter, and reads any source
         // protocol); every other client is judged on the seller's own stream.
-        const sellerStream = streamResponseAdapter?.noAnswer && (sellerStreamAsSent === 'empty' || sellerStreamAsSent === 'other')
+        const sellerStream = streamedOk && !requestSignal.aborted && streamResponseAdapter?.noAnswer && (sellerStreamAsSent === 'empty' || sellerStreamAsSent === 'other')
           ? (noAnswer ? 'empty' : 'other')
           : sellerStreamAsSent
         if (router && responseFault !== 'buyer') {
@@ -6358,7 +6374,7 @@ export class BuyerProxy {
 
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, response, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -6386,12 +6402,15 @@ export class BuyerProxy {
         let response = adaptBuyerFaultErrorResponse(upstreamResponse, requestProtocol)
         const freeTierRefusal = adaptFreeTierRefusal(response)
         response = freeTierRefusal ?? adaptPeerResponse(response)
+        let adaptedNoAnswer: boolean | undefined
         if (
           !freeTierRefusal
           && adaptResponse
           && response.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() !== 'buyer'
         ) {
-          response = adaptResponse(response)
+          const adapted = adaptResponse(response)
+          response = adapted.response
+          adaptedNoAnswer = adapted.noAnswer
         }
         response = adaptOpenAICompatibleErrorResponse(response, requestProtocol)
         response = this._withFriendlyUploadLimitError(response, requestForPeer.body.length, requestedService)
@@ -6444,7 +6463,7 @@ export class BuyerProxy {
         }
 
         return finishBufferedResponse(response, upstreamResponse, {
-          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute),
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer,
         })
       }
     } catch (err) {
@@ -6493,11 +6512,6 @@ export class BuyerProxy {
       // gates decide.
       const fault = faultAttributionOf(err)
       const faultCode = faultCodeOf(err)
-      this._recordPeerFailure(
-        selectedPeer.peerId,
-        fault === 'buyer' ? 'buyer-local' : 'request-failed',
-        fault,
-      )
 
       if (res.headersSent) {
         // Headers already sent (streaming), can't retry
@@ -6505,13 +6519,30 @@ export class BuyerProxy {
           // No final chunk came, so a translated stream has not ended in the client's protocol yet. The adapter
           // ends it: as cut off, unless the answer had already finished.
           const ending = streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? []
+          if (fault !== 'buyer') noteNoAnswer()
           for (const chunk of ending) {
             if (chunk.data.length > 0) res.write(Buffer.from(chunk.data))
           }
           res.end()
         }
+        // A transport fault after the adapter already delivered a finished answer (completed or incomplete)
+        // did not interrupt what the client received: skip failure bookkeeping and record the answer.
+        if (fault !== 'buyer' && streamResponseAdapter?.finished?.() && streamedStatusCode > 0 && streamedStatusCode < 300) {
+          return { done: true }
+        }
+        this._recordPeerFailure(
+          selectedPeer.peerId,
+          fault === 'buyer' ? 'buyer-local' : 'request-failed',
+          fault,
+        )
         return { done: true, interrupted: fault === 'buyer' ? 'buyer' : 'seller' }
       }
+
+      this._recordPeerFailure(
+        selectedPeer.peerId,
+        fault === 'buyer' ? 'buyer-local' : 'request-failed',
+        fault,
+      )
 
       if (fault === 'buyer') {
         const buyerResponse = adaptBuyerFaultErrorResponse({
