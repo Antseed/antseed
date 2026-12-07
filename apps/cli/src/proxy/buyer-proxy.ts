@@ -555,6 +555,58 @@ function requestShape(request: SerializedHttpRequest): RouteRequestShape {
     outputTokens: Math.min(cap ?? 400, 2_000),
   }
 }
+/**
+ * One dispatch's clock for the seller: when the attempt the seller answers went out, and the
+ * seller's own deadline from its usual time (`attemptTimeoutMs`; none without it).
+ */
+function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal, attemptTimeoutMs: number | null) {
+  // When the attempt the seller answered went out, as the node reports it: the 402 and the
+  // channel it opened are not the seller's time. Null: the seller may have held it for a
+  // payment, so the answer is not timed.
+  let sellerStartedAt = startTime as number | null
+  const attemptAbort = new AbortController()
+  // The seller's own deadline, from its usual time: it runs from when the attempt the seller
+  // answers went out, since that time leaves out payment waits too.
+  let attemptTimer: ReturnType<typeof setTimeout> | null = null
+  const stopDeadline = (): void => {
+    if (attemptTimer) clearTimeout(attemptTimer)
+    attemptTimer = null
+  }
+  const startDeadline = (heldMs = 0): void => {
+    stopDeadline()
+    if (!attemptTimeoutMs) return
+    const deadlineMs = attemptTimeoutMs + heldMs
+    const reason = `no answer within ${Math.round(deadlineMs / 1000)}s, about 4x this seller's usual time${heldMs ? ' and the time it may hold a request for a top-up' : ''}`
+    attemptTimer = setTimeout(() => attemptAbort.abort(new Error(reason)), deadlineMs)
+    attemptTimer.unref?.()
+  }
+  startDeadline()
+  return {
+    /** The request's signal, ended also when the seller misses its deadline. */
+    signal: attemptTimeoutMs ? AbortSignal.any([requestSignal, attemptAbort.signal]) : requestSignal,
+    /** Aborted, with the reason, when the seller missed its deadline. */
+    deadlineSignal: attemptAbort.signal,
+    /**
+     * An attempt went out. Restarts the deadline, so payment waits before it don't count. One the
+     * seller may hold for a payment (`null`, not timed) runs from its send too, with the longest the
+     * seller holds a request for a top-up on top, so a seller that holds it and then answers in its
+     * usual time is kept.
+     */
+    startAttempt: (at: number | null): void => {
+      sellerStartedAt = at
+      startDeadline(at === null ? SELLER_TOP_UP_WAIT_MS : 0)
+    },
+    /**
+     * Stops the deadline: when the seller starts answering, at the end, and while the buyer
+     * negotiates a 402 (signs, reserves, waits for the lock), when no attempt is out; the retry
+     * starts it again.
+     */
+    stopDeadline,
+    /** The seller's own time up to `at`; null when the answer cannot be timed. */
+    elapsedAt: (at: number): number | null => sellerStartedAt === null ? null : at - sellerStartedAt,
+  }
+}
+
 const MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER = 3
 const MODEL_RATE_LIMIT_RETRY_DELAYS_MS = [250, 750] as const
 const MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS = 2_000
@@ -5995,45 +6047,12 @@ export class BuyerProxy {
         ? adaptPeerFaultErrorResponse(response, requestProtocol, { pinned, peerId: selectedPeer.peerId })
         : null
     const startTime = Date.now()
-    // When the attempt the seller answered went out, as the node reports it: the 402 and the
-    // channel it opened are not the seller's time. Null: the seller may have held it for a
-    // payment, so the answer is not timed.
-    let sellerStartedAt = startTime as number | null
-    const attemptAbort = new AbortController()
-    const attemptSignal = attemptTimeoutMs ? AbortSignal.any([requestSignal, attemptAbort.signal]) : requestSignal
-    // The seller's own deadline, from its usual time: it runs from when the attempt the seller
-    // answers went out, since that time leaves out payment waits too.
-    let attemptTimer: ReturnType<typeof setTimeout> | null = null
-    const stopAttemptTimer = (): void => {
-      if (attemptTimer) clearTimeout(attemptTimer)
-      attemptTimer = null
-    }
-    const startAttemptTimer = (heldMs = 0): void => {
-      stopAttemptTimer()
-      if (!attemptTimeoutMs) return
-      const deadlineMs = attemptTimeoutMs + heldMs
-      const reason = `no answer within ${Math.round(deadlineMs / 1000)}s, about 4x this seller's usual time${heldMs ? ' and the time it may hold a request for a top-up' : ''}`
-      attemptTimer = setTimeout(() => attemptAbort.abort(new Error(reason)), deadlineMs)
-      attemptTimer.unref?.()
-    }
-    startAttemptTimer()
-    /** The seller's own time up to `at`; null when the answer cannot be timed. */
-    const sellerElapsedMs = (at: number): number | null => sellerStartedAt === null ? null : at - sellerStartedAt
-    // Restarted for every attempt sent, so payment waits before it don't count. One the seller
-    // may hold for a payment (not timed) runs from its send too, with the longest the seller holds
-    // a request for a top-up on top, so a seller that holds it and then answers in its usual time is kept.
-    const onSellerStart = (at: number | null): void => {
-      sellerStartedAt = at
-      startAttemptTimer(at === null ? SELLER_TOP_UP_WAIT_MS : 0)
-    }
-    // While the buyer negotiates a 402 (signs, reserves, waits for the lock) no attempt is out:
-    // the seller's deadline stops, and starts again with the retry.
-    const onPaymentWait = stopAttemptTimer
+    const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
     const nodeRequestOptions = {
-      signal: attemptSignal,
+      signal: sellerClock.signal,
       pinned,
-      onSellerStart,
-      onPaymentWait,
+      onSellerStart: sellerClock.startAttempt,
+      onPaymentWait: sellerClock.stopDeadline,
       captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
       ...(buyerIdentity ? { buyerIdentity } : {}),
       ...(teeBinding ? { channelBinding: teeBinding } : {}),
@@ -6064,7 +6083,7 @@ export class BuyerProxy {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
             // The seller is answering: from here a slow answer is still an answer.
-            stopAttemptTimer()
+            sellerClock.stopDeadline()
             streamed = true
             firstFrameAt = Date.now()
             traceFor(res)?.noteFirstByte(firstFrameAt)
@@ -6199,7 +6218,7 @@ export class BuyerProxy {
           } else if (responseForClient.statusCode < 400) {
             // An answer that could not be timed still gives its speed, from the first frame to the end.
             this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, {
-              firstTokenMs: sellerElapsedMs(firstFrameAt),
+              firstTokenMs: sellerClock.elapsedAt(firstFrameAt),
               streamMs: finishedAt - firstFrameAt,
               outputTokens: telemetry.usage.outputTokens,
               streamed: true,
@@ -6225,7 +6244,7 @@ export class BuyerProxy {
 
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
-          telemetry, latencyMs, sellerMs: sellerElapsedMs(finishedAt), modelNotFound, responseFault, isVideo: false,
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false,
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -6311,14 +6330,14 @@ export class BuyerProxy {
         }
 
         return finishBufferedResponse(response, {
-          telemetry, latencyMs, sellerMs: sellerElapsedMs(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute),
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute),
         })
       }
     } catch (err) {
       const latencyMs = Date.now() - startTime
-      const timedOut = attemptAbort.signal.aborted && !requestSignal.aborted
+      const timedOut = sellerClock.deadlineSignal.aborted && !requestSignal.aborted
       const message = timedOut
-        ? (attemptAbort.signal.reason as Error).message
+        ? (sellerClock.deadlineSignal.reason as Error).message
         : err instanceof Error ? err.message : String(err)
       const abortedLocally = requestSignal.aborted
       log(`Request failed after ${latencyMs}ms: ${message}`)
@@ -6414,7 +6433,7 @@ export class BuyerProxy {
         timedOut,
       }
     } finally {
-      stopAttemptTimer()
+      sellerClock.stopDeadline()
       const remaining = (this._inFlightBySeller.get(sellerKey) ?? 1) - 1
       if (remaining > 0) this._inFlightBySeller.set(sellerKey, remaining)
       else this._inFlightBySeller.delete(sellerKey)
