@@ -300,8 +300,6 @@ export class SellerPaymentManager {
   private readonly _overCeilingAuths = new Map<string, Set<Promise<unknown>>>();
   /** Set once a stopping node closed its connections: nothing finished after it reaches a buyer. */
   private _connectionsClosed = false;
-  /** Wait before a failed top-up's second chain read (tests shorten it). */
-  private _landedTopUpRecheckMs = LANDED_TOP_UP_RECHECK_MS;
   private readonly _topUpsWanted = new Set<string>();
   /** channelId -> ceiling of the topUp() being submitted now. */
   private readonly _topUpInFlight = new Map<string, bigint>();
@@ -2284,8 +2282,7 @@ export class SellerPaymentManager {
         BigInt(pendingTopUp.deadline),
         pendingTopUp.reserveAuthSig,
       );
-      this._updateReserveCeiling(channelId, pendingTopUp.newMaxAmount, pendingTopUp.deadline);
-      this._clearPersistedTopUp(channelId, pendingTopUp.newMaxAmount);
+      this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, pendingTopUp.newMaxAmount, pendingTopUp.deadline);
       debugLog(`[SellerPayment] Deferred topUp succeeded: channel=${channelId.slice(0, 18)}... new ceiling=${pendingTopUp.newMaxAmount}`);
       return 'succeeded';
     } catch (retryErr) {
@@ -2313,8 +2310,7 @@ export class SellerPaymentManager {
         }
         if (landed) {
           const current = this._reserveMax.get(channelId) ?? 0n;
-          this._updateReserveCeiling(channelId, landed.deposit > current ? landed.deposit : current, Number(landed.deadline));
-          this._clearPersistedTopUp(channelId, pendingTopUp.newMaxAmount);
+          this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, landed.deposit > current ? landed.deposit : current, Number(landed.deadline));
           debugWarn(
             `[SellerPayment] Deferred topUp reported failed but landed on chain: channel=${channelId.slice(0, 18)}... ` +
             `new ceiling=${this._reserveMax.get(channelId)} error=${this._formatError(retryErr)}`,
@@ -3135,6 +3131,12 @@ export class SellerPaymentManager {
     return refresh;
   }
 
+  /** A top-up to `submitted` is on chain: raise the ceiling, and forget the stored top-up up to that amount. */
+  private _finishLandedTopUp(channelId: string, submitted: bigint, ceiling: bigint, deadline: number): void {
+    this._updateReserveCeiling(channelId, ceiling, deadline);
+    this._clearPersistedTopUp(channelId, submitted);
+  }
+
   /**
    * The channel as read on chain if a top-up to `newMaxAmount` is there: the channel is active, not
    * asked to close (unless the seller serves while a close is pending), and its deposit covers the
@@ -3146,7 +3148,7 @@ export class SellerPaymentManager {
     let channel = await this._readServableChannel(channelId);
     if (channel && channel.deposit < newMaxAmount && !this._connectionsClosed) {
       debugWarn(`[SellerPayment] Failed topUp's channel deposit ${channel.deposit} is below ${newMaxAmount}; reading it again: channel=${channelId.slice(0, 18)}...`);
-      await new Promise((resolve) => setTimeout(resolve, this._landedTopUpRecheckMs));
+      await new Promise((resolve) => setTimeout(resolve, LANDED_TOP_UP_RECHECK_MS));
       channel = await this._readServableChannel(channelId);
     }
     return channel && channel.deposit >= newMaxAmount ? channel : null;

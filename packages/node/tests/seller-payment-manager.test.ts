@@ -107,6 +107,9 @@ function makeChannelId(n: number): string {
   return '0x' + n.toString(16).padStart(2, '0').repeat(32);
 }
 
+/** The seller's wait before a failed top-up's second chain read. */
+const LANDED_TOP_UP_RECHECK_MS = 2_000;
+
 function makeOnChainChannel(buyer: Identity, seller: Identity, overrides: Record<string, unknown> = {}) {
   return {
     buyer: buyer.wallet.address,
@@ -1143,6 +1146,21 @@ describe('SellerPaymentManager', () => {
     expect(store.getChannel(channelId)!.status).toBe(CHANNEL_STATUS.ACTIVE);
   });
 
+  /** Open a channel at a 1000000 reserve with 900000 signed for and spent; returns the 900000 auth. */
+  async function openChannelSpent900k(channelId: string): Promise<Awaited<ReturnType<typeof buildSpendingAuth>>> {
+    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      isReserve: true,
+      reserveMaxAmount: '1000000',
+    }), mux);
+    const auth900k = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      cumulativeAmount: 900_000n,
+      reserveMaxAmount: '1000000',
+    });
+    await manager.handleSpendingAuth(buyerIdentity.peerId, auth900k, mux);
+    manager.recordSpend(channelId, 900_000n);
+    return auth900k;
+  }
+
   for (const [name, error] of [
     ['dropped or replaced', 'Transaction was dropped or replaced'],
     ['reverted on a resubmission', 'execution reverted: TopUpAmountTooLow()'],
@@ -1150,16 +1168,7 @@ describe('SellerPaymentManager', () => {
     it(`keeps serving when a top-up reported ${name} landed on chain`, async () => {
       const channelId = makeChannelId(107);
 
-      const reservePayload = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
-        isReserve: true,
-        reserveMaxAmount: '1000000',
-      });
-      await manager.handleSpendingAuth(buyerIdentity.peerId, reservePayload, mux);
-      await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
-        cumulativeAmount: 900_000n,
-        reserveMaxAmount: '1000000',
-      }), mux);
-      manager.recordSpend(channelId, 900_000n);
+      await openChannelSpent900k(channelId);
 
       // The write's receipt wait gave up on the tx, but the chain has the new deposit.
       const topUp = vi.spyOn(manager.channelsClient, 'topUp').mockRejectedValue(new Error(error));
@@ -1199,40 +1208,38 @@ describe('SellerPaymentManager', () => {
     });
   }
 
-  for (const [name, readChain] of [
-    ['not on chain', (m: SellerPaymentManager, buyer: Identity, seller: Identity) => vi.spyOn(m.channelsClient, 'getSession')
+  // Only a deposit still short is read again; a failed read, an ended or closing channel closes at once.
+  for (const [name, expectedReads, readChain] of [
+    ['not on chain', 2, (m: SellerPaymentManager, buyer: Identity, seller: Identity) => vi.spyOn(m.channelsClient, 'getSession')
       .mockResolvedValue(makeOnChainChannel(buyer, seller, { deposit: 1_000_000n, settled: 0n }))],
-    ['when the chain read fails', (m: SellerPaymentManager) => vi.spyOn(m.channelsClient, 'getSession')
+    ['when the chain read fails', 1, (m: SellerPaymentManager) => vi.spyOn(m.channelsClient, 'getSession')
       .mockRejectedValue(new Error('429 Too Many Requests'))],
-    ['on a channel no longer active', (m: SellerPaymentManager, buyer: Identity, seller: Identity) => vi.spyOn(m.channelsClient, 'getSession')
+    ['on a channel no longer active', 1, (m: SellerPaymentManager, buyer: Identity, seller: Identity) => vi.spyOn(m.channelsClient, 'getSession')
       .mockResolvedValue(makeOnChainChannel(buyer, seller, { deposit: 2_000_000n, settled: 900_000n, status: 2 }))],
-    ['on a channel the buyer asked to close', (m: SellerPaymentManager, buyer: Identity, seller: Identity) => vi.spyOn(m.channelsClient, 'getSession')
+    ['on a channel the buyer asked to close', 1, (m: SellerPaymentManager, buyer: Identity, seller: Identity) => vi.spyOn(m.channelsClient, 'getSession')
       .mockResolvedValue(makeOnChainChannel(buyer, seller, { deposit: 2_000_000n, settled: 900_000n, closeRequestedAt: 1n }))],
   ] as const) {
     it(`blocks and closes on a top-up reported dropped or replaced ${name}`, async () => {
       const channelId = makeChannelId(108);
 
-      await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
-        isReserve: true,
-        reserveMaxAmount: '1000000',
-      }), mux);
-      const auth900k = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
-        cumulativeAmount: 900_000n,
-        reserveMaxAmount: '1000000',
-      });
-      await manager.handleSpendingAuth(buyerIdentity.peerId, auth900k, mux);
-      manager.recordSpend(channelId, 900_000n);
+      const auth900k = await openChannelSpent900k(channelId);
 
       vi.spyOn(manager.channelsClient, 'topUp').mockRejectedValue(new Error('Transaction was dropped or replaced'));
-      manager['_landedTopUpRecheckMs'] = 0;
       const reads = readChain(manager, buyerIdentity, sellerIdentity);
 
-      expect(await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      const topUpAuth = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
         isReserve: true,
         reserveMaxAmount: '2000000',
         salt: '0x' + '0b'.repeat(32),
-      }), mux)).toBe('accepted');
-      await manager.waitForTopUp(channelId);
+      });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        expect(await manager.handleSpendingAuth(buyerIdentity.peerId, topUpAuth, mux)).toBe('accepted');
+        await vi.advanceTimersByTimeAsync(LANDED_TOP_UP_RECHECK_MS);
+        await manager.waitForTopUp(channelId);
+      } finally {
+        vi.useRealTimers();
+      }
 
       const closeArgs = vi.mocked(manager.channelsClient.close).mock.calls;
       expect({
@@ -1240,14 +1247,13 @@ describe('SellerPaymentManager', () => {
         pendingTopUp: manager.hasPendingTopUp(channelId),
         session: manager.hasSession(buyerIdentity.peerId),
         status: store.getChannel(channelId)!.status,
-        // Only a deposit still short is read again; a failed read, an ended or closing channel closes at once.
         reads: reads.mock.calls.length,
       }).toEqual({
         closes: [[channelId, 900_000n, auth900k.spendingAuthSig]],
         pendingTopUp: false,
         session: false,
         status: CHANNEL_STATUS.SETTLED,
-        reads: name === 'not on chain' ? 2 : 1,
+        reads: expectedReads,
       });
     });
   }
@@ -1255,16 +1261,7 @@ describe('SellerPaymentManager', () => {
   it('blocks and closes at once, without a chain read, on a top-up that reverts ChannelNotActive', async () => {
     const channelId = makeChannelId(111);
 
-    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
-      isReserve: true,
-      reserveMaxAmount: '1000000',
-    }), mux);
-    const auth900k = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
-      cumulativeAmount: 900_000n,
-      reserveMaxAmount: '1000000',
-    });
-    await manager.handleSpendingAuth(buyerIdentity.peerId, auth900k, mux);
-    manager.recordSpend(channelId, 900_000n);
+    const auth900k = await openChannelSpent900k(channelId);
 
     // The contract says the channel is not active: a read could not make it adoptable, so none is made.
     vi.spyOn(manager.channelsClient, 'topUp').mockRejectedValue(new Error('execution reverted: ChannelNotActive()'));
@@ -1296,15 +1293,7 @@ describe('SellerPaymentManager', () => {
   it('leaves a channel closed during a failed top-up\'s chain read as it is: no ceiling, stored row or second close', async () => {
     const channelId = makeChannelId(110);
 
-    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
-      isReserve: true,
-      reserveMaxAmount: '1000000',
-    }), mux);
-    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
-      cumulativeAmount: 900_000n,
-      reserveMaxAmount: '1000000',
-    }), mux);
-    manager.recordSpend(channelId, 900_000n);
+    await openChannelSpent900k(channelId);
 
     // The recovery read is held open; the channel closes meanwhile, then the read answers with the earlier, active snapshot.
     vi.spyOn(manager.channelsClient, 'topUp').mockRejectedValue(new Error('Transaction was dropped or replaced'));
@@ -1342,29 +1331,27 @@ describe('SellerPaymentManager', () => {
   it('keeps serving when a failed top-up\'s first chain read still shows the old deposit and the second shows it landed', async () => {
     const channelId = makeChannelId(109);
 
-    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
-      isReserve: true,
-      reserveMaxAmount: '1000000',
-    }), mux);
-    await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
-      cumulativeAmount: 900_000n,
-      reserveMaxAmount: '1000000',
-    }), mux);
-    manager.recordSpend(channelId, 900_000n);
+    await openChannelSpent900k(channelId);
 
     // The RPC backend that answers first is a block behind.
     vi.spyOn(manager.channelsClient, 'topUp').mockRejectedValue(new Error('Transaction was dropped or replaced'));
-    manager['_landedTopUpRecheckMs'] = 0;
     const reads = vi.spyOn(manager.channelsClient, 'getSession')
       .mockResolvedValueOnce(makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 1_000_000n, settled: 0n }))
       .mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 2_000_000n, settled: 900_000n }));
 
-    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+    const topUpAuth = await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
       isReserve: true,
       reserveMaxAmount: '2000000',
       salt: '0x' + '0c'.repeat(32),
-    }), mux)).toBe('accepted');
-    await manager.waitForTopUp(channelId);
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      expect(await manager.handleSpendingAuth(buyerIdentity.peerId, topUpAuth, mux)).toBe('accepted');
+      await vi.advanceTimersByTimeAsync(LANDED_TOP_UP_RECHECK_MS);
+      await manager.waitForTopUp(channelId);
+    } finally {
+      vi.useRealTimers();
+    }
 
     expect({
       reads: reads.mock.calls.length,
@@ -3287,10 +3274,10 @@ describe('SellerPaymentManager', () => {
       vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 2_000_000n, settled: 0n }));
       vi.spyOn(mgr.channelsClient, 'getTopUpSettledThresholdBps').mockResolvedValue(6_500n);
       const topUp = vi.spyOn(mgr.channelsClient, 'topUp').mockRejectedValue(new Error('execution reverted: ChannelExpired()'));
-      mgr['_landedTopUpRecheckMs'] = 0;
       const close = vi.spyOn(mgr, 'closeSessionWhenIdle').mockResolvedValue();
       await mgr.validateHydratedChannels();
-      await mgr.waitForTopUp(channelId, 1_000);
+      // The deposit read is short of the top-up: it is read again after the recheck wait before the close.
+      await mgr.waitForTopUp(channelId, LANDED_TOP_UP_RECHECK_MS + 1_000);
 
       expect(topUp).toHaveBeenCalledTimes(1);
       expect(mgr.isChannelBlocked(channelId)).toBe(true);
