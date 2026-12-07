@@ -168,7 +168,8 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { hasStreamError, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
+import type { CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
 import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
@@ -805,17 +806,7 @@ type BuyerDispatchContext = {
 }
 
 type PeerDispatchResult =
-  /**
-   * `emptyAnswer`: the answer sent to the client had no text and no tool call.
-   * `interrupted`: the answer never completed (a stream broke after its headers,
-   * or the client went away), so it is no proof the seller served the request;
-   * the value says whose side the break was on.
-   * `clientAnswer`: how the answer the client got fell short where the checks
-   * above do not say so, for answer attribution only (never retries or seller
-   * health): `empty` (no body, no events, or emptied by the protocol adapter)
-   * or `unfinished` (a stream that ended without its protocol's end signal).
-   */
-  | { done: true; emptyAnswer?: boolean; interrupted?: 'seller' | 'buyer' | 'cancelled'; clientAnswer?: 'empty' | 'unfinished' }
+  | CompletedPeerDispatch
   | {
     done: false; statusCode: number; responseBody: Buffer; responseHeaders: Record<string, string>; errorMessage: string | null
     /** The seller no longer serves the model: a stale catalog entry, not a rejected request. */
@@ -862,6 +853,13 @@ function isBodilessCompletion(statusCode: number, body: Uint8Array, path: string
 /** A stream the upstream sent without a content type is served, and read, as SSE. */
 function streamContentType(value: string | undefined): string {
   return value || 'text/event-stream'
+}
+
+type StreamAnswerState = ReturnType<typeof streamAnswerState>
+
+/** How a seller failure reads when its stream broke, or ended without its end signal. */
+function streamFailureDescription(unfinished: boolean): string {
+  return unfinished ? 'stream ended unfinished' : 'stream interrupted'
 }
 
 function isBuyerFault(result: DispatchFailure): boolean {
@@ -4750,7 +4748,7 @@ export class BuyerProxy {
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, request.requestId)
-      const result = await this._dispatchInference(res, context, attempt, conversationId)
+      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
       if (result.done) return
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
@@ -4936,28 +4934,6 @@ export class BuyerProxy {
   }
 
   /**
-   * How a streamed completion the client got fell short of a whole answer:
-   * nothing in it, or no end signal. `client` is what the client got (`body`
-   * null when it was too long to read). `upstream` is the seller's own stream
-   * when an adapter rewrote it: the adapter ends a stream the seller left
-   * unfinished, so the seller's own end signal is required too.
-   */
-  private _clientStreamAnswer(
-    statusCode: number,
-    path: string,
-    client: { contentType: string; body: Uint8Array | null },
-    upstream: { contentType: string; body: Uint8Array } | null,
-  ): { clientAnswer?: 'empty' | 'unfinished' } {
-    if (statusCode >= 300 || client.body === null || !isCompletionRequestPath(path)) return {}
-    const state = streamAnswerState(client.contentType, client.body)
-    if (state === 'empty' || state === 'no_events') return { clientAnswer: 'empty' }
-    if (state === 'unfinished' || (upstream && streamAnswerState(upstream.contentType, upstream.body) === 'unfinished')) {
-      return { clientAnswer: 'unfinished' }
-    }
-    return {}
-  }
-
-  /**
    * Records the chat's route, and makes it the chat's last answer when the
    * dispatch was a complete answer, once Node has finished writing the reply:
    * one cut off on its way is not an answer.
@@ -4981,7 +4957,7 @@ export class BuyerProxy {
     if (!prepared) return
     // No router chose this turn's model.
     if (prepared.conversationId) this._conversations.setLastRouter(prepared.conversationId, null)
-    const result = await this._dispatchInference(res, context, prepared.request, prepared.conversationId)
+    const result = await this._dispatchInference(res, context, prepared.request, prepared.conversationId, 'direct')
     if (!result.done) writeDispatchFailure(res, result)
   }
 
@@ -4994,6 +4970,8 @@ export class BuyerProxy {
     context: BuyerDispatchContext,
     request: SerializedHttpRequest,
     trackedConversationId: string | null,
+    /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
+    source: 'direct' | 'recommendation',
   ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
@@ -5346,13 +5324,13 @@ export class BuyerProxy {
           trace?.noteAttemptResult(result, res.statusCode, Date.now())
           if (result.done) {
             if (trace && result.interrupted) trace.interrupted = result.interrupted
-            // A stream that broke after its headers proves nothing for the
-            // sellers before it, and counts against this one like any other
-            // transport failure.
+            // A stream that broke after its headers, or ended without its end
+            // signal, proves nothing for the sellers before it, and counts
+            // against this one like any other transport failure.
             if (result.interrupted === 'seller') {
               failedSellers.set(selected.peer.peerId, {
                 serviceId: selected.serviceId,
-                failure: { description: 'stream interrupted', sellerOnly: true, weight: 1 },
+                failure: { description: streamFailureDescription(result.sellerInterruption === 'missing-end-signal'), sellerOnly: true, weight: 1 },
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
@@ -5625,9 +5603,11 @@ export class BuyerProxy {
     )
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     if (trace && result.done && result.interrupted) trace.interrupted = result.interrupted
-    if (result.done && trackedConversationId && pinnedServiceId) {
-      // A cancelled, broken, empty or failed answer still leaves the chat on its
-      // pinned seller, but only a whole answer makes it the one that answered last.
+    // A cancelled, broken, empty or failed answer still leaves the chat on its
+    // pinned seller, but only a whole answer makes it the one that answered last.
+    // A seller a routing service named is no pin of the user's: as for an
+    // automatic pick, only a seller that answered becomes the chat's route.
+    if (result.done && trackedConversationId && pinnedServiceId && (source === 'direct' || isDispatchAnswer(result, res.statusCode))) {
       this._recordConversationRoute(res, trackedConversationId, `${selectedPeer.peerId}@${pinnedServiceId}`, conversationPinAtRouting, result)
     }
     // A pinned peer is never retried against another peer; the caller reports
@@ -6103,14 +6083,21 @@ export class BuyerProxy {
 
         const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
         // The finish reason (telemetry only) reads the seller's frames with the
-        // same SSE fallback as the client-facing headers; the seller-health
-        // checks below read the seller's own header, as they always have.
+        // same SSE fallback as the client-facing headers. Of the seller-health
+        // checks below, the error and empty-answer checks read the seller's own
+        // header, as they always have; the end-signal check uses the fallback
+        // too, so a stream sent without a content type and cut off still counts
+        // against its seller (a body with no SSE events is never 'unfinished').
         const inspectionContentType = streamed ? streamContentType(response.headers['content-type']) : response.headers['content-type']
         // A stream's first frame (Anthropic's message_start) can carry the
         // input and cache counts, so a stream is read whole.
         const fullBody = streamed && streamStartBody.length > 0
           ? Buffer.concat([streamStartBody, response.body])
           : response.body
+        // The seller's own stream, read once for the end-signal check and for
+        // what the client got.
+        let sellerStreamState: StreamAnswerState | undefined
+        const readSellerStreamState = (): StreamAnswerState => (sellerStreamState ??= streamAnswerState(inspectionContentType, fullBody))
         const usageTrace = responseForClient.statusCode < 400 ? traceFor(res) : undefined
         if (usageTrace) {
           const fullTelemetry = fullBody === response.body
@@ -6133,9 +6120,18 @@ export class BuyerProxy {
         if (modelNotFound) {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
+        // A stream the seller started with a success status: the checks below read it.
+        const streamedOk = streamed && responseForClient.statusCode < 300
+        // What that stream amounts to. A cut-off answer is a failure like an
+        // error event, unless the client left first.
+        const sellerStream = streamedOk
+          ? classifySellerStream(response.headers['content-type'], fullBody, () => !requestSignal.aborted && readSellerStreamState() === 'unfinished')
+          : 'other'
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
-            success: !modelNotFound
+            // A stream cut off without its end signal is a failure here too; one
+            // with an error event still reports success, as it always has.
+            success: !modelNotFound && sellerStream !== 'unfinished'
               && isRouterSuccess(responseForClient.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
             latencyMs,
             tokens: telemetry.usage.totalTokens,
@@ -6151,38 +6147,43 @@ export class BuyerProxy {
         }
 
         if (streamed) {
-          // The seller's provider failed after the stream started: the wire
-          // ends normally, but the answer never completed.
-          const streamFailed = responseForClient.statusCode < 300
-            && hasStreamError(response.headers['content-type'], fullBody)
-          const streamedEmpty = !streamFailed && responseForClient.statusCode < 300
-            && isEmptyAnswer(response.headers['content-type'], fullBody)
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
-          if (streamedEmpty && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
-          else if (streamFailed) {
+          if (sellerStream === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
+          else if (sellerStream === 'error' || sellerStream === 'unfinished') {
             // Auto-routing attributes it with the other attempts; a pinned
             // request has no other attempts, so count it here.
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
-              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'stream interrupted')
+              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(sellerStream === 'unfinished'))
             }
           } else if (streamTiming) this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, streamTiming)
           // Headers already sent to client, can't retry
           if (!res.writableEnded) {
             res.end()
           }
-          if (streamFailed) return { done: true, interrupted: 'seller' }
-          return {
-            done: true,
-            emptyAnswer: streamedEmpty,
-            ...this._clientStreamAnswer(
-              responseForClient.statusCode,
-              requestForPeer.path,
-              // Too long to read (null): an answer, as the check counts any stream it does not read.
-              { contentType: clientContentType, body: !streamResponseAdapter ? fullBody : clientStream && Buffer.concat(clientStream, clientStreamBytes) },
-              streamResponseAdapter ? { contentType: streamContentType(response.headers['content-type']), body: fullBody } : null,
-            ),
+          if (sellerStream === 'error') return { done: true, interrupted: 'seller' }
+          // Auto-routing logs it with the other attempts' failures.
+          if (sellerStream === 'unfinished') {
+            if (pinned) log(`Peer ${selectedPeer.peerId.slice(0, 12)}... ended its stream without finishing the answer; counted as a failed answer.`)
+            return { done: true, interrupted: 'seller', sellerInterruption: 'missing-end-signal' }
           }
+          const streamResult = { done: true as const, emptyAnswer: sellerStream === 'empty' }
+          // Only a completion streamed with a success status is checked further.
+          if (!streamedOk || !isCompletionRequestPath(requestForPeer.path)) return streamResult
+          // What the client got: the seller's own stream, unless an adapter rewrote it.
+          const clientBody = streamResponseAdapter ? clientStream && Buffer.concat(clientStream, clientStreamBytes) : fullBody
+          // Too long to read: an answer, as the check counts any stream it does not read.
+          if (clientBody === null) return streamResult
+          const clientState = clientBody === fullBody && clientContentType === inspectionContentType
+            ? readSellerStreamState()
+            : streamAnswerState(clientContentType, clientBody)
+          // How it fell short of a whole answer: nothing in it, or no end signal.
+          if (clientState === 'empty' || clientState === 'no_events') return { ...streamResult, clientAnswer: 'empty' }
+          // An adapter ends a stream the seller left unfinished, so the seller's own end signal is required too.
+          if (clientState === 'unfinished' || (streamResponseAdapter && readSellerStreamState() === 'unfinished')) {
+            return { ...streamResult, clientAnswer: 'unfinished' }
+          }
+          return streamResult
         }
 
         // Non-streamed response — check if retryable
