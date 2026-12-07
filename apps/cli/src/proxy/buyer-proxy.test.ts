@@ -4530,7 +4530,9 @@ test('a buyer-side outage rolls back the cooldowns it caused', async () => {
 
 test('sellers failing in turn while another seller answers between them keep their cooldowns', async () => {
   const clock = makeTestClock()
-  const peers = ['a', 'b', 'c', 'd'].map((seed) => makePeer(seed, ['openai']))
+  const failingPeers = ['a', 'b', 'c'].map((seed) => makePeer(seed, ['openai']))
+  const answeringPeer = makePeer('d', ['openai'])
+  const peers = [...failingPeers, answeringPeer]
   const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now)
   ;(proxy as any)._cachedPeers = peers
   ;(proxy as any)._node.sendRequest = async () => {
@@ -4538,17 +4540,42 @@ test('sellers failing in turn while another seller answers between them keep the
   }
 
   // Unlike an outage, the fourth seller keeps answering between the failures.
-  for (const peer of peers.slice(0, 3)) {
-    ;(proxy as any)._rememberSuccessfulPeer(peers[3]!.peerId)
-    await failRepeatedly(proxy, peer!, clock)
+  for (const peer of failingPeers) {
+    ;(proxy as any)._rememberSuccessfulPeer(answeringPeer.peerId)
+    await failRepeatedly(proxy, peer, clock)
   }
 
   // A rollback would zero both; A's 30 s cooldown may simply have run out by now.
-  for (const peer of peers.slice(0, 3)) {
-    const health = healthOf(proxy, peer!)
+  for (const peer of failingPeers) {
+    const health = healthOf(proxy, peer)
     assert.deepEqual({ streak: health?.failureStreak, cooled: health?.cooldownUntil > 0 }, { streak: 3, cooled: true },
-      `${peer!.peerId.slice(0, 4)} keeps its streak and cooldown`)
+      `${peer.peerId.slice(0, 4)} keeps its streak and cooldown`)
   }
+})
+
+test("a cooling seller's 5xx is not taken for an answer when sellers start failing together", async () => {
+  const clock = makeTestClock()
+  const [a, b, c] = ['a', 'b', 'c'].map((seed) => makePeer(seed, ['openai'])) as [PeerInfo, PeerInfo, PeerInfo]
+  const answeringPeer = makePeer('d', ['openai'])
+  const peers = [a, b, c, answeringPeer]
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now)
+  ;(proxy as any)._cachedPeers = peers
+  ;(proxy as any)._rememberSuccessfulPeer(answeringPeer.peerId)
+  clock.advance(1_000)
+
+  // A answers 503 to everything: three cool it down, and the fourth reaches it while it cools.
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+    requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream down'),
+  })
+  await failRepeatedly(proxy, a, clock, 4)
+  // Then B and C stop answering too, with no answer from any seller since D's.
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Connection to peer failed') }
+  await failRepeatedly(proxy, b, clock, 1)
+  await failRepeatedly(proxy, c, clock, 1)
+
+  // All three started failing after D's answer, so all three are rolled back.
+  // Had A's 5xx counted as an answer, A would have kept its failure.
+  assert.deepEqual([a, b, c].map((peer) => healthOf(proxy, peer)?.failureStreak), [0, 0, 0])
 })
 
 test('GET /_antseed/peer-health reports cooldowns and buyer health', async () => {

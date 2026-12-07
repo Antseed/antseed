@@ -76,6 +76,8 @@ const MAX_TRACKED_SUCCESS_PEERS = 512
 export class PeerAttributionTracker {
   private _lastAnySuccessAt = 0
   private readonly _lastSuccessByPeer = new Map<string, number>()
+  /** Like `_lastSuccessByPeer`, without answers recorded together with the peer's own failure. Read by gate 1b only. */
+  private readonly _lastAnswerByPeer = new Map<string, number>()
   private _recentFailures: FailureMark[] = []
   private _suppressedUntil = 0
   private _lastSuppressedBy: AttributionSuppressionReason | null = null
@@ -84,16 +86,15 @@ export class PeerAttributionTracker {
   /**
    * Record proof of life. Any HTTP response from a peer counts, including error
    * statuses — the peer answered, so our network, DHT, RPC and wallet are fine.
+   *
+   * `withOwnFailure` marks an answer that is recorded together with the
+   * peer's own failure (a cooling peer's 5xx). It still vouches for the buyer
+   * against other peers' failures, but it is not an answer that ends a
+   * stretch of failures for the correlated-failure gate.
    */
-  recordSuccess(peerId: string, now: number): void {
-    // Re-insert so map order stays least-recently-successful first.
-    this._lastSuccessByPeer.delete(peerId)
-    this._lastSuccessByPeer.set(peerId, now)
-    while (this._lastSuccessByPeer.size > MAX_TRACKED_SUCCESS_PEERS) {
-      const oldest = this._lastSuccessByPeer.keys().next()
-      if (oldest.done) break
-      this._lastSuccessByPeer.delete(oldest.value)
-    }
+  recordSuccess(peerId: string, now: number, options: { withOwnFailure?: boolean } = {}): void {
+    remember(this._lastSuccessByPeer, peerId, now)
+    if (!options.withOwnFailure) remember(this._lastAnswerByPeer, peerId, now)
     if (now > this._lastAnySuccessAt) this._lastAnySuccessAt = now
   }
 
@@ -126,11 +127,10 @@ export class PeerAttributionTracker {
 
     // Gate 1b: several distinct peers failing at once means the common factor
     // is us. Trip suppression and undo what this outage already recorded.
-    // Only peers that started failing after the last answer from another peer
-    // count: one that had already failed before a peer answered failed while
-    // the buyer could demonstrably reach sellers, so that failure is its own.
-    const suspects = this._peersFailingSinceLastAnswer(now)
-    if (suspects.length >= CORRELATED_DISTINCT_PEERS) {
+    // Failures from before the last answer count for less: a peer that failed
+    // while the buyer could demonstrably reach sellers failed on its own.
+    const suspects = this._outageSuspects(now)
+    if (suspects) {
       this._suppressedUntil = now + CORRELATION_SUPPRESSION_MS
       this._lastSuppressedBy = 'correlated-failure'
       return {
@@ -215,29 +215,41 @@ export class PeerAttributionTracker {
   }
 
   /**
-   * The peers whose failures in the correlation window all came after the
-   * latest answer from another peer: the ones a buyer-side outage could
-   * explain. A peer's own answer counts only when it came after its own last
-   * failure (a cooling peer's 5xx records both at once). An answer in the same
-   * millisecond as a failure leaves that failure a suspect.
+   * The peers to roll back when the failures in the correlation window look
+   * like a buyer-side outage, else null. T is the latest answer from any peer.
+   * A peer is failing since T when it has a failure at or after T, and new
+   * since T when all its failures are (an answer in the same millisecond as a
+   * failure leaves that failure after it). It is an outage when at least three
+   * peers are failing since T and at least two of them are new: one peer that
+   * was already failing can be the third of an outage, but peers that had
+   * failed before T and fail again are failing on their own, as when the same
+   * dead sellers are tried in turn on every request. Only the new ones are
+   * rolled back.
    */
-  private _peersFailingSinceLastAnswer(now: number): string[] {
-    const firstFailureAt = new Map<string, number>()
-    const lastFailureAt = new Map<string, number>()
-    for (const f of this._recentFailures) {
-      firstFailureAt.set(f.peerId, Math.min(firstFailureAt.get(f.peerId) ?? f.at, f.at))
-      lastFailureAt.set(f.peerId, Math.max(lastFailureAt.get(f.peerId) ?? f.at, f.at))
+  private _outageSuspects(now: number): string[] | null {
+    const failuresByPeer = new Map<string, { firstAt: number; lastAt: number }>()
+    for (const { peerId, at } of this._recentFailures) {
+      const bounds = failuresByPeer.get(peerId)
+      if (bounds) {
+        bounds.firstAt = Math.min(bounds.firstAt, at)
+        bounds.lastAt = Math.max(bounds.lastAt, at)
+      } else {
+        failuresByPeer.set(peerId, { firstAt: at, lastAt: at })
+      }
     }
+    if (failuresByPeer.size < CORRELATED_DISTINCT_PEERS) return null
+
     let lastAnswerAt = 0
-    for (const [peerId, at] of this._lastSuccessByPeer) {
-      if (at > now) continue
-      const ownLastFailure = lastFailureAt.get(peerId)
-      if (ownLastFailure !== undefined && at <= ownLastFailure) continue
-      if (at > lastAnswerAt) lastAnswerAt = at
+    for (const at of this._lastAnswerByPeer.values()) {
+      if (at <= now && at > lastAnswerAt) lastAnswerAt = at
     }
-    return [...firstFailureAt]
-      .filter(([, at]) => at >= lastAnswerAt)
-      .map(([peerId]) => peerId)
+    let failingSince = 0
+    const fresh: string[] = []
+    for (const [peerId, { firstAt, lastAt }] of failuresByPeer) {
+      if (lastAt >= lastAnswerAt) failingSince += 1
+      if (firstAt >= lastAnswerAt) fresh.push(peerId)
+    }
+    return failingSince >= CORRELATED_DISTINCT_PEERS && fresh.length >= CORRELATED_DISTINCT_PEERS - 1 ? fresh : null
   }
 
   private _pruneFailures(now: number): void {
@@ -245,5 +257,16 @@ export class PeerAttributionTracker {
     this._recentFailures = this._recentFailures.filter(
       (f) => f.at <= now && now - f.at <= CORRELATION_WINDOW_MS,
     )
+  }
+}
+
+/** Set a peer's latest stamp, keeping the map least-recently-stamped first and bounded. */
+function remember(stamps: Map<string, number>, peerId: string, at: number): void {
+  stamps.delete(peerId)
+  stamps.set(peerId, at)
+  while (stamps.size > MAX_TRACKED_SUCCESS_PEERS) {
+    const oldest = stamps.keys().next()
+    if (oldest.done) break
+    stamps.delete(oldest.value)
   }
 }

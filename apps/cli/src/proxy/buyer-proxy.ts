@@ -3151,7 +3151,8 @@ export class BuyerProxy {
     if (reason && statusCode >= 500) {
       const now = this._now()
       if (isCoolingDown(this._peerHealth.get(peerId), now)) {
-        this._rememberSuccessfulPeer(peerId)
+        // The answer and the failure it carries are recorded as a pair.
+        this._rememberSuccessfulPeer(peerId, { withOwnFailure: true })
       }
       this._recordPeerFailure(peerId, reason, 'peer')
       return
@@ -3236,9 +3237,9 @@ export class BuyerProxy {
    * wallet are working, which is what lets other peers' failures be attributed
    * to them rather than to us.
    */
-  private _rememberSuccessfulPeer(peerId: string): void {
+  private _rememberSuccessfulPeer(peerId: string, options: { withOwnFailure?: boolean } = {}): void {
     const now = this._now()
-    this._attribution.recordSuccess(peerId, now)
+    this._attribution.recordSuccess(peerId, now, options)
 
     const previous = this._peerHealth.get(peerId)
     if (previous && (previous.failureStreak > 0 || previous.cooldownUntil > 0)) {
