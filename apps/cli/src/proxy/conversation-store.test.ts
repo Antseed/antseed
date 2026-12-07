@@ -204,9 +204,9 @@ test('buyer identities keep independent state, answers and generations for the s
   const b = store.touch({ tool: 'vpr', sessionKey: 'shared', buyerIdentity: 'team-b' })
   store.touch({ tool: 'vpr', sessionKey: 'shared' })
 
-  store.recordAnswer(a.id, routeA, 'team-a')
+  store.recordTurnAnswer(store.beginTurn(a.id, 'team-a'), routeA)
   store.setPinnedModel(b.id, routeB, 'user', { buyerIdentity: 'team-b' })
-  store.recordAnswer(b.id, routeB, 'team-b')
+  store.recordTurnAnswer(store.beginTurn(b.id, 'team-b'), routeB)
 
   assert.equal(store.lastAnsweredBy(a.id, 'team-a'), routeA)
   assert.equal(store.lastAnsweredBy(b.id, 'team-b'), routeB)
@@ -322,16 +322,17 @@ test('list returns newest activity first', (t) => {
   assert.equal(first?.sessionKey, 'newer')
 })
 
-test('addSpend accumulates cost and counts requests only when told to', () => {
+test('addTurnSpend accumulates cost and counts requests only when told to', () => {
   const store = new ConversationStore()
   const created = store.touch({ tool: 'codex', sessionKey: 's1' })
   assert.equal(created.spentUsdc, '0')
   assert.equal(created.requestCount, 0)
 
-  store.addSpend(created.id, { amountUsdc: '12000', inputTokens: '900', cachedInputTokens: '600', outputTokens: '120' })
+  const turn = store.beginTurn(created.id)
+  store.addTurnSpend(turn, { amountUsdc: '12000', inputTokens: '900', cachedInputTokens: '600', outputTokens: '120' })
   // A second delta for the same request: cost adds up, the request does not.
-  store.addSpend(created.id, { amountUsdc: '3000', inputTokens: '0', cachedInputTokens: '0', outputTokens: '0' }, false)
-  store.addSpend(created.id, { amountUsdc: '5000', inputTokens: '100', cachedInputTokens: '25', outputTokens: '40' })
+  store.addTurnSpend(turn, { amountUsdc: '3000', inputTokens: '0', cachedInputTokens: '0', outputTokens: '0' }, false)
+  store.addTurnSpend(turn, { amountUsdc: '5000', inputTokens: '100', cachedInputTokens: '25', outputTokens: '40' })
 
   const row = store.get(created.id)
   assert.equal(row?.spentUsdc, '20000')
@@ -341,16 +342,17 @@ test('addSpend accumulates cost and counts requests only when told to', () => {
   assert.equal(row?.requestCount, 2)
 })
 
-test('addSpend ignores unknown ids, empty deltas and malformed amounts', () => {
+test('addTurnSpend ignores unknown ids, empty deltas and malformed amounts', () => {
   const store = new ConversationStore()
   const created = store.touch({ tool: 'codex', sessionKey: 's1' })
 
   // A chat pruned mid-request must not come back as a spend-only row.
-  store.addSpend('codex:gone', { amountUsdc: '5000', inputTokens: '0', cachedInputTokens: '0', outputTokens: '0' })
+  store.addTurnSpend(store.beginTurn('codex:gone'), { amountUsdc: '5000', inputTokens: '0', cachedInputTokens: '0', outputTokens: '0' })
   assert.equal(store.get('codex:gone'), null)
 
-  store.addSpend(created.id, { amountUsdc: '0', inputTokens: '0', cachedInputTokens: '0', outputTokens: '0' })
-  store.addSpend(created.id, { amountUsdc: 'not-a-number', inputTokens: '0', cachedInputTokens: '0', outputTokens: '0' })
+  const turn = store.beginTurn(created.id)
+  store.addTurnSpend(turn, { amountUsdc: '0', inputTokens: '0', cachedInputTokens: '0', outputTokens: '0' })
+  store.addTurnSpend(turn, { amountUsdc: 'not-a-number', inputTokens: '0', cachedInputTokens: '0', outputTokens: '0' })
   const row = store.get(created.id)
   assert.equal(row?.spentUsdc, '0')
   assert.equal(row?.requestCount, 0)
@@ -359,16 +361,17 @@ test('addSpend ignores unknown ids, empty deltas and malformed amounts', () => {
 test('cached input is clamped to the input it is a subset of', () => {
   const store = new ConversationStore()
   const created = store.touch({ tool: 'codex', sessionKey: 's1' })
+  const turn = store.beginTurn(created.id)
 
   // A seller reporting more cached than total input is malformed — the
   // subset must never exceed the whole it is measured against.
-  store.addSpend(created.id, { amountUsdc: '1000', inputTokens: '50', cachedInputTokens: '900', outputTokens: '10' })
+  store.addTurnSpend(turn, { amountUsdc: '1000', inputTokens: '50', cachedInputTokens: '900', outputTokens: '10' })
   const row = store.get(created.id)
   assert.equal(row?.inputTokens, '50')
   assert.equal(row?.cachedInputTokens, '50')
 
   // Fresh input stays derivable as inputTokens - cachedInputTokens.
-  store.addSpend(created.id, { amountUsdc: '1000', inputTokens: '200', cachedInputTokens: '150', outputTokens: '10' })
+  store.addTurnSpend(turn, { amountUsdc: '1000', inputTokens: '200', cachedInputTokens: '150', outputTokens: '10' })
   const after = store.get(created.id)
   assert.equal(BigInt(after!.inputTokens) - BigInt(after!.cachedInputTokens), 50n)
 })
@@ -402,7 +405,7 @@ test('reaffirming an automatic pin fences stale recordTurnRoutedModel writes', (
   const routeA = 'a'.repeat(40) + '@gpt-5'
   const routeB = 'b'.repeat(40) + '@other-model'
   const id = store.touch({ tool: 'codex', sessionKey: 'reaffirm-auto', lastModel: routeA }).id
-  store.recordAnswer(id, routeA)
+  store.recordTurnAnswer(store.beginTurn(id), routeA)
 
   const turn = store.beginTurn(id)
   assert.equal(turn.record?.pinnedModel, routeA)
@@ -495,9 +498,9 @@ test('records which router chose the latest turn, and clears it for a direct tur
   const store = new ConversationStore()
   const { id } = store.touch({ tool: 'vpr', sessionKey: 'routed' })
   assert.equal(store.get(id)?.lastRouter, null)
-  store.setLastRouter(id, `${'d'.repeat(40)}@route`)
+  store.setTurnLastRouter(store.beginTurn(id), `${'d'.repeat(40)}@route`)
   assert.equal(store.get(id)?.lastRouter, `${'d'.repeat(40)}@route`)
-  store.setLastRouter(id, null)
+  store.setTurnLastRouter(store.beginTurn(id), null)
   assert.equal(store.get(id)?.lastRouter, null)
 })
 
@@ -508,11 +511,11 @@ test('only a recorded answer makes a route the one that answered last, and a rem
   const unanswered = 'b'.repeat(40) + '@gpt-5'
   store.recordRoutedModel(id, answered)
   assert.equal(store.lastAnsweredBy(id), null, 'a routed model is not an answer')
-  store.recordAnswer(id, answered)
+  store.recordTurnAnswer(store.beginTurn(id), answered)
   store.recordRoutedModel(id, unanswered)
   assert.equal(store.get(id)?.lastModel, unanswered)
   assert.equal(store.lastAnsweredBy(id), answered)
-  store.recordAnswer('codex:unknown', answered)
+  store.recordTurnAnswer(store.beginTurn('codex:unknown'), answered)
   assert.equal(store.lastAnsweredBy('codex:unknown'), null)
   store.remove(id)
   store.touch({ tool: 'codex', sessionKey: 's1' })

@@ -871,7 +871,7 @@ test('gateway routing policy limits which sellers and models the router may reco
     body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] })) }
   const dispatch = (requestPolicy: unknown) => (proxy as any)._dispatchViaModelRouter(makeProxyResponse(), {
     request, requiredParameters: [], requestPolicy, signal: new AbortController().signal,
-    conversationIdentity: null, storedConversation: null, routingConversationKey: null,
+    conversationIdentity: null, routingConversationKey: null,
   }, chatRouterSelection('a', 5))
   await dispatch(null)
   await dispatch({ allowedPeerIds: [peers[1]!.peerId], allowedModels: ['model-b'] })
@@ -3194,16 +3194,13 @@ test('pinning a chat to its automatic seller stops an older reply from replacing
 })
 
 test('a stale explicit-pin turn waiting in preflight does not wipe a newer route change or answer', { timeout: 10_000 }, async () => {
-  const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+  const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
   assert.equal(await turn('stale-pin', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
 
   const preflight = holdNextPinnedRouterResolution(proxy)
 
   // An older explicit-pin turn stalls in preflight before preparing the request.
-  const stalePin = invokeProxy(proxy, makeProxyRequest({
-    headers: { 'x-vpr-session-id': 'stale-pin' },
-    body: { model: `${ranked.peerId}@kimi-k3`, messages: [{ role: 'user', content: 'old' }] },
-  }))
+  const stalePin = sendTurn('stale-pin', {}, `${ranked.peerId}@kimi-k3`, 'old')
   await preflight.entered
   // Meanwhile the user pins the chat to `other` and completes a newer turn there.
   assert.equal(await turn('stale-pin', {}, `${other.peerId}@kimi-k3`), other.peerId)
@@ -3218,7 +3215,7 @@ test('a stale explicit-pin turn waiting in preflight does not wipe a newer route
 
 test('a stale direct-path turn held in preflight does not write back a cleared route or recreated chat pin', { timeout: 10_000 }, async () => {
   for (const scenario of ['clear', 'delete-recreate'] as const) {
-    const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+    const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
     const session = `stale-direct-${scenario}`
     const id = `vpr:${session}`
     assert.equal(await turn(session), ranked.peerId)
@@ -3226,10 +3223,7 @@ test('a stale direct-path turn held in preflight does not write back a cleared r
     const preflight = holdNextPinnedRouterResolution(proxy)
 
     // Hold an explicit-pin turn (`other@kimi-k3`) in preflight.
-    const staleTurn = invokeProxy(proxy, makeProxyRequest({
-      headers: { 'x-vpr-session-id': session },
-      body: { model: `${other.peerId}@kimi-k3`, messages: [{ role: 'user', content: 'old' }] },
-    }))
+    const staleTurn = sendTurn(session, {}, `${other.peerId}@kimi-k3`, 'old')
     await preflight.entered
 
     if (scenario === 'clear') {
@@ -3357,23 +3351,17 @@ test('router update returns 404 when an overflow chat expires or is replaced whi
 
 test('overlapping explicit-pin turns in preflight always keep the newer pin regardless of completion order', { timeout: 10_000 }, async () => {
   for (const olderResumesFirst of [true, false]) {
-    const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+    const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
     const session = `pin-overlap-${olderResumesFirst ? 'older-first' : 'newer-first'}`
     const id = `vpr:${session}`
     assert.equal(await turn(session), ranked.peerId)
 
     // Older turn pins `ranked`; newer turn pins `other`. Both enter preflight before either prepares.
     const olderGate = holdNextPinnedRouterResolution(proxy)
-    const olderPin = invokeProxy(proxy, makeProxyRequest({
-      headers: { 'x-vpr-session-id': session },
-      body: { model: `${ranked.peerId}@kimi-k3`, messages: [{ role: 'user', content: 'first' }] },
-    }))
+    const olderPin = sendTurn(session, {}, `${ranked.peerId}@kimi-k3`, 'first')
     await olderGate.entered
     const newerGate = holdNextPinnedRouterResolution(proxy)
-    const newerPin = invokeProxy(proxy, makeProxyRequest({
-      headers: { 'x-vpr-session-id': session },
-      body: { model: `${other.peerId}@kimi-k3`, messages: [{ role: 'user', content: 'second' }] },
-    }))
+    const newerPin = sendTurn(session, {}, `${other.peerId}@kimi-k3`, 'second')
     await newerGate.entered
 
     if (olderResumesFirst) {
@@ -3397,7 +3385,7 @@ test('overlapping explicit-pin turns in preflight always keep the newer pin rega
 
 test('an inherited alias or system-routed turn does not cancel an explicit seller switch waiting in preflight', { timeout: 10_000 }, async () => {
   for (const kind of ['alias', 'system-routed'] as const) {
-    const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+    const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
     setDefaultModel(proxy, 'kimi-k3')
     const session = `inherit-vs-switch-${kind}`
     const id = `vpr:${session}`
@@ -3405,10 +3393,7 @@ test('an inherited alias or system-routed turn does not cancel an explicit selle
 
     // Hold an explicit switch to `other` in preflight.
     const switchGate = holdNextPinnedRouterResolution(proxy)
-    const explicitSwitch = invokeProxy(proxy, makeProxyRequest({
-      headers: { 'x-vpr-session-id': session },
-      body: { model: `${other.peerId}@kimi-k3`, messages: [{ role: 'user', content: 'switch' }] },
-    }))
+    const explicitSwitch = sendTurn(session, {}, `${other.peerId}@kimi-k3`, 'switch')
     await switchGate.entered
 
     // An ordinary alias or system-routed turn inherits the existing `ranked` pin and completes first.
@@ -3427,6 +3412,109 @@ test('an inherited alias or system-routed turn does not cancel an explicit selle
     assert.equal(conversationStoreForTest(proxy).get(id)?.pinnedModel, `${other.peerId}@kimi-k3`)
     assert.equal(await turn(session, {}, 'antseed'), other.peerId)
   }
+})
+
+test('an inherited peer-pinned default on an unpinned chat does not cancel an earlier explicit seller choice', { timeout: 10_000 }, async () => {
+  const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
+  setDefaultModel(proxy, `${ranked.peerId}@kimi-k3`)
+
+  // On a brand-new (unpinned) chat, hold an explicit seller choice for `other` in preflight.
+  const switchGate = holdNextPinnedRouterResolution(proxy)
+  const explicitChoice = sendTurn('unpinned-switch', {}, `${other.peerId}@kimi-k3`, 'pick other')
+  await switchGate.entered
+
+  // A later alias turn sees no chat pin yet, inherits the peer-pinned default `ranked`, and completes first.
+  assert.equal(await turn('unpinned-switch', {}, 'antseed'), ranked.peerId)
+
+  // The earlier explicit choice resumes and wins for subsequent alias turns.
+  switchGate.release()
+  assert.equal((await explicitChoice).statusCode, 200)
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.get('vpr:unpinned-switch')?.pinnedModel, `${other.peerId}@kimi-k3`)
+  assert.equal(store.lastAnsweredBy('vpr:unpinned-switch'), `${other.peerId}@kimi-k3`)
+  assert.equal(await turn('unpinned-switch', {}, 'antseed'), other.peerId)
+})
+
+test('a late title reply on the same session does not steal seller affinity while still attributing spend', { timeout: 10_000 }, async () => {
+  const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
+  const titleEntered = deferred()
+  const titleRelease = deferred()
+  const originalSend = (proxy as any)._node.sendRequest
+  let titleRequestId = ''
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; body: Uint8Array }) => {
+    const parsed = JSON.parse(Buffer.from(request.body).toString('utf8')) as { messages?: Array<{ content?: string }> }
+    if (parsed.messages?.[0]?.content?.startsWith('Generate a title')) {
+      titleRequestId = request.requestId
+      titleEntered.resolve()
+      await titleRelease.promise
+    }
+    return originalSend(peer, request)
+  }
+
+  // Genuine user turn creates the chat and answers on `ranked`.
+  assert.equal(await turn('title-race'), ranked.peerId)
+
+  // Concurrent title request runs on `other` and finishes after the genuine turn.
+  const titleTurn = sendTurn(
+    'title-race',
+    { 'x-antseed-prefer-peer': other.peerId },
+    'kimi-k3',
+    'Generate a title for this conversation: hello',
+  )
+  await titleEntered.promise
+  titleRelease.resolve()
+  assert.equal((await titleTurn).statusCode, 200)
+
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.get('vpr:title-race')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
+  assert.equal(store.lastAnsweredBy('vpr:title-race'), `${ranked.peerId}@kimi-k3`)
+  assert.equal(await turn('title-race'), ranked.peerId)
+
+  // Spend signed for the title request still attributes to the chat.
+  assert.ok(titleRequestId)
+  ;(proxy as any)._attributeSpend({
+    requestId: titleRequestId,
+    amountUsdc: '250',
+    inputTokens: '20',
+    cachedInputTokens: '0',
+    outputTokens: '5',
+  })
+  assert.equal(store.get('vpr:title-race')?.spentUsdc, '250')
+})
+
+test('two buyer identities sharing a session key use distinct router conversation keys', async () => {
+  const { proxy } = makeRankedRoutingFixture([200, 200])
+  ;(proxy as any)._mayUseBuyerIdentity = () => true
+  ;(proxy as any)._resolveBuyerIdentity = async (name: string | undefined) => name ?? null
+  const routerClient = (proxy as any)._modelRoutingClient as ModelRoutingClientApi
+  const seenKeys: Array<string | null> = []
+  const usageKeys: Array<string | null> = []
+  const originalSelect = routerClient.selectRoute!
+  routerClient.selectRoute = (req, peers, ctx) => {
+    seenKeys.push(ctx.conversationKey)
+    return originalSelect(req, peers, ctx)
+  }
+  routerClient.recordUsage = (obs) => {
+    usageKeys.push(obs.conversationKey)
+  }
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => ({
+    requestId: request.requestId,
+    statusCode: 200,
+    headers: { 'content-type': 'application/json' },
+    body: Buffer.from('{"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":80}}}'),
+  })
+
+  for (const identity of ['team-a', 'team-b']) {
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      headers: { 'x-vpr-session-id': 'shared-router-session', 'x-antseed-buyer-identity': identity },
+      body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] },
+    }))
+    assert.equal(res.statusCode, 200, res.body)
+  }
+
+  assert.equal(seenKeys.length, 2)
+  assert.notEqual(seenKeys[0], seenKeys[1])
+  assert.deepEqual(usageKeys, seenKeys)
 })
 
 test('reaffirming an automatic pin through the control endpoint keeps an in-flight turn from overwriting it', { timeout: 10_000 }, async () => {
@@ -3516,14 +3604,11 @@ test('an overflow chat with a turn running past the warm cutoff is retained unti
 })
 
 test('reaffirming the current pin through the control endpoint fences an older pending explicit switch', { timeout: 10_000 }, async () => {
-  const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+  const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
   assert.equal(await turn('reaffirm-pin', {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
 
   const switchGate = holdNextPinnedRouterResolution(proxy)
-  const pendingSwitch = invokeProxy(proxy, makeProxyRequest({
-    headers: { 'x-vpr-session-id': 'reaffirm-pin' },
-    body: { model: `${other.peerId}@kimi-k3`, messages: [{ role: 'user', content: 'switch' }] },
-  }))
+  const pendingSwitch = sendTurn('reaffirm-pin', {}, `${other.peerId}@kimi-k3`, 'switch')
   await switchGate.entered
 
   // Reaffirming the existing pin through the control API keeps lastAnsweredBy and fences the pending switch.
@@ -3542,17 +3627,14 @@ test('reaffirming the current pin through the control endpoint fences an older p
 
 test('an overflow chat whose next turn arrives before expiry keeps its pin even if route discovery crosses the cutoff', { timeout: 10_000 }, async () => {
   const clock = makeTestClock()
-  const { proxy, other, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
+  const { proxy, other, sendTurn, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
   assert.equal(await turn('arrival-refresh', {}, `${other.peerId}@kimi-k3`), other.peerId)
   await crowdOut('crowd')
 
   // Advance just short of the 5-minute cutoff; the turn arrives in time, then discovery waits past the cutoff.
   clock.advance(WARM_RETENTION_MS - 1_000)
   const gate = holdNextPinnedRouterResolution(proxy)
-  const inTime = invokeProxy(proxy, makeProxyRequest({
-    headers: { 'x-vpr-session-id': 'arrival-refresh' },
-    body: { model: 'kimi-k3', messages: [{ role: 'user', content: 'still warm' }] },
-  }))
+  const inTime = sendTurn('arrival-refresh', {}, 'kimi-k3', 'still warm')
   await gate.entered
   clock.advance(5_000)
   gate.release()

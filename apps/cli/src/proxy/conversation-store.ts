@@ -237,18 +237,17 @@ export class ConversationStore {
     key: string,
     entry: StoredEntry,
     record: StoredConversation,
-    turnSequence?: number,
+    options: { controlEdit: boolean; lastPinTurnSequence: number },
   ): { record: StoredConversation; generation: number } {
     const nextGeneration = this._nextGeneration++
-    const controlEdit = turnSequence === undefined
     // Route edits are not chat activity; keep this entry in place.
     this._entries.set(key, {
       ...entry,
       record,
       lastAnsweredBy: null,
       generation: nextGeneration,
-      controlGeneration: controlEdit ? nextGeneration : entry.controlGeneration,
-      lastPinTurnSequence: turnSequence ?? 0,
+      controlGeneration: options.controlEdit ? nextGeneration : entry.controlGeneration,
+      lastPinTurnSequence: options.lastPinTurnSequence,
     })
     return { record, generation: nextGeneration }
   }
@@ -283,6 +282,18 @@ export class ConversationStore {
     const state = this._turnStates.get(expectedTurn)
     if (!state || state.entryCreation === null) return true
     return entry.createdGeneration !== state.entryCreation
+  }
+
+  private _resolveControlEntry(
+    id: string,
+    options: ControlWriteOptions,
+  ): { key: string; entry: StoredEntry } | null {
+    this._prune()
+    const key = entryKey(id, options.buyerIdentity)
+    const entry = this._entries.get(key)
+    if (!entry) return null
+    if (this._controlTurnMismatch(entry, options.expectedTurn)) return null
+    return { key, entry }
   }
 
   private _resolveTurnEntry(turn: ConversationTurn): { state: TurnState; entry: StoredEntry } | null {
@@ -433,45 +444,26 @@ export class ConversationStore {
     this._prune()
     const normalizedIdentity = normalizeIdentity(buyerIdentity)
     const key = entryKey(id, normalizedIdentity)
-    const entry = this._entries.get(key)
-    const turnSequence = ++this._nextTurnSequence
-    if (!entry) {
-      const unknown = this._unknownGeneration(key)
-      const turn: ConversationTurn = {
-        id,
-        buyerIdentity: normalizedIdentity,
-        record: null,
-        lastAnsweredBy: null,
-      }
-      this._turnStates.set(turn, {
-        key,
-        buyerIdentity: normalizedIdentity,
-        generation: unknown,
-        controlGeneration: unknown,
-        entryCreation: null,
-        turnSequence,
-      })
-      return turn
-    }
-    let current = entry
-    if (options.refreshActivity) {
-      current = { ...entry, record: { ...entry.record, lastActiveAt: this._now() } }
+    let current = this._entries.get(key)
+    if (current && options.refreshActivity) {
+      current = { ...current, record: { ...current.record, lastActiveAt: this._now() } }
       this._entries.delete(key)
       this._entries.set(key, current)
     }
+    const generation = current?.generation ?? this._unknownGeneration(key)
     const turn: ConversationTurn = {
       id,
       buyerIdentity: normalizedIdentity,
-      record: current.record,
-      lastAnsweredBy: current.lastAnsweredBy,
+      record: current?.record ?? null,
+      lastAnsweredBy: current?.lastAnsweredBy ?? null,
     }
     this._turnStates.set(turn, {
       key,
       buyerIdentity: normalizedIdentity,
-      generation: current.generation,
-      controlGeneration: current.controlGeneration,
-      entryCreation: current.createdGeneration,
-      turnSequence,
+      generation,
+      controlGeneration: current?.controlGeneration ?? generation,
+      entryCreation: current?.createdGeneration ?? null,
+      turnSequence: ++this._nextTurnSequence,
     })
     return turn
   }
@@ -492,16 +484,28 @@ export class ConversationStore {
   }
 
   /**
-   * Apply a request-driven explicit `'user'` pin under the turn's ordering and control guards.
+   * Apply a request-driven `'user'` pin under the turn's ordering and control guards.
+   * When `explicit` is false (an alias or system-routed turn initializing an unpinned chat from a
+   * peer-pinned default route), the pin does not advance `lastPinTurnSequence`, so an earlier
+   * explicit seller selection waiting in preflight still wins.
    * Advances the turn's internal generation on success so its own completion writes remain valid.
    */
-  setTurnPinnedModel(turn: ConversationTurn, pinnedModel: string): StoredConversation | null {
+  setTurnPinnedModel(
+    turn: ConversationTurn,
+    pinnedModel: string,
+    options: { explicit?: boolean } = {},
+  ): StoredConversation | null {
     this._prune()
     const resolved = this._resolveTurnEntry(turn)
     if (!resolved) return null
     const { state, entry } = resolved
+    const explicit = options.explicit !== false
     if (state.controlGeneration !== entry.controlGeneration) return null
-    if (state.turnSequence <= entry.lastPinTurnSequence) return null
+    if (explicit) {
+      if (state.turnSequence <= entry.lastPinTurnSequence) return null
+    } else if (!this._routeGenerationsMatch(entry, state) || entry.record.peerSource === 'user' || entry.lastPinTurnSequence > 0) {
+      return null
+    }
     const existing = entry.record
     if (pinnedModel.length > MAX_ROUTE_LENGTH) return existing
     const nextPin = pinnedModel || null
@@ -511,7 +515,9 @@ export class ConversationStore {
       && existing.pinnedModel === nextPin
       && existing.peerSource === nextSource
       && existing.routingSelection === nextSelection) {
-      this._entries.set(state.key, { ...entry, lastPinTurnSequence: state.turnSequence })
+      if (explicit) {
+        this._entries.set(state.key, { ...entry, lastPinTurnSequence: state.turnSequence })
+      }
       state.generation = entry.generation
       return existing
     }
@@ -521,7 +527,10 @@ export class ConversationStore {
       peerSource: nextSource,
       routingSelection: nextSelection,
     }
-    const committed = this._commitRouteEdit(state.key, entry, record, state.turnSequence)
+    const committed = this._commitRouteEdit(state.key, entry, record, {
+      controlEdit: false,
+      lastPinTurnSequence: explicit ? state.turnSequence : entry.lastPinTurnSequence,
+    })
     state.generation = committed.generation
     return committed.record
   }
@@ -601,35 +610,22 @@ export class ConversationStore {
     return this._touchEntry(key, id, input)!.record
   }
 
-  /**
-   * Add one signed spend delta to a conversation. No-ops for unknown ids.
-   *
-   * A single request can produce several deltas (the buyer- and seller-driven
-   * auth paths both advance the cumulative), so `countRequest` is the caller's
-   * to decide: it knows which delta was the first for a given request id.
-   */
-  addSpend(
-    id: string,
-    delta: SpendDelta,
-    countRequest = true,
-    buyerIdentity?: string,
-  ): void {
-    const key = entryKey(id, buyerIdentity)
-    const entry = this._entries.get(key)
-    if (!entry) return
-    this._applySpend(key, entry, delta, countRequest)
-  }
-
   /** Up to `MAX_LISTED_CONVERSATIONS` chats, newest-activity first (stable sort over reversed
       insertion order keeps same-millisecond ties in true recency order). */
   list(buyerIdentity?: string): StoredConversation[] {
     this._prune()
     const targetIdentity = normalizeIdentity(buyerIdentity)
+    let skip = Math.max(0, (this._countByIdentity.get(targetIdentity ?? '') ?? 0) - MAX_LISTED_CONVERSATIONS)
     const out: StoredConversation[] = []
     for (const entry of this._entries.values()) {
-      if (entry.buyerIdentity === targetIdentity) out.push(entry.record)
+      if (entry.buyerIdentity !== targetIdentity) continue
+      if (skip > 0) {
+        skip -= 1
+        continue
+      }
+      out.push(entry.record)
     }
-    return out.slice(-MAX_LISTED_CONVERSATIONS).reverse().sort((a, b) => b.lastActiveAt - a.lastActiveAt)
+    return out.reverse().sort((a, b) => b.lastActiveAt - a.lastActiveAt)
   }
 
   get(id: string, buyerIdentity?: string): StoredConversation | null {
@@ -639,14 +635,6 @@ export class ConversationStore {
 
   getPinnedModel(tool: string, sessionKey: string, buyerIdentity?: string): string | null {
     return this.get(conversationId(tool, sessionKey), buyerIdentity)?.pinnedModel ?? null
-  }
-
-  /** Record which routing service chose the latest turn's model, or null for a direct turn. */
-  setLastRouter(id: string, router: string | null, buyerIdentity?: string): void {
-    const key = entryKey(id, buyerIdentity)
-    const entry = this._entries.get(key)
-    if (!entry || entry.record.lastRouter === router) return
-    this._entries.set(key, { ...entry, record: { ...entry.record, lastRouter: router } })
   }
 
   /** `pinAtRouting`: the chat's pin when the request was routed. If it has changed since, the newer pin is kept. */
@@ -661,17 +649,6 @@ export class ConversationStore {
     return this._recordRouted(key, entry, routedModel, options.pinAtRouting, false)
   }
 
-  /** Remembers the route whose whole answer the buyer last finished writing to the client. */
-  recordAnswer(id: string, route: string, buyerIdentity?: string): void {
-    const key = entryKey(id, buyerIdentity)
-    const entry = this._entries.get(key)
-    if (!entry) return
-    const bounded = boundedRoute(route)
-    if (!bounded) return
-    const record = { ...entry.record, lastActiveAt: this._now() }
-    this._touchOrder(key, { ...entry, record, lastAnsweredBy: bounded })
-  }
-
   /** The route that last answered the chat while this buyer ran, or null. */
   lastAnsweredBy(id: string, buyerIdentity?: string): string | null {
     this._prune()
@@ -679,11 +656,9 @@ export class ConversationStore {
   }
 
   setLabel(id: string, label: string | null, options: ControlWriteOptions = {}): StoredConversation | null {
-    this._prune()
-    const key = entryKey(id, options.buyerIdentity)
-    const entry = this._entries.get(key)
-    if (!entry) return null
-    if (this._controlTurnMismatch(entry, options.expectedTurn)) return null
+    const resolved = this._resolveControlEntry(id, options)
+    if (!resolved) return null
+    const { key, entry } = resolved
     const clean = label?.replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL_CHARS) || null
     const record = { ...entry.record, label: clean }
     this._entries.set(key, { ...entry, record })
@@ -696,11 +671,9 @@ export class ConversationStore {
     peerSource: 'auto' | 'user' = 'auto',
     options: ControlWriteOptions = {},
   ): StoredConversation | null {
-    this._prune()
-    const key = entryKey(id, options.buyerIdentity)
-    const entry = this._entries.get(key)
-    if (!entry) return null
-    if (this._controlTurnMismatch(entry, options.expectedTurn)) return null
+    const resolved = this._resolveControlEntry(id, options)
+    if (!resolved) return null
+    const { key, entry } = resolved
     const existing = entry.record
     if (pinnedModel && pinnedModel.length > MAX_ROUTE_LENGTH) return existing
     const nextPin = pinnedModel || null
@@ -720,7 +693,7 @@ export class ConversationStore {
       peerSource: nextSource,
       routingSelection: nextSelection,
     }
-    return this._commitRouteEdit(key, entry, record).record
+    return this._commitRouteEdit(key, entry, record, { controlEdit: true, lastPinTurnSequence: 0 }).record
   }
 
   setRoutingSelection(
@@ -731,11 +704,9 @@ export class ConversationStore {
     if (selection !== null && (!isRoutingSelection(selection) || selection.kind !== 'router' || !selection.service)) {
       throw new Error('Conversation routing requires a router and an exact routing-service target')
     }
-    this._prune()
-    const key = entryKey(id, options.buyerIdentity)
-    const entry = this._entries.get(key)
-    if (!entry) return null
-    if (this._controlTurnMismatch(entry, options.expectedTurn)) return null
+    const resolved = this._resolveControlEntry(id, options)
+    if (!resolved) return null
+    const { key, entry } = resolved
     const existing = entry.record
     if (existing.pinnedModel === null
       && existing.peerSource === 'auto'
@@ -749,7 +720,7 @@ export class ConversationStore {
       pinnedModel: null,
       peerSource: 'auto',
     }
-    return this._commitRouteEdit(key, entry, record).record
+    return this._commitRouteEdit(key, entry, record, { controlEdit: true, lastPinTurnSequence: 0 }).record
   }
 
   remove(id: string, buyerIdentity?: string): boolean {
