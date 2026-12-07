@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { invokeProxy, makeProxyRequest, makeProxyResponse } from './proxy-test-support.js'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
@@ -7341,40 +7341,55 @@ test('a seller far slower than usual is given up on so the next seller can answe
   }
 })
 
+type DeadlineSendOptions = { signal: AbortSignal; onSellerStart?: (at: number | null) => void; onPaymentWait?: () => void }
+
+/** Waits `ms` on the test's clock, or rejects as soon as the attempt is given up on. */
+const abortableSleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
+  if (signal.aborted) { reject(signal.reason); return }
+  const timer = setTimeout(resolve, ms)
+  signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason) }, { once: true })
+})
+
+/** Two model sellers on a mocked clock; the cheaper answers in a second, so its own deadline is the 30 s floor. */
+function proxyWithOneSecondSeller(t: TestContext) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 1_000, outputTokens: 0, streamed: false })
+  return { clock, cheap, pricier, proxy }
+}
+
+/** Sends a model request, moving the mocked clock a second at a time (a minute at most) until it is answered. */
+async function invokeOnSellerDeadlineClock(t: TestContext, proxy: BuyerProxy) {
+  let done = false
+  const pending = invokeProxy(proxy, modelRequest()).finally(() => { done = true })
+  for (let tick = 0; tick < 60 && !done; tick += 1) {
+    for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve))
+    t.mock.timers.tick(1_000)
+  }
+  return pending
+}
+
 for (const [name, sellerStartAfterPayment] of [
   ['the node times the attempt the seller answers', () => Date.now()],
   ['the seller may hold the attempt for a payment', () => null],
 ] as const) {
   test(`a payment wait does not count against the seller's own deadline when ${name}`, async (t) => {
-    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-    const clock = makeTestClock()
-    const { cheap, pricier } = makeModelSellers()
-    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
-    // A seller that answers in a second: its deadline is the 30 s floor.
-    for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 1_000, outputTokens: 0, streamed: false })
-    const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(resolve, ms)
-      signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason) }, { once: true })
-    })
+    const { clock, cheap, proxy } = proxyWithOneSecondSeller(t)
     const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: { signal: AbortSignal; onSellerStart?: (at: number | null) => void }) => {
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
       attempts.push(peer.peerId)
       options.onSellerStart?.(Date.now())
       // The 402 and a channel opening that takes 25 s, each within its own bounds...
-      await sleep(25_000, options.signal)
+      await abortableSleep(25_000, options.signal)
       options.onSellerStart?.(sellerStartAfterPayment())
       // ...then the seller answers in 8 s: 33 s in all, past the seller's 30 s.
-      await sleep(8_000, options.signal)
+      await abortableSleep(8_000, options.signal)
       return jsonResponse(request.requestId, 200, answer())
     }
 
-    let done = false
-    const pending = invokeProxy(proxy, modelRequest()).finally(() => { done = true })
-    for (let tick = 0; tick < 60 && !done; tick += 1) {
-      for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve))
-      t.mock.timers.tick(1_000)
-    }
-    const res = await pending
+    const res = await invokeOnSellerDeadlineClock(t, proxy)
 
     assert.equal(res.statusCode, 200)
     assert.deepEqual(attempts, [cheap.peerId], 'the seller was given up on during the payment wait')
@@ -7383,36 +7398,21 @@ for (const [name, sellerStartAfterPayment] of [
 }
 
 test(`an attempt the seller may hold for a payment still gets the seller's own deadline from its send`, async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-  const clock = makeTestClock()
-  const { cheap, pricier } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  // A seller that answers in a second: its deadline is the 30 s floor.
-  for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 1_000, outputTokens: 0, streamed: false })
-  const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(resolve, ms)
-    signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason) }, { once: true })
-  })
+  const { clock, cheap, pricier, proxy } = proxyWithOneSecondSeller(t)
   const attempts: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: { signal: AbortSignal; onSellerStart?: (at: number | null) => void }) => {
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
     attempts.push(peer.peerId)
     options.onSellerStart?.(Date.now())
     if (peer.peerId === cheap.peerId) {
-      await sleep(5_000, options.signal)
+      await abortableSleep(5_000, options.signal)
       options.onSellerStart?.(null)
       // Silent for 40 s after that send: past the seller's 30 s.
-      await sleep(40_000, options.signal)
+      await abortableSleep(40_000, options.signal)
     }
     return jsonResponse(request.requestId, 200, answer())
   }
 
-  let done = false
-  const pending = invokeProxy(proxy, modelRequest()).finally(() => { done = true })
-  for (let tick = 0; tick < 60 && !done; tick += 1) {
-    for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve))
-    t.mock.timers.tick(1_000)
-  }
-  const res = await pending
+  const res = await invokeOnSellerDeadlineClock(t, proxy)
 
   assert.equal(res.statusCode, 200)
   assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
@@ -7420,42 +7420,26 @@ test(`an attempt the seller may hold for a payment still gets the seller's own d
 })
 
 test(`the seller's own deadline stops while the buyer negotiates its 402`, async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-  const clock = makeTestClock()
-  const { cheap, pricier } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  // A seller that answers in a second: its deadline is the 30 s floor.
-  for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 1_000, outputTokens: 0, streamed: false })
-  const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
-    if (signal.aborted) { reject(signal.reason); return }
-    const timer = setTimeout(resolve, ms)
-    signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason) }, { once: true })
-  })
+  const { clock, cheap, proxy } = proxyWithOneSecondSeller(t)
   const attempts: string[] = []
   ;(proxy as any)._node.sendRequest = async (
     peer: PeerInfo,
     request: { requestId: string },
-    options: { signal: AbortSignal; onSellerStart?: (at: number | null) => void; onPaymentWait?: () => void },
+    options: DeadlineSendOptions,
   ) => {
     attempts.push(peer.peerId)
     options.onSellerStart?.(Date.now())
     // The seller answers 402 at once; opening the channel and waiting for its lock takes 31 s.
-    await sleep(100, options.signal)
+    await abortableSleep(100, options.signal)
     options.onPaymentWait?.()
-    await sleep(31_000, options.signal)
+    await abortableSleep(31_000, options.signal)
     // The paid retry, answered in 3 s.
     options.onSellerStart?.(Date.now())
-    await sleep(3_000, options.signal)
+    await abortableSleep(3_000, options.signal)
     return jsonResponse(request.requestId, 200, answer())
   }
 
-  let done = false
-  const pending = invokeProxy(proxy, modelRequest()).finally(() => { done = true })
-  for (let tick = 0; tick < 60 && !done; tick += 1) {
-    for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve))
-    t.mock.timers.tick(1_000)
-  }
-  const res = await pending
+  const res = await invokeOnSellerDeadlineClock(t, proxy)
 
   assert.equal(res.statusCode, 200)
   assert.deepEqual(attempts, [cheap.peerId], 'the seller was given up on during the payment negotiation')
