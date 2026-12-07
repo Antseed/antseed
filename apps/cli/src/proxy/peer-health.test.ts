@@ -144,6 +144,19 @@ test('a streak remembers whether the peer answered with an error, until it ends'
   assert.equal(lapsed.streakAnswered, false, 'a fresh streak starts without it')
 })
 
+test('a failure during a cooldown that outlasts the window continues the streak', () => {
+  const cooling = escalatingFailures(7)
+  assert.equal(cooling.cooldownUntil - cooling.lastFailureAt, PEER_HEALTH_MAX_COOLDOWN_MS)
+  const at = cooling.lastFailureAt + PEER_HEALTH_WINDOW_MS + 60_000
+  assert.equal(isCoolingDown(cooling, at), true, 'the cooldown outlasts the window')
+  const next = recordPeerFailureEntry(cooling, 'seller-5xx', at, true)
+  assert.deepEqual({ streak: next.failureStreak, cooldownUntil: next.cooldownUntil },
+    { streak: 8, cooldownUntil: at + PEER_HEALTH_MAX_COOLDOWN_MS })
+  const afterCooldown = recordPeerFailureEntry(cooling, 'seller-5xx', cooling.cooldownUntil + 1, true)
+  assert.deepEqual({ streak: afterCooldown.failureStreak, cooldownUntil: afterCooldown.cooldownUntil },
+    { streak: 1, cooldownUntil: 0 }, 'once the cooldown is over, a lapsed window starts a fresh streak')
+})
+
 test('isCoolingDown rejects an impossibly distant cooldown', () => {
   const entry: PeerHealthEntry = {
     ...escalatingFailures(3),
@@ -269,7 +282,7 @@ test('prunePeerHealth caps the map keeping the most recently active peers', () =
     entries.set(peerId, {
       failureStreak: 1, windowStartedAt: 0, lastFailureAt: NOW - (total - i) * 1_000,
       episodeStartedAt: NOW - (total - i) * 1_000,
-      lastReason: 'request-failed', cooldownUntil: 0, lastSuccessAt: 0,
+      lastReason: 'request-failed', cooldownUntil: 0, lastSuccessAt: 0, streakAnswered: false,
     })
   }
 

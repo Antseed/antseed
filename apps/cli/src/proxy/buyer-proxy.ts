@@ -159,6 +159,7 @@ import { DepositLog, type DepositLogEntry } from './deposit-log.js'
 import {
   recordPeerFailureEntry,
   clearPeerHealthEntry,
+  resetPeerFailureStreak,
   isCoolingDown,
   parsePersistedPeerHealth,
   prunePeerHealth,
@@ -3149,14 +3150,16 @@ export class BuyerProxy {
     const reason = failureReasonForStatus(statusCode)
 
     if (reason && statusCode >= 500) {
-      // A 5xx proves the peer is reachable again only when its cooldown came
-      // from transport failures alone (it seemed gone): that cooldown is
-      // stale, and this 5xx starts a fresh streak. A peer that already
-      // answered with errors in this streak has proved nothing new, so the
-      // 5xx extends its streak.
+      // A 5xx from a peer cooling down shows the buyer can reach it. It
+      // releases the cooldown only when that cooldown came from transport
+      // failures alone (the peer seemed gone): this 5xx then starts a fresh
+      // streak. A peer that already answered with errors in this streak has
+      // proved nothing new about itself, so the 5xx extends its streak, but
+      // its answer still counts as the buyer reaching a seller.
       const entry = this._peerHealth.get(peerId)
-      if (isCoolingDown(entry, this._now()) && entry?.streakAnswered !== true) {
-        this._rememberSuccessfulPeer(peerId)
+      if (isCoolingDown(entry, this._now())) {
+        if (entry?.streakAnswered === true) this._rememberReachedPeer(peerId, this._now())
+        else this._rememberSuccessfulPeer(peerId)
       }
       this._recordPeerFailure(peerId, reason, 'peer')
       return
@@ -3191,14 +3194,7 @@ export class BuyerProxy {
     for (const peerId of peerIds) {
       const entry = this._peerHealth.get(peerId)
       if (!entry || (entry.failureStreak === 0 && entry.cooldownUntil === 0)) continue
-      this._peerHealth.set(peerId, {
-        ...entry,
-        failureStreak: 0,
-        windowStartedAt: 0,
-        episodeStartedAt: 0,
-        cooldownUntil: 0,
-        streakAnswered: false,
-      })
+      this._peerHealth.set(peerId, resetPeerFailureStreak(entry))
       changed = true
     }
     if (changed) {
@@ -3234,17 +3230,12 @@ export class BuyerProxy {
   }
 
   /**
-   * Stamp `lastReachedAt` on a peer after a successful request so the
-   * carry-forward heuristic can trust local transport liveness even when the
-   * DHT record grows stale. Persisted so the signal survives restarts.
-   *
-   * A response is also proof that the buyer's own network, DHT, chain RPC and
-   * wallet are working, which is what lets other peers' failures be attributed
-   * to them rather than to us.
+   * A peer answered: it is alive, so its failure streak ends and any cooldown
+   * is released.
    */
   private _rememberSuccessfulPeer(peerId: string): void {
     const now = this._now()
-    this._attribution.recordSuccess(peerId, now)
+    this._rememberReachedPeer(peerId, now)
 
     const previous = this._peerHealth.get(peerId)
     if (previous && (previous.failureStreak > 0 || previous.cooldownUntil > 0)) {
@@ -3254,11 +3245,25 @@ export class BuyerProxy {
     // Every answered request lands here: the state file is megabytes, so it
     // is written at most every PEER_STATE_PERSIST_INTERVAL_MS, never once per request.
     this._schedulePeerStatePersist()
+  }
+
+  /**
+   * Stamp `lastReachedAt` on a peer that answered so the carry-forward
+   * heuristic can trust local transport liveness even when the DHT record
+   * grows stale. Persisted so the signal survives restarts.
+   *
+   * A response is also proof that the buyer's own network, DHT, chain RPC and
+   * wallet are working, which is what lets other peers' failures be attributed
+   * to them rather than to us.
+   */
+  private _rememberReachedPeer(peerId: string, now: number): void {
+    this._attribution.recordSuccess(peerId, now)
 
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)
     if (cached) {
       cached.lastReachedAt = now
       this._peersPersistPending = true
+      this._schedulePeerStatePersist()
     }
   }
 

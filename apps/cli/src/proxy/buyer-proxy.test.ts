@@ -4377,6 +4377,28 @@ test('a 5xx keeps the cooldown of a seller that answered 5xx and then timed out'
   assert.deepEqual({ cooling: after?.cooldownUntil > clock.now(), streak: after?.failureStreak }, { cooling: true, streak: 5 })
 })
 
+test("a 5xx that keeps a seller's cooldown still shows the buyer can reach sellers", async () => {
+  const clock = makeTestClock()
+  const peer = makePeer('a', ['openai'])
+  const other = makePeer('b', ['openai'])
+  const proxy = makeBuyerProxyWithPeers([peer, other], [peer, other], permissiveRouter(), clock.now)
+  ;(proxy as any)._cachedPeers = [peer, other]
+  // Only B has answered so far, and a peer's own answer never vouches for it.
+  ;(proxy as any)._rememberSuccessfulPeer(other.peerId)
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
+    requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream down'),
+  })
+  await failRepeatedly(proxy, peer, clock)
+  // A answers 503 while cooling down: it keeps its cooldown, but it answered.
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peer.peerId } }))
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await failRepeatedly(proxy, other, clock)
+  assert.deepEqual(
+    { aCooling: healthOf(proxy, peer)?.cooldownUntil > clock.now(), bCooling: healthOf(proxy, other)?.cooldownUntil > clock.now() },
+    { aCooling: true, bCooling: true },
+  )
+})
+
 function makeNetworkModelPeers(): PeerInfo[] {
   const textPeer = makePeer('a', ['openai'])
   textPeer.providerPricing = {
