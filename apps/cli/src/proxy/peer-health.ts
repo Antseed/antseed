@@ -19,7 +19,7 @@ const MAX_FAILURES = 3
 const BASE_COOLDOWN_MS = 30_000
 const MAX_DOUBLINGS = 4
 
-/** Failures older than this start a fresh streak rather than compounding. */
+/** A gap longer than this starts a fresh streak unless the peer is still cooling down. */
 export const PEER_HEALTH_WINDOW_MS = 5 * 60_000
 /** Concurrent requests failing together count as one episode, not several. */
 export const PEER_HEALTH_COALESCE_MS = 1_000

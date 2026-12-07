@@ -4344,14 +4344,14 @@ test('a non-standard seller 5xx after transport failures proves reachability wit
   )
 })
 
-/** Seller A answers 503 to everything; seller B has answered, so it vouches for the buyer against A. */
-function makeCorroborated503Fixture() {
+/** Seller A answers 503 to everything; by default seller B has answered to vouch for the buyer against A. */
+function make503Fixture({ seedCorroboration = true } = {}) {
   const clock = makeTestClock()
   const peer = makePeer('a', ['openai'])
   const other = makePeer('b', ['openai'])
   const proxy = makeBuyerProxyWithPeers([peer, other], [peer, other], permissiveRouter(), clock.now)
   ;(proxy as any)._cachedPeers = [peer, other]
-  ;(proxy as any)._rememberSuccessfulPeer(other.peerId)
+  if (seedCorroboration) (proxy as any)._rememberSuccessfulPeer(other.peerId)
   const answer503 = async (_peer: PeerInfo, request: { requestId: string }) => ({
     requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream down'),
   })
@@ -4360,7 +4360,7 @@ function makeCorroborated503Fixture() {
 }
 
 test('a 5xx from a seller cooling down after 5xx keeps and lengthens its cooldown', async () => {
-  const { proxy, peer, clock } = makeCorroborated503Fixture()
+  const { proxy, peer, clock } = make503Fixture()
   // failRepeatedly leaves 5 s after the third failure: past the 1 s coalescing, inside the 30 s cooldown.
   await failRepeatedly(proxy, peer, clock)
   const cooling = healthOf(proxy, peer)
@@ -4380,7 +4380,7 @@ test('a 5xx from a seller cooling down after 5xx keeps and lengthens its cooldow
 })
 
 test('a 5xx keeps the cooldown of a seller that answered 5xx and then timed out', async () => {
-  const { proxy, peer, clock, answer503 } = makeCorroborated503Fixture()
+  const { proxy, peer, clock, answer503 } = make503Fixture()
   await failRepeatedly(proxy, peer, clock)
   ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
   await failRepeatedly(proxy, peer, clock, 1)
@@ -4393,7 +4393,7 @@ test('a 5xx keeps the cooldown of a seller that answered 5xx and then timed out'
 
 test("a 5xx that keeps a seller's cooldown still shows the buyer can reach sellers", async () => {
   // Only B has answered so far, and a peer's own answer never vouches for it.
-  const { proxy, peer, other, clock } = makeCorroborated503Fixture()
+  const { proxy, peer, other, clock } = make503Fixture()
   await failRepeatedly(proxy, peer, clock)
   // A answers 503 while cooling down: it keeps its cooldown, but it answered.
   const answeredAt = clock.now()
@@ -4409,14 +4409,7 @@ test("a 5xx that keeps a seller's cooldown still shows the buyer can reach selle
 
 test('a 5xx outside cooldown and a 408 both stamp reachability and corroborate the buyer without clearing cooldowns', async () => {
   // A fresh 503 (no cooldown yet) still stamps reachability and corroborates the buyer for other peers.
-  const clock = makeTestClock()
-  const peer = makePeer('a', ['openai'])
-  const other = makePeer('b', ['openai'])
-  const proxy = makeBuyerProxyWithPeers([peer, other], [peer, other], permissiveRouter(), clock.now)
-  ;(proxy as any)._cachedPeers = [peer, other]
-  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
-    requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream down'),
-  })
+  const { proxy, peer, other, clock } = make503Fixture({ seedCorroboration: false })
   const firstAt = clock.now()
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peer.peerId } }))
   assert.deepEqual(

@@ -3166,7 +3166,9 @@ export class BuyerProxy {
       // A 5xx or 408 shows the buyer can reach the peer, so stamp reachability
       // and buyer connectivity proof, but never clear a cooldown — the peer is
       // still failing.
-      this._rememberReachedPeer(peerId, this._now())
+      const answeredAt = this._now()
+      this._rememberReachedPeer(peerId, answeredAt)
+      this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), answeredAt))
       this._recordPeerFailure(peerId, reason, 'peer')
     }
   }
@@ -3244,14 +3246,12 @@ export class BuyerProxy {
    *
    * A response is also proof that the buyer's own network, DHT, chain RPC and
    * wallet are working, which is what lets other peers' failures be attributed
-   * to them rather than to us. Its health entry's `lastSuccessAt` is stamped
-   * too, leaving the streak and cooldown to the caller.
+   * to them rather than to us.
    *
-   * The caller schedules the state write after its own health update.
+   * The caller owns the peer-health update and schedules the state write.
    */
   private _rememberReachedPeer(peerId: string, now: number): void {
     this._attribution.recordSuccess(peerId, now)
-    this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), now))
 
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)
     if (cached) {
