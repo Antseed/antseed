@@ -66,8 +66,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         _next();
         // Two epochs of ordinary usage so capacity is derived from real network figures.
         for (uint256 i = 0; i < 2; ++i) {
-            _honestEpoch();
-            _next();
+            _honestEpochAndAdvance();
         }
     }
 
@@ -125,6 +124,11 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         _use(honestB, agentB, 10_000);
     }
 
+    function _honestEpochAndAdvance() internal {
+        _honestEpoch();
+        _next();
+    }
+
     function _limit(address seller) internal view returns (uint256) {
         (uint256 limit,) = policy.usageLimit(seller);
         return limit / USD;
@@ -142,8 +146,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         uint256 limitBefore = _limit(honestA);
         address whale = makeAddr("whale");
         uint256 pos = _stake(whale, agentA, 10_000_000, 1); // 5x the pool, for one epoch
-        _honestEpoch();
-        _next();
+        _honestEpochAndAdvance();
 
         // The stake is active now. The pool's capacity is exactly what it was.
         assertEq(_eff(agentA), effBefore);
@@ -174,8 +177,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     function test_s2_stakeUseCapacityThenWithdrawEarly() public {
         (address attacker, uint256 agent) = _seller("attacker");
         uint256 pos = _stake(attacker, agent, 1_000_000, COMMITMENT + 1); // the shortest lock that counts
-        _honestEpoch();
-        _next();
+        _honestEpochAndAdvance();
 
         uint256 limit = _limit(attacker);
         uint256 rewarded = _use(attacker, agent, 1_000_000);
@@ -202,12 +204,10 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
     function test_s3_minimumLockCountsOnceThenLapses() public {
         (address attacker, uint256 agent) = _seller("attacker");
         _stake(attacker, agent, 1_000_000, COMMITMENT + 1);
-        _honestEpoch();
-        _next();
+        _honestEpochAndAdvance();
         assertEq(_eff(agent), 1_000_000);
         _use(attacker, agent, 1_000_000);
-        _honestEpoch();
-        _next();
+        _honestEpochAndAdvance();
         // One epoch on, the lock no longer reaches the commitment horizon.
         assertEq(_eff(agent), 0);
         assertEq(_use(attacker, agent, 1_000_000), 0);
@@ -220,8 +220,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         (address attackerA, uint256 poolA) = _seller("attackerA");
         (address attackerB, uint256 poolB) = _seller("attackerB");
         uint256 pos = _stake(attackerA, poolA, 1_000_000, 104);
-        _honestEpoch();
-        _next();
+        _honestEpochAndAdvance();
 
         uint256 capacity = _limit(attackerA);
         uint256 usedA = _use(attackerA, poolA, 1_000_000);
@@ -233,15 +232,16 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         console2.log("s4  rewarded in the move epoch, first pool / second pool ($):", usedA, usedB);
         assertEq(usedB, 0);
         assertLe(usedA + usedB, capacity);
-        _honestEpoch();
-        _next();
+        _honestEpochAndAdvance();
 
         // Next epoch the stake counts in the second pool only.
+        uint256 limitB = _limit(attackerB);
+        assertGt(limitB, 0);
         uint256 nextA = _use(attackerA, poolA, 1_000_000);
         uint256 nextB = _use(attackerB, poolB, 1_000_000);
         console2.log("s4  rewarded the epoch after, first pool / second pool ($):", nextA, nextB);
         assertEq(nextA, 0);
-        assertLe(nextB, _limit(attackerB) + nextB);
+        assertEq(nextB, limitB);
     }
 
     // ═════════════════════════════════════════════════════════════════
@@ -256,8 +256,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
             (many[i], manyAgents[i]) = _seller(string.concat("split", vm.toString(i)));
             _stake(many[i], manyAgents[i], 100_000, 104);
         }
-        _honestEpoch();
-        _next();
+        _honestEpochAndAdvance();
         uint256 whole = _use(single, singleAgent, 10_000_000);
         uint256 parts;
         for (uint256 i = 0; i < 10; ++i) {
@@ -276,8 +275,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         (, uint256 agent) = _seller("idle");
         _stake(makeAddr("whale"), agent, 30_000_000, 1); // 10x the network, one epoch
         _next();
-        _honestEpoch();
-        _next();
+        _honestEpochAndAdvance();
         // The epoch in which it was active is now "last epoch". The ratio has not moved.
         assertEq(policy.capacityPointsPerAnts(currentEpoch()), before);
         assertEq(_use(honestA, agentA, 20_000), 20_000);
@@ -290,8 +288,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         (, uint256 agent) = _seller("idle");
         _stake(makeAddr("whale"), agent, 30_000_000, 104);
         _next();
-        _honestEpoch();
-        _next();
+        _honestEpochAndAdvance();
         // The raw ratio would be 2 x $30,000 / 33M ANTS; the $0.02 minimum holds instead.
         assertEq(policy.capacityPointsPerAnts(currentEpoch()), 20_000);
         assertEq(_use(honestA, agentA, 20_000), 20_000);
@@ -307,8 +304,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         address whale = makeAddr("whale");
         uint256 pos = _stake(whale, agent, 30_000_000, 104);
         _next();
-        _honestEpoch();
-        _next();
+        _honestEpochAndAdvance();
         uint256 during = policy.checkpointCapacity(); // anyone can pin the epoch's figure
         console2.log("s6  capacity per ANTS before / with the whale (micro-USDC):", before, during);
         assertLt(during, before / 5);
@@ -355,8 +351,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         _stake(attacker, pA, 1_000_000, 1);
         _stake(attacker, pB, 1_000_000, 1);
         _stake(attacker, pC, 1_000_000, 1);
-        _honestEpoch();
-        _next();
+        _honestEpochAndAdvance();
 
         uint256 long = _stake(attacker, pA, 1_000_000, 104); // active from the next epoch
         uint256 usedA = _use(sA, pA, 10_000_000);
@@ -368,14 +363,12 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         uint256 usedC = _use(sC, pC, 10_000_000);
         console2.log("s8  rewarded while the long stake is not active anywhere ($):", usedA, usedB, usedC);
         assertEq(usedA + usedB + usedC, 0);
-        _honestEpoch();
-        _next();
+        _honestEpochAndAdvance();
 
         // Active in the last pool now; restake the short stake and cycle again.
         _stake(attacker, pA, 1_000_000, 1);
         _stake(attacker, pB, 1_000_000, 1);
-        _honestEpoch();
-        _next();
+        _honestEpochAndAdvance();
         uint256 limit = _limit(sC);
         usedC = _use(sC, pC, 10_000_000);
         vm.prank(attacker);
@@ -397,8 +390,7 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         address attacker = makeAddr("anchorStaker");
         _stake(attacker, pA, 250_000, 104);
         _stake(attacker, pA, 1_000_000, 1);
-        _honestEpoch();
-        _next();
+        _honestEpochAndAdvance();
 
         assertEq(_eff(pA), 250_000);
         _stake(attacker, pA, 1_000_000, 104); // not active yet
@@ -409,5 +401,26 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         console2.log("s8  truly committed / counted / active now (ANTS):", uint256(250_000), counted, active);
         assertLe(counted, active);
         assertLe(counted * (COMMITMENT + 1), power);
+    }
+
+    // ═════════════════════════════════════════════════════════════════
+    // 9. The modifier list is changed while the policy is on
+    // ═════════════════════════════════════════════════════════════════
+    function test_s9_usageIsNotBookedWhileTheLimitIsNotTheLastModifier() public {
+        uint256 e = currentEpoch();
+        assertEq(_use(honestA, agentA, 1_000), 1_000);
+        uint256 weighted = accounting.totalWeightedPoolPointsByEpoch(e);
+        assertEq(weighted, 1_000 * USD * policy.FLAT_WEIGHT());
+
+        // Another modifier is appended after the limit: usage is skipped, not booked at pool power.
+        AntseedStakeBackedUsagePolicy other = new AntseedStakeBackedUsagePolicy(address(accounting), address(this));
+        policies.registerPolicy(address(other));
+        assertEq(_use(honestA, agentA, 1_000), 0);
+        assertEq(accounting.totalWeightedPoolPointsByEpoch(e), weighted);
+
+        // Once the list is fixed the epoch carries on, still on one weight scale.
+        policies.removePolicy(address(other));
+        assertEq(_use(honestA, agentA, 1_000), 1_000);
+        assertEq(accounting.totalWeightedPoolPointsByEpoch(e), 2 * weighted);
     }
 }

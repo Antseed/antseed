@@ -47,9 +47,20 @@ contract StakeBackedPoolsMock {
         return _sum(_network, epoch);
     }
 
+    function addNetworkStake(uint256 epoch, uint256 amount, uint256 lockEpochs) external {
+        _network.push(Range(epoch, epoch + lockEpochs, amount));
+    }
+
     /// Pool power: stake x lock epochs remaining, over the positions active at `epoch`.
-    function poolWeightAtEpoch(uint256 agentId, uint256 epoch) external view returns (uint256 power) {
-        Range[] storage ranges = _pool[agentId];
+    function poolWeightAtEpoch(uint256 agentId, uint256 epoch) external view returns (uint256) {
+        return _power(_pool[agentId], epoch);
+    }
+
+    function totalPowerWeightAtEpoch(uint256 epoch) external view returns (uint256) {
+        return _power(_network, epoch);
+    }
+
+    function _power(Range[] storage ranges, uint256 epoch) private view returns (uint256 power) {
         for (uint256 i = 0; i < ranges.length; ++i) {
             if (epoch >= ranges[i].start && epoch < ranges[i].end) {
                 power += ranges[i].amount * (ranges[i].end - epoch);
@@ -265,6 +276,26 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         assertEq(policy.capacityPointsPerAnts(EPOCH), 10_000);
     }
 
+    function test_capacity_networkStakeCountsOnlyLockBackedStake() public {
+        _enable();
+        // Committed stake locked just past the commitment, a short stake active last epoch, and
+        // an equal long stake that only starts this epoch. Both snapshots show twice the
+        // committed stake; the lock-time total shows that the extra has nothing behind it.
+        pools.setNetwork(EPOCH - 1, NET_STAKE, 27);
+        pools.addNetworkStake(EPOCH - 1, NET_STAKE, 1);
+        pools.addNetworkStake(EPOCH, NET_STAKE, 104);
+        assertEq(policy.capacityPointsPerAnts(EPOCH), 20_000);
+    }
+
+    function test_capacity_spareLockTimeInTheNetworkCanStandBehindShortStake() public {
+        _enable();
+        // The same, but the committed stake is locked 80 epochs: its spare lock time covers the
+        // short stake, so the network figure doubles and capacity halves. Known limit.
+        pools.addNetworkStake(EPOCH - 1, NET_STAKE, 1);
+        pools.addNetworkStake(EPOCH, NET_STAKE, 104);
+        assertEq(policy.capacityPointsPerAnts(EPOCH), 10_000);
+    }
+
     // ─── committed stake ─────────────────────────────────────────────
 
     function test_stake_countsWhenLockedPastTheCommitment() public {
@@ -372,7 +403,6 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         uint256 honestUsage = 40_000 * USD; // $0.01 per honest ANTS
         uint256 lastNetworkUsage = honestUsage;
         uint256 attackerUsage;
-        pools.setPool(AGENT, EPOCH, attackerStake, 104);
         for (uint256 e = EPOCH; e < EPOCH + 60; ++e) {
             accounting.setEpoch(e);
             accounting.setTotal(e - 1, lastNetworkUsage);
@@ -423,22 +453,26 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         assertEq(policy.poolWeight(AGENT, EPOCH, 0), 0);
     }
 
-    function test_weight_fallsBackToPoolPowerWhenTheLimitIsNotTheLastModifier() public {
+    function test_weight_revertsWhenTheLimitIsNotTheLastModifier() public {
         _enable();
         // Another modifier is appended after the limit.
         AntseedStakeBackedUsagePolicy other = new AntseedStakeBackedUsagePolicy(address(accounting), owner);
         policies.registerPolicy(address(other));
-        assertEq(policy.poolWeight(AGENT, EPOCH, 5e24), 5e24);
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.NotLastPointsModifier.selector);
+        policy.poolWeight(AGENT, EPOCH, 5e24);
         policies.removePolicy(address(other));
         assertEq(policy.poolWeight(AGENT, EPOCH, 5e24), policy.FLAT_WEIGHT());
         // The limit is removed from the registry.
         policies.removePolicy(address(policy));
-        assertEq(policy.poolWeight(AGENT, EPOCH, 5e24), 5e24);
-        // Accounting is pointed at something that is not a registry.
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.NotLastPointsModifier.selector);
+        policy.poolWeight(AGENT, EPOCH, 5e24);
+        // Accounting is pointed at something that is not a registry, or at nothing.
         accounting.setPointsPolicy(address(pools));
-        assertEq(policy.poolWeight(AGENT, EPOCH, 5e24), 5e24);
+        vm.expectRevert();
+        policy.poolWeight(AGENT, EPOCH, 5e24);
         accounting.setPointsPolicy(address(0));
-        assertEq(policy.poolWeight(AGENT, EPOCH, 5e24), 5e24);
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.NotLastPointsModifier.selector);
+        policy.poolWeight(AGENT, EPOCH, 5e24);
     }
 
     // ─── turning on and off ──────────────────────────────────────────
@@ -577,6 +611,25 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         c.enabled = false; // fine while off
         policy.setConfig(c);
         vm.stopPrank();
+    }
+
+    function test_setConfigKeepsAMinimumWhileATurnOffIsPending() public {
+        _enable();
+        AntseedStakeBackedUsagePolicy.Config memory c = _config();
+        c.enabled = false;
+        c.minCapacityPointsPerAnts = 0;
+        // Still on for the rest of this epoch: a zero minimum would apply at once.
+        vm.prank(owner);
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidValue.selector);
+        policy.setConfig(c);
+        c.minCapacityPointsPerAnts = 1;
+        vm.prank(owner);
+        policy.setConfig(c);
+        // Off from the next epoch, where a zero minimum is fine.
+        accounting.setEpoch(EPOCH + 1);
+        c.minCapacityPointsPerAnts = 0;
+        vm.prank(owner);
+        policy.setConfig(c);
     }
 
     function test_ownershipTransferIsTwoStep() public {
