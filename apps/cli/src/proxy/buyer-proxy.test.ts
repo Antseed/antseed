@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { invokeProxy, makeProxyRequest, makeProxyResponse } from './proxy-test-support.js'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
 import { ResourceRoutes } from './resource-routes.js'
@@ -7533,4 +7533,131 @@ test('lip-synced video creates route only to sellers whose model takes audio_url
   assert.equal(refused.statusCode, 422)
   assert.match(JSON.parse(refused.body).error.message, /required parameter\(s\): audio_url/)
   assert.deepEqual(selected, [])
+})
+
+/** Two sellers of one image model: `first` slightly undercuts `second`, so automatic routing tries it first. */
+function makeImageSellers(): { first: PeerInfo; second: PeerInfo } {
+  const seller = (seed: string, output: number): PeerInfo => {
+    const peer = makePeer(seed, ['openai'])
+    peer.reputationScore = 80
+    peer.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: output }, services: { 'gpt-image-2': { inputUsdPerMillion: 1, outputUsdPerMillion: output } } } }
+    peer.providerServiceApiProtocols = { openai: { services: { 'gpt-image-2': ['openai-images'] } } }
+    peer.providerServiceCapabilities = { openai: { services: { 'gpt-image-2': { outputs: ['image'] } } } }
+    return peer
+  }
+  return { first: seller('a', 2), second: seller('b', 2.4) }
+}
+
+/** The usage object the OpenAI Images API returns for its GPT Image models. */
+const IMAGE_USAGE = { total_tokens: 4_190, input_tokens: 30, output_tokens: 4_160, input_tokens_details: { text_tokens: 30, image_tokens: 0 } }
+
+type StreamStubCallbacks = {
+  onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void
+  onResponseChunk: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void
+}
+
+/** A seller's stream: its headers after `headersMs` of the mocked wall clock, then `events` after `streamMs` more. */
+function streamAnswer(t: TestContext, request: { requestId: string }, callbacks: StreamStubCallbacks, headersMs: number, streamMs: number, events: string) {
+  t.mock.timers.tick(headersMs)
+  const start = { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: Buffer.alloc(0) }
+  callbacks.onResponseStart(start, { streaming: true })
+  t.mock.timers.tick(streamMs)
+  const body = Buffer.from(events)
+  callbacks.onResponseChunk({ requestId: request.requestId, data: body, done: false })
+  return { ...start, body }
+}
+
+/**
+ * Sends image generations to two sellers, one request per entry of `answers` (`streamed` asks for
+ * `stream: true`). The proxy times an attempt with the wall clock, which is mocked: each image takes
+ * 40 s of it. Returns the attempt timeout each request was given and what the first seller's health
+ * record holds after them.
+ */
+async function timeImageRequests(t: TestContext, answers: Array<{ streamed: boolean; usage?: Record<string, unknown> }>) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const clock = makeTestClock()
+  const { first, second } = makeImageSellers()
+  const proxy = makeBuyerProxyWithPeers([first, second], [first, second], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: Array<{ peerId: string; attemptTimeoutMs: number | null }> = []
+  const dispatch = proxy['_dispatchToPeer'].bind(proxy)
+  proxy['_dispatchToPeer'] = (...args) => {
+    attempts.push({ peerId: args[2].peerId, attemptTimeoutMs: args[10]?.attemptTimeoutMs ?? null })
+    return dispatch(...args)
+  }
+  let usage: Record<string, unknown> | undefined
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => {
+    t.mock.timers.tick(40_000)
+    return jsonResponse(request.requestId, 200, { created: 1_700_000_000, data: [{ b64_json: 'aGVsbG8=' }], ...(usage ? { usage } : {}) })
+  }
+  // The upstream sends its headers at once and the finished image 39 s later.
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: { requestId: string }, callbacks: StreamStubCallbacks) =>
+    streamAnswer(t, request, callbacks, 1_000, 39_000,
+      `event: image_generation.completed\ndata: ${JSON.stringify({ type: 'image_generation.completed', b64_json: 'aGVsbG8=', ...(usage ? { usage } : {}) })}\n\n`)
+  for (const answer of answers) {
+    usage = answer.usage
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/images/generations',
+      body: { model: 'gpt-image-2', prompt: 'a lighthouse at dusk', quality: 'high', size: '1024x1024', ...(answer.streamed ? { stream: true } : {}) },
+    }))
+    assert.equal(res.statusCode, 200)
+    clock.advance(60_000)
+  }
+  t.mock.timers.reset()
+  assert.deepEqual(attempts.map((attempt) => attempt.peerId), answers.map(() => first.peerId))
+  const stats = proxy['_sellerHealth'].stats(first.peerId, proxy['_healthServiceKey']('gpt-image-2'), clock.now())
+  assert.ok(stats)
+  return { timeouts: attempts.map((attempt) => attempt.attemptTimeoutMs), stats }
+}
+
+test('an image answer that reports output tokens is timed by its whole duration', async (t) => {
+  const buffered = { streamed: false, usage: IMAGE_USAGE }
+  const { timeouts, stats } = await timeImageRequests(t, [buffered, buffered, buffered, buffered])
+  assert.equal(stats.firstTokenMs, 40_000, 'a 40 s image is recorded as taking 40 s, whatever tokens it reports')
+  assert.deepEqual(timeouts, [null, null, null, 120_000], 'the next image gets 4 x (40 s + 8 s), capped at 2 min')
+
+  const plain = { streamed: false }
+  const withoutUsage = await timeImageRequests(t, [plain, plain, plain, plain])
+  assert.equal(withoutUsage.stats.firstTokenMs, 40_000)
+  assert.deepEqual(withoutUsage.timeouts, timeouts, 'the same as for an answer that reports no tokens')
+})
+
+test('a streamed image is timed by its whole duration too, and its tokens are not a speed', async (t) => {
+  const streamed = { streamed: true, usage: IMAGE_USAGE }
+  const { timeouts, stats } = await timeImageRequests(t, [streamed, streamed, streamed, { streamed: false, usage: IMAGE_USAGE }])
+  assert.equal(stats.firstTokenMs, 40_000, 'not the second its headers took')
+  assert.equal(stats.tokensPerSecond, null, 'image tokens over the stream time are not an output speed')
+  assert.deepEqual(timeouts, [null, null, null, 120_000], 'an image asked for whole after streamed ones is not cut at 30 s')
+})
+
+test('a chat answer is still timed from its output tokens, streamed or not', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const clock = makeTestClock()
+  const chatProxy = () => {
+    const { cheap, pricier } = makeModelSellers()
+    const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    return { proxy, cheap }
+  }
+
+  const buffered = chatProxy()
+  ;(buffered.proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => {
+    t.mock.timers.tick(12_000)
+    return jsonResponse(request.requestId, 200, { ...answer(), usage: { prompt_tokens: 10, completion_tokens: 500 } })
+  }
+  assert.equal((await invokeProxy(buffered.proxy, modelRequest())).statusCode, 200)
+  // 500 tokens at the default 50 a second are 10 s of the 12 s.
+  assert.equal(sellerHealthOf(buffered.proxy, buffered.cheap, clock.now()).firstTokenMs, 2_000)
+
+  const streamed = chatProxy()
+  ;(streamed.proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: { requestId: string }, callbacks: StreamStubCallbacks) =>
+    streamAnswer(t, request, callbacks, 1_000, 4_000, [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: 'hello' } }] })}`,
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 200 } })}`,
+      'data: [DONE]',
+      '',
+    ].join('\n\n'))
+  const res = await invokeProxy(streamed.proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], stream: true } }))
+  assert.equal(res.statusCode, 200)
+  const stats = sellerHealthOf(streamed.proxy, streamed.cheap, clock.now())
+  assert.equal(stats.firstTokenMs, 1_000, 'the first frame, not the whole 5 s')
+  assert.equal(stats.tokensPerSecond, 50, '200 tokens over the 4 s of the stream')
 })

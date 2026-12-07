@@ -23,6 +23,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - Desktop: on macOS the Dock icon no longer grows when the app starts. Packaged builds used to replace the app's own icon, which macOS draws at the size of other apps, with a larger bitmap at launch (`app.dock.setIcon`); they now keep it, and only development runs still set one. The macOS icon is also redrawn as an `824x824` shape on a `1024x1024` canvas, the size Apple's macOS app icon template uses, instead of `928x928`, so it is the right size where macOS shows it as is. Windows and Linux icons are unchanged.
+- CLI: the buyer proxy no longer gives up early on a seller whose image answers report output tokens, as some upstreams' image models do. It counted those tokens as text written at 50 tokens a second and took that time out of the seller's usual answer time, so a seller whose images take 40 seconds looked instant, and its next image was abandoned after about 30 seconds and sent to another seller while the first was still making it. An image, a speech answer and any other answer that is not chat is now timed by its whole duration, streamed or not; chat answers are timed as before. Routing's speed estimate for such a seller now shows its real time as well.
 
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
 

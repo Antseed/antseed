@@ -330,6 +330,11 @@ export interface BuyerBalances {
 export const BUYER_RESTART_EXIT_CODE = 75
 /** The ways a chat request can arrive, whichever the seller speaks natively. */
 const CHAT_REQUEST_PROTOCOLS: readonly ServiceApiProtocol[] = ['openai-chat-completions', 'openai-responses', 'anthropic-messages']
+/**
+ * Protocols whose answer is text written token by token, so its output tokens say how long it was
+ * generated for. Any other answer (an image, speech) arrives whole: its token count is a billing figure.
+ */
+const TOKEN_PACED_PROTOCOLS: readonly ServiceApiProtocol[] = [...CHAT_REQUEST_PROTOCOLS, 'openai-completions']
 
 const MIN_RESTART_INTERVAL_MS = 30_000
 const BALANCE_CACHE_TTL_MS = 15_000
@@ -5845,6 +5850,10 @@ export class BuyerProxy {
     if (selectedRoutePlan.serviceId) {
       requestForPeer = withRoutedModel(requestForPeer, selectedRoutePlan.serviceId)
     }
+    const peerResponseProtocol = selectedRoutePlan.selection?.targetProtocol ?? requestProtocol
+    // Seller health times a token-paced answer from its output tokens, and any other answer by its
+    // whole duration, streamed or not.
+    const tokenPaced = peerResponseProtocol !== null && TOKEN_PACED_PROTOCOLS.includes(peerResponseProtocol)
     const clientWantsStreaming = requestWantsStreaming(serializedReq.headers, serializedReq.body)
     let adaptResponse: ((response: SerializedHttpResponse) => SerializedHttpResponse) | null = null
     let streamResponseAdapter: StreamingResponseAdapter | null = null
@@ -5876,7 +5885,7 @@ export class BuyerProxy {
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
-        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: latencyMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
+        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: latencyMs, outputTokens: tokenPaced ? telemetry.usage.outputTokens : 0, streamed: false })
       }
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
@@ -5981,7 +5990,6 @@ export class BuyerProxy {
       })
       return { done: true }
     }
-    const peerResponseProtocol = selectedRoutePlan.selection?.targetProtocol ?? requestProtocol
     const adaptPeerResponse = (response: SerializedHttpResponse): SerializedHttpResponse =>
       adaptPeerFaultErrorResponse(response, peerResponseProtocol, { pinned, peerId: selectedPeer.peerId })
     // A free-tier refusal is written by the buyer, straight in the client's protocol and as JSON
@@ -6121,9 +6129,11 @@ export class BuyerProxy {
             estimatedCostUsd: fullTelemetry.estimatedCostUsd,
           })
         }
-        let streamTiming: { firstTokenMs: number; streamMs: number; outputTokens: number; streamed: true } | null = null
+        let streamTiming: { firstTokenMs: number; streamMs?: number; outputTokens: number; streamed: boolean } | null = null
         if (streamed && responseForClient.statusCode < 400) {
-          streamTiming = { firstTokenMs: firstFrameAt - startTime, streamMs: finishedAt - firstFrameAt, outputTokens: telemetry.usage.outputTokens, streamed: true }
+          streamTiming = tokenPaced
+            ? { firstTokenMs: firstFrameAt - startTime, streamMs: finishedAt - firstFrameAt, outputTokens: telemetry.usage.outputTokens, streamed: true }
+            : { firstTokenMs: latencyMs, outputTokens: 0, streamed: false }
         }
         const responseFault = responseFaultAttribution(responseForClient)
         const modelNotFound = !streamed
