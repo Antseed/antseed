@@ -172,7 +172,7 @@ import {
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
 import { isEmptyAnswer, isSellerVerificationFailure, SseStreamTracker } from './response-quality.js'
-import { dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
+import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
 import { TEE_VERIFIER_ID } from '@antseed/node/tee-status'
@@ -904,8 +904,8 @@ function streamContentType(value: string | undefined): string {
 }
 
 /** How a seller failure reads when its stream broke, or ended without its end signal. */
-function streamFailureDescription(unfinished: boolean): string {
-  return unfinished ? 'stream ended unfinished' : 'stream interrupted'
+function streamFailureDescription(reason: 'stream-error' | 'missing-end-signal'): string {
+  return reason === 'missing-end-signal' ? 'stream ended unfinished' : 'stream interrupted'
 }
 
 function isBuyerFault(result: DispatchFailure): boolean {
@@ -3196,9 +3196,7 @@ export class BuyerProxy {
       // A stream that carried an error or was cut off reached the peer, but
       // shows no recovery: its streak and cooldown stay as they are.
       if (options?.streamFailed) {
-        const now = this._now()
-        this._rememberReachedPeer(peerId, now)
-        this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), now))
+        this._rememberPeerAnswerWithoutRecovery(peerId)
         this._schedulePeerStatePersist()
         return
       }
@@ -3219,11 +3217,16 @@ export class BuyerProxy {
       // A 5xx or 408 shows the buyer can reach the peer, so stamp reachability
       // and buyer connectivity proof, but never clear a cooldown — the peer is
       // still failing.
-      const answeredAt = this._now()
-      this._rememberReachedPeer(peerId, answeredAt)
-      this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), answeredAt))
+      this._rememberPeerAnswerWithoutRecovery(peerId)
       this._recordPeerFailure(peerId, reason, 'peer')
     }
+  }
+
+  /** A peer answered without recovering: stamp its reach and the answer, leaving its streak and cooldown as they are. */
+  private _rememberPeerAnswerWithoutRecovery(peerId: string): void {
+    const now = this._now()
+    this._rememberReachedPeer(peerId, now)
+    this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), now))
   }
 
   /**
@@ -5391,7 +5394,7 @@ export class BuyerProxy {
             if (result.outcome === 'seller-interrupted') {
               failedSellers.set(selected.peer.peerId, {
                 serviceId: selected.serviceId,
-                failure: { description: streamFailureDescription(result.reason === 'missing-end-signal'), sellerOnly: true, weight: 1 },
+                failure: { description: streamFailureDescription(result.reason), sellerOnly: true, weight: 1 },
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
@@ -6176,10 +6179,12 @@ export class BuyerProxy {
         // error event, unless the client left first.
         const sellerStream = streamedOk && sellerSummary ? sellerSummary.classifySeller(requestSignal.aborted) : 'other'
         // An error event or a cut-off answer: the seller was reached, but did not answer.
-        const sellerStreamFailed = sellerStream === 'error' || sellerStream === 'unfinished'
+        const interruptionReason = sellerStream === 'error' ? 'stream-error' as const
+          : sellerStream === 'unfinished' ? 'missing-end-signal' as const
+          : null
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
-            success: !modelNotFound && !sellerStreamFailed
+            success: !modelNotFound && interruptionReason === null
               && isRouterSuccess(responseForClient.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
             latencyMs,
             tokens: telemetry.usage.totalTokens,
@@ -6190,7 +6195,7 @@ export class BuyerProxy {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
           this._recordPeerResponseHealth(
-            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: sellerStreamFailed },
+            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path, { streamFailed: interruptionReason !== null },
           )
         }
 
@@ -6198,11 +6203,11 @@ export class BuyerProxy {
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
           if (sellerStream === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
-          else if (sellerStream === 'error' || sellerStream === 'unfinished') {
+          else if (interruptionReason) {
             // Auto-routing attributes it with the other attempts; a pinned
             // request has no other attempts, so count it here.
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
-              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(sellerStream === 'unfinished'))
+              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
             }
           } else if (responseForClient.statusCode < 400) {
             // An answer that could not be timed still gives its speed, from the first frame to the end.
@@ -6217,23 +6222,17 @@ export class BuyerProxy {
           if (!res.writableEnded) {
             res.end()
           }
-          if (sellerStream === 'error') return { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }
           // Auto-routing logs it with the other attempts' failures.
-          if (sellerStream === 'unfinished') {
-            if (pinned) log(`Peer ${selectedPeer.peerId.slice(0, 12)}... ended its stream without finishing the answer; counted as a failed answer.`)
-            return { done: true, outcome: 'seller-interrupted', reason: 'missing-end-signal' }
+          if (pinned && interruptionReason === 'missing-end-signal') {
+            log(`Peer ${selectedPeer.peerId.slice(0, 12)}... ended its stream without finishing the answer; counted as a failed answer.`)
           }
-          if (sellerStream === 'empty') return { done: true, outcome: 'empty' }
           // Only a completion streamed with a success status is checked further.
-          if (!streamedOk || !isCompletionRequestPath(requestForPeer.path) || !sellerSummary || !clientSummary) return { done: true, outcome: 'completed' }
-          // How what the client got fell short of a whole answer: nothing in it, or no end signal.
-          const clientState = clientSummary.streamState
-          if (clientState === 'empty' || clientState === 'no_events') return { done: true, outcome: 'incomplete-client-answer', reason: 'empty' }
-          // An adapter ends a stream the seller left unfinished, so the seller's own end signal is required too.
-          if (clientState === 'unfinished' || sellerSummary.streamState === 'unfinished') {
-            return { done: true, outcome: 'incomplete-client-answer', reason: 'unfinished' }
-          }
-          return { done: true, outcome: 'completed' }
+          const checked = streamedOk && isCompletionRequestPath(requestForPeer.path) && sellerSummary && clientSummary
+          return completedStreamDispatch(
+            sellerStream,
+            checked ? sellerSummary.streamState : null,
+            checked ? clientSummary.streamState : null,
+          )
         }
 
         // Non-streamed response — check if retryable

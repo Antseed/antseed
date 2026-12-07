@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { invokeProxy, makeProxyRequest, makeProxyResponse, streamingSellerStub } from './proxy-test-support.js'
+import { invokeProxy, makeProxyRequest, makeProxyResponse, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
 import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
@@ -7915,12 +7915,11 @@ const FINISH_FRAME = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\
 const UNFINISHED_FRAMES = [ROLE_FRAME, TEXT_FRAME]
 const COMPLETE_FRAMES = [...UNFINISHED_FRAMES, FINISH_FRAME, 'data: [DONE]\n\n']
 /** About 5 MiB of `frame`, repeated: longer than any stream the buyer once read whole. */
-const overFourMiB = (frame: string): string => frame.repeat(Math.ceil((5 * 1024 * 1024) / frame.length))
-const LONG_TEXT_FRAMES = overFourMiB(`data: ${JSON.stringify({ choices: [{ delta: { content: 'x'.repeat(1000) } }] })}\n\n`)
+const LONG_TEXT_FRAMES = repeatSseFrameBeyondInspectionLimit(`data: ${JSON.stringify({ choices: [{ delta: { content: 'x'.repeat(1000) } }] })}\n\n`)
 const ANTHROPIC_START_FRAME = `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { type: 'message', content: [] } })}\n\n`
-const LONG_ANTHROPIC_TEXT_FRAMES = overFourMiB(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x'.repeat(1000) } })}\n\n`)
+const LONG_ANTHROPIC_TEXT_FRAMES = repeatSseFrameBeyondInspectionLimit(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x'.repeat(1000) } })}\n\n`)
 const RESPONSES_CREATED_FRAME = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { status: 'in_progress', output: [] } })}\n\n`
-const LONG_RESPONSES_TEXT_FRAMES = overFourMiB(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'x'.repeat(1000) })}\n\n`)
+const LONG_RESPONSES_TEXT_FRAMES = repeatSseFrameBeyondInspectionLimit(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'x'.repeat(1000) })}\n\n`)
 
 test('a stream that ends without its end signal counts against its seller, not as an answer', async () => {
   const clock = makeTestClock()
@@ -8051,6 +8050,41 @@ for (const { name, frames, headers, failures, successes, routerSuccess } of pinn
   })
 }
 
+test('a line-delimited stream with an error and no blank line before it fails, and keeps a cooling seller cooling', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const routerResults: boolean[] = []
+  const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { routerResults.push(result.success) } }
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], router, clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._peerHealth.set(cheap.peerId, {
+    failureStreak: 3,
+    windowStartedAt: clock.now(),
+    episodeStartedAt: clock.now(),
+    cooldownUntil: clock.now() + 60_000,
+    lastFailureAt: clock.now(),
+    lastSuccessAt: 0,
+    lastReason: 'request-failed',
+  })
+  const results: unknown[] = []
+  const dispatch = (proxy as any)._dispatchToPeer.bind(proxy)
+  ;(proxy as any)._dispatchToPeer = async (...args: unknown[]) => {
+    const result = await dispatch(...args)
+    results.push(result)
+    return result
+  }
+  ;(proxy as any)._node.sendRequestStream = streamingSeller([
+    ROLE_FRAME,
+    'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\ndata: {"error":{"message":"upstream failed"}}\n\n',
+  ])
+  const res = await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': cheap.peerId }, body: { model: 'gpt-5', messages: [], stream: true } }))
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(results, [{ done: true, outcome: 'seller-interrupted', reason: 'stream-error' }])
+  assert.deepEqual(routerResults, [false])
+  const entry = healthOf(proxy, cheap)
+  assert.equal(isCoolingDown(entry, clock.now()), true, 'still cooling')
+  assert.equal(entry.failureStreak, 3, 'the streak stays')
+})
+
 test('a cooling seller whose stream is cut off or carries an error was reached, but stays cooling until it answers whole', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
@@ -8102,6 +8136,35 @@ test('a seller a routing service named, whose stream ends unfinished, does not b
   assert.equal(store.get('vpr:chat-a')?.pinnedModel, `${peers[0]!.peerId}@model-a`, 'a whole answer from it does make it the route')
 })
 
+test('a translated Responses stream longer than 4 MiB whose last event is named only by its event line is a whole answer', async () => {
+  const peer = makePeer('a', ['openai-responses'])
+  peer.providerServiceApiProtocols = { 'openai-responses': { services: { 'example-model': ['openai-responses'] } } }
+  const routerResults: boolean[] = []
+  const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { routerResults.push(result.success) } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], router)
+  const frame = (type: string, event: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...event })}\n\n`
+  const body = frame('response.created', { response: { id: 'resp_1', status: 'in_progress', output: [] } })
+    + repeatSseFrameBeyondInspectionLimit(frame('response.output_text.delta', { delta: 'x'.repeat(1000) }))
+    // The data leaves out its type: only the event line names it.
+    + 'event: response.completed\ndata: {"response":{"id":"resp_1","status":"completed","output":[]}}\n\n'
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub([body, ''])
+  const results: unknown[] = []
+  const dispatch = (proxy as any)._dispatchToPeer.bind(proxy)
+  ;(proxy as any)._dispatchToPeer = async (...args: unknown[]) => {
+    const result = await dispatch(...args)
+    results.push(result)
+    return result
+  }
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': peer.peerId },
+    body: { model: 'example-model', messages: [{ role: 'user', content: 'hello' }], stream: true },
+  }))
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(results, [{ done: true, outcome: 'completed' }])
+  assert.deepEqual(routerResults, [true])
+  assert.match(res.body.slice(-200), /data: \[DONE\]/)
+})
+
 /** A Messages stream request through the buyer proxy to a Chat Completions seller streaming `body`; with what each dispatch returned, and every stream summary read. */
 async function adaptedLongStream(body: string) {
   const peer = makePeer('a', ['openai'])
@@ -8135,7 +8198,7 @@ async function adaptedLongStream(body: string) {
 }
 
 test('an adapted stream longer than 4 MiB is read whole on both sides', async () => {
-  const text = overFourMiB(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'x'.repeat(1000) }, finish_reason: null }] })}\n\n`)
+  const text = repeatSseFrameBeyondInspectionLimit(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'x'.repeat(1000) }, finish_reason: null }] })}\n\n`)
   const whole = await adaptedLongStream(ROLE_FRAME + text + FINISH_FRAME + 'data: [DONE]\n\n')
   assert.equal(whole.res.statusCode, 200)
   assert.ok(whole.res.body.length > 4 * 1024 * 1024, 'the client got all of it, rewritten')

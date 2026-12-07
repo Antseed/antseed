@@ -8,7 +8,7 @@ import test, { type TestContext } from 'node:test'
 import type { PeerInfo, RequestStreamCallbacks } from '@antseed/node'
 import type { PostHogEvent } from '@antseed/telemetry'
 import { BuyerProxy } from '../proxy/buyer-proxy.js'
-import { streamingSellerStub } from '../proxy/proxy-test-support.js'
+import { repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from '../proxy/proxy-test-support.js'
 import { BuyerTelemetry, ConversationMemory, MAX_ATTEMPT_EVENTS, RequestTrace, RetryMemory, attemptEventProperties, publicModelId, telemetryClientTool } from './buyer.js'
 import { finishReasonFromBody } from './finish-reason.js'
 import type { CompletedPeerDispatch } from '../proxy/dispatch-result.js'
@@ -972,12 +972,11 @@ test('finish reason: read from each protocol, streamed or whole', () => {
 
 test('finish reason: read from a stream longer than 4 MiB, to its end', () => {
   const frame = (event: object) => `data: ${JSON.stringify(event)}\n\n`
-  const overFourMiB = (text: string) => text.repeat(Math.ceil((5 * 1024 * 1024) / text.length))
-  const chat = overFourMiB(frame({ choices: [{ delta: { content: 'x'.repeat(1000) } }] }))
+  const chat = repeatSseFrameBeyondInspectionLimit(frame({ choices: [{ delta: { content: 'x'.repeat(1000) } }] }))
   assert.equal(finishReasonFromBody('text/event-stream', Buffer.from(chat + frame({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + 'data: [DONE]\n\n')), 'stop')
   // The Responses API's last event repeats the whole answer: itself longer than 4 MiB.
   const output = [{ type: 'message', content: [{ type: 'output_text', text: 'y'.repeat(5 * 1024 * 1024) }] }]
-  const responses = (last: object) => Buffer.from(overFourMiB(frame({ type: 'response.output_text.delta', delta: 'x'.repeat(1000) })) + `event: ${(last as { type: string }).type}\n` + frame(last))
+  const responses = (last: object) => Buffer.from(repeatSseFrameBeyondInspectionLimit(frame({ type: 'response.output_text.delta', delta: 'x'.repeat(1000) })) + `event: ${(last as { type: string }).type}\n` + frame(last))
   assert.equal(finishReasonFromBody('text/event-stream', responses({ type: 'response.completed', response: { status: 'completed', output } })), 'stop')
   assert.equal(finishReasonFromBody('text/event-stream', responses({ type: 'response.completed', response: { status: 'completed', output: [...output, { type: 'function_call', name: 'f', arguments: '{}' }] } })), 'tool_call')
   assert.equal(finishReasonFromBody('text/event-stream', responses({ type: 'response.incomplete', response: { status: 'incomplete', output, incomplete_details: { reason: 'max_output_tokens' } } })), 'length')

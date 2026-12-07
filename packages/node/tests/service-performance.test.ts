@@ -111,6 +111,8 @@ describe('StreamOutcome', () => {
       'event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n',
       'data: {"error":{"message":"upstream overloaded"}}\n\n',
       'event: response.failed\ndata: {"type":"response.failed"}\n\n',
+      // Named only by its event line: the data carries no type.
+      'event: response.failed\ndata: {"response":{"status":"failed"}}\n\n',
       'event: error\ndata: socket hang up\n\n',
     ]) {
       const outcome = new StreamOutcome();

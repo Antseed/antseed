@@ -11,6 +11,7 @@
  */
 import { isStreamError, isStreamErrorType } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
+import { isResponsesToolCallType, OverflowJsonCompactor, type OverflowEventFields } from './overflow-json-compactor.js'
 
 type Json = Record<string, unknown>
 
@@ -19,8 +20,6 @@ export const MAX_INSPECTED_ANSWER_BYTES = 4 * 1024 * 1024
 
 /** The most characters one SSE event's data is kept to as it arrives; a longer one is compacted (`OverflowJsonCompactor`). */
 const MAX_SSE_EVENT_CHARS = 64 * 1024
-/** The most characters of each JSON string a compacted event keeps. */
-const MAX_COMPACT_STRING_CHARS = 128
 /** The most chat choices a stream tracks; a stream with more is not judged on its choices. */
 const MAX_TRACKED_CHOICES = 64
 /** A field name longer than this is no field the tracker reads (`data`, `event`). */
@@ -73,7 +72,7 @@ class AnswerContent {
   responsesItem(item: Json): void {
     this.recognised = true
     const type = item['type']
-    if (type === 'function_call' || type === 'custom_tool_call' || type === 'image_generation_call') this.answered = true
+    if (isResponsesToolCallType(type) || type === 'image_generation_call') this.answered = true
     if (type === 'message' && Array.isArray(item['content'])
       && item['content'].some((part) => hasText(asObject(part)?.['text']) || hasText(asObject(part)?.['refusal']))) this.answered = true
   }
@@ -208,8 +207,7 @@ export function normalizeFinishReason(reason: unknown): FinishReason | null {
 
 /** A Responses output item that calls a tool. */
 function isResponsesToolCall(item: unknown): boolean {
-  const type = asObject(item)?.['type']
-  return type === 'function_call' || type === 'custom_tool_call'
+  return isResponsesToolCallType(asObject(item)?.['type'])
 }
 
 /** The finish reason one JSON body or stream event carries, if any (telemetry only). */
@@ -307,385 +305,6 @@ function streamSummary(hasError: boolean, streamState: StreamAnswerState, isEmpt
   }
 }
 
-const STRING_SPECIAL = /["\\]/g
-const NON_WHITESPACE = /\S/g
-
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff
-}
-
-/** The character one JSON escape (`\n`, `\u00e9`, ...) stands for; an invalid one stands for a visible character. */
-function decodeJsonEscape(escape: string): string {
-  switch (escape[1]) {
-    case 'n': return '\n'
-    case 'r': return '\r'
-    case 't': return '\t'
-    case 'f': return '\f'
-    case 'b': return '\b'
-    case 'u': {
-      const code = Number.parseInt(escape.slice(2), 16)
-      return Number.isNaN(code) ? 'x' : String.fromCharCode(code)
-    }
-    default: return escape[1] ?? 'x'
-  }
-}
-
-/** The containers an oversized event is followed into: deep enough for a choice, a Responses output item and their fields. */
-const MAX_TRACKED_DEPTH = 4
-/** The most raw characters of a key or of a string value read for `OverflowEventFields`; a longer one matches nothing. */
-const MAX_FIELD_VALUE_CHARS = 64
-/** The most characters of a number or literal read. */
-const MAX_SCALAR_CHARS = 32
-/** Fields no check reads, dropped from a compacted event: a chunk's `logprobs` can be far larger than its text. */
-const SKIPPED_FIELDS = new Set(['logprobs'])
-
-/** One chat choice of an oversized chunk. */
-type OverflowChoice = { index: number; finishReason: string | null; recognised: boolean }
-
-/** What an oversized event is judged on when even its compacted form is too large to parse, read in the same pass. */
-interface OverflowEventFields {
-  /** Its data is a JSON object. */
-  isObject: boolean
-  /** Its top-level `type`, wherever in the object it comes. */
-  type: string | null
-  /** A top-level `error` object. */
-  hasErrorObject: boolean
-  /** A top-level `choices` array: a chat chunk. */
-  hasChoices: boolean
-  /** `response.incomplete_details.reason`. */
-  incompleteReason: string | null
-  /** `delta.stop_reason` (Anthropic's `message_delta`). */
-  anthropicStopReason: string | null
-  /** Each choice of `choices`, up to `MAX_TRACKED_CHOICES`. */
-  choices: OverflowChoice[]
-  choicesOverflowed: boolean
-  /** A Responses output item (in `response.output`, or the event's `item`) that calls a tool. */
-  sawToolCall: boolean
-}
-
-/** One open container of an oversized event. */
-type Frame = {
-  object: boolean
-  /** The key this container is the value of; null at the top and in an array. */
-  parentKey: string | null
-  /** In an object: the key whose value comes next. */
-  key: string | null
-  expectKey: boolean
-  /** Set on each object of a top-level `choices` array. */
-  choice: OverflowChoice | null
-}
-
-/** A key too long to read: it matches no field. */
-const UNREAD_KEY = '\u0000'
-
-/**
- * The data of one SSE event too long to keep whole (a Responses API last
- * event repeats the whole answer), read to its end in memory that does not
- * grow with it, in one pass:
- *
- * - `output` is the same JSON with every string cut to its first
- *   `MAX_COMPACT_STRING_CHARS` characters, `logprobs` values dropped and no
- *   whitespace between tokens. A string that had text keeps having text, and
- *   one of only whitespace stays so. Strings are followed exactly, escapes
- *   included, so JSON-looking text inside one stays inside it. It stops
- *   growing at `MAX_SSE_EVENT_CHARS` (`overflowed`).
- * - `fields` holds what the event is judged on when `output` overflowed.
- */
-class OverflowJsonCompactor {
-  output = ''
-  overflowed = false
-  readonly fields: OverflowEventFields = {
-    isObject: false,
-    type: null,
-    hasErrorObject: false,
-    hasChoices: false,
-    incompleteReason: null,
-    anthropicStopReason: null,
-    choices: [],
-    choicesOverflowed: false,
-    sawToolCall: false,
-  }
-  private started = false
-  private inString = false
-  /** A backslash escape inside a string, read so far. */
-  private escape = ''
-  /** Characters (or escapes) kept of the current string. */
-  private kept = 0
-  private keptHasNonWhitespace = false
-  private discardedHasNonWhitespace = false
-  private lastKeptHighSurrogate = false
-  /** The current string, raw, while it may be a key or value `fields` reads; null past `MAX_FIELD_VALUE_CHARS` or when none is. */
-  private stringHead: string | null = null
-  /** The open containers down to `MAX_TRACKED_DEPTH`; deeper ones are only counted. */
-  private readonly frames: Frame[] = []
-  private untrackedDepth = 0
-  /** The depth a dropped value (`SKIPPED_FIELDS`) opened at, while it is being skipped. */
-  private skipDepth: number | null = null
-  /** A number or literal being read. */
-  private scalar: string | null = null
-
-  write(text: string): void {
-    let i = 0
-    while (i < text.length) {
-      if (!this.inString) {
-        this.token(text[i]!)
-        i += 1
-        continue
-      }
-      if (this.escape !== '') {
-        this.escape += text[i]!
-        i += 1
-        if ((this.escape.length === 2 && this.escape[1] !== 'u') || this.escape.length === 6) {
-          this.stringUnit(this.escape, decodeJsonEscape(this.escape))
-          this.escape = ''
-        }
-        continue
-      }
-      // Plain characters up to the next quote or backslash.
-      STRING_SPECIAL.lastIndex = i
-      const special = STRING_SPECIAL.exec(text)
-      const stop = special ? special.index : text.length
-      if (stop > i) this.stringRun(text, i, stop)
-      if (!special) return
-      i = stop + 1
-      if (special[0] === '"') this.closeString()
-      else this.escape = '\\'
-    }
-  }
-
-  private get depth(): number {
-    return this.frames.length + this.untrackedDepth
-  }
-
-  /** The innermost container, when it is one `fields` follows. */
-  private tracked(): Frame | null {
-    return this.untrackedDepth === 0 && this.skipDepth === null ? this.frames.at(-1) ?? null : null
-  }
-
-  /** The tracked containers are the top-level object, then objects under these keys. */
-  private at(...keys: string[]): boolean {
-    return this.frames.length === keys.length + 1 && this.frames.every((frame, index) => frame.object && (index === 0 || frame.parentKey === keys[index - 1]))
-  }
-
-  /** One character outside a string. */
-  private token(char: string): void {
-    if (char === ' ' || char === '\n' || char === '\r' || char === '\t') {
-      this.endScalar()
-      return
-    }
-    if (!this.started) {
-      this.started = true
-      this.fields.isObject = char === '{'
-    }
-    switch (char) {
-      case '"':
-        this.endScalar()
-        this.emit('"')
-        this.openString()
-        return
-      case '{':
-      case '[':
-        this.endScalar()
-        this.openContainer(char === '{')
-        return
-      case '}':
-      case ']':
-        this.endScalar()
-        this.closeContainer(char)
-        return
-      case ',': {
-        this.endScalar()
-        this.emit(',')
-        const frame = this.frames.at(-1)
-        if (frame && this.untrackedDepth === 0) {
-          frame.key = null
-          frame.expectKey = frame.object
-        }
-        return
-      }
-      case ':': {
-        this.endScalar()
-        this.emit(':')
-        const frame = this.frames.at(-1)
-        if (frame && this.untrackedDepth === 0) frame.expectKey = false
-        return
-      }
-      default:
-        this.emit(char)
-        if (this.scalar === null) this.scalar = char
-        else if (this.scalar.length < MAX_SCALAR_CHARS) this.scalar += char
-    }
-  }
-
-  private emit(text: string): void {
-    if (this.overflowed || this.skipDepth !== null) return
-    if (this.output.length + text.length > MAX_SSE_EVENT_CHARS) {
-      this.overflowed = true
-      return
-    }
-    this.output += text
-  }
-
-  private openContainer(object: boolean): void {
-    const parent = this.tracked()
-    if (parent?.object && parent.key !== null && SKIPPED_FIELDS.has(parent.key)) {
-      this.emit('null')
-      this.skipDepth = this.depth
-    } else {
-      this.emit(object ? '{' : '[')
-    }
-    if (parent && this.skipDepth === null) {
-      if (this.frames.length === 1 && parent.key === 'error' && object) this.fields.hasErrorObject = true
-      if (this.frames.length === 1 && parent.key === 'choices' && !object) this.fields.hasChoices = true
-      if (parent.choice && object && (parent.key === 'delta' || parent.key === 'message')) parent.choice.recognised = true
-    }
-    if (this.untrackedDepth > 0 || this.frames.length >= MAX_TRACKED_DEPTH) {
-      this.untrackedDepth += 1
-      return
-    }
-    const top = this.frames.at(-1)
-    const isChoice = object && this.frames.length === 2 && this.frames[0]!.object && !top!.object && top!.parentKey === 'choices'
-    this.frames.push({
-      object,
-      parentKey: top?.object ? top.key : null,
-      key: null,
-      expectKey: object,
-      choice: isChoice && this.skipDepth === null ? { index: 0, finishReason: null, recognised: false } : null,
-    })
-  }
-
-  private closeContainer(char: string): void {
-    const skipping = this.skipDepth !== null
-    if (!skipping) this.emit(char)
-    if (this.untrackedDepth > 0) {
-      this.untrackedDepth -= 1
-    } else {
-      const frame = this.frames.pop()
-      if (frame?.choice) {
-        if (this.fields.choices.length < MAX_TRACKED_CHOICES) this.fields.choices.push(frame.choice)
-        else this.fields.choicesOverflowed = true
-      }
-    }
-    if (skipping && this.depth === this.skipDepth) this.skipDepth = null
-  }
-
-  private endScalar(): void {
-    if (this.scalar === null) return
-    const scalar = this.scalar
-    this.scalar = null
-    const frame = this.tracked()
-    if (!frame?.choice) return
-    if (frame.key !== 'index') return
-    const index = Number(scalar)
-    if (Number.isFinite(index)) frame.choice.index = index
-  }
-
-  private openString(): void {
-    this.inString = true
-    this.kept = 0
-    this.keptHasNonWhitespace = false
-    this.discardedHasNonWhitespace = false
-    this.lastKeptHighSurrogate = false
-    this.stringHead = this.tracked() ? '' : null
-  }
-
-  private closeString(): void {
-    // A string whose text all fell past the cut still has text.
-    if (!this.keptHasNonWhitespace && this.discardedHasNonWhitespace) this.emit('x')
-    this.emit('"')
-    this.inString = false
-    const head = this.stringHead
-    this.stringHead = null
-    const frame = this.tracked()
-    if (!frame) return
-    let value: string | null = null
-    if (head !== null) {
-      try {
-        value = JSON.parse(`"${head}"`) as string
-      } catch {
-        // Not a valid string: it matches nothing.
-      }
-    }
-    if (frame.object && frame.expectKey) {
-      frame.key = value ?? UNREAD_KEY
-      frame.expectKey = false
-      if (frame.choice && frame.key === 'text') frame.choice.recognised = true
-      return
-    }
-    this.stringValue(frame, value)
-  }
-
-  /** A string value in a tracked container. */
-  private stringValue(frame: Frame, value: string | null): void {
-    const key = frame.key
-    if (this.at() && key === 'type') this.fields.type ??= value
-    else if (this.at('response', 'incomplete_details') && key === 'reason') this.fields.incompleteReason ??= value
-    else if (this.at('delta') && key === 'stop_reason') this.fields.anthropicStopReason ??= value
-    else if (frame.choice && key === 'finish_reason') frame.choice.finishReason = value
-    if (key === 'type' && (value === 'function_call' || value === 'custom_tool_call') && (this.at('item') || this.inResponseOutputItem())) {
-      this.fields.sawToolCall = true
-    }
-  }
-
-  /** The innermost container is an item of `response.output`. */
-  private inResponseOutputItem(): boolean {
-    const [top, response, output, item] = this.frames
-    return this.frames.length === 4 && top!.object && response!.object && response!.parentKey === 'response'
-      && !output!.object && output!.parentKey === 'output' && item!.object
-  }
-
-  /** Raw characters of the current string, kept for `fields` while short. */
-  private headText(text: string): void {
-    if (this.stringHead === null) return
-    this.stringHead = this.stringHead.length + text.length <= MAX_FIELD_VALUE_CHARS ? this.stringHead + text : null
-  }
-
-  /** `text[start, stop)`: plain string characters. */
-  private stringRun(text: string, start: number, stop: number): void {
-    if (this.stringHead !== null) this.headText(text.slice(start, Math.min(stop, start + MAX_FIELD_VALUE_CHARS + 1)))
-    let keepEnd = Math.min(stop, start + Math.max(0, MAX_COMPACT_STRING_CHARS - this.kept))
-    // Never split a surrogate pair at the cut.
-    const pairOpen = keepEnd > start ? isHighSurrogate(text.charCodeAt(keepEnd - 1)) : this.lastKeptHighSurrogate
-    if (keepEnd < stop && pairOpen && isLowSurrogate(text.charCodeAt(keepEnd))) keepEnd += 1
-    if (keepEnd > start) {
-      const kept = text.slice(start, keepEnd)
-      this.emit(kept)
-      this.kept += kept.length
-      if (!this.keptHasNonWhitespace && /\S/.test(kept)) this.keptHasNonWhitespace = true
-      this.lastKeptHighSurrogate = isHighSurrogate(kept.charCodeAt(kept.length - 1))
-    }
-    if (keepEnd < stop) {
-      this.lastKeptHighSurrogate = false
-      if (!this.keptHasNonWhitespace && !this.discardedHasNonWhitespace) {
-        // The quote or backslash at `stop` is not whitespace, so this never reads past it.
-        NON_WHITESPACE.lastIndex = keepEnd
-        const found = NON_WHITESPACE.exec(text)
-        if (found && found.index < stop) this.discardedHasNonWhitespace = true
-      }
-    }
-  }
-
-  /** One escape in a string, kept whole or not at all. */
-  private stringUnit(escape: string, decoded: string): void {
-    this.headText(escape)
-    const code = decoded.charCodeAt(0)
-    const visible = !/\s/.test(decoded)
-    if (this.kept < MAX_COMPACT_STRING_CHARS || (this.lastKeptHighSurrogate && isLowSurrogate(code))) {
-      this.emit(escape)
-      this.kept += 1
-      if (visible) this.keptHasNonWhitespace = true
-      this.lastKeptHighSurrogate = isHighSurrogate(code)
-    } else {
-      if (visible) this.discardedHasNonWhitespace = true
-      this.lastKeptHighSurrogate = false
-    }
-  }
-}
-
 /** The data of the event being read, as far as it can be: none, `[DONE]`, a JSON object, or the fields of one too large to parse. */
 type PendingData = { kind: 'json'; event: Json } | { kind: 'done' } | { kind: 'overflow'; fields: OverflowEventFields } | null
 
@@ -704,7 +323,7 @@ export class SseStreamTracker {
   private readonly choices = new ChatChoices()
   private readonly content = new AnswerContent(this.choices)
   private summary: SseStreamSummary | null = null
-  private events = 0
+  private sawEvent = false
   private anthropicStream = false
   private ended = false
   private hasError = false
@@ -717,7 +336,16 @@ export class SseStreamTracker {
   private expectOptionalSpace = false
   // The event being read.
   private eventName = ''
-  private hasDataLine = false
+  /** The `data:` lines of the event so far. */
+  private dataLineCount = 0
+  /**
+   * The current `data:` line after the first, kept (up to `MAX_SSE_EVENT_CHARS`)
+   * to check it for an error on its own: some sellers send one JSON object per
+   * line with no blank line between them, which is not one JSON event joined.
+   */
+  private currentDataLine: string | null = null
+  /** One `data:` line of the event, read on its own, was an error. */
+  private lineErrorInCurrentEvent = false
   private data = ''
   private compactor: OverflowJsonCompactor | null = null
 
@@ -739,15 +367,17 @@ export class SseStreamTracker {
     if (rest.length > 0) this.feedText(rest)
     // A last event cut off before its blank line did not arrive, but an error in it did.
     if (isStreamErrorType(this.eventName.trim())) this.hasError = true
+    if (this.currentDataLine !== null) this.checkDataLineForError(this.currentDataLine)
     const pending = this.readPendingData()
     if (pending?.kind === 'json' && isStreamError(pending.event)) this.hasError = true
-    if (pending?.kind === 'overflow' && (isStreamErrorType(pending.fields.type) || pending.fields.hasErrorObject)) this.hasError = true
+    else if (pending?.kind === 'overflow' && hasOverflowPayloadError(pending.fields, this.lineErrorInCurrentEvent)) this.hasError = true
+    else if (pending === null && this.lineErrorInCurrentEvent) this.hasError = true
     const isEmpty = this.content.recognised && !this.content.answered && !this.content.truncated
     return (this.summary = streamSummary(this.hasError, this.streamState(), isEmpty, this.finishReason ?? 'unknown'))
   }
 
   private streamState(): StreamAnswerState {
-    if (this.events === 0) return 'no_events'
+    if (!this.sawEvent) return 'no_events'
     if (!(this.content.recognised || this.anthropicStream)) return 'answered'
     if (!this.ended && !this.choices.ended) return 'unfinished'
     // A cut at the output cap is not judged empty: the request's own max_tokens may have caused it.
@@ -808,7 +438,11 @@ export class SseStreamTracker {
         if (room > 0) this.eventName += text.slice(i, Math.min(end, i + room))
         return
       }
-      this.appendData(text.slice(i, end))
+      const slice = text.slice(i, end)
+      this.appendData(slice)
+      if (this.currentDataLine !== null) {
+        this.currentDataLine = this.currentDataLine.length + slice.length <= MAX_SSE_EVENT_CHARS ? this.currentDataLine + slice : null
+      }
       return
     }
   }
@@ -817,8 +451,14 @@ export class SseStreamTracker {
     if (this.fieldName === 'data') {
       this.lineState = 'data'
       this.expectOptionalSpace = true
-      if (this.hasDataLine) this.appendData('\n')
-      this.hasDataLine = true
+      // The first line is checked on its own once a second one shows the event has several.
+      if (this.dataLineCount === 1) {
+        if (this.compactor) this.lineErrorInCurrentEvent ||= hasOverflowPayloadError(this.compactor.fields)
+        else this.checkDataLineForError(this.data)
+      }
+      if (this.dataLineCount > 0) this.appendData('\n')
+      this.dataLineCount += 1
+      this.currentDataLine = this.dataLineCount > 1 && !this.lineErrorInCurrentEvent ? '' : null
     } else if (this.fieldName === 'event') {
       this.lineState = 'event'
       this.expectOptionalSpace = true
@@ -832,6 +472,7 @@ export class SseStreamTracker {
   private endLine(): void {
     if (this.lineState === 'start' && this.fieldName === '') this.dispatch()
     else if (this.lineState === 'event' && isStreamErrorType(this.eventName.trim())) this.hasError = true
+    else if (this.lineState === 'data' && this.currentDataLine !== null) this.checkDataLineForError(this.currentDataLine)
     this.lineState = 'start'
     this.fieldName = ''
     this.expectOptionalSpace = false
@@ -846,7 +487,7 @@ export class SseStreamTracker {
       this.data += text
       return
     }
-    this.compactor = new OverflowJsonCompactor()
+    this.compactor = new OverflowJsonCompactor({ maxOutputChars: MAX_SSE_EVENT_CHARS, maxChoices: MAX_TRACKED_CHOICES })
     this.compactor.write(this.data)
     this.data = ''
     this.compactor.write(text)
@@ -854,8 +495,10 @@ export class SseStreamTracker {
 
   /** The data of the event being read, decoded. */
   private readPendingData(): PendingData {
-    if (!this.hasDataLine) return null
+    if (this.dataLineCount === 0) return null
     if (this.compactor?.overflowed) return { kind: 'overflow', fields: this.compactor.fields }
+    // A compacted object that is not one whole object (cut off, or with more after it) is not JSON.
+    if (this.compactor?.fields.isObject && !this.compactor.fields.closedObject) return null
     const payload = (this.compactor ? this.compactor.output : this.data).trim()
     if (payload === '[DONE]') return { kind: 'done' }
     try {
@@ -871,16 +514,35 @@ export class SseStreamTracker {
   private dispatch(): void {
     const pending = this.readPendingData()
     if (pending?.kind === 'done') this.ended = true
-    else if (pending?.kind === 'json') this.feedEvent(pending.event)
+    // Data that parses as one event is read as one: a line of it that parsed on its own is part of it.
+    else if (pending?.kind === 'json') this.feedEvent(pending.event, this.eventName.trim())
     else if (pending?.kind === 'overflow') this.dispatchUnreadable(pending.fields)
+    else if (pending === null && this.lineErrorInCurrentEvent) this.hasError = true
     this.eventName = ''
-    this.hasDataLine = false
+    this.dataLineCount = 0
+    this.currentDataLine = null
+    this.lineErrorInCurrentEvent = false
     this.data = ''
     this.compactor = null
   }
 
-  private feedEvent(event: Json): void {
-    this.events += 1
+  /** One `data:` line of an event with several, read on its own: a JSON error object in it is the stream's error. */
+  private checkDataLineForError(line: string): void {
+    this.currentDataLine = null
+    const trimmed = line.trim()
+    if (this.lineErrorInCurrentEvent || !trimmed.startsWith('{')) return
+    try {
+      const event = asObject(JSON.parse(trimmed))
+      if (event && isStreamError(event)) this.lineErrorInCurrentEvent = true
+    } catch {
+      // Not a whole JSON object on its own: part of one event spread over lines.
+    }
+  }
+
+  /** One parsed event; `eventName` (its `event:` line) stands in for a `type` its data leaves out. */
+  private feedEvent(data: Json, eventName: string): void {
+    const event = typeof data['type'] === 'string' || eventName.length === 0 ? data : { ...data, type: eventName }
+    this.sawEvent = true
     if (isStreamError(event)) this.hasError = true
     if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) this.anthropicStream = true
     this.content.feed(event)
@@ -898,20 +560,22 @@ export class SseStreamTracker {
    * An event too large to parse even compacted, judged on the fields read
    * from it. Its content was not all read, so it counts as having some: what
    * was not read is never taken as absent. It ends the stream only by an end
-   * signal it was seen to carry.
+   * signal it was seen to carry. An error counts even in data that is not
+   * whole JSON; anything else only in one whole object, as a parsed event.
    */
   private dispatchUnreadable(fields: OverflowEventFields): void {
     const name = this.eventName.trim()
     const type = fields.type ?? name
-    if (isStreamErrorType(type) || isStreamErrorType(name) || fields.hasErrorObject) {
-      this.events += 1
+    if (hasOverflowPayloadError(fields, this.lineErrorInCurrentEvent) || isStreamErrorType(name)) {
+      this.sawEvent = true
       this.hasError = true
       this.content.recognised = true
       this.ended = true
       return
     }
-    if (!fields.isObject) return
-    this.events += 1
+    if (!fields.closedObject) return
+    this.sawEvent = true
+    if (fields.hasResponseOutput) this.content.recognised = true
     if (fields.sawToolCall) this.sawResponsesToolCall = true
     if (type === 'response.completed') {
       this.content.recognised = true
@@ -961,21 +625,20 @@ export class SseStreamTracker {
   }
 }
 
+/**
+ * An oversized event's data reports a failure: an error or `response.failed`
+ * type, a top-level `error` object, or (`lineError`) one of its lines read on
+ * its own, when the lines together are not one whole object.
+ */
+function hasOverflowPayloadError(fields: OverflowEventFields, lineError = false): boolean {
+  return isStreamErrorType(fields.type) || fields.hasErrorObject || (lineError && !fields.closedObject)
+}
+
 /** One whole body read as a stream. */
 export function summarizeStreamBody(contentType: string | undefined, body: Uint8Array): SseStreamSummary {
   const tracker = new SseStreamTracker(contentType)
   tracker.feed(body)
   return tracker.finish()
-}
-
-/** What a client got from a whole SSE body (`StreamAnswerState`); a body that is not SSE counts as `answered`. */
-export function streamAnswerState(contentType: string | undefined, body: Uint8Array): StreamAnswerState {
-  return summarizeStreamBody(contentType, body).streamState
-}
-
-/** True when a whole SSE body reported a failure partway through (`SseStreamSummary.hasError`). */
-export function hasStreamError(contentType: string | undefined, body: Uint8Array): boolean {
-  return summarizeStreamBody(contentType, body).hasError
 }
 
 /**

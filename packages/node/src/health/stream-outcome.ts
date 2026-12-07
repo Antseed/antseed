@@ -1,4 +1,4 @@
-import { isStreamError } from '@antseed/buyer-core';
+import { isStreamError, isStreamErrorType } from '@antseed/buyer-core';
 
 /**
  * Watches a streamed answer as it passes through the seller: when the first
@@ -36,12 +36,12 @@ export class StreamOutcome {
     }
     if (line.startsWith('event:')) {
       this._event = line.slice(6).trim();
-      if (this._event === 'error') this.failed = true;
+      if (isStreamErrorType(this._event)) this.failed = true;
       return;
     }
     if (!line.startsWith('data:')) return;
     const payload = line.slice(5).trim();
-    if (payload === '' || payload === '[DONE]' || this._event === 'error') return;
+    if (payload === '' || payload === '[DONE]' || isStreamErrorType(this._event)) return;
     // Once the first token is in, only an error is worth parsing for.
     if (this.firstTokenAt !== null && !payload.includes('"error"') && !payload.includes('response.failed')) return;
     let event: unknown;
