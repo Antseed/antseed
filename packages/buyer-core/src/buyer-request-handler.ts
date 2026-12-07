@@ -96,8 +96,8 @@ export interface RequestExecutionOptions {
    * Called as each attempt goes out, with the time to measure the seller's answer from: the
    * attempt's send, so a 402 and the channel it opens are not timed. Null when the seller may hold
    * the attempt for a payment (its opening reserve is not confirmed yet, a top-up for it is queued
-   * or running, or one was sent and no paid request sent since has been answered), so the answer
-   * is not timed. The state is read as the attempt goes out. The last call is for the answer
+   * or running, or one was sent and the buyer has not seen it in use yet), so the answer is not
+   * timed. The state is read as the attempt goes out. The last call is for the answer
    * returned.
    */
   onSellerStart?: (startedAt: number | null) => void;
@@ -295,8 +295,10 @@ export class BuyerRequestHandler {
     let startTime = Date.now();
     // Whether the latest attempt reached the wire: a create given up before it is sent was never the seller's to accept.
     let attemptSent = false;
-    // The seller's top-up the latest attempt went out under, if any (see BuyerPaymentManager.topUpAwaitingAnswer).
+    // The seller's top-up the latest attempt went out under, if any (see BuyerPaymentManager.topUpAwaitingAnswer),
+    // and what the seller had reported accepting then.
     let attemptTopUpMark: number | undefined;
+    let attemptAcceptedAtSend = 0n;
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
       const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
@@ -419,6 +421,7 @@ export class BuyerRequestHandler {
       };
 
       attemptTopUpMark = isFreeService ? undefined : negotiator?.bpm?.topUpAwaitingAnswer(peer.peerId);
+      if (attemptTopUpMark !== undefined) attemptAcceptedAtSend = negotiator!.bpm.getSellerAcceptedCumulative(peer.peerId);
       if (options?.onSellerStart) {
         // A paid request can wait at the seller for a reserve to land on-chain: the opening
         // reserve, or a top-up the buyer is sending or has sent and seen no answer since. When it
@@ -565,8 +568,8 @@ export class BuyerRequestHandler {
         // against this. A 402 the buyer retries leaves nothing to charge.
         if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
           this._estimatePaidCost(negotiator, peer, req, answer, requestedService);
-          // Served after the top-up it went out under: later attempts are timed again.
-          if (attemptTopUpMark !== undefined && answer.statusCode < 400) bpm?.noteAnsweredAfterTopUp(peer.peerId, attemptTopUpMark);
+          // Served while the top-up it went out under was pending: if it needed the top-up, later attempts are timed again.
+          if (attemptTopUpMark !== undefined && answer.statusCode < 400) bpm?.noteAnsweredAfterTopUp(peer.peerId, attemptTopUpMark, attemptAcceptedAtSend);
         }
         return answer;
       } finally {

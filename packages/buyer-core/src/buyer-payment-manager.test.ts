@@ -123,28 +123,58 @@ describe('BuyerPaymentManager top-up in flight', () => {
 });
 
 describe('BuyerPaymentManager top-up awaiting an answer', () => {
-  it('marks a sent top-up until a paid request sent under it is answered, or the session ends', async () => {
+  async function sessionToppedUp() {
     const { manager, mux } = await sessionSignedUpTo(1_000n);
     vi.spyOn(manager, 'getBalance').mockResolvedValue({ available: 100_000_000n } as never);
+    const oldDeposit = manager.getReserveCeiling(SELLER);
     expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
-
     await manager.topUpReserve(SELLER, mux);
-    const first = manager.topUpAwaitingAnswer(SELLER);
-    expect(first).toBeDefined();
+    const mark = manager.topUpAwaitingAnswer(SELLER);
+    expect(mark).toBeDefined();
+    return { manager, mux, oldDeposit, mark: mark! };
+  }
+
+  it('keeps a sent top-up marked through an answer the old reserve could take, and clears it on one that needed the top-up', async () => {
+    const { manager, oldDeposit, mark } = await sessionToppedUp();
+
+    // A small request sent while the seller had accepted less than the old deposit.
+    manager.noteAnsweredAfterTopUp(SELLER, mark, oldDeposit - 1n);
+    expect(manager.topUpAwaitingAnswer(SELLER)).toBe(mark);
+
+    // Sent once the seller had accepted the whole old deposit: it was served on the new reserve.
+    manager.noteAnsweredAfterTopUp(SELLER, mark, oldDeposit);
+    expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+  });
+
+  it('clears the mark when a chain read confirms the top-up, but not for an answer under an older top-up', async () => {
+    const { manager, mux, mark: first } = await sessionToppedUp();
     await manager.topUpReserve(SELLER, mux);
     const second = manager.topUpAwaitingAnswer(SELLER);
     expect(second).toBeDefined();
     expect(second).not.toBe(first);
 
-    // An answer to a request sent under the earlier top-up says nothing about the later one.
-    manager.noteAnsweredAfterTopUp(SELLER, first!);
+    manager.noteAnsweredAfterTopUp(SELLER, first, 10n ** 12n);
     expect(manager.topUpAwaitingAnswer(SELLER)).toBe(second);
-    manager.noteAnsweredAfterTopUp(SELLER, second!);
-    expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
 
-    await manager.topUpReserve(SELLER, mux);
-    expect(manager.topUpAwaitingAnswer(SELLER)).toBeDefined();
-    manager.cleanupSession(SELLER);
+    await manager.reconcileReserveAmount(SELLER, manager.getReserveCeiling(SELLER));
     expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+  });
+
+  it('clears the mark a minute after the top-up was sent at the latest, and with the session', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 1_000_000 });
+    try {
+      const { manager, mux } = await sessionToppedUp();
+      vi.setSystemTime(1_000_000 + 60_000);
+      expect(manager.topUpAwaitingAnswer(SELLER)).toBeDefined();
+      vi.setSystemTime(1_000_000 + 60_001);
+      expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+
+      await manager.topUpReserve(SELLER, mux);
+      expect(manager.topUpAwaitingAnswer(SELLER)).toBeDefined();
+      manager.cleanupSession(SELLER);
+      expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
