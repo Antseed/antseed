@@ -242,7 +242,7 @@ interface OneOffChannelState {
  * The top-up a request went out under while the buyer had not seen it in use, and what the seller
  * had reported accepting then (see BuyerPaymentManager.sellerTimingState).
  */
-export interface SellerTopUpMark {
+export interface TopUpAtSend {
   mark: number;
   acceptedAtSend: bigint;
 }
@@ -325,7 +325,7 @@ export class BuyerPaymentManager {
   private readonly _topUpsQueued = new Map<string, number>();
   /**
    * Per seller: a top-up was sent and the buyer has not seen it in use. The seller may hold
-   * requests while it mines; only seller timing reads this (see topUpAwaitingAnswer).
+   * requests while it mines; only seller timing reads this (see _topUpAwaitingAnswer).
    */
   // `stackedOn`: the ceiling the top-up was signed over; an answer needed it once the seller had accepted that much.
   private readonly _topUpsAwaitingAnswer = new Map<string, { mark: number; pending: PendingReserveAuthorization; stackedOn: bigint }>();
@@ -1572,7 +1572,7 @@ export class BuyerPaymentManager {
   }
 
   /** Whether a reserve top-up for this seller is queued or running. */
-  isTopUpInFlight(sellerPeerId: string): boolean {
+  private _isTopUpInFlight(sellerPeerId: string): boolean {
     return (this._topUpsQueued.get(sellerPeerId) ?? 0) > 0;
   }
 
@@ -1584,7 +1584,7 @@ export class BuyerPaymentManager {
    * seller can no longer submit it. Time since the send says nothing: the seller may submit a
    * top-up only once its spend reaches its settlement threshold. Undefined otherwise. It only decides which answers are timed; nothing paid depends on it.
    */
-  topUpAwaitingAnswer(sellerPeerId: string): number | undefined {
+  private _topUpAwaitingAnswer(sellerPeerId: string): number | undefined {
     const awaiting = this._topUpsAwaitingAnswer.get(sellerPeerId);
     if (!awaiting) return undefined;
     if (this._pendingReserveAuth.get(sellerPeerId) !== awaiting.pending || Math.floor(Date.now() / 1000) > awaiting.pending.deadline) {
@@ -1600,22 +1600,22 @@ export class BuyerPaymentManager {
    * queued or running, or one was sent and is not seen in use yet (`topUp`, with what the seller
    * had reported accepting, for noteAnsweredAfterTopUp). Only seller timing reads it.
    */
-  sellerTimingState(sellerPeerId: string): { mayWaitForPayment: boolean; topUp?: SellerTopUpMark } {
-    const mark = this.topUpAwaitingAnswer(sellerPeerId);
+  sellerTimingState(sellerPeerId: string): { mayWaitForPayment: boolean; topUp?: TopUpAtSend } {
+    const mark = this._topUpAwaitingAnswer(sellerPeerId);
     if (mark !== undefined) {
       return { mayWaitForPayment: true, topUp: { mark, acceptedAtSend: this.getSellerAcceptedCumulative(sellerPeerId) } };
     }
-    return { mayWaitForPayment: this.isOpeningReservePending(sellerPeerId) || this.isTopUpInFlight(sellerPeerId) };
+    return { mayWaitForPayment: this.isOpeningReservePending(sellerPeerId) || this._isTopUpInFlight(sellerPeerId) };
   }
 
   /**
-   * A paid request sent under `mark` (see topUpAwaitingAnswer) was answered after the seller's
+   * A paid request sent under `topUp` (from sellerTimingState) was answered after the seller's
    * reserve check. When the seller had already reported accepting (`acceptedAtSend`, see
    * getSellerAcceptedCumulative) up to the ceiling that top-up was signed over, including any
    * top-up still pending under it, it could serve the request only on the new reserve: the top-up
    * is in use. One sent earlier may have fit the reserve below, so it says nothing.
    */
-  noteAnsweredAfterTopUp(sellerPeerId: string, mark: number, acceptedAtSend: bigint): void {
+  noteAnsweredAfterTopUp(sellerPeerId: string, { mark, acceptedAtSend }: TopUpAtSend): void {
     const awaiting = this._topUpsAwaitingAnswer.get(sellerPeerId);
     if (awaiting?.mark === mark && acceptedAtSend >= awaiting.stackedOn) this._topUpsAwaitingAnswer.delete(sellerPeerId);
   }
@@ -1629,7 +1629,7 @@ export class BuyerPaymentManager {
    * or running. The channel reconcile pass leaves such a seller's session alone.
    */
   hasPaymentInFlight(sellerPeerId: string): boolean {
-    return (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) > 0 || this.isTopUpInFlight(sellerPeerId);
+    return (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) > 0 || this._isTopUpInFlight(sellerPeerId);
   }
 
   /** Count a paid request to this seller as in flight until endPaidRequest. */

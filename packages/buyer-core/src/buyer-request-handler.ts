@@ -35,7 +35,7 @@ import {
 } from '@antseed/api-adapter';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import { buyerFault, peerFault } from './errors.js';
-import type { BuyerPaymentManager, SellerTopUpMark } from './buyer-payment-manager.js';
+import type { BuyerPaymentManager, TopUpAtSend } from './buyer-payment-manager.js';
 import { adaptPeerFaultErrorResponse } from './peer-error-response.js';
 
 export interface RequestStreamResponseMetadata {
@@ -297,7 +297,7 @@ export class BuyerRequestHandler {
     // Whether the latest attempt reached the wire: a create given up before it is sent was never the seller's to accept.
     let attemptSent = false;
     // The seller's top-up the latest attempt went out under, if any (see BuyerPaymentManager.sellerTimingState).
-    let attemptTopUp: SellerTopUpMark | undefined;
+    let attemptTopUp: TopUpAtSend | undefined;
     // Payment state for paid work: request counts, top-up marks (see beginPaidRequest, sellerTimingState).
     const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
 
@@ -571,12 +571,13 @@ export class BuyerRequestHandler {
         // for it is the next frame, travels on another mux, and is judged
         // against this. A 402 the buyer retries leaves nothing to charge.
         if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
-          this._estimatePaidCost(negotiator, peer, req, answer, requestedService);
+          const coveredByAllowance = isCoveredByFreeAllowance(answer);
+          this._estimatePaidCost(negotiator, peer, req, answer, requestedService, coveredByAllowance);
           // Served while the top-up it went out under was pending: if it needed the top-up, later
           // attempts are timed again. The seller skips its reserve check for an answer its free
           // allowance covers and for a video create (a one-off channel pays it), so those say nothing.
-          if (attemptTopUp && answer.statusCode < 400 && !isCoveredByFreeAllowance(answer) && videoRoute?.action !== 'create') {
-            bpm?.noteAnsweredAfterTopUp(peer.peerId, attemptTopUp.mark, attemptTopUp.acceptedAtSend);
+          if (attemptTopUp && answer.statusCode < 400 && !coveredByAllowance && videoRoute?.action !== 'create') {
+            bpm?.noteAnsweredAfterTopUp(peer.peerId, attemptTopUp);
           }
         }
         return answer;
@@ -710,9 +711,10 @@ export class BuyerRequestHandler {
     request: SerializedHttpRequest,
     response: SerializedHttpResponse,
     service: string | undefined,
+    coveredByAllowance: boolean,
   ): void {
     const { requestId } = request;
-    if (isCoveredByFreeAllowance(response)) {
+    if (coveredByAllowance) {
       debugLog(`[BuyerRequest] ${peer.peerId.slice(0, 12)}... served ${service ?? 'request'} from its free allowance`);
       negotiator.bpm.markRequestCovered(peer.peerId, requestId);
       return;

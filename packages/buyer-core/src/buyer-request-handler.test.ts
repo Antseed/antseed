@@ -4,7 +4,7 @@ import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { hashRequest } from './response-auth.js';
 import { faultCodeOf } from './errors.js';
-import type { SellerTopUpMark } from './buyer-payment-manager.js';
+import type { BuyerPaymentManager } from './buyer-payment-manager.js';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import type { SerializedHttpRequest, SerializedHttpResponse } from '@antseed/protocol/http';
 
@@ -68,7 +68,7 @@ function makeHandler(responses: SerializedHttpResponse[], freeTierDelegationsHea
     trackFreeUsageRequestService: vi.fn(),
     prepareFreeUsageOpen: vi.fn(async () => {}),
     estimateCostFromResponse: vi.fn(),
-    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), sellerTimingState: vi.fn((): { mayWaitForPayment: boolean; topUp?: SellerTopUpMark } => ({ mayWaitForPayment: false })), noteAnsweredAfterTopUp: vi.fn() },
+    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), sellerTimingState: vi.fn((): ReturnType<BuyerPaymentManager['sellerTimingState']> => ({ mayWaitForPayment: false })), noteAnsweredAfterTopUp: vi.fn() },
     handle402,
     applyExternalSpendingAuth: vi.fn(async () => {}),
   };
@@ -639,7 +639,7 @@ describe('BuyerRequestHandler seller timing', () => {
 
     expect(starts).toEqual([null]);
     // With what the seller had accepted when it went out, to tell whether it needed the top-up.
-    expect(negotiator.bpm.noteAnsweredAfterTopUp).toHaveBeenCalledWith(chatPeer().peerId, 7, 900_000n);
+    expect(negotiator.bpm.noteAnsweredAfterTopUp).toHaveBeenCalledWith(chatPeer().peerId, { mark: 7, acceptedAtSend: 900_000n });
   });
 
   it('keeps the top-up mark when the seller answers that the top-up is still mining', async () => {

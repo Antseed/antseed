@@ -42,6 +42,9 @@ function newPaymentManager(wallet = Wallet.createRandom(), store = memoryChannel
   );
 }
 
+/** The mark of the sent top-up a request to SELLER would go out under, if any. */
+const topUpMark = (manager: BuyerPaymentManager): number | undefined => manager.sellerTimingState(SELLER).topUp?.mark;
+
 async function sessionSignedUpTo(cumulative: bigint, manager = newPaymentManager()) {
   const sent: SpendingAuthPayload[] = [];
   const mux = {
@@ -110,14 +113,14 @@ describe('BuyerPaymentManager top-up in flight', () => {
   it('counts a top-up only while it is queued or running, including one that ends without topping up', async () => {
     const manager = newPaymentManager();
     const mux = { sendSpendingAuth: () => {} } as unknown as PaymentMux;
-    expect(manager.isTopUpInFlight(SELLER)).toBe(false);
+    expect(manager.sellerTimingState(SELLER).mayWaitForPayment).toBe(false);
 
     // No session to top up: the top-up is skipped.
     const first = manager.topUpReserve(SELLER, mux);
     const second = manager.topUpReserve(SELLER, mux);
-    expect(manager.isTopUpInFlight(SELLER)).toBe(true);
+    expect(manager.sellerTimingState(SELLER).mayWaitForPayment).toBe(true);
     await Promise.all([first, second]);
-    expect(manager.isTopUpInFlight(SELLER)).toBe(false);
+    expect(manager.sellerTimingState(SELLER).mayWaitForPayment).toBe(false);
   });
 });
 
@@ -126,9 +129,9 @@ describe('BuyerPaymentManager top-up awaiting an answer', () => {
     const { manager, mux } = await sessionSignedUpTo(1_000n);
     vi.spyOn(manager, 'getBalance').mockResolvedValue({ available: 100_000_000n, reserved: 0n });
     const oldDeposit = manager.getReserveCeiling(SELLER);
-    expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+    expect(topUpMark(manager)).toBeUndefined();
     await manager.topUpReserve(SELLER, mux);
-    const mark = manager.topUpAwaitingAnswer(SELLER);
+    const mark = topUpMark(manager);
     expect(mark).toBeDefined();
     return { manager, mux, oldDeposit, mark: mark! };
   }
@@ -137,26 +140,26 @@ describe('BuyerPaymentManager top-up awaiting an answer', () => {
     const { manager, oldDeposit, mark } = await sessionToppedUp();
 
     // A small request sent while the seller had accepted less than the old deposit.
-    manager.noteAnsweredAfterTopUp(SELLER, mark, oldDeposit - 1n);
-    expect(manager.topUpAwaitingAnswer(SELLER)).toBe(mark);
+    manager.noteAnsweredAfterTopUp(SELLER, { mark, acceptedAtSend: oldDeposit - 1n });
+    expect(topUpMark(manager)).toBe(mark);
 
     // Sent once the seller had accepted the whole old deposit: it was served on the new reserve.
-    manager.noteAnsweredAfterTopUp(SELLER, mark, oldDeposit);
-    expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+    manager.noteAnsweredAfterTopUp(SELLER, { mark, acceptedAtSend: oldDeposit });
+    expect(topUpMark(manager)).toBeUndefined();
   });
 
   it('clears the mark when a chain read confirms the top-up, but not for an answer under an older top-up', async () => {
     const { manager, mux, mark: first } = await sessionToppedUp();
     await manager.topUpReserve(SELLER, mux);
-    const second = manager.topUpAwaitingAnswer(SELLER);
+    const second = topUpMark(manager);
     expect(second).toBeDefined();
     expect(second).not.toBe(first);
 
-    manager.noteAnsweredAfterTopUp(SELLER, first, 10n ** 12n);
-    expect(manager.topUpAwaitingAnswer(SELLER)).toBe(second);
+    manager.noteAnsweredAfterTopUp(SELLER, { mark: first, acceptedAtSend: 10n ** 12n });
+    expect(topUpMark(manager)).toBe(second);
 
     await manager.reconcileReserveAmount(SELLER, manager.getReserveCeiling(SELLER));
-    expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+    expect(topUpMark(manager)).toBeUndefined();
   });
 
   it('keeps a top-up stacked on another marked through an answer the first one could serve', async () => {
@@ -164,28 +167,28 @@ describe('BuyerPaymentManager top-up awaiting an answer', () => {
     const firstCeiling = manager.getReserveCeiling(SELLER);
     expect(firstCeiling).toBeGreaterThan(oldDeposit);
     await manager.topUpReserve(SELLER, mux);
-    const second = manager.topUpAwaitingAnswer(SELLER)!;
+    const second = topUpMark(manager)!;
     expect(second).toBeDefined();
 
     // Sent once the seller had accepted the deposit before the first top-up: served on the first one.
-    manager.noteAnsweredAfterTopUp(SELLER, second, oldDeposit);
-    expect(manager.topUpAwaitingAnswer(SELLER)).toBe(second);
+    manager.noteAnsweredAfterTopUp(SELLER, { mark: second, acceptedAtSend: oldDeposit });
+    expect(topUpMark(manager)).toBe(second);
 
     // Sent once the seller had accepted the first top-up's ceiling: it needed the second one.
-    manager.noteAnsweredAfterTopUp(SELLER, second, firstCeiling);
-    expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+    manager.noteAnsweredAfterTopUp(SELLER, { mark: second, acceptedAtSend: firstCeiling });
+    expect(topUpMark(manager)).toBeUndefined();
   });
 
   it('keeps what a top-up was signed over when the same buyer replays it', async () => {
     const { manager, mux, oldDeposit, mark } = await sessionToppedUp();
     await manager.resendPendingReserveAuth(SELLER, mux);
-    const replayed = manager.topUpAwaitingAnswer(SELLER);
+    const replayed = topUpMark(manager);
     expect(replayed).toBeDefined();
     expect(replayed).not.toBe(mark);
 
     // Sent once the seller had accepted the deposit the top-up was signed over: it needed the top-up.
-    manager.noteAnsweredAfterTopUp(SELLER, replayed!, oldDeposit);
-    expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+    manager.noteAnsweredAfterTopUp(SELLER, { mark: replayed!, acceptedAtSend: oldDeposit });
+    expect(topUpMark(manager)).toBeUndefined();
   });
 
   it('marks a pending top-up restored after a restart when it is replayed, and again when the replay signs it anew', async () => {
@@ -200,18 +203,18 @@ describe('BuyerPaymentManager top-up awaiting an answer', () => {
 
       const manager = newPaymentManager(wallet, store);
       manager.adoptPersistedAuthorization(beforeRestart.getActiveSession(SELLER)!);
-      expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+      expect(topUpMark(manager)).toBeUndefined();
       await manager.resendPendingReserveAuth(SELLER, mux);
-      const mark = manager.topUpAwaitingAnswer(SELLER);
+      const mark = topUpMark(manager);
       expect(mark).toBeDefined();
       // What it was stacked on did not survive the restart: an answer cannot show it in use.
-      manager.noteAnsweredAfterTopUp(SELLER, mark!, oldDeposit);
-      expect(manager.topUpAwaitingAnswer(SELLER)).toBe(mark);
+      manager.noteAnsweredAfterTopUp(SELLER, { mark: mark!, acceptedAtSend: oldDeposit });
+      expect(topUpMark(manager)).toBe(mark);
 
       // Near its deadline the replay signs a new authorization; that one is marked as sent.
       vi.setSystemTime(1_000_000 + 3_600_000);
       await manager.resendPendingReserveAuth(SELLER, mux);
-      expect(manager.topUpAwaitingAnswer(SELLER)).toBeDefined();
+      expect(topUpMark(manager)).toBeDefined();
     } finally {
       vi.useRealTimers();
     }
@@ -254,8 +257,6 @@ describe('BuyerPaymentManager seller timing state', () => {
     const topUp = manager.topUpReserve(SELLER, mux);
     expect(manager.sellerTimingState(SELLER)).toEqual({ mayWaitForPayment: true });
     await topUp;
-    const mark = manager.topUpAwaitingAnswer(SELLER);
-    expect(mark).toBeDefined();
-    expect(manager.sellerTimingState(SELLER)).toEqual({ mayWaitForPayment: true, topUp: { mark, acceptedAtSend: 0n } });
+    expect(manager.sellerTimingState(SELLER)).toEqual({ mayWaitForPayment: true, topUp: { mark: expect.any(Number), acceptedAtSend: 0n } });
   });
 });
