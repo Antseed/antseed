@@ -1453,11 +1453,14 @@ test('ordinary requests keep attributing spend after the conversation already ex
 
 test('model and routing requests use the same duplicate tracking guard', () => {
   const proxy = makeBuyerProxyWithPeers([]) as any
-  for (const purpose of [undefined, 'routing']) {
+  for (const purpose of [undefined, 'routing'] as const) {
     const requestId = randomUUID()
-    proxy._trackRequestConversation(requestId, 'first-chat', undefined, purpose)
+    proxy._trackRequestConversation(requestId, { conversationId: 'first-chat', buyerIdentity: undefined, incarnation: null }, { purpose })
     const original = proxy._requestConversations.get(requestId)
-    assert.throws(() => proxy._trackRequestConversation(requestId, 'other-chat', undefined, purpose), /Request ID already tracked/)
+    assert.throws(
+      () => proxy._trackRequestConversation(requestId, { conversationId: 'other-chat', buyerIdentity: undefined, incarnation: null }, { purpose }),
+      /Request ID already tracked/,
+    )
     assert.equal(proxy._requestConversations.get(requestId), original)
     assert.equal(original.convId, 'first-chat')
   }
@@ -3324,46 +3327,29 @@ test('overlapping explicit-pin turns in preflight always keep the newer pin rega
     const id = `vpr:${session}`
     assert.equal(await turn(session), ranked.peerId)
 
-    const olderEntered = deferred()
-    const olderHeld = deferred()
-    const newerEntered = deferred()
-    const newerHeld = deferred()
-    let calls = 0
-    const original = (proxy as any)._resolvePinnedRouter
-    ;(proxy as any)._resolvePinnedRouter = async (...args: unknown[]) => {
-      calls += 1
-      if (calls === 1) {
-        olderEntered.resolve()
-        await olderHeld.promise
-      } else if (calls === 2) {
-        ;(proxy as any)._resolvePinnedRouter = original
-        newerEntered.resolve()
-        await newerHeld.promise
-      }
-      return original.apply(proxy, args)
-    }
-
     // Older turn pins `ranked`; newer turn pins `other`. Both enter preflight before either prepares.
+    const olderGate = holdNextPinnedRouterResolution(proxy)
     const olderPin = invokeProxy(proxy, makeProxyRequest({
       headers: { 'x-vpr-session-id': session },
       body: { model: `${ranked.peerId}@kimi-k3`, messages: [{ role: 'user', content: 'first' }] },
     }))
-    await olderEntered.promise
+    await olderGate.entered
+    const newerGate = holdNextPinnedRouterResolution(proxy)
     const newerPin = invokeProxy(proxy, makeProxyRequest({
       headers: { 'x-vpr-session-id': session },
       body: { model: `${other.peerId}@kimi-k3`, messages: [{ role: 'user', content: 'second' }] },
     }))
-    await newerEntered.promise
+    await newerGate.entered
 
     if (olderResumesFirst) {
-      olderHeld.resolve()
+      olderGate.release()
       assert.equal((await olderPin).statusCode, 200)
-      newerHeld.resolve()
+      newerGate.release()
       assert.equal((await newerPin).statusCode, 200)
     } else {
-      newerHeld.resolve()
+      newerGate.release()
       assert.equal((await newerPin).statusCode, 200)
-      olderHeld.resolve()
+      olderGate.release()
       assert.equal((await olderPin).statusCode, 200)
     }
 
@@ -3372,6 +3358,78 @@ test('overlapping explicit-pin turns in preflight always keep the newer pin rega
     assert.equal(store.lastAnsweredBy(id), `${other.peerId}@kimi-k3`)
     assert.equal(await turn(session), other.peerId)
   }
+})
+
+test('an inherited alias turn does not cancel an explicit seller switch waiting in preflight', { timeout: 10_000 }, async () => {
+  const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+  setDefaultModel(proxy, 'kimi-k3')
+  assert.equal(await turn('alias-vs-switch', {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
+
+  // Hold an explicit switch to `other` in preflight.
+  const switchGate = holdNextPinnedRouterResolution(proxy)
+  const explicitSwitch = invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'alias-vs-switch' },
+    body: { model: `${other.peerId}@kimi-k3`, messages: [{ role: 'user', content: 'switch' }] },
+  }))
+  await switchGate.entered
+
+  // An ordinary `antseed` alias turn inherits the existing `ranked` pin and completes first.
+  assert.equal(await turn('alias-vs-switch', {}, 'antseed'), ranked.peerId)
+
+  // The explicit switch resumes and takes effect for subsequent alias turns.
+  switchGate.release()
+  assert.equal((await explicitSwitch).statusCode, 200)
+  assert.equal(conversationStoreForTest(proxy).get('vpr:alias-vs-switch')?.pinnedModel, `${other.peerId}@kimi-k3`)
+  assert.equal(await turn('alias-vs-switch', {}, 'antseed'), other.peerId)
+})
+
+test('reaffirming the current pin through the control endpoint fences an older pending explicit switch', { timeout: 10_000 }, async () => {
+  const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+  assert.equal(await turn('reaffirm-pin', {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
+
+  const switchGate = holdNextPinnedRouterResolution(proxy)
+  const pendingSwitch = invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'reaffirm-pin' },
+    body: { model: `${other.peerId}@kimi-k3`, messages: [{ role: 'user', content: 'switch' }] },
+  }))
+  await switchGate.entered
+
+  // Reaffirming the existing pin through the control API keeps lastAnsweredBy and fences the pending switch.
+  const reaffirmed = await invokeProxy(proxy, makeProxyRequest({
+    path: '/_antseed/conversations/update',
+    body: { id: 'vpr:reaffirm-pin', pinnedModel: `${ranked.peerId}@kimi-k3`, peerSource: 'user' },
+  }))
+  assert.equal(reaffirmed.statusCode, 200, reaffirmed.body)
+  assert.equal(conversationStoreForTest(proxy).lastAnsweredBy('vpr:reaffirm-pin'), `${ranked.peerId}@kimi-k3`)
+
+  switchGate.release()
+  assert.equal((await pendingSwitch).statusCode, 200)
+  assert.equal(conversationStoreForTest(proxy).get('vpr:reaffirm-pin')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
+  assert.equal(await turn('reaffirm-pin'), ranked.peerId)
+})
+
+test('an overflow chat whose next turn arrives before expiry keeps its pin even if route discovery crosses the cutoff', { timeout: 10_000 }, async () => {
+  const clock = makeTestClock()
+  const { proxy, other, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
+  assert.equal(await turn('arrival-refresh', {}, `${other.peerId}@kimi-k3`), other.peerId)
+  await crowdOut('crowd')
+
+  // Advance just short of the 5-minute cutoff; the turn arrives in time, then discovery waits past the cutoff.
+  clock.advance(WARM_RETENTION_MS - 1_000)
+  const gate = holdNextPinnedRouterResolution(proxy)
+  const inTime = invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'arrival-refresh' },
+    body: { model: 'kimi-k3', messages: [{ role: 'user', content: 'still warm' }] },
+  }))
+  await gate.entered
+  clock.advance(5_000)
+  gate.release()
+  assert.equal((await inTime).statusCode, 200)
+
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.get('vpr:arrival-refresh')?.peerSource, 'user')
+  assert.equal(store.get('vpr:arrival-refresh')?.pinnedModel, `${other.peerId}@kimi-k3`)
+  assert.equal(await turn('arrival-refresh'), other.peerId)
 })
 
 test('late signed spend from a deleted chat does not add to a replacement chat with the same id', async () => {

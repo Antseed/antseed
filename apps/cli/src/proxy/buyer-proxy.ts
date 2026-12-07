@@ -1518,14 +1518,17 @@ function controlPlaneIdentityParam(path: string, bodyIdentity?: string): string 
   return bodyIdentity ?? new URL(path, 'http://localhost').searchParams.get('identity') ?? undefined
 }
 
-/** A tracked chat's identity, route generations, incarnation and arrival sequence taken when a turn arrives. */
+/** A tracked chat's identity, buyer identity, route generations, incarnation and arrival sequence taken when a turn arrives. */
 type ConversationTurn = {
   conversationId: string
+  buyerIdentity: string | undefined
   generation: number
   controlGeneration: number
   incarnation: number | null
   turnSequence: number
 }
+
+type ConversationTarget = Pick<ConversationTurn, 'conversationId' | 'buyerIdentity' | 'incarnation'>
 
 /**
  * A tracked chat's turn as dispatch records it: the chat, the pin it was routed under
@@ -1534,14 +1537,11 @@ type ConversationTurn = {
  */
 type TrackedTurn = ConversationTurn & {
   pinAtRouting: string | null
-  buyerIdentity: string | undefined
 }
 
 type TrackRequestOptions = {
   parentRequestId?: string
   purpose?: 'routing'
-  buyerIdentity?: string
-  incarnation?: number | null
 }
 
 export class BuyerProxy {
@@ -2623,17 +2623,25 @@ export class BuyerProxy {
    */
   private _trackRequestConversation(
     requestId: string,
-    convId: string,
-    { parentRequestId, purpose, buyerIdentity, incarnation }: TrackRequestOptions = {},
+    target: ConversationTarget,
+    { parentRequestId, purpose }: TrackRequestOptions = {},
   ): void {
     if (this._requestConversations.has(requestId)) throw new Error('Request ID already tracked')
     // Inference retries share one turn counter; recommendation purchases have their own cost entry.
     const parent = !purpose && parentRequestId ? this._requestConversations.get(parentRequestId) : undefined
     this._requestConversations.set(
       requestId,
-      parent?.convId === convId && parent.buyerIdentity === buyerIdentity && parent.incarnation === incarnation
+      parent?.convId === target.conversationId
+        && parent.buyerIdentity === target.buyerIdentity
+        && parent.incarnation === target.incarnation
         ? parent
-        : { convId, buyerIdentity, incarnation, counted: false, purpose },
+        : {
+          convId: target.conversationId,
+          buyerIdentity: target.buyerIdentity,
+          incarnation: target.incarnation,
+          counted: false,
+          purpose,
+        },
     )
     while (this._requestConversations.size > MAX_TRACKED_REQUEST_CONVERSATIONS) {
       const oldest = this._requestConversations.keys().next().value
@@ -3833,89 +3841,7 @@ export class BuyerProxy {
     }
 
     if (controlPathname === '/_antseed/conversations/update' && method === 'POST') {
-      const chunks: Buffer[] = []
-      let totalSize = 0
-      for await (const chunk of req) {
-        totalSize += (chunk as Buffer).length
-        if (totalSize > 8192) {
-          sendJson(res, 413, { ok: false, error: 'Request body too large' })
-          return
-        }
-        chunks.push(chunk as Buffer)
-      }
-      let parsed: Record<string, unknown>
-      try {
-        parsed = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid conversation update')
-      } catch {
-        sendJson(res, 400, { ok: false, error: 'Invalid JSON body' })
-        return
-      }
-      if ('identity' in parsed && parsed.identity !== undefined && parsed.identity !== null && typeof parsed.identity !== 'string') {
-        sendJson(res, 400, { ok: false, error: 'identity must be a string' })
-        return
-      }
-      const auth = await this._authorizeControlPlaneIdentity(
-        req,
-        res,
-        path,
-        typeof parsed.identity === 'string' ? parsed.identity : undefined,
-      )
-      if (!auth.ok) return
-      const id = typeof parsed.id === 'string' ? parsed.id : ''
-      if (!id) {
-        sendJson(res, 400, { ok: false, error: 'id is required' })
-        return
-      }
-      if (parsed.delete === true) {
-        if (!this._conversations.remove(id, auth.identity)) return sendUnknownConversation(res)
-        sendJson(res, 200, { ok: true })
-        return
-      }
-      let conversation = this._conversations.get(id, auth.identity)
-      const expectedIncarnation = this._conversations.incarnation(id, auth.identity)
-      if (!conversation || expectedIncarnation === null) return sendUnknownConversation(res)
-      if ('routingSelection' in parsed) {
-        try {
-          if ('pinnedModel' in parsed) throw new Error('Update routingSelection or pinnedModel, not both')
-          if (parsed.routingSelection !== null) {
-            this._validateRouterSelection(parsed.routingSelection)
-            await this._checkRouterOptions(parsed.routingSelection)
-          }
-        } catch (error) {
-          sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
-          return
-        }
-        const selection = parsed.routingSelection as ConversationRouterSelection | null
-        conversation = this._conversations.setRoutingSelection(id, selection, {
-          buyerIdentity: auth.identity,
-          expectedIncarnation,
-        })
-        if (!conversation) return sendUnknownConversation(res)
-      }
-      if ('pinnedModel' in parsed) {
-        const pin = typeof parsed.pinnedModel === 'string' ? parsed.pinnedModel.trim() : ''
-        if (pin.length > 0 && (!isValidRoutedModelTarget(pin) || pin.length > MAX_ROUTE_LENGTH)) {
-          sendJson(res, 400, { ok: false, error: 'pinnedModel must be "<service>", "<peerId>@<service>", or empty to clear' })
-          return
-        }
-        // 'user' marks a seller the user chose for this specific chat — the
-        // desktop's re-point sweep skips those; everything else stays 'auto'.
-        const peerSource = parsed.peerSource === 'user' ? 'user' : 'auto'
-        conversation = this._conversations.setPinnedModel(id, pin.length > 0 ? pin : null, peerSource, {
-          buyerIdentity: auth.identity,
-          expectedIncarnation,
-        })
-        if (!conversation) return sendUnknownConversation(res)
-        log(`Conversation ${id.slice(0, 40)} pin: ${pin || 'cleared'}${pin ? ` (${peerSource})` : ''}`)
-      }
-      if ('label' in parsed) {
-        const label = typeof parsed.label === 'string' ? parsed.label : null
-        conversation = this._conversations.setLabel(id, label, auth.identity)
-        if (!conversation) return sendUnknownConversation(res)
-      }
-      sendJson(res, 200, { ok: true, conversation })
-      return
+      return this._handleConversationUpdate(req, res, path)
     }
 
     if (path === '/_antseed/connect' && method === 'POST') {
@@ -4681,18 +4607,23 @@ export class BuyerProxy {
     const trackedConversationId = conversationIdentity
       ? conversationId(conversationIdentity.tool, trackedSessionKey(conversationIdentity))
       : null
+    // Refresh an existing user chat's recency on turn arrival before any async route discovery wait,
+    // without creating a row or altering its pin.
+    const storedConversation = trackedConversationId
+      ? (conversationIdentity?.isUserThread
+        ? this._conversations.refreshActivity(trackedConversationId, requestBuyerIdentity)
+        : this._conversations.get(trackedConversationId, requestBuyerIdentity))
+      : null
     // Taken before pin discovery and router preflight wait, so a chat deleted or re-routed meanwhile is not overwritten.
     const conversationTurn: ConversationTurn | null = trackedConversationId
       ? {
         conversationId: trackedConversationId,
+        buyerIdentity: requestBuyerIdentity,
         generation: this._conversations.generation(trackedConversationId, requestBuyerIdentity),
         controlGeneration: this._conversations.controlGeneration(trackedConversationId, requestBuyerIdentity),
         incarnation: this._conversations.incarnation(trackedConversationId, requestBuyerIdentity),
         turnSequence: ++this._nextConversationTurnSequence,
       }
-      : null
-    const storedConversation = trackedConversationId
-      ? this._conversations.get(trackedConversationId, requestBuyerIdentity)
       : null
     const lastAnsweredRoute = trackedConversationId
       ? this._conversations.lastAnsweredBy(trackedConversationId, requestBuyerIdentity)
@@ -4832,11 +4763,9 @@ export class BuyerProxy {
     selection: RouterSelection,
   ): Promise<void> {
     const { request, requiredParameters, requestPolicy, signal, routingConversationKey, spendAttributionTag } = context
-    const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
     const chat = this._trackRouterConversation(context)
-    const conversationId = chat?.conversationId ?? null
-    if (conversationId && selection.service) {
-      this._conversations.setLastRouter(conversationId, `${selection.service.peerId}@${selection.service.serviceId}`, buyerIdentity)
+    if (chat && selection.service) {
+      this._conversations.setLastRouter(chat.conversationId, `${selection.service.peerId}@${selection.service.serviceId}`, chat.buyerIdentity)
     }
     // Merged into whatever answer this request gets, so a gateway can tell routed requests (and failed rankings) apart.
     if (selection.service) {
@@ -4871,7 +4800,7 @@ export class BuyerProxy {
         signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
         onRoutingRequest: requestId => {
           if (spendAttributionTag) this._spendAttribution.track(requestId, spendAttributionTag, 'routing')
-          if (conversationId) this._trackRequestConversation(requestId, conversationId, { purpose: 'routing', buyerIdentity, incarnation: chat?.incarnation })
+          if (chat) this._trackRequestConversation(requestId, chat, { purpose: 'routing' })
         },
       })
     } catch (error) {
@@ -4899,7 +4828,7 @@ export class BuyerProxy {
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
-      if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, { parentRequestId: request.requestId, buyerIdentity, incarnation: chat?.incarnation })
+      if (chat) this._trackRequestConversation(attempt.requestId, chat, { parentRequestId: request.requestId })
       const result = await this._dispatchInference(res, context, attempt, chat, 'recommendation')
       if (result.done) return
       lastFailure = result
@@ -4977,18 +4906,103 @@ export class BuyerProxy {
       && policyExclusionReasons(this._buyerHardPolicy(), this._policyFacts(peer, offer)).length === 0
   }
 
+  /** Handle `POST /_antseed/conversations/update`: delete, pin, router selection, or label updates. */
+  private async _handleConversationUpdate(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+    const chunks: Buffer[] = []
+    let totalSize = 0
+    for await (const chunk of req) {
+      totalSize += (chunk as Buffer).length
+      if (totalSize > 8192) {
+        sendJson(res, 413, { ok: false, error: 'Request body too large' })
+        return
+      }
+      chunks.push(chunk as Buffer)
+    }
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid conversation update')
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'Invalid JSON body' })
+      return
+    }
+    if ('identity' in parsed && parsed.identity !== undefined && parsed.identity !== null && typeof parsed.identity !== 'string') {
+      sendJson(res, 400, { ok: false, error: 'identity must be a string' })
+      return
+    }
+    const auth = await this._authorizeControlPlaneIdentity(
+      req,
+      res,
+      path,
+      typeof parsed.identity === 'string' ? parsed.identity : undefined,
+    )
+    if (!auth.ok) return
+    const id = typeof parsed.id === 'string' ? parsed.id : ''
+    if (!id) {
+      sendJson(res, 400, { ok: false, error: 'id is required' })
+      return
+    }
+    if (parsed.delete === true) {
+      if (!this._conversations.remove(id, auth.identity)) return sendUnknownConversation(res)
+      sendJson(res, 200, { ok: true })
+      return
+    }
+    let conversation = this._conversations.get(id, auth.identity)
+    const expectedIncarnation = this._conversations.incarnation(id, auth.identity)
+    if (!conversation || expectedIncarnation === null) return sendUnknownConversation(res)
+    if ('routingSelection' in parsed) {
+      try {
+        if ('pinnedModel' in parsed) throw new Error('Update routingSelection or pinnedModel, not both')
+        if (parsed.routingSelection !== null) {
+          this._validateRouterSelection(parsed.routingSelection)
+          await this._checkRouterOptions(parsed.routingSelection)
+        }
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        return
+      }
+      const selection = parsed.routingSelection as ConversationRouterSelection | null
+      conversation = this._conversations.setRoutingSelection(id, selection, {
+        buyerIdentity: auth.identity,
+        expectedIncarnation,
+      })
+      if (!conversation) return sendUnknownConversation(res)
+    }
+    if ('pinnedModel' in parsed) {
+      const pin = typeof parsed.pinnedModel === 'string' ? parsed.pinnedModel.trim() : ''
+      if (pin.length > 0 && (!isValidRoutedModelTarget(pin) || pin.length > MAX_ROUTE_LENGTH)) {
+        sendJson(res, 400, { ok: false, error: 'pinnedModel must be "<service>", "<peerId>@<service>", or empty to clear' })
+        return
+      }
+      // 'user' marks a seller the user chose for this specific chat — the
+      // desktop's re-point sweep skips those; everything else stays 'auto'.
+      const peerSource = parsed.peerSource === 'user' ? 'user' : 'auto'
+      conversation = this._conversations.setPinnedModel(id, pin.length > 0 ? pin : null, peerSource, {
+        buyerIdentity: auth.identity,
+        expectedIncarnation,
+      })
+      if (!conversation) return sendUnknownConversation(res)
+      log(`Conversation ${id.slice(0, 40)} pin: ${pin || 'cleared'}${pin ? ` (${peerSource})` : ''}`)
+    }
+    if ('label' in parsed) {
+      const label = typeof parsed.label === 'string' ? parsed.label : null
+      conversation = this._conversations.setLabel(id, label, auth.identity)
+      if (!conversation) return sendUnknownConversation(res)
+    }
+    sendJson(res, 200, { ok: true, conversation })
+  }
+
   /** Touch a tracked chat under a turn's arrival snapshot, resolving its incarnation or returning null if stale. */
   private _touchConversationTurn(
     turn: ConversationTurn,
     identity: ConversationIdentity,
-    buyerIdentity: string | undefined,
     lastModel: string | null,
   ): ConversationTurn | null {
     const tracked = this._conversations.touch({
       tool: identity.tool,
       sessionKey: trackedSessionKey(identity),
       lastModel,
-      buyerIdentity,
+      buyerIdentity: turn.buyerIdentity,
       expectedGeneration: turn.generation,
       expectedIncarnation: turn.incarnation,
     })
@@ -4996,7 +5010,7 @@ export class BuyerProxy {
     return {
       ...turn,
       conversationId: tracked.id,
-      incarnation: turn.incarnation ?? this._conversations.incarnation(tracked.id, buyerIdentity),
+      incarnation: turn.incarnation ?? this._conversations.incarnation(tracked.id, turn.buyerIdentity),
     }
   }
 
@@ -5005,17 +5019,14 @@ export class BuyerProxy {
     const { request, conversationIdentity, conversationBody, storedConversation, conversationTurn } = context
     if (!conversationIdentity?.isUserThread) return storedConversation ? conversationTurn : null
     if (!conversationTurn) return null
-    const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
-    if (!this._conversations.get(conversationTurn.conversationId, buyerIdentity) && isTitleGenerationRequest(conversationBody)) {
+    if (!this._conversations.get(conversationTurn.conversationId, conversationTurn.buyerIdentity)
+      && isTitleGenerationRequest(conversationBody)) {
       return null
     }
-    const touched = this._touchConversationTurn(conversationTurn, conversationIdentity, buyerIdentity, null)
+    const touched = this._touchConversationTurn(conversationTurn, conversationIdentity, null)
     if (!touched) return null
     // Inference attempts link to this ID so fallbacks count as one chat turn.
-    this._trackRequestConversation(request.requestId, touched.conversationId, {
-      buyerIdentity,
-      incarnation: touched.incarnation,
-    })
+    this._trackRequestConversation(request.requestId, touched)
     return touched
   }
 
@@ -5027,7 +5038,6 @@ export class BuyerProxy {
     const { effectiveRoutedModel, chatPinnedModel, systemRoutedModel,
       storedConversation, conversationIdentity, conversationBody } = context
     let serializedReq = context.request
-    const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
     let trackedChat = storedConversation ? context.conversationTurn : null
     // Resolve the `antseed` model alias to the session's default route first,
     // so the regular `<peerId>@<service>` pin rewrite below picks up the
@@ -5081,7 +5091,7 @@ export class BuyerProxy {
         : chatPinOverrideApplied
           ? chatPinnedModel
           : (rawModelPin ? rawModel : null)
-      const known = this._conversations.get(context.conversationTurn.conversationId, buyerIdentity)
+      const known = this._conversations.get(context.conversationTurn.conversationId, context.conversationTurn.buyerIdentity)
       // A title turn runs on the tool's own small model and races ahead of the
       // first real turn, so it must not become the chat's model: that pin
       // outranks the default route for every later turn, which would strand
@@ -5094,32 +5104,33 @@ export class BuyerProxy {
         const touched = this._touchConversationTurn(
           context.conversationTurn,
           conversationIdentity,
-          buyerIdentity,
           titleTurn ? null : resolvedModel,
         )
         if (!touched) {
           trackedChat = null
         } else {
           let turnGeneration = touched.generation
-          if (resolvedModel && (rawModelPin || parsePeerPinnedService(resolvedModel))) {
-            // A new pin, or the chat's automatic route made the user's own, is ordered by arrival
-            // sequence against overlapping turns and still yields to control-plane route edits.
+          // Only a turn that explicitly selects a peer pin (or a brand-new chat inheriting a peer-pinned
+          // session default) writes a user pin; an alias/system turn merely inheriting the chat's existing
+          // pin must not advance `lastPinTurnSequence` and cancel an earlier explicit seller switch.
+          const selectsPeerPin = resolvedModel !== null && (
+            rawModelPin !== null
+            || (aliasResult.substituted && !chatPinnedModel && parsePeerPinnedService(resolvedModel) !== null)
+          )
+          if (selectsPeerPin) {
             if (this._conversations.setPinnedModel(touched.conversationId, resolvedModel, 'user', {
-              buyerIdentity,
+              buyerIdentity: touched.buyerIdentity,
               expectedIncarnation: touched.incarnation,
               expectedControlGeneration: touched.controlGeneration,
               turnSequence: touched.turnSequence,
             })) {
-              turnGeneration = this._conversations.generation(touched.conversationId, buyerIdentity)
+              turnGeneration = this._conversations.generation(touched.conversationId, touched.buyerIdentity)
             }
           }
           trackedChat = { ...touched, generation: turnGeneration }
           // Bind the request to the chat so its cost can be attributed when the
           // payment layer signs for it (see _attributeSpend).
-          this._trackRequestConversation(serializedReq.requestId, touched.conversationId, {
-            buyerIdentity,
-            incarnation: touched.incarnation,
-          })
+          this._trackRequestConversation(serializedReq.requestId, touched)
         }
       }
     }
@@ -5143,6 +5154,7 @@ export class BuyerProxy {
     const guard = {
       buyerIdentity: turn.buyerIdentity,
       expectedGeneration: turn.generation,
+      expectedControlGeneration: turn.controlGeneration,
       expectedIncarnation: turn.incarnation,
     }
     this._conversations.recordRoutedModel(turn.conversationId, route, { ...guard, pinAtRouting: turn.pinAtRouting })
@@ -5160,7 +5172,7 @@ export class BuyerProxy {
     if (!prepared) return
     // No router chose this turn's model.
     if (prepared.chat) {
-      this._conversations.setLastRouter(prepared.chat.conversationId, null, prepared.request.headers[BUYER_IDENTITY_HEADER])
+      this._conversations.setLastRouter(prepared.chat.conversationId, null, prepared.chat.buyerIdentity)
     }
     const result = await this._dispatchInference(res, context, prepared.request, prepared.chat, 'direct')
     if (!result.done) writeDispatchFailure(res, result)
@@ -5179,12 +5191,10 @@ export class BuyerProxy {
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
   ): Promise<PeerDispatchResult> {
-    const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
     const turn: TrackedTurn | null = chat
       ? {
         ...chat,
-        pinAtRouting: this._conversations.get(chat.conversationId, buyerIdentity)?.pinnedModel ?? null,
-        buyerIdentity,
+        pinAtRouting: this._conversations.get(chat.conversationId, chat.buyerIdentity)?.pinnedModel ?? null,
       }
       : null
 

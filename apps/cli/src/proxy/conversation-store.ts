@@ -99,31 +99,30 @@ export async function removeLegacyConversationFiles(dataDir: string): Promise<vo
   }
 }
 
-export type ConversationWriteGuard = {
+type ConversationEntryGuard = {
   buyerIdentity?: string
-  expectedGeneration?: number
   expectedIncarnation?: number | null
 }
 
-export type RecordRoutedModelOptions = ConversationWriteGuard & {
+type ConversationWriteGuard = ConversationEntryGuard & {
+  expectedGeneration?: number
+  expectedControlGeneration?: number
+}
+
+type RecordRoutedModelOptions = ConversationWriteGuard & {
   pinAtRouting?: string | null
 }
 
-export type SetPinnedModelOptions = {
-  buyerIdentity?: string
-  expectedIncarnation?: number | null
+type SetPinnedModelOptions = ConversationEntryGuard & {
   expectedControlGeneration?: number
   turnSequence?: number
 }
 
-export type SetRoutingSelectionOptions = {
+type TouchInput = {
+  tool: string
+  sessionKey: string
+  lastModel?: string | null
   buyerIdentity?: string
-  expectedIncarnation?: number | null
-}
-
-export type AddSpendOptions = {
-  buyerIdentity?: string
-  expectedIncarnation?: number | null
 }
 
 type StoredEntry = {
@@ -209,17 +208,18 @@ export class ConversationStore {
     key: string,
     entry: StoredEntry,
     record: StoredConversation,
-    options: { controlEdit: boolean; turnSequence?: number },
+    turnSequence?: number,
   ): StoredConversation {
     const nextGeneration = this._nextGeneration++
+    const controlEdit = turnSequence === undefined
     // Route edits are not chat activity; keep this entry in place.
     this._entries.set(key, {
       ...entry,
       record,
       lastAnsweredBy: null,
       generation: nextGeneration,
-      controlGeneration: options.controlEdit ? nextGeneration : entry.controlGeneration,
-      lastPinTurnSequence: options.controlEdit ? 0 : (options.turnSequence ?? entry.lastPinTurnSequence),
+      controlGeneration: controlEdit ? nextGeneration : entry.controlGeneration,
+      lastPinTurnSequence: turnSequence ?? 0,
     })
     return record
   }
@@ -265,6 +265,17 @@ export class ConversationStore {
     return this._entries.get(entryKey(id, buyerIdentity))?.incarnation ?? null
   }
 
+  /** Refresh recency of an existing chat on turn arrival without creating a row or changing its route. */
+  refreshActivity(id: string, buyerIdentity?: string): StoredConversation | null {
+    this._prune()
+    const key = entryKey(id, buyerIdentity)
+    const entry = this._entries.get(key)
+    if (!entry) return null
+    const record = { ...entry.record, lastActiveAt: this._now() }
+    this._touchOrder(key, { ...entry, record })
+    return record
+  }
+
   /**
    * Record activity for a conversation, creating it on first sight.
    *
@@ -276,20 +287,9 @@ export class ConversationStore {
    * - returns `null` if the chat was deleted, evicted, or replaced by a newer incarnation;
    * - skips filling an empty pin from `lastModel` if the chat's route changed since that generation.
    */
-  touch(input: { tool: string; sessionKey: string; lastModel?: string | null; buyerIdentity?: string }): StoredConversation
-  touch(input: {
-    tool: string
-    sessionKey: string
-    lastModel?: string | null
-    buyerIdentity?: string
-    expectedGeneration: number
-    expectedIncarnation?: number | null
-  }): StoredConversation | null
-  touch(input: {
-    tool: string
-    sessionKey: string
-    lastModel?: string | null
-    buyerIdentity?: string
+  touch(input: TouchInput & { expectedGeneration?: undefined; expectedIncarnation?: never }): StoredConversation
+  touch(input: TouchInput & { expectedGeneration: number; expectedIncarnation?: number | null }): StoredConversation | null
+  touch(input: TouchInput & {
     expectedGeneration?: number
     expectedIncarnation?: number | null
   }): StoredConversation | null {
@@ -298,9 +298,10 @@ export class ConversationStore {
     const key = entryKey(id, input.buyerIdentity)
     const existing = this._entries.get(key)
     const currentGen = existing ? existing.generation : this._unknownGeneration(key)
-    const stale = input.expectedGeneration !== undefined && input.expectedGeneration !== currentGen
+    const { expectedGeneration } = input
+    const stale = expectedGeneration !== undefined && expectedGeneration !== currentGen
     if (existing && this._incarnationMismatch(existing, input.expectedIncarnation)) return null
-    if (stale && (!existing || input.expectedGeneration! < existing.createdGeneration)) {
+    if (stale && (!existing || expectedGeneration < existing.createdGeneration)) {
       return null
     }
     const now = this._now()
@@ -365,7 +366,7 @@ export class ConversationStore {
     id: string,
     delta: { amountUsdc: string; inputTokens: string; cachedInputTokens: string; outputTokens: string },
     countRequest = true,
-    options: AddSpendOptions = {},
+    options: ConversationEntryGuard = {},
   ): void {
     const key = entryKey(id, options.buyerIdentity)
     const entry = this._entries.get(key)
@@ -468,6 +469,7 @@ export class ConversationStore {
     if (!entry) return
     if (this._incarnationMismatch(entry, options.expectedIncarnation)) return
     if (options.expectedGeneration !== undefined && options.expectedGeneration !== entry.generation) return
+    if (options.expectedControlGeneration !== undefined && options.expectedControlGeneration !== entry.controlGeneration) return
     const bounded = boundedRoute(route)
     if (!bounded) return
     const record = { ...entry.record, lastActiveAt: this._now() }
@@ -521,6 +523,9 @@ export class ConversationStore {
       && (nextSource === 'user' || entry.lastAnsweredBy === null || entry.lastAnsweredBy === nextPin)) {
       if (options.turnSequence !== undefined) {
         this._entries.set(key, { ...entry, lastPinTurnSequence: options.turnSequence })
+      } else {
+        // Control-plane reaffirmation fences older pending pin writes without wiping lastAnsweredBy or generation.
+        this._entries.set(key, { ...entry, controlGeneration: this._nextGeneration++, lastPinTurnSequence: 0 })
       }
       return existing
     }
@@ -530,16 +535,13 @@ export class ConversationStore {
       peerSource: nextSource,
       routingSelection: nextSelection,
     }
-    return this._commitRouteEdit(key, entry, record, {
-      controlEdit: options.turnSequence === undefined,
-      turnSequence: options.turnSequence,
-    })
+    return this._commitRouteEdit(key, entry, record, options.turnSequence)
   }
 
   setRoutingSelection(
     id: string,
     selection: ConversationRouterSelection | null,
-    options: SetRoutingSelectionOptions = {},
+    options: ConversationEntryGuard = {},
   ): StoredConversation | null {
     if (selection !== null && (!isRoutingSelection(selection) || selection.kind !== 'router' || !selection.service)) {
       throw new Error('Conversation routing requires a router and an exact routing-service target')
@@ -554,6 +556,7 @@ export class ConversationStore {
       && existing.peerSource === 'auto'
       && entry.lastAnsweredBy === null
       && JSON.stringify(existing.routingSelection) === JSON.stringify(selection)) {
+      this._entries.set(key, { ...entry, controlGeneration: this._nextGeneration++, lastPinTurnSequence: 0 })
       return existing
     }
     const record: StoredConversation = {
@@ -562,7 +565,7 @@ export class ConversationStore {
       pinnedModel: null,
       peerSource: 'auto',
     }
-    return this._commitRouteEdit(key, entry, record, { controlEdit: true })
+    return this._commitRouteEdit(key, entry, record)
   }
 
   remove(id: string, buyerIdentity?: string): boolean {
