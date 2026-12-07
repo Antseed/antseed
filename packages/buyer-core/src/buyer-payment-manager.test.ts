@@ -217,19 +217,22 @@ describe('BuyerPaymentManager top-up awaiting an answer', () => {
     }
   });
 
-  it('clears the mark a minute after the top-up was sent at the latest, and with the session', async () => {
+  it('keeps a sent top-up marked past a minute while its authorization holds, and drops the mark when it expires or the session ends', async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: 1_000_000 });
     try {
       const { manager, mux } = await sessionToppedUp();
-      vi.setSystemTime(1_000_000 + 60_000);
-      expect(manager.topUpAwaitingAnswer(SELLER)).toBeDefined();
-      vi.setSystemTime(1_000_000 + 60_001);
-      expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+      // The seller may submit the top-up only once its spend reaches its settlement threshold, long after it was sent.
+      vi.setSystemTime(1_000_000 + 10 * 60_000);
+      expect(manager.sellerTimingState(SELLER)).toMatchObject({ mayWaitForPayment: true, topUp: expect.anything() });
+
+      // Once the authorization's deadline (an hour here) has passed, the seller cannot submit it.
+      vi.setSystemTime(1_000_000 + 3_601_000);
+      expect(manager.sellerTimingState(SELLER).topUp).toBeUndefined();
 
       await manager.topUpReserve(SELLER, mux);
-      expect(manager.topUpAwaitingAnswer(SELLER)).toBeDefined();
+      expect(manager.sellerTimingState(SELLER).topUp).toBeDefined();
       manager.cleanupSession(SELLER);
-      expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+      expect(manager.sellerTimingState(SELLER).topUp).toBeUndefined();
     } finally {
       vi.useRealTimers();
     }

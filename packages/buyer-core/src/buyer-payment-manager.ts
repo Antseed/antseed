@@ -64,11 +64,6 @@ export const DEFAULT_MAX_VIDEO_REQUEST_USDC = 5_000_000n;
 const REQUEST_BILLING_TTL_MS = 5 * 60_000;
 /** How long and how many allowance-covered requests are remembered, so a late NeedAuth for one is still refused. */
 const COVERED_REQUEST_TTL_MS = 60 * 60_000;
-/**
- * How long after sending a top-up the buyer leaves answers untimed at most, unless it sees the
- * top-up in use sooner: well past the seller's own wait for a top-up to mine (15 s per request).
- */
-const TOP_UP_TIMING_HOLD_MS = 60_000;
 const MAX_COVERED_REQUESTS = 10_000;
 const coveredRequestKey = (sellerPeerId: string, requestId: string): string => `${sellerPeerId.toLowerCase()}\n${requestId}`;
 /** Accepted video jobs awaiting delivery are remembered this long (matches job routes). */
@@ -333,7 +328,7 @@ export class BuyerPaymentManager {
    * requests while it mines; only seller timing reads this (see topUpAwaitingAnswer).
    */
   // `stackedOn`: the ceiling the top-up was signed over; an answer needed it once the seller had accepted that much.
-  private readonly _topUpsAwaitingAnswer = new Map<string, { mark: number; pending: PendingReserveAuthorization; sentAt: number; stackedOn: bigint }>();
+  private readonly _topUpsAwaitingAnswer = new Map<string, { mark: number; pending: PendingReserveAuthorization; stackedOn: bigint }>();
   private _topUpSends = 0;
   /** Reads a channel's locked deposit on-chain (set by the negotiator when it has a channels client). */
   private _readChannelDeposit: ((channelId: string) => Promise<bigint>) | null = null;
@@ -951,7 +946,7 @@ export class BuyerPaymentManager {
     if (pending.confirmedAmount > 0n) {
       // The seller may hold requests for a replayed top-up too. What it was signed over is known
       // only from its first send here: one restored after a restart stays marked until it is seen
-      // on-chain or the mark runs out.
+      // on-chain or its authorization expires.
       const sent = this._topUpsAwaitingAnswer.get(sellerPeerId);
       this._markTopUpSent(sellerPeerId, pending, sent?.pending === existing ? sent.stackedOn : pending.maxAmount);
     }
@@ -1585,13 +1580,14 @@ export class BuyerPaymentManager {
    * A mark for the top-up last sent to this seller while the buyer has not seen it in use: the
    * seller may hold a request until it mines. It goes once a chain read confirms the top-up (or
    * the authorization is replaced, or the session ends), once a request that needed it was
-   * answered (noteAnsweredAfterTopUp), and at the latest TOP_UP_TIMING_HOLD_MS after it was sent.
-   * Undefined otherwise. It only decides which answers are timed; nothing paid depends on it.
+   * answered (noteAnsweredAfterTopUp), and once the authorization's deadline has passed, as the
+   * seller can no longer submit it. Time since the send says nothing: the seller may submit a
+   * top-up only once its spend reaches its settlement threshold. Undefined otherwise. It only decides which answers are timed; nothing paid depends on it.
    */
   topUpAwaitingAnswer(sellerPeerId: string): number | undefined {
     const awaiting = this._topUpsAwaitingAnswer.get(sellerPeerId);
     if (!awaiting) return undefined;
-    if (this._pendingReserveAuth.get(sellerPeerId) !== awaiting.pending || Date.now() - awaiting.sentAt > TOP_UP_TIMING_HOLD_MS) {
+    if (this._pendingReserveAuth.get(sellerPeerId) !== awaiting.pending || Math.floor(Date.now() / 1000) > awaiting.pending.deadline) {
       this._topUpsAwaitingAnswer.delete(sellerPeerId);
       return undefined;
     }
@@ -1625,7 +1621,7 @@ export class BuyerPaymentManager {
   }
 
   private _markTopUpSent(sellerPeerId: string, pending: PendingReserveAuthorization, stackedOn: bigint): void {
-    this._topUpsAwaitingAnswer.set(sellerPeerId, { mark: ++this._topUpSends, pending, sentAt: Date.now(), stackedOn });
+    this._topUpsAwaitingAnswer.set(sellerPeerId, { mark: ++this._topUpSends, pending, stackedOn });
   }
 
   /**
