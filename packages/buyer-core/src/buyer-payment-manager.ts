@@ -323,7 +323,8 @@ export class BuyerPaymentManager {
    * Per seller: a top-up was sent and the buyer has not seen it in use. The seller may hold
    * requests while it mines; only seller timing reads this (see topUpAwaitingAnswer).
    */
-  private readonly _topUpsAwaitingAnswer = new Map<string, { mark: number; pending: PendingReserveAuthorization; sentAt: number }>();
+  // `stackedOn`: the ceiling the top-up was signed over; an answer needed it once the seller had accepted that much.
+  private readonly _topUpsAwaitingAnswer = new Map<string, { mark: number; pending: PendingReserveAuthorization; sentAt: number; stackedOn: bigint }>();
   private _topUpSends = 0;
   /** Reads a channel's locked deposit on-chain (set by the negotiator when it has a channels client). */
   private _readChannelDeposit: ((channelId: string) => Promise<bigint>) | null = null;
@@ -938,6 +939,13 @@ export class BuyerPaymentManager {
     }
 
     if (!await this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux)) throw writeDropped(sellerPeerId);
+    if (pending.confirmedAmount > 0n) {
+      // The seller may hold requests for a replayed top-up too. What it was signed over is known
+      // only from its first send here: one restored after a restart stays marked until it is seen
+      // on-chain or the mark runs out.
+      const sent = this._topUpsAwaitingAnswer.get(sellerPeerId);
+      this._markTopUpSent(sellerPeerId, pending, sent?.pending === existing ? sent.stackedOn : pending.maxAmount);
+    }
     return session.sessionId;
   }
 
@@ -1596,14 +1604,19 @@ export class BuyerPaymentManager {
   }
 
   /**
-   * A paid request sent under `mark` (see topUpAwaitingAnswer) was answered. When the seller had
-   * already reported accepting (`acceptedAtSend`, see getSellerAcceptedCumulative) up to the
-   * deposit locked before that top-up, it could serve the request only on the new reserve: the
-   * top-up is in use. One sent earlier may have fit the old reserve, so it says nothing.
+   * A paid request sent under `mark` (see topUpAwaitingAnswer) was answered after the seller's
+   * reserve check. When the seller had already reported accepting (`acceptedAtSend`, see
+   * getSellerAcceptedCumulative) up to the ceiling that top-up was signed over, including any
+   * top-up still pending under it, it could serve the request only on the new reserve: the top-up
+   * is in use. One sent earlier may have fit the reserve below, so it says nothing.
    */
   noteAnsweredAfterTopUp(sellerPeerId: string, mark: number, acceptedAtSend: bigint): void {
     const awaiting = this._topUpsAwaitingAnswer.get(sellerPeerId);
-    if (awaiting?.mark === mark && acceptedAtSend >= awaiting.pending.confirmedAmount) this._topUpsAwaitingAnswer.delete(sellerPeerId);
+    if (awaiting?.mark === mark && acceptedAtSend >= awaiting.stackedOn) this._topUpsAwaitingAnswer.delete(sellerPeerId);
+  }
+
+  private _markTopUpSent(sellerPeerId: string, pending: PendingReserveAuthorization, stackedOn: bigint): void {
+    this._topUpsAwaitingAnswer.set(sellerPeerId, { mark: ++this._topUpSends, pending, sentAt: Date.now(), stackedOn });
   }
 
   /**
@@ -2512,7 +2525,7 @@ export class BuyerPaymentManager {
       initialReserveAmount: session.initialReserveAmount ?? prevCeiling.toString(),
     });
     if (sent) {
-      this._topUpsAwaitingAnswer.set(sellerPeerId, { mark: ++this._topUpSends, pending, sentAt: Date.now() });
+      this._markTopUpSent(sellerPeerId, pending, prevCeiling);
       debugLog(`[BuyerPayment] topUpReserve sent: newCeiling=${newCeiling}`);
     }
   }

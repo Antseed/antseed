@@ -654,6 +654,38 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(negotiator.bpm.noteAnsweredAfterTopUp).not.toHaveBeenCalled();
   });
 
+  it('does not report an answer the seller covered from its free allowance, as it skips the reserve for it', async () => {
+    const covered = { ...ok, headers: { 'content-type': 'application/json', 'X-Antseed-Free-Tier': 'covered' } };
+    const { handler, negotiator, sendProxyRequest } = makeHandler([]);
+    sendProxyRequest.mockImplementation(after(1_000, covered));
+    negotiator.bpm.sellerTimingState.mockReturnValue({ mayWaitForPayment: true, topUp: { mark: 7, acceptedAtSend: 900_000n } });
+
+    expect((await send(handler, chatPeer(), chatRequest(), [])).statusCode).toBe(200);
+    expect(negotiator.bpm.noteAnsweredAfterTopUp).not.toHaveBeenCalled();
+  });
+
+  it('does not report an accepted video create, which a one-off channel pays outside the reserve', async () => {
+    const { handler, negotiator, sendProxyRequest } = makeHandler([]);
+    sendProxyRequest.mockImplementation(after(1_000, ACCEPTED));
+    negotiator.bpm.sellerTimingState.mockReturnValue({ mayWaitForPayment: true, topUp: { mark: 7, acceptedAtSend: 900_000n } });
+
+    expect((await send(handler, makePeer(), makeRequest(), [])).statusCode).toBe(200);
+    expect(negotiator.bpm.noteAnsweredAfterTopUp).not.toHaveBeenCalled();
+  });
+
+  it('rejects with the error of a payment state read that throws, sends nothing and leaves no timer or listener', async () => {
+    const { handler, negotiator, sendProxyRequest, connection } = makeHandler([]);
+    sendProxyRequest.mockImplementation(after(1_000, ok));
+    negotiator.bpm.sellerTimingState.mockImplementation(() => { throw new Error('store read failed'); });
+
+    const err = await handler.sendRequest(chatPeer(), chatRequest()).catch((e: unknown) => e);
+
+    expect((err as Error).message).toBe('store read failed');
+    expect(sendProxyRequest).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
+  });
+
   it('sends nothing when the timing callback aborts the request', async () => {
     const { handler, sendProxyRequest, connection } = makeHandler([]);
     sendProxyRequest.mockImplementation(after(1_000, ok));

@@ -418,19 +418,18 @@ export class BuyerRequestHandler {
         reject(error);
       };
 
-      // A paid request can wait at the seller for a reserve to land on-chain. When it may, the
-      // wait cannot be told apart from the seller's own time.
-      const timing = isFreeService ? undefined : negotiator?.bpm?.sellerTimingState(peer.peerId);
-      attemptTopUp = timing?.topUp;
-      if (options?.onSellerStart) {
-        try {
-          options.onSellerStart(timing?.mayWaitForPayment ? null : Date.now());
-        } catch (error) {
-          fail(error instanceof Error ? error : new Error(String(error)));
-        }
-        // The callback may have aborted the request, or failed: then nothing is sent.
-        if (settled) return;
+      try {
+        // A paid request can wait at the seller for a reserve to land on-chain. When it may, the
+        // wait cannot be told apart from the seller's own time.
+        attemptTopUp = undefined;
+        const timing = isFreeService ? undefined : negotiator?.bpm?.sellerTimingState(peer.peerId);
+        attemptTopUp = timing?.topUp;
+        options?.onSellerStart?.(timing?.mayWaitForPayment ? null : Date.now());
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error(String(error)));
       }
+      // The read or the callback failed, or the callback aborted the request: then nothing is sent.
+      if (settled) return;
 
       requestSent = true;
       mux.sendProxyRequest(
@@ -563,8 +562,12 @@ export class BuyerRequestHandler {
         // against this. A 402 the buyer retries leaves nothing to charge.
         if (negotiator && !isFreeService && !startsPaymentNegotiation(answer)) {
           this._estimatePaidCost(negotiator, peer, req, answer, requestedService);
-          // Served while the top-up it went out under was pending: if it needed the top-up, later attempts are timed again.
-          if (attemptTopUp && answer.statusCode < 400) bpm?.noteAnsweredAfterTopUp(peer.peerId, attemptTopUp.mark, attemptTopUp.acceptedAtSend);
+          // Served while the top-up it went out under was pending: if it needed the top-up, later
+          // attempts are timed again. The seller skips its reserve check for an answer its free
+          // allowance covers and for a video create (a one-off channel pays it), so those say nothing.
+          if (attemptTopUp && answer.statusCode < 400 && !isCoveredByFreeAllowance(answer) && videoRoute?.action !== 'create') {
+            bpm?.noteAnsweredAfterTopUp(peer.peerId, attemptTopUp.mark, attemptTopUp.acceptedAtSend);
+          }
         }
         return answer;
       } finally {
