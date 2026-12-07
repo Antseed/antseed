@@ -15,7 +15,8 @@
 // `packages/router-core/src/peer-metrics.ts` (`computeFailureCooldownMs`).
 // These constants mirror it; router-core is not a dependency of the CLI and a
 // six-line curve does not justify making it one. Keep the two in step.
-const MAX_FAILURES = 3
+/** Counted failures in a streak before a peer cools down. */
+export const PEER_HEALTH_COOLDOWN_THRESHOLD = 3
 const BASE_COOLDOWN_MS = 30_000
 const MAX_DOUBLINGS = 4
 
@@ -65,8 +66,8 @@ export type PeerHealthEntry = {
 }
 
 export function computeCooldownMs(failureStreak: number): number {
-  if (!Number.isFinite(failureStreak) || failureStreak < MAX_FAILURES) return 0
-  const penaltyPower = Math.min(MAX_DOUBLINGS, Math.trunc(failureStreak) - MAX_FAILURES)
+  if (!Number.isFinite(failureStreak) || failureStreak < PEER_HEALTH_COOLDOWN_THRESHOLD) return 0
+  const penaltyPower = Math.min(MAX_DOUBLINGS, Math.trunc(failureStreak) - PEER_HEALTH_COOLDOWN_THRESHOLD)
   return Math.min(BASE_COOLDOWN_MS * (2 ** penaltyPower), PEER_HEALTH_MAX_COOLDOWN_MS)
 }
 
@@ -147,16 +148,16 @@ export function clearPeerHealthEntry(
 }
 
 /**
- * Put a peer's failure streak and cooldown back to those of `before`, with its
- * last counted failure's time and reason, or to none without it, keeping the
- * last failure's time and reason. Returns `entry` itself when nothing changes.
+ * Restore the prior snapshot's streak, cooldown and last-failure time and
+ * reason, keeping the current `lastSuccessAt`. Without a snapshot, clear only
+ * the streak and cooldown fields. The snapshot's `lastFailureAt` must be
+ * restored too, because it anchors the next failure's window. Returns `entry`
+ * itself when nothing changes.
  */
 export function restorePeerFailureStreak(
   entry: PeerHealthEntry,
   before: PeerHealthEntry | undefined,
 ): PeerHealthEntry {
-  // The streak's window runs from its last counted failure, so that goes back
-  // too, and its reason with it.
   const { failureStreak, windowStartedAt, episodeStartedAt, cooldownUntil, lastFailureAt, lastReason } =
     before ?? { ...EMPTY_FAILURE_STREAK, lastFailureAt: entry.lastFailureAt, lastReason: entry.lastReason }
   if (

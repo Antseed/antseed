@@ -4666,6 +4666,44 @@ test('a buyer-side outage is caught when two of its sellers failed in two earlie
   )
 })
 
+test('a healthy seller is not cooled down when it fails in an outage with two sellers already failing', async () => {
+  const { a, b, c, answer, sellersReply, fail, health, cooling } = makeOutageFixture()
+  sellersReply(dropConnection)
+  answer()
+  // A and B fail in four requests that D answers: they cool down on their own.
+  for (let i = 0; i < 4; i += 1) {
+    await fail(a, 1)
+    await fail(b, 1)
+    answer()
+  }
+  // Then the buyer's network drops: A, B and C, which had been fine, all fail.
+  await fail(a, 1)
+  await fail(b, 1)
+  await fail(c, 3)
+
+  assert.deepEqual(health(c), { streak: 0, cooldownUntil: 0 }, "C's failures in the outage are not counted")
+  assert.ok(cooling(a) && cooling(b), 'A and B keep cooling down')
+})
+
+test('a healthy seller cooled down in an outage goes back once two sellers already failing fail after it', async () => {
+  const { a, b, c, answer, sellersReply, fail, health, cooling } = makeOutageFixture()
+  sellersReply(dropConnection)
+  answer()
+  for (let i = 0; i < 4; i += 1) {
+    await fail(a, 1)
+    await fail(b, 1)
+    answer()
+  }
+  // The buyer's network drops and C, tried first, fails three times and cools down.
+  await fail(c, 3)
+  assert.ok(cooling(c), 'C is cooling down')
+  await fail(a, 1)
+  await fail(b, 1)
+
+  assert.deepEqual(health(c), { streak: 0, cooldownUntil: 0 })
+  assert.ok(cooling(a) && cooling(b), 'A and B keep cooling down')
+})
+
 test('sellers that fail on each request a little over a minute apart, while another seller answers, cool down after the third trip', async () => {
   const { a, b, c, clock, answer, sellersReply, fail, health, cooling } = makeOutageFixture()
   sellersReply(dropConnection)
