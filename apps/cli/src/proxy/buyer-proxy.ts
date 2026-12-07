@@ -546,7 +546,7 @@ function conversationKeySource(
  * Size of a request, for weighing a seller's price against its speed: input
  * from the body size (~4 bytes a token), output from the requested cap.
  */
-function requestShape(request: SerializedHttpRequest): RouteRequestShape {
+function requestShape(request: SerializedHttpRequest): RouteRequestShape & { streamed: boolean } {
   const fields = extractRequestBodyFields(request.headers, request.body)
   const cap = [fields?.['max_tokens'], fields?.['max_completion_tokens'], fields?.['max_output_tokens']]
     .find((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
@@ -1989,11 +1989,9 @@ export class BuyerProxy {
   }
 
   private _attemptTimeoutMs(timedLike: { peerId: string; serviceId: string }, request: SerializedHttpRequest): number | null {
-    return adaptiveFirstTokenTimeoutMs(
-      this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now()),
-      requestShape(request).outputTokens,
-      requestWantsStreaming(request.headers, request.body),
-    )
+    const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
+    const { outputTokens, streamed } = requestShape(request)
+    return adaptiveFirstTokenTimeoutMs(stats, outputTokens, streamed)
   }
 
   /** A seller answered: count the success and how fast the answer came. */
