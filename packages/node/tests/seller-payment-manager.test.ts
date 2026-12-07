@@ -1144,7 +1144,7 @@ describe('SellerPaymentManager', () => {
   });
 
   /** Open a channel at a 1000000 reserve with 900000 signed for and spent; returns the 900000 auth. */
-  async function openChannelSpent900k(channelId: string): Promise<Awaited<ReturnType<typeof buildSpendingAuth>>> {
+  async function openChannelSpent900k(channelId: string): Promise<SpendingAuthPayload> {
     await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
       isReserve: true,
       reserveMaxAmount: '1000000',

@@ -24,7 +24,7 @@ import { debugLog, debugWarn } from '../utils/debug.js';
 import { formatRpcErrorForLog } from './rpc-error-log.js';
 import { peerIdToAddress } from '../types/peer.js';
 import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store.js';
-import { classifyOnChainChannel, matchesChannelParties } from './channel-session-state.js';
+import { classifyOnChainChannel, matchesChannelParties, type OnChainChannelState } from './channel-session-state.js';
 
 export interface SellerPaymentConfig {
   rpcUrl: string;
@@ -2315,10 +2315,11 @@ export class SellerPaymentManager {
         }
         if (landed) {
           const current = this._reserveMax.get(channelId) ?? 0n;
-          this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, landed.deposit > current ? landed.deposit : current, Number(landed.deadline));
+          const ceiling = landed.deposit > current ? landed.deposit : current;
+          this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, ceiling, Number(landed.deadline));
           debugWarn(
             `[SellerPayment] Deferred topUp reported failed but landed on chain: channel=${channelId.slice(0, 18)}... ` +
-            `new ceiling=${this._reserveMax.get(channelId)} error=${this._formatError(retryErr)}`,
+            `new ceiling=${ceiling} error=${this._formatError(retryErr)}`,
           );
           return 'succeeded';
         }
@@ -3153,7 +3154,7 @@ export class SellerPaymentManager {
     let channel = await this._readServableChannel(channelId);
     if (channel && channel.deposit < newMaxAmount && !this._connectionsClosed) {
       debugWarn(`[SellerPayment] Failed topUp's channel deposit ${channel.deposit} is below ${newMaxAmount}; reading it again: channel=${channelId.slice(0, 18)}...`);
-      await new Promise((resolve) => setTimeout(resolve, LANDED_TOP_UP_RECHECK_MS));
+      await new Promise<void>((resolve) => setTimeout(resolve, LANDED_TOP_UP_RECHECK_MS));
       channel = await this._readServableChannel(channelId);
     }
     return channel && channel.deposit >= newMaxAmount ? channel : null;
@@ -3161,7 +3162,7 @@ export class SellerPaymentManager {
 
   /** The channel as read on chain if it is active and not asked to close (unless the seller serves while a close is pending); null otherwise or if the read fails. */
   private async _readServableChannel(channelId: string): Promise<ChannelInfo | null> {
-    let state: ReturnType<typeof classifyOnChainChannel>;
+    let state: OnChainChannelState;
     try {
       state = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
     } catch (err) {
