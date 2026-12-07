@@ -115,6 +115,16 @@ describe('BuyerPaymentNegotiator', () => {
       expect(rows.get(payload.channelId)?.deadline).toBe(reserveDeadline);
     });
 
+    it('stores the deadline of a first header without a reserve max amount', async () => {
+      const { rows, store } = rowStore();
+      const { negotiator } = negotiatorWith(store);
+      const reserveDeadline = Math.floor(Date.now() / 1000) + 900;
+
+      await negotiator.applyExternalSpendingAuth(peer, connection, header({ ...payload, cumulativeAmount: '1000000', reserveDeadline }));
+
+      expect(rows.get(payload.channelId)?.deadline).toBe(reserveDeadline);
+    });
+
     it('ignores a deadline in a header that is not a reserve', async () => {
       const { rows, store } = rowStore();
       const { negotiator } = negotiatorWith(store);
