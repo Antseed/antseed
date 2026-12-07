@@ -811,13 +811,17 @@ type PeerDispatchResult =
    * the seller's stream ended without its protocol's end signal, or the client
    * went away), so it is no proof the seller served the request;
    * the value says whose side the break was on.
+   * `sellerInterruption`: why the seller interrupted it, where a stream did not
+   * break: `missing-end-signal` (its stream ended without its protocol's end signal).
    * `clientAnswer`: how the answer the client got fell short where the checks
    * above do not say so, for answer attribution: `empty` (no body, no events,
    * or emptied by the protocol adapter) or `unfinished` (a stream that ended
-   * without its protocol's end signal). Retries and seller health read
-   * `interrupted`; `unfinished` beside it only names that failure.
+   * without its protocol's end signal).
    */
-  | { done: true; emptyAnswer?: boolean; interrupted?: 'seller' | 'buyer' | 'cancelled'; clientAnswer?: 'empty' | 'unfinished' }
+  | {
+    done: true; emptyAnswer?: boolean; interrupted?: 'seller' | 'buyer' | 'cancelled'
+    sellerInterruption?: 'missing-end-signal'; clientAnswer?: 'empty' | 'unfinished'
+  }
   | {
     done: false; statusCode: number; responseBody: Buffer; responseHeaders: Record<string, string>; errorMessage: string | null
     /** The seller no longer serves the model: a stale catalog entry, not a rejected request. */
@@ -5356,7 +5360,7 @@ export class BuyerProxy {
             if (result.interrupted === 'seller') {
               failedSellers.set(selected.peer.peerId, {
                 serviceId: selected.serviceId,
-                failure: { description: streamFailureDescription(result.clientAnswer === 'unfinished'), sellerOnly: true, weight: 1 },
+                failure: { description: streamFailureDescription(result.sellerInterruption === 'missing-end-signal'), sellerOnly: true, weight: 1 },
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
@@ -6148,22 +6152,23 @@ export class BuyerProxy {
         }
         // A stream the seller started with a success status: the checks below read it.
         const streamedOk = streamed && responseForClient.statusCode < 300
-        // The seller's provider failed after the stream started: the wire
-        // ends normally, but the answer never completed.
-        const streamFailed = streamedOk && hasStreamError(response.headers['content-type'], fullBody)
-        const streamedEmpty = streamedOk && !streamFailed && isEmptyAnswer(response.headers['content-type'], fullBody)
-        // The seller's own stream ended without its protocol's end signal and
-        // without an error: the answer was cut off, a failure like an error
-        // event, not an answer. If the client left first, it is not the
-        // seller's doing.
-        const streamUnfinished = streamedOk && !streamFailed && !streamedEmpty
-          && !requestSignal.aborted
-          && readSellerStreamState() === 'unfinished'
+        // What that stream amounts to, checked in this order. `error`: the
+        // seller's provider failed after the stream started (the wire ends
+        // normally, but the answer never completed). `empty`: no text or tool
+        // call. `unfinished`: the seller's own stream ended without its
+        // protocol's end signal and without an error, so the answer was cut
+        // off, a failure like an error event; not if the client left first,
+        // which is not the seller's doing.
+        const sellerStream: 'error' | 'empty' | 'unfinished' | 'other' = !streamedOk ? 'other'
+          : hasStreamError(response.headers['content-type'], fullBody) ? 'error'
+            : isEmptyAnswer(response.headers['content-type'], fullBody) ? 'empty'
+              : !requestSignal.aborted && readSellerStreamState() === 'unfinished' ? 'unfinished'
+                : 'other'
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
             // A stream cut off without its end signal is a failure here too; one
             // with an error event still reports success, as it always has.
-            success: !modelNotFound && !streamUnfinished
+            success: !modelNotFound && sellerStream !== 'unfinished'
               && isRouterSuccess(responseForClient.statusCode, requestForPeer.path, retryableStatusCodesFor(gatewayAutoRoute)),
             latencyMs,
             tokens: telemetry.usage.totalTokens,
@@ -6181,25 +6186,25 @@ export class BuyerProxy {
         if (streamed) {
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
-          if (streamedEmpty && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
-          else if (streamFailed || streamUnfinished) {
+          if (sellerStream === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
+          else if (sellerStream === 'error' || sellerStream === 'unfinished') {
             // Auto-routing attributes it with the other attempts; a pinned
             // request has no other attempts, so count it here.
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
-              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(streamUnfinished))
+              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(sellerStream === 'unfinished'))
             }
           } else if (streamTiming) this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, streamTiming)
           // Headers already sent to client, can't retry
           if (!res.writableEnded) {
             res.end()
           }
-          if (streamFailed) return { done: true, interrupted: 'seller' }
+          if (sellerStream === 'error') return { done: true, interrupted: 'seller' }
           // Auto-routing logs it with the other attempts' failures.
-          if (streamUnfinished) {
+          if (sellerStream === 'unfinished') {
             if (pinned) log(`Peer ${selectedPeer.peerId.slice(0, 12)}... ended its stream without finishing the answer; counted as a failed answer.`)
-            return { done: true, interrupted: 'seller', clientAnswer: 'unfinished' }
+            return { done: true, interrupted: 'seller', sellerInterruption: 'missing-end-signal' }
           }
-          const streamResult = { done: true as const, emptyAnswer: streamedEmpty }
+          const streamResult = { done: true as const, emptyAnswer: sellerStream === 'empty' }
           // Only a completion streamed with a success status is checked further.
           if (!streamedOk || !isCompletionRequestPath(requestForPeer.path)) return streamResult
           // What the client got: the seller's own stream, unless an adapter rewrote it.

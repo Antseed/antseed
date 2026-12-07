@@ -27,6 +27,9 @@ class AnswerContent {
   /** The answer stopped at the output cap: emptiness may be the request's max_tokens, not the seller. */
   truncated = false
 
+  /** `choices`: where a stream check tracks which chat choices have finished. */
+  constructor(private readonly choices: ChatChoices | null = null) {}
+
   /** OpenAI chat or legacy completion choice, or one streamed chunk of it. */
   chatChoice(choice: Json): void {
     const parts = [asObject(choice['message']), asObject(choice['delta'])].filter((part): part is Json => part !== null)
@@ -69,7 +72,9 @@ class AnswerContent {
     if (Array.isArray(event['choices'])) {
       for (const choice of event['choices']) {
         const parsed = asObject(choice)
-        if (parsed) this.chatChoice(parsed)
+        if (!parsed) continue
+        this.choices?.feed(parsed)
+        this.chatChoice(parsed)
       }
       return
     }
@@ -131,19 +136,16 @@ class ChatChoices {
   private readonly seen = new Set<number>()
   private readonly finished = new Set<number>()
 
-  feed(event: Json): void {
-    if (!Array.isArray(event['choices'])) return
-    for (const choice of event['choices']) {
-      const parsed = asObject(choice)
-      if (!parsed) continue
-      const index = typeof parsed['index'] === 'number' ? parsed['index'] : 0
-      this.seen.add(index)
-      if (typeof parsed['finish_reason'] === 'string') this.finished.add(index)
-    }
+  /** One choice of a streamed chunk. */
+  feed(choice: Json): void {
+    const index = typeof choice['index'] === 'number' ? choice['index'] : 0
+    this.seen.add(index)
+    if (typeof choice['finish_reason'] === 'string') this.finished.add(index)
   }
 
   get ended(): boolean {
-    return this.finished.size > 0 && [...this.seen].every((index) => this.finished.has(index))
+    // Every finished choice was also seen.
+    return this.seen.size > 0 && this.seen.size === this.finished.size
   }
 }
 
@@ -170,18 +172,18 @@ function completeSseEventData(text: string): string[] {
  * What a client got from an SSE stream, to tell a whole answer from one that is
  * not. For answer attribution; only `unfinished`, read on the seller's own
  * stream, also counts against the seller (the buyer proxy's streamed branch):
- * `empty` (recognised, with no text, refusal or tool call), `no_events` (no
- * complete event with a JSON payload at all), `unfinished` (content, but no
- * complete end event: a finish reason on each of a chat stream's choices,
- * `[DONE]`, Anthropic's stop reason or `message_stop`, or the Responses
- * API's last event) or `answered`. A stream
- * too long to read, or in a format this does not recognise, counts as
- * `answered`.
+ * `empty` (recognised, with no text, refusal or tool call, and not cut at the
+ * output cap), `no_events` (no complete event with a JSON payload at all),
+ * `unfinished` (content or a cut at the output cap, but no complete end event:
+ * a finish reason on each of a chat stream's choices, `[DONE]`, Anthropic's
+ * stop reason or `message_stop`, or the Responses API's last event) or
+ * `answered`. A stream too long to read, or in a format this does not
+ * recognise, counts as `answered`.
  */
 export function streamAnswerState(contentType: string | undefined, body: Uint8Array): 'answered' | 'empty' | 'no_events' | 'unfinished' {
   if (body.length > MAX_INSPECTED_ANSWER_BYTES || !(contentType ?? '').toLowerCase().includes('text/event-stream')) return 'answered'
-  const content = new AnswerContent()
   const choices = new ChatChoices()
+  const content = new AnswerContent(choices)
   let events = 0
   let anthropicStream = false
   let ended = false
@@ -197,15 +199,16 @@ export function streamAnswerState(contentType: string | undefined, body: Uint8Ar
       events += 1
       if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) anthropicStream = true
       content.feed(event)
-      choices.feed(event)
       if (endsStream(event)) ended = true
     } catch {
       // Not JSON: judge on the rest.
     }
   }
   if (events === 0) return 'no_events'
-  if (!(content.recognised || anthropicStream) || content.truncated) return 'answered'
-  if (!content.answered) return 'empty'
+  if (!(content.recognised || anthropicStream)) return 'answered'
+  // A cut at the output cap is not judged empty (the request's own max_tokens may
+  // have caused it), but every choice of it must still have ended.
+  if (!content.answered && !content.truncated) return 'empty'
   return ended || choices.ended ? 'answered' : 'unfinished'
 }
 

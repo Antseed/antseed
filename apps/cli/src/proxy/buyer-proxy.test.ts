@@ -7543,12 +7543,15 @@ function streamingSeller(frames: string[], headers?: Record<string, string>) {
 const ROLE_FRAME = 'data: {"choices":[{"delta":{"role":"assistant","content":""}}]}\n\n'
 const TEXT_FRAME = 'data: {"choices":[{"delta":{"content":"half an answer"}}]}\n\n'
 const FINISH_FRAME = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+/** An answer cut off after its first text; the same answer, ended with its finish reason and `[DONE]`. */
+const UNFINISHED_FRAMES = [ROLE_FRAME, TEXT_FRAME]
+const COMPLETE_FRAMES = [...UNFINISHED_FRAMES, FINISH_FRAME, 'data: [DONE]\n\n']
 
 test('a stream that ends without its end signal counts against its seller, not as an answer', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  ;(proxy as any)._node.sendRequestStream = streamingSeller([ROLE_FRAME, TEXT_FRAME])
+  ;(proxy as any)._node.sendRequestStream = streamingSeller(UNFINISHED_FRAMES)
 
   const res = await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', messages: [], stream: true } }))
   assert.equal(res.statusCode, 200, 'the client got what was sent: its headers went out with the first frame')
@@ -7556,7 +7559,7 @@ test('a stream that ends without its end signal counts against its seller, not a
   assert.equal(sellerHealthOf(proxy, cheap, clock.now()).successes, 0)
 
   // The same stream with its finish frame and end marker is an answer.
-  ;(proxy as any)._node.sendRequestStream = streamingSeller([ROLE_FRAME, TEXT_FRAME, FINISH_FRAME, 'data: [DONE]\n\n'])
+  ;(proxy as any)._node.sendRequestStream = streamingSeller(COMPLETE_FRAMES)
   await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', messages: [], stream: true } }))
   const served = [cheap, pricier].map((peer) => sellerHealthOf(proxy, peer, clock.now())?.successes ?? 0)
   assert.equal(served[0]! + served[1]!, 1)
@@ -7568,14 +7571,14 @@ const choiceFrame = (index: number, delta: object, finish: string | null = null)
 const pinnedStreamCases: Array<{ name: string; frames: string[]; headers?: Record<string, string>; failures: number; successes: number; routerSuccess?: boolean }> = [
   {
     name: 'a pinned seller whose stream ends unfinished has it counted against it, and the router is told it failed',
-    frames: [ROLE_FRAME, TEXT_FRAME],
+    frames: UNFINISHED_FRAMES,
     failures: 1,
     successes: 0,
     routerSuccess: false,
   },
   {
     name: 'a stream with its finish reason and [DONE] is an answer, and the router is told so',
-    frames: [ROLE_FRAME, TEXT_FRAME, FINISH_FRAME, 'data: [DONE]\n\n'],
+    frames: COMPLETE_FRAMES,
     failures: 0,
     successes: 1,
     routerSuccess: true,
@@ -7587,7 +7590,14 @@ const pinnedStreamCases: Array<{ name: string; frames: string[]; headers?: Recor
     successes: 0,
     routerSuccess: false,
   },
-  { name: 'a stream sent without a content type and cut off also counts against its seller', frames: [ROLE_FRAME, TEXT_FRAME], headers: {}, failures: 1, successes: 0 },
+  {
+    name: 'a stream with two choices, one cut off after the other stopped at the output cap, counts against its seller',
+    frames: [choiceFrame(0, { content: 'one' }), choiceFrame(1, { content: 'two' }), choiceFrame(0, {}, 'length')],
+    failures: 1,
+    successes: 0,
+    routerSuccess: false,
+  },
+  { name: 'a stream sent without a content type and cut off also counts against its seller', frames: UNFINISHED_FRAMES, headers: {}, failures: 1, successes: 0 },
   {
     name: 'a stream that stops at the output cap, with its finish reason, is an answer',
     frames: [ROLE_FRAME, TEXT_FRAME, 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'],
@@ -7628,8 +7638,8 @@ test('a seller a routing service named, whose stream ends unfinished, does not b
       body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }], stream: true },
     }))
   }
-  assert.equal((await turn([ROLE_FRAME, TEXT_FRAME])).statusCode, 200)
+  assert.equal((await turn(UNFINISHED_FRAMES)).statusCode, 200)
   assert.equal(store.get('vpr:chat-a')?.pinnedModel, priorRoute, 'the chat keeps its route')
-  assert.equal((await turn([ROLE_FRAME, TEXT_FRAME, FINISH_FRAME, 'data: [DONE]\n\n'])).statusCode, 200)
+  assert.equal((await turn(COMPLETE_FRAMES)).statusCode, 200)
   assert.equal(store.get('vpr:chat-a')?.pinnedModel, `${peers[0]!.peerId}@model-a`, 'a whole answer from it does make it the route')
 })

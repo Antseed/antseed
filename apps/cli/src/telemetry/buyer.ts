@@ -78,7 +78,10 @@ export type AttemptFailureReason = FailureReason | 'empty_answer'
 
 /** What `_dispatchToPeer` returned for one attempt (the proxy's own result type, structurally). */
 export type AttemptResultInput =
-  | { done: true; emptyAnswer?: boolean; interrupted?: 'seller' | 'buyer' | 'cancelled'; clientAnswer?: 'empty' | 'unfinished' }
+  | {
+    done: true; emptyAnswer?: boolean; interrupted?: 'seller' | 'buyer' | 'cancelled'
+    sellerInterruption?: 'missing-end-signal'; clientAnswer?: 'empty' | 'unfinished'
+  }
   | { done: false; statusCode: number; responseBody: Buffer; errorMessage: string | null; emptyAnswer?: boolean; timedOut?: boolean }
 
 type AttemptRecord = {
@@ -233,7 +236,7 @@ export class RequestTrace {
     let httpStatus: number | undefined
     // An answer the client got empty is empty, whatever made it so.
     const emptyAnswer = result.emptyAnswer === true || (result.done && result.clientAnswer === 'empty')
-    const unfinished = result.done && result.clientAnswer === 'unfinished'
+    const unfinished = result.done && (result.clientAnswer === 'unfinished' || result.sellerInterruption === 'missing-end-signal')
     if (result.done) {
       // A video download marks the trace itself instead of returning this.
       const interrupted = result.interrupted ?? this.interrupted
