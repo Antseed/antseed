@@ -176,6 +176,18 @@ describe('BuyerPaymentManager top-up awaiting an answer', () => {
     expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
   });
 
+  it('keeps what a top-up was signed over when the same buyer replays it', async () => {
+    const { manager, mux, oldDeposit, mark } = await sessionToppedUp();
+    await manager.resendPendingReserveAuth(SELLER, mux);
+    const replayed = manager.topUpAwaitingAnswer(SELLER);
+    expect(replayed).toBeDefined();
+    expect(replayed).not.toBe(mark);
+
+    // Sent once the seller had accepted the deposit the top-up was signed over: it needed the top-up.
+    manager.noteAnsweredAfterTopUp(SELLER, replayed!, oldDeposit);
+    expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+  });
+
   it('marks a pending top-up restored after a restart when it is replayed, and again when the replay signs it anew', async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: 1_000_000 });
     try {
