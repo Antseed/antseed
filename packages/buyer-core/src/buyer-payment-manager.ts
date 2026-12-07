@@ -243,6 +243,15 @@ interface OneOffChannelState {
   ackWaiters: Array<(confirmed: boolean) => void>;
 }
 
+/**
+ * The top-up a request went out under while the buyer had not seen it in use, and what the seller
+ * had reported accepting then (see BuyerPaymentManager.sellerTimingState).
+ */
+export interface SellerTopUpMark {
+  mark: number;
+  acceptedAtSend: bigint;
+}
+
 interface PendingReserveAuthorization {
   signature: string;
   salt: string;
@@ -1595,7 +1604,7 @@ export class BuyerPaymentManager {
    * queued or running, or one was sent and is not seen in use yet (`topUp`, with what the seller
    * had reported accepting, for noteAnsweredAfterTopUp). Only seller timing reads it.
    */
-  sellerTimingState(sellerPeerId: string): { mayWaitForPayment: boolean; topUp?: { mark: number; acceptedAtSend: bigint } } {
+  sellerTimingState(sellerPeerId: string): { mayWaitForPayment: boolean; topUp?: SellerTopUpMark } {
     const mark = this.topUpAwaitingAnswer(sellerPeerId);
     if (mark !== undefined) {
       return { mayWaitForPayment: true, topUp: { mark, acceptedAtSend: this.getSellerAcceptedCumulative(sellerPeerId) } };

@@ -35,6 +35,7 @@ import {
 } from '@antseed/api-adapter';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import { buyerFault, peerFault } from './errors.js';
+import type { SellerTopUpMark } from './buyer-payment-manager.js';
 import { adaptPeerFaultErrorResponse } from './peer-error-response.js';
 
 export interface RequestStreamResponseMetadata {
@@ -296,7 +297,9 @@ export class BuyerRequestHandler {
     // Whether the latest attempt reached the wire: a create given up before it is sent was never the seller's to accept.
     let attemptSent = false;
     // The seller's top-up the latest attempt went out under, if any (see BuyerPaymentManager.sellerTimingState).
-    let attemptTopUp: { mark: number; acceptedAtSend: bigint } | undefined;
+    let attemptTopUp: SellerTopUpMark | undefined;
+    // Payment state for paid work: request counts, top-up marks (see beginPaidRequest, sellerTimingState).
+    const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
       const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
@@ -422,7 +425,7 @@ export class BuyerRequestHandler {
         // A paid request can wait at the seller for a reserve to land on-chain. When it may, the
         // wait cannot be told apart from the seller's own time.
         attemptTopUp = undefined;
-        const timing = isFreeService ? undefined : negotiator?.bpm?.sellerTimingState(peer.peerId);
+        const timing = negotiator ? bpm?.sellerTimingState(peer.peerId) : undefined;
         attemptTopUp = timing?.topUp;
         options?.onSellerStart?.(timing?.mayWaitForPayment ? null : Date.now());
       } catch (error) {
@@ -541,7 +544,6 @@ export class BuyerRequestHandler {
     });
 
     // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest).
-    const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
     // A control-plane call is never charged, so it is not named to the payment manager.
     const paidRequestId = negotiator ? req.requestId : undefined;
     // Provider video APIs may use HTTP 402 for their own errors; only start
