@@ -8,18 +8,20 @@ import {
   renderCanonicalResponseToOpenAIResponsesBody,
   type CanonicalLlmResponse,
 } from './canonical.js';
-import { encodeJson, encodeText, extractErrorMessage, parseJsonObject } from './utils.js';
+import { encodeJson, encodeText, extractErrorMessage, parseJsonObject, reasoningUsageFields, type ReportedUsage } from './utils.js';
 
 export interface ServiceApiResponseTransformOptions {
   from: ServiceApiProtocol;
   to: ServiceApiProtocol;
   streamRequested?: boolean;
   fallbackModel?: string | null;
+  /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
+  includeReasoning?: boolean;
 }
 
 type ResponseNormalizer = (
   body: Record<string, unknown>,
-  fallbacks: { id: string; model: string },
+  fallbacks: { id: string; model: string; requestedModel?: string | null },
 ) => CanonicalLlmResponse;
 type ResponseRenderer = (response: CanonicalLlmResponse) => Record<string, unknown>;
 
@@ -52,10 +54,13 @@ export function transformResponse(
     return transformErrorResponse(response, parsed, options);
   }
 
-  const canonical = normalize(parsed, {
+  const normalized = normalize(parsed, {
     id: fallbackResponseId(response.requestId, options.to),
     model: options.fallbackModel ?? 'unknown',
+    requestedModel: options.fallbackModel ?? null,
   });
+  const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
+  const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
   const body = render(canonical);
 
   if (options.streamRequested) {
@@ -153,7 +158,7 @@ function renderCanonicalResponseStream(
 
 function buildAnthropicMessagesStream(
   body: Record<string, unknown>,
-  usage: { inputTokens: number; outputTokens: number },
+  usage: ReportedUsage,
 ): Uint8Array {
   const content = Array.isArray(body.content) ? body.content as Record<string, unknown>[] : [];
   const chunks: string[] = [];
@@ -172,28 +177,28 @@ function buildAnthropicMessagesStream(
   });
 
   for (const [index, block] of content.entries()) {
-    const isText = block.type === 'text';
-    pushEvent('content_block_start', {
-      type: 'content_block_start',
-      index,
-      content_block: isText
-        ? { type: 'text', text: '' }
-        : { type: 'tool_use', id: block.id, name: block.name, input: {} },
-    });
-    pushEvent('content_block_delta', {
-      type: 'content_block_delta',
-      index,
-      delta: isText
-        ? { type: 'text_delta', text: block.text }
-        : { type: 'input_json_delta', partial_json: JSON.stringify(block.input ?? {}) },
-    });
+    let contentBlock: Record<string, unknown>;
+    const deltas: Record<string, unknown>[] = [];
+    if (block.type === 'thinking') {
+      contentBlock = { type: 'thinking', thinking: '', signature: '' };
+      deltas.push({ type: 'thinking_delta', thinking: block.thinking }, { type: 'signature_delta', signature: block.signature });
+    } else if (block.type === 'text') {
+      contentBlock = { type: 'text', text: '' };
+      deltas.push({ type: 'text_delta', text: block.text });
+    } else {
+      contentBlock = { type: 'tool_use', id: block.id, name: block.name, input: {} };
+      deltas.push({ type: 'input_json_delta', partial_json: JSON.stringify(block.input ?? {}) });
+    }
+    pushEvent('content_block_start', { type: 'content_block_start', index, content_block: contentBlock });
+    for (const delta of deltas) pushEvent('content_block_delta', { type: 'content_block_delta', index, delta });
     pushEvent('content_block_stop', { type: 'content_block_stop', index });
   }
 
   pushEvent('message_delta', {
     type: 'message_delta',
     delta: { stop_reason: body.stop_reason ?? null, stop_sequence: null },
-    usage: { output_tokens: usage.outputTokens },
+    // As the Messages API does: the reasoning breakdown comes with the final message_delta.
+    usage: { output_tokens: usage.outputTokens, ...reasoningUsageFields(usage, 'anthropic-messages') },
   });
   pushEvent('message_stop', { type: 'message_stop' });
   return encodeText(chunks.join(''));
@@ -220,6 +225,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
 
   pushChunk({ role: 'assistant', content: '' });
 
+  if (response.reasoning) pushChunk({ reasoning_content: response.reasoning });
   let toolCallIndex = 0;
   for (const item of response.output) {
     if (item.type === 'text') {
@@ -243,6 +249,7 @@ function buildOpenAIChatStream(response: CanonicalLlmResponse): Uint8Array {
     prompt_tokens: response.usage.inputTokens,
     completion_tokens: response.usage.outputTokens,
     total_tokens: response.usage.inputTokens + response.usage.outputTokens,
+    ...reasoningUsageFields(response.usage, 'openai-chat-completions'),
   });
   chunks.push('data: [DONE]\n\n');
   return encodeText(chunks.join(''));
@@ -324,6 +331,12 @@ function buildOpenAIResponsesStream(body: Record<string, unknown>): Uint8Array {
         name: outputItem.name,
         arguments: argumentsText,
       });
+      pushEvent('response.output_item.done', { output_index: outputIndex, item: outputItem });
+      continue;
+    }
+
+    if (outputItem.type === 'reasoning') {
+      pushEvent('response.output_item.added', { output_index: outputIndex, item: { ...outputItem, content: [] } });
       pushEvent('response.output_item.done', { output_index: outputIndex, item: outputItem });
     }
   }

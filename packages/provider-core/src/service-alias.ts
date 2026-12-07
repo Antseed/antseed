@@ -30,7 +30,7 @@ export function normalizeServiceModelMap(
 ): Record<string, string> | undefined {
   const out: Record<string, string> = {};
   for (const [serviceRaw, modelRaw] of Object.entries(parsed)) {
-    const service = serviceRaw.trim().toLowerCase();
+    const service = serviceAliasKey(serviceRaw);
     if (!service) continue;
     if (typeof modelRaw !== 'string' || !modelRaw.trim()) {
       throw new Error(`${key} entry "${serviceRaw}" must map to a non-empty string`);
@@ -39,4 +39,23 @@ export function normalizeServiceModelMap(
   }
 
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** A service's key in an alias map, as `normalizeServiceModelMap` writes it. */
+export function serviceAliasKey(service: string): string {
+  return service.trim().toLowerCase();
+}
+
+/**
+ * The groups of services that share one alias map key, in order: they differ only by case or surrounding spaces, so an
+ * alias map gives each group one model.
+ */
+export function serviceAliasGroups(services: readonly string[]): string[][] {
+  const byKey = new Map<string, string[]>();
+  for (const service of services) {
+    const group = byKey.get(serviceAliasKey(service)) ?? [];
+    group.push(service);
+    byKey.set(serviceAliasKey(service), group);
+  }
+  return [...byKey.values()].filter(group => group.length > 1);
 }

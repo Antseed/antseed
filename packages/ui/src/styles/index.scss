@@ -123,6 +123,8 @@ body {
   border-color: var(--as-border-strong);
   color: var(--as-text-primary);
 
+  /* An app that turns off the fade (`--as-button-disabled-opacity`) mutes the text instead, or it reads as enabled. */
+  &:disabled { color: var(--as-button-disabled-text, var(--as-text-primary)); }
   &:hover:not(:disabled) { background: var(--as-bg-hover); }
 }
 
@@ -130,6 +132,7 @@ body {
   background: transparent;
   color: var(--as-text-secondary);
 
+  &:disabled { color: var(--as-button-disabled-text, var(--as-text-secondary)); }
   &:hover:not(:disabled) {
     background: var(--as-bg-hover);
     color: var(--as-text-primary);

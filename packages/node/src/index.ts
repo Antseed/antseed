@@ -83,6 +83,7 @@ export {
   type RoutingWireProtocol,
 } from '@antseed/protocol/routing';
 export * from '@antseed/protocol/irp';
+export { isReasoningEffort } from '@antseed/protocol/reasoning';
 
 // Types (re-export everything)
 export * from './types/index.js';
@@ -109,6 +110,7 @@ export { VIDEO_JOB_HOLD_CODES, type VideoJobHoldCode } from '@antseed/protocol/m
 export { adaptPeerFaultErrorResponse, describeFreeTierLimit, FREE_TIER_EXHAUSTED_ERROR_ID, isFreeTierExhaustedResponse, nextFreeTierStakeTier, readFreeTierLimit, VIDEO_PRICE_HEADER, VIDEO_JOB_RETIRED_HEADER, VIDEO_DELIVERED_HEADER, VIDEO_DELIVERY_UNRECORDED } from '@antseed/buyer-core';
 export type { FreeTierLimit, FreeTierLimitStakeTier } from '@antseed/buyer-core';
 export { reconcileStoredChannels, type ChannelReconcileResult, type LivePaymentSessions } from '@antseed/buyer-core';
+// The verifier's output-token checks read a seller's signed answer exactly as the buyer bills it.
 export { usageForBilling } from '@antseed/buyer-core';
 
 // Submodule re-exports (commonly used)
@@ -259,7 +261,7 @@ export {
   type SweepProfitEstimate,
   type SweepEventConfirmation,
 } from './payments/evm/deposit-relay-client.js';
-export { DepositRelayer, type DepositRelayerConfig, type SweepHandleResult } from './payments/deposit-relayer.js';
+export { DepositRelayer, type DepositRelayerConfig, type SweepHandleResult, type SweepRelayFailure } from './payments/deposit-relayer.js';
 export { ChannelsClient, type ChannelsClientConfig, type ChannelInfo, type AgentStats } from './payments/evm/channels-client.js';
 export {
   FreeUsageClient,

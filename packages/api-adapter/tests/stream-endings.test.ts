@@ -661,13 +661,15 @@ describe('an answer cut at a limit, for a Responses client', () => {
       typed('message_stop', {}),
     ]);
     const final = JSON.parse(events.at(-2)!.data) as Json;
-    expect(final.response.output.map((item: Json) => [item.type, item.status])).toEqual([['message', 'incomplete'], ['function_call', 'completed']]);
+    // Items are listed in the order the model wrote them: the tool call first.
+    expect(final.response.output.map((item: Json) => [item.type, item.status])).toEqual([['function_call', 'completed'], ['message', 'incomplete']]);
   });
 
   // The message is rendered before the tool calls, but here the model wrote it after one and was cut in it.
   it('marks text cut after a finished tool call incomplete, not the tool call', () => {
-    const statuses = (output: Json[]) => output.map((item) => [item.type, item.status]);
-    const cutInText = [['message', 'incomplete'], ['function_call', 'completed']];
+    // Each item's status, whatever order a path lists the items in.
+    const statuses = (output: Json[]) => output.map((item) => [item.type, item.status]).sort();
+    const cutInText = [['function_call', 'completed'], ['message', 'incomplete']];
     const body = messagesBody('max_tokens');
     body.content = [{ type: 'tool_use', id: 'call_1', name: 'read', input: { path: 'a' } }, { type: 'text', text: 'The answer is' }];
     const answer = JSON.parse(decoder.decode(transformResponse(response(body), { from: MESSAGES, to: RESPONSES, fallbackModel: 'm' })!.body)) as Json;

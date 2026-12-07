@@ -1,5 +1,5 @@
 import type { AntseedProviderPlugin, Provider, ProviderRequestRefusal, SerializedHttpRequest, ServiceCapabilities, ServiceHealthStatus, UpstreamAccountStatus, VideoInputKind } from '@antseed/node';
-import { MAX_SERVICE_NAME_LENGTH, VIDEO_DOWNLOAD_STREAM_HEADER, VIDEO_DOWNLOAD_STREAM_VERSION, validateServiceCapabilityFields } from '@antseed/node';
+import { validateServiceCapabilityFields } from '@antseed/node';
 import { audioSourceLengthProblem, nativeVideoRoute, parseJsonObject, referenceVideoPriceProblem, requestService, videoSourceLengthProblem } from '@antseed/api-adapter';
 import {
   FAL_PLATFORM_URL,
@@ -8,21 +8,33 @@ import {
   falErrorReason,
   falUpstreamAccountStatus,
   isFalEndpointId,
-  parseCsv,
   parseServiceAliasMap,
   parseServiceCapabilitiesJson,
-  parseServiceUnitBillingModelsJson,
+  MAX_CONCURRENCY_CONFIG_FIELD,
+  parseMaxConcurrency,
+  parseMinBalanceUsd,
+  parseRequiredUnitPricing,
+  UNIT_BILLING_MODELS_CONFIG_FIELD,
+  MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
   createVideoResponseStreamer,
+  parseMaxVideoDownloads,
   readFalAccount,
   readFalModelStatuses,
+  readCompleteVideoJson,
   readVideoJson as readJson,
+  VideoJsonTooLargeError,
+  VideoFile,
+  retrieveVideo,
   videoDownloadError as error,
-  videoDownloadSignal,
   videoJsonResponse as json,
   videoSubmitTimeoutMs,
+  videoProviderBaseUrl,
+  videoProviderServices,
 } from '@antseed/provider-core';
 
 export const FAL_DEFAULT_BASE_URL = 'https://queue.fal.run';
+/** The statuses of a completed job's result that end it whatever their body: fal refused the job, or no longer has it. */
+const FAL_JOB_ENDED_STATUSES: ReadonlySet<number> = new Set([400, 404, 410, 422]);
 export { FAL_PLATFORM_URL, FAL_SCHEMA_URL, falErrorReason };
 
 /** fal error types that a COMPLETED job's result keeps answering: the job failed, so retrying never delivers it. */
@@ -36,7 +48,6 @@ function isFalJobFailure(body: Record<string, unknown> | null): boolean {
 export const FAL_STORAGE_URL = 'https://rest.fal.ai/storage/upload/initiate?storage_type=fal-cdn-v3';
 
 const PROTOCOL = 'fal-video';
-const MAX_ACTIVE_DOWNLOADS = 2;
 
 /** What an endpoint's fal input schema says about its fields. */
 export interface FalInputSchema {
@@ -307,9 +318,10 @@ const plugin: AntseedProviderPlugin = {
     { key: 'FAL_VIDEO_API_KEY', label: 'fal API Key', type: 'secret', required: true },
     { key: 'ANTSEED_ALLOWED_SERVICES', label: 'Services', type: 'string[]', required: true },
     { key: 'ANTSEED_SERVICE_ALIAS_MAP_JSON', label: 'Service Aliases', type: 'string', description: 'JSON map of announced service → fal endpoint ID' },
-    { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Unit Pricing', type: 'string', required: true },
+    UNIT_BILLING_MODELS_CONFIG_FIELD,
     { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Capabilities', type: 'string' },
-    { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Concurrency', type: 'number', default: 10 },
+    MAX_CONCURRENCY_CONFIG_FIELD,
+    MAX_VIDEO_DOWNLOADS_CONFIG_FIELD,
     {
       key: 'FAL_VIDEO_MIN_BALANCE_USD',
       label: 'Minimum Balance (USD)',
@@ -321,30 +333,20 @@ const plugin: AntseedProviderPlugin = {
   createProvider(config): Provider {
     const apiKey = config['FAL_VIDEO_API_KEY']?.trim();
     if (!apiKey) throw new Error('FAL_VIDEO_API_KEY is required');
-    const baseUrl = (config['FAL_VIDEO_BASE_URL']?.trim() || FAL_DEFAULT_BASE_URL).replace(/\/+$/, '');
-    const url = new URL(baseUrl);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-      throw new Error('FAL_VIDEO_BASE_URL must be an HTTP(S) URL without credentials, query, or fragment');
-    }
+    const baseUrl = videoProviderBaseUrl(config['FAL_VIDEO_BASE_URL'], FAL_DEFAULT_BASE_URL, 'FAL_VIDEO_BASE_URL');
 
-    const services = parseCsv(config['ANTSEED_ALLOWED_SERVICES']);
-    if (services.length === 0) throw new Error('ANTSEED_ALLOWED_SERVICES is required');
-    const tooLong = services.find(service => service.length > MAX_SERVICE_NAME_LENGTH);
-    if (tooLong) throw new Error(`Service ID is longer than ${MAX_SERVICE_NAME_LENGTH} characters: ${tooLong}`);
+    const services = videoProviderServices(config['ANTSEED_ALLOWED_SERVICES']);
     // A service is the fal endpoint it names, unless the alias map sends it to another.
     const aliases = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
     const endpointOf = (service: string) => aliases?.[service.toLowerCase()] ?? service;
     const invalid = services.find(service => !isFalEndpointId(endpointOf(service)));
     if (invalid) throw new Error(`Invalid fal endpoint ID: ${endpointOf(invalid)}`);
-    const serviceUnitBillingModels = parseServiceUnitBillingModelsJson(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']);
-    const missingPricing = services.find(service => !serviceUnitBillingModels?.[service]?.[PROTOCOL]);
-    if (missingPricing) throw new Error(`Missing ${PROTOCOL} unit pricing for ${missingPricing}`);
-    const maxConcurrency = Number(config['ANTSEED_MAX_CONCURRENCY'] ?? 10);
-    if (!Number.isSafeInteger(maxConcurrency) || maxConcurrency < 1) throw new Error('ANTSEED_MAX_CONCURRENCY must be a positive integer');
+    const serviceUnitBillingModels = parseRequiredUnitPricing(config, services, PROTOCOL);
+    const maxConcurrency = parseMaxConcurrency(config);
+    const maxDownloads = parseMaxVideoDownloads(config);
     const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
     const authorization = `Key ${apiKey}`;
-    const minBalanceUsd = Number(config['FAL_VIDEO_MIN_BALANCE_USD'] ?? 0);
-    if (!Number.isFinite(minBalanceUsd) || minBalanceUsd < 0) throw new Error('FAL_VIDEO_MIN_BALANCE_USD must be a non-negative number');
+    const minBalanceUsd = parseMinBalanceUsd(config, 'FAL_VIDEO_MIN_BALANCE_USD');
     const warned = new Set<string>();
     const warnOnce = (message: string) => {
       if (warned.has(message)) return;
@@ -500,7 +502,7 @@ const plugin: AntseedProviderPlugin = {
       }
     };
 
-    const streamUpstream = createVideoResponseStreamer(MAX_ACTIVE_DOWNLOADS);
+    const streamUpstream = createVideoResponseStreamer(maxDownloads);
 
     return {
       name: 'fal-video',
@@ -541,15 +543,9 @@ const plugin: AntseedProviderPlugin = {
         const { videoRoute, service } = route(request);
         if (videoRoute?.action !== 'retrieve') return handleRequest(request);
         if (!service || !videoRoute.resourceId) return error(request, 400, 'unsupported_video_request', 'Unsupported video service or request_id');
-        if (request.headers[VIDEO_DOWNLOAD_STREAM_HEADER] !== VIDEO_DOWNLOAD_STREAM_VERSION || !callbacks.signal) {
-          return error(request, 400, 'unsupported_video_download', 'A streaming video download is required');
-        }
-
-        const download = videoDownloadSignal(callbacks.signal);
         const requestUrl = `${baseUrl}/${falAppId(endpointOf(service))}/requests/${videoRoute.resourceId}`;
-        const get = (target: string) => fetch(target, { headers: { authorization }, redirect: 'error', signal: download.signal });
-        let streaming = false;
-        try {
+        return retrieveVideo(request, callbacks, streamUpstream, 'fal', async (signal) => {
+          const get = (target: string) => fetch(target, { headers: { authorization }, redirect: 'error', signal });
           const statusResponse = await get(`${requestUrl}/status`);
           const status = await readJson(statusResponse);
           if (statusResponse.status === 404) return error(request, 404, 'resource_not_found', 'Video job not found');
@@ -562,13 +558,33 @@ const plugin: AntseedProviderPlugin = {
           }
 
           const resultResponse = await get(requestUrl);
-          const result = await readJson(resultResponse);
+          const unavailable = () => error(request, 502, 'video_result_unavailable', 'fal result is temporarily unavailable');
+          // A 401 or 403 is about this fetch (the key, or an edge in front of
+          // fal), not the job, which fal just reported complete: whatever its
+          // body says, it is not read.
+          if (resultResponse.status === 401 || resultResponse.status === 403) {
+            await resultResponse.body?.cancel().catch(() => {});
+            return unavailable();
+          }
+          // A temporary fal error must not end the job: FAILED releases its
+          // payment channel, and the next retrieve may still deliver the video.
+          const temporary = resultResponse.status === 408 || resultResponse.status === 429 || resultResponse.status >= 500;
+          let result: Record<string, unknown> | null;
+          try {
+            result = await readCompleteVideoJson(resultResponse);
+          } catch (err) {
+            if (!(err instanceof VideoJsonTooLargeError)) throw err;
+            // A result too large to read says only its status. Only a status that means fal refused the job or no longer
+            // has it is final on its own, so the job ends without a reason; any other is unread, and the buyer polls again.
+            if (!FAL_JOB_ENDED_STATUSES.has(resultResponse.status)) return unavailable();
+            result = null;
+          }
           if (!resultResponse.ok) {
-            // A temporary fal error must not end the job: FAILED releases its
-            // payment channel, and the next retrieve may still deliver the video.
-            if ((resultResponse.status === 408 || resultResponse.status === 429 || resultResponse.status >= 500) && !isFalJobFailure(result)) {
-              return error(request, 502, 'video_result_unavailable', 'fal result is temporarily unavailable');
-            }
+            // Only fal's documented 500 downstream_service_error is a temporary status that ends the job.
+            if (temporary && !(resultResponse.status === 500 && isFalJobFailure(result))) return unavailable();
+            // An answer without fal's reason (empty, `{}`, or not JSON: an edge's page) says only its status, as an unread
+            // one does: only a status that means fal refused the job or no longer has it is final on its own.
+            if (falErrorReason(result) === undefined && !FAL_JOB_ENDED_STATUSES.has(resultResponse.status)) return unavailable();
             // fal reports a job it refused (bad input, content checks) as COMPLETED and answers its result with
             // a 4xx; a job whose result is already gone answers 404 "Request not found". A job whose model failed
             // behind fal is COMPLETED too, and its result answers 500 downstream_service_error on every fetch.
@@ -583,15 +599,10 @@ const plugin: AntseedProviderPlugin = {
             return error(request, 502, 'video_download_unavailable', 'fal result has no video');
           }
           // fal media URLs are public; never send the seller key to them.
-          const file = await fetch(video.url, { headers: { 'accept-encoding': 'identity' }, signal: download.signal });
-          streaming = true;
-          return await streamUpstream(request, file, callbacks, download);
-        } catch (cause) {
-          if (streaming) throw cause;
-          return error(request, download.signal.aborted ? 504 : 502, 'video_download_failed', 'Could not retrieve video from fal');
-        } finally {
-          download.done();
-        }
+          // fal's result links have been fetched following redirects; only https ones are followed.
+          // Fetched only once a download slot is free, so a busy seller never opens the file.
+          return VideoFile.at(video.url, signal, { followHttpsRedirects: true });
+        });
       },
     };
   },

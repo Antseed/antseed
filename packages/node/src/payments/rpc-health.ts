@@ -14,6 +14,8 @@
  * the RPC answers again. `probeNow()` runs a single re-check on demand.
  */
 
+import { withUrlCredentials } from './evm/base-evm-client.js';
+
 export type RpcHealthState = 'unknown' | 'ready' | 'unreachable';
 
 export interface RpcHealthStatus {
@@ -39,20 +41,23 @@ const DEFAULT_PROBE_TIMEOUT_MS = 1_500;
 const DEFAULT_RETRY_BASE_MS = 5_000;
 const DEFAULT_RETRY_MAX_MS = 60_000;
 
-/** POST eth_chainId to one endpoint; true only for a well-formed 0x result. */
-export async function probeRpcEndpoint(rpcUrl: string, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS): Promise<boolean> {
+/** POST eth_chainId to one endpoint. Without an expected chain id, success requires a string result starting with 0x; with one, the parsed result must also match it. */
+export async function probeRpcEndpoint(rpcUrl: string, timeoutMs = DEFAULT_PROBE_TIMEOUT_MS, expectedChainId?: number): Promise<boolean> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(rpcUrl, {
+    const { url, headers } = withUrlCredentials(rpcUrl, { 'content-type': 'application/json' });
+    const response = await fetch(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] }),
+      redirect: 'error',
       signal: controller.signal,
     });
     if (!response.ok) return false;
     const payload = await response.json() as { result?: unknown };
-    return typeof payload.result === 'string' && payload.result.startsWith('0x');
+    if (typeof payload.result !== 'string' || !payload.result.startsWith('0x')) return false;
+    return expectedChainId === undefined || BigInt(payload.result) === BigInt(expectedChainId);
   } catch {
     return false;
   } finally {
@@ -151,13 +156,11 @@ export class RpcHealthMonitor {
 
   private async _probeOnce(): Promise<boolean> {
     let ok = false;
-    let lastError: string | null = null;
     for (const url of this._rpcUrls) {
       if (await probeRpcEndpoint(url, this._probeTimeoutMs)) {
         ok = true;
         break;
       }
-      lastError = `no eth_chainId response from ${url} within ${this._probeTimeoutMs}ms`;
     }
     this._attempts += 1;
     this._lastCheckedAt = Date.now();
@@ -177,7 +180,8 @@ export class RpcHealthMonitor {
       }
     } else {
       this._state = 'unreachable';
-      this._lastError = lastError;
+      // Every endpoint failed; the last one is named by position, since a fallback URL can be a secret.
+      this._lastError = `no eth_chainId response from RPC endpoint ${this._rpcUrls.length} within ${this._probeTimeoutMs}ms`;
     }
     return ok;
   }
