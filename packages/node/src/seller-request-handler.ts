@@ -266,7 +266,7 @@ const DEFAULT_CATCH_UP_WAIT_MS = 5_000;
 /** How long a request waits for a closing channel's close() to land before it is answered. */
 const CLOSING_CHANNEL_WAIT_MS = 15_000;
 /** How long a request at the reserve ceiling waits for a running top-up before a retryable answer. */
-const TOP_UP_WAIT_MS = 15_000;
+export const TOP_UP_WAIT_MS = 15_000;
 /** After a top-up lands, how long a request waits for the auths parked behind it to apply. */
 const PARKED_AUTH_GRACE_MS = 1_000;
 /** A request's buyer-limit reservation, its estimated size, and the tokens it is finished with. */

@@ -483,6 +483,7 @@ export {
   type AdaptiveOrder,
   type ReportedPerformance,
 } from './routing/seller-health.js';
+export { TOP_UP_WAIT_MS as SELLER_TOP_UP_WAIT_MS } from './seller-request-handler.js';
 
 export type { AntseedPlugin, AntseedProviderPlugin, AntseedRouterPlugin, AntseedVerifierPlugin, Prover, VerifyContext, VerifyResult, ClaimResult, SellerRequest, SellerResponse, PluginConfigKey, ConfigField } from './interfaces/plugin.js'
 export { ANTSEED_ATTEST_PATH, ANTSEED_CHANNEL_BINDING_HEADER } from './interfaces/plugin.js'

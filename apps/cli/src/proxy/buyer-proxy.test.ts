@@ -7350,17 +7350,25 @@ const abortableSleep = (ms: number, signal: AbortSignal) => new Promise<void>((r
   signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason) }, { once: true })
 })
 
-/** Two model sellers on a mocked clock; the cheaper answers in a second, so its own deadline is the 30 s floor. */
-function proxyWithOneSecondSeller(t: TestContext) {
+/**
+ * Two model sellers on a mocked clock. The cheaper one starts answering in `usualMs` and generates
+ * so fast its own deadline is four times that, never under 30 s: 30 s for the default second.
+ */
+function proxyWithSeller(t: TestContext, usualMs = 1_000) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 1_000, outputTokens: 0, streamed: false })
+  for (let i = 0; i < 3; i += 1) {
+    (proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: usualMs, streamMs: 1_000, outputTokens: 1_000_000, streamed: true })
+  }
   return { clock, cheap, pricier, proxy }
 }
 
-/** Sends a model request, moving the mocked clock a second at a time (a minute at most) until it is answered. */
+/**
+ * Sends a model request, moving the mocked clock a second at a time until it is answered. Fails
+ * after a minute of that clock: nothing moves the clock after that, so it would never be answered.
+ */
 async function invokeOnSellerDeadlineClock(t: TestContext, proxy: BuyerProxy) {
   let done = false
   const pending = invokeProxy(proxy, modelRequest()).finally(() => { done = true })
@@ -7368,6 +7376,8 @@ async function invokeOnSellerDeadlineClock(t: TestContext, proxy: BuyerProxy) {
     for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve))
     t.mock.timers.tick(1_000)
   }
+  for (let i = 0; i < 10 && !done; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  assert.ok(done, 'the request was not answered within a minute of the test clock')
   return pending
 }
 
@@ -7376,7 +7386,7 @@ for (const [name, sellerStartAfterPayment] of [
   ['the seller may hold the attempt for a payment', () => null],
 ] as const) {
   test(`a payment wait does not count against the seller's own deadline when ${name}`, async (t) => {
-    const { clock, cheap, proxy } = proxyWithOneSecondSeller(t)
+    const { clock, cheap, proxy } = proxyWithSeller(t)
     const attempts: string[] = []
     ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
       attempts.push(peer.peerId)
@@ -7397,8 +7407,8 @@ for (const [name, sellerStartAfterPayment] of [
   })
 }
 
-test(`an attempt the seller may hold for a payment still gets the seller's own deadline from its send`, async (t) => {
-  const { clock, cheap, pricier, proxy } = proxyWithOneSecondSeller(t)
+test(`an attempt the seller may hold for a payment still gets a deadline from its send: the seller's own and the top-up hold`, async (t) => {
+  const { clock, cheap, pricier, proxy } = proxyWithSeller(t)
   const attempts: string[] = []
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
     attempts.push(peer.peerId)
@@ -7406,8 +7416,8 @@ test(`an attempt the seller may hold for a payment still gets the seller's own d
     if (peer.peerId === cheap.peerId) {
       await abortableSleep(5_000, options.signal)
       options.onSellerStart?.(null)
-      // Silent for 40 s after that send: past the seller's 30 s.
-      await abortableSleep(40_000, options.signal)
+      // Silent for 50 s after that send: past the seller's 30 s and the 15 s it may hold a request for a top-up.
+      await abortableSleep(50_000, options.signal)
     }
     return jsonResponse(request.requestId, 200, answer())
   }
@@ -7419,8 +7429,32 @@ test(`an attempt the seller may hold for a payment still gets the seller's own d
   assert.match(sellerHealthOf(proxy, cheap, clock.now()).lastFailureReason, /no answer within \d+s/)
 })
 
+test(`a seller holding an attempt for a top-up, then answering within its own deadline, is not given up on`, async (t) => {
+  // A seller that usually starts in 10 s: its own deadline is 40 s.
+  const { clock, cheap, proxy } = proxyWithSeller(t, 10_000)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
+    attempts.push(peer.peerId)
+    if (peer.peerId === cheap.peerId) {
+      // The seller may hold this attempt while a top-up mines.
+      options.onSellerStart?.(null)
+      // It holds it the full 15 s, then answers in 30 s: 45 s from the send.
+      await abortableSleep(15_000 + 30_000, options.signal)
+    } else {
+      options.onSellerStart?.(Date.now())
+    }
+    return jsonResponse(request.requestId, 200, answer())
+  }
+
+  const res = await invokeOnSellerDeadlineClock(t, proxy)
+
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(attempts, [cheap.peerId], 'the seller was given up on while it held the attempt for a top-up')
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0)
+})
+
 test(`the seller's own deadline stops while the buyer negotiates its 402`, async (t) => {
-  const { clock, cheap, proxy } = proxyWithOneSecondSeller(t)
+  const { clock, cheap, proxy } = proxyWithSeller(t)
   const attempts: string[] = []
   ;(proxy as any)._node.sendRequest = async (
     peer: PeerInfo,

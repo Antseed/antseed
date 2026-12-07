@@ -53,6 +53,7 @@ import {
   type ResponseAuthEvent,
   type AdaptiveRouteScore,
   type SellerSuccessSample,
+  SELLER_TOP_UP_WAIT_MS,
   type RouteRequestShape,
   type PeerInfo,
   buildNetworkServiceOffers,
@@ -6007,20 +6008,23 @@ export class BuyerProxy {
       if (attemptTimer) clearTimeout(attemptTimer)
       attemptTimer = null
     }
-    const startAttemptTimer = (): void => {
+    const startAttemptTimer = (heldMs = 0): void => {
       stopAttemptTimer()
       if (!attemptTimeoutMs) return
-      attemptTimer = setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s, about 4x this seller's usual time`)), attemptTimeoutMs)
+      const deadlineMs = attemptTimeoutMs + heldMs
+      const reason = `no answer within ${Math.round(deadlineMs / 1000)}s, about 4x this seller's usual time${heldMs ? ' and the time it may hold a request for a top-up' : ''}`
+      attemptTimer = setTimeout(() => attemptAbort.abort(new Error(reason)), deadlineMs)
       attemptTimer.unref?.()
     }
     startAttemptTimer()
     /** The seller's own time up to `at`; null when the answer cannot be timed. */
     const sellerElapsedMs = (at: number): number | null => sellerStartedAt === null ? null : at - sellerStartedAt
     // Restarted for every attempt sent, so payment waits before it don't count. One the seller
-    // may hold for a payment (not timed) keeps a deadline from its send, as the whole request had.
+    // may hold for a payment (not timed) runs from its send too, with the longest the seller holds
+    // a request for a top-up on top, so a seller that holds it and then answers in its usual time is kept.
     const onSellerStart = (at: number | null): void => {
       sellerStartedAt = at
-      startAttemptTimer()
+      startAttemptTimer(at === null ? SELLER_TOP_UP_WAIT_MS : 0)
     }
     // While the buyer negotiates a 402 (signs, reserves, waits for the lock) no attempt is out:
     // the seller's deadline stops, and starts again with the retry.
