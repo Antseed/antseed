@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { transformResponse } from '../src/response-transform.js';
+import { transformResponse, transformResponseWithOutcome } from '../src/response-transform.js';
 import { createStreamingAdapter, type ServiceApiStreamTransformOptions } from '../src/stream-transform.js';
 import { parseSseBuffer } from '../src/utils.js';
 
@@ -173,5 +173,39 @@ describe('a whole chat answer streamed to a Responses client', () => {
     const refusal = terminal(streamed({ content: null, refusal: 'I can not help with that.' }));
     expect(refusal.map((e) => e.type)).toEqual(['response.completed']);
     expect(JSON.stringify(refusal[0]!.response!.output)).toContain('I can not help with that.');
+  });
+
+  it('reports its noAnswer verdict for buffered Responses replies', () => {
+    const outcome = (body: Record<string, unknown>, options: { from?: 'openai-chat-completions' | 'anthropic-messages'; to?: 'openai-responses' | 'anthropic-messages'; streamRequested?: boolean; statusCode?: number } = {}) =>
+      transformResponseWithOutcome(
+        { requestId: 'r', statusCode: options.statusCode ?? 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(body)) },
+        { from: options.from ?? 'openai-chat-completions', to: options.to ?? 'openai-responses', streamRequested: options.streamRequested ?? true, fallbackModel: 'example-model' },
+      )!;
+
+    expect(outcome({ id: 'chatcmpl-x', object: 'chat.completion', model: 'example-model', choices: [] }).noAnswer).toBe(true);
+    expect(outcome({ id: 'chatcmpl-x', object: 'chat.completion', model: 'example-model', choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'stop' }] }).noAnswer).toBe(true);
+    expect(outcome({ id: 'chatcmpl-x', object: 'chat.completion', model: 'example-model', choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'content_filter' }] }).noAnswer).toBe(false);
+    expect(outcome({ id: 'chatcmpl-x', object: 'chat.completion', model: 'example-model', choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'length' }] }).noAnswer).toBe(false);
+    expect(outcome({ id: 'chatcmpl-x', object: 'chat.completion', model: 'example-model', choices: [{ index: 0, message: { role: 'assistant', content: 'Hi.' }, finish_reason: 'stop' }] }).noAnswer).toBe(false);
+    expect(outcome({ id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [], stop_reason: 'pause_turn' }, { from: 'anthropic-messages' }).noAnswer).toBe(false);
+    expect(outcome({ id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [], stop_reason: 'end_turn' }, { from: 'anthropic-messages' }).noAnswer).toBe(true);
+    expect(outcome({ id: 'chatcmpl-x', object: 'chat.completion', model: 'example-model', choices: [] }, { streamRequested: false }).noAnswer).toBe(true);
+    expect(outcome({ id: 'chatcmpl-x', object: 'chat.completion', model: 'example-model', choices: [] }, { to: 'anthropic-messages' }).noAnswer).toBeUndefined();
+    expect(outcome({ error: { message: 'boom' } }, { statusCode: 500 }).noAnswer).toBeUndefined();
+  });
+
+  it('reports finished() only when the stream ended completed or incomplete, not failed or cut off', () => {
+    const finishedOf = (to: 'openai-responses' | 'anthropic-messages', stream: string): boolean => {
+      const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to, fallbackModel: 'example-model' })!;
+      adapter.adaptChunk({ requestId: 'r', data: encoder.encode(stream), done: false });
+      adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true });
+      return adapter.finished!();
+    };
+    expect(finishedOf('openai-responses', chunk({ role: 'assistant', content: 'Hi.' }) + chunk({}, 'stop') + 'data: [DONE]\n\n')).toBe(true);
+    expect(finishedOf('openai-responses', chunk({ role: 'assistant' }) + chunk({}, 'length') + 'data: [DONE]\n\n')).toBe(true);
+    expect(finishedOf('openai-responses', chunk({ role: 'assistant' }) + chunk({}, 'stop') + 'data: [DONE]\n\n')).toBe(false);
+    expect(finishedOf('openai-responses', chunk({ role: 'assistant', content: 'Half' }))).toBe(false);
+    expect(finishedOf('anthropic-messages', chunk({ role: 'assistant', content: 'Hi.' }) + chunk({}, 'stop'))).toBe(true);
+    expect(finishedOf('anthropic-messages', chunk({ role: 'assistant', content: 'Half' }))).toBe(false);
   });
 });

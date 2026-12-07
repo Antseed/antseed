@@ -28,6 +28,15 @@ export interface ServiceApiResponseTransformOptions {
   includeReasoning?: boolean;
 }
 
+export interface ServiceApiResponseTransformResult {
+  response: SerializedHttpResponse;
+  /**
+   * Present when the adapter judged a translated Responses answer: true when the
+   * model stopped normally with no text and no tool call (`endedWithoutAnswer`).
+   */
+  noAnswer?: boolean;
+}
+
 type ResponseNormalizer = (
   body: Record<string, unknown>,
   fallbacks: { id: string; model: string; requestedModel?: string | null },
@@ -50,17 +59,24 @@ export function transformResponse(
   response: SerializedHttpResponse,
   options: ServiceApiResponseTransformOptions,
 ): SerializedHttpResponse | null {
-  if (options.from === options.to) return response;
+  return transformResponseWithOutcome(response, options)?.response ?? null;
+}
+
+export function transformResponseWithOutcome(
+  response: SerializedHttpResponse,
+  options: ServiceApiResponseTransformOptions,
+): ServiceApiResponseTransformResult | null {
+  if (options.from === options.to) return { response };
 
   const normalize = RESPONSE_NORMALIZERS[options.from];
   const render = RESPONSE_RENDERERS[options.to];
   if (!normalize || !render) return null;
 
   const parsed = parseJsonObject(response.body);
-  if (!parsed) return response;
+  if (!parsed) return { response };
 
   if (response.statusCode >= 400) {
-    return transformErrorResponse(response, parsed, options);
+    return { response: transformErrorResponse(response, parsed, options) };
   }
 
   const normalized = normalize(parsed, {
@@ -71,20 +87,35 @@ export function transformResponse(
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
   const body = render(canonical);
+  const noAnswer = options.to === 'openai-responses' && response.statusCode < 300
+    ? canonicalEndedWithoutAnswer(canonical)
+    : undefined;
 
   if (options.streamRequested) {
     return {
-      ...response,
-      headers: streamHeaders(response.headers),
-      body: renderCanonicalResponseStream(options.to, body, canonical),
+      response: {
+        ...response,
+        headers: streamHeaders(response.headers),
+        body: renderCanonicalResponseStream(options.to, body, canonical, noAnswer === true),
+      },
+      ...(noAnswer !== undefined ? { noAnswer } : {}),
     };
   }
 
   return {
-    ...response,
-    headers: jsonHeaders(response.headers),
-    body: encodeJson(body),
+    response: {
+      ...response,
+      headers: jsonHeaders(response.headers),
+      body: encodeJson(body),
+    },
+    ...(noAnswer !== undefined ? { noAnswer } : {}),
   };
+}
+
+function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
+  const text = canonical.output.map((item) => (item.type === 'text' ? item.text : '')).join('');
+  const toolCalls = canonical.output.filter((item) => item.type === 'function_call').length;
+  return endedWithoutAnswer(text, toolCalls, canonical.stopReason);
 }
 
 function transformErrorResponse(
@@ -155,6 +186,7 @@ function renderCanonicalResponseStream(
   targetProtocol: ServiceApiProtocol,
   body: Record<string, unknown>,
   canonical: CanonicalLlmResponse,
+  responsesNoAnswer: boolean,
 ): Uint8Array {
   if (targetProtocol === 'anthropic-messages') {
     return buildAnthropicMessagesStream(body, canonical.usage);
@@ -163,9 +195,7 @@ function renderCanonicalResponseStream(
     return buildOpenAIChatStream(canonical);
   }
   // The same rule as a streamed answer: no answer ends a Responses stream as failed, so an agent retries.
-  const text = canonical.output.map((item) => (item.type === 'text' ? item.text : '')).join('');
-  const toolCalls = canonical.output.filter((item) => item.type === 'function_call').length;
-  if (endedWithoutAnswer(text, toolCalls, canonical.stopReason)) {
+  if (responsesNoAnswer) {
     return buildOpenAIResponsesStream({ ...body, status: 'failed', error: NO_ANSWER_ERROR, output: [], output_text: '' });
   }
   return buildOpenAIResponsesStream(body);

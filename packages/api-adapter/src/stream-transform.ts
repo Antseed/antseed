@@ -14,6 +14,7 @@ import {
   openAIResponsesItemStatus,
   openAIResponsesFunctionCallId,
   openAIResponsesMessageId,
+  openAIResponsesStopReason,
   parseJsonSafe,
   parseSseBuffer,
   type StreamingResponseAdapter,
@@ -114,17 +115,18 @@ export function createStreamingAdapter(
   const renderer = createRenderer(internals);
   // A stream ends exactly once, and says how. Normalizers report what the source said: the first ending
   // stands, nothing after it reaches the client, and a source that stopped without one was cut off.
-  let ended = false;
+  let ending: 'done' | 'error' | null = null;
   const adaptChunk = (chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[] => {
     // Once ended, the source is no longer read; the renderer still gets the final chunk.
-    if (ended) return renderer.render([], chunk);
+    if (ending !== null) return renderer.render([], chunk);
     const reported = normalizer.feed(chunk);
     if (chunk.done) reported.push(STREAM_CUT_OFF);
     const events: CanonicalStreamEvent[] = [];
     for (const event of reported) {
-      if (ended) break;
+      if (ending !== null) break;
       events.push(event);
-      ended = event.type === 'response_done' || event.type === 'response_error';
+      if (event.type === 'response_done') ending = 'done';
+      else if (event.type === 'response_error') ending = 'error';
     }
     return renderer.render(events, chunk);
   };
@@ -144,6 +146,7 @@ export function createStreamingAdapter(
       return { ...start, body };
     },
     adaptChunk,
+    finished: () => ending === 'done' && !renderer.noAnswer?.(),
     ...(renderer.noAnswer ? { noAnswer: () => renderer.noAnswer!() } : {}),
   };
 }
@@ -285,6 +288,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
         }
 
         if (type === 'content_block_start') {
+          if (finishReason !== null) continue;
           const block = data.content_block && typeof data.content_block === 'object'
             ? data.content_block as Record<string, unknown>
             : {};
@@ -306,6 +310,7 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
         }
 
         if (type === 'content_block_delta') {
+          if (finishReason !== null) continue;
           const delta = data.delta && typeof data.delta === 'object'
             ? data.delta as Record<string, unknown>
             : {};
@@ -338,8 +343,10 @@ function createAnthropicStreamNormalizer(options: StreamTransformInternals): Pro
           const delta = data.delta && typeof data.delta === 'object'
             ? data.delta as Record<string, unknown>
             : {};
-          // A stream may send more than one message_delta. One without a stop reason leaves the earlier one standing.
-          finishReason = anthropicStopReasonToCanonical(delta.stop_reason) ?? finishReason;
+          // A stream may send more than one message_delta. The first stop reason stands; later ones only update usage.
+          if (finishReason === null) {
+            finishReason = anthropicStopReasonToCanonical(delta.stop_reason);
+          }
           // Some Anthropic-compatible upstreams report input and cache reads only here, not in message_start.
           const reported = usageFields(data.usage);
           rawUsage = { ...rawUsage, ...reported };
@@ -470,7 +477,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
             type: 'response_done',
             id: responseId,
             model: responseModel,
-            finishReason: openAIResponsesStreamFinishReason(response, toolCalls),
+            finishReason: openAIResponsesStopReason(response, toolCalls.size > 0),
             usage,
             toolCalls: sortedToolCalls(toolCalls),
           });
@@ -890,7 +897,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   type ItemStatus = 'completed' | 'incomplete';
   type AnswerItem =
     | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
-    | { type: 'function_call'; outputIndex: number; id: string; call_id: string; name: string; arguments: string; status: ItemStatus };
+    | { type: 'function_call'; id: string; call_id: string; name: string; arguments: string; status: ItemStatus };
   const answerItems = (ending: ReturnType<typeof openAIResponsesEnding>): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
@@ -901,12 +908,10 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
-      const outputIndex = getToolOutputIndex(toolCall.index);
       items.push({
-        index: outputIndex,
+        index: getToolOutputIndex(toolCall.index),
         item: {
           type: 'function_call',
-          outputIndex,
           id: openAIResponsesFunctionCallId(toolCall.id),
           call_id: toolCall.id,
           name: toolCall.name,
@@ -1099,33 +1104,32 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           const msgId = getMessageId();
           closeReasoning(emitted);
           // Each finished item, as both its `.done` event and the final response list it.
-          for (const { item } of items) {
+          for (const { index: outputIndex, item } of items) {
             if (item.type === 'message') {
               pushEvent(emitted, 'response.output_text.done', {
-                output_index: getMessageOutputIndex(),
+                output_index: outputIndex,
                 item_id: msgId,
                 content_index: 0,
                 text: textBuffer,
                 logprobs: [],
               });
               pushEvent(emitted, 'response.content_part.done', {
-                output_index: getMessageOutputIndex(),
+                output_index: outputIndex,
                 item_id: msgId,
                 content_index: 0,
                 part: { type: 'output_text', text: textBuffer, annotations: [] },
               });
-              pushEvent(emitted, 'response.output_item.done', { output_index: getMessageOutputIndex(), item });
+              pushEvent(emitted, 'response.output_item.done', { output_index: outputIndex, item });
               continue;
             }
             pushEvent(emitted, 'response.function_call_arguments.done', {
-              output_index: item.outputIndex,
+              output_index: outputIndex,
               item_id: item.id,
               call_id: item.call_id,
               name: item.name,
               arguments: item.arguments,
             });
-            const { outputIndex, ...functionCall } = item;
-            pushEvent(emitted, 'response.output_item.done', { output_index: outputIndex, item: functionCall });
+            pushEvent(emitted, 'response.output_item.done', { output_index: outputIndex, item });
           }
 
           pushEvent(emitted, `response.${ending.status}`, {
@@ -1137,11 +1141,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               created_at: createdAt,
               output: [
                 ...(reasoning === 'none' ? [] : [getReasoningItem()]),
-                ...items.map(({ item }) => {
-                  if (item.type === 'message') return item;
-                  const { outputIndex: _outputIndex, ...functionCall } = item;
-                  return functionCall;
-                }),
+                ...items.map(({ item }) => item),
               ],
               output_text: textBuffer,
               ...(event.endTurn !== undefined ? { end_turn: event.endTurn } : {}),
@@ -1210,19 +1210,6 @@ function toolIndexForCompletedOutput(outputIndex: number, toolOutputIndexes: Map
   const next = toolOutputIndexes.size;
   toolOutputIndexes.set(outputIndex, next);
   return next;
-}
-
-function openAIResponsesStreamFinishReason(
-  response: Record<string, unknown>,
-  toolCalls: Map<number, CanonicalStreamToolCall>,
-): string | null {
-  if (response.status === 'incomplete') {
-    const details = objectValue(response.incomplete_details);
-    if (details.reason === 'max_output_tokens') return 'length';
-    if (details.reason === 'content_filter') return 'content_filter';
-    return null;
-  }
-  return toolCalls.size > 0 ? 'tool_calls' : 'stop';
 }
 
 function responseToolCallId(value: unknown, index: number): string {

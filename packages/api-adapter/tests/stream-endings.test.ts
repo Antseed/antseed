@@ -2,14 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter } from '../src/stream-transform.js';
 import type { ServiceApiProtocol } from '../src/types.js';
+import { parseSseBuffer, type ParsedSseEvent } from '../src/utils.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-
-interface SseEvent {
-  event: string | null;
-  data: string;
-}
 
 type Json = Record<string, any>;
 
@@ -23,21 +19,10 @@ const CUT_OFF = 'The upstream ended the stream before the response finished';
 /** The frame a seller's relay appends when reading the upstream fails. */
 const RELAY_ERROR_FRAME = 'event: error\ndata: terminated\n\n';
 
-function parseSse(text: string): SseEvent[] {
-  return text
-    .split('\n\n')
-    .filter((block) => block.length > 0)
-    .map((block) => {
-      const lines = block.split('\n');
-      return {
-        event: lines.find((line) => line.startsWith('event: '))?.slice('event: '.length) ?? null,
-        data: lines.find((line) => line.startsWith('data: '))?.slice('data: '.length) ?? '',
-      };
-    });
-}
+const parseSse = (text: string): ParsedSseEvent[] => parseSseBuffer(text).events;
 
 /** Feeds an adapter the way a seller's relay does: what each read of the upstream returned, then an empty final chunk. */
-function adapt(from: StreamProtocol, to: StreamProtocol, reads: Uint8Array[]): SseEvent[] {
+function adapt(from: StreamProtocol, to: StreamProtocol, reads: Uint8Array[]): ParsedSseEvent[] {
   const adapter = createStreamingAdapter({ from, to, fallbackModel: 'm' });
   expect(adapter).not.toBeNull();
   const chunks = [
@@ -48,11 +33,11 @@ function adapt(from: StreamProtocol, to: StreamProtocol, reads: Uint8Array[]): S
 }
 
 /** The upstream's frames, one read each. */
-const translate = (from: StreamProtocol, to: StreamProtocol, frames: string[]): SseEvent[] =>
+const translate = (from: StreamProtocol, to: StreamProtocol, frames: string[]): ParsedSseEvent[] =>
   adapt(from, to, frames.map((frame) => encoder.encode(frame)));
 
 /** The same bytes in reads of `size` bytes, which split frames and characters anywhere. */
-function translateInReads(from: StreamProtocol, to: StreamProtocol, frames: string[], size: number): SseEvent[] {
+function translateInReads(from: StreamProtocol, to: StreamProtocol, frames: string[], size: number): ParsedSseEvent[] {
   const bytes = encoder.encode(frames.join(''));
   const reads: Uint8Array[] = [];
   for (let start = 0; start < bytes.length; start += size) reads.push(bytes.subarray(start, start + size));
@@ -136,17 +121,17 @@ const PAIRS: Array<[StreamProtocol, StreamProtocol]> = [
   [RESPONSES, CHAT],
 ];
 
-const names = (events: SseEvent[]): Array<string | null> => events.map((event) => event.event);
-const jsonFrames = (events: SseEvent[]): Json[] => events.filter((event) => event.data !== '[DONE]').map((event) => JSON.parse(event.data) as Json);
-const doneMarkers = (events: SseEvent[]): SseEvent[] => events.filter((event) => event.data === '[DONE]');
-const finishChunks = (events: SseEvent[]): Json[] => jsonFrames(events).filter((chunk) => typeof chunk.choices?.[0]?.finish_reason === 'string');
+const names = (events: ParsedSseEvent[]): Array<string | null> => events.map((event) => event.event);
+const jsonFrames = (events: ParsedSseEvent[]): Json[] => events.filter((event) => event.data !== '[DONE]').map((event) => JSON.parse(event.data) as Json);
+const doneMarkers = (events: ParsedSseEvent[]): ParsedSseEvent[] => events.filter((event) => event.data === '[DONE]');
+const finishChunks = (events: ParsedSseEvent[]): Json[] => jsonFrames(events).filter((chunk) => typeof chunk.choices?.[0]?.finish_reason === 'string');
 
 const FAILURE = 'a translated stream must report the failure';
 /** The events that end a Responses stream: a stream has exactly one of them. */
 const RESPONSES_ENDINGS = ['response.completed', 'response.incomplete', 'response.failed'];
 
 /** Asserts the client was told, in its own protocol, that the answer failed, and never told that it finished. */
-const EXPECT_FAILED: Record<StreamProtocol, (events: SseEvent[], message: string) => void> = {
+const EXPECT_FAILED: Record<StreamProtocol, (events: ParsedSseEvent[], message: string) => void> = {
   [MESSAGES](events, message) {
     expect(events.at(-1)?.event, FAILURE).toBe('error');
     expect(JSON.parse(events.at(-1)!.data)).toEqual({ type: 'error', error: { type: 'api_error', message } });
@@ -172,20 +157,20 @@ const EXPECT_FAILED: Record<StreamProtocol, (events: SseEvent[], message: string
 };
 
 /** The `response` of the stream's `response.failed` event. */
-function failedResponse(events: SseEvent[]): Json {
+function failedResponse(events: ParsedSseEvent[]): Json {
   const failed = events.find((event) => event.event === 'response.failed');
   expect(failed, FAILURE).toBeDefined();
   return (JSON.parse(failed!.data) as Json).response as Json;
 }
 
-const streamedText = (to: StreamProtocol, events: SseEvent[]): string => jsonFrames(events).map((body) => {
+const streamedText = (to: StreamProtocol, events: ParsedSseEvent[]): string => jsonFrames(events).map((body) => {
   if (to === CHAT) return body.choices?.[0]?.delta?.content ?? '';
   if (to === MESSAGES) return body.type === 'content_block_delta' ? body.delta.text ?? '' : '';
   return body.type === 'response.output_text.delta' ? body.delta : '';
 }).join('');
 
 /** The tool call arguments the client was sent, joined in order. */
-const streamedArguments = (to: StreamProtocol, events: SseEvent[]): string => jsonFrames(events).map((body) => {
+const streamedArguments = (to: StreamProtocol, events: ParsedSseEvent[]): string => jsonFrames(events).map((body) => {
   if (to === CHAT) return (body.choices?.[0]?.delta?.tool_calls ?? []).map((call: Json) => call.function?.arguments ?? '').join('');
   if (to === MESSAGES) return body.type === 'content_block_delta' && body.delta.type === 'input_json_delta' ? body.delta.partial_json : '';
   return body.type === 'response.function_call_arguments.delta' ? body.delta : '';
@@ -195,7 +180,7 @@ const streamedArguments = (to: StreamProtocol, events: SseEvent[]): string => js
  * Asserts the tool call that was cut never reads as finished (its block, item or choice is never closed) and that
  * the client got its arguments as far as they came.
  */
-function expectToolCallLeftOpen(to: StreamProtocol, events: SseEvent[]): void {
+function expectToolCallLeftOpen(to: StreamProtocol, events: ParsedSseEvent[]): void {
   const frames = jsonFrames(events);
   if (to === MESSAGES) {
     const tool = frames.find((body) => body.type === 'content_block_start' && body.content_block.type === 'tool_use');
@@ -213,7 +198,7 @@ function expectToolCallLeftOpen(to: StreamProtocol, events: SseEvent[]): void {
  * Asserts the stream ended once, as finished, with the reason it reported: a Messages stop_reason or a Chat
  * finish_reason (end_turn and stop by default). A Responses client only learns completed, so it gets no reason.
  */
-function expectFinished(to: StreamProtocol, events: SseEvent[], reason: string | null = to === MESSAGES ? 'end_turn' : 'stop'): void {
+function expectFinished(to: StreamProtocol, events: ParsedSseEvent[], reason: string | null = to === MESSAGES ? 'end_turn' : 'stop'): void {
   if (to === MESSAGES) {
     expect(names(events)).not.toContain('error');
     expect(names(events).filter((name) => name === 'message_stop')).toHaveLength(1);
@@ -854,6 +839,61 @@ describe('an answer that finished stays finished', () => {
     const chunks = adapter.adaptChunk({ requestId: 'req', data: encoder.encode(SOURCES[MESSAGES].text.join('')), done: true });
     EXPECT_FAILED[CHAT](parseSse(chunks.map((chunk) => decoder.decode(chunk.data)).join('')), CUT_OFF);
   });
+
+  it.each([MESSAGES, RESPONSES] as const)('accepts SSE data:[DONE] without a space after the colon for %s', (to) => {
+    const frames = [...SOURCES[CHAT].text, 'data:[DONE]\n\n'];
+    expectFinished(to, translate(CHAT, to, frames), to === MESSAGES ? null : 'stop');
+  });
+
+  it.each([MESSAGES, CHAT] as const)('accepts SSE event:response.completed without a space after the colon for %s', (to) => {
+    const completedWithoutSpace = `event:response.completed\ndata:${JSON.stringify({
+      response: { id: 'resp_1', object: 'response', model: 'm', status: 'completed', usage: { input_tokens: 100, output_tokens: 7, total_tokens: 107 }, output: [] },
+    })}\n\n`;
+    expectFinished(to, translate(RESPONSES, to, [RESPONSE_CREATED, RESPONSE_TEXT, completedWithoutSpace]));
+  });
+
+  it('a Chat stream latches its first finish_reason and ignores later finish_reason and content while accepting trailing usage', () => {
+    const frames = [
+      ...SOURCES[CHAT].text,
+      chatChunk({}, 'length'),
+      chatChunk({ content: ' late text' }, 'stop'),
+      CHAT_USAGE,
+      frame('[DONE]'),
+    ];
+    const toMessages = translate(CHAT, MESSAGES, frames);
+    expectFinished(MESSAGES, toMessages, 'max_tokens');
+    expect(streamedText(MESSAGES, toMessages)).toBe('The answer is');
+    expect(jsonFrames(toMessages).find((body) => body.type === 'message_delta')?.usage).toMatchObject({ output_tokens: 7 });
+
+    const toResponses = translate(CHAT, RESPONSES, frames);
+    const ends = names(toResponses).filter((name) => RESPONSES_ENDINGS.includes(name ?? ''));
+    expect(ends).toEqual(['response.incomplete']);
+    expect(streamedText(RESPONSES, toResponses)).toBe('The answer is');
+    const final = jsonFrames(toResponses).find((body) => body.type === 'response.incomplete')!;
+    expect(final.response.incomplete_details).toEqual({ reason: 'max_output_tokens' });
+    expect(final.response.usage).toMatchObject({ input_tokens: 100, output_tokens: 7 });
+  });
+
+  it('a Messages stream latches its first stop_reason and ignores later stop_reason and content while accepting trailing usage', () => {
+    const frames = [
+      ...messagesCutAfter('max_tokens'),
+      typed('content_block_delta', { index: 0, delta: { type: 'text_delta', text: ' late text' } }),
+      typed('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 9 } }),
+      typed('message_stop', {}),
+    ];
+    const toChat = translate(MESSAGES, CHAT, frames);
+    expectFinished(CHAT, toChat, 'length');
+    expect(streamedText(CHAT, toChat)).toBe('The answer is');
+    expect(finishChunks(toChat)[0]?.usage).toMatchObject({ completion_tokens: 9 });
+
+    const toResponses = translate(MESSAGES, RESPONSES, frames);
+    const ends = names(toResponses).filter((name) => RESPONSES_ENDINGS.includes(name ?? ''));
+    expect(ends).toEqual(['response.incomplete']);
+    expect(streamedText(RESPONSES, toResponses)).toBe('The answer is');
+    const final = jsonFrames(toResponses).find((body) => body.type === 'response.incomplete')!;
+    expect(final.response.incomplete_details).toEqual({ reason: 'max_output_tokens' });
+    expect(final.response.usage).toMatchObject({ output_tokens: 9 });
+  });
 });
 
 describe('nothing a source sends after its end reaches the client', () => {
@@ -877,9 +917,9 @@ describe('nothing a source sends after its end reaches the client', () => {
       typed('response.function_call_arguments.delta', { output_index: 5, item_id: 'fc_late', delta: `{"${TAIL}":` }),
     ],
   };
-  const leaked = (events: SseEvent[]): boolean => events.some((event) => event.data.includes(TAIL) || event.data.includes(TAIL_TOOL));
+  const leaked = (events: ParsedSseEvent[]): boolean => events.some((event) => event.data.includes(TAIL) || event.data.includes(TAIL_TOOL));
   /** The stream frame by frame, then all of it in one read. */
-  const bothWays = (from: StreamProtocol, to: StreamProtocol, frames: string[]): SseEvent[][] =>
+  const bothWays = (from: StreamProtocol, to: StreamProtocol, frames: string[]): ParsedSseEvent[][] =>
     [translate(from, to, frames), translate(from, to, [frames.join('')])];
 
   /** A different ending with other usage, in the source's own protocol, after its stream ended. */

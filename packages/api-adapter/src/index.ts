@@ -14,7 +14,9 @@ export {
 
 export {
   transformResponse,
+  transformResponseWithOutcome,
   type ServiceApiResponseTransformOptions,
+  type ServiceApiResponseTransformResult,
 } from './response-transform.js';
 
 export {

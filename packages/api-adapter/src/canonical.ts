@@ -10,6 +10,7 @@ import {
   openAIResponsesFunctionCallId,
   openAIResponsesMessageId,
   openAIResponsesReasoningItem,
+  openAIResponsesStopReason,
   parseJsonSafe,
   reasoningUsageFields,
   responsesEndTurn,
@@ -744,24 +745,8 @@ export function normalizeOpenAIResponsesResponseBody(
   }
 
   const usage = extractReportedUsage(body, 'openai-responses');
-  const stopReason = openAIResponsesStopReason(body, output);
+  const stopReason = openAIResponsesStopReason(body, output.some((item) => item.type === 'function_call'));
   return { id, model, output, stopReason, usage };
-}
-
-function openAIResponsesStopReason(
-  body: Record<string, unknown>,
-  output: CanonicalOutputItem[],
-): string | null {
-  if (body.status === 'incomplete') {
-    const details = body.incomplete_details && typeof body.incomplete_details === 'object'
-      ? body.incomplete_details as Record<string, unknown>
-      : {};
-    if (details.reason === 'max_output_tokens') return 'length';
-    if (details.reason === 'content_filter') return 'content_filter';
-    return null;
-  }
-
-  return output.some((item) => item.type === 'function_call') ? 'tool_calls' : 'stop';
 }
 
 export function normalizeAnthropicMessagesResponseBody(
@@ -772,6 +757,7 @@ export function normalizeAnthropicMessagesResponseBody(
   const model = typeof body.model === 'string' && body.model.length > 0 ? body.model : fallbacks.model;
   const output: CanonicalOutputItem[] = [];
   const thoughts: string[] = [];
+  let answerStarted = false;
 
   const content = Array.isArray(body.content) ? body.content : [];
   for (const blockRaw of content) {
@@ -780,15 +766,18 @@ export function normalizeAnthropicMessagesResponseBody(
     // A `redacted_thinking` block is opaque by design: there is nothing in it to translate.
     if (block.type === 'thinking') {
       // Thoughts after the answer began are dropped, as a stream drops them, never moved ahead of it.
-      if (output.length === 0 && typeof block.thinking === 'string' && hasReasoningText(block.thinking)) thoughts.push(block.thinking);
+      if (!answerStarted && typeof block.thinking === 'string' && hasReasoningText(block.thinking)) thoughts.push(block.thinking);
       continue;
     }
     if (block.type === 'text') {
+      const text = typeof block.text === 'string' ? block.text : '';
+      if (text.length > 0) answerStarted = true;
       // Kept even when empty: an answer cut at a limit can be cut in an empty block. Renderers leave out empty text.
-      output.push({ type: 'text', text: typeof block.text === 'string' ? block.text : '' });
+      output.push({ type: 'text', text });
       continue;
     }
     if (block.type === 'tool_use') {
+      answerStarted = true;
       output.push({
         type: 'function_call',
         id: typeof block.id === 'string' ? block.id : '',

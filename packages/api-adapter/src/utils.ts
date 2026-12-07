@@ -14,6 +14,11 @@ export interface StreamingResponseAdapter {
    * has ended, normally or not, with no text and no tool call, and so ended as failed.
    */
   noAnswer?(): boolean;
+  /**
+   * True once the adapter has ended the stream as finished (completed or incomplete, not failed
+   * or cut off). A transport fault after this did not interrupt the answer the client received.
+   */
+  finished?(): boolean;
 }
 
 export interface ParsedSseEvent {
@@ -656,6 +661,23 @@ export function toStringContent(value: unknown): string {
   return String(value);
 }
 
+/** Canonical stop reason for an OpenAI Responses answer (streamed or buffered). */
+export function openAIResponsesStopReason(
+  response: Record<string, unknown>,
+  hasToolCalls: boolean,
+): string | null {
+  if (response.status === 'incomplete') {
+    const details = response.incomplete_details && typeof response.incomplete_details === 'object' && !Array.isArray(response.incomplete_details)
+      ? response.incomplete_details as Record<string, unknown>
+      : {};
+    if (details.reason === 'max_output_tokens') return 'length';
+    if (details.reason === 'content_filter') return 'content_filter';
+    return null;
+  }
+
+  return hasToolCalls ? 'tool_calls' : 'stop';
+}
+
 /** How a Responses answer reports a canonical finish reason: one cut at a limit is `incomplete`, with the reason. */
 export function openAIResponsesEnding(finishReason: string | null): {
   status: 'completed' | 'incomplete';
@@ -709,10 +731,15 @@ export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; rema
     let event: string | null = null;
     const dataLines: string[] = [];
     for (const line of lines) {
-      if (line.startsWith('event: ')) {
-        event = line.slice('event: '.length);
-      } else if (line.startsWith('data: ')) {
-        dataLines.push(line.slice('data: '.length));
+      const colon = line.indexOf(':');
+      if (colon <= 0) continue;
+      const field = line.slice(0, colon);
+      const rawValue = line.slice(colon + 1);
+      const value = rawValue.startsWith(' ') ? rawValue.slice(1) : rawValue;
+      if (field === 'event') {
+        event = value;
+      } else if (field === 'data') {
+        dataLines.push(value);
       }
     }
     if (dataLines.length > 0) {
@@ -922,6 +949,9 @@ export function createChatStreamParser(
         if (p.usage && typeof p.usage === 'object') {
           usage = extractReportedUsage(p, 'openai-chat-completions');
         }
+
+        // Once the first finish reason arrives, only trailing usage and [DONE] still matter.
+        if (finishReason !== null) continue;
 
         const choices = Array.isArray(p.choices) ? p.choices : [];
         const firstChoice = choices[0] && typeof choices[0] === 'object'
