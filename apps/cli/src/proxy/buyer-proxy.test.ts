@@ -2010,6 +2010,14 @@ function permissiveRouter() {
   return { allowsPeerForPolicy: () => true, onResult: () => {} }
 }
 
+/** A seller whose upstream is down: every request gets a 503. */
+const answer503 = async (_peer: PeerInfo, request: Pick<SerializedHttpRequest, 'requestId'>) => ({
+  requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream down'),
+})
+
+/** A seller the buyer cannot reach. */
+const dropConnection = async () => { throw new Error('Connection to peer failed') }
+
 /** Drive `times` failed requests at a pinned peer, spaced past the coalesce window. */
 async function failRepeatedly(
   proxy: BuyerProxy,
@@ -4511,9 +4519,7 @@ test('a buyer-side outage rolls back the cooldowns it caused', async () => {
   const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now)
   ;(proxy as any)._cachedPeers = peers
   ;(proxy as any)._rememberSuccessfulPeer(peers[3]!.peerId)
-  ;(proxy as any)._node.sendRequest = async () => {
-    throw new Error('Connection to peer failed')
-  }
+  ;(proxy as any)._node.sendRequest = dropConnection
 
   // Every peer failing at once is the signature of a dropped network, not of
   // three sellers dying simultaneously.
@@ -4535,9 +4541,7 @@ test('sellers failing in turn while another seller answers between them keep the
   const peers = [...failingPeers, answeringPeer]
   const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now)
   ;(proxy as any)._cachedPeers = peers
-  ;(proxy as any)._node.sendRequest = async () => {
-    throw new Error('Connection to peer failed')
-  }
+  ;(proxy as any)._node.sendRequest = dropConnection
 
   // Unlike an outage, the fourth seller keeps answering between the failures.
   for (const peer of failingPeers) {
@@ -4562,10 +4566,6 @@ test("a cooling seller's 5xx is not taken for an answer when sellers start faili
   ;(proxy as any)._cachedPeers = peers
   ;(proxy as any)._rememberSuccessfulPeer(answeringPeer.peerId)
   clock.advance(1_000)
-  const answer503 = async (_peer: PeerInfo, request: { requestId: string }) => ({
-    requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream down'),
-  })
-  const dropConnection = async () => { throw new Error('Connection to peer failed') }
 
   // A answers 503 to everything: three cool it down.
   ;(proxy as any)._node.sendRequest = answer503
@@ -4593,7 +4593,7 @@ test('a buyer-side outage leaves a seller the failure it had before the outage',
   const peers = [a, b, c, answeringPeer]
   const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now)
   ;(proxy as any)._cachedPeers = peers
-  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Connection to peer failed') }
+  ;(proxy as any)._node.sendRequest = dropConnection
   ;(proxy as any)._rememberSuccessfulPeer(answeringPeer.peerId)
   // A fails on its own, and D answers after it.
   await failRepeatedly(proxy, a, clock, 1)
@@ -4618,9 +4618,7 @@ test("a buyer-side outage does not bring back a streak that a cooling seller's 5
   const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now)
   ;(proxy as any)._cachedPeers = peers
   ;(proxy as any)._rememberSuccessfulPeer(answeringPeer.peerId)
-  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => ({
-    requestId: request.requestId, statusCode: 503, headers: { 'content-type': 'text/plain' }, body: Buffer.from('upstream down'),
-  })
+  ;(proxy as any)._node.sendRequest = answer503
   // A answers 503 twice, and D answers after it.
   await failRepeatedly(proxy, a, clock, 2)
   ;(proxy as any)._rememberSuccessfulPeer(answeringPeer.peerId)
@@ -4631,7 +4629,7 @@ test("a buyer-side outage does not bring back a streak that a cooling seller's 5
   await failRepeatedly(proxy, a, clock, 1)
   assert.equal(healthOf(proxy, a)?.failureStreak, 1)
   // Then the buyer's network drops.
-  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Connection to peer failed') }
+  ;(proxy as any)._node.sendRequest = dropConnection
   await failRepeatedly(proxy, b, clock, 1)
   await failRepeatedly(proxy, c, clock, 1)
 
@@ -4645,7 +4643,7 @@ test('a second rollback in a long outage does not bring back a cooldown the firs
   const peers = [a, b, c, answeringPeer]
   const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now)
   ;(proxy as any)._cachedPeers = peers
-  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Connection to peer failed') }
+  ;(proxy as any)._node.sendRequest = dropConnection
   ;(proxy as any)._rememberSuccessfulPeer(answeringPeer.peerId)
   // A fails four times on its own (streak 4, cooling for 60 s), and D answers.
   await failRepeatedly(proxy, a, clock, 4)
@@ -4670,7 +4668,7 @@ test('a buyer-side outage does not bring back a streak cleared by request', asyn
   const peers = [a, b, c, answeringPeer]
   const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now)
   ;(proxy as any)._cachedPeers = peers
-  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Connection to peer failed') }
+  ;(proxy as any)._node.sendRequest = dropConnection
   ;(proxy as any)._rememberSuccessfulPeer(answeringPeer.peerId)
   // A fails twice, D answers, and a third failure cools A down.
   await failRepeatedly(proxy, a, clock, 2)

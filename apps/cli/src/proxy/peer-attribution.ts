@@ -71,13 +71,13 @@ export type RecordSuccessOptions = {
 
 export type AttributionResult<Undo = unknown> = {
   verdict: AttributionVerdict
-  rollbackPeerIds: string[]
   /**
-   * For a buyer-side outage, each rolled-back peer's `undo` from its first
-   * failure since the last answer. A peer that is absent had none, or was
-   * reset since (`forgetUndo`).
+   * Only when this failure reveals a buyer-side outage: each peer to roll
+   * back, with its `undo` from its first failure since the last answer.
+   * `undefined` means it had none, or was reset since (`forgetUndo`), so it
+   * goes back to zero.
    */
-  undoByPeer: Map<string, Undo>
+  rollbackByPeer?: ReadonlyMap<string, Undo | undefined>
 }
 
 /** `seq` orders failures and answers that share a millisecond. */
@@ -152,10 +152,10 @@ export class PeerAttributionTracker<Undo = unknown> {
     const { peerId, reasonEscalates, fault, now } = input
 
     if (fault === 'buyer') {
-      return noRollback({ escalate: false, suppressedBy: 'buyer-fault' })
+      return { verdict: { escalate: false, suppressedBy: 'buyer-fault' } }
     }
     if (!reasonEscalates) {
-      return noRollback({ escalate: false, suppressedBy: 'non-escalating-reason' })
+      return { verdict: { escalate: false, suppressedBy: 'non-escalating-reason' } }
     }
 
     this._pruneFailures(now)
@@ -164,7 +164,7 @@ export class PeerAttributionTracker<Undo = unknown> {
     // Gate 1c: the machine slept. Nothing recorded around the wake-up is
     // trustworthy, including failures that landed just before we noticed.
     if (now < this._suppressedUntil && this._lastSuppressedBy === 'suspend-detected') {
-      return noRollback({ escalate: false, suppressedBy: 'suspend-detected' })
+      return { verdict: { escalate: false, suppressedBy: 'suspend-detected' } }
     }
 
     // Gate 1b: several distinct peers failing at once means the common factor
@@ -175,10 +175,6 @@ export class PeerAttributionTracker<Undo = unknown> {
     if (outage) {
       this._suppressedUntil = now + CORRELATION_SUPPRESSION_MS
       this._lastSuppressedBy = 'correlated-failure'
-      const undoByPeer = new Map<string, Undo>()
-      for (const [id, first] of outage) {
-        if (first.undo !== undefined) undoByPeer.set(id, first.undo)
-      }
       // Each peer goes back to its first mark's value, so its later marks,
       // recorded over health this rollback undoes, take that value too: a
       // later trip, once the first mark has left the window, must not restore
@@ -191,12 +187,11 @@ export class PeerAttributionTracker<Undo = unknown> {
       }
       return {
         verdict: { escalate: false, suppressedBy: 'correlated-failure' },
-        rollbackPeerIds: [...outage.keys()],
-        undoByPeer,
+        rollbackByPeer: new Map([...outage].map(([id, first]) => [id, first.undo])),
       }
     }
     if (now < this._suppressedUntil) {
-      return noRollback({ escalate: false, suppressedBy: this._lastSuppressedBy ?? 'correlated-failure' })
+      return { verdict: { escalate: false, suppressedBy: this._lastSuppressedBy ?? 'correlated-failure' } }
     }
 
     // Gate 1a: without a recent success on some *other* peer we have no proof
@@ -204,10 +199,10 @@ export class PeerAttributionTracker<Undo = unknown> {
     // only ever talks to one peer never escalates it — correct, since there is
     // nothing to fail over to anyway.
     if (!this._hasCorroboratingSuccess(peerId, now)) {
-      return noRollback({ escalate: false, suppressedBy: 'no-corroborating-success' })
+      return { verdict: { escalate: false, suppressedBy: 'no-corroborating-success' } }
     }
 
-    return noRollback({ escalate: true })
+    return { verdict: { escalate: true } }
   }
 
   /**
@@ -303,10 +298,6 @@ export class PeerAttributionTracker<Undo = unknown> {
       (f) => f.at <= now && now - f.at <= CORRELATION_WINDOW_MS,
     )
   }
-}
-
-function noRollback<Undo>(verdict: AttributionVerdict): AttributionResult<Undo> {
-  return { verdict, rollbackPeerIds: [], undoByPeer: new Map() }
 }
 
 /** Set a peer's latest stamp, keeping the map least-recently-stamped first and bounded. */

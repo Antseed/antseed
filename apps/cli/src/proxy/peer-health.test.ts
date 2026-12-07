@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   recordPeerFailureEntry,
   clearPeerHealthEntry,
+  restorePeerFailureStreak,
   isCoolingDown,
   parsePersistedPeerHealth,
   prunePeerHealth,
@@ -126,6 +127,25 @@ test('a success clears the streak and releases the cooldown', () => {
   assert.equal(recovered.cooldownUntil, 0)
   assert.equal(recovered.lastSuccessAt, cooling.lastFailureAt + 1_000)
   assert.equal(isCoolingDown(recovered, recovered.lastSuccessAt), false)
+})
+
+test('restorePeerFailureStreak puts back the streak and cooldown only', () => {
+  const before = escalatingFailures(3)
+  const after = recordPeerFailureEntry(before, 'request-failed', NOW + 10_000, true)
+  const streakOf = (entry: PeerHealthEntry) => ({
+    failureStreak: entry.failureStreak,
+    windowStartedAt: entry.windowStartedAt,
+    episodeStartedAt: entry.episodeStartedAt,
+    cooldownUntil: entry.cooldownUntil,
+  })
+
+  const restored = restorePeerFailureStreak(after, before)
+  assert.deepEqual(streakOf(restored), streakOf(before))
+  assert.equal(restored.lastFailureAt, after.lastFailureAt, 'diagnostics stay')
+  assert.equal(restorePeerFailureStreak(restored, before), restored, 'an entry with nothing to change is kept as it is')
+  assert.deepEqual(streakOf(restorePeerFailureStreak(after, undefined)), {
+    failureStreak: 0, windowStartedAt: 0, episodeStartedAt: 0, cooldownUntil: 0,
+  })
 })
 
 test('isCoolingDown rejects an impossibly distant cooldown', () => {

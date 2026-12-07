@@ -126,6 +126,14 @@ export function recordPeerFailureEntry(
   }
 }
 
+/** The streak fields of a peer with no failures counted against it. */
+const EMPTY_FAILURE_STREAK = {
+  failureStreak: 0,
+  windowStartedAt: 0,
+  episodeStartedAt: 0,
+  cooldownUntil: 0,
+} as const
+
 /**
  * Any response from a peer is proof of life, so a success wipes the streak and
  * releases the cooldown. `lastSuccessAt` is kept for diagnostics.
@@ -136,12 +144,33 @@ export function clearPeerHealthEntry(
 ): PeerHealthEntry {
   return {
     ...(previous ?? emptyEntry()),
-    failureStreak: 0,
-    windowStartedAt: 0,
-    episodeStartedAt: 0,
-    cooldownUntil: 0,
+    ...EMPTY_FAILURE_STREAK,
     lastSuccessAt: now,
   }
+}
+
+/**
+ * Put a peer's failure streak and cooldown back to those of `before`, or to
+ * none without it, keeping the other fields. Returns `entry` itself when
+ * nothing changes.
+ */
+export function restorePeerFailureStreak(
+  entry: PeerHealthEntry,
+  before: PeerHealthEntry | undefined,
+): PeerHealthEntry {
+  const streak = before
+    ? {
+        failureStreak: before.failureStreak,
+        windowStartedAt: before.windowStartedAt,
+        episodeStartedAt: before.episodeStartedAt,
+        cooldownUntil: before.cooldownUntil,
+      }
+    : EMPTY_FAILURE_STREAK
+  const unchanged = entry.failureStreak === streak.failureStreak
+    && entry.windowStartedAt === streak.windowStartedAt
+    && entry.episodeStartedAt === streak.episodeStartedAt
+    && entry.cooldownUntil === streak.cooldownUntil
+  return unchanged ? entry : { ...entry, ...streak }
 }
 
 export function isCoolingDown(entry: PeerHealthEntry | undefined, now: number): boolean {

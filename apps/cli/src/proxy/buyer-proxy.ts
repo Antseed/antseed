@@ -159,6 +159,7 @@ import { DepositLog, type DepositLogEntry } from './deposit-log.js'
 import {
   recordPeerFailureEntry,
   clearPeerHealthEntry,
+  restorePeerFailureStreak,
   isCoolingDown,
   parsePersistedPeerHealth,
   prunePeerHealth,
@@ -1461,6 +1462,11 @@ function buyerIdentityName(value: string | undefined): string {
 
 function sendUnknownBuyerIdentity(res: ServerResponse): void {
   sendJson(res, 404, { ok: false, error: 'Unknown buyer identity' })
+}
+
+/** A rollback that puts each of these peers back to zero. */
+function toZero(peerIds: readonly string[]): Map<string, undefined> {
+  return new Map(peerIds.map((peerId) => [peerId, undefined]))
 }
 
 export class BuyerProxy {
@@ -3102,7 +3108,7 @@ export class BuyerProxy {
   ): void {
     const now = this._now()
     const previous = this._peerHealth.get(peerId)
-    const { verdict, rollbackPeerIds, undoByPeer } = this._attribution.classify({
+    const { verdict, rollbackByPeer } = this._attribution.classify({
       peerId,
       reasonEscalates: reasonEscalates(reason),
       fault,
@@ -3113,8 +3119,8 @@ export class BuyerProxy {
     const entry = recordPeerFailureEntry(previous, reason, now, verdict.escalate)
     this._peerHealth.set(peerId, entry)
 
-    if (rollbackPeerIds.length > 0) {
-      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', undoByPeer)
+    if (rollbackByPeer) {
+      this._rollbackPeerHealth(rollbackByPeer, 'buyer-side outage detected')
     }
 
     if (verdict.escalate && isCoolingDown(entry, now)) {
@@ -3181,33 +3187,23 @@ export class BuyerProxy {
    *
    * When the attribution gates conclude the buyer itself was down — a suspend,
    * a dropped network — the failures recorded during that window blamed the
-   * wrong party, so the streaks they created are wound back. With `restoreTo`
-   * (a buyer-side outage) a peer goes back to its health from before the
-   * outage's first failure, keeping a streak it had earned before; a peer
-   * without one there, and every peer without `restoreTo`, goes back to zero.
+   * wrong party, so the streaks they created are wound back. Each peer goes
+   * back to the health it is paired with (for a buyer-side outage, its health
+   * from before the outage's first failure, keeping a streak it had earned
+   * before), or to zero when that is `undefined`.
    */
-  private _rollbackPeerHealth(
-    peerIds: readonly string[],
-    why: string,
-    restoreTo?: ReadonlyMap<string, PeerHealthEntry>,
-  ): void {
+  private _rollbackPeerHealth(rollback: ReadonlyMap<string, PeerHealthEntry | undefined>, why: string): void {
     let changed = false
-    for (const peerId of peerIds) {
+    for (const [peerId, before] of rollback) {
       const entry = this._peerHealth.get(peerId)
       if (!entry) continue
-      const before = restoreTo?.get(peerId)
-      const streak = {
-        failureStreak: before?.failureStreak ?? 0,
-        windowStartedAt: before?.windowStartedAt ?? 0,
-        episodeStartedAt: before?.episodeStartedAt ?? 0,
-        cooldownUntil: before?.cooldownUntil ?? 0,
-      }
-      if ((Object.keys(streak) as (keyof typeof streak)[]).every((key) => entry[key] === streak[key])) continue
-      this._peerHealth.set(peerId, { ...entry, ...streak })
+      const next = restorePeerFailureStreak(entry, before)
+      if (next === entry) continue
+      this._peerHealth.set(peerId, next)
       changed = true
     }
     if (changed) {
-      log(`Rolled back peer health for ${peerIds.length} peer(s): ${why}.`)
+      log(`Rolled back peer health for ${rollback.size} peer(s): ${why}.`)
       this._schedulePeerStatePersist()
     }
   }
@@ -3278,7 +3274,7 @@ export class BuyerProxy {
     this._heartbeatHandle = setInterval(() => {
       const result = this._attribution.onHeartbeat(this._now())
       if (result && result.rollbackPeerIds.length > 0) {
-        this._rollbackPeerHealth(result.rollbackPeerIds, 'machine resumed from sleep')
+        this._rollbackPeerHealth(toZero(result.rollbackPeerIds), 'machine resumed from sleep')
       } else if (result) {
         log('Detected a wall-clock jump; suspending peer cooldowns briefly.')
       }
@@ -3638,7 +3634,7 @@ export class BuyerProxy {
       // Deliberately does not stamp a success: the user is asking us to give
       // the peer another chance, not asserting that it answered.
       this._attribution.forgetUndo(normalized)
-      this._rollbackPeerHealth([normalized], 'cleared by request')
+      this._rollbackPeerHealth(toZero([normalized]), 'cleared by request')
       this._sellerHealth.forget(normalized)
       this._queuePeerStateWrite()
       res.writeHead(200, { 'content-type': 'application/json' })
