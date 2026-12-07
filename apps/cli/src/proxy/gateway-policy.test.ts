@@ -240,6 +240,22 @@ test('strict and non-strict model routes on the automatic path', async (t) => {
   assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [pricey.peerId])
 })
 
+test('a seller that just answered the conversation empty keeps its place in an explicit model route', async (t) => {
+  const h = await startHarness(t, [cheap, pricey])
+  ;(h.proxy as any)._avoidedSellers = () => new Set([cheap.peerId.toLowerCase()])
+  const send = (policy: Parameters<typeof withPolicy>[0]) => fetch(`${h.url}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...withPolicy(policy) },
+    body: JSON.stringify({ model: 'gpt-5', messages: [], prompt_cache_key: 'conversation-1' }),
+  })
+  assert.equal((await send({ modelRoutes: { 'gpt-5': { peerIds: [cheap.peerId, pricey.peerId] } } })).status, 200)
+  assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [cheap.peerId])
+  // Without the route, the same seller goes after the other.
+  h.dispatched.length = 0
+  assert.equal((await send({})).status, 200)
+  assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [pricey.peerId])
+})
+
 test('route-preview shares routing logic and explains ineligible sellers', async (t) => {
   const tee = makePeer('c', { input: 0.5, output: 0.5, trust: 40, cached: 0.05 })
   const h = await startHarness(t, [cheap, pricey, tee])
