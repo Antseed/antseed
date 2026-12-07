@@ -13,16 +13,22 @@ import {
   PEER_HEALTH_MAX_COOLDOWN_MS,
   PEER_HEALTH_RETENTION_MS,
   PEER_HEALTH_MAX_ENTRIES,
+  type PeerFailureReason,
   type PeerHealthEntry,
 } from './peer-health.js'
 
 const NOW = 1_700_000_000_000
 const A = 'a'.repeat(40)
 
-function escalatingFailures(count: number, startAt = NOW, stepMs = 2_000): PeerHealthEntry {
+function escalatingFailures(
+  count: number,
+  startAt = NOW,
+  stepMs = 2_000,
+  reason: PeerFailureReason = 'request-failed',
+): PeerHealthEntry {
   let entry: PeerHealthEntry | undefined
   for (let i = 0; i < count; i += 1) {
-    entry = recordPeerFailureEntry(entry, 'request-failed', startAt + i * stepMs, true)
+    entry = recordPeerFailureEntry(entry, reason, startAt + i * stepMs, true)
   }
   return entry!
 }
@@ -148,15 +154,14 @@ test('a failure during a cooldown that outlasts the window continues the streak'
   // Timeouts on a cooldown built from timeouts, and 5xx on one built from 5xx
   // (the proxy clears a timeout-only cooldown before it counts a 5xx).
   for (const reason of ['request-failed', 'seller-5xx'] as const) {
-    let cooling: PeerHealthEntry | undefined
-    for (let i = 0; i < 7; i += 1) cooling = recordPeerFailureEntry(cooling, reason, NOW + i * 2_000, true)
-    assert.equal(cooling!.cooldownUntil - cooling!.lastFailureAt, PEER_HEALTH_MAX_COOLDOWN_MS, reason)
-    const at = cooling!.lastFailureAt + PEER_HEALTH_WINDOW_MS + 60_000
+    const cooling = escalatingFailures(7, NOW, 2_000, reason)
+    assert.equal(cooling.cooldownUntil - cooling.lastFailureAt, PEER_HEALTH_MAX_COOLDOWN_MS, reason)
+    const at = cooling.lastFailureAt + PEER_HEALTH_WINDOW_MS + 60_000
     assert.equal(isCoolingDown(cooling, at), true, `${reason}: the cooldown outlasts the window`)
     const next = recordPeerFailureEntry(cooling, reason, at, true)
     assert.deepEqual({ streak: next.failureStreak, cooldownUntil: next.cooldownUntil },
       { streak: 8, cooldownUntil: at + PEER_HEALTH_MAX_COOLDOWN_MS }, reason)
-    const afterCooldown = recordPeerFailureEntry(cooling, reason, cooling!.cooldownUntil + 1, true)
+    const afterCooldown = recordPeerFailureEntry(cooling, reason, cooling.cooldownUntil + 1, true)
     assert.deepEqual({ streak: afterCooldown.failureStreak, cooldownUntil: afterCooldown.cooldownUntil },
       { streak: 1, cooldownUntil: 0 }, `${reason}: once the cooldown is over, a lapsed window starts a fresh streak`)
   }
@@ -207,7 +212,7 @@ test('parsePersistedPeerHealth restores a live cooldown unchanged', () => {
   assert.equal(entry.lastReason, 'seller-5xx')
 })
 
-test('parsePersistedPeerHealth keeps whether the streak was answered, judging older state by its last failure', () => {
+test('parsePersistedPeerHealth keeps whether the streak was answered, reading older state as transport failures only', () => {
   const stored = (lastReason: string, streakAnswered?: boolean) => parsePersistedPeerHealth({
     peerHealth: {
       [A]: {
@@ -219,12 +224,8 @@ test('parsePersistedPeerHealth keeps whether the streak was answered, judging ol
   }, NOW).get(A)?.streakAnswered
   assert.equal(stored('request-failed', true), true)
   assert.equal(stored('seller-5xx', false), false)
-  assert.equal(stored('seller-5xx'), true)
+  assert.equal(stored('seller-5xx'), false, 'state saved before the field existed')
   assert.equal(stored('request-failed'), false)
-  const noStreak = parsePersistedPeerHealth({
-    peerHealth: { [A]: { failureStreak: 0, lastFailureAt: NOW - 1_000, lastReason: 'seller-busy', cooldownUntil: 0, lastSuccessAt: NOW - 500 } },
-  }, NOW).get(A)
-  assert.equal(noStreak?.streakAnswered, false, 'a 429 starts no streak')
 })
 
 test('parsePersistedPeerHealth drops an expired or impossible cooldown', () => {

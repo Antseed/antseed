@@ -159,6 +159,7 @@ import { DepositLog, type DepositLogEntry } from './deposit-log.js'
 import {
   recordPeerFailureEntry,
   clearPeerHealthEntry,
+  markPeerAnswered,
   resetPeerFailureStreak,
   isCoolingDown,
   parsePersistedPeerHealth,
@@ -3230,8 +3231,10 @@ export class BuyerProxy {
   }
 
   /**
-   * A peer answered: it is alive, so its failure streak ends and any cooldown
-   * is released.
+   * The recovery path: an answer that shows the peer recovered from the
+   * failures behind its streak, so the streak ends and any cooldown is
+   * released. An answer that shows reach but not recovery (a 5xx after 5xx)
+   * goes to `_rememberReachedPeer` alone.
    */
   private _rememberSuccessfulPeer(peerId: string): void {
     const now = this._now()
@@ -3254,16 +3257,19 @@ export class BuyerProxy {
    *
    * A response is also proof that the buyer's own network, DHT, chain RPC and
    * wallet are working, which is what lets other peers' failures be attributed
-   * to them rather than to us.
+   * to them rather than to us. Its health entry's `lastSuccessAt` is stamped
+   * too, leaving the streak and cooldown to the caller.
+   *
+   * The caller schedules the state write after its own health update.
    */
   private _rememberReachedPeer(peerId: string, now: number): void {
     this._attribution.recordSuccess(peerId, now)
+    this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), now))
 
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)
     if (cached) {
       cached.lastReachedAt = now
       this._peersPersistPending = true
-      this._schedulePeerStatePersist()
     }
   }
 

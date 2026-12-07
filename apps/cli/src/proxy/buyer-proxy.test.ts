@@ -4352,8 +4352,8 @@ test('a 5xx from a seller cooling down after 5xx keeps and lengthens its cooldow
   // A pinned chat (or a failover) still reaches it, and it answers 503 again.
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peer.peerId } }))
   const after = healthOf(proxy, peer)
-  assert.deepEqual({ cooldownUntil: after?.cooldownUntil, streak: after?.failureStreak },
-    { cooldownUntil: clock.now() + 60_000, streak: cooling.failureStreak + 1 })
+  assert.deepEqual({ cooldownUntil: after?.cooldownUntil, streak: after?.failureStreak, lastSuccessAt: after?.lastSuccessAt },
+    { cooldownUntil: clock.now() + 60_000, streak: cooling.failureStreak + 1, lastSuccessAt: clock.now() })
 
   // A real answer still clears it.
   ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => jsonResponse(request.requestId, 200, { choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })
