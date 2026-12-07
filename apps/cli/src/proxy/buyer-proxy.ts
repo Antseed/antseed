@@ -1968,10 +1968,6 @@ export class BuyerProxy {
     return serviceId ? policyModelKey(serviceId) : null
   }
 
-  private _peerThroughput(peerId: string, serviceId: string | null): number | null {
-    return this._sellerHealth.stats(peerId, this._healthServiceKey(serviceId), this._now())?.tokensPerSecond ?? null
-  }
-
   /**
    * Sellers the paying identity already has an open payment channel with, so
    * routing can spread traffic without reserving funds on new sellers. Null
@@ -2260,7 +2256,7 @@ export class BuyerProxy {
       verdict.reasons.push(`success ~${Math.round(health.successProbability * 100)}%${basis}`)
       const latency = latencyOf(candidate)
       if (latency !== null) verdict.reasons.push(`first token ~${Math.round(latency)}ms`)
-      const throughput = this._peerThroughput(candidate.peerId, candidate.serviceId)
+      const throughput = health.stats?.tokensPerSecond ?? null
       if (throughput !== null) verdict.reasons.push(`~${Math.round(throughput)} tok/s`)
       const healthKey = this._healthServiceKey(candidate.serviceId)
       const stats = health.stats
@@ -2365,7 +2361,7 @@ export class BuyerProxy {
   /** `GET /_antseed/route-preview`: what routing would do for a model-only request, ineligible sellers included. */
   private async _routePreview(model: string, requestPolicy: RoutingPolicy | null, streamed = false): Promise<RoutePreviewCandidate[]> {
     const peers = await this._getPeers()
-    const plan = this._planChatModelRoutes(peers, model, requestPolicy, null, undefined, streamed)
+    const plan = this._planChatModelRoutes(peers, model, requestPolicy, { streamed })
     const effective = plan.effectivePolicy
     const modelAllowed = policyAllowsModel(effective, model)
     // Routing never considers a service its seller announces as failing, so
@@ -2477,7 +2473,11 @@ export class BuyerProxy {
     return true
   }
 
-  /** `GET /_antseed/route-preview?model=<id>`, optionally under a policy header. */
+  /**
+   * `GET /_antseed/route-preview?model=<id>&stream=true`, optionally under a
+   * policy header. `stream=true` ranks with streaming estimates; omitting
+   * `stream` keeps the buffered preview.
+   */
   private async _handleRoutePreview(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const model = url.searchParams.get('model')?.trim() ?? ''
     if (!model) {
@@ -4320,7 +4320,7 @@ export class BuyerProxy {
     // kind would use: the cheapest compatible one, not the first one advertised.
     const routable = new Set<string>()
     for (const protocol of CHAT_REQUEST_PROTOCOLS) {
-      for (const verdict of this._planChatModelRoutes(peers, serviceId, requestPolicy, protocol, openChannels).verdicts) {
+      for (const verdict of this._planChatModelRoutes(peers, serviceId, requestPolicy, { requestProtocol: protocol, openChannels }).verdicts) {
         if (verdict.eligible) routable.add(verdict.peer.peerId)
       }
       if (routable.size === peers.length) break
@@ -4337,9 +4337,15 @@ export class BuyerProxy {
     peers: PeerInfo[],
     model: string,
     requestPolicy: RoutingPolicy | null,
-    requestProtocol: ServiceApiProtocol | null = null,
-    openChannels?: () => Set<string> | null,
-    streamed = false,
+    {
+      requestProtocol = null,
+      openChannels,
+      streamed = false,
+    }: {
+      requestProtocol?: ServiceApiProtocol | null
+      openChannels?: () => Set<string> | null
+      streamed?: boolean
+    } = {},
   ) {
     const request: SerializedHttpRequest = {
       requestId: randomUUID(),

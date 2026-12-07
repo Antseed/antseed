@@ -83,8 +83,6 @@ export type SellerHealthStats = {
    * the 10% floor) do not displace directly measured streaming latency.
    */
   streamFirstTokenMs?: number | null
-  /** Number of timed streaming answers reflected in `streamFirstTokenMs`. */
-  streamFirstTokenSamples?: number
   /** Typical output speed once the answer streams. */
   tokensPerSecond: number | null
   /**
@@ -121,7 +119,6 @@ function emptyStats(now: number): SellerHealthStats {
     decayedAt: now,
     firstTokenMs: null,
     streamFirstTokenMs: null,
-    streamFirstTokenSamples: 0,
     tokensPerSecond: null,
     provenTokensPerSecond: null,
     lastSuccessAt: 0,
@@ -176,13 +173,14 @@ export class SellerHealthBook {
       if (!timing) return next
       const outputTokens = timing.outputTokens ?? 0
       const firstTokenMs = finiteNonNegative(timing.firstTokenMs) ? timing.firstTokenMs : null
-      const rawStreamMs = timing.streamed ? timing.streamMs : 0
-      const streamMs = finiteNonNegative(rawStreamMs) ? rawStreamMs : null
+      const streamMs = finiteNonNegative(timing.streamMs) ? timing.streamMs : null
       const enoughOutput = outputTokens >= MIN_THROUGHPUT_TOKENS
       // The answer's tokens over its whole time are a speed the seller at
       // least reached, since part of that time was the wait for the start.
-      const wholeMs = firstTokenMs !== null && streamMs !== null ? firstTokenMs + streamMs : 0
-      if (enoughOutput && wholeMs > 0) {
+      const wholeMs = timing.streamed
+        ? (firstTokenMs !== null && streamMs !== null ? firstTokenMs + streamMs : null)
+        : firstTokenMs
+      if (enoughOutput && wholeMs !== null && wholeMs > 0) {
         const previousSpeed = countedTokensPerSecond(stats, DEFAULT_TOKENS_PER_SECOND)
         const maxSampleTps = MAX_PROVEN_SPEED_STEP * previousSpeed
         const sampleTps = Math.min(outputTokens / (wholeMs / 1000), maxSampleTps)
@@ -192,7 +190,6 @@ export class SellerHealthBook {
         if (firstTokenMs !== null) {
           next.firstTokenMs = ema(stats.firstTokenMs, firstTokenMs)
           next.streamFirstTokenMs = ema(stats.streamFirstTokenMs ?? null, firstTokenMs)
-          next.streamFirstTokenSamples = Math.min(1e6, (stats.streamFirstTokenSamples ?? 0) + 1)
         }
         if (enoughOutput && streamMs !== null && streamMs > 0) {
           next.tokensPerSecond = ema(stats.tokensPerSecond, outputTokens / (streamMs / 1000))
@@ -293,17 +290,12 @@ export class SellerHealthBook {
       const lastSuccessAt = finiteNonNegative(value.lastSuccessAt) ? Math.min(value.lastSuccessAt, now) : 0
       const lastFailureAt = finiteNonNegative(value.lastFailureAt) ? Math.min(value.lastFailureAt, now) : 0
       if (now - Math.max(lastSuccessAt, lastFailureAt) >= RETENTION_MS) continue
-      const streamFirstTokenMs = finiteNonNegative(value.streamFirstTokenMs) ? value.streamFirstTokenMs : null
-      const streamFirstTokenSamples = streamFirstTokenMs !== null && finiteNonNegative(value.streamFirstTokenSamples)
-        ? Math.min(Math.floor(value.streamFirstTokenSamples), 1e6)
-        : 0
       book._entries.set(item[0], {
         successes: finiteNonNegative(value.successes) ? Math.min(value.successes, 1e6) : 0,
         failures: finiteNonNegative(value.failures) ? Math.min(value.failures, 1e6) : 0,
         decayedAt,
         firstTokenMs: finiteNonNegative(value.firstTokenMs) ? value.firstTokenMs : null,
-        streamFirstTokenMs,
-        streamFirstTokenSamples,
+        streamFirstTokenMs: finiteNonNegative(value.streamFirstTokenMs) ? value.streamFirstTokenMs : null,
         tokensPerSecond: positiveThroughputOrNull(value.tokensPerSecond),
         provenTokensPerSecond: positiveThroughputOrNull(value.provenTokensPerSecond),
         lastSuccessAt,
@@ -483,7 +475,7 @@ export function orderAdaptiveRoutes<T>(
     const { peerId, serviceId } = inputs.get(candidate)!
     return [candidate, book.stats(peerId, serviceId, now)]
   }))
-  const network = networkSpeed([...stats.values()], shape.streamed === true)
+  const network = networkSpeed([...stats.values()], shape.streamed)
   const scores = new Map(candidates.map((candidate) => [
     candidate,
     scoreAdaptiveRoute(inputs.get(candidate)!, stats.get(candidate)!, shape, network, now, options.timeValueUsdPerSecond),
@@ -583,11 +575,14 @@ function rendezvousPick<T>(pool: T[], weights: number[], peerId: (candidate: T) 
  */
 export function adaptiveFirstTokenTimeoutMs(stats: SellerHealthStats | null, expectedOutputTokens: number, streamed: boolean): number | null {
   if (!stats || stats.successes < 2) return null
-  // Require at least two timed streams before letting streamFirstTokenMs replace
-  // the persisted baseline, so one fast post-upgrade stream cannot cut an
-  // established seller's deadline to the minimum.
-  const useStreamStart = streamed && (stats.streamFirstTokenSamples ?? 0) >= 2
-  const firstTokenMs = observedFirstTokenMs(stats, useStreamStart)
+  // Keep the larger of the persisted blended start and the streaming start for
+  // streaming deadlines so upgrades decay smoothly like before, while fast
+  // buffered replies still cannot shorten a slow streamer's deadline.
+  const firstTokenMs = streamed
+    ? (stats.firstTokenMs !== null && stats.streamFirstTokenMs != null
+        ? Math.max(stats.firstTokenMs, stats.streamFirstTokenMs)
+        : stats.streamFirstTokenMs ?? stats.firstTokenMs)
+    : stats.firstTokenMs
   if (firstTokenMs === null) return null
   // A timeout that is too short fails an answer that would have come, and the
   // expected tokens are a guess: count only a speed measured on streams, not

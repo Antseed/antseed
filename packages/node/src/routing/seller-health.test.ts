@@ -330,7 +330,7 @@ describe('seller health', () => {
     expect(adaptiveFirstTokenTimeoutMs(book.stats(c.peerId, c.serviceId, NOW), 400, true)).toBe(40_000);
   });
 
-  it('the first fast stream after restoring legacy state does not cut an established streaming deadline to the minimum', () => {
+  it('fast streams after restoring legacy state decay an established streaming deadline gradually', () => {
     const legacy = [[`${id('a')}|model-x`, {
       successes: 10,
       failures: 0,
@@ -343,12 +343,14 @@ describe('seller health', () => {
     }]];
     const book = SellerHealthBook.parse(legacy, NOW);
     const a = seller('a', 0, 0);
-    // One fast post-upgrade stream (1 s): blended EMA moves from 20 s to 14.3 s (57.2 s deadline),
-    // and streamFirstTokenMs has only 1 sample so it cannot cut the deadline to 30 s.
+    // One fast post-upgrade stream (1 s): blended EMA moves from 20 s to 14.3 s (57.2 s deadline).
     streamedAt(book, a, 50, 1_000);
     expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, a.serviceId, NOW), 400, true)).toBe(57_200);
-    // A second fast stream establishes the new streaming baseline.
+    // A second fast stream moves the deadline gradually to 41.24 s (so a 35 s request still completes).
     streamedAt(book, a, 50, 1_000);
+    expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, a.serviceId, NOW), 400, true)).toBe(41_240);
+    // Continued fast streams eventually bring the deadline down to the 30 s floor.
+    for (let i = 0; i < 6; i += 1) streamedAt(book, a, 50, 1_000);
     expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, a.serviceId, NOW), 400, true)).toBe(30_000);
   });
 
@@ -457,7 +459,6 @@ describe('seller health', () => {
     const restored = () => SellerHealthBook.parse(raw, NOW).stats(id('a'), 'model-x', NOW)!;
     expect(restored().provenTokensPerSecond).toBeCloseTo(100);
     expect(restored().streamFirstTokenMs).toBeCloseTo(500);
-    expect(restored().streamFirstTokenSamples).toBe(1);
     for (const malformed of [0, -5, 'fast', null]) {
       raw[0]![1]['provenTokensPerSecond'] = malformed;
       expect(restored().provenTokensPerSecond).toBeNull();
@@ -465,15 +466,12 @@ describe('seller health', () => {
     for (const malformed of [-5, 'fast', null]) {
       raw[0]![1]['streamFirstTokenMs'] = malformed;
       expect(restored().streamFirstTokenMs).toBeNull();
-      expect(restored().streamFirstTokenSamples).toBe(0);
     }
     // A state file written before these figures existed.
     delete raw[0]![1]['provenTokensPerSecond'];
     delete raw[0]![1]['streamFirstTokenMs'];
-    delete raw[0]![1]['streamFirstTokenSamples'];
     expect(restored().provenTokensPerSecond).toBeNull();
     expect(restored().streamFirstTokenMs).toBeNull();
-    expect(restored().streamFirstTokenSamples).toBe(0);
   });
 
   it('keeps each conversation on one seller while different conversations spread', () => {

@@ -830,7 +830,7 @@ export interface ChatModel {
 
 // GET  /peers                     → Peer[]
 // GET  /models                    → NetworkModel[]   (the buyer's `/v1/models`, unfiltered)
-// GET  /route-preview?model=&workspace=&key=&member=&preset=   → RoutePreview
+// GET  /route-preview?model=&workspace=&key=&member=&preset=&stream=   → RoutePreview (`stream=true` uses streaming estimates; omitted keeps the buffered preview)
 // GET  /routing/buyer-limits      → BuyerLimits
 // GET  /routing                   → RoutingPolicy   (gateway default)
 // PUT  /routing                   RoutingPolicy     → RoutingPolicy

@@ -935,13 +935,13 @@ test('latency and throughput are measured per seller and model', async (t) => {
   proxy._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 100, streamMs: 1000, outputTokens: 50, streamed: true })
   proxy._recordSellerSuccess(cheap.peerId, 'GPT-5', { firstTokenMs: 200, streamMs: 1000, outputTokens: 100, streamed: true })
   proxy._recordSellerSuccess(cheap.peerId, 'big-model', { firstTokenMs: 5000, streamMs: 1000, outputTokens: 5, streamed: true })
-  const latencyOf = (p: any, peerId: string, model: string): number | null =>
-    p._sellerHealth.stats(peerId, p._healthServiceKey(model), p._now())?.firstTokenMs ?? null
-  assert.equal(latencyOf(proxy, cheap.peerId, 'gpt-5'), 130)
-  assert.equal(proxy._peerThroughput(cheap.peerId, 'gpt-5'), 65)
-  assert.equal(latencyOf(proxy, cheap.peerId, 'big-model'), 5000)
-  assert.equal(proxy._peerThroughput(cheap.peerId, 'big-model'), null, 'too few tokens to measure speed')
-  assert.equal(latencyOf(proxy, cheap.peerId, 'other'), null)
+  const statsOf = (p: any, peerId: string, model: string) =>
+    p._sellerHealth.stats(peerId, p._healthServiceKey(model), p._now())
+  assert.equal(statsOf(proxy, cheap.peerId, 'gpt-5')?.firstTokenMs ?? null, 130)
+  assert.equal(statsOf(proxy, cheap.peerId, 'gpt-5')?.tokensPerSecond ?? null, 65)
+  assert.equal(statsOf(proxy, cheap.peerId, 'big-model')?.firstTokenMs ?? null, 5000)
+  assert.equal(statsOf(proxy, cheap.peerId, 'big-model')?.tokensPerSecond ?? null, null, 'too few tokens to measure speed')
+  assert.equal(statsOf(proxy, cheap.peerId, 'other')?.firstTokenMs ?? null, null)
 })
 
 test('a streamed answer records time to first frame and tokens per second; a non-streamed one only an estimate of when it started', async (t) => {
@@ -961,16 +961,18 @@ test('a streamed answer records time to first frame and tokens per second; a non
   })
   assert.equal(streamed.status, 200)
   await streamed.text()
-  const latency = proxy._sellerHealth.stats(cheap.peerId, proxy._healthServiceKey('gpt-5'), proxy._now())?.firstTokenMs ?? null
-  const throughput = proxy._peerThroughput(cheap.peerId, 'gpt-5')
+  const stats1 = proxy._sellerHealth.stats(cheap.peerId, proxy._healthServiceKey('gpt-5'), proxy._now())
+  const latency = stats1?.firstTokenMs ?? null
+  const throughput = stats1?.tokensPerSecond ?? null
   assert.ok(latency !== null && latency >= 45 && latency < 200, `time to first frame, not the whole answer (${latency})`)
-  assert.ok(throughput > 100 && throughput <= 205, `40 tokens over ~200ms (${throughput})`)
+  assert.ok(throughput !== null && throughput > 100 && throughput <= 205, `40 tokens over ~200ms (${throughput})`)
 
   const h2 = await startHarness(t, [cheap])
   assert.equal((await chat(h2)).status, 200)
   const p2 = h2.proxy as any
-  assert.notEqual(p2._sellerHealth.stats(cheap.peerId, p2._healthServiceKey('gpt-5'), p2._now())?.firstTokenMs ?? null, null)
-  assert.equal((h2.proxy as any)._peerThroughput(cheap.peerId, 'gpt-5'), null)
+  const stats2 = p2._sellerHealth.stats(cheap.peerId, p2._healthServiceKey('gpt-5'), p2._now())
+  assert.notEqual(stats2?.firstTokenMs ?? null, null)
+  assert.equal(stats2?.tokensPerSecond ?? null, null)
 })
 
 test('gateway-policy automatic routing falls back to a free seller when a paid one cannot be funded, and remembers only the seller that answered', async (t) => {
