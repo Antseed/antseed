@@ -110,6 +110,8 @@ const RESERVE_BACKPRESSURE_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000, 4_000] as 
 const CHANNEL_VISIBILITY_RETRY_DELAYS_MS = [500, 1_000, 2_000, 4_000] as const;
 /** `ChannelNotActive()` selector, matched when ethers could not decode the revert. */
 const CHANNEL_NOT_ACTIVE_SELECTOR = '0xac853123';
+/** `CloseAlreadyRequested()` selector, matched when ethers could not decode the revert. */
+const CLOSE_ALREADY_REQUESTED_SELECTOR = '0xb301ef5f';
 /** Wait before reading a failed top-up's channel again when its deposit was still short: about one block. */
 export const LANDED_TOP_UP_RECHECK_MS = 2_000;
 
@@ -2029,6 +2031,12 @@ export class SellerPaymentManager {
     return text.includes('ChannelNotActive') || text.includes(CHANNEL_NOT_ACTIVE_SELECTOR);
   }
 
+  /** A `CloseAlreadyRequested()` revert, by name or, when ethers could not decode it, by selector. */
+  private _isCloseAlreadyRequestedRevert(err: unknown): boolean {
+    const text = this._flattenErrorText(err);
+    return text.includes('CloseAlreadyRequested') || text.includes(CLOSE_ALREADY_REQUESTED_SELECTOR);
+  }
+
   private _isRetryableTxSubmissionFailure(errOrText: unknown): boolean {
     const text = typeof errOrText === 'string'
       ? errOrText.toLowerCase()
@@ -2303,11 +2311,14 @@ export class SellerPaymentManager {
       }
       // A write reported as failed may have landed: the wait can call a mined tx dropped or
       // replaced, and a resubmission after a restart reverts once the first submission landed.
-      // A channel the contract calls not active is never adopted, so that revert blocks at once.
+      // A channel the contract calls not active is never adopted, nor one it says the buyer asked
+      // to close (unless the seller serves while a close is pending): those reverts block at once,
+      // since a lagging read could still show the channel before the close.
       // The channel can end during topUp() or the reads (closed when its buyer disconnected, say):
       // then nothing is left to adopt or close, and an ended channel is not read at all.
       const stillActive = () => this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER)?.sessionId === channelId;
-      if (failureKind === 'non-retryable' && !this._isChannelNotActiveRevert(retryErr)) {
+      const closeRequested = !this._serveWhileClosePending && this._isCloseAlreadyRequestedRevert(retryErr);
+      if (failureKind === 'non-retryable' && !this._isChannelNotActiveRevert(retryErr) && !closeRequested) {
         const landed = stillActive() ? await this._landedTopUpChannel(channelId, pendingTopUp.newMaxAmount) : null;
         if (!stillActive()) {
           debugLog(`[SellerPayment] Failed topUp's channel ended meanwhile: channel=${channelId.slice(0, 18)}...`);

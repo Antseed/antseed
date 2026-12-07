@@ -1287,6 +1287,35 @@ describe('SellerPaymentManager', () => {
     });
   });
 
+  it('blocks and closes at once, without a chain read, on a top-up that reverts CloseAlreadyRequested', async () => {
+    const channelId = makeChannelId(114);
+    const auth900k = await openChannelSpent900k(channelId);
+
+    // The buyer asked to close after an earlier submission landed; a lagging read still shows the deposit and no close request.
+    vi.spyOn(manager.channelsClient, 'topUp').mockRejectedValue(new Error('execution reverted: CloseAlreadyRequested()'));
+    const reads = vi.spyOn(manager.channelsClient, 'getSession')
+      .mockResolvedValue(makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 2_000_000n, settled: 900_000n }));
+
+    expect(await manager.handleSpendingAuth(buyerIdentity.peerId, await buildSpendingAuth(buyerIdentity, sellerIdentity, channelId, {
+      isReserve: true,
+      reserveMaxAmount: '2000000',
+      salt: '0x' + '11'.repeat(32),
+    }), mux)).toBe('accepted');
+    await manager.waitForTopUp(channelId);
+
+    expect({
+      reads: reads.mock.calls.length,
+      closes: vi.mocked(manager.channelsClient.close).mock.calls.map((args) => [args[1], args[2], args[4]]),
+      session: manager.hasSession(buyerIdentity.peerId),
+      status: store.getChannel(channelId)!.status,
+    }).toEqual({
+      reads: 0,
+      closes: [[channelId, 900_000n, auth900k.spendingAuthSig]],
+      session: false,
+      status: CHANNEL_STATUS.SETTLED,
+    });
+  });
+
   it('leaves a channel closed during a failed top-up\'s chain read as it is: no ceiling, stored row or second close', async () => {
     const channelId = makeChannelId(110);
 
