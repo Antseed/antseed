@@ -77,16 +77,19 @@ export type SellerHealthStats = {
 }
 
 export type SellerSuccessTiming = {
-  /**
-   * Time until the answer started. For a non-streamed answer, the whole request. Null when it is
-   * unknown (the seller may have held the request for a payment): a stream still gives its speed.
-   */
-  firstTokenMs: number | null
+  /** Time until the answer started. For a non-streamed answer, the whole request. */
+  firstTokenMs: number
   /** Time from the first frame to the end, for a streamed answer. */
   streamMs?: number
   outputTokens?: number
   streamed: boolean
 }
+
+/**
+ * What a success can be recorded with: its timing, where the first-token time is null when it is
+ * unknown (the seller may have held the request for a payment). A stream still gives its speed.
+ */
+export type SellerSuccessSample = Omit<SellerSuccessTiming, 'firstTokenMs'> & { firstTokenMs: number | null }
 
 function emptyStats(now: number): SellerHealthStats {
   return {
@@ -137,7 +140,7 @@ export class SellerHealthBook {
     }
   }
 
-  recordSuccess(peerId: string, serviceId: string | null, now: number, timing?: SellerSuccessTiming): void {
+  recordSuccess(peerId: string, serviceId: string | null, now: number, timing?: SellerSuccessSample): void {
     this._update(peerId, serviceId, now, (stats) => {
       const next = { ...stats, successes: stats.successes + 1, lastSuccessAt: now }
       if (!timing) return next

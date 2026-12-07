@@ -52,7 +52,7 @@ import {
   type ServiceHealth,
   type ResponseAuthEvent,
   type AdaptiveRouteScore,
-  type SellerSuccessTiming,
+  type SellerSuccessSample,
   type RouteRequestShape,
   type PeerInfo,
   buildNetworkServiceOffers,
@@ -1952,7 +1952,7 @@ export class BuyerProxy {
   }
 
   /** A seller answered: count the success and how fast the answer came. */
-  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing?: SellerSuccessTiming): void {
+  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing?: SellerSuccessSample): void {
     this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), this._now(), timing)
     this._schedulePeerStatePersist()
   }
