@@ -16,6 +16,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
+- Desktop: on macOS the Dock icon no longer grows when the app starts. Packaged builds used to replace the app's own icon, which macOS draws at the size of other apps, with a larger bitmap at launch (`app.dock.setIcon`); they now keep it, and only development runs still set one. The macOS icon is also redrawn as an `824x824` shape on a `1024x1024` canvas, the size Apple's macOS app icon template uses, instead of `928x928`, so it is the right size where macOS shows it as is. Windows and Linux icons are unchanged.
 - CLI buyer (and the desktop and gateway through it): a chat's next turn goes back to the seller that answered its last turn even when more than 50 chats are active. The buyer keeps the routes of its latest 50 chats only, so with more chats running at once a chat's route could be dropped between its turns and the next turn could go to a different seller, losing the seller's prompt cache. The buyer now also remembers, per buyer identity, the seller that answered each chat in the past 5 minutes, and prefers it when the chat has no stored route. A chat's own stored route still comes first, and changing or clearing a chat's route forgets it.
 
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
