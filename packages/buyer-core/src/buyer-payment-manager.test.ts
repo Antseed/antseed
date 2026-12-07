@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Wallet } from 'ethers';
 import { toPeerId } from '@antseed/protocol';
 import type { SpendingAuthPayload } from '@antseed/protocol/messages';
@@ -119,5 +119,32 @@ describe('BuyerPaymentManager top-up in flight', () => {
     expect(manager.isTopUpInFlight(SELLER)).toBe(true);
     await Promise.all([first, second]);
     expect(manager.isTopUpInFlight(SELLER)).toBe(false);
+  });
+});
+
+describe('BuyerPaymentManager top-up awaiting an answer', () => {
+  it('marks a sent top-up until a paid request sent under it is answered, or the session ends', async () => {
+    const { manager, mux } = await sessionSignedUpTo(1_000n);
+    vi.spyOn(manager, 'getBalance').mockResolvedValue({ available: 100_000_000n } as never);
+    expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+
+    await manager.topUpReserve(SELLER, mux);
+    const first = manager.topUpAwaitingAnswer(SELLER);
+    expect(first).toBeDefined();
+    await manager.topUpReserve(SELLER, mux);
+    const second = manager.topUpAwaitingAnswer(SELLER);
+    expect(second).toBeDefined();
+    expect(second).not.toBe(first);
+
+    // An answer to a request sent under the earlier top-up says nothing about the later one.
+    manager.noteAnsweredAfterTopUp(SELLER, first!);
+    expect(manager.topUpAwaitingAnswer(SELLER)).toBe(second);
+    manager.noteAnsweredAfterTopUp(SELLER, second!);
+    expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
+
+    await manager.topUpReserve(SELLER, mux);
+    expect(manager.topUpAwaitingAnswer(SELLER)).toBeDefined();
+    manager.cleanupSession(SELLER);
+    expect(manager.topUpAwaitingAnswer(SELLER)).toBeUndefined();
   });
 });

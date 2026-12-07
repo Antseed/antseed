@@ -77,7 +77,7 @@ function makeHandler(
     trackFreeUsageRequestService: vi.fn(),
     prepareFreeUsageOpen: vi.fn(async () => {}),
     estimateCostFromResponse: vi.fn(),
-    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isTopUpInFlight: vi.fn(() => false) },
+    bpm: { clearRequestBilling: vi.fn(), markRequestCovered: vi.fn(), releaseRequestCoverage: vi.fn(), beginPaidRequest: vi.fn(), endPaidRequest: vi.fn(), trackVideoRetrieve: vi.fn(() => true), videoJobDuration: vi.fn(() => undefined), videoDeliveryUnsaved: vi.fn(() => false), recordVideoDelivered: vi.fn(), recordVideoFailed: vi.fn(), getActiveSession: vi.fn(() => null), getResponseAuthChannelId: vi.fn(() => null), isOpeningReservePending: vi.fn(() => false), isTopUpInFlight: vi.fn(() => false), topUpAwaitingAnswer: vi.fn((): number | undefined => undefined), noteAnsweredAfterTopUp: vi.fn() },
     handle402,
     applyExternalSpendingAuth: vi.fn(async () => {}),
   };
@@ -648,6 +648,29 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(String(await failed)).toMatch(/aborted/);
     expect(handle402).not.toHaveBeenCalled();
     expect(sendProxyRequest).toHaveBeenCalledOnce();
+  });
+
+  it('does not time a request sent after a top-up was sent, and an answer to it times the next ones again', async () => {
+    const { handler, negotiator } = makeHandler([], undefined, null, { answer: after(1_000, ok) });
+    negotiator.bpm.topUpAwaitingAnswer.mockReturnValueOnce(7);
+    const starts: Array<number | null> = [];
+
+    await send(handler, chatPeer(), chatRequest(), starts);
+
+    expect(starts).toEqual([null]);
+    expect(negotiator.bpm.noteAnsweredAfterTopUp).toHaveBeenCalledWith(chatPeer().peerId, 7);
+  });
+
+  it('keeps the top-up mark when the seller answers that the top-up is still mining', async () => {
+    const stillMining = response(503, { error: 'top_up_pending' });
+    const { handler, negotiator } = makeHandler([], undefined, null, { answer: after(1_000, stillMining) });
+    negotiator.bpm.topUpAwaitingAnswer.mockReturnValue(7);
+    const starts: Array<number | null> = [];
+
+    expect((await send(handler, chatPeer(), chatRequest(), starts)).statusCode).toBe(503);
+
+    expect(starts).toEqual([null]);
+    expect(negotiator.bpm.noteAnsweredAfterTopUp).not.toHaveBeenCalled();
   });
 
   it('sends nothing when the timing callback aborts the request', async () => {

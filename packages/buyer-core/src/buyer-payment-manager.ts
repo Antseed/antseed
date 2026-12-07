@@ -314,6 +314,12 @@ export class BuyerPaymentManager {
   private readonly _topUpLocks = new Map<string, Promise<unknown>>();
   /** Per seller: top-ups queued or running, so one that waited can tell. */
   private readonly _topUpsQueued = new Map<string, number>();
+  /**
+   * Per seller: a top-up was sent, and no paid request sent since has been answered. The seller
+   * may hold requests while it mines; only seller timing reads this (see topUpAwaitingAnswer).
+   */
+  private readonly _topUpsAwaitingAnswer = new Map<string, number>();
+  private _topUpSends = 0;
   /** Reads a channel's locked deposit on-chain (set by the negotiator when it has a channels client). */
   private _readChannelDeposit: ((channelId: string) => Promise<bigint>) | null = null;
   /**
@@ -593,6 +599,7 @@ export class BuyerPaymentManager {
     this._confirmedPeers.delete(sellerPeerId);
     this._rejectedPeers.delete(sellerPeerId);
     this._responseTokenTotals.delete(sellerPeerId);
+    this._topUpsAwaitingAnswer.delete(sellerPeerId);
     this._clearRequestBillingForSeller(sellerPeerId);
   }
 
@@ -1553,6 +1560,20 @@ export class BuyerPaymentManager {
   }
 
   /**
+   * A mark for the top-up last sent to this seller, while no paid request sent after it has been
+   * answered: the seller may hold a request until the top-up mines. Undefined otherwise. It only
+   * decides which answers are timed; nothing paid depends on it.
+   */
+  topUpAwaitingAnswer(sellerPeerId: string): number | undefined {
+    return this._topUpsAwaitingAnswer.get(sellerPeerId);
+  }
+
+  /** A paid request sent under `mark` (see topUpAwaitingAnswer) was answered: the seller is serving again. */
+  noteAnsweredAfterTopUp(sellerPeerId: string, mark: number): void {
+    if (this._topUpsAwaitingAnswer.get(sellerPeerId) === mark) this._topUpsAwaitingAnswer.delete(sellerPeerId);
+  }
+
+  /**
    * Whether this seller has a paid request running or a reserve top-up queued
    * or running. The channel reconcile pass leaves such a seller's session alone.
    */
@@ -2457,7 +2478,10 @@ export class BuyerPaymentManager {
     const sent = await this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux, {
       initialReserveAmount: session.initialReserveAmount ?? prevCeiling.toString(),
     });
-    if (sent) debugLog(`[BuyerPayment] topUpReserve sent: newCeiling=${newCeiling}`);
+    if (sent) {
+      this._topUpsAwaitingAnswer.set(sellerPeerId, ++this._topUpSends);
+      debugLog(`[BuyerPayment] topUpReserve sent: newCeiling=${newCeiling}`);
+    }
   }
 
   // ── Queries ───────────────────────────────────────────────────
