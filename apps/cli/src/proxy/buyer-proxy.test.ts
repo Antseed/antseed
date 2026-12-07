@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { invokeProxy, makeProxyRequest, makeProxyResponse, streamingSellerStub } from './proxy-test-support.js'
+import { deferred, invokeProxy, makeProxyRequest, makeProxyResponse, streamingSellerStub } from './proxy-test-support.js'
 import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
@@ -2883,18 +2883,16 @@ function makeTwoSellerChatProxy(now?: () => number) {
 
 /** Pause the next `_resolvePinnedRouter` call until the test releases it, restoring immediately so later turns pass through. */
 function holdNextPinnedRouterResolution(proxy: BuyerProxy): { entered: Promise<void>; release: () => void } {
-  let release!: () => void
-  const held = new Promise<void>((resolve) => { release = resolve })
-  let signalEntered!: () => void
-  const entered = new Promise<void>((resolve) => { signalEntered = resolve })
+  const entered = deferred()
+  const held = deferred()
   const original = (proxy as any)._resolvePinnedRouter
   ;(proxy as any)._resolvePinnedRouter = async (...args: unknown[]) => {
     ;(proxy as any)._resolvePinnedRouter = original
-    signalEntered()
-    await held
+    entered.resolve()
+    await held.promise
     return original.apply(proxy, args)
   }
-  return { entered, release }
+  return { entered: entered.promise, release: held.resolve }
 }
 
 test('a chat pushed past the 50 listed chats still goes to the seller that answered its last turn', async () => {
@@ -3046,14 +3044,12 @@ test('of two overlapping turns of a chat, the seller whose whole reply finished 
   const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
   assert.equal(await turn('overlap', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
   const send = (proxy as any)._node.sendRequest
-  let release!: () => void
-  const held = new Promise<void>((resolve) => { release = resolve })
-  let slowStarted!: () => void
-  const started = new Promise<void>((resolve) => { slowStarted = resolve })
+  const held = deferred()
+  const started = deferred()
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
     if (peer.peerId === other.peerId) {
-      slowStarted()
-      await held
+      started.resolve()
+      await held.promise
     }
     return send(peer, request)
   }
@@ -3063,10 +3059,10 @@ test('of two overlapping turns of a chat, the seller whose whole reply finished 
   }))
   // The chat's own seller is slow; a turn sent meanwhile to the other seller finishes first.
   const slow = chat()
-  await started
+  await started.promise
   const quick = await chat({ 'x-antseed-prefer-peer': ranked.peerId })
   assert.equal(quick.statusCode, 200, quick.body)
-  release()
+  held.resolve()
   const late = await slow
   assert.equal(late.statusCode, 200, late.body)
   ;(proxy as any)._node.sendRequest = send
@@ -3133,14 +3129,12 @@ test('pinning a chat to its automatic seller stops an older reply from replacing
   const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
   assert.equal(await turn('soft-hard', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
   const send = (proxy as any)._node.sendRequest
-  let release!: () => void
-  const held = new Promise<void>((resolve) => { release = resolve })
-  let slowStarted!: () => void
-  const started = new Promise<void>((resolve) => { slowStarted = resolve })
+  const held = deferred()
+  const started = deferred()
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
     if (peer.peerId === ranked.peerId) {
-      slowStarted()
-      await held
+      started.resolve()
+      await held.promise
     }
     return send(peer, request)
   }
@@ -3150,10 +3144,10 @@ test('pinning a chat to its automatic seller stops an older reply from replacing
   }))
   // An older turn is still on the other seller when the user pins the chat's automatic seller.
   const older = chat({ 'x-antseed-prefer-peer': ranked.peerId })
-  await started
+  await started.promise
   const pinned = await chat({}, `${other.peerId}@kimi-k3`)
   assert.equal(pinned.statusCode, 200, pinned.body)
-  release()
+  held.resolve()
   assert.equal((await older).statusCode, 200)
   ;(proxy as any)._node.sendRequest = send
   await crowdOut('crowd')
@@ -3292,23 +3286,123 @@ test('conversation control endpoints manage named-identity chats while keeping i
   assert.equal(denied.statusCode, 401)
 })
 
-test('router update returns 404 when an overflow chat expires while validating router options', async () => {
-  const clock = makeTestClock()
-  const { proxy, ranked, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
-  assert.equal(await turn('expiring-router-chat'), ranked.peerId)
-  await crowdOut('crowd')
+test('router update returns 404 when an overflow chat expires or is replaced while validating router options', async () => {
+  for (const recreate of [false, true]) {
+    const clock = makeTestClock()
+    const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
+    const session = recreate ? 'replaced-router-chat' : 'expiring-router-chat'
+    const id = `vpr:${session}`
+    assert.equal(await turn(session), ranked.peerId)
+    await crowdOut('crowd')
 
-  const originalCheck = (proxy as any)._checkRouterOptions
-  ;(proxy as any)._checkRouterOptions = async () => {
-    clock.advance(WARM_RETENTION_MS)
+    const originalCheck = (proxy as any)._checkRouterOptions
+    ;(proxy as any)._checkRouterOptions = async () => {
+      clock.advance(WARM_RETENTION_MS)
+      if (recreate) {
+        assert.equal(await turn(session, {}, `${other.peerId}@kimi-k3`), other.peerId)
+      }
+    }
+    const update = await invokeProxy(proxy, makeProxyRequest({
+      path: '/_antseed/conversations/update',
+      body: { id, routingSelection: chatRouterSelection('d', 5) },
+    }))
+    ;(proxy as any)._checkRouterOptions = originalCheck
+    assert.equal(update.statusCode, 404, update.body)
+    assert.equal(JSON.parse(update.body).ok, false)
+    if (recreate) {
+      const store = conversationStoreForTest(proxy)
+      assert.equal(store.get(id)?.pinnedModel, `${other.peerId}@kimi-k3`)
+      assert.equal(store.get(id)?.routingSelection, null)
+    }
   }
-  const update = await invokeProxy(proxy, makeProxyRequest({
+})
+
+test('overlapping explicit-pin turns in preflight always keep the newer pin regardless of completion order', { timeout: 10_000 }, async () => {
+  for (const olderResumesFirst of [true, false]) {
+    const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+    const session = `pin-overlap-${olderResumesFirst ? 'older-first' : 'newer-first'}`
+    const id = `vpr:${session}`
+    assert.equal(await turn(session), ranked.peerId)
+
+    const olderEntered = deferred()
+    const olderHeld = deferred()
+    const newerEntered = deferred()
+    const newerHeld = deferred()
+    let calls = 0
+    const original = (proxy as any)._resolvePinnedRouter
+    ;(proxy as any)._resolvePinnedRouter = async (...args: unknown[]) => {
+      calls += 1
+      if (calls === 1) {
+        olderEntered.resolve()
+        await olderHeld.promise
+      } else if (calls === 2) {
+        ;(proxy as any)._resolvePinnedRouter = original
+        newerEntered.resolve()
+        await newerHeld.promise
+      }
+      return original.apply(proxy, args)
+    }
+
+    // Older turn pins `ranked`; newer turn pins `other`. Both enter preflight before either prepares.
+    const olderPin = invokeProxy(proxy, makeProxyRequest({
+      headers: { 'x-vpr-session-id': session },
+      body: { model: `${ranked.peerId}@kimi-k3`, messages: [{ role: 'user', content: 'first' }] },
+    }))
+    await olderEntered.promise
+    const newerPin = invokeProxy(proxy, makeProxyRequest({
+      headers: { 'x-vpr-session-id': session },
+      body: { model: `${other.peerId}@kimi-k3`, messages: [{ role: 'user', content: 'second' }] },
+    }))
+    await newerEntered.promise
+
+    if (olderResumesFirst) {
+      olderHeld.resolve()
+      assert.equal((await olderPin).statusCode, 200)
+      newerHeld.resolve()
+      assert.equal((await newerPin).statusCode, 200)
+    } else {
+      newerHeld.resolve()
+      assert.equal((await newerPin).statusCode, 200)
+      olderHeld.resolve()
+      assert.equal((await olderPin).statusCode, 200)
+    }
+
+    const store = conversationStoreForTest(proxy)
+    assert.equal(store.get(id)?.pinnedModel, `${other.peerId}@kimi-k3`)
+    assert.equal(store.lastAnsweredBy(id), `${other.peerId}@kimi-k3`)
+    assert.equal(await turn(session), other.peerId)
+  }
+})
+
+test('late signed spend from a deleted chat does not add to a replacement chat with the same id', async () => {
+  const { proxy, ranked, turn } = makeTwoSellerChatProxy()
+  let firstRequestId = ''
+  const send = (proxy as any)._node.sendRequest
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (!firstRequestId) firstRequestId = request.requestId
+    return send(peer, request)
+  }
+  assert.equal(await turn('spend-replace'), ranked.peerId)
+  assert.ok(firstRequestId)
+
+  const deleted = await invokeProxy(proxy, makeProxyRequest({
     path: '/_antseed/conversations/update',
-    body: { id: 'vpr:expiring-router-chat', routingSelection: chatRouterSelection('d', 5) },
+    body: { id: 'vpr:spend-replace', delete: true },
   }))
-  ;(proxy as any)._checkRouterOptions = originalCheck
-  assert.equal(update.statusCode, 404, update.body)
-  assert.equal(JSON.parse(update.body).ok, false)
+  assert.equal(deleted.statusCode, 200, deleted.body)
+  assert.equal(await turn('spend-replace'), ranked.peerId)
+
+  // Late spend for the deleted chat's request must not charge the replacement incarnation.
+  ;(proxy as any)._attributeSpend({
+    requestId: firstRequestId,
+    amountUsdc: '5000',
+    inputTokens: '100',
+    cachedInputTokens: '0',
+    outputTokens: '50',
+  })
+  const replacement = conversationStoreForTest(proxy).get('vpr:spend-replace')
+  assert.equal(replacement?.spentUsdc, '0')
+  assert.equal(replacement?.requestCount, 0)
 })
 
 test('BuyerProxy does not forward the Expect header to the seller', async () => {

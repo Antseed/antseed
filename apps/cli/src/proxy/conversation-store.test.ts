@@ -167,7 +167,7 @@ test('generations reject stale route and answer writes across route changes, cle
   const store = new ConversationStore()
   const { id } = store.touch({ tool: 'codex', sessionKey: 'gen' })
   const gen0 = store.generation(id)
-  store.recordAnswer(id, `${'a'.repeat(40)}@gpt-5`, undefined, gen0)
+  store.recordAnswer(id, `${'a'.repeat(40)}@gpt-5`, { expectedGeneration: gen0 })
   assert.equal(store.lastAnsweredBy(id), `${'a'.repeat(40)}@gpt-5`)
 
   // Clearing the pin clears lastAnsweredBy and bumps generation.
@@ -176,9 +176,9 @@ test('generations reject stale route and answer writes across route changes, cle
   assert.ok(store.generation(id) > gen0)
 
   // An in-flight turn from gen0 cannot write its answer or pin back.
-  store.recordAnswer(id, `${'a'.repeat(40)}@gpt-5`, undefined, gen0)
+  store.recordAnswer(id, `${'a'.repeat(40)}@gpt-5`, { expectedGeneration: gen0 })
   assert.equal(store.lastAnsweredBy(id), null)
-  const routed = store.recordRoutedModel(id, `${'a'.repeat(40)}@gpt-5`, null, undefined, gen0)
+  const routed = store.recordRoutedModel(id, `${'a'.repeat(40)}@gpt-5`, { pinAtRouting: null, expectedGeneration: gen0 })
   assert.equal(routed?.pinnedModel, null)
 
   // Deleting and recreating rejects writes from before the delete completely.
@@ -187,10 +187,10 @@ test('generations reject stale route and answer writes across route changes, cle
   const gen2 = store.generation(id)
   assert.ok(gen2 > gen1)
   store.touch({ tool: 'codex', sessionKey: 'gen' })
-  assert.equal(store.recordRoutedModel(id, `${'b'.repeat(40)}@gpt-5`, null, undefined, gen1), null)
-  store.recordAnswer(id, `${'b'.repeat(40)}@gpt-5`, undefined, gen1)
+  assert.equal(store.recordRoutedModel(id, `${'b'.repeat(40)}@gpt-5`, { pinAtRouting: null, expectedGeneration: gen1 }), null)
+  store.recordAnswer(id, `${'b'.repeat(40)}@gpt-5`, { expectedGeneration: gen1 })
   assert.equal(store.lastAnsweredBy(id), null)
-  store.recordAnswer(id, `${'c'.repeat(40)}@gpt-5`, undefined, gen2)
+  store.recordAnswer(id, `${'c'.repeat(40)}@gpt-5`, { expectedGeneration: gen2 })
   assert.equal(store.lastAnsweredBy(id), `${'c'.repeat(40)}@gpt-5`)
 })
 
@@ -202,9 +202,9 @@ test('buyer identities keep independent state, answers and generations for the s
   const b = store.touch({ tool: 'vpr', sessionKey: 'shared', buyerIdentity: 'team-b' })
   store.touch({ tool: 'vpr', sessionKey: 'shared' })
 
-  store.recordAnswer(a.id, routeA, 'team-a')
-  store.setPinnedModel(b.id, routeB, 'user', 'team-b')
-  store.recordAnswer(b.id, routeB, 'team-b')
+  store.recordAnswer(a.id, routeA, { buyerIdentity: 'team-a' })
+  store.setPinnedModel(b.id, routeB, 'user', { buyerIdentity: 'team-b' })
+  store.recordAnswer(b.id, routeB, { buyerIdentity: 'team-b' })
 
   assert.equal(store.lastAnsweredBy(a.id, 'team-a'), routeA)
   assert.equal(store.lastAnsweredBy(b.id, 'team-b'), routeB)
@@ -216,6 +216,25 @@ test('buyer identities keep independent state, answers and generations for the s
   assert.deepEqual(store.list('team-a').map((c) => c.id), ['vpr:shared'])
 })
 
+test('crowding one buyer identity does not expire another identity\'s listed chat after the warm cutoff', () => {
+  let now = 1_000
+  const store = new ConversationStore(() => now)
+  const route = `${'a'.repeat(40)}@gpt-5`
+  const kept = store.touch({ tool: 'vpr', sessionKey: 'only-chat', buyerIdentity: 'team-a' })
+  store.setPinnedModel(kept.id, route, 'user', { buyerIdentity: 'team-a' })
+
+  for (let i = 0; i < MAX_LISTED_CONVERSATIONS + 5; i += 1) {
+    store.touch({ tool: 'vpr', sessionKey: `other-${i}`, buyerIdentity: 'team-b' })
+  }
+  now += WARM_RETENTION_MS
+
+  // team-b's overflow chats expired, while team-a's single listed chat and its pin survived.
+  assert.equal(store.get('vpr:other-0', 'team-b'), null)
+  assert.equal(store.list('team-b').length, MAX_LISTED_CONVERSATIONS)
+  assert.equal(store.get(kept.id, 'team-a')?.pinnedModel, route)
+  assert.deepEqual(store.list('team-a').map((c) => c.id), [kept.id])
+})
+
 test('route edits keep lastActiveAt, unchanged routes do not wipe lastAnsweredBy, and live generations survive tombstone churn', () => {
   let now = 1_000
   const store = new ConversationStore(() => now)
@@ -224,7 +243,7 @@ test('route edits keep lastActiveAt, unchanged routes do not wipe lastAnsweredBy
   store.touch({ tool: 'codex', sessionKey: 'second' })
   const route = `${'a'.repeat(40)}@gpt-5`
   store.setPinnedModel(first.id, route, 'user')
-  store.recordAnswer(first.id, route, undefined, store.generation(first.id))
+  store.recordAnswer(first.id, route, { expectedGeneration: store.generation(first.id) })
 
   // Route edit keeps original lastActiveAt and list order (N3).
   assert.equal(store.get(first.id)?.lastActiveAt, 2_000) // updated by recordAnswer at now=2_000
@@ -235,12 +254,14 @@ test('route edits keep lastActiveAt, unchanged routes do not wipe lastAnsweredBy
   // Re-applying the same pin does not bump generation or clear lastAnsweredBy (N4).
   const pinRoute = `${'b'.repeat(40)}@gpt-5`
   const genAfterPin = store.generation(first.id)
-  store.recordAnswer(first.id, pinRoute, undefined, genAfterPin)
+  store.recordAnswer(first.id, pinRoute, { expectedGeneration: genAfterPin })
   store.setPinnedModel(first.id, pinRoute, 'user')
   assert.equal(store.generation(first.id), genAfterPin)
   assert.equal(store.lastAnsweredBy(first.id), pinRoute)
 
-  // Deleting > MAX_CONVERSATIONS other chats does not evict a live chat's generation (N2).
+  // Deleting > MAX_CONVERSATIONS other chats does not evict a live chat's generation (N2),
+  // and the tombstone watermark still blocks a pre-churn gen-0 turn from recreating a deleted chat.
+  const preChurnGen = store.generation('codex:never-existed-before')
   store.remove('codex:second')
   const recreated = store.touch({ tool: 'codex', sessionKey: 'second' })
   const liveGen = store.generation(recreated.id)
@@ -250,10 +271,11 @@ test('route edits keep lastActiveAt, unchanged routes do not wipe lastAnsweredBy
     store.remove(tmp.id)
   }
   assert.equal(store.generation(recreated.id), liveGen)
-  assert.notEqual(store.recordRoutedModel(recreated.id, route, null, undefined, liveGen), null)
+  assert.notEqual(store.recordRoutedModel(recreated.id, route, { pinAtRouting: null, expectedGeneration: liveGen }), null)
+  assert.equal(store.touch({ tool: 'codex', sessionKey: 'never-existed-before', expectedGeneration: preChurnGen }), null)
 })
 
-test('deleting, recreating, evicting, and recreating a chat rejects answers and routes from the original incarnation', () => {
+test('deleting, recreating, evicting, and recreating a chat rejects answers, routes and late spend from the original incarnation', () => {
   const store = new ConversationStore()
   const oldRoute = `${'a'.repeat(40)}@gpt-5`
   const newRoute = `${'b'.repeat(40)}@gpt-5`
@@ -261,6 +283,13 @@ test('deleting, recreating, evicting, and recreating a chat rejects answers and 
   const origGen = store.generation(id)
   const origIncarnation = store.incarnation(id)
   assert.notEqual(origIncarnation, null)
+
+  // Changing the route on the same incarnation still attributes spend to it.
+  store.setPinnedModel(id, oldRoute, 'user')
+  store.addSpend(id, { amountUsdc: '100', inputTokens: '10', cachedInputTokens: '0', outputTokens: '5' }, true, {
+    expectedIncarnation: origIncarnation,
+  })
+  assert.equal(store.get(id)?.spentUsdc, '100')
 
   // Delete, recreate (consuming the delete tombstone), evict at the hard cap, and recreate again.
   assert.equal(store.remove(id), true)
@@ -274,18 +303,24 @@ test('deleting, recreating, evicting, and recreating a chat rejects answers and 
   assert.notEqual(newIncarnation, null)
   assert.notEqual(newIncarnation, origIncarnation)
 
-  // Even after eviction, the original turn cannot write its route, pin, or answer onto the new incarnation.
+  // Even after eviction, the original turn cannot write its route, pin, answer, or late spend onto the new incarnation.
+  const origGuard = { expectedGeneration: origGen, expectedIncarnation: origIncarnation }
   assert.equal(
-    store.touch({ tool: 'vpr', sessionKey: 'reincarnated', lastModel: oldRoute, expectedGeneration: origGen, expectedIncarnation: origIncarnation }),
+    store.touch({ tool: 'vpr', sessionKey: 'reincarnated', lastModel: oldRoute, ...origGuard }),
     null,
   )
-  assert.equal(store.recordRoutedModel(id, oldRoute, null, undefined, origGen, origIncarnation), null)
-  store.recordAnswer(id, oldRoute, undefined, origGen, origIncarnation)
+  assert.equal(store.recordRoutedModel(id, oldRoute, { pinAtRouting: null, ...origGuard }), null)
+  store.recordAnswer(id, oldRoute, origGuard)
+  store.addSpend(id, { amountUsdc: '500', inputTokens: '50', cachedInputTokens: '0', outputTokens: '20' }, true, {
+    expectedIncarnation: origIncarnation,
+  })
   assert.equal(store.lastAnsweredBy(id), null)
   assert.equal(store.get(id)?.pinnedModel, null)
+  assert.equal(store.get(id)?.spentUsdc, '0')
+  assert.equal(store.get(id)?.requestCount, 0)
 
   // A turn on the current incarnation records normally.
-  store.recordAnswer(id, newRoute, undefined, store.generation(id), newIncarnation)
+  store.recordAnswer(id, newRoute, { expectedGeneration: store.generation(id), expectedIncarnation: newIncarnation })
   assert.equal(store.lastAnsweredBy(id), newRoute)
 })
 
@@ -361,7 +396,7 @@ test('a route change made while a request is in flight survives that request com
   // User switches the chat's model mid-flight.
   store.setPinnedModel(id, 'claude-sonnet', 'auto')
   // The old request then completes on the old route.
-  const recorded = store.recordRoutedModel(id, oldRoute, pinAtRouting)
+  const recorded = store.recordRoutedModel(id, oldRoute, { pinAtRouting })
 
   assert.equal(recorded?.pinnedModel, 'claude-sonnet')
   assert.equal(recorded?.peerSource, 'auto')
@@ -369,7 +404,7 @@ test('a route change made while a request is in flight survives that request com
 
   // A request routed after the switch records its actual peer normally.
   const nextRoute = 'b'.repeat(40) + '@claude-sonnet'
-  const next = store.recordRoutedModel(id, nextRoute, store.get(id)?.pinnedModel ?? null)
+  const next = store.recordRoutedModel(id, nextRoute, { pinAtRouting: store.get(id)?.pinnedModel ?? null })
   assert.equal(next?.pinnedModel, nextRoute)
   assert.equal(next?.lastModel, nextRoute)
 })
