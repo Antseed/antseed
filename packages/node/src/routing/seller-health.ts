@@ -85,6 +85,12 @@ export type SellerSuccessTiming = {
   streamed: boolean
 }
 
+/**
+ * What a success can be recorded with: its timing, where the first-token time is null when it is
+ * unknown (the seller may have held the request for a payment). A stream still gives its speed.
+ */
+export type SellerSuccessSample = Omit<SellerSuccessTiming, 'firstTokenMs'> & { firstTokenMs: number | null }
+
 function emptyStats(now: number): SellerHealthStats {
   return {
     successes: 0,
@@ -134,21 +140,22 @@ export class SellerHealthBook {
     }
   }
 
-  recordSuccess(peerId: string, serviceId: string | null, now: number, timing?: SellerSuccessTiming): void {
+  recordSuccess(peerId: string, serviceId: string | null, now: number, timing?: SellerSuccessSample): void {
     this._update(peerId, serviceId, now, (stats) => {
       const next = { ...stats, successes: stats.successes + 1, lastSuccessAt: now }
-      if (!timing || !finiteNonNegative(timing.firstTokenMs)) return next
+      if (!timing) return next
       const outputTokens = timing.outputTokens ?? 0
+      const firstTokenMs = finiteNonNegative(timing.firstTokenMs) ? timing.firstTokenMs : null
       if (timing.streamed) {
-        next.firstTokenMs = ema(stats.firstTokenMs, timing.firstTokenMs)
+        if (firstTokenMs !== null) next.firstTokenMs = ema(stats.firstTokenMs, firstTokenMs)
         if (outputTokens >= MIN_THROUGHPUT_TOKENS && finiteNonNegative(timing.streamMs) && timing.streamMs > 0) {
           next.tokensPerSecond = ema(stats.tokensPerSecond, outputTokens / (timing.streamMs / 1000))
         }
-      } else {
+      } else if (firstTokenMs !== null) {
         // Only the whole duration is known: take out the generation time at
         // the speed seen so far to estimate when the answer would have started.
         const tokensPerSecond = stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND
-        next.firstTokenMs = ema(stats.firstTokenMs, Math.max(0, timing.firstTokenMs - (outputTokens / tokensPerSecond) * 1000))
+        next.firstTokenMs = ema(stats.firstTokenMs, Math.max(0, firstTokenMs - (outputTokens / tokensPerSecond) * 1000))
       }
       return next
     })

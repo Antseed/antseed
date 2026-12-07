@@ -6,10 +6,32 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Sellers (`@antseed/node`, CLI): a seller no longer closes a buyer's channel because a top-up it sent was reported as dropped or replaced although it landed on chain. Before treating such a top-up as failed, the seller reads the channel; when it is active, not asked to close and its deposit holds the new amount, the seller takes the new ceiling from the chain and keeps serving. A deposit still short of the new amount is read once more about 2 seconds later, since the RPC node that answered may be a block behind. Otherwise, or when the read fails, it blocks and closes the channel as before.
+- Payment channels (`@antseed/node`, `@antseed/buyer-core`): a payment channel's stored deadline now follows the latest reserve. The channel store kept the deadline from the channel's opening, so the buyer's channel list API (`GET /_antseed/channels`) returned that deadline after a top-up had extended it, and the gateway console could call a channel expired while a re-signed opening reserve could still land. A header passed in `x-antseed-spending-auth` sets the stored deadline only when it is the buyer's own signed ReserveAuth over that deadline; any other keeps the stored one. A seller that learns of a landed top-up from the chain (after a restart, or when its receipt was missed) now stores the chain's new deadline with the new ceiling, and at its next start it corrects the deadline of a channel topped up before this release.
+- CLI buyer (`@antseed/cli`, `@antseed/buyer-core`, `@antseed/node`, and the desktop and gateway through it): seller first-token timing now starts when the answered attempt goes out, so 402 payment negotiation and channel opening no longer count against a seller or lock it out of routing. An attempt sent while a seller's opening reserve is still unconfirmed still counts as a success and contributes streaming speed, without updating first-token time. The seller-specific failover deadline pauses during 402 negotiation and restarts on each attempt (including untimed attempts).
+
+## 2026-12-07 — Desktop 0.2.107
+
+### Desktop
+
+- `@antseed/desktop@0.2.107`
+
 ### Added
 
 - Protocol, Node: sellers can announce the reasoning efforts a service supports, as `capabilities.reasoningEfforts` (their upstream's own labels, at most 32, each 1 to 64 visible ASCII characters): the values a request may send as `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses or `output_config.effort` on Anthropic Messages. Metadata version 19 carries the list; buyers on older releases keep seeing the service without it. An empty list means none.
 - Node, provider-core, CLI, provider-openai, provider-local-llm, provider-anthropic, provider-claude-code, provider-claude-oauth, provider-openai-responses: `antseed seller start` fills the reasoning efforts a service's config leaves unset from the upstream's own model metadata: OpenAI-compatible model listings (Venice's included, not OpenRouter's), Ollama and the llama.cpp server, Anthropic's Models API, and, for the testing-only `claude-code`, `claude-oauth` and `openai-responses` plugins, the same API or the Codex backend's model list with their login. A list the seller configured always wins; a listing that fails or does not answer in time leaves the configured capabilities and logs one line, and the built-in plugins' reads take at most 30 seconds together (a token refresh by a testing-only plugin, or a third-party fill, comes on top). Providers can implement this through the new optional `fillCapabilities()`; a host that never calls it announces the configured capabilities. When providers with the same name fill a shared service differently, the seller announces the configured capabilities for all of them with a warning instead of refusing to start. Which services each plugin fills, and which it leaves: [docs/protocol/reasoning-efforts.md](docs/protocol/reasoning-efforts.md).
+
+### Changed
+
+- Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
+
+- CLI: a seller whose streamed answer ends without its protocol's end signal (no finish reason or end marker, and no error event) is no longer counted as having answered. The buyer proxy counts it against the seller like a broken stream: automatic routing moves away from a seller that cuts answers off, an automatically routed chat no longer takes that seller as its route, and telemetry and the buyer's router plugin see the request as failed.
+
+### Fixed
+
+- Desktop: on macOS the Dock icon no longer grows when the app starts. Packaged builds used to replace the app's own icon, which macOS draws at the size of other apps, with a larger bitmap at launch (`app.dock.setIcon`); they now keep it, and only development runs still set one. The macOS icon is also redrawn as an `824x824` shape on a `1024x1024` canvas, the size Apple's macOS app icon template uses, instead of `928x928`, so it is the right size where macOS shows it as is. Windows and Linux icons are unchanged.
 
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
 
