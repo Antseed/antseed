@@ -16,7 +16,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Fixed
 
-- Payment channels (`@antseed/node`, `@antseed/buyer-core`): a payment channel's stored deadline now follows the latest reserve. The channel store kept the deadline from the channel's opening, so the buyer's channel list API (`GET /_antseed/channels`) returned that deadline after a top-up had extended it, and the gateway console could call a channel expired while a re-signed opening reserve could still land. A SpendingAuth passed in the `x-antseed-spending-auth` header no longer replaces the stored deadline with a guessed one.
+- Payment channels (`@antseed/node`, `@antseed/buyer-core`): a payment channel's stored deadline now follows the latest reserve. The channel store kept the deadline from the channel's opening, so the buyer's channel list API (`GET /_antseed/channels`) returned that deadline after a top-up had extended it, and the gateway console could call a channel expired while a re-signed opening reserve could still land. A header passed in `x-antseed-spending-auth` sets the stored deadline only when it carries a reserve; any other keeps the stored one. A seller that learns of a landed top-up from the chain (after a restart, or when its receipt was missed) now stores the chain's new deadline with the new ceiling.
 
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
 

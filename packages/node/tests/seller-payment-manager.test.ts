@@ -3017,6 +3017,25 @@ describe('SellerPaymentManager', () => {
       expect(store.getChannel(channelId)?.latestReserveAuthSig).toBeNull();
     });
 
+    it('stores the on-chain deadline of a stored top-up the chain already applied', async () => {
+      const channelId = makeChannelId(38);
+      const openingDeadline = Math.floor(Date.now() / 1000) + 3600;
+      const topUpDeadline = openingDeadline + 3600;
+      // The top-up landed while the seller was stopped, before it recorded the receipt.
+      seedChannel(store, channelId, buyerIdentity, sellerIdentity, {
+        deadline: openingDeadline, authMax: '1900000', previousConsumption: '2000000',
+        reserveMaxAmount: '4000000', latestReserveAuthSig: '0xreserve', latestReserveDeadline: topUpDeadline,
+      });
+
+      const mgr = makeFreshManager();
+      vi.spyOn(mgr.channelsClient, 'getSession').mockResolvedValue(
+        makeOnChainChannel(buyerIdentity, sellerIdentity, { deposit: 4_000_000n, settled: 0n, deadline: BigInt(topUpDeadline) }),
+      );
+      await mgr.validateHydratedChannels();
+
+      expect(store.getChannel(channelId)).toMatchObject({ previousConsumption: '4000000', deadline: topUpDeadline, latestReserveAuthSig: null });
+    });
+
     it('drops a stored top-up whose deadline passed instead of resubmitting it', async () => {
       const channelId = makeChannelId(39);
       seedChannel(store, channelId, buyerIdentity, sellerIdentity, {

@@ -1348,9 +1348,9 @@ export class BuyerPaymentNegotiator {
 
     // Store session so handleAuthAck can find it
     if (this._channelStore) {
-      // A header without a reserve keeps the deadline already stored for the
-      // channel: only a reserve sets one.
-      const reserveDeadline = payload.reserveDeadline
+      // Only a reserve header (it carries the signed max amount) sets the
+      // deadline. Any other header keeps the one stored for the channel.
+      const reserveDeadline = (payload.reserveMaxAmount != null ? payload.reserveDeadline : undefined)
         ?? this._channelStore.getChannel(payload.channelId)?.deadline
         ?? (Math.floor(Date.now() / 1000) + 3600);
       const externalChannel: StoredChannel = {

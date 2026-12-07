@@ -509,7 +509,7 @@ export class SellerPaymentManager {
             debugLog(`[SellerPayment] Reconciled spent for ${channel.sessionId.slice(0, 18)}...: local=${localSpent} → on-chain=${onChainSettled}`);
           }
         }
-        this._restorePendingTopUp(channel, onChainState.channel.deposit);
+        this._restorePendingTopUp(channel, onChainState.channel.deposit, Number(onChainState.channel.deadline));
       } catch (err) {
         debugWarn(`[SellerPayment] Failed to validate channel ${channel.sessionId.slice(0, 18)}...: ${this._formatError(err)}`);
         // Keep channel hydrated on RPC failure — periodic check will retry
@@ -1969,12 +1969,13 @@ export class SellerPaymentManager {
    * After a restart: re-queue a stored top-up the chain has not applied, so
    * spend served above the deposit before the stop can still be signed for
    * and settled. Anything at or below the on-chain deposit has landed, and an
-   * expired one would only revert: both are forgotten.
+   * expired one would only revert: both are forgotten. A landed one raised the
+   * on-chain deadline with the deposit, so both are stored.
    */
-  private _restorePendingTopUp(channel: StoredChannel, onChainDeposit: bigint): void {
+  private _restorePendingTopUp(channel: StoredChannel, onChainDeposit: bigint, onChainDeadline: number): void {
     const channelId = channel.sessionId;
     if (onChainDeposit > (this._reserveMax.get(channelId) ?? 0n)) {
-      this._updateReserveCeiling(channelId, onChainDeposit);
+      this._updateReserveCeiling(channelId, onChainDeposit, onChainDeadline);
     }
     if (!channel.latestReserveAuthSig) return;
     const newMaxAmount = BigInt(channel.reserveMaxAmount ?? '0');
@@ -2739,7 +2740,7 @@ export class SellerPaymentManager {
           continue;
         }
         if (this._topUpRestoreDeferred.delete(channel.sessionId)) {
-          this._restorePendingTopUp(channel, onChainState.channel.deposit);
+          this._restorePendingTopUp(channel, onChainState.channel.deposit, Number(onChainState.channel.deadline));
         }
 
         const buyerDisconnected = !this._activeBuyers.has(channel.peerId);
@@ -3108,13 +3109,13 @@ export class SellerPaymentManager {
     return refresh;
   }
 
-  /** Raise the ceiling to the on-chain deposit when it is behind. Returns whether the read succeeded. */
+  /** Raise the ceiling (and the deadline, which a top-up raises with it) to the chain's when it is behind. Returns whether the read succeeded. */
   private async _readReserveMaxFromChain(channelId: string): Promise<boolean> {
     try {
       const state = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
       const current = this._reserveMax.get(channelId) ?? 0n;
       if (state.exists && state.status === 'active' && state.channel.deposit > current) {
-        this._updateReserveCeiling(channelId, state.channel.deposit);
+        this._updateReserveCeiling(channelId, state.channel.deposit, Number(state.channel.deadline));
         debugLog(`[SellerPayment] Reserve ceiling ${current} behind on-chain deposit ${state.channel.deposit}: channel=${channelId.slice(0, 18)}...`);
       }
       return true;

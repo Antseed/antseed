@@ -125,9 +125,7 @@ describe('ChannelStore', () => {
     session.updatedAt = Date.now();
     store.upsertChannel(session);
 
-    const loaded = store.getChannel(opened.sessionId)!;
-    expect({ ceiling: loaded.previousConsumption, deadline: loaded.deadline })
-      .toEqual({ ceiling: '2000000', deadline: newDeadline });
+    expect(store.getChannel(opened.sessionId)).toMatchObject({ previousConsumption: '2000000', deadline: newDeadline });
   });
 
   it('stores a buyer top-up\'s deadline, matching the latest reserve deadline', () => {
@@ -146,9 +144,7 @@ describe('ChannelStore', () => {
       updatedAt: Date.now(),
     });
 
-    const loaded = store.getChannel(opened.sessionId)!;
-    expect({ deadline: loaded.deadline, latestReserveDeadline: loaded.latestReserveDeadline })
-      .toEqual({ deadline: newDeadline, latestReserveDeadline: newDeadline });
+    expect(store.getChannel(opened.sessionId)).toMatchObject({ deadline: newDeadline, latestReserveDeadline: newDeadline });
   });
 
   it('upgrades a version-five database without changing existing channels', () => {
