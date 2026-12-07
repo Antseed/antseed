@@ -409,6 +409,64 @@ test('a route change made while a request is in flight survives that request com
   assert.equal(next?.lastModel, nextRoute)
 })
 
+test('reaffirming an automatic pin fences stale recordRoutedModel writes', () => {
+  const store = new ConversationStore()
+  const routeA = 'a'.repeat(40) + '@gpt-5'
+  const routeB = 'b'.repeat(40) + '@other-model'
+  const id = store.touch({ tool: 'codex', sessionKey: 'reaffirm-auto', lastModel: routeA }).id
+  store.recordAnswer(id, routeA)
+
+  const snap = store.snapshot(id)
+  assert.equal(snap.record?.pinnedModel, routeA)
+  assert.equal(snap.lastAnsweredBy, routeA)
+
+  // Reaffirming the same automatic pin bumps controlGeneration while keeping generation and lastAnsweredBy.
+  store.setPinnedModel(id, routeA, 'auto')
+  const afterReaffirm = store.snapshot(id)
+  assert.equal(afterReaffirm.generation, snap.generation)
+  assert.notEqual(afterReaffirm.controlGeneration, snap.controlGeneration)
+  assert.equal(afterReaffirm.lastAnsweredBy, routeA)
+
+  const recorded = store.recordRoutedModel(id, routeB, {
+    pinAtRouting: snap.record?.pinnedModel ?? null,
+    expectedGeneration: snap.generation,
+    expectedControlGeneration: snap.controlGeneration,
+    expectedIncarnation: snap.incarnation,
+  })
+  assert.equal(recorded?.pinnedModel, routeA)
+  assert.equal(recorded?.peerSource, 'auto')
+})
+
+test('an active turn lease protects an overflow chat past the warm cutoff while honoring removal', () => {
+  let now = 1_000_000
+  const store = new ConversationStore(() => now)
+  const slow = store.touch({ tool: 'vpr', sessionKey: 'slow-stream', lastModel: `${'a'.repeat(40)}@gpt-5` })
+  const slowIncarnation = store.incarnation(slow.id)
+  assert.notEqual(slowIncarnation, null)
+  const release = store.acquireActiveTurn(slow.id, slowIncarnation!)
+
+  // Advance past the warm retention cutoff while 50 newer chats stay active, pushing `slow` into overflow.
+  now += WARM_RETENTION_MS + 10_000
+  for (let i = 0; i < MAX_LISTED_CONVERSATIONS; i += 1) {
+    now += 1
+    store.touch({ tool: 'vpr', sessionKey: `crowd-${i}` })
+  }
+  assert.equal(store.get(slow.id)?.id, slow.id)
+
+  // Releasing the lease (idempotently) allows idle pruning on the next lookup.
+  release()
+  release()
+  assert.equal(store.get(slow.id), null)
+
+  // Explicit removal still deletes a chat immediately even while an active turn lease is held.
+  const removed = store.touch({ tool: 'vpr', sessionKey: 'removed-while-streaming' })
+  const removedIncarnation = store.incarnation(removed.id)!
+  const releaseRemoved = store.acquireActiveTurn(removed.id, removedIncarnation)
+  assert.equal(store.remove(removed.id), true)
+  assert.equal(store.get(removed.id), null)
+  releaseRemoved()
+})
+
 test('records which router chose the latest turn, and clears it for a direct turn', () => {
   const store = new ConversationStore()
   const { id } = store.touch({ tool: 'vpr', sessionKey: 'routed' })

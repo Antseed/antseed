@@ -4613,27 +4613,26 @@ export class BuyerProxy {
     const trackedConversationId = conversationIdentity
       ? conversationId(conversationIdentity.tool, trackedSessionKey(conversationIdentity))
       : null
-    // Refresh an existing user chat's recency on turn arrival before any async route discovery wait,
-    // without creating a row or altering its pin.
-    const storedConversation = trackedConversationId
-      ? (conversationIdentity?.isUserThread
-        ? this._conversations.refreshActivity(trackedConversationId, requestBuyerIdentity)
-        : this._conversations.get(trackedConversationId, requestBuyerIdentity))
+    // Read the chat's current route, last answer, and write guards in one store lookup before any
+    // async route discovery wait, refreshing recency only for an existing user thread.
+    const conversationSnapshot = trackedConversationId
+      ? this._conversations.snapshot(trackedConversationId, requestBuyerIdentity, {
+        refreshActivity: conversationIdentity?.isUserThread === true,
+      })
       : null
+    const storedConversation = conversationSnapshot?.record ?? null
     // Taken before pin discovery and router preflight wait, so a chat deleted or re-routed meanwhile is not overwritten.
-    const conversationTurn: ConversationTurn | null = trackedConversationId
+    const conversationTurn: ConversationTurn | null = trackedConversationId && conversationSnapshot
       ? {
         conversationId: trackedConversationId,
         buyerIdentity: requestBuyerIdentity,
-        generation: this._conversations.generation(trackedConversationId, requestBuyerIdentity),
-        controlGeneration: this._conversations.controlGeneration(trackedConversationId, requestBuyerIdentity),
-        incarnation: this._conversations.incarnation(trackedConversationId, requestBuyerIdentity),
+        generation: conversationSnapshot.generation,
+        controlGeneration: conversationSnapshot.controlGeneration,
+        incarnation: conversationSnapshot.incarnation,
         turnSequence: ++this._nextConversationTurnSequence,
       }
       : null
-    const lastAnsweredRoute = trackedConversationId
-      ? this._conversations.lastAnsweredBy(trackedConversationId, requestBuyerIdentity)
-      : null
+    const lastAnsweredRoute = conversationSnapshot?.lastAnsweredBy ?? null
     // Use this chat's router override when present; otherwise follow the buyer's default choice.
     const conversationSelection = storedConversation?.routingSelection ?? null
     // Keep this request's choice stable; later selection changes affect subsequent requests.
@@ -4773,80 +4772,82 @@ export class BuyerProxy {
     if (chat && selection.service) {
       this._conversations.setLastRouter(chat.conversationId, `${selection.service.peerId}@${selection.service.serviceId}`, chat.buyerIdentity)
     }
-    // Merged into whatever answer this request gets, so a gateway can tell routed requests (and failed rankings) apart.
-    if (selection.service) {
-      res.setHeader(ROUTER_PEER_ID_HEADER, selection.service.peerId.toLowerCase())
-      res.setHeader(ROUTER_SERVICE_HEADER, selection.service.serviceId)
-    }
-    let recommendations: RouteRecommendation[]
-    try {
-      const client = this._modelRoutingClient
-      if (!selection.service) throw new Error('Select an exact routing-service target')
-      const peers = await this._getPeers()
-      // The router reads the whole conversation, so "TEE sellers only" holds it to a passing TEE check too.
-      let routerBinding: string | undefined
-      if (this._effectivePolicy(requestPolicy)?.requireTee === true) {
-        const routerPeer = peers.find((peer) => peer.peerId.toLowerCase() === selection.service!.peerId.toLowerCase())
-        if (!routerPeer) throw new Error('Selected routing service is not on the network')
-        const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
-        const outcome = await this._verifyPeer(routerPeer, signal, { requireTee: true, buyerIdentity })
-        if (!outcome.ok) throw new Error(`Routing service failed its TEE check (${outcome.reason ?? 'failed'})`)
-        routerBinding = outcome.boundTo
+    await this._withActiveConversationTurn(chat, async () => {
+      // Merged into whatever answer this request gets, so a gateway can tell routed requests (and failed rankings) apart.
+      if (selection.service) {
+        res.setHeader(ROUTER_PEER_ID_HEADER, selection.service.peerId.toLowerCase())
+        res.setHeader(ROUTER_SERVICE_HEADER, selection.service.serviceId)
       }
-      // The router may only recommend destinations the buyer's own policies allow.
-      const candidates = eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
-        (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
-          && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
-          && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()))
-      recommendations = await executeRouterSelection({
-        node: this._node, client, request, peers, candidates,
-        conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
-        ...(request.headers[BUYER_IDENTITY_HEADER] ? { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] } : {}),
-        ...(routerBinding ? { channelBinding: routerBinding } : {}),
-        signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
-        onRoutingRequest: requestId => {
-          if (spendAttributionTag) this._spendAttribution.track(requestId, spendAttributionTag, 'routing')
-          if (chat) this._trackRequestConversation(requestId, chat, { purpose: 'routing' })
-        },
-      })
-    } catch (error) {
-      // Report routing failures rather than silently choosing a model for the user.
-      const message = error instanceof Error ? error.message : String(error)
-      if (error instanceof InvalidRouterOptionsError) {
-        sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_routing', message, param: 'routing' } })
+      let recommendations: RouteRecommendation[]
+      try {
+        const client = this._modelRoutingClient
+        if (!selection.service) throw new Error('Select an exact routing-service target')
+        const peers = await this._getPeers()
+        // The router reads the whole conversation, so "TEE sellers only" holds it to a passing TEE check too.
+        let routerBinding: string | undefined
+        if (this._effectivePolicy(requestPolicy)?.requireTee === true) {
+          const routerPeer = peers.find((peer) => peer.peerId.toLowerCase() === selection.service!.peerId.toLowerCase())
+          if (!routerPeer) throw new Error('Selected routing service is not on the network')
+          const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
+          const outcome = await this._verifyPeer(routerPeer, signal, { requireTee: true, buyerIdentity })
+          if (!outcome.ok) throw new Error(`Routing service failed its TEE check (${outcome.reason ?? 'failed'})`)
+          routerBinding = outcome.boundTo
+        }
+        // The router may only recommend destinations the buyer's own policies allow.
+        const candidates = eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
+          (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
+            && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
+            && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()))
+        recommendations = await executeRouterSelection({
+          node: this._node, client, request, peers, candidates,
+          conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
+          ...(request.headers[BUYER_IDENTITY_HEADER] ? { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] } : {}),
+          ...(routerBinding ? { channelBinding: routerBinding } : {}),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+          onRoutingRequest: requestId => {
+            if (spendAttributionTag) this._spendAttribution.track(requestId, spendAttributionTag, 'routing')
+            if (chat) this._trackRequestConversation(requestId, chat, { purpose: 'routing' })
+          },
+        })
+      } catch (error) {
+        // Report routing failures rather than silently choosing a model for the user.
+        const message = error instanceof Error ? error.message : String(error)
+        if (error instanceof InvalidRouterOptionsError) {
+          sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_routing', message, param: 'routing' } })
+          return
+        }
+        writeDispatchFailure(res, error instanceof NoEligibleCandidatesError
+          ? dispatchFailure(422, { 'content-type': 'application/json' }, JSON.stringify({
+            error: { type: 'invalid_request_error', code: 'no_eligible_candidates', message },
+          }))
+          : dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+            error: { type: 'routing_error', message },
+          })))
         return
       }
-      writeDispatchFailure(res, error instanceof NoEligibleCandidatesError
-        ? dispatchFailure(422, { 'content-type': 'application/json' }, JSON.stringify({
-          error: { type: 'invalid_request_error', code: 'no_eligible_candidates', message },
-        }))
-        : dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
-          error: { type: 'routing_error', message },
-        })))
-      return
-    }
 
-    let lastFailure: DispatchFailure | null = null
-    for (const [index, recommendation] of recommendations.entries()) {
-      // Never switch sellers once the user has disconnected or a response has started.
-      if (signal.aborted || res.headersSent || res.writableEnded) return
-      res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
-      // Each attempt has its own billing ID, but all attempts count as one chat turn.
-      const attempt = requestForRecommendation(request, recommendation, randomUUID())
-      if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
-      if (chat) this._trackRequestConversation(attempt.requestId, chat, { parentRequestId: request.requestId })
-      const result = await this._dispatchInference(res, context, attempt, chat, 'recommendation')
-      if (result.done) return
-      lastFailure = result
-      // Only try the next recommendation after a clear seller refusal, never after an ambiguous
-      // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (result.errorMessage !== null || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
-      log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
-    }
-    if (signal.aborted) return
-    writeDispatchFailure(res, lastFailure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
-      error: { type: 'routing_error', message: 'No recommended destination could serve this request' },
-    })))
+      let lastFailure: DispatchFailure | null = null
+      for (const [index, recommendation] of recommendations.entries()) {
+        // Never switch sellers once the user has disconnected or a response has started.
+        if (signal.aborted || res.headersSent || res.writableEnded) return
+        res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
+        // Each attempt has its own billing ID, but all attempts count as one chat turn.
+        const attempt = requestForRecommendation(request, recommendation, randomUUID())
+        if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
+        if (chat) this._trackRequestConversation(attempt.requestId, chat, { parentRequestId: request.requestId })
+        const result = await this._dispatchInference(res, context, attempt, chat, 'recommendation')
+        if (result.done) return
+        lastFailure = result
+        // Only try the next recommendation after a clear seller refusal, never after an ambiguous
+        // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
+        if (result.errorMessage !== null || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+        log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
+      }
+      if (signal.aborted) return
+      writeDispatchFailure(res, lastFailure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+        error: { type: 'routing_error', message: 'No recommended destination could serve this request' },
+      })))
+    })
   }
 
   /**
@@ -4953,21 +4954,26 @@ export class BuyerProxy {
       sendJson(res, 200, { ok: true })
       return
     }
-    let conversation = this._conversations.get(id, auth.identity)
-    const expectedIncarnation = this._conversations.incarnation(id, auth.identity)
-    if (!conversation || expectedIncarnation === null) return sendUnknownConversation(res)
+    const existing = this._conversations.snapshot(id, auth.identity)
+    if (!existing.record || existing.incarnation === null) return sendUnknownConversation(res)
+    let conversation: StoredConversation | null = existing.record
+    const expectedIncarnation = existing.incarnation
     if ('routingSelection' in parsed) {
+      const value = parsed.routingSelection
+      let selection: ConversationRouterSelection | null
       try {
         if ('pinnedModel' in parsed) throw new Error('Update routingSelection or pinnedModel, not both')
-        if (parsed.routingSelection !== null) {
-          this._validateRouterSelection(parsed.routingSelection)
-          await this._checkRouterOptions(parsed.routingSelection)
+        if (value === null) {
+          selection = null
+        } else {
+          this._validateRouterSelection(value)
+          await this._checkRouterOptions(value)
+          selection = value
         }
       } catch (error) {
         sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
         return
       }
-      const selection = parsed.routingSelection as ConversationRouterSelection | null
       conversation = this._conversations.setRoutingSelection(id, selection, {
         buyerIdentity: auth.identity,
         expectedIncarnation,
@@ -5116,12 +5122,13 @@ export class BuyerProxy {
           trackedChat = null
         } else {
           let turnGeneration = touched.generation
-          // Only a turn that explicitly selects a peer pin (or a brand-new chat inheriting a peer-pinned
-          // session default) writes a user pin; an alias/system turn merely inheriting the chat's existing
-          // pin must not advance `lastPinTurnSequence` and cancel an earlier explicit seller switch.
+          // Only a turn that explicitly selects a peer pin (or a chat without a pin yet inheriting a
+          // peer-pinned alias or connect-time route) writes a user pin; an alias or system-routed turn
+          // merely inheriting the chat's existing pin must not advance `lastPinTurnSequence` and cancel
+          // an earlier explicit seller switch.
           const selectsPeerPin = resolvedModel !== null && (
-            rawModelPin !== null
-            || (aliasResult.substituted && !chatPinnedModel && parsePeerPinnedService(resolvedModel) !== null)
+            (!systemRoutedModel && rawModelPin !== null)
+            || (!chatPinnedModel && (aliasResult.substituted || systemRoutedModel) && parsePeerPinnedService(resolvedModel) !== null)
           )
           if (selectsPeerPin) {
             if (this._conversations.setPinnedModel(touched.conversationId, resolvedModel, 'user', {
@@ -5172,6 +5179,18 @@ export class BuyerProxy {
     else res.once('finish', recordAnswer)
   }
 
+  /** Hold an active-turn lease on a tracked chat incarnation so overflow pruning skips it while streaming. */
+  private async _withActiveConversationTurn<T>(chat: ConversationTurn | null, run: () => Promise<T>): Promise<T> {
+    const release = chat && chat.incarnation !== null
+      ? this._conversations.acquireActiveTurn(chat.conversationId, chat.incarnation, chat.buyerIdentity)
+      : null
+    try {
+      return await run()
+    } finally {
+      release?.()
+    }
+  }
+
   /** Send a fixed-model or pinned-seller request without buying a model recommendation. */
   private async _dispatchDirectModelRequest(res: ServerResponse, context: BuyerDispatchContext): Promise<void> {
     const prepared = this._prepareInferenceRequest(res, context)
@@ -5180,8 +5199,10 @@ export class BuyerProxy {
     if (prepared.chat) {
       this._conversations.setLastRouter(prepared.chat.conversationId, null, prepared.chat.buyerIdentity)
     }
-    const result = await this._dispatchInference(res, context, prepared.request, prepared.chat, 'direct')
-    if (!result.done) writeDispatchFailure(res, result)
+    await this._withActiveConversationTurn(prepared.chat, async () => {
+      const result = await this._dispatchInference(res, context, prepared.request, prepared.chat, 'direct')
+      if (!result.done) writeDispatchFailure(res, result)
+    })
   }
 
   /**

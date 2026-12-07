@@ -2865,7 +2865,7 @@ function makeTwoSellerChatProxy(now?: () => number) {
       requestId: request.requestId,
       statusCode: 200,
       headers: { 'content-type': 'application/json' },
-      body: Buffer.from(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' } }] })),
+      body: Buffer.from(COMPLETE_CHAT_REPLY),
     }
   }
   const turn = async (session: string, headers: Record<string, string> = {}, model = 'kimi-k3'): Promise<string | undefined> => {
@@ -3360,27 +3360,124 @@ test('overlapping explicit-pin turns in preflight always keep the newer pin rega
   }
 })
 
-test('an inherited alias turn does not cancel an explicit seller switch waiting in preflight', { timeout: 10_000 }, async () => {
+test('an inherited alias or system-routed turn does not cancel an explicit seller switch waiting in preflight', { timeout: 10_000 }, async () => {
+  for (const kind of ['alias', 'system-routed'] as const) {
+    const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+    setDefaultModel(proxy, 'kimi-k3')
+    const session = `inherit-vs-switch-${kind}`
+    const id = `vpr:${session}`
+    assert.equal(await turn(session, {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
+
+    // Hold an explicit switch to `other` in preflight.
+    const switchGate = holdNextPinnedRouterResolution(proxy)
+    const explicitSwitch = invokeProxy(proxy, makeProxyRequest({
+      headers: { 'x-vpr-session-id': session },
+      body: { model: `${other.peerId}@kimi-k3`, messages: [{ role: 'user', content: 'switch' }] },
+    }))
+    await switchGate.entered
+
+    // An ordinary alias or system-routed turn inherits the existing `ranked` pin and completes first.
+    if (kind === 'alias') {
+      assert.equal(await turn(session, {}, 'antseed'), ranked.peerId)
+    } else {
+      assert.equal(
+        await turn(session, { [SYSTEM_ROUTED_MODEL_HEADER]: '1' }, `${ranked.peerId}@kimi-k3`),
+        ranked.peerId,
+      )
+    }
+
+    // The explicit switch resumes and takes effect for subsequent turns.
+    switchGate.release()
+    assert.equal((await explicitSwitch).statusCode, 200)
+    assert.equal(conversationStoreForTest(proxy).get(id)?.pinnedModel, `${other.peerId}@kimi-k3`)
+    assert.equal(await turn(session, {}, 'antseed'), other.peerId)
+  }
+})
+
+test('reaffirming an automatic pin through the control endpoint keeps an in-flight turn from overwriting it', { timeout: 10_000 }, async () => {
   const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+  other.providerServiceApiProtocols = {
+    openai: { services: { 'kimi-k3': ['openai-chat-completions'], 'alt-model': ['openai-chat-completions'] } },
+  }
   setDefaultModel(proxy, 'kimi-k3')
-  assert.equal(await turn('alias-vs-switch', {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
+  assert.equal(await turn('reaffirm-auto'), ranked.peerId)
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.get('vpr:reaffirm-auto')?.peerSource, 'auto')
+  assert.equal(store.get('vpr:reaffirm-auto')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
 
-  // Hold an explicit switch to `other` in preflight.
-  const switchGate = holdNextPinnedRouterResolution(proxy)
-  const explicitSwitch = invokeProxy(proxy, makeProxyRequest({
-    headers: { 'x-vpr-session-id': 'alias-vs-switch' },
-    body: { model: `${other.peerId}@kimi-k3`, messages: [{ role: 'user', content: 'switch' }] },
+  // Pause an in-flight turn routed to another model on `other`.
+  const inFlightEntered = deferred()
+  const inFlightRelease = deferred()
+  const originalSend = (proxy as any)._node.sendRequest
+  let routedModels: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; body: Uint8Array }) => {
+    const parsed = JSON.parse(Buffer.from(request.body).toString('utf8')) as { model?: string }
+    if (parsed.model) routedModels.push(`${peer.peerId}@${parsed.model}`)
+    if (parsed.model === 'alt-model') {
+      inFlightEntered.resolve()
+      await inFlightRelease.promise
+    }
+    return originalSend(peer, request)
+  }
+
+  const inFlight = invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'reaffirm-auto' },
+    body: { model: 'alt-model', messages: [{ role: 'user', content: 'try alt' }] },
   }))
-  await switchGate.entered
+  await inFlightEntered.promise
 
-  // An ordinary `antseed` alias turn inherits the existing `ranked` pin and completes first.
-  assert.equal(await turn('alias-vs-switch', {}, 'antseed'), ranked.peerId)
+  // Reaffirm the automatic pin through the control endpoint while `alt-model` is in flight.
+  const reaffirmed = await invokeProxy(proxy, makeProxyRequest({
+    path: '/_antseed/conversations/update',
+    body: { id: 'vpr:reaffirm-auto', pinnedModel: `${ranked.peerId}@kimi-k3`, peerSource: 'auto' },
+  }))
+  assert.equal(reaffirmed.statusCode, 200, reaffirmed.body)
 
-  // The explicit switch resumes and takes effect for subsequent alias turns.
-  switchGate.release()
-  assert.equal((await explicitSwitch).statusCode, 200)
-  assert.equal(conversationStoreForTest(proxy).get('vpr:alias-vs-switch')?.pinnedModel, `${other.peerId}@kimi-k3`)
-  assert.equal(await turn('alias-vs-switch', {}, 'antseed'), other.peerId)
+  inFlightRelease.resolve()
+  assert.equal((await inFlight).statusCode, 200)
+  assert.equal(store.get('vpr:reaffirm-auto')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
+  assert.equal(store.lastAnsweredBy('vpr:reaffirm-auto'), `${ranked.peerId}@kimi-k3`)
+
+  routedModels = []
+  assert.equal(await turn('reaffirm-auto', {}, 'antseed'), ranked.peerId)
+  assert.deepEqual(routedModels, [`${ranked.peerId}@kimi-k3`])
+})
+
+test('an overflow chat with a turn running past the warm cutoff is retained until it finishes', { timeout: 10_000 }, async () => {
+  const clock = makeTestClock()
+  const { proxy, other, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
+  assert.equal(await turn('long-stream', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+
+  // Start a turn on `long-stream` and hold it in flight while other chats push it into the overflow tier.
+  const entered = deferred()
+  const release = deferred()
+  const originalSend = (proxy as any)._node.sendRequest
+  let heldOnce = false
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (!heldOnce && peer.peerId === other.peerId) {
+      heldOnce = true
+      entered.resolve()
+      await release.promise
+    }
+    return originalSend(peer, request)
+  }
+
+  const longTurn = invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'long-stream' },
+    body: { model: 'kimi-k3', messages: [{ role: 'user', content: 'long answer' }] },
+  }))
+  await entered.promise
+
+  // Advance past the 5-minute warm retention window while 50 newer chats stay active, pushing `long-stream` into overflow.
+  clock.advance(WARM_RETENTION_MS + 60_000)
+  await crowdOut('crowd')
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.get('vpr:long-stream')?.id, 'vpr:long-stream')
+
+  release.resolve()
+  assert.equal((await longTurn).statusCode, 200)
+  assert.equal(store.lastAnsweredBy('vpr:long-stream'), `${other.peerId}@kimi-k3`)
+  assert.equal(await turn('long-stream'), other.peerId)
 })
 
 test('reaffirming the current pin through the control endpoint fences an older pending explicit switch', { timeout: 10_000 }, async () => {
