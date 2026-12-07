@@ -111,7 +111,7 @@ const CHANNEL_VISIBILITY_RETRY_DELAYS_MS = [500, 1_000, 2_000, 4_000] as const;
 /** `ChannelNotActive()` selector, matched when ethers could not decode the revert. */
 const CHANNEL_NOT_ACTIVE_SELECTOR = '0xac853123';
 /** Wait before reading a failed top-up's channel again when its deposit was still short: about one block. */
-const LANDED_TOP_UP_RECHECK_MS = 2_000;
+export const LANDED_TOP_UP_RECHECK_MS = 2_000;
 
 /** How long a one-off plan offered in a 402 stays valid for the buyer's opening auth. */
 const ONE_OFF_PLAN_TTL_MS = 2 * 60_000;
@@ -1893,8 +1893,7 @@ export class SellerPaymentManager {
         return await submit();
       } catch (err) {
         const delayMs = CHANNEL_VISIBILITY_RETRY_DELAYS_MS[attempt];
-        const text = this._flattenErrorText(err);
-        if (delayMs === undefined || !(text.includes('ChannelNotActive') || text.includes(CHANNEL_NOT_ACTIVE_SELECTOR))) throw err;
+        if (delayMs === undefined || !this._isChannelNotActiveRevert(err)) throw err;
         debugWarn(`[SellerPayment] ${label} for ${channelId.slice(0, 18)}... does not see the reserve yet — retrying in ${delayMs}ms`);
         await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
       }
@@ -2022,6 +2021,12 @@ export class SellerPaymentManager {
       return 'insufficient-balance';
     }
     return 'non-retryable';
+  }
+
+  /** A `ChannelNotActive()` revert, by name or, when ethers could not decode it, by selector. */
+  private _isChannelNotActiveRevert(err: unknown): boolean {
+    const text = this._flattenErrorText(err);
+    return text.includes('ChannelNotActive') || text.includes(CHANNEL_NOT_ACTIVE_SELECTOR);
   }
 
   private _isRetryableTxSubmissionFailure(errOrText: unknown): boolean {
@@ -2299,12 +2304,12 @@ export class SellerPaymentManager {
       // A write reported as failed may have landed: the wait can call a mined tx dropped or
       // replaced, and a resubmission after a restart reverts once the first submission landed.
       // A channel the contract calls not active is never adopted, so that revert blocks at once.
-      const retryText = this._flattenErrorText(retryErr);
-      const channelNotActive = retryText.includes('ChannelNotActive') || retryText.includes(CHANNEL_NOT_ACTIVE_SELECTOR);
-      if (failureKind === 'non-retryable' && !channelNotActive) {
-        const landed = await this._landedTopUpChannel(channelId, pendingTopUp.newMaxAmount);
-        // The reads can outlast this channel (closed when its buyer disconnected, say): nothing is left to adopt or close.
-        if (this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER)?.sessionId !== channelId) {
+      // The channel can end during topUp() or the reads (closed when its buyer disconnected, say):
+      // then nothing is left to adopt or close, and an ended channel is not read at all.
+      const stillActive = () => this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER)?.sessionId === channelId;
+      if (failureKind === 'non-retryable' && !this._isChannelNotActiveRevert(retryErr)) {
+        const landed = stillActive() ? await this._landedTopUpChannel(channelId, pendingTopUp.newMaxAmount) : null;
+        if (!stillActive()) {
           debugLog(`[SellerPayment] Failed topUp's channel ended meanwhile: channel=${channelId.slice(0, 18)}...`);
           return 'permanent-failure';
         }
@@ -2326,7 +2331,7 @@ export class SellerPaymentManager {
       // Stop admitting work at once, but close only after the requests already
       // running on this channel have recorded their spend and been signed for.
       this._blockedChannels.add(channelId);
-      if (this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER)?.sessionId === channelId) {
+      if (stillActive()) {
         await this.closeSessionWhenIdle(buyerPeerId);
       }
       return 'permanent-failure';
