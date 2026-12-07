@@ -7346,6 +7346,43 @@ for (const [name, sellerStartAfterPayment] of [
   })
 }
 
+test(`an attempt the seller may hold for a payment still gets the seller's own deadline from its send`, async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  // A seller that answers in a second: its deadline is the 30 s floor.
+  for (let i = 0; i < 3; i += 1) (proxy as any)._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 1_000, outputTokens: 0, streamed: false })
+  const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(resolve, ms)
+    signal.addEventListener('abort', () => { clearTimeout(timer); reject(signal.reason) }, { once: true })
+  })
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: { signal: AbortSignal; onSellerStart?: (at: number | null) => void }) => {
+    attempts.push(peer.peerId)
+    options.onSellerStart?.(Date.now())
+    if (peer.peerId === cheap.peerId) {
+      await sleep(5_000, options.signal)
+      options.onSellerStart?.(null)
+      // Silent for 40 s after that send: past the seller's 30 s.
+      await sleep(40_000, options.signal)
+    }
+    return jsonResponse(request.requestId, 200, answer())
+  }
+
+  let done = false
+  const pending = invokeProxy(proxy, modelRequest()).finally(() => { done = true })
+  for (let tick = 0; tick < 60 && !done; tick += 1) {
+    for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve))
+    t.mock.timers.tick(1_000)
+  }
+  const res = await pending
+
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+  assert.match(sellerHealthOf(proxy, cheap, clock.now()).lastFailureReason, /no answer within \d+s/)
+})
+
 test('seller health survives a restart', async () => {
   const dataDir = await mkdtemp(join(tmpdir(), 'antseed-health-'))
   try {

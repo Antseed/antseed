@@ -6013,16 +6013,11 @@ export class BuyerProxy {
     startAttemptTimer()
     /** The seller's own time up to `at`; null when the answer cannot be timed. */
     const sellerElapsedMs = (at: number): number | null => sellerStartedAt === null ? null : at - sellerStartedAt
+    // Restarted for every attempt sent, so payment waits before it don't count. One the seller
+    // may hold for a payment (not timed) keeps a deadline from its send, as the whole request had.
     const onSellerStart = (at: number | null): void => {
       sellerStartedAt = at
-      if (at !== null) {
-        startAttemptTimer()
-      } else if (attemptTimer) {
-        // The seller may hold this attempt for a payment, which its usual time does not include:
-        // only the node's own timeouts apply.
-        clearTimeout(attemptTimer)
-        attemptTimer = null
-      }
+      startAttemptTimer()
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
