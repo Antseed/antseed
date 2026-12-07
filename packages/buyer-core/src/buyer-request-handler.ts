@@ -98,8 +98,8 @@ export interface RequestExecutionOptions {
    * attempt's send, so a 402 and the channel it opens are not timed. Null when the seller may hold
    * the attempt for a payment (its opening reserve is not confirmed yet, a top-up for it is queued
    * or running, or one was sent and the buyer has not seen it in use yet), so the answer is not
-   * timed. The state is read as the attempt goes out. The last call is for the answer
-   * returned.
+   * timed. The state is read as the attempt goes out. Called before each attempt goes out; if a
+   * 402 negotiation returns an answer without retrying, there is no further call.
    */
   onSellerStart?: (startedAt: number | null) => void;
   /**

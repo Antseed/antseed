@@ -327,8 +327,8 @@ export class BuyerPaymentManager {
    * Per seller: a top-up was sent and the buyer has not seen it in use. The seller may hold
    * requests while it mines; only seller timing reads this (see _topUpAwaitingAnswer).
    */
-  // `stackedOn`: the ceiling the top-up was signed over; an answer needed it once the seller had accepted that much.
-  private readonly _topUpsAwaitingAnswer = new Map<string, { mark: number; channelId: string; pending: PendingReserveAuthorization; stackedOn: bigint }>();
+  // `acceptedThresholdForEvidence`: what the seller must have accepted before an answer shows the top-up in use.
+  private readonly _topUpsAwaitingAnswer = new Map<string, { mark: number; channelId: string; pending: PendingReserveAuthorization; acceptedThresholdForEvidence: bigint }>();
   private _topUpSends = 0;
   /** Reads a channel's locked deposit on-chain (set by the negotiator when it has a channels client). */
   private _readChannelDeposit: ((channelId: string) => Promise<bigint>) | null = null;
@@ -944,11 +944,13 @@ export class BuyerPaymentManager {
 
     if (!await this._commitAndSendReserveAuth(session, sellerPeerId, pending, paymentMux)) throw writeDropped(sellerPeerId);
     if (pending.confirmedAmount > 0n) {
-      // The seller may hold requests for a replayed top-up too. What it was signed over is known
-      // only from its first send here: one restored after a restart stays marked until it is seen
-      // on-chain or its authorization expires.
+      // The seller may hold requests for a replayed top-up too. The ceiling it was signed over is
+      // known only from its first send here; a restored authorization does not keep it, so its
+      // threshold is the new maximum: no answer shows it in use, and it stays marked until it is
+      // seen on-chain or its authorization expires.
       const sent = this._topUpsAwaitingAnswer.get(sellerPeerId);
-      this._markTopUpSent(sellerPeerId, session.sessionId, pending, sent?.pending === existing ? sent.stackedOn : pending.maxAmount);
+      const acceptedThresholdForEvidence = sent?.pending === existing ? sent.acceptedThresholdForEvidence : pending.maxAmount;
+      this._markTopUpSent(sellerPeerId, session.sessionId, pending, acceptedThresholdForEvidence);
     }
     return session.sessionId;
   }
@@ -1618,7 +1620,7 @@ export class BuyerPaymentManager {
    */
   noteAnsweredAfterTopUp(sellerPeerId: string, { mark, acceptedAtSend }: TopUpAtSend): void {
     const awaiting = this._topUpsAwaitingAnswer.get(sellerPeerId);
-    if (awaiting?.mark === mark && acceptedAtSend >= awaiting.stackedOn) this._topUpsAwaitingAnswer.delete(sellerPeerId);
+    if (awaiting?.mark === mark && acceptedAtSend >= awaiting.acceptedThresholdForEvidence) this._topUpsAwaitingAnswer.delete(sellerPeerId);
   }
 
   /**
@@ -1636,8 +1638,8 @@ export class BuyerPaymentManager {
     ) this._topUpsAwaitingAnswer.delete(sellerPeerId);
   }
 
-  private _markTopUpSent(sellerPeerId: string, channelId: string, pending: PendingReserveAuthorization, stackedOn: bigint): void {
-    this._topUpsAwaitingAnswer.set(sellerPeerId, { mark: ++this._topUpSends, channelId, pending, stackedOn });
+  private _markTopUpSent(sellerPeerId: string, channelId: string, pending: PendingReserveAuthorization, acceptedThresholdForEvidence: bigint): void {
+    this._topUpsAwaitingAnswer.set(sellerPeerId, { mark: ++this._topUpSends, channelId, pending, acceptedThresholdForEvidence });
   }
 
   /**
