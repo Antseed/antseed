@@ -151,7 +151,15 @@ import {
   withUpstreamSessionHeader,
   type ConversationIdentity,
 } from './conversation-identity.js'
-import { ConversationStore, MAX_ROUTE_LENGTH, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
+import {
+  ConversationStore,
+  MAX_ROUTE_LENGTH,
+  conversationId,
+  removeLegacyConversationFiles,
+  type ConversationRouterSelection,
+  type ConversationTurn,
+  type StoredConversation,
+} from './conversation-store.js'
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag } from './spend-attribution.js'
@@ -852,7 +860,7 @@ type BuyerDispatchContext = {
   routingConversationKey: string | null
   /** Gateway spend tag of the client request; router purchases and attempts get new IDs and inherit it. */
   spendAttributionTag: string | null
-  /** The tracked chat's id, route generation and incarnation when the request arrived, before any wait. */
+  /** Opaque turn token issued by `ConversationStore.beginTurn()` when the request arrived, before any wait. */
   conversationTurn: ConversationTurn | null
 }
 
@@ -1520,25 +1528,16 @@ function controlPlaneIdentityParam(path: string, bodyIdentity?: string): string 
   return bodyIdentity ?? new URL(path, 'http://localhost').searchParams.get('identity') ?? undefined
 }
 
-/** A tracked chat's identity, buyer identity, route generations, incarnation and arrival sequence taken when a turn arrives. */
-type ConversationTurn = {
-  conversationId: string
-  buyerIdentity: string | undefined
-  generation: number
-  controlGeneration: number
-  incarnation: number | null
-  turnSequence: number
+/** A tracked chat's turn plus the pin it was routed under (a chat switched mid-flight keeps the new route). */
+type TrackedTurn = {
+  turn: ConversationTurn
+  pinAtRouting: string | null
 }
 
-type ConversationTarget = Pick<ConversationTurn, 'conversationId' | 'buyerIdentity' | 'incarnation'>
-
-/**
- * A tracked chat's turn as dispatch records it: the chat, the pin it was routed under
- * (a chat switched while the turn is in flight keeps the new route), who pays for it,
- * and its route generation and incarnation when the turn arrived (or pinned the chat).
- */
-type TrackedTurn = ConversationTurn & {
-  pinAtRouting: string | null
+type RequestConversation = {
+  turn: ConversationTurn
+  counted: boolean
+  purpose?: 'routing'
 }
 
 type TrackRequestOptions = {
@@ -1569,7 +1568,6 @@ export class BuyerProxy {
   private readonly _routingModels = new RoutingModelsCache()
   private readonly _modelRoutingClient: ModelRoutingClientApi
   private readonly _conversations = new ConversationStore(() => this._now())
-  private _nextConversationTurnSequence = 0
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -1660,7 +1658,7 @@ export class BuyerProxy {
    * `counted` guards requestCount: one request can produce several spend
    * deltas (buyer- and seller-initiated auth both advance the cumulative).
    */
-  private readonly _requestConversations = new Map<string, { convId: string; buyerIdentity?: string; incarnation?: number | null; counted: boolean; purpose?: 'routing' }>()
+  private readonly _requestConversations = new Map<string, RequestConversation>()
   /** Signed spend for requests a local gateway tagged, polled over the control plane. */
   private readonly _spendAttribution: SpendAttributionFeed
 
@@ -1787,8 +1785,8 @@ export class BuyerProxy {
     const entry = this._requestConversations.get(event.requestId)
     if (!entry) return
     const routing = entry.purpose === 'routing'
-    this._conversations.addSpend(
-      entry.convId,
+    this._conversations.addTurnSpend(
+      entry.turn,
       {
         amountUsdc: event.amountUsdc,
         inputTokens: event.inputTokens,
@@ -1796,7 +1794,6 @@ export class BuyerProxy {
         outputTokens: event.outputTokens,
       },
       !routing && !entry.counted,
-      { buyerIdentity: entry.buyerIdentity, expectedIncarnation: entry.incarnation },
     )
     if (!routing) entry.counted = true
   }
@@ -2625,7 +2622,7 @@ export class BuyerProxy {
    */
   private _trackRequestConversation(
     requestId: string,
-    target: ConversationTarget,
+    turn: ConversationTurn,
     { parentRequestId, purpose }: TrackRequestOptions = {},
   ): void {
     if (this._requestConversations.has(requestId)) throw new Error('Request ID already tracked')
@@ -2633,17 +2630,9 @@ export class BuyerProxy {
     const parent = !purpose && parentRequestId ? this._requestConversations.get(parentRequestId) : undefined
     this._requestConversations.set(
       requestId,
-      parent?.convId === target.conversationId
-        && parent.buyerIdentity === target.buyerIdentity
-        && parent.incarnation === target.incarnation
+      parent && parent.turn === turn
         ? parent
-        : {
-          convId: target.conversationId,
-          buyerIdentity: target.buyerIdentity,
-          incarnation: target.incarnation,
-          counted: false,
-          purpose,
-        },
+        : { turn, counted: false, purpose },
     )
     while (this._requestConversations.size > MAX_TRACKED_REQUEST_CONVERSATIONS) {
       const oldest = this._requestConversations.keys().next().value
@@ -4613,26 +4602,15 @@ export class BuyerProxy {
     const trackedConversationId = conversationIdentity
       ? conversationId(conversationIdentity.tool, trackedSessionKey(conversationIdentity))
       : null
-    // Read the chat's current route, last answer, and write guards in one store lookup before any
-    // async route discovery wait, refreshing recency only for an existing user thread.
-    const conversationSnapshot = trackedConversationId
-      ? this._conversations.snapshot(trackedConversationId, requestBuyerIdentity, {
+    // Begin tracking this turn in one store lookup before any async route discovery wait,
+    // refreshing recency only for an existing user thread.
+    const conversationTurn = trackedConversationId
+      ? this._conversations.beginTurn(trackedConversationId, requestBuyerIdentity, {
         refreshActivity: conversationIdentity?.isUserThread === true,
       })
       : null
-    const storedConversation = conversationSnapshot?.record ?? null
-    // Taken before pin discovery and router preflight wait, so a chat deleted or re-routed meanwhile is not overwritten.
-    const conversationTurn: ConversationTurn | null = trackedConversationId && conversationSnapshot
-      ? {
-        conversationId: trackedConversationId,
-        buyerIdentity: requestBuyerIdentity,
-        generation: conversationSnapshot.generation,
-        controlGeneration: conversationSnapshot.controlGeneration,
-        incarnation: conversationSnapshot.incarnation,
-        turnSequence: ++this._nextConversationTurnSequence,
-      }
-      : null
-    const lastAnsweredRoute = conversationSnapshot?.lastAnsweredBy ?? null
+    const storedConversation = conversationTurn?.record ?? null
+    const lastAnsweredRoute = conversationTurn?.lastAnsweredBy ?? null
     // Use this chat's router override when present; otherwise follow the buyer's default choice.
     const conversationSelection = storedConversation?.routingSelection ?? null
     // Keep this request's choice stable; later selection changes affect subsequent requests.
@@ -4770,7 +4748,7 @@ export class BuyerProxy {
     const { request, requiredParameters, requestPolicy, signal, routingConversationKey, spendAttributionTag } = context
     const chat = this._trackRouterConversation(context)
     if (chat && selection.service) {
-      this._conversations.setLastRouter(chat.conversationId, `${selection.service.peerId}@${selection.service.serviceId}`, chat.buyerIdentity)
+      this._conversations.setTurnLastRouter(chat, `${selection.service.peerId}@${selection.service.serviceId}`)
     }
     await this._withActiveConversationTurn(chat, async () => {
       // Merged into whatever answer this request gets, so a gateway can tell routed requests (and failed rankings) apart.
@@ -4954,10 +4932,9 @@ export class BuyerProxy {
       sendJson(res, 200, { ok: true })
       return
     }
-    const existing = this._conversations.snapshot(id, auth.identity)
-    if (!existing.record || existing.incarnation === null) return sendUnknownConversation(res)
-    let conversation: StoredConversation | null = existing.record
-    const expectedIncarnation = existing.incarnation
+    const target = this._conversations.beginTurn(id, auth.identity)
+    if (!target.record) return sendUnknownConversation(res)
+    let conversation: StoredConversation | null = target.record
     if ('routingSelection' in parsed) {
       const value = parsed.routingSelection
       let selection: ConversationRouterSelection | null
@@ -4976,7 +4953,7 @@ export class BuyerProxy {
       }
       conversation = this._conversations.setRoutingSelection(id, selection, {
         buyerIdentity: auth.identity,
-        expectedIncarnation,
+        expectedTurn: target,
       })
       if (!conversation) return sendUnknownConversation(res)
     }
@@ -4991,39 +4968,20 @@ export class BuyerProxy {
       const peerSource = parsed.peerSource === 'user' ? 'user' : 'auto'
       conversation = this._conversations.setPinnedModel(id, pin.length > 0 ? pin : null, peerSource, {
         buyerIdentity: auth.identity,
-        expectedIncarnation,
+        expectedTurn: target,
       })
       if (!conversation) return sendUnknownConversation(res)
       log(`Conversation ${id.slice(0, 40)} pin: ${pin || 'cleared'}${pin ? ` (${peerSource})` : ''}`)
     }
     if ('label' in parsed) {
       const label = typeof parsed.label === 'string' ? parsed.label : null
-      conversation = this._conversations.setLabel(id, label, auth.identity)
+      conversation = this._conversations.setLabel(id, label, {
+        buyerIdentity: auth.identity,
+        expectedTurn: target,
+      })
       if (!conversation) return sendUnknownConversation(res)
     }
     sendJson(res, 200, { ok: true, conversation })
-  }
-
-  /** Touch a tracked chat under a turn's arrival snapshot, resolving its incarnation or returning null if stale. */
-  private _touchConversationTurn(
-    turn: ConversationTurn,
-    identity: ConversationIdentity,
-    lastModel: string | null,
-  ): ConversationTurn | null {
-    const tracked = this._conversations.touch({
-      tool: identity.tool,
-      sessionKey: trackedSessionKey(identity),
-      lastModel,
-      buyerIdentity: turn.buyerIdentity,
-      expectedGeneration: turn.generation,
-      expectedIncarnation: turn.incarnation,
-    })
-    if (!tracked) return null
-    return {
-      ...turn,
-      conversationId: tracked.id,
-      incarnation: turn.incarnation ?? this._conversations.incarnation(tracked.id, turn.buyerIdentity),
-    }
   }
 
   /** Track a router-served chat before buying its recommendation, so routing costs are attributed. */
@@ -5031,15 +4989,73 @@ export class BuyerProxy {
     const { request, conversationIdentity, conversationBody, storedConversation, conversationTurn } = context
     if (!conversationIdentity?.isUserThread) return storedConversation ? conversationTurn : null
     if (!conversationTurn) return null
-    if (!this._conversations.get(conversationTurn.conversationId, conversationTurn.buyerIdentity)
+    if (!this._conversations.get(conversationTurn.id, conversationTurn.buyerIdentity)
       && isTitleGenerationRequest(conversationBody)) {
       return null
     }
-    const touched = this._touchConversationTurn(conversationTurn, conversationIdentity, null)
+    const touched = this._conversations.touchTurn(conversationTurn, {
+      tool: conversationIdentity.tool,
+      sessionKey: trackedSessionKey(conversationIdentity),
+      lastModel: null,
+    })
     if (!touched) return null
     // Inference attempts link to this ID so fallbacks count as one chat turn.
-    this._trackRequestConversation(request.requestId, touched)
-    return touched
+    this._trackRequestConversation(request.requestId, conversationTurn)
+    return conversationTurn
+  }
+
+  /**
+   * Track a direct-routed conversation (subagent traffic rolls up into the parent chat).
+   * Only its identity, route and counters are kept, never its content.
+   */
+  private _trackDirectConversation(
+    context: BuyerDispatchContext,
+    requestId: string,
+    rewritten: { aliasSubstituted: boolean; chatPinOverrideApplied: boolean },
+  ): ConversationTurn | null {
+    const { effectiveRoutedModel, chatPinnedModel, systemRoutedModel,
+      storedConversation, conversationIdentity, conversationBody, conversationTurn } = context
+    if (!conversationIdentity?.isUserThread || !conversationTurn) {
+      return storedConversation ? conversationTurn : null
+    }
+    const rawModel = typeof conversationBody?.['model'] === 'string' ? conversationBody['model'] : ''
+    const rawModelPin = parsePeerPinnedService(rawModel)
+    const resolvedModel = rewritten.aliasSubstituted
+      ? effectiveRoutedModel
+      : rewritten.chatPinOverrideApplied
+        ? chatPinnedModel
+        : (rawModelPin ? rawModel : null)
+    const known = this._conversations.get(conversationTurn.id, conversationTurn.buyerIdentity)
+    // A title turn runs on the tool's own small model and races ahead of the
+    // first real turn, so it must not become the chat's model: that pin
+    // outranks the default route for every later turn, which would strand
+    // the whole session on a model the user never picked.
+    const titleTurn = isTitleGenerationRequest(conversationBody)
+    // Some tools (T3/Claude) fire title-only requests when a new chat opens.
+    // Route them normally, but do not create a blank Antseed conversation row
+    // until the first genuine user turn arrives.
+    if (!known && titleTurn) return storedConversation ? conversationTurn : null
+    const touched = this._conversations.touchTurn(conversationTurn, {
+      tool: conversationIdentity.tool,
+      sessionKey: trackedSessionKey(conversationIdentity),
+      lastModel: titleTurn ? null : resolvedModel,
+    })
+    if (!touched) return null
+    // Only a turn that explicitly selects a peer pin (or a chat without a pin yet inheriting a
+    // peer-pinned alias or connect-time route) writes a user pin; an alias or system-routed turn
+    // merely inheriting the chat's existing pin must not advance pin ordering and cancel an
+    // earlier explicit seller switch.
+    const selectsPeerPin = resolvedModel !== null && (
+      (!systemRoutedModel && rawModelPin !== null)
+      || (!chatPinnedModel && (rewritten.aliasSubstituted || systemRoutedModel) && parsePeerPinnedService(resolvedModel) !== null)
+    )
+    if (selectsPeerPin) {
+      this._conversations.setTurnPinnedModel(conversationTurn, resolvedModel)
+    }
+    // Bind the request to the chat so its cost can be attributed when the
+    // payment layer signs for it (see _attributeSpend).
+    this._trackRequestConversation(requestId, conversationTurn)
+    return conversationTurn
   }
 
   /** Apply model aliases and chat pins, then attach inference to its conversation for accounting. */
@@ -5047,10 +5063,8 @@ export class BuyerProxy {
     res: ServerResponse,
     context: BuyerDispatchContext,
   ): { request: SerializedHttpRequest; chat: ConversationTurn | null } | null {
-    const { effectiveRoutedModel, chatPinnedModel, systemRoutedModel,
-      storedConversation, conversationIdentity, conversationBody } = context
+    const { effectiveRoutedModel, chatPinnedModel, systemRoutedModel } = context
     let serializedReq = context.request
-    let trackedChat = storedConversation ? context.conversationTurn : null
     // Resolve the `antseed` model alias to the session's default route first,
     // so the regular `<peerId>@<service>` pin rewrite below picks up the
     // substituted value. Tools connected to the buyer without a gateway can
@@ -5091,99 +5105,39 @@ export class BuyerProxy {
       }
     }
 
-    // Track the conversation (subagent traffic rolls up into the parent
-    // chat). Only its identity, route and counters are kept, never its content.
-    // A thread the tool opened for its own housekeeping is routed and paid
-    // for normally, but is not a chat — Codex titles every new chat from one.
-    if (conversationIdentity?.isUserThread && context.conversationTurn) {
-      const rawModel = typeof conversationBody?.['model'] === 'string' ? conversationBody['model'] : ''
-      const rawModelPin = parsePeerPinnedService(rawModel)
-      const resolvedModel = aliasResult.substituted
-        ? effectiveRoutedModel
-        : chatPinOverrideApplied
-          ? chatPinnedModel
-          : (rawModelPin ? rawModel : null)
-      const known = this._conversations.get(context.conversationTurn.conversationId, context.conversationTurn.buyerIdentity)
-      // A title turn runs on the tool's own small model and races ahead of the
-      // first real turn, so it must not become the chat's model: that pin
-      // outranks the default route for every later turn, which would strand
-      // the whole session on a model the user never picked.
-      const titleTurn = isTitleGenerationRequest(conversationBody)
-      // Some tools (T3/Claude) fire title-only requests when a new chat opens.
-      // Route them normally, but do not create a blank Antseed conversation row
-      // until the first genuine user turn arrives.
-      if (known || !titleTurn) {
-        const touched = this._touchConversationTurn(
-          context.conversationTurn,
-          conversationIdentity,
-          titleTurn ? null : resolvedModel,
-        )
-        if (!touched) {
-          trackedChat = null
-        } else {
-          let turnGeneration = touched.generation
-          // Only a turn that explicitly selects a peer pin (or a chat without a pin yet inheriting a
-          // peer-pinned alias or connect-time route) writes a user pin; an alias or system-routed turn
-          // merely inheriting the chat's existing pin must not advance `lastPinTurnSequence` and cancel
-          // an earlier explicit seller switch.
-          const selectsPeerPin = resolvedModel !== null && (
-            (!systemRoutedModel && rawModelPin !== null)
-            || (!chatPinnedModel && (aliasResult.substituted || systemRoutedModel) && parsePeerPinnedService(resolvedModel) !== null)
-          )
-          if (selectsPeerPin) {
-            if (this._conversations.setPinnedModel(touched.conversationId, resolvedModel, 'user', {
-              buyerIdentity: touched.buyerIdentity,
-              expectedIncarnation: touched.incarnation,
-              expectedControlGeneration: touched.controlGeneration,
-              turnSequence: touched.turnSequence,
-            })) {
-              turnGeneration = this._conversations.generation(touched.conversationId, touched.buyerIdentity)
-            }
-          }
-          trackedChat = { ...touched, generation: turnGeneration }
-          // Bind the request to the chat so its cost can be attributed when the
-          // payment layer signs for it (see _attributeSpend).
-          this._trackRequestConversation(serializedReq.requestId, touched)
-        }
-      }
-    }
+    const trackedChat = this._trackDirectConversation(context, serializedReq.requestId, {
+      aliasSubstituted: aliasResult.substituted,
+      chatPinOverrideApplied,
+    })
     return { request: serializedReq, chat: trackedChat }
   }
 
   /**
    * Records the chat's route, and makes it the chat's last answer when the
    * dispatch was a complete answer, once Node has finished writing the reply:
-   * one cut off on its way is not an answer. Both writes check the turn's
-   * generation so a user route change or delete made meanwhile is preserved.
+   * one cut off on its way is not an answer. Both writes are guarded by the
+   * turn token so a user route change or delete made meanwhile is preserved.
    */
   private _recordConversationRoute(
     res: ServerResponse,
-    turn: TrackedTurn,
+    tracked: TrackedTurn,
     peerId: string,
     serviceId: string,
     result: Extract<PeerDispatchResult, { done: true }>,
   ): void {
     const route = `${peerId}@${serviceId}`
-    const guard = {
-      buyerIdentity: turn.buyerIdentity,
-      expectedGeneration: turn.generation,
-      expectedControlGeneration: turn.controlGeneration,
-      expectedIncarnation: turn.incarnation,
-    }
-    this._conversations.recordRoutedModel(turn.conversationId, route, { ...guard, pinAtRouting: turn.pinAtRouting })
+    this._conversations.recordTurnRoutedModel(tracked.turn, route, tracked.pinAtRouting)
     if (!isCompleteDispatchAnswer(result, res.statusCode)) return
     const recordAnswer = (): void => {
-      this._conversations.recordAnswer(turn.conversationId, route, guard)
+      this._conversations.recordTurnAnswer(tracked.turn, route)
     }
     if (res.writableFinished) recordAnswer()
     else res.once('finish', recordAnswer)
   }
 
-  /** Hold an active-turn lease on a tracked chat incarnation so overflow pruning skips it while streaming. */
+  /** Hold an active-turn lease on a tracked chat so overflow pruning skips it while streaming. */
   private async _withActiveConversationTurn<T>(chat: ConversationTurn | null, run: () => Promise<T>): Promise<T> {
-    const release = chat && chat.incarnation !== null
-      ? this._conversations.acquireActiveTurn(chat.conversationId, chat.incarnation, chat.buyerIdentity)
-      : null
+    const release = chat ? this._conversations.acquireTurnLease(chat) : null
     try {
       return await run()
     } finally {
@@ -5197,7 +5151,7 @@ export class BuyerProxy {
     if (!prepared) return
     // No router chose this turn's model.
     if (prepared.chat) {
-      this._conversations.setLastRouter(prepared.chat.conversationId, null, prepared.chat.buyerIdentity)
+      this._conversations.setTurnLastRouter(prepared.chat, null)
     }
     await this._withActiveConversationTurn(prepared.chat, async () => {
       const result = await this._dispatchInference(res, context, prepared.request, prepared.chat, 'direct')
@@ -5213,15 +5167,15 @@ export class BuyerProxy {
     res: ServerResponse,
     context: BuyerDispatchContext,
     request: SerializedHttpRequest,
-    /** The tracked chat, route generation and incarnation when the request arrived. */
+    /** Opaque turn token issued when the request arrived. */
     chat: ConversationTurn | null,
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
   ): Promise<PeerDispatchResult> {
     const turn: TrackedTurn | null = chat
       ? {
-        ...chat,
-        pinAtRouting: this._conversations.get(chat.conversationId, chat.buyerIdentity)?.pinnedModel ?? null,
+        turn: chat,
+        pinAtRouting: this._conversations.get(chat.id, chat.buyerIdentity)?.pinnedModel ?? null,
       }
       : null
 

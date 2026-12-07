@@ -163,34 +163,36 @@ test('lists at most 50 chats, keeps warm overflow for 5 minutes up to 10,000, an
   assert.equal(store.get(`codex:${oversized}`), null)
 })
 
-test('generations reject stale route and answer writes across route changes, clears and deletes', () => {
+test('turn tokens reject stale route, router, and answer writes across route changes, clears and deletes', () => {
   const store = new ConversationStore()
   const { id } = store.touch({ tool: 'codex', sessionKey: 'gen' })
-  const gen0 = store.generation(id)
-  store.recordAnswer(id, `${'a'.repeat(40)}@gpt-5`, { expectedGeneration: gen0 })
+  const turn0 = store.beginTurn(id)
+  store.recordTurnAnswer(turn0, `${'a'.repeat(40)}@gpt-5`)
   assert.equal(store.lastAnsweredBy(id), `${'a'.repeat(40)}@gpt-5`)
 
-  // Clearing the pin clears lastAnsweredBy and bumps generation.
+  // Clearing the pin clears lastAnsweredBy and invalidates turn0.
   store.setPinnedModel(id, null)
   assert.equal(store.lastAnsweredBy(id), null)
-  assert.ok(store.generation(id) > gen0)
 
-  // An in-flight turn from gen0 cannot write its answer or pin back.
-  store.recordAnswer(id, `${'a'.repeat(40)}@gpt-5`, { expectedGeneration: gen0 })
+  // An in-flight turn from before the clear cannot write its answer, pin, or lastRouter back.
+  store.recordTurnAnswer(turn0, `${'a'.repeat(40)}@gpt-5`)
   assert.equal(store.lastAnsweredBy(id), null)
-  const routed = store.recordRoutedModel(id, `${'a'.repeat(40)}@gpt-5`, { pinAtRouting: null, expectedGeneration: gen0 })
+  const routed = store.recordTurnRoutedModel(turn0, `${'a'.repeat(40)}@gpt-5`, null)
   assert.equal(routed?.pinnedModel, null)
+  store.setTurnLastRouter(turn0, `${'d'.repeat(40)}@route`)
+  assert.equal(store.get(id)?.lastRouter, null)
 
   // Deleting and recreating rejects writes from before the delete completely.
-  const gen1 = store.generation(id)
+  const turn1 = store.beginTurn(id)
   assert.equal(store.remove(id), true)
-  const gen2 = store.generation(id)
-  assert.ok(gen2 > gen1)
-  store.touch({ tool: 'codex', sessionKey: 'gen' })
-  assert.equal(store.recordRoutedModel(id, `${'b'.repeat(40)}@gpt-5`, { pinAtRouting: null, expectedGeneration: gen1 }), null)
-  store.recordAnswer(id, `${'b'.repeat(40)}@gpt-5`, { expectedGeneration: gen1 })
+  const turn2 = store.beginTurn(id)
+  assert.notEqual(store.touchTurn(turn2, { tool: 'codex', sessionKey: 'gen' }), null)
+  assert.equal(store.recordTurnRoutedModel(turn1, `${'b'.repeat(40)}@gpt-5`, null), null)
+  store.recordTurnAnswer(turn1, `${'b'.repeat(40)}@gpt-5`)
+  store.setTurnLastRouter(turn1, `${'d'.repeat(40)}@route`)
   assert.equal(store.lastAnsweredBy(id), null)
-  store.recordAnswer(id, `${'c'.repeat(40)}@gpt-5`, { expectedGeneration: gen2 })
+  assert.equal(store.get(id)?.lastRouter, null)
+  store.recordTurnAnswer(turn2, `${'c'.repeat(40)}@gpt-5`)
   assert.equal(store.lastAnsweredBy(id), `${'c'.repeat(40)}@gpt-5`)
 })
 
@@ -202,9 +204,9 @@ test('buyer identities keep independent state, answers and generations for the s
   const b = store.touch({ tool: 'vpr', sessionKey: 'shared', buyerIdentity: 'team-b' })
   store.touch({ tool: 'vpr', sessionKey: 'shared' })
 
-  store.recordAnswer(a.id, routeA, { buyerIdentity: 'team-a' })
+  store.recordAnswer(a.id, routeA, 'team-a')
   store.setPinnedModel(b.id, routeB, 'user', { buyerIdentity: 'team-b' })
-  store.recordAnswer(b.id, routeB, { buyerIdentity: 'team-b' })
+  store.recordAnswer(b.id, routeB, 'team-b')
 
   assert.equal(store.lastAnsweredBy(a.id, 'team-a'), routeA)
   assert.equal(store.lastAnsweredBy(b.id, 'team-b'), routeB)
@@ -235,7 +237,7 @@ test('crowding one buyer identity does not expire another identity\'s listed cha
   assert.deepEqual(store.list('team-a').map((c) => c.id), [kept.id])
 })
 
-test('route edits keep lastActiveAt, unchanged routes do not wipe lastAnsweredBy, and live generations survive tombstone churn', () => {
+test('route edits keep lastActiveAt, unchanged routes do not wipe lastAnsweredBy, and live turns survive tombstone churn', () => {
   let now = 1_000
   const store = new ConversationStore(() => now)
   const first = store.touch({ tool: 'codex', sessionKey: 'first' })
@@ -243,52 +245,45 @@ test('route edits keep lastActiveAt, unchanged routes do not wipe lastAnsweredBy
   store.touch({ tool: 'codex', sessionKey: 'second' })
   const route = `${'a'.repeat(40)}@gpt-5`
   store.setPinnedModel(first.id, route, 'user')
-  store.recordAnswer(first.id, route, { expectedGeneration: store.generation(first.id) })
+  store.recordTurnAnswer(store.beginTurn(first.id), route)
 
-  // Route edit keeps original lastActiveAt and list order (N3).
-  assert.equal(store.get(first.id)?.lastActiveAt, 2_000) // updated by recordAnswer at now=2_000
+  // Route edit keeps original lastActiveAt and list order.
+  assert.equal(store.get(first.id)?.lastActiveAt, 2_000) // updated by recordTurnAnswer at now=2_000
   now = 5_000
   store.setPinnedModel(first.id, `${'b'.repeat(40)}@gpt-5`, 'user')
   assert.equal(store.get(first.id)?.lastActiveAt, 2_000)
 
-  // Re-applying the same pin does not bump generation or clear lastAnsweredBy (N4).
+  // Re-applying the same pin keeps lastAnsweredBy while fencing older turns.
   const pinRoute = `${'b'.repeat(40)}@gpt-5`
-  const genAfterPin = store.generation(first.id)
-  store.recordAnswer(first.id, pinRoute, { expectedGeneration: genAfterPin })
+  const turnBeforeReaffirm = store.beginTurn(first.id)
+  store.recordTurnAnswer(turnBeforeReaffirm, pinRoute)
   store.setPinnedModel(first.id, pinRoute, 'user')
-  assert.equal(store.generation(first.id), genAfterPin)
   assert.equal(store.lastAnsweredBy(first.id), pinRoute)
 
-  // Deleting > MAX_CONVERSATIONS other chats does not evict a live chat's generation (N2),
-  // and the tombstone watermark still blocks a pre-churn gen-0 turn from recreating a deleted chat.
-  const preChurnGen = store.generation('codex:never-existed-before')
+  // Deleting > MAX_CONVERSATIONS other chats does not invalidate a live chat's turn token,
+  // and the tombstone watermark still blocks a pre-churn turn from recreating a deleted chat.
+  const preChurnTurn = store.beginTurn('codex:never-existed-before')
   store.remove('codex:second')
   const recreated = store.touch({ tool: 'codex', sessionKey: 'second' })
-  const liveGen = store.generation(recreated.id)
-  assert.ok(liveGen > 0)
+  const liveTurn = store.beginTurn(recreated.id)
   for (let i = 0; i <= MAX_CONVERSATIONS; i += 1) {
     const tmp = store.touch({ tool: 'codex', sessionKey: `churn-${i}` })
     store.remove(tmp.id)
   }
-  assert.equal(store.generation(recreated.id), liveGen)
-  assert.notEqual(store.recordRoutedModel(recreated.id, route, { pinAtRouting: null, expectedGeneration: liveGen }), null)
-  assert.equal(store.touch({ tool: 'codex', sessionKey: 'never-existed-before', expectedGeneration: preChurnGen }), null)
+  assert.notEqual(store.recordTurnRoutedModel(liveTurn, route, null), null)
+  assert.equal(store.touchTurn(preChurnTurn, { tool: 'codex', sessionKey: 'never-existed-before' }), null)
 })
 
-test('deleting, recreating, evicting, and recreating a chat rejects answers, routes and late spend from the original incarnation', () => {
+test('deleting, recreating, evicting, and recreating a chat rejects answers, routes, router updates, and late spend from the original lifetime', () => {
   const store = new ConversationStore()
   const oldRoute = `${'a'.repeat(40)}@gpt-5`
   const newRoute = `${'b'.repeat(40)}@gpt-5`
   const { id } = store.touch({ tool: 'vpr', sessionKey: 'reincarnated' })
-  const origGen = store.generation(id)
-  const origIncarnation = store.incarnation(id)
-  assert.notEqual(origIncarnation, null)
+  const origTurn = store.beginTurn(id)
 
-  // Changing the route on the same incarnation still attributes spend to it.
+  // Changing the route on the same lifetime still attributes spend to it.
   store.setPinnedModel(id, oldRoute, 'user')
-  store.addSpend(id, { amountUsdc: '100', inputTokens: '10', cachedInputTokens: '0', outputTokens: '5' }, true, {
-    expectedIncarnation: origIncarnation,
-  })
+  store.addTurnSpend(origTurn, { amountUsdc: '100', inputTokens: '10', cachedInputTokens: '0', outputTokens: '5' })
   assert.equal(store.get(id)?.spentUsdc, '100')
 
   // Delete, recreate (consuming the delete tombstone), evict at the hard cap, and recreate again.
@@ -299,28 +294,21 @@ test('deleting, recreating, evicting, and recreating a chat rejects answers, rou
   }
   assert.equal(store.get(id), null)
   store.touch({ tool: 'vpr', sessionKey: 'reincarnated' })
-  const newIncarnation = store.incarnation(id)
-  assert.notEqual(newIncarnation, null)
-  assert.notEqual(newIncarnation, origIncarnation)
 
-  // Even after eviction, the original turn cannot write its route, pin, answer, or late spend onto the new incarnation.
-  const origGuard = { expectedGeneration: origGen, expectedIncarnation: origIncarnation }
-  assert.equal(
-    store.touch({ tool: 'vpr', sessionKey: 'reincarnated', lastModel: oldRoute, ...origGuard }),
-    null,
-  )
-  assert.equal(store.recordRoutedModel(id, oldRoute, { pinAtRouting: null, ...origGuard }), null)
-  store.recordAnswer(id, oldRoute, origGuard)
-  store.addSpend(id, { amountUsdc: '500', inputTokens: '50', cachedInputTokens: '0', outputTokens: '20' }, true, {
-    expectedIncarnation: origIncarnation,
-  })
+  // Even after eviction, the original turn cannot write its route, pin, router, answer, or late spend onto the new lifetime.
+  assert.equal(store.touchTurn(origTurn, { tool: 'vpr', sessionKey: 'reincarnated', lastModel: oldRoute }), null)
+  assert.equal(store.recordTurnRoutedModel(origTurn, oldRoute, null), null)
+  store.recordTurnAnswer(origTurn, oldRoute)
+  store.setTurnLastRouter(origTurn, `${'d'.repeat(40)}@route`)
+  store.addTurnSpend(origTurn, { amountUsdc: '500', inputTokens: '50', cachedInputTokens: '0', outputTokens: '20' })
   assert.equal(store.lastAnsweredBy(id), null)
   assert.equal(store.get(id)?.pinnedModel, null)
+  assert.equal(store.get(id)?.lastRouter, null)
   assert.equal(store.get(id)?.spentUsdc, '0')
   assert.equal(store.get(id)?.requestCount, 0)
 
-  // A turn on the current incarnation records normally.
-  store.recordAnswer(id, newRoute, { expectedGeneration: store.generation(id), expectedIncarnation: newIncarnation })
+  // A turn on the current lifetime records normally.
+  store.recordTurnAnswer(store.beginTurn(id), newRoute)
   assert.equal(store.lastAnsweredBy(id), newRoute)
 })
 
@@ -409,62 +397,98 @@ test('a route change made while a request is in flight survives that request com
   assert.equal(next?.lastModel, nextRoute)
 })
 
-test('reaffirming an automatic pin fences stale recordRoutedModel writes', () => {
+test('reaffirming an automatic pin fences stale recordTurnRoutedModel writes', () => {
   const store = new ConversationStore()
   const routeA = 'a'.repeat(40) + '@gpt-5'
   const routeB = 'b'.repeat(40) + '@other-model'
   const id = store.touch({ tool: 'codex', sessionKey: 'reaffirm-auto', lastModel: routeA }).id
   store.recordAnswer(id, routeA)
 
-  const snap = store.snapshot(id)
-  assert.equal(snap.record?.pinnedModel, routeA)
-  assert.equal(snap.lastAnsweredBy, routeA)
+  const turn = store.beginTurn(id)
+  assert.equal(turn.record?.pinnedModel, routeA)
+  assert.equal(turn.lastAnsweredBy, routeA)
 
-  // Reaffirming the same automatic pin bumps controlGeneration while keeping generation and lastAnsweredBy.
+  // Reaffirming the same automatic pin fences older turns while keeping lastAnsweredBy.
   store.setPinnedModel(id, routeA, 'auto')
-  const afterReaffirm = store.snapshot(id)
-  assert.equal(afterReaffirm.generation, snap.generation)
-  assert.notEqual(afterReaffirm.controlGeneration, snap.controlGeneration)
-  assert.equal(afterReaffirm.lastAnsweredBy, routeA)
+  assert.equal(store.lastAnsweredBy(id), routeA)
 
-  const recorded = store.recordRoutedModel(id, routeB, {
-    pinAtRouting: snap.record?.pinnedModel ?? null,
-    expectedGeneration: snap.generation,
-    expectedControlGeneration: snap.controlGeneration,
-    expectedIncarnation: snap.incarnation,
-  })
+  const recorded = store.recordTurnRoutedModel(turn, routeB, turn.record?.pinnedModel ?? null)
   assert.equal(recorded?.pinnedModel, routeA)
   assert.equal(recorded?.peerSource, 'auto')
 })
 
-test('an active turn lease protects an overflow chat past the warm cutoff while honoring removal', () => {
+test('an active turn lease protects an overflow chat past the warm cutoff without displacing listed chats', () => {
   let now = 1_000_000
   const store = new ConversationStore(() => now)
   const slow = store.touch({ tool: 'vpr', sessionKey: 'slow-stream', lastModel: `${'a'.repeat(40)}@gpt-5` })
-  const slowIncarnation = store.incarnation(slow.id)
-  assert.notEqual(slowIncarnation, null)
-  const release = store.acquireActiveTurn(slow.id, slowIncarnation!)
+  const slowTurn = store.beginTurn(slow.id)
+  const release = store.acquireTurnLease(slowTurn)
 
-  // Advance past the warm retention cutoff while 50 newer chats stay active, pushing `slow` into overflow.
-  now += WARM_RETENTION_MS + 10_000
+  // Create 50 newer listed chats, then age ALL chats past the 5-minute warm cutoff.
   for (let i = 0; i < MAX_LISTED_CONVERSATIONS; i += 1) {
     now += 1
-    store.touch({ tool: 'vpr', sessionKey: `crowd-${i}` })
+    store.touch({ tool: 'vpr', sessionKey: `listed-${i}` })
   }
+  now += WARM_RETENTION_MS + 10_000
+  // The leased overflow chat stays alive, AND none of the 50 listed chats are displaced or evicted.
   assert.equal(store.get(slow.id)?.id, slow.id)
+  assert.equal(store.get('vpr:listed-0')?.id, 'vpr:listed-0')
+  assert.equal(store.size, MAX_LISTED_CONVERSATIONS + 1)
+  assert.equal(store.list().length, MAX_LISTED_CONVERSATIONS)
+  assert.equal(store.list().some((c) => c.id === slow.id), false)
+  assert.equal(store.list().some((c) => c.id === 'vpr:listed-0'), true)
 
-  // Releasing the lease (idempotently) allows idle pruning on the next lookup.
+  // Releasing the lease (idempotently) allows idle pruning of the overflow chat while all 50 listed chats remain.
   release()
   release()
   assert.equal(store.get(slow.id), null)
+  assert.equal(store.get('vpr:listed-0')?.id, 'vpr:listed-0')
+  assert.equal(store.size, MAX_LISTED_CONVERSATIONS)
 
-  // Explicit removal still deletes a chat immediately even while an active turn lease is held.
+  // Explicit removal still deletes a chat immediately even while an active turn lease is held,
+  // and releasing the old lease cannot affect a replacement chat's concurrent lease.
   const removed = store.touch({ tool: 'vpr', sessionKey: 'removed-while-streaming' })
-  const removedIncarnation = store.incarnation(removed.id)!
-  const releaseRemoved = store.acquireActiveTurn(removed.id, removedIncarnation)
+  const releaseRemoved = store.acquireTurnLease(store.beginTurn(removed.id))
   assert.equal(store.remove(removed.id), true)
   assert.equal(store.get(removed.id), null)
+  const replaced = store.touch({ tool: 'vpr', sessionKey: 'removed-while-streaming' })
+  const releaseFirst = store.acquireTurnLease(store.beginTurn(replaced.id))
+  const releaseSecond = store.acquireTurnLease(store.beginTurn(replaced.id))
   releaseRemoved()
+  releaseFirst()
+  now += WARM_RETENTION_MS + 10_000
+  for (let i = 0; i < MAX_LISTED_CONVERSATIONS; i += 1) {
+    now += 1
+    store.touch({ tool: 'vpr', sessionKey: `replaced-listed-${i}` })
+  }
+  assert.equal(store.get(replaced.id)?.id, replaced.id)
+  releaseSecond()
+  assert.equal(store.get(replaced.id), null)
+})
+
+test('reaffirming a router selection fences stale touchTurn pin fills, and foreign tokens no-op', () => {
+  const store = new ConversationStore()
+  const selection = { kind: 'router' as const, service: { peerId: 'a'.repeat(40), provider: 'alpha', serviceId: 'alpha-route' } }
+  const { id } = store.touch({ tool: 'vpr', sessionKey: 'router-reaffirm' })
+  store.setRoutingSelection(id, selection)
+
+  const staleTurn = store.beginTurn(id)
+  store.setRoutingSelection(id, selection)
+
+  const touched = store.touchTurn(staleTurn, { tool: 'vpr', sessionKey: 'router-reaffirm', lastModel: `${'b'.repeat(40)}@gpt-5` })
+  assert.equal(touched?.pinnedModel, null)
+
+  // A forged or foreign turn token cannot mutate any entry.
+  const foreignTurn = { id, buyerIdentity: undefined, record: null, lastAnsweredBy: null }
+  assert.equal(store.touchTurn(foreignTurn, { tool: 'vpr', sessionKey: 'router-reaffirm', lastModel: `${'b'.repeat(40)}@gpt-5` }), null)
+  assert.equal(store.setTurnPinnedModel(foreignTurn, `${'b'.repeat(40)}@gpt-5`), null)
+  assert.equal(store.recordTurnRoutedModel(foreignTurn, `${'b'.repeat(40)}@gpt-5`), null)
+  store.recordTurnAnswer(foreignTurn, `${'b'.repeat(40)}@gpt-5`)
+  store.setTurnLastRouter(foreignTurn, `${'a'.repeat(40)}@alpha-route`)
+  store.addTurnSpend(foreignTurn, { amountUsdc: '500', inputTokens: '10', cachedInputTokens: '0', outputTokens: '5' })
+  assert.equal(store.get(id)?.pinnedModel, null)
+  assert.equal(store.get(id)?.spentUsdc, '0')
+  assert.equal(store.lastAnsweredBy(id), null)
 })
 
 test('records which router chose the latest turn, and clears it for a direct turn', () => {
