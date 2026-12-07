@@ -2003,7 +2003,7 @@ export class BuyerProxy {
   }
 
   /** A seller answered: count the success and how fast the answer came. */
-  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing?: SellerSuccessSample): void {
+  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessSample): void {
     this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), this._now(), timing)
     this._schedulePeerStatePersist()
   }
@@ -5930,7 +5930,7 @@ export class BuyerProxy {
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
-        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, sellerMs === null ? undefined : { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
+        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
