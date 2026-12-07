@@ -392,6 +392,13 @@ interface Provider {
   /** Optional startup hook (credential validation, warm-up, etc.) */
   init?(): Promise<void>;
 
+  /**
+   * Optional: fill serviceCapabilities the seller left unset from the upstream
+   * (for example reasoningEfforts). Call it once after init(), before announcing;
+   * providers that share a name must still announce a shared service the same way.
+   */
+  fillCapabilities?(): Promise<void>;
+
   /** Optional capabilities beyond plain inference */
   capabilities?: ProviderCapability[];
 
