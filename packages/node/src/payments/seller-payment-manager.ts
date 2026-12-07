@@ -513,7 +513,7 @@ export class SellerPaymentManager {
             debugLog(`[SellerPayment] Reconciled spent for ${channel.sessionId.slice(0, 18)}...: local=${localSpent} → on-chain=${onChainSettled}`);
           }
         }
-        this._restorePendingTopUp(channel, onChainState.channel.deposit);
+        this._restorePendingTopUp(channel, onChainState.channel.deposit, Number(onChainState.channel.deadline));
       } catch (err) {
         debugWarn(`[SellerPayment] Failed to validate channel ${channel.sessionId.slice(0, 18)}...: ${this._formatError(err)}`);
         // Keep channel hydrated on RPC failure — periodic check will retry
@@ -1972,13 +1972,12 @@ export class SellerPaymentManager {
    * After a restart: re-queue a stored top-up the chain has not applied, so
    * spend served above the deposit before the stop can still be signed for
    * and settled. Anything at or below the on-chain deposit has landed, and an
-   * expired one would only revert: both are forgotten.
+   * expired one would only revert: both are forgotten. A landed one raised the
+   * on-chain deadline with the deposit, so both are stored.
    */
-  private _restorePendingTopUp(channel: StoredChannel, onChainDeposit: bigint): void {
+  private _restorePendingTopUp(channel: StoredChannel, onChainDeposit: bigint, onChainDeadline: number): void {
     const channelId = channel.sessionId;
-    if (onChainDeposit > (this._reserveMax.get(channelId) ?? 0n)) {
-      this._updateReserveCeiling(channelId, onChainDeposit);
-    }
+    this._syncReserveWithChain(channelId, onChainDeposit, onChainDeadline);
     if (!channel.latestReserveAuthSig) return;
     const newMaxAmount = BigInt(channel.reserveMaxAmount ?? '0');
     const deadline = channel.latestReserveDeadline ?? 0;
@@ -2779,7 +2778,7 @@ export class SellerPaymentManager {
           continue;
         }
         if (this._topUpRestoreDeferred.delete(channel.sessionId)) {
-          this._restorePendingTopUp(channel, onChainState.channel.deposit);
+          this._restorePendingTopUp(channel, onChainState.channel.deposit, Number(onChainState.channel.deadline));
         }
 
         const buyerDisconnected = !this._activeBuyers.has(channel.peerId);
@@ -3190,14 +3189,16 @@ export class SellerPaymentManager {
     return state.channel;
   }
 
-  /** Raise the ceiling to the on-chain deposit when it is behind. Returns whether the read succeeded. */
+  /** Raise the ceiling (and the deadline, which a top-up raises with it) to the chain's when it is behind. Returns whether the read succeeded. */
   private async _readReserveMaxFromChain(channelId: string): Promise<boolean> {
     try {
       const state = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
       const current = this._reserveMax.get(channelId) ?? 0n;
-      if (state.exists && state.status === 'active' && state.channel.deposit > current) {
-        this._updateReserveCeiling(channelId, state.channel.deposit);
-        debugLog(`[SellerPayment] Reserve ceiling ${current} behind on-chain deposit ${state.channel.deposit}: channel=${channelId.slice(0, 18)}...`);
+      if (state.exists && state.status === 'active') {
+        const ceilingRaised = this._syncReserveWithChain(channelId, state.channel.deposit, Number(state.channel.deadline));
+        if (ceilingRaised) {
+          debugLog(`[SellerPayment] Reserve ceiling ${current} behind on-chain deposit ${state.channel.deposit}: channel=${channelId.slice(0, 18)}...`);
+        }
       }
       return true;
     } catch (err) {
@@ -3206,13 +3207,36 @@ export class SellerPaymentManager {
     }
   }
 
-  /** Set a channel's reserve ceiling in memory and in the store (and its deadline, after a top-up). */
-  private _updateReserveCeiling(channelId: string, reserveMax: bigint, deadline?: number): void {
+  /**
+   * Bring a channel's reserve up to a chain read. A larger deposit means a
+   * top-up landed: store it with its deadline. An equal deposit is the same
+   * reserve (the contract moves the deadline only in a top-up, which raises
+   * the deposit), so a stored deadline that differs is repaired, as for a row
+   * saved before the store kept a top-up's deadline. A smaller one is a
+   * lagging read and changes nothing. Returns whether the ceiling was raised.
+   */
+  private _syncReserveWithChain(channelId: string, onChainDeposit: bigint, onChainDeadline: number): boolean {
+    const current = this._reserveMax.get(channelId) ?? 0n;
+    if (onChainDeposit > current) {
+      this._updateReserveCeiling(channelId, onChainDeposit, onChainDeadline);
+      return true;
+    }
+    if (onChainDeposit === current && onChainDeposit > 0n && onChainDeadline > 0) {
+      const session = this._channelStore.getChannel(channelId);
+      if (session && session.deadline !== onChainDeadline) {
+        this._updateReserveCeiling(channelId, onChainDeposit, onChainDeadline);
+      }
+    }
+    return false;
+  }
+
+  /** Set a channel's reserve ceiling and its deadline, which a top-up raises with it, in memory and in the store. */
+  private _updateReserveCeiling(channelId: string, reserveMax: bigint, deadline: number): void {
     this._reserveMax.set(channelId, reserveMax);
     const session = this._channelStore.getChannel(channelId);
     if (!session) return;
     session.previousConsumption = reserveMax.toString(); // repurposed: stores reserveMax
-    if (deadline !== undefined) session.deadline = deadline;
+    session.deadline = deadline;
     session.updatedAt = Date.now();
     this._channelStore.upsertChannel(session);
   }

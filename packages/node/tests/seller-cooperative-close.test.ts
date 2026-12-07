@@ -215,13 +215,14 @@ describe('SellerPaymentManager.handleCloseChannelRequest', () => {
   it('raises a stale reserve ceiling to the on-chain deposit before judging a close auth', async () => {
     await manager.handleSpendingAuth(buyer.peerId, await buildSpendingAuth(buyer, 400_000n), mux);
     manager.recordSpend(CHANNEL_ID, 400_000n);
-    // A top-up to 15M confirmed on-chain, but the seller never recorded it.
-    vi.spyOn(manager.channelsClient, 'getSession').mockResolvedValue({ ...onChainChannel(buyer, seller, 0n), deposit: 15_000_000n });
+    // A top-up to 15M confirmed on-chain, with a later deadline, but the seller never recorded it.
+    const topUpDeadline = Math.floor(Date.now() / 1000) + 7200;
+    vi.spyOn(manager.channelsClient, 'getSession').mockResolvedValue({ ...onChainChannel(buyer, seller, 0n), deposit: 15_000_000n, deadline: BigInt(topUpDeadline) });
 
     const result = await manager.handleCloseChannelRequest(buyer.peerId, await buildCloseRequest(buyer, 12_000_000n), mux);
     expect(result.status).toBe('closed');
     expect(result.finalAmount).toBe('12000000');
-    expect(store.getChannel(CHANNEL_ID)!.previousConsumption).toBe('15000000');
+    expect(store.getChannel(CHANNEL_ID)).toMatchObject({ previousConsumption: '15000000', deadline: topUpDeadline });
   });
 
   it('keeps a buyer close auth above a stale ceiling when the deposit read fails, and retries the read at once', async () => {

@@ -1,4 +1,4 @@
-import { hexlify, randomBytes } from 'ethers';
+import { hexlify, randomBytes, verifyTypedData } from 'ethers';
 import { type AbstractSigner } from 'ethers';
 import type { BuyerIdentity } from './interfaces.js';
 import type { PaymentMux } from './payment-mux.js';
@@ -14,6 +14,7 @@ import {
   signSpendingAuth,
   signReserveAuth,
   makeChannelsDomain,
+  RESERVE_AUTH_TYPES,
   computeMetadataHash,
   encodeMetadata,
   OUTPUT_IMAGE_TOKEN_EQUIVALENT,
@@ -856,6 +857,25 @@ export class BuyerPaymentManager {
       metadata: encodedMetadata,
       spendingAuthSig,
     };
+  }
+
+  /**
+   * Whether `signature` is this buyer's ReserveAuth over these terms: the check
+   * a seller makes before it reserves or tops up. Anything that does not parse
+   * or verify is not a reserve.
+   */
+  isOwnReserveAuth(channelId: string, maxAmount: string, deadline: number, signature: string): boolean {
+    try {
+      const recovered = verifyTypedData(
+        this._channelsDomain,
+        RESERVE_AUTH_TYPES,
+        { channelId, maxAmount: BigInt(maxAmount), deadline: BigInt(deadline) },
+        signature,
+      );
+      return recovered.toLowerCase() === this._identity.wallet.address.toLowerCase();
+    } catch {
+      return false;
+    }
   }
 
   /** The reserve ceiling `resendReserveAuth` would sign for this seller: what the seller's reserve() then locks. */
