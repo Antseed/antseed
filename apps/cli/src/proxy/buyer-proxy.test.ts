@@ -7571,6 +7571,131 @@ test('a seller that answers on its own retry after a 429 is not counted against'
   assert.equal(health.failures, 0)
 })
 
+test('a seller\'s 429 with a retry-after longer than the buyer waits is not retried while another seller is left', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'pricier')
+    if (peer.peerId === cheap.peerId) {
+      return { requestId: request.requestId, statusCode: 429, headers: { 'content-type': 'application/json', 'retry-after': '900' },
+        body: Buffer.from(JSON.stringify({ error: { code: 'buyer_usage_limited', message: 'This buyer has reached its usage limit with this seller; retry later' } })) }
+    }
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const startedAt = Date.now()
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  assert.deepEqual({ attempts, slowerThan3s: Date.now() - startedAt > 3_000 }, { attempts: ['cheap', 'pricier'], slowerThan3s: false })
+})
+
+const usageLimited = (requestId: string, retryAfter: string) => ({
+  requestId, statusCode: 429, headers: { 'content-type': 'application/json', 'retry-after': retryAfter },
+  body: Buffer.from(JSON.stringify({ error: { code: 'buyer_usage_limited', message: 'retry later' } })),
+})
+
+test('a seller\'s long retry-after is remembered per buyer identity, until it passes', async () => {
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._mayUseBuyerIdentity = () => true
+  ;(proxy as any)._resolveBuyerIdentity = async (name: string | undefined) => name ?? null
+  const attempts: string[] = []
+  let limited = true
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, options: { buyerIdentity?: string }) => {
+    const identity = options?.buyerIdentity ?? 'none'
+    attempts.push(`${identity}:${peer.peerId === cheap.peerId ? 'cheap' : 'extra'}`)
+    if (peer.peerId === cheap.peerId && identity === 'team-a' && limited) return usageLimited(request.requestId, '900')
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const ask = async (identity: string) => {
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [] }, headers: { 'x-antseed-buyer-identity': identity } }))
+    assert.equal(res.statusCode, 200, res.body)
+  }
+  const phase = async (run: () => Promise<void>) => { attempts.length = 0; await run(); return [...attempts] }
+
+  // The limited seller is ten times cheaper, so price alone would put it first.
+  const limitedNow = await phase(() => ask('team-a'))
+  clock.advance(60_000)
+  const minuteLater = await phase(async () => { await ask('team-a'); await ask('team-b') })
+  limited = false
+  clock.advance(900_000)
+  const afterRetryAfter = await phase(() => ask('team-a'))
+  assert.deepEqual({ limitedNow, minuteLater, afterRetryAfter }, {
+    limitedNow: ['team-a:cheap', 'team-a:extra'],
+    minuteLater: ['team-a:extra', 'team-b:cheap'],
+    afterRetryAfter: ['team-a:cheap'],
+  })
+})
+
+test('a seller\'s long retry-after for one model does not move it back for its other models', async () => {
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  for (const peer of [cheap, extra]) {
+    const prices = peer.providerPricing!.openai!.services!['gpt-5']!
+    peer.providerPricing!.openai!.services!['gpt-5-mini'] = prices
+    peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-chat-completions'], 'gpt-5-mini': ['openai-chat-completions'] } } }
+  }
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    const model = JSON.parse(Buffer.from(request.body).toString('utf8')).model as string
+    attempts.push(`${model}:${peer.peerId === cheap.peerId ? 'cheap' : 'extra'}`)
+    if (peer.peerId === cheap.peerId && model === 'gpt-5') return usageLimited(request.requestId, '900')
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  clock.advance(60_000)
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5-mini', messages: [] } }))).statusCode, 200)
+  assert.deepEqual(attempts, ['gpt-5:cheap', 'gpt-5:extra', 'gpt-5-mini:cheap'])
+})
+
+test('a seller tried last for its retry-after still serves when the others fail, and is first again once it answers', async () => {
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  let cheapLimited = true
+  let extraDown = false
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+    if (peer.peerId === cheap.peerId && cheapLimited) return usageLimited(request.requestId, '900')
+    if (peer.peerId === extra.peerId && extraDown) return jsonResponse(request.requestId, 503, { error: { message: 'upstream down' } })
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  clock.advance(60_000)
+  cheapLimited = false
+  extraDown = true
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  clock.advance(60_000)
+  extraDown = false
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  assert.deepEqual(attempts, ['cheap', 'extra', 'extra', 'cheap', 'cheap'])
+})
+
+test('the only seller is asked again for a short retry-after, and not for a long one', async () => {
+  const clock = makeTestClock()
+  const { cheap } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  let retryAfter = '900'
+  let attempts = 0
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts += 1
+    return usageLimited(request.requestId, retryAfter)
+  }
+  const long = await invokeProxy(proxy, modelRequest())
+  const longAttempts = attempts
+  attempts = 0
+  retryAfter = '3'
+  clock.advance(60_000)
+  const short = await invokeProxy(proxy, modelRequest())
+  assert.deepEqual(
+    { long: { status: long.statusCode, retryAfter: long.headers['retry-after'], attempts: longAttempts }, short: { status: short.statusCode, attempts } },
+    { long: { status: 429, retryAfter: '900', attempts: 1 }, short: { status: 429, attempts: 3 } },
+  )
+})
+
 test('requests from other sites never reach the paid or control routes', async () => {
   const proxy = makeBuyerProxyWithPeers([], [])
   let stateWrites = 0

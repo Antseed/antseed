@@ -604,16 +604,34 @@ function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal,
 const MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER = 3
 const MODEL_RATE_LIMIT_RETRY_DELAYS_MS = [250, 750] as const
 const MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS = 2_000
+/**
+ * With no other seller left for the request, a retry-after up to this long is
+ * still retried on the same seller (at most MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS
+ * apart): a seller's short hold often lifts that soon. Longer ones come back
+ * to the client at once.
+ */
+const MODEL_RATE_LIMIT_LAST_SELLER_MAX_RETRY_AFTER_MS = 10_000
+/** How long a seller's "retry later" to one buyer identity is remembered at most. */
+const RATE_LIMITED_SELLER_MAX_MEMORY_MS = 60 * 60_000
+/** Bound on remembered (buyer identity, seller, service) "retry later" marks. */
+const MAX_RATE_LIMITED_SELLERS = 1_024
+
+/** A 429's `retry-after` in milliseconds, when it is given in seconds. */
+function retryAfterMs(headers: Record<string, string>): number | null {
+  const retryAfter = headers['retry-after'] ?? headers['Retry-After']
+  if (!retryAfter) return null
+  const seconds = Number(retryAfter)
+  return Number.isFinite(seconds) && seconds >= 0 ? Math.round(seconds * 1_000) : null
+}
 
 function rateLimitRetryDelayMs(headers: Record<string, string>, retryIndex: number): number {
-  const retryAfter = headers['retry-after'] ?? headers['Retry-After']
-  if (retryAfter) {
-    const seconds = Number(retryAfter)
-    if (Number.isFinite(seconds) && seconds >= 0) {
-      return Math.min(MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS, Math.round(seconds * 1_000))
-    }
-  }
+  const askedMs = retryAfterMs(headers)
+  if (askedMs !== null) return Math.min(MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS, askedMs)
   return MODEL_RATE_LIMIT_RETRY_DELAYS_MS[retryIndex] ?? MODEL_RATE_LIMIT_RETRY_DELAYS_MS.at(-1)!
+}
+
+function rateLimitedSellerKey(buyerIdentity: string | undefined, peerId: string, serviceKey: string | null): string {
+  return `${buyerIdentity ?? ''}\u0000${peerId.toLowerCase()}\u0000${serviceKey ?? ''}`
 }
 
 async function waitForRetry(delayMs: number, signal: AbortSignal): Promise<boolean> {
@@ -1585,6 +1603,13 @@ export class BuyerProxy {
   private _sellerHealth = new SellerHealthBook()
   /** Requests in flight per seller, to stop sending a seller more than it says it can take at once. */
   private readonly _inFlightBySeller = new Map<string, number>()
+  /**
+   * Until when a seller asked a buyer identity to come back for a service (a
+   * 429 whose retry-after is longer than the buyer waits), keyed by identity,
+   * seller and service: a seller's limits are per service or provider.
+   * Automatic routing tries such a seller after the others until then.
+   */
+  private readonly _rateLimitedUntil = new Map<string, number>()
   private _peerStatePersistTimer: ReturnType<typeof setTimeout> | null = null
   /** performance.now() when the last peer state write was queued, so a wall-clock jump can't stretch the interval. */
   private _lastPeerStateQueuedAt: number | null = null
@@ -2214,6 +2239,17 @@ export class BuyerProxy {
       candidates = ordering.ordered
       chainPosition = ordering.chainPosition
     }
+    // A seller that asked this buyer to come back later for this service goes
+    // after the others until then. It stays eligible, so it is still tried when
+    // they all fail. Previews and listings carry no buyer identity of their
+    // own, so they show the order without these marks.
+    const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
+    const isRateLimited = (candidate: (typeof ranked)[number]): boolean => !input.deterministic
+      && this._isRateLimited(buyerIdentity, candidate.peerId, this._healthServiceKey(candidate.serviceId), now)
+    const rateLimited = candidates.filter(isRateLimited)
+    if (rateLimited.length > 0) {
+      candidates = [...candidates.filter((candidate) => !isRateLimited(candidate)), ...rateLimited]
+    }
     // Conversation affinity is a soft preference: it only reorders sellers the
     // policy already allows, and yields to an explicit per-model route.
     const preferredPeerId = input.preferredPeerId
@@ -2223,6 +2259,7 @@ export class BuyerProxy {
         candidate.peer.peerId.toLowerCase() === preferredPeerId
         && !isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now)
         && !healthOf(candidate).unhealthy
+        && !isRateLimited(candidate)
       ))
       if (preferredIndex > 0) {
         const [preferred] = candidates.splice(preferredIndex, 1)
@@ -2235,7 +2272,8 @@ export class BuyerProxy {
     const policySort = effectivePolicy?.sort && effectivePolicy.sort !== 'balanced' ? effectivePolicy.sort : null
     const selectionOrdering: RouteSelection['ordering'] = policySort ?? (routingPreferences ? 'expected-cost' : 'trust')
     const spreads = selectionOrdering === 'expected-cost' && !chainPosition?.size
-    const pool = spreads ? adaptive.pool : []
+    // A seller tried last shares no traffic.
+    const pool = spreads ? adaptive.pool.filter((candidate) => !isRateLimited(candidate)) : []
     const poolWeight = (candidate: (typeof ranked)[number]): number => 1 / Math.max(healthOf(candidate).score, 1e-9) ** 2
     const poolTotal = pool.reduce((sum, candidate) => sum + poolWeight(candidate), 0)
     const selections = new Map<(typeof ranked)[number], RouteSelection>()
@@ -2309,6 +2347,34 @@ export class BuyerProxy {
       else if (first === adaptive.ordered[0] && pool.includes(first)) firstPick = pool.length > 1 ? 'spread' : 'best'
     }
     return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick }
+  }
+
+  /** Whether `peerId` asked this buyer identity to retry the service later, and that time has not come. */
+  private _isRateLimited(buyerIdentity: string | undefined, peerId: string, serviceKey: string | null, now: number): boolean {
+    if (this._rateLimitedUntil.size === 0) return false
+    const key = rateLimitedSellerKey(buyerIdentity, peerId, serviceKey)
+    const until = this._rateLimitedUntil.get(key)
+    if (until === undefined) return false
+    if (until > now) return true
+    this._rateLimitedUntil.delete(key)
+    return false
+  }
+
+  /** Remember a seller's "retry after" for this buyer identity and service, for automatic routing. */
+  private _rememberRateLimited(buyerIdentity: string | undefined, peerId: string, serviceKey: string | null, waitMs: number): void {
+    const now = this._now()
+    const key = rateLimitedSellerKey(buyerIdentity, peerId, serviceKey)
+    this._rateLimitedUntil.delete(key)
+    this._rateLimitedUntil.set(key, now + Math.min(waitMs, RATE_LIMITED_SELLER_MAX_MEMORY_MS))
+    if (this._rateLimitedUntil.size <= MAX_RATE_LIMITED_SELLERS) return
+    for (const [other, until] of this._rateLimitedUntil) {
+      if (until <= now) this._rateLimitedUntil.delete(other)
+    }
+    while (this._rateLimitedUntil.size > MAX_RATE_LIMITED_SELLERS) {
+      const oldest = this._rateLimitedUntil.keys().next()
+      if (oldest.done) break
+      this._rateLimitedUntil.delete(oldest.value)
+    }
   }
 
   /**
@@ -5380,6 +5446,10 @@ export class BuyerProxy {
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
+            if (answered) {
+              this._rateLimitedUntil.delete(rateLimitedSellerKey(
+                selected.request.headers[BUYER_IDENTITY_HEADER], selected.peer.peerId, this._healthServiceKey(selected.serviceId)))
+            }
             countFailures(answered ? selected.peer.peerId : null)
             // Only a seller that answered becomes the chat's route: an error
             // must not pin later turns to it.
@@ -5412,7 +5482,25 @@ export class BuyerProxy {
             countFailures(null)
             return result
           }
+          // A seller that asks for longer than the buyer waits goes last for
+          // later requests until then, and is not asked again for this one
+          // while another seller is left. As the last seller, it is still
+          // asked again when the wait is short enough for those retries.
+          const askedMs = result.statusCode === 429 ? retryAfterMs(result.responseHeaders) : null
+          let asksTooLong = false
+          if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
+            this._rememberRateLimited(
+              selected.request.headers[BUYER_IDENTITY_HEADER], selected.peer.peerId, this._healthServiceKey(selected.serviceId), askedMs)
+            // Last of the sellers this request will still try: without funds, only free ones.
+            const lastSeller = !candidates.slice(index + 1).some((candidate) => !unfunded || servesUnfunded(candidate))
+            asksTooLong = !lastSeller || askedMs > MODEL_RATE_LIMIT_LAST_SELLER_MAX_RETRY_AFTER_MS
+            log(
+              `Peer ${selected.peer.peerId.slice(0, 12)}... asked to retry in ${Math.ceil(askedMs / 1000)}s; `
+              + `${asksTooLong ? 'not asking it again for this request, and ' : ''}trying it after other sellers until then.`,
+            )
+          }
           const retrySamePeer = result.statusCode === 429
+            && !asksTooLong
             && peerAttempt + 1 < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER
           if (!retrySamePeer) break
           const delayMs = rateLimitRetryDelayMs(result.responseHeaders, peerAttempt)
