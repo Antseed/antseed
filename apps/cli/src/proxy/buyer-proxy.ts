@@ -53,7 +53,6 @@ import {
   type ResponseAuthEvent,
   type AdaptiveRouteScore,
   type SellerSuccessSample,
-  SELLER_TOP_UP_WAIT_MS,
   type RouteRequestShape,
   type PeerInfo,
   buildNetworkServiceOffers,
@@ -572,12 +571,10 @@ function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal,
     if (attemptTimer) clearTimeout(attemptTimer)
     attemptTimer = null
   }
-  const startDeadline = (heldMs = 0): void => {
+  const startDeadline = (): void => {
     stopDeadline()
     if (!attemptTimeoutMs) return
-    const deadlineMs = attemptTimeoutMs + heldMs
-    const reason = `no answer within ${Math.round(deadlineMs / 1000)}s, about 4x this seller's usual time${heldMs ? ' and the time it may hold a request for a top-up' : ''}`
-    attemptTimer = setTimeout(() => attemptAbort.abort(new Error(reason)), deadlineMs)
+    attemptTimer = setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s, about 4x this seller's usual time`)), attemptTimeoutMs)
     attemptTimer.unref?.()
   }
   startDeadline()
@@ -588,13 +585,14 @@ function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal,
     deadlineSignal: attemptAbort.signal,
     /**
      * An attempt went out. Restarts the deadline, so payment waits before it don't count. One the
-     * seller may hold for a payment (`null`, not timed) runs from its send too, with the longest the
-     * seller holds a request for a top-up on top, so a seller that holds it and then answers in its
-     * usual time is kept.
+     * seller may hold for a payment (`null`, not timed) gets no deadline from the seller's usual
+     * time: the seller's payment checks have no bound the buyer knows, so only the request's own
+     * timeout ends it.
      */
     startAttempt: (at: number | null): void => {
       sellerStartedAt = at
-      startDeadline(at === null ? SELLER_TOP_UP_WAIT_MS : 0)
+      if (at === null) stopDeadline()
+      else startDeadline()
     },
     /**
      * Stops the deadline: when the seller starts answering, at the end, and while the buyer

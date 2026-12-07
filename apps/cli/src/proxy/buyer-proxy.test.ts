@@ -7392,17 +7392,18 @@ for (const [name, sellerStartAfterPayment] of [
   })
 }
 
-test(`an attempt the seller may hold for a payment still gets a deadline from its send: the seller's own and the top-up hold`, async (t) => {
-  const { clock, cheap, pricier, proxy } = proxyWithSeller(t)
+test(`an attempt the seller may hold for a payment is not given up on at the seller's own deadline, however long its payment checks take`, async (t) => {
+  // A seller that usually starts in a second: its own deadline is 30 s.
+  const { clock, cheap, proxy } = proxyWithSeller(t)
   const attempts: string[] = []
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
     attempts.push(peer.peerId)
-    options.onSellerStart?.(Date.now())
     if (peer.peerId === cheap.peerId) {
-      await abortableSleep(5_000, options.signal)
       options.onSellerStart?.(null)
-      // Silent for 50 s after that send: past the seller's 30 s and the 15 s it may hold a request for a top-up.
-      await abortableSleep(50_000, options.signal)
+      // The seller waits 14 s for a top-up to land and 5 s to read the new reserve, then answers in 27 s: 46 s in all.
+      await abortableSleep(14_000 + 5_000 + 27_000, options.signal)
+    } else {
+      options.onSellerStart?.(Date.now())
     }
     return jsonResponse(request.requestId, 200, answer())
   }
@@ -7410,8 +7411,8 @@ test(`an attempt the seller may hold for a payment still gets a deadline from it
   const res = await invokeOnSellerDeadlineClock(t, proxy)
 
   assert.equal(res.statusCode, 200)
-  assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
-  assert.match(sellerHealthOf(proxy, cheap, clock.now()).lastFailureReason, /no answer within \d+s/)
+  assert.deepEqual(attempts, [cheap.peerId], 'the seller was given up on while its payment checks ran')
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0)
 })
 
 test(`a seller holding an attempt for a top-up, then answering within its own deadline, is not given up on`, async (t) => {
