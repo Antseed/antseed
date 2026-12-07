@@ -10,6 +10,24 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Stake-backed usage policy (contracts): `AntseedStakeBackedUsagePolicy` is an optional points modifier that limits the usage a seller pool is rewarded for to what its committed stake can back. A pool is rewarded for at most a capacity of points per committed ANTS each epoch. The capacity is a multiple of the network's rewarded points per committed ANTS in the previous epoch, never below an owner-set minimum, so it follows the network without using a price. Committed stake is read from three pool totals (stake active now, stake active a set number of epochs from now, and the lock time behind the stake active now), so a pool whose stake is all locked that far counts in full, a shorter lock counts for nothing, stake that has not activated yet does not count, and adding stake to a pool never lowers it; positions are not matched one by one. Usage above a pool's limit still settles in USDC and earns no points. Reward weight stays usage multiplied by pool power. Points modifiers that run before it, such as the verification and wash-trading policies, keep their effect for a pool at its limit: the limit is scaled by the multiplier they apply to the seller. An optional second rule, off by default, rewards a buyer's usage with one pool only up to a multiple of its rewarded usage with other pools, plus a free allowance, so usage a seller pays itself through buyers that use nobody else earns little. It is registered as the last points modifier, is off until the owner enables it, and is not deployed or enabled by this change.
 
+## 2026-12-07 — Desktop 0.2.107
+
+### Desktop
+
+- `@antseed/desktop@0.2.107`
+
+### Added
+
+- Protocol, Node: sellers can announce the reasoning efforts a service supports, as `capabilities.reasoningEfforts` (their upstream's own labels, at most 32, each 1 to 64 visible ASCII characters): the values a request may send as `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses or `output_config.effort` on Anthropic Messages. Metadata version 19 carries the list; buyers on older releases keep seeing the service without it. An empty list means none.
+
+### Changed
+
+- Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
+
+### Fixed
+
+- Desktop: on macOS the Dock icon no longer grows when the app starts. Packaged builds used to replace the app's own icon, which macOS draws at the size of other apps, with a larger bitmap at launch (`app.dock.setIcon`); they now keep it, and only development runs still set one. The macOS icon is also redrawn as an `824x824` shape on a `1024x1024` canvas, the size Apple's macOS app icon template uses, instead of `928x928`, so it is the right size where macOS shows it as is. Windows and Linux icons are unchanged.
+
 ## 2026-12-05 — CLI 0.1.274, Node 0.2.201
 
 ### Packages
