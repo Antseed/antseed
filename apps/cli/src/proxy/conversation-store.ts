@@ -53,14 +53,37 @@ export type StoredConversation = {
 
 /** What older versions kept in the buyer data dir: the store, and the temp file of its writes. */
 const LEGACY_FILES = ['conversations.json', 'conversations.json.tmp']
-/** LRU cap — oldest by lastActiveAt beyond this are pruned. */
-const MAX_CONVERSATIONS = 50
-/** Conversations idle longer than this are pruned. */
+/** Conversations returned by `list()` and kept up to `MAX_IDLE_MS`. */
+export const MAX_LISTED_CONVERSATIONS = 50
+/** Active conversations kept beyond the listed cap for the prompt-cache window. */
+export const MAX_CONVERSATIONS = 10_000
+/** Conversations in the listed tier idle longer than this are pruned. */
 const MAX_IDLE_MS = 7 * 24 * 60 * 60 * 1000
+/** Conversations beyond the listed tier are kept while active within the prompt-cache window. */
+export const WARM_RETENTION_MS = 5 * 60_000
+/** A chat whose encoded `(buyerIdentity, id)` key is longer than this is not stored. */
+export const MAX_CONVERSATION_KEY_LENGTH = 1_024
+/** Longer route strings (`<peerId>@<service>`) are not kept in memory across the warm tier. */
+const MAX_ROUTE_LENGTH = 512
 const MAX_LABEL_CHARS = 120
+
+function boundedRoute(value: string | null | undefined): string | null {
+  if (!value || value.length > MAX_ROUTE_LENGTH) return null
+  return value
+}
 
 export function conversationId(tool: string, sessionKey: string): string {
   return `${tool}:${sessionKey}`
+}
+
+/** Normalize empty string and undefined to the default buyer identity. */
+function normalizeIdentity(buyerIdentity?: string): string | undefined {
+  return buyerIdentity || undefined
+}
+
+/** Encoded so that no identity or chat id, whatever it contains, gives another pair's key. */
+function entryKey(id: string, buyerIdentity?: string): string {
+  return JSON.stringify([normalizeIdentity(buyerIdentity) ?? '', id])
 }
 
 /**
@@ -76,24 +99,69 @@ export async function removeLegacyConversationFiles(dataDir: string): Promise<vo
   }
 }
 
-export class ConversationStore {
-  private readonly _byId = new Map<string, StoredConversation>()
-  /** The route (`<peerId>@<service>`) that last answered each chat. `lastModel` is set before an answer too. */
-  private readonly _answeredBy = new Map<string, string>()
+type StoredEntry = {
+  record: StoredConversation
+  readonly buyerIdentity: string | undefined
+  /** The route (`<peerId>@<service>`) whose whole answer the buyer last finished writing to the client. */
+  lastAnsweredBy: string | null
+  /** Current route generation for this live entry; bumped on user route changes. */
+  generation: number
+  /** The chat's generation when this entry was created; turns from an earlier generation belong to a deleted chat. */
+  readonly createdGeneration: number
+}
 
-  /* The map's insertion order tracks recency (touch() re-inserts), so ties
-     on lastActiveAt — e.g. many chats touched in the same millisecond —
-     still evict oldest-first. */
+export class ConversationStore {
+  /** By encoded `(buyerIdentity, id)` key, oldest activity first. */
+  private readonly _entries = new Map<string, StoredEntry>()
+  /** Tombstone generations for deleted chats so pre-delete turns cannot resurrect or overwrite them. */
+  private readonly _deletedGenerations = new Map<string, number>()
+  private _nextGeneration = 1
+
+  constructor(private readonly _now: () => number = () => Date.now()) {}
+
+  /** How many chats are currently retained across both the listed and warm tiers. */
+  get size(): number {
+    this._prune()
+    return this._entries.size
+  }
+
+  /* The map's insertion order tracks recency (activity re-inserts at the end),
+     so ties on lastActiveAt still evict oldest-first and pruning stops at the
+     first non-expired entry. */
   private _prune(): void {
-    const cutoff = Date.now() - MAX_IDLE_MS
-    for (const [id, record] of this._byId) {
-      if (record.lastActiveAt < cutoff) this.remove(id)
+    const now = this._now()
+    const idleCutoff = now - MAX_IDLE_MS
+    const warmCutoff = now - WARM_RETENTION_MS
+    for (const [key, entry] of this._entries) {
+      const expired = entry.record.lastActiveAt <= idleCutoff
+        || (this._entries.size > MAX_LISTED_CONVERSATIONS && entry.record.lastActiveAt <= warmCutoff)
+        || this._entries.size > MAX_CONVERSATIONS
+      if (!expired) break
+      this._entries.delete(key)
     }
-    while (this._byId.size > MAX_CONVERSATIONS) {
-      const oldest = this._byId.keys().next().value
+  }
+
+  private _touchOrder(key: string, entry: StoredEntry): void {
+    this._entries.delete(key)
+    this._entries.set(key, entry)
+    this._prune()
+  }
+
+  private _recordDeletedGeneration(key: string, generation: number): void {
+    this._deletedGenerations.delete(key)
+    this._deletedGenerations.set(key, generation)
+    while (this._deletedGenerations.size > MAX_CONVERSATIONS) {
+      const oldest = this._deletedGenerations.keys().next().value
       if (oldest === undefined) break
-      this.remove(oldest)
+      this._deletedGenerations.delete(oldest)
     }
+  }
+
+  /** Current route generation for a chat; increases whenever the user changes or deletes its route. */
+  generation(id: string, buyerIdentity?: string): number {
+    const key = entryKey(id, buyerIdentity)
+    const entry = this._entries.get(key)
+    return entry ? entry.generation : (this._deletedGenerations.get(key) ?? 0)
   }
 
   /**
@@ -102,29 +170,51 @@ export class ConversationStore {
    * The first model that actually serves the chat becomes its pin: the
    * session default only steers chats that haven't resolved a request yet,
    * so changing the default never re-routes an existing conversation.
+   *
+   * When `expectedGeneration` is supplied:
+   * - returns `null` if the chat was deleted (or deleted and recreated) since that generation;
+   * - skips filling an empty pin from `lastModel` if the chat's route changed since that generation.
    */
-  touch(input: { tool: string; sessionKey: string; lastModel?: string | null }): StoredConversation {
+  touch(input: { tool: string; sessionKey: string; lastModel?: string | null; buyerIdentity?: string }): StoredConversation
+  touch(input: { tool: string; sessionKey: string; lastModel?: string | null; buyerIdentity?: string; expectedGeneration: number }): StoredConversation | null
+  touch(input: {
+    tool: string
+    sessionKey: string
+    lastModel?: string | null
+    buyerIdentity?: string
+    expectedGeneration?: number
+  }): StoredConversation | null {
+    this._prune()
     const id = conversationId(input.tool, input.sessionKey)
-    const existing = this._byId.get(id)
-    const now = Date.now()
+    const key = entryKey(id, input.buyerIdentity)
+    const existing = this._entries.get(key)
+    const currentGen = existing ? existing.generation : (this._deletedGenerations.get(key) ?? 0)
+    const stale = input.expectedGeneration !== undefined && input.expectedGeneration !== currentGen
+    if (stale && (!existing || input.expectedGeneration! < existing.createdGeneration)) {
+      return null
+    }
+    const now = this._now()
+    const model = stale ? null : boundedRoute(input.lastModel)
     let record: StoredConversation
+    let entry: StoredEntry
     if (existing) {
       record = {
-        ...existing,
+        ...existing.record,
         lastActiveAt: now,
-        lastModel: input.lastModel ?? existing.lastModel,
-        pinnedModel: existing.pinnedModel ?? input.lastModel ?? null,
+        lastModel: model ?? existing.record.lastModel,
+        pinnedModel: existing.record.pinnedModel ?? model ?? null,
       }
+      entry = { ...existing, record }
     } else {
       record = {
         id,
         tool: input.tool,
         sessionKey: input.sessionKey,
         label: null,
-        pinnedModel: input.lastModel ?? null,
+        pinnedModel: model,
         peerSource: 'auto',
         routingSelection: null,
-        lastModel: input.lastModel ?? null,
+        lastModel: model,
         lastRouter: null,
         spentUsdc: '0',
         inputTokens: '0',
@@ -134,10 +224,18 @@ export class ConversationStore {
         createdAt: now,
         lastActiveAt: now,
       }
+      entry = {
+        record,
+        buyerIdentity: normalizeIdentity(input.buyerIdentity),
+        lastAnsweredBy: null,
+        generation: currentGen,
+        createdGeneration: currentGen,
+      }
     }
-    this._byId.delete(id) // re-insert so map order tracks recency
-    this._byId.set(id, record)
-    this._prune()
+    if (key.length <= MAX_CONVERSATION_KEY_LENGTH) {
+      this._deletedGenerations.delete(key)
+      this._touchOrder(key, entry)
+    }
     return record
   }
 
@@ -153,9 +251,12 @@ export class ConversationStore {
     id: string,
     delta: { amountUsdc: string; inputTokens: string; cachedInputTokens: string; outputTokens: string },
     countRequest = true,
+    buyerIdentity?: string,
   ): void {
-    const existing = this._byId.get(id)
-    if (!existing) return
+    const key = entryKey(id, buyerIdentity)
+    const entry = this._entries.get(key)
+    if (!entry) return
+    const existing = entry.record
     let amount: bigint
     let input: bigint
     let cachedInput: bigint
@@ -172,103 +273,180 @@ export class ConversationStore {
     // tokens is malformed — clamp rather than let the subset exceed the whole.
     if (cachedInput > input) cachedInput = input
     if (amount <= 0n && input <= 0n && output <= 0n) return
-    this._byId.set(id, {
-      ...existing,
-      spentUsdc: (BigInt(existing.spentUsdc) + (amount > 0n ? amount : 0n)).toString(),
-      inputTokens: (BigInt(existing.inputTokens) + (input > 0n ? input : 0n)).toString(),
-      cachedInputTokens: (BigInt(existing.cachedInputTokens) + (cachedInput > 0n ? cachedInput : 0n)).toString(),
-      outputTokens: (BigInt(existing.outputTokens) + (output > 0n ? output : 0n)).toString(),
-      requestCount: existing.requestCount + (countRequest ? 1 : 0),
+    this._entries.set(key, {
+      ...entry,
+      record: {
+        ...existing,
+        spentUsdc: (BigInt(existing.spentUsdc) + (amount > 0n ? amount : 0n)).toString(),
+        inputTokens: (BigInt(existing.inputTokens) + (input > 0n ? input : 0n)).toString(),
+        cachedInputTokens: (BigInt(existing.cachedInputTokens) + (cachedInput > 0n ? cachedInput : 0n)).toString(),
+        outputTokens: (BigInt(existing.outputTokens) + (output > 0n ? output : 0n)).toString(),
+        requestCount: existing.requestCount + (countRequest ? 1 : 0),
+      },
     })
   }
 
-  /** Newest-activity first (stable sort over reversed insertion order keeps
-      same-millisecond ties in true recency order). */
-  list(): StoredConversation[] {
-    return [...this._byId.values()].reverse().sort((a, b) => b.lastActiveAt - a.lastActiveAt)
+  /** Up to `MAX_LISTED_CONVERSATIONS` chats, newest-activity first (stable sort over reversed
+      insertion order keeps same-millisecond ties in true recency order). */
+  list(buyerIdentity?: string): StoredConversation[] {
+    this._prune()
+    const targetIdentity = normalizeIdentity(buyerIdentity)
+    const out: StoredConversation[] = []
+    for (const entry of this._entries.values()) {
+      if (entry.buyerIdentity === targetIdentity) out.push(entry.record)
+    }
+    return out.slice(-MAX_LISTED_CONVERSATIONS).reverse().sort((a, b) => b.lastActiveAt - a.lastActiveAt)
   }
 
-  get(id: string): StoredConversation | null {
-    return this._byId.get(id) ?? null
+  get(id: string, buyerIdentity?: string): StoredConversation | null {
+    this._prune()
+    return this._entries.get(entryKey(id, buyerIdentity))?.record ?? null
   }
 
-  getPinnedModel(tool: string, sessionKey: string): string | null {
-    return this._byId.get(conversationId(tool, sessionKey))?.pinnedModel ?? null
+  getPinnedModel(tool: string, sessionKey: string, buyerIdentity?: string): string | null {
+    this._prune()
+    return this._entries.get(entryKey(conversationId(tool, sessionKey), buyerIdentity))?.record.pinnedModel ?? null
   }
 
   /** Record which routing service chose this turn's model, or null for a turn with no router. */
-  setLastRouter(id: string, router: string | null): void {
-    const existing = this._byId.get(id)
-    if (!existing || existing.lastRouter === router) return
-    this._byId.set(id, { ...existing, lastRouter: router })
+  setLastRouter(id: string, router: string | null, buyerIdentity?: string): void {
+    const key = entryKey(id, buyerIdentity)
+    const entry = this._entries.get(key)
+    if (!entry || entry.record.lastRouter === router) return
+    this._entries.set(key, { ...entry, record: { ...entry.record, lastRouter: router } })
   }
 
   /** `pinAtRouting`: the chat's pin when the request was routed. If it has
-      changed since (switched mid-flight), the newer pin is kept. */
-  recordRoutedModel(id: string, routedModel: string, pinAtRouting?: string | null): StoredConversation | null {
-    const existing = this._byId.get(id)
-    if (!existing) return null
-    const record = {
+      changed since (switched mid-flight), or `expectedGeneration` no longer
+      matches, the newer pin is kept. A turn from before a delete no-ops. */
+  recordRoutedModel(
+    id: string,
+    routedModel: string,
+    pinAtRouting?: string | null,
+    buyerIdentity?: string,
+    expectedGeneration?: number,
+  ): StoredConversation | null {
+    const key = entryKey(id, buyerIdentity)
+    const entry = this._entries.get(key)
+    if (!entry) return null
+    if (expectedGeneration !== undefined && expectedGeneration < entry.createdGeneration) return null
+    const staleGeneration = expectedGeneration !== undefined && expectedGeneration !== entry.generation
+    const existing = entry.record
+    const bounded = boundedRoute(routedModel)
+    const keepPin = !bounded
+      || Boolean(existing.peerSource === 'user' && existing.pinnedModel)
+      || (pinAtRouting !== undefined && existing.pinnedModel !== pinAtRouting)
+      || staleGeneration
+    const record: StoredConversation = {
       ...existing,
-      pinnedModel: (existing.peerSource === 'user' && existing.pinnedModel)
-        || (pinAtRouting !== undefined && existing.pinnedModel !== pinAtRouting)
-        ? existing.pinnedModel
-        : routedModel,
-      lastModel: routedModel,
-      lastActiveAt: Date.now(),
+      pinnedModel: keepPin ? existing.pinnedModel : bounded,
+      lastModel: bounded ?? existing.lastModel,
+      lastActiveAt: this._now(),
     }
-    this._byId.set(id, record)
+    this._touchOrder(key, { ...entry, record })
     return record
   }
 
-  /** Remembers the route whose whole answer the buyer last finished writing to the client. No-ops for unknown ids. */
-  recordAnswer(id: string, route: string): void {
-    if (this._byId.has(id)) this._answeredBy.set(id, route)
+  /** Remembers the route whose whole answer the buyer last finished writing to the client.
+      No-ops for unknown ids or stale generations. */
+  recordAnswer(id: string, route: string, buyerIdentity?: string, expectedGeneration?: number): void {
+    const key = entryKey(id, buyerIdentity)
+    const entry = this._entries.get(key)
+    if (!entry) return
+    if (expectedGeneration !== undefined && expectedGeneration !== entry.generation) return
+    const bounded = boundedRoute(route)
+    if (!bounded) return
+    const record = { ...entry.record, lastActiveAt: this._now() }
+    this._touchOrder(key, { ...entry, record, lastAnsweredBy: bounded })
   }
 
   /** The route that last answered the chat while this buyer ran, or null. */
-  lastAnsweredBy(id: string): string | null {
-    return this._answeredBy.get(id) ?? null
+  lastAnsweredBy(id: string, buyerIdentity?: string): string | null {
+    this._prune()
+    return this._entries.get(entryKey(id, buyerIdentity))?.lastAnsweredBy ?? null
   }
 
-  setLabel(id: string, label: string | null): StoredConversation | null {
-    const existing = this._byId.get(id)
-    if (!existing) return null
+  setLabel(id: string, label: string | null, buyerIdentity?: string): StoredConversation | null {
+    this._prune()
+    const key = entryKey(id, buyerIdentity)
+    const entry = this._entries.get(key)
+    if (!entry) return null
     const clean = label?.replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL_CHARS) || null
-    const record = { ...existing, label: clean }
-    this._byId.set(id, record)
+    const record = { ...entry.record, label: clean }
+    this._entries.set(key, { ...entry, record })
     return record
   }
 
-  setPinnedModel(id: string, pinnedModel: string | null, peerSource: 'auto' | 'user' = 'auto'): StoredConversation | null {
-    const existing = this._byId.get(id)
-    if (!existing) return null
+  setPinnedModel(
+    id: string,
+    pinnedModel: string | null,
+    peerSource: 'auto' | 'user' = 'auto',
+    buyerIdentity?: string,
+    expectedGeneration?: number,
+  ): StoredConversation | null {
+    this._prune()
+    const key = entryKey(id, buyerIdentity)
+    const entry = this._entries.get(key)
+    if (!entry) return null
+    if (expectedGeneration !== undefined && expectedGeneration !== entry.generation) return null
+    const existing = entry.record
+    if (pinnedModel && pinnedModel.length > MAX_ROUTE_LENGTH) return existing
+    const nextPin = pinnedModel || null
     // A cleared pin has no peer to attribute, so the source resets with it.
-    const record = {
-      ...existing,
-      pinnedModel: pinnedModel || null,
-      peerSource: pinnedModel ? peerSource : 'auto' as const,
-      routingSelection: pinnedModel && peerSource === 'user' ? null : existing.routingSelection,
+    const nextSource: 'auto' | 'user' = nextPin ? peerSource : 'auto'
+    const nextSelection = nextPin && nextSource === 'user' ? null : existing.routingSelection
+    if (existing.pinnedModel === nextPin
+      && existing.peerSource === nextSource
+      && existing.routingSelection === nextSelection
+      && (nextPin !== null || entry.lastAnsweredBy === null)) {
+      return existing
     }
-    this._byId.set(id, record)
+    const record: StoredConversation = {
+      ...existing,
+      pinnedModel: nextPin,
+      peerSource: nextSource,
+      routingSelection: nextSelection,
+    }
+    // Replace in place: route edits are not chat activity (do not reorder list() or trigger activity watchers).
+    this._entries.set(key, { ...entry, record, lastAnsweredBy: null, generation: this._nextGeneration++ })
     return record
   }
 
-  setRoutingSelection(id: string, selection: ConversationRouterSelection | null): StoredConversation | null {
+  setRoutingSelection(
+    id: string,
+    selection: ConversationRouterSelection | null,
+    buyerIdentity?: string,
+  ): StoredConversation | null {
     if (selection !== null && (!isRoutingSelection(selection) || selection.kind !== 'router' || !selection.service)) {
       throw new Error('Conversation routing requires a router and an exact routing-service target')
     }
-    const existing = this._byId.get(id)
-    if (!existing) return null
-    const record: StoredConversation = {
-      ...existing, routingSelection: structuredClone(selection), pinnedModel: null, peerSource: 'auto',
+    this._prune()
+    const key = entryKey(id, buyerIdentity)
+    const entry = this._entries.get(key)
+    if (!entry) return null
+    const existing = entry.record
+    if (existing.pinnedModel === null
+      && existing.peerSource === 'auto'
+      && entry.lastAnsweredBy === null
+      && JSON.stringify(existing.routingSelection) === JSON.stringify(selection)) {
+      return existing
     }
-    this._byId.set(id, record)
+    const record: StoredConversation = {
+      ...existing,
+      routingSelection: structuredClone(selection),
+      pinnedModel: null,
+      peerSource: 'auto',
+    }
+    // Replace in place: route edits are not chat activity (do not reorder list() or trigger activity watchers).
+    this._entries.set(key, { ...entry, record, lastAnsweredBy: null, generation: this._nextGeneration++ })
     return record
   }
 
-  remove(id: string): boolean {
-    this._answeredBy.delete(id)
-    return this._byId.delete(id)
+  remove(id: string, buyerIdentity?: string): boolean {
+    this._prune()
+    const key = entryKey(id, buyerIdentity)
+    const removed = this._entries.delete(key)
+    if (removed) this._recordDeletedGeneration(key, this._nextGeneration++)
+    return removed
   }
 }

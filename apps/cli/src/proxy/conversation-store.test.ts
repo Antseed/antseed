@@ -3,7 +3,15 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { ConversationStore, conversationId, removeLegacyConversationFiles } from './conversation-store.js'
+import {
+  ConversationStore,
+  MAX_CONVERSATIONS,
+  MAX_CONVERSATION_KEY_LENGTH,
+  MAX_LISTED_CONVERSATIONS,
+  WARM_RETENTION_MS,
+  conversationId,
+  removeLegacyConversationFiles,
+} from './conversation-store.js'
 
 test('conversation router settings are kept per chat, clone inputs and clear back to inheritance', () => {
   const store = new ConversationStore()
@@ -119,16 +127,130 @@ test('remove deletes the record; a later touch recreates it fresh', () => {
   assert.equal(recreated.pinnedModel, null)
 })
 
-test('prunes beyond the LRU cap, keeping the most recently active', () => {
-  const store = new ConversationStore()
+test('lists at most 50 chats, keeps warm overflow for 5 minutes up to 10,000, and skips oversized keys', () => {
+  let now = 1_000
+  const store = new ConversationStore(() => now)
   for (let i = 0; i < 60; i += 1) {
     store.touch({ tool: 'codex', sessionKey: `s${i}` })
   }
   const listed = store.list()
-  assert.equal(listed.length, 50)
-  // The earliest-touched sessions are the ones evicted.
+  assert.equal(listed.length, MAX_LISTED_CONVERSATIONS)
+  assert.equal(listed.some((c) => c.id === 'codex:s0'), false)
+  assert.equal(listed[0]?.id, 'codex:s59')
+  // Overflow chats stay addressable while active within the prompt-cache window.
+  assert.notEqual(store.get('codex:s0'), null)
+  assert.notEqual(store.get('codex:s59'), null)
+
+  // Once five minutes pass, overflow chats are pruned while the latest 50 stay alive.
+  now += WARM_RETENTION_MS
   assert.equal(store.get('codex:s0'), null)
-  assert.equal(store.get('codex:s59') !== null, true)
+  assert.equal(store.get('codex:s9'), null)
+  assert.notEqual(store.get('codex:s10'), null)
+  assert.notEqual(store.get('codex:s59'), null)
+  assert.equal(store.size, MAX_LISTED_CONVERSATIONS)
+
+  // The hard cap bounds total retained chats even within the warm window.
+  for (let i = 0; i <= MAX_CONVERSATIONS; i += 1) {
+    store.touch({ tool: 'codex', sessionKey: `burst-${i}` })
+  }
+  assert.equal(store.size, MAX_CONVERSATIONS)
+  assert.equal(store.get('codex:burst-0'), null)
+  assert.notEqual(store.get(`codex:burst-${MAX_CONVERSATIONS}`), null)
+
+  // Oversized keys are returned to the caller but not stored.
+  const oversized = 'x'.repeat(MAX_CONVERSATION_KEY_LENGTH)
+  store.touch({ tool: 'codex', sessionKey: oversized })
+  assert.equal(store.get(`codex:${oversized}`), null)
+})
+
+test('generations reject stale route and answer writes across route changes, clears and deletes', () => {
+  const store = new ConversationStore()
+  const { id } = store.touch({ tool: 'codex', sessionKey: 'gen' })
+  const gen0 = store.generation(id)
+  store.recordAnswer(id, `${'a'.repeat(40)}@gpt-5`, undefined, gen0)
+  assert.equal(store.lastAnsweredBy(id), `${'a'.repeat(40)}@gpt-5`)
+
+  // Clearing the pin clears lastAnsweredBy and bumps generation.
+  store.setPinnedModel(id, null)
+  assert.equal(store.lastAnsweredBy(id), null)
+  assert.ok(store.generation(id) > gen0)
+
+  // An in-flight turn from gen0 cannot write its answer or pin back.
+  store.recordAnswer(id, `${'a'.repeat(40)}@gpt-5`, undefined, gen0)
+  assert.equal(store.lastAnsweredBy(id), null)
+  const routed = store.recordRoutedModel(id, `${'a'.repeat(40)}@gpt-5`, null, undefined, gen0)
+  assert.equal(routed?.pinnedModel, null)
+
+  // Deleting and recreating rejects writes from before the delete completely.
+  const gen1 = store.generation(id)
+  assert.equal(store.remove(id), true)
+  const gen2 = store.generation(id)
+  assert.ok(gen2 > gen1)
+  store.touch({ tool: 'codex', sessionKey: 'gen' })
+  assert.equal(store.recordRoutedModel(id, `${'b'.repeat(40)}@gpt-5`, null, undefined, gen1), null)
+  store.recordAnswer(id, `${'b'.repeat(40)}@gpt-5`, undefined, gen1)
+  assert.equal(store.lastAnsweredBy(id), null)
+  store.recordAnswer(id, `${'c'.repeat(40)}@gpt-5`, undefined, gen2)
+  assert.equal(store.lastAnsweredBy(id), `${'c'.repeat(40)}@gpt-5`)
+})
+
+test('buyer identities keep independent state, answers and generations for the same chat id', () => {
+  const store = new ConversationStore()
+  const routeA = `${'a'.repeat(40)}@gpt-5`
+  const routeB = `${'b'.repeat(40)}@gpt-5`
+  const a = store.touch({ tool: 'vpr', sessionKey: 'shared', buyerIdentity: 'team-a' })
+  const b = store.touch({ tool: 'vpr', sessionKey: 'shared', buyerIdentity: 'team-b' })
+  store.touch({ tool: 'vpr', sessionKey: 'shared' })
+
+  store.recordAnswer(a.id, routeA, 'team-a')
+  store.setPinnedModel(b.id, routeB, 'user', 'team-b')
+  store.recordAnswer(b.id, routeB, 'team-b')
+
+  assert.equal(store.lastAnsweredBy(a.id, 'team-a'), routeA)
+  assert.equal(store.lastAnsweredBy(b.id, 'team-b'), routeB)
+  assert.equal(store.lastAnsweredBy(a.id), null)
+  assert.equal(store.get(a.id, 'team-a')?.peerSource, 'auto')
+  assert.equal(store.get(b.id, 'team-b')?.peerSource, 'user')
+  // Default list() contains only the default identity, with unique ids.
+  assert.deepEqual(store.list().map((c) => c.id), ['vpr:shared'])
+  assert.deepEqual(store.list('team-a').map((c) => c.id), ['vpr:shared'])
+})
+
+test('route edits keep lastActiveAt, unchanged routes do not wipe lastAnsweredBy, and live generations survive tombstone churn', () => {
+  let now = 1_000
+  const store = new ConversationStore(() => now)
+  const first = store.touch({ tool: 'codex', sessionKey: 'first' })
+  now = 2_000
+  store.touch({ tool: 'codex', sessionKey: 'second' })
+  const route = `${'a'.repeat(40)}@gpt-5`
+  store.setPinnedModel(first.id, route, 'user')
+  store.recordAnswer(first.id, route, undefined, store.generation(first.id))
+
+  // Route edit keeps original lastActiveAt and list order (N3).
+  assert.equal(store.get(first.id)?.lastActiveAt, 2_000) // updated by recordAnswer at now=2_000
+  now = 5_000
+  store.setPinnedModel(first.id, `${'b'.repeat(40)}@gpt-5`, 'user')
+  assert.equal(store.get(first.id)?.lastActiveAt, 2_000)
+
+  // Re-applying the same pin does not bump generation or clear lastAnsweredBy (N4).
+  const pinRoute = `${'b'.repeat(40)}@gpt-5`
+  const genAfterPin = store.generation(first.id)
+  store.recordAnswer(first.id, pinRoute, undefined, genAfterPin)
+  store.setPinnedModel(first.id, pinRoute, 'user')
+  assert.equal(store.generation(first.id), genAfterPin)
+  assert.equal(store.lastAnsweredBy(first.id), pinRoute)
+
+  // Deleting > MAX_CONVERSATIONS other chats does not evict a live chat's generation (N2).
+  store.remove('codex:second')
+  const recreated = store.touch({ tool: 'codex', sessionKey: 'second' })
+  const liveGen = store.generation(recreated.id)
+  assert.ok(liveGen > 0)
+  for (let i = 0; i <= MAX_CONVERSATIONS; i += 1) {
+    const tmp = store.touch({ tool: 'codex', sessionKey: `churn-${i}` })
+    store.remove(tmp.id)
+  }
+  assert.equal(store.generation(recreated.id), liveGen)
+  assert.notEqual(store.recordRoutedModel(recreated.id, route, null, undefined, liveGen), null)
 })
 
 test('list returns newest activity first', (t) => {
