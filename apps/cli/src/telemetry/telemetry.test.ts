@@ -8,6 +8,7 @@ import test, { type TestContext } from 'node:test'
 import type { PeerInfo, RequestStreamCallbacks } from '@antseed/node'
 import type { PostHogEvent } from '@antseed/telemetry'
 import { BuyerProxy } from '../proxy/buyer-proxy.js'
+import { streamingSellerStub } from '../proxy/proxy-test-support.js'
 import { BuyerTelemetry, ConversationMemory, MAX_ATTEMPT_EVENTS, RequestTrace, RetryMemory, attemptEventProperties, publicModelId, telemetryClientTool } from './buyer.js'
 import { finishReasonFromBody } from './finish-reason.js'
 import { CLIENT_TOOLS, CLI_EVENT_CATALOG } from './catalog.js'
@@ -581,18 +582,9 @@ test('a traced request that ends after telemetry was turned off and on again is 
   assert.deepEqual(events.filter((event) => event.event === 'buyer_request_finished' || event.event === 'buyer_seller_attempt'), [])
 })
 
-/** A seller that streams `body` as its whole answer, with `headers`. */
 /** A seller that streams `chunks` (one string: a single chunk) as its whole answer, with `headers`. */
-function streamingSeller(proxy: BuyerProxy, chunks: string | string[], headers: Record<string, string> = { 'content-type': 'text/event-stream' }): void {
-  const parts = typeof chunks === 'string' ? [chunks] : chunks
-  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, sent: { requestId: string }, callbacks: RequestStreamCallbacks) => {
-    const start = { requestId: sent.requestId, statusCode: 200, headers, body: new Uint8Array() }
-    callbacks.onResponseStart!(start, { streaming: true })
-    for (const [index, part] of parts.entries()) {
-      await callbacks.onResponseChunk!({ requestId: sent.requestId, data: Buffer.from(part), done: index === parts.length - 1 })
-    }
-    return { ...start, body: Buffer.from(parts.join('')) }
-  }
+function streamingSeller(proxy: BuyerProxy, chunks: string | string[], headers?: Record<string, string>): void {
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub(typeof chunks === 'string' ? [chunks] : chunks, headers)
 }
 
 /**

@@ -4758,7 +4758,7 @@ export class BuyerProxy {
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
       if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, request.requestId)
-      const result = await this._dispatchInference(res, context, attempt, conversationId)
+      const result = await this._dispatchInference(res, context, attempt, conversationId, true)
       if (result.done) return
       lastFailure = result
       // Only try the next recommendation after a clear seller refusal, never after an ambiguous
@@ -4999,6 +4999,8 @@ export class BuyerProxy {
     context: BuyerDispatchContext,
     request: SerializedHttpRequest,
     trackedConversationId: string | null,
+    /** A routing service's recommendation: a seller it names is pinned, but not by the user. */
+    recommended = false,
   ): Promise<PeerDispatchResult> {
     // A chat switched while this request is in flight must keep the new route.
     const conversationPinAtRouting = trackedConversationId
@@ -5630,9 +5632,11 @@ export class BuyerProxy {
     )
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     if (trace && result.done && result.interrupted) trace.interrupted = result.interrupted
-    if (result.done && trackedConversationId && pinnedServiceId) {
-      // A cancelled, broken, empty or failed answer still leaves the chat on its
-      // pinned seller, but only a whole answer makes it the one that answered last.
+    // A cancelled, broken, empty or failed answer still leaves the chat on its
+    // pinned seller, but only a whole answer makes it the one that answered last.
+    // A seller a routing service named is no pin of the user's: as for an
+    // automatic pick, only a seller that answered becomes the chat's route.
+    if (result.done && trackedConversationId && pinnedServiceId && (!recommended || isDispatchAnswer(result, res.statusCode))) {
       this._recordConversationRoute(res, trackedConversationId, `${selectedPeer.peerId}@${pinnedServiceId}`, conversationPinAtRouting, result)
     }
     // A pinned peer is never retried against another peer; the caller reports
@@ -6200,8 +6204,8 @@ export class BuyerProxy {
           }
           // What the client got: the seller's own stream, unless an adapter rewrote it.
           // Too long to read (null): an answer, as the check counts any stream it does not read.
-          // Not read at all when the status already rules the check out.
-          const clientBody = !streamedOk ? null
+          // Not read at all when the status or the path already rules the check out.
+          const clientBody = !streamedOk || !isCompletionRequestPath(requestForPeer.path) ? null
             : !streamResponseAdapter ? fullBody : clientStream && Buffer.concat(clientStream, clientStreamBytes)
           const clientState = clientBody === null ? null
             : clientBody === fullBody && clientContentType === inspectionContentType ? readSellerStreamState()

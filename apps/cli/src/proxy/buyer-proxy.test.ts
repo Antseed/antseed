@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { invokeProxy, makeProxyRequest, makeProxyResponse } from './proxy-test-support.js'
+import { invokeProxy, makeProxyRequest, makeProxyResponse, streamingSellerStub } from './proxy-test-support.js'
 import test from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
@@ -25,7 +25,6 @@ import {
   type RouteRecommendation,
   type SerializedHttpRequest,
   type PeerInfo,
-  type RequestStreamCallbacks,
   type SerializedHttpResponse,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
@@ -7537,18 +7536,9 @@ test('lip-synced video creates route only to sellers whose model takes audio_url
 })
 
 /** A streaming seller for the tests below: its frames, then the end of the wire (no error, no more frames). */
-function streamingSeller(frames: string[], headers: Record<string, string> = { 'content-type': 'text/event-stream' }) {
-  return async (
-    _peer: PeerInfo,
-    request: SerializedHttpRequest,
-    callbacks: Required<RequestStreamCallbacks>,
-  ) => {
-    callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
-    const body = Buffer.from(frames.join(''))
-    callbacks.onResponseChunk({ requestId: request.requestId, data: body, done: false })
-    callbacks.onResponseChunk({ requestId: request.requestId, data: new Uint8Array(0), done: true })
-    return { requestId: request.requestId, statusCode: 200, headers, body }
-  }
+/** A seller streaming `frames` in one chunk, then ending the wire with an empty one. */
+function streamingSeller(frames: string[], headers?: Record<string, string>) {
+  return streamingSellerStub([frames.join(''), ''], headers)
 }
 const ROLE_FRAME = 'data: {"choices":[{"delta":{"role":"assistant","content":""}}]}\n\n'
 const TEXT_FRAME = 'data: {"choices":[{"delta":{"content":"half an answer"}}]}\n\n'
@@ -7606,4 +7596,21 @@ for (const { name, frames, headers, failures, successes } of pinnedStreamCases) 
 test('the router is told a stream that ends without its end signal failed', async () => {
   assert.deepEqual((await pinnedStream([ROLE_FRAME, TEXT_FRAME])).routerResults, [false])
   assert.deepEqual((await pinnedStream([ROLE_FRAME, TEXT_FRAME, FINISH_FRAME, 'data: [DONE]\n\n'])).routerResults, [true])
+})
+
+test('a seller a routing service named, whose stream ends unfinished, does not become the chat\'s route', async () => {
+  const { proxy, peers, store } = makeConversationRoutingFixture()
+  const priorRoute = `${peers[1]!.peerId}@model-b`
+  const turn = (frames: string[]) => {
+    store.setPinnedModel('vpr:chat-a', priorRoute, 'auto')
+    ;(proxy as any)._node.sendRequestStream = streamingSeller(frames)
+    return invokeProxy(proxy, makeProxyRequest({
+      headers: { accept: 'text/event-stream', 'x-vpr-session-id': 'chat-a' },
+      body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }], stream: true },
+    }))
+  }
+  assert.equal((await turn([ROLE_FRAME, TEXT_FRAME])).statusCode, 200)
+  assert.equal(store.get('vpr:chat-a')?.pinnedModel, priorRoute, 'the chat keeps its route')
+  assert.equal((await turn([ROLE_FRAME, TEXT_FRAME, FINISH_FRAME, 'data: [DONE]\n\n'])).statusCode, 200)
+  assert.equal(store.get('vpr:chat-a')?.pinnedModel, `${peers[0]!.peerId}@model-a`, 'a whole answer from it does make it the route')
 })
