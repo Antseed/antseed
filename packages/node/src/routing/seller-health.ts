@@ -145,16 +145,17 @@ export class SellerHealthBook {
       const next = { ...stats, successes: stats.successes + 1, lastSuccessAt: now }
       if (!timing) return next
       const outputTokens = timing.outputTokens ?? 0
+      const firstTokenMs = finiteNonNegative(timing.firstTokenMs) ? timing.firstTokenMs : null
       if (timing.streamed) {
-        if (finiteNonNegative(timing.firstTokenMs)) next.firstTokenMs = ema(stats.firstTokenMs, timing.firstTokenMs)
+        if (firstTokenMs !== null) next.firstTokenMs = ema(stats.firstTokenMs, firstTokenMs)
         if (outputTokens >= MIN_THROUGHPUT_TOKENS && finiteNonNegative(timing.streamMs) && timing.streamMs > 0) {
           next.tokensPerSecond = ema(stats.tokensPerSecond, outputTokens / (timing.streamMs / 1000))
         }
-      } else if (finiteNonNegative(timing.firstTokenMs)) {
+      } else if (firstTokenMs !== null) {
         // Only the whole duration is known: take out the generation time at
         // the speed seen so far to estimate when the answer would have started.
         const tokensPerSecond = stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND
-        next.firstTokenMs = ema(stats.firstTokenMs, Math.max(0, timing.firstTokenMs - (outputTokens / tokensPerSecond) * 1000))
+        next.firstTokenMs = ema(stats.firstTokenMs, Math.max(0, firstTokenMs - (outputTokens / tokensPerSecond) * 1000))
       }
       return next
     })
