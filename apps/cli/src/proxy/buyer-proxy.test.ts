@@ -6909,7 +6909,7 @@ test('the seller is timed from when the node says it began, not from before a pa
   const { cheap } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
   const recorded = recordedFirstTokenMs(proxy)
-  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }, options: { onSellerStart?: (at: number | null) => void }) => {
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }, options: NodeRequestOptions) => {
     // The 402 and the channel it opens, before the attempt the seller answers goes out.
     t.mock.timers.setTime(Date.now() + PAYMENT_WAIT_MS)
     options.onSellerStart?.(Date.now())
@@ -6941,7 +6941,7 @@ test('an answer the node cannot time still counts as a success, with no time rec
   const clock = makeTestClock()
   const { cheap } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }, options: { onSellerStart?: (at: number | null) => void }) => {
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }, options: NodeRequestOptions) => {
     t.mock.timers.setTime(Date.now() + PAYMENT_WAIT_MS)
     options.onSellerStart?.(null)
     t.mock.timers.setTime(Date.now() + SELLER_MS)
@@ -6982,7 +6982,7 @@ test('a free seller is timed', async (t) => {
   free.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } }
   const proxy = makeBuyerProxyWithPeers([free], [free], permissiveRouter(), clock.now, priceAndTrustPreferences)
   const recorded = recordedFirstTokenMs(proxy)
-  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }, options: { onSellerStart?: (at: number | null) => void }) => {
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }, options: NodeRequestOptions) => {
     options.onSellerStart?.(Date.now())
     t.mock.timers.setTime(Date.now() + SELLER_MS)
     return jsonResponse(request.requestId, 200, answer())
@@ -7326,7 +7326,7 @@ test('a seller far slower than usual is given up on so the next seller can answe
   }
 })
 
-type DeadlineSendOptions = { signal: AbortSignal; onSellerStart?: (at: number | null) => void; onPaymentWait?: () => void }
+type DeadlineSendOptions = NodeRequestOptions & { signal: AbortSignal }
 
 /** Waits `ms` on the test's clock, or rejects as soon as the attempt is given up on. */
 const abortableSleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
