@@ -21,6 +21,7 @@ import {
   parseProviderServicePerformanceMatrix,
   SELF_HEALTH_ERROR_STATUS,
   SELLER_SELF_HEALTH_FAILING_CODE,
+  BUYER_USAGE_LIMITED_CODE,
   isFreeTierExhaustedResponse,
   computeTrustScore,
   decodeSweepRequest,
@@ -640,14 +641,15 @@ function rateLimitRetryDelayMs(askedMs: number | null, retryIndex: number): numb
 }
 
 /**
- * Whether a seller's 429 is its usage limit for this buyer, which it keeps per
- * provider for all of that provider's services; other 429s are taken to
- * concern only the service asked for.
+ * Whether the seller's own 429, before any adapting for the client, is its
+ * usage limit for this buyer, which it keeps per provider for all of that
+ * provider's services; other 429s are taken to concern only the service asked
+ * for.
  */
-function isBuyerUsageLimit(body: Buffer): boolean {
-  if (body.length > 64 * 1024) return false
+function isBuyerUsageLimit(response: { statusCode: number; body: Uint8Array }): boolean {
+  if (response.statusCode !== 429 || response.body.length > 64 * 1024) return false
   try {
-    return (JSON.parse(body.toString('utf8')) as { error?: { code?: unknown } } | null)?.error?.code === 'buyer_usage_limited'
+    return (JSON.parse(Buffer.from(response.body).toString('utf8')) as { error?: { code?: unknown } } | null)?.error?.code === BUYER_USAGE_LIMITED_CODE
   } catch {
     return false
   }
@@ -903,6 +905,8 @@ type PeerDispatchResult =
     emptyAnswer?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
+    /** The seller's 429 was its usage limit for this buyer, read before the body was adapted for the client. */
+    buyerUsageLimited?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -2306,8 +2310,8 @@ export class BuyerProxy {
     const policySort = effectivePolicy?.sort && effectivePolicy.sort !== 'balanced' ? effectivePolicy.sort : null
     const selectionOrdering: RouteSelection['ordering'] = policySort ?? (routingPreferences ? 'expected-cost' : 'trust')
     const spreads = selectionOrdering === 'expected-cost' && !chainPosition?.size
-    // A seller tried last shares no traffic.
-    const pool = spreads ? adaptive.pool.filter((candidate) => !isRateLimited(candidate)) : []
+    // A seller tried last shares no traffic: the planner left it out of the pool.
+    const pool = spreads ? adaptive.pool : []
     const poolWeight = (candidate: (typeof ranked)[number]): number => 1 / Math.max(healthOf(candidate).score, 1e-9) ** 2
     const poolTotal = pool.reduce((sum, candidate) => sum + poolWeight(candidate), 0)
     const selections = new Map<(typeof ranked)[number], RouteSelection>()
@@ -5424,22 +5428,21 @@ export class BuyerProxy {
       }
       // Each candidate once, in order. A seller that answered a 429 with a
       // wait short enough for its own retries, and was not asked again only
-      // because other sellers were left, comes back at the end with its
-      // remaining retries when none of them was asked at all (all skipped or
-      // failing verification).
-      const queue = candidates.map((_, index) => ({ index, firstAttempt: 0, waitMs: 0 }))
-      let deferred: { index: number; firstAttempt: number; askedMs: number } | null = null
+      // because other sellers were left, is kept aside: when the others have
+      // all failed or been skipped, it comes back with its remaining retries,
+      // so the request does not give up on it sooner, or wait longer, than
+      // asking it again at once would have; only a second seller refusing the
+      // request itself (a client error) still ends it, as before.
+      let cursor = 0
+      const deferred: Array<{ index: number; firstAttempt: number; readyAt: number }> = []
       for (;;) {
-        if (queue.length === 0 && deferred) {
-          queue.push({ index: deferred.index, firstAttempt: deferred.firstAttempt, waitMs: Math.min(MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS, deferred.askedMs) })
-          deferred = null
-        }
-        const next = queue.shift()
+        const resuming = cursor >= candidates.length
+        const next = resuming ? deferred.shift() : { index: cursor++, firstAttempt: 0, readyAt: 0 }
         if (!next) break
-        const { index } = next
+        const { index, firstAttempt } = next
         const selected = candidates[index]!
         // Whether another seller still follows this one for this request.
-        const moreAfter = next.firstAttempt === 0 && index + 1 < candidates.length
+        const moreAfter = !resuming && cursor < candidates.length
         if (unfunded && !servesUnfunded(selected)) {
           if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
           continue
@@ -5469,13 +5472,14 @@ export class BuyerProxy {
             pick: index === 0 ? firstPick : failedSellers.size > 0 || lastRetry !== null ? 'failover' : 'order',
           }))
         }
-        if (next.waitMs > 0) {
-          log(`Peer ${selected.peer.peerId.slice(0, 12)}... is the only seller left; retrying in ${next.waitMs}ms.`)
-          if (!await waitForRetry(next.waitMs, signal)) return { done: true }
+        if (resuming) {
+          // It was deferred only for asking more than the buyer waits, so it
+          // waits out what is left of that capped wait.
+          const waitMs = Math.max(0, next.readyAt - Date.now())
+          log(`Peer ${selected.peer.peerId.slice(0, 12)}... asked to retry; the other sellers failed, so retrying it in ${waitMs}ms.`)
+          if (waitMs > 0 && !await waitForRetry(waitMs, signal)) return { done: true }
         }
-        for (let peerAttempt = next.firstAttempt; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
-          // Another seller is asked: the deferred one is no longer the last.
-          if (deferred && deferred.index !== index) deferred = null
+        for (let peerAttempt = firstAttempt; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
           log(
             `Auto-selected peer ${selected.peer.peerId.slice(0, 12)}... for model="${requestedService}" `
             + `service="${selected.serviceId}" reputation=${selected.reputation} `
@@ -5501,7 +5505,8 @@ export class BuyerProxy {
             {
               gatewayRouted: requestPolicy !== null,
               routingConversationKey,
-              extraAttempt: !comparisonUsed && moreAfter,
+              // A seller kept back for a short wait is still to be asked again.
+              extraAttempt: !comparisonUsed && (moreAfter || deferred.length > 0),
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
@@ -5552,6 +5557,7 @@ export class BuyerProxy {
           }
           if (isBuyerFault(result)) {
             const freeLeft = candidates.slice(index + 1).some(servesUnfunded)
+              || deferred.some((entry) => servesUnfunded(candidates[entry.index]!))
             if (result.statusCode === 402 && freeLeft) {
               unfunded = true
               log(`No deposits to pay peer ${selected.peer.peerId.slice(0, 12)}...; trying free sellers and free allowances only.`)
@@ -5570,13 +5576,13 @@ export class BuyerProxy {
           if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
             this._rememberRateLimited(
               selected.request.headers[BUYER_IDENTITY_HEADER], selected.peer.peerId, selected.provider,
-              isBuyerUsageLimit(result.responseBody) ? ALL_PROVIDER_SERVICES : this._healthServiceKey(selected.serviceId), askedMs)
+              result.buyerUsageLimited ? ALL_PROVIDER_SERVICES : this._healthServiceKey(selected.serviceId), askedMs)
             // Last of the sellers this request will still try: without funds, only free ones.
             const lastSeller = !moreAfter || !candidates.slice(index + 1).some((candidate) => !unfunded || servesUnfunded(candidate))
             const shortEnough = askedMs <= MODEL_RATE_LIMIT_LAST_SELLER_MAX_RETRY_AFTER_MS
             asksTooLong = !lastSeller || !shortEnough
             if (!lastSeller && shortEnough && peerAttempt + 1 < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER) {
-              deferred = { index, firstAttempt: peerAttempt + 1, askedMs }
+              deferred.push({ index, firstAttempt: peerAttempt + 1, readyAt: Date.now() + MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS })
             }
             log(
               `Peer ${selected.peer.peerId.slice(0, 12)}... asked to retry in ${Math.ceil(askedMs / 1000)}s; `
@@ -6051,7 +6057,7 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, buyerUsageLimited }: {
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -6059,6 +6065,7 @@ export class BuyerProxy {
         modelNotFound: boolean
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
+        buyerUsageLimited: boolean
       },
     ): PeerDispatchResult => {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
@@ -6074,7 +6081,12 @@ export class BuyerProxy {
         extraAttempt: extraAttempt && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
       })) {
-        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
+        return {
+          ...dispatchFailure(response.statusCode, responseHeaders, response.body),
+          modelNotFound,
+          emptyAnswer: retryEmptyAnswer,
+          ...(buyerUsageLimited ? { buyerUsageLimited } : {}),
+        }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
@@ -6411,6 +6423,7 @@ export class BuyerProxy {
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
           telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false,
+          buyerUsageLimited: isBuyerUsageLimit(response),
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -6497,6 +6510,7 @@ export class BuyerProxy {
 
         return finishBufferedResponse(response, {
           telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute),
+          buyerUsageLimited: isBuyerUsageLimit(upstreamResponse),
         })
       }
     } catch (err) {

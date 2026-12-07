@@ -298,6 +298,13 @@ export const VIDEO_JOB_HOLD_CODES = {
 export type VideoJobHoldCode = typeof VIDEO_JOB_HOLD_CODES[keyof typeof VIDEO_JOB_HOLD_CODES];
 
 /**
+ * Error code of a seller's HTTP 429 when this buyer has used up its budget
+ * with the seller. The budget is per provider, so buyers take it to cover all
+ * of that provider's services until the 429's `retry-after`.
+ */
+export const BUYER_USAGE_LIMITED_CODE = 'buyer_usage_limited';
+
+/**
  * Seller tells buyer that the current cumulative authorization is insufficient.
  * After every served request the seller includes the cost of that request so
  * the buyer can validate before signing a new SpendingAuth.
