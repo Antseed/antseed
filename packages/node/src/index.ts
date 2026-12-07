@@ -476,6 +476,7 @@ export {
   SELLER_HEALTH_HALF_LIFE_MS,
   type SellerHealthStats,
   type SellerSuccessTiming,
+  type SellerSuccessSample,
   type RouteRequestShape,
   type AdaptiveRouteInput,
   type AdaptiveRouteScore,

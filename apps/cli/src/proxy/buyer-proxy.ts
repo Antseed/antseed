@@ -52,6 +52,7 @@ import {
   type ServiceHealth,
   type ResponseAuthEvent,
   type AdaptiveRouteScore,
+  type SellerSuccessSample,
   type RouteRequestShape,
   type PeerInfo,
   buildNetworkServiceOffers,
@@ -554,6 +555,52 @@ function requestShape(request: SerializedHttpRequest): RouteRequestShape {
     outputTokens: Math.min(cap ?? 400, 2_000),
   }
 }
+/**
+ * One dispatch's clock for the seller: when the attempt the seller answers went out, and the
+ * seller's own deadline from its usual time (`attemptTimeoutMs`; none without it).
+ */
+function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal, attemptTimeoutMs: number | null) {
+  // When the attempt the seller answered went out, as the node reports it: the 402 and the
+  // channel it opened are not the seller's time. Null: the seller may have held it for an opening
+  // reserve, so the answer is not timed (timing attribution only — the deadline still runs).
+  let sellerStartedAt: number | null = startTime
+  const attemptAbort = new AbortController()
+  // The seller's own deadline, from its usual time: it runs from when the attempt the seller
+  // answers went out, pausing only while the buyer negotiates a 402.
+  let attemptTimer: ReturnType<typeof setTimeout> | null = null
+  const stopDeadline = (): void => {
+    if (attemptTimer) clearTimeout(attemptTimer)
+    attemptTimer = null
+  }
+  const startAttempt = (at: number | null): void => {
+    sellerStartedAt = at
+    stopDeadline()
+    if (!attemptTimeoutMs) return
+    attemptTimer = setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s, about 4x this seller's usual time`)), attemptTimeoutMs)
+    attemptTimer.unref?.()
+  }
+  startAttempt(startTime)
+  return {
+    /** The request's signal, ended also when the seller misses its deadline. */
+    signal: attemptTimeoutMs ? AbortSignal.any([requestSignal, attemptAbort.signal]) : requestSignal,
+    /** Aborted, with the reason, when the seller missed its deadline. */
+    deadlineSignal: attemptAbort.signal,
+    /**
+     * An attempt went out. Restarts the deadline, so payment waits before it don't count. A null
+     * start skips first-token timing only; the seller's deadline still runs.
+     */
+    startAttempt,
+    /**
+     * Stops the deadline: when the seller starts answering, at the end, and while the buyer
+     * negotiates a 402 (signs, reserves, waits for the lock), when no attempt is out; the retry
+     * starts it again.
+     */
+    stopDeadline,
+    /** The seller's own time up to `at`; null when the answer cannot be timed. */
+    elapsedAt: (at: number): number | null => sellerStartedAt === null ? null : at - sellerStartedAt,
+  }
+}
+
 const MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER = 3
 const MODEL_RATE_LIMIT_RETRY_DELAYS_MS = [250, 750] as const
 const MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS = 2_000
@@ -1949,7 +1996,7 @@ export class BuyerProxy {
   }
 
   /** A seller answered: count the success and how fast the answer came. */
-  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: { firstTokenMs: number; streamMs?: number; outputTokens: number; streamed: boolean }): void {
+  private _recordSellerSuccess(peerId: string, serviceId: string | null, timing: SellerSuccessSample): void {
     this._sellerHealth.recordSuccess(peerId, this._healthServiceKey(serviceId), this._now(), timing)
     this._schedulePeerStatePersist()
   }
@@ -5832,9 +5879,11 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, modelNotFound, responseFault, isVideo }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo }: {
         telemetry: ResponseTelemetry
         latencyMs: number
+        /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
+        sellerMs: number | null
         modelNotFound: boolean
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
@@ -5856,7 +5905,7 @@ export class BuyerProxy {
         return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
-        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: latencyMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
+        this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
@@ -5971,12 +6020,16 @@ export class BuyerProxy {
         ? adaptPeerFaultErrorResponse(response, requestProtocol, { pinned, peerId: selectedPeer.peerId })
         : null
     const startTime = Date.now()
-    const attemptAbort = new AbortController()
-    const attemptSignal = attemptTimeoutMs ? AbortSignal.any([requestSignal, attemptAbort.signal]) : requestSignal
-    const attemptTimer = attemptTimeoutMs
-      ? setTimeout(() => attemptAbort.abort(new Error(`no answer within ${Math.round(attemptTimeoutMs / 1000)}s, about 4x this seller's usual time`)), attemptTimeoutMs)
-      : null
-    attemptTimer?.unref?.()
+    const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
+    const nodeRequestOptions = {
+      signal: sellerClock.signal,
+      pinned,
+      onSellerStart: sellerClock.startAttempt,
+      onPaymentWait: sellerClock.stopDeadline,
+      captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
+      ...(buyerIdentity ? { buyerIdentity } : {}),
+      ...(teeBinding ? { channelBinding: teeBinding } : {}),
+    }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
     try {
@@ -6003,7 +6056,7 @@ export class BuyerProxy {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
             // The seller is answering: from here a slow answer is still an answer.
-            if (attemptTimer) clearTimeout(attemptTimer)
+            sellerClock.stopDeadline()
             streamed = true
             firstFrameAt = Date.now()
             traceFor(res)?.noteFirstByte(firstFrameAt)
@@ -6039,13 +6092,7 @@ export class BuyerProxy {
               }
             }
           },
-        }, {
-          signal: attemptSignal,
-          pinned,
-          captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
-          ...(buyerIdentity ? { buyerIdentity } : {}),
-          ...(teeBinding ? { channelBinding: teeBinding } : {}),
-        })
+        }, nodeRequestOptions)
 
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
@@ -6108,10 +6155,6 @@ export class BuyerProxy {
             estimatedCostUsd: fullTelemetry.estimatedCostUsd,
           })
         }
-        let streamTiming: { firstTokenMs: number; streamMs: number; outputTokens: number; streamed: true } | null = null
-        if (streamed && responseForClient.statusCode < 400) {
-          streamTiming = { firstTokenMs: firstFrameAt - startTime, streamMs: finishedAt - firstFrameAt, outputTokens: telemetry.usage.outputTokens, streamed: true }
-        }
         const responseFault = responseFaultAttribution(responseForClient)
         const modelNotFound = !streamed
           && !isControlPlaneServicesPath(requestForPeer.path)
@@ -6155,7 +6198,15 @@ export class BuyerProxy {
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
               this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(sellerStream === 'unfinished'))
             }
-          } else if (streamTiming) this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, streamTiming)
+          } else if (responseForClient.statusCode < 400) {
+            // An answer that could not be timed still gives its speed, from the first frame to the end.
+            this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, {
+              firstTokenMs: sellerClock.elapsedAt(firstFrameAt),
+              streamMs: finishedAt - firstFrameAt,
+              outputTokens: telemetry.usage.outputTokens,
+              streamed: true,
+            })
+          }
           // Headers already sent to client, can't retry
           if (!res.writableEnded) {
             res.end()
@@ -6186,16 +6237,14 @@ export class BuyerProxy {
         }
 
         // Non-streamed response — check if retryable
-        return finishBufferedResponse(responseForClient, { telemetry, latencyMs, modelNotFound, responseFault, isVideo: false })
+        return finishBufferedResponse(responseForClient, {
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false,
+        })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
         const upstreamResponse = await this._node.sendRequest(selectedPeer, requestForPeer, {
-          signal: attemptSignal,
-          pinned,
-          captureResponseAuthPreimages: captureResponseAuthPreimages === '1',
-          ...(buyerIdentity ? { buyerIdentity } : {}),
+          ...nodeRequestOptions,
           ...(maxVideoCostUsdc !== null ? { maxVideoCostUsdc } : {}),
-          ...(teeBinding ? { channelBinding: teeBinding } : {}),
         })
         if (upstreamResponse.statusCode >= 400 && !adaptResponse) {
           log(`Upstream raw error detail: ${summarizeErrorResponse(upstreamResponse)}`)
@@ -6229,7 +6278,8 @@ export class BuyerProxy {
         if (response.statusCode === 402) {
           response = inject402PeerId(response, selectedPeer.peerId)
         }
-        const latencyMs = Date.now() - startTime
+        const answeredAt = Date.now()
+        const latencyMs = answeredAt - startTime
         this._markModelActivity()
         traceFor(res)?.noteAnswered(Date.now(), response.statusCode, freeTierRefusal !== null, {
           body: response.body,
@@ -6273,13 +6323,15 @@ export class BuyerProxy {
           this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
         }
 
-        return finishBufferedResponse(response, { telemetry, latencyMs, modelNotFound, responseFault, isVideo: Boolean(videoRoute) })
+        return finishBufferedResponse(response, {
+          telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute),
+        })
       }
     } catch (err) {
       const latencyMs = Date.now() - startTime
-      const timedOut = attemptAbort.signal.aborted && !requestSignal.aborted
+      const timedOut = sellerClock.deadlineSignal.aborted && !requestSignal.aborted
       const message = timedOut
-        ? (attemptAbort.signal.reason as Error).message
+        ? (sellerClock.deadlineSignal.reason as Error).message
         : err instanceof Error ? err.message : String(err)
       const abortedLocally = requestSignal.aborted
       log(`Request failed after ${latencyMs}ms: ${message}`)
@@ -6375,7 +6427,7 @@ export class BuyerProxy {
         timedOut,
       }
     } finally {
-      if (attemptTimer) clearTimeout(attemptTimer)
+      sellerClock.stopDeadline()
       const remaining = (this._inFlightBySeller.get(sellerKey) ?? 1) - 1
       if (remaining > 0) this._inFlightBySeller.set(sellerKey, remaining)
       else this._inFlightBySeller.delete(sellerKey)
