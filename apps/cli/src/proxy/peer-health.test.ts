@@ -4,7 +4,6 @@ import {
   recordPeerFailureEntry,
   markPeerAnswered,
   clearPeerHealthEntry,
-  markPeerAnswered,
   isCoolingDown,
   parsePersistedPeerHealth,
   prunePeerHealth,
