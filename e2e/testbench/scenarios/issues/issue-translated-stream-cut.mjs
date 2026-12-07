@@ -1,7 +1,7 @@
 import { runAll } from '../../lib/stress.mjs';
 
 export const meta = {
-  description: 'A client whose streamed request is translated learns when the upstream is cut off mid-answer: a Messages client gets an error event and no message_stop, a Responses client gets response.failed and no response.completed, while whole answers still end normally. The mock upstream speaks only Chat Completions, so both clients go through the translation. The payment oracle then judges the money by the mock\'s delivery ledger: the whole answers paid in full, nothing beyond what reached the wire.',
+  description: 'A client whose streamed request is translated learns when the upstream is cut off mid-answer: a Messages client gets an error event and no message_stop, a Responses client gets response.failed and no response.completed, while whole answers still end normally. The mock upstream speaks only Chat Completions, so both clients go through the translation. The fault-mode payment oracle then checks that the whole answers were paid, settlement matches what was signed and recorded, and total settlement stays within the mock ledger\'s started-request bound.',
   targets: ['local', 'fork'],
   requires: ['mockControl'],
 };
@@ -83,9 +83,9 @@ export async function run(tb) {
       tb.check('a cut answer reaches a Responses client as response.failed', cut.responses.at(-1)?.event === 'response.failed' && cut.responses.at(-1)?.json?.response?.status === 'failed', tail(cut.responses));
       tb.check('a cut answer never reaches a Responses client as finished', only(endings(cut.responses, RESPONSES_ENDINGS), 'response.failed') && !cut.responses.some((frame) => frame.data === '[DONE]'), tail(cut.responses));
     },
-    // Payment reads the seller's raw stream, so translating the failure changes nothing it settles. The mock's ledger
-    // is the judge, not what the buyer signed: the two whole answers were received in full and the cut ones were not,
-    // whatever the translated stream told the client.
+    // Payment reads the seller's raw stream, so translating the failure changes nothing it settles. Run the
+    // aggregate fault-mode oracle: the whole answers are paid, settlement matches signed and seller-recorded
+    // amounts, and total settlement stays within the mock ledger's bound for started requests.
     () => tb.assertDeliveredWorkPaid({
       before,
       results: [{ tag: 'whole-messages' }, { tag: 'whole-responses' }, { tag: 'cut-messages', error: 'cut' }, { tag: 'cut-responses', error: 'cut' }],
