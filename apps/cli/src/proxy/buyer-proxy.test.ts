@@ -2997,7 +2997,7 @@ test('a chat deleted while its turn is ranked does not get its last seller back'
     headers: { 'x-vpr-session-id': 'ranked-chat' },
     body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] },
   }))
-  const remembered = () => [...((proxy as any)._warmTurns as Map<string, unknown>).keys()].some(key => key.endsWith('\0vpr:ranked-chat'))
+  const remembered = () => [...((proxy as any)._warmTurns as Map<string, { conversationId: string }>).values()].some(last => last.conversationId === 'vpr:ranked-chat')
   assert.equal((await turn()).statusCode, 200)
   assert.equal(remembered(), true)
 
@@ -3050,14 +3050,30 @@ test('of two overlapping turns of a chat, the seller whose whole reply finished 
   assert.equal(await turn('overlap'), other.peerId)
 })
 
+test('a route change forgets only its own chat\'s last seller, whatever other chat ids contain', async () => {
+  const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
+  // The second chat's id ends with the first one's, after a NUL.
+  assert.equal(await turn('gw', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  assert.equal(await turn('lookalike\0vpr:gw', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
+  const cleared = await invokeProxy(proxy, makeProxyRequest({
+    path: '/_antseed/conversations/update',
+    body: { id: 'vpr:gw', pinnedModel: '' },
+  }))
+  assert.equal(cleared.statusCode, 200, cleared.body)
+  await crowdOut('crowd')
+  assert.equal((proxy as any)._conversations.get('vpr:lookalike\0vpr:gw'), null)
+  assert.equal(await turn('lookalike\0vpr:gw'), other.peerId)
+  assert.equal(await turn('gw'), ranked.peerId)
+})
+
 test('the last-answer memory keeps at most 10,000 chats and skips very long keys', () => {
   const proxy = makeBuyerProxyWithPeers([], [], permissiveRouter())
   const warmTurns = (proxy as any)._warmTurns as Map<string, unknown>
-  for (let i = 0; i <= 10_000; i += 1) (proxy as any)._noteAnsweredTurn(`\0vpr:chat-${i}`, 'a'.repeat(40))
+  for (let i = 0; i <= 10_000; i += 1) (proxy as any)._noteAnsweredTurn(`key-${i}`, `vpr:chat-${i}`, 'a'.repeat(40))
   assert.equal(warmTurns.size, 10_000)
-  assert.equal(warmTurns.has('\0vpr:chat-0'), false)
-  ;(proxy as any)._noteAnsweredTurn(`\0vpr:${'x'.repeat(1_025)}`, 'a'.repeat(40))
-  assert.equal(warmTurns.has(`\0vpr:${'x'.repeat(1_025)}`), false)
+  assert.equal(warmTurns.has('key-0'), false)
+  ;(proxy as any)._noteAnsweredTurn('x'.repeat(1_025), 'vpr:long', 'a'.repeat(40))
+  assert.equal(warmTurns.has('x'.repeat(1_025)), false)
 })
 
 test('BuyerProxy does not forward the Expect header to the seller', async () => {

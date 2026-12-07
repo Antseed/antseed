@@ -1478,10 +1478,11 @@ type WarmTurnClaim = { live: boolean }
 
 /**
  * A chat's key in the last-answer memory, under the buyer identity that pays
- * for it.
+ * for it. Encoded so that no identity or chat id, whatever it contains, gives
+ * another pair's key.
  */
 function warmTurnKey(buyerIdentity: string | undefined, conversationId: string): string {
-  return `${buyerIdentity ?? ''}\0${conversationId}`
+  return JSON.stringify([buyerIdentity ?? '', conversationId])
 }
 
 export class BuyerProxy {
@@ -1561,8 +1562,8 @@ export class BuyerProxy {
   private _sellerHealth = new SellerHealthBook()
   /** Requests in flight per seller, to stop sending a seller more than it says it can take at once. */
   private readonly _inFlightBySeller = new Map<string, number>()
-  /** Each chat's last answered turn (by warmTurnKey): which seller answered it, and when (_now). Oldest first. */
-  private readonly _warmTurns = new Map<string, { seller: string; at: number }>()
+  /** Each chat's last answered turn (by warmTurnKey): the chat, which seller answered it, and when (_now). Oldest first. */
+  private readonly _warmTurns = new Map<string, { conversationId: string; seller: string; at: number }>()
   /** The claims of the replies still open, by conversation id (see _claimWarmTurn). */
   private readonly _warmTurnClaims = new Map<string, Set<WarmTurnClaim>>()
   private _peerStatePersistTimer: ReturnType<typeof setTimeout> | null = null
@@ -4999,7 +5000,7 @@ export class BuyerProxy {
     return last !== undefined && this._now() - last.at < WARM_TURN_TTL_MS ? last.seller : null
   }
 
-  private _noteAnsweredTurn(key: string, peerId: string): void {
+  private _noteAnsweredTurn(key: string, conversationId: string, peerId: string): void {
     if (key.length > MAX_WARM_TURN_KEY_LENGTH) return
     const now = this._now()
     this._warmTurns.delete(key)
@@ -5007,7 +5008,7 @@ export class BuyerProxy {
       if (now - last.at < WARM_TURN_TTL_MS && this._warmTurns.size < MAX_WARM_TURNS) break
       this._warmTurns.delete(oldKey)
     }
-    this._warmTurns.set(key, { seller: peerId.toLowerCase(), at: now })
+    this._warmTurns.set(key, { conversationId, seller: peerId.toLowerCase(), at: now })
   }
 
   /**
@@ -5015,9 +5016,8 @@ export class BuyerProxy {
    * route, and any its open replies would write.
    */
   private _forgetWarmTurns(conversationId: string): void {
-    const suffix = `\0${conversationId}`
-    for (const key of this._warmTurns.keys()) {
-      if (key.endsWith(suffix)) this._warmTurns.delete(key)
+    for (const [key, last] of this._warmTurns) {
+      if (last.conversationId === conversationId) this._warmTurns.delete(key)
     }
     for (const claim of this._warmTurnClaims.get(conversationId) ?? []) claim.live = false
   }
@@ -5066,7 +5066,7 @@ export class BuyerProxy {
     if (!isCompleteDispatchAnswer(result, res.statusCode)) return
     const recordAnswer = (): void => {
       this._conversations.recordAnswer(conversationId, route)
-      if (warm?.claim.live) this._noteAnsweredTurn(warm.key, peerId)
+      if (warm?.claim.live) this._noteAnsweredTurn(warm.key, conversationId, peerId)
     }
     if (res.writableFinished) recordAnswer()
     else res.once('finish', recordAnswer)
