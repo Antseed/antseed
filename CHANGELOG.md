@@ -14,7 +14,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
 
-- CLI: a seller whose streamed answer ends without its protocol's end signal (no finish reason or end marker, and no error event) is no longer counted as having answered. The buyer proxy counts it against the seller like a broken stream: automatic routing moves away from a seller that cuts answers off, an automatically routed chat no longer takes that seller as its route, and telemetry reports the request as failed.
+- CLI: a seller whose streamed answer ends without its protocol's end signal (no finish reason or end marker, and no error event) is no longer counted as having answered. The buyer proxy counts it against the seller like a broken stream: automatic routing moves away from a seller that cuts answers off, an automatically routed chat no longer takes that seller as its route, and telemetry and the buyer's router plugin see the request as failed.
 
 ### Fixed
 

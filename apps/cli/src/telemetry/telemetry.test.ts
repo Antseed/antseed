@@ -646,14 +646,21 @@ test('a refusal the protocol adapter leaves out is no answer for the client that
   assert.equal(next['seller_choice'], 'kept_previous')
 })
 
-test('an end the adapter writes for a stream its seller never ended does not make it a whole answer', async (t) => {
-  // A chat client, an Anthropic seller that sends text and then closes without message_stop:
-  // the transport's last, empty chunk makes the adapter end the client's stream as if it had.
+/**
+ * An Anthropic seller's stream that sends text and then closes without message_stop, as its chunks: the
+ * transport's last, empty chunk makes the protocol adapter end the client's stream as if it had.
+ */
+function unfinishedAnthropicStream(): [string, string] {
   const event = (data: object) => `event: ${(data as { type: string }).type}\ndata: ${JSON.stringify(data)}\n\n`
   const partial = event({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'gpt-5', content: [], usage: { input_tokens: 5, output_tokens: 0 } } })
     + event({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
     + event({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'The first half of' } })
-  const { streamedTurn, next } = await streamedTurnBetweenAnswers(t, [partial, ''], { bProtocol: 'anthropic-messages' })
+  return [partial, '']
+}
+
+test('an end the adapter writes for a stream its seller never ended does not make it a whole answer', async (t) => {
+  // A chat client and an Anthropic seller that never ends its stream.
+  const { streamedTurn, next } = await streamedTurnBetweenAnswers(t, unfinishedAnthropicStream(), { bProtocol: 'anthropic-messages' })
   assert.equal(streamedTurn['seller_choice'], 'no_answer')
   assert.equal(next['seller_choice'], 'kept_previous')
 })
@@ -710,11 +717,7 @@ test('a seller whose stream the adapter rewrites has its own unfinished stream c
   const { proxy, telemetry } = await proxyWithTelemetry(t, {}, 200)
   const seller = ((await (proxy as any)._getPeers()) as PeerInfo[])[0]!
   seller.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['anthropic-messages'] } } } as never
-  const event = (data: object) => `event: ${(data as { type: string }).type}\ndata: ${JSON.stringify(data)}\n\n`
-  const partial = event({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'gpt-5', content: [], usage: { input_tokens: 5, output_tokens: 0 } } })
-    + event({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
-    + event({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'The first half of' } })
-  streamingSeller(proxy, [partial, ''])
+  streamingSeller(proxy, unfinishedAnthropicStream())
   const health = sellerHealthCalls(proxy)
   const res = await send(proxy, request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] }, { 'x-antseed-pin-peer': SECRET_PEER }), new FakeResponse('flushed'))
   await telemetry.close()

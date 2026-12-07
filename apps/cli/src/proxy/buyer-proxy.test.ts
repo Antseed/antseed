@@ -25,6 +25,7 @@ import {
   type RouteRecommendation,
   type SerializedHttpRequest,
   type PeerInfo,
+  type RequestStreamCallbacks,
   type SerializedHttpResponse,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
@@ -7540,10 +7541,7 @@ function streamingSeller(frames: string[], headers: Record<string, string> = { '
   return async (
     _peer: PeerInfo,
     request: SerializedHttpRequest,
-    callbacks: {
-      onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void
-      onResponseChunk: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void
-    },
+    callbacks: Required<RequestStreamCallbacks>,
   ) => {
     callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
     const body = Buffer.from(frames.join(''))
@@ -7574,33 +7572,38 @@ test('a stream that ends without its end signal counts against its seller, not a
   assert.equal(served[0]! + served[1]!, 1)
 })
 
-test('a pinned seller whose stream ends unfinished has it counted against it', async () => {
-  const clock = makeTestClock()
-  const { cheap, pricier } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  ;(proxy as any)._node.sendRequestStream = streamingSeller([ROLE_FRAME, TEXT_FRAME])
-  await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': cheap.peerId }, body: { model: 'gpt-5', messages: [], stream: true } }))
-  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 1)
-  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).successes, 0)
-})
+const pinnedStreamCases: Array<{ name: string; frames: string[]; headers?: Record<string, string>; failures: number; successes: number }> = [
+  { name: 'a pinned seller whose stream ends unfinished has it counted against it', frames: [ROLE_FRAME, TEXT_FRAME], failures: 1, successes: 0 },
+  { name: 'a stream sent without a content type and cut off also counts against its seller', frames: [ROLE_FRAME, TEXT_FRAME], headers: {}, failures: 1, successes: 0 },
+  {
+    name: 'a stream that stops at the output cap, with its finish reason, is an answer',
+    frames: [ROLE_FRAME, TEXT_FRAME, 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'],
+    failures: 0,
+    successes: 1,
+  },
+]
 
-test('a stream sent without a content type and cut off also counts against its seller', async () => {
+/** A pinned streamed request to the cheaper of two sellers, answered with `frames`; also what the router heard. */
+async function pinnedStream(frames: string[], headers?: Record<string, string>) {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  ;(proxy as any)._node.sendRequestStream = streamingSeller([ROLE_FRAME, TEXT_FRAME], {})
+  const routerResults: boolean[] = []
+  const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { routerResults.push(result.success) } }
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], router, clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequestStream = streamingSeller(frames, headers)
   await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': cheap.peerId }, body: { model: 'gpt-5', messages: [], stream: true } }))
-  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 1)
-  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).successes, 0)
-})
+  return { health: sellerHealthOf(proxy, cheap, clock.now()), routerResults }
+}
 
-test('a stream that stops at the output cap, with its finish reason, is an answer', async () => {
-  const clock = makeTestClock()
-  const { cheap, pricier } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  const capped = 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
-  ;(proxy as any)._node.sendRequestStream = streamingSeller([ROLE_FRAME, TEXT_FRAME, capped])
-  await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': cheap.peerId }, body: { model: 'gpt-5', messages: [], stream: true } }))
-  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).successes, 1)
-  assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 0)
+for (const { name, frames, headers, failures, successes } of pinnedStreamCases) {
+  test(name, async () => {
+    const { health } = await pinnedStream(frames, headers)
+    assert.equal(health.failures, failures)
+    assert.equal(health.successes, successes)
+  })
+}
+
+test('the router is told a stream that ends without its end signal failed', async () => {
+  assert.deepEqual((await pinnedStream([ROLE_FRAME, TEXT_FRAME])).routerResults, [false])
+  assert.deepEqual((await pinnedStream([ROLE_FRAME, TEXT_FRAME, FINISH_FRAME, 'data: [DONE]\n\n'])).routerResults, [true])
 })
