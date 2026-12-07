@@ -76,7 +76,6 @@
     "electron": "^31.6.0",
     "electron-builder": "^25.1.8",
     "marked": "^17.0.4",
-    "pngjs": "^5.0.0",
     "qrcode": "^1.5.4",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
