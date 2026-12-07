@@ -145,16 +145,21 @@ test('a streak remembers whether the peer answered with an error, until it ends'
 })
 
 test('a failure during a cooldown that outlasts the window continues the streak', () => {
-  const cooling = escalatingFailures(7)
-  assert.equal(cooling.cooldownUntil - cooling.lastFailureAt, PEER_HEALTH_MAX_COOLDOWN_MS)
-  const at = cooling.lastFailureAt + PEER_HEALTH_WINDOW_MS + 60_000
-  assert.equal(isCoolingDown(cooling, at), true, 'the cooldown outlasts the window')
-  const next = recordPeerFailureEntry(cooling, 'seller-5xx', at, true)
-  assert.deepEqual({ streak: next.failureStreak, cooldownUntil: next.cooldownUntil },
-    { streak: 8, cooldownUntil: at + PEER_HEALTH_MAX_COOLDOWN_MS })
-  const afterCooldown = recordPeerFailureEntry(cooling, 'seller-5xx', cooling.cooldownUntil + 1, true)
-  assert.deepEqual({ streak: afterCooldown.failureStreak, cooldownUntil: afterCooldown.cooldownUntil },
-    { streak: 1, cooldownUntil: 0 }, 'once the cooldown is over, a lapsed window starts a fresh streak')
+  // Timeouts on a cooldown built from timeouts, and 5xx on one built from 5xx
+  // (the proxy clears a timeout-only cooldown before it counts a 5xx).
+  for (const reason of ['request-failed', 'seller-5xx'] as const) {
+    let cooling: PeerHealthEntry | undefined
+    for (let i = 0; i < 7; i += 1) cooling = recordPeerFailureEntry(cooling, reason, NOW + i * 2_000, true)
+    assert.equal(cooling!.cooldownUntil - cooling!.lastFailureAt, PEER_HEALTH_MAX_COOLDOWN_MS, reason)
+    const at = cooling!.lastFailureAt + PEER_HEALTH_WINDOW_MS + 60_000
+    assert.equal(isCoolingDown(cooling, at), true, `${reason}: the cooldown outlasts the window`)
+    const next = recordPeerFailureEntry(cooling, reason, at, true)
+    assert.deepEqual({ streak: next.failureStreak, cooldownUntil: next.cooldownUntil },
+      { streak: 8, cooldownUntil: at + PEER_HEALTH_MAX_COOLDOWN_MS }, reason)
+    const afterCooldown = recordPeerFailureEntry(cooling, reason, cooling!.cooldownUntil + 1, true)
+    assert.deepEqual({ streak: afterCooldown.failureStreak, cooldownUntil: afterCooldown.cooldownUntil },
+      { streak: 1, cooldownUntil: 0 }, `${reason}: once the cooldown is over, a lapsed window starts a fresh streak`)
+  }
 })
 
 test('isCoolingDown rejects an impossibly distant cooldown', () => {
