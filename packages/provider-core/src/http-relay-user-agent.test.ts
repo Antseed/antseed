@@ -2,10 +2,10 @@ import { createServer, type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { SerializedHttpRequest } from '@antseed/node';
-import pkg from '../package.json' with { type: 'json' };
 import { HttpRelay, type RelayConfig } from './http-relay.js';
 
-const SELLER_UA = `antseed-seller/${pkg.version}`;
+// What Node's fetch sends when the request names no User-Agent.
+const FETCH_UA = 'node';
 const closers: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
@@ -51,19 +51,19 @@ async function relayFrom(headers: Record<string, string>, config: Partial<RelayC
 }
 
 describe('HttpRelay user agent', () => {
-  it("sends the seller's user agent upstream instead of the buyer's", async () => {
+  it("sends fetch's own user agent upstream instead of the buyer's", async () => {
     const sent = await relayFrom({ 'user-agent': 'Python-urllib/3.12' });
-    expect(sent['user-agent']).toBe(SELLER_UA);
+    expect(sent['user-agent']).toBe(FETCH_UA);
   });
 
   it("drops the buyer's user agent whatever its case", async () => {
     const sent = await relayFrom({ 'User-Agent': 'Python-urllib/3.12' });
-    expect(sent['user-agent']).toBe(SELLER_UA);
+    expect(sent['user-agent']).toBe(FETCH_UA);
   });
 
-  it("sends the seller's user agent when the buyer sent none", async () => {
+  it("sends fetch's own user agent when the buyer sent none", async () => {
     const sent = await relayFrom({});
-    expect(sent['user-agent']).toBe(SELLER_UA);
+    expect(sent['user-agent']).toBe(FETCH_UA);
   });
 
   it('keeps a user agent the plugin forces in extraHeaders', async () => {
@@ -89,12 +89,12 @@ describe('HttpRelay user agent', () => {
 
   it("drops any other buyer user agent even when the plugin forwards one client's", async () => {
     const sent = await relayFrom({ 'user-agent': 'Python-urllib/3.12' }, { forwardClientUserAgent: /^claude-cli\// });
-    expect(sent['user-agent']).toBe(SELLER_UA);
+    expect(sent['user-agent']).toBe(FETCH_UA);
   });
 
-  it("sends the seller's user agent when a forwarding plugin's buyer sent none", async () => {
+  it("sends fetch's own user agent when a forwarding plugin's buyer sent none", async () => {
     const sent = await relayFrom({}, { forwardClientUserAgent: /^claude-cli\// });
-    expect(sent['user-agent']).toBe(SELLER_UA);
+    expect(sent['user-agent']).toBe(FETCH_UA);
   });
 
   it('prefers a user agent the plugin forces in extraHeaders over a forwarded client', async () => {
@@ -127,7 +127,7 @@ describe('HttpRelay user agent', () => {
     expect(seen.map((headers) => headers['user-agent'])).toEqual(['claude-cli/1.0.0 (external, cli)', 'claude-cli/1.0.0 (external, cli)']);
   });
 
-  it("sends the seller's user agent to a fallback upstream too", async () => {
+  it("sends fetch's own user agent to a fallback upstream too", async () => {
     const primary = createServer((req, res) => { req.resume(); res.writeHead(503); res.end(); });
     await new Promise<void>((resolve) => primary.listen(0, '127.0.0.1', resolve));
     closers.push(() => new Promise<void>((resolve) => primary.close(() => resolve())));
@@ -147,6 +147,6 @@ describe('HttpRelay user agent', () => {
       headers: { 'content-type': 'application/json', 'user-agent': 'Python-urllib/3.12' },
       body: new TextEncoder().encode(JSON.stringify({ model: 'example-model', messages: [] })),
     });
-    expect(fallback.seen.map((headers) => headers['user-agent'])).toEqual([SELLER_UA]);
+    expect(fallback.seen.map((headers) => headers['user-agent'])).toEqual([FETCH_UA]);
   });
 });

@@ -78,9 +78,9 @@ describe('provider-claude-code plugin', () => {
       expect(new Headers(headers).get('user-agent')).toBe('claude-cli/1.0.0 (external, cli)');
     });
 
-    it("sends the seller's user agent for a buyer that is not Claude Code", async () => {
+    it("drops the user agent of a buyer that is not Claude Code", async () => {
       const { headers } = await upstreamRequest('claude-haiku-4-5', { 'user-agent': 'Python-urllib/3.12' });
-      expect(new Headers(headers).get('user-agent')).toMatch(/^antseed-seller\//);
+      expect(new Headers(headers).get('user-agent')).toBeNull();
     });
 
     it('keeps sampling fields for a model that accepts them', async () => {

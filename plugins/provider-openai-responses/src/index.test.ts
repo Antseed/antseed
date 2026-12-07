@@ -220,8 +220,8 @@ describe('provider-openai-responses plugin', () => {
     expect(await upstreamUserAgent('codex_cli_rs/0.1.0 (Mac OS 26.0.0; arm64) xterm')).toBe('codex_cli_rs/0.1.0 (Mac OS 26.0.0; arm64) xterm');
   });
 
-  it("sends the seller's user agent for a buyer that is not Codex", async () => {
-    expect(await upstreamUserAgent('Python-urllib/3.12')).toMatch(/^antseed-seller\//);
+  it('drops the user agent of a buyer that is not Codex', async () => {
+    expect(await upstreamUserAgent('Python-urllib/3.12')).toBeNull();
   });
 
   it('preserves an explicit reasoning profile when relaying to the Codex backend', async () => {

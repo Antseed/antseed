@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
-import { HttpRelay, DEFAULT_SELLER_USER_AGENT, type RelayConfig, type RelayCallbacks } from './http-relay.js';
+import { HttpRelay, type RelayConfig, type RelayCallbacks } from './http-relay.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 
 function makeRequest(overrides?: Partial<SerializedHttpRequest>): SerializedHttpRequest {
@@ -64,7 +64,7 @@ describe('HttpRelay', () => {
     expect((opts.headers as Record<string, string>)['x-api-key']).toBe('sk-test-key');
   });
 
-  it('replaces the buyer User-Agent with the seller User-Agent', async () => {
+  it('drops the buyer User-Agent and names none of its own', async () => {
     fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200 }));
     const relay = new HttpRelay(makeConfig(), { onResponse: () => undefined });
 
@@ -77,9 +77,7 @@ describe('HttpRelay', () => {
 
     const [, opts] = fetchMock.mock.calls[0] as [string, RequestInit];
     const sentHeaders = opts.headers as Record<string, string>;
-    expect(sentHeaders['User-Agent']).toBeUndefined();
-    expect(sentHeaders['user-agent']).toBe(DEFAULT_SELLER_USER_AGENT);
-    expect(DEFAULT_SELLER_USER_AGENT).toMatch(/^antseed-seller\//);
+    expect(Object.keys(sentHeaders).filter((key) => key.toLowerCase() === 'user-agent')).toEqual([]);
   });
 
   it.each([
@@ -100,7 +98,7 @@ describe('HttpRelay', () => {
     expect(sentHeaders['user-agent']).toBeUndefined();
   });
 
-  it('replaces the default User-Agent cleanly when extraHeadersProvider supplies one on 401 retry', async () => {
+  it('sends the extraHeadersProvider User-Agent a 401 refresh supplies, after none on the first attempt', async () => {
     fetchMock
       .mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
       .mockResolvedValueOnce(new Response('{}', { status: 200 }));
@@ -129,7 +127,7 @@ describe('HttpRelay', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const firstHeaders = (fetchMock.mock.calls[0] as [string, RequestInit])[1].headers as Record<string, string>;
-    expect(new Headers(firstHeaders).get('user-agent')).toBe(DEFAULT_SELLER_USER_AGENT);
+    expect(new Headers(firstHeaders).get('user-agent')).toBeNull();
 
     const retryHeaders = (fetchMock.mock.calls[1] as [string, RequestInit])[1].headers as Record<string, string>;
     expect(retryHeaders['User-Agent']).toBe('refreshed-plugin/3.0');

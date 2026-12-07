@@ -1,20 +1,12 @@
 import type { TokenProvider } from '@antseed/node';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
-import pkg from '../package.json' with { type: 'json' };
 import { swapAuthHeader, validateRequestService } from './auth-swap.js';
 import Bottleneck from 'bottleneck';
 import { stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
-
-/**
- * Default User-Agent sent to upstreams instead of the buyer's header.
- * Forwarding script user agents (e.g. Python-urllib/3.x) triggers Cloudflare
- * bot/UA blocks (HTTP 403 / error 1010) on third-party upstreams.
- */
-export const DEFAULT_SELLER_USER_AGENT = `antseed-seller/${pkg.version}`;
 
 /** OpenAI Chat Completions or legacy Completions, at whatever prefix an upstream serves them. */
 const COMPLETIONS_PATH = /^[^?]*\/(?:chat\/)?completions\/?(?:\?|$)/i;
@@ -42,8 +34,8 @@ export interface RelayConfig {
   /** Headers set only when the request does not carry them (any case; a blank value counts as missing). */
   defaultHeaders?: Record<string, string>;
   /**
-   * A buyer User-Agent that matches is sent upstream instead of the seller's; any other buyer
-   * User-Agent is still dropped. Only for a login that belongs to one client app, whose upstream
+   * A buyer User-Agent that matches is sent upstream; any other buyer User-Agent is still
+   * dropped. Only for a login that belongs to one client app, whose upstream
    * reads that app's User-Agent (Anthropic rejects newer models by the Claude Code version in
    * `claude-cli/<version>`). A public API never sets it: bot protection in front of it may refuse
    * a buyer's client. A User-Agent the plugin sets in `extraHeaders` or `extraHeadersProvider` wins.
@@ -177,8 +169,10 @@ function findNonBlankHeader(headers: Record<string, string> | undefined, name: s
 
 /**
  * Resolves the upstream User-Agent case-insensitively across seller sources
- * (dynamic override > static override > forwarded client > configured default > built-in default),
- * removing all existing case variants before writing the selected header.
+ * (dynamic override > static override > forwarded client > configured default),
+ * removing all existing case variants before writing the selected header. With none of them
+ * the request names no User-Agent, so the upstream sees fetch's own (`node`), as for any Node
+ * client: the buyer's client is not passed on, and the seller announces nothing about itself.
  */
 function applySellerUserAgent(
   headers: Record<string, string>,
@@ -192,7 +186,6 @@ function applySellerUserAgent(
       return;
     }
   }
-  headers['user-agent'] = DEFAULT_SELLER_USER_AGENT;
 }
 
 function multipartBoundary(contentType: string): string {
@@ -484,7 +477,7 @@ export class HttpRelay {
       }
     }
 
-    // Swap auth headers. applySellerUserAgent then replaces the buyer's User-Agent so script UAs
+    // Swap auth headers. applySellerUserAgent then drops the buyer's User-Agent so script UAs
     // (e.g. Python-urllib) never reach upstreams behind Cloudflare, while letting seller plugins
     // supply their own via extraHeadersProvider/extraHeaders/defaultHeaders.
     let swappedRequest = swapAuthHeader(request, effectiveConfig);
