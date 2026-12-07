@@ -55,10 +55,11 @@ const SELLER_WIDE_WEIGHT = 0.5
 const DEFAULT_FIRST_TOKEN_MS = 4_000
 const DEFAULT_TOKENS_PER_SECOND = 50
 /**
- * Of a non-streamed answer's time, the least counted as waiting for its start: half while the seller's speed is a
- * default guess (which can exceed a fast seller's whole answer), a tenth once its speed is measured.
+ * Of a non-streamed answer's time, the least counted as waiting for its start, so a generation time estimated
+ * at a speed slower than the seller's (the default guess can be) never makes the start 0 ms. Small, so the
+ * expected time routing builds on it rises by at most this share of the answer's time.
  */
-const NON_STREAMED_MIN_START_SHARE = { guessedSpeed: 0.5, measuredSpeed: 0.1 }
+const NON_STREAMED_MIN_START_SHARE = 0.1
 const LATENCY_EMA_ALPHA = 0.3
 const MIN_THROUGHPUT_TOKENS = 20
 const MAX_ENTRIES = 2_048
@@ -155,9 +156,8 @@ export class SellerHealthBook {
         // At least a share of the answer's time counts as its start, so a
         // generation time that exceeds the whole answer never makes it 0 ms.
         const durationMs = timing.firstTokenMs
-        const generationMs = (outputTokens / (stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND)) * 1000
-        const minShare = stats.tokensPerSecond === null ? NON_STREAMED_MIN_START_SHARE.guessedSpeed : NON_STREAMED_MIN_START_SHARE.measuredSpeed
-        next.firstTokenMs = ema(stats.firstTokenMs, Math.max(durationMs * minShare, durationMs - generationMs))
+        const generationMs = estimateGenerationMs(outputTokens, stats.tokensPerSecond)
+        next.firstTokenMs = ema(stats.firstTokenMs, Math.max(durationMs * NON_STREAMED_MIN_START_SHARE, durationMs - generationMs))
       }
       return next
     })
@@ -520,6 +520,11 @@ function rendezvousPick<T>(pool: T[], weights: number[], peerId: (candidate: T) 
  */
 export function adaptiveFirstTokenTimeoutMs(stats: SellerHealthStats | null, expectedOutputTokens: number, streamed: boolean): number | null {
   if (!stats || stats.firstTokenMs === null || stats.successes < 2) return null
-  const generationMs = streamed ? 0 : (expectedOutputTokens / (stats.tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND)) * 1000
+  const generationMs = streamed ? 0 : estimateGenerationMs(expectedOutputTokens, stats.tokensPerSecond)
   return Math.round(Math.min(120_000, Math.max(30_000, 4 * (stats.firstTokenMs + generationMs))))
+}
+
+/** How long a seller takes to generate an answer's tokens, at its measured speed or the default one. */
+function estimateGenerationMs(outputTokens: number, tokensPerSecond: number | null): number {
+  return (outputTokens / (tokensPerSecond ?? DEFAULT_TOKENS_PER_SECOND)) * 1000
 }

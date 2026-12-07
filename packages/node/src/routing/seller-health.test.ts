@@ -136,9 +136,9 @@ describe('seller health', () => {
   it('a fast seller answering without a stream does not read as starting in 0 ms', () => {
     const book = new SellerHealthBook();
     // 64 tokens in 600 ms: at the default 50 tokens a second the generation alone would be 1.28 s, more than the
-    // whole answer. Without a measured speed at most half of it counts as generation.
+    // whole answer. At least a tenth of it counts as the start.
     for (let i = 0; i < 3; i += 1) book.recordSuccess(id('a'), 'm', NOW, { firstTokenMs: 600, streamed: false, outputTokens: 64 });
-    expect(book.stats(id('a'), 'm', NOW)!.firstTokenMs).toBe(300);
+    expect(book.stats(id('a'), 'm', NOW)!.firstTokenMs).toBeCloseTo(60);
   });
 
   it('with a measured speed, at least a tenth of an answer without a stream counts as its start', () => {
@@ -153,7 +153,22 @@ describe('seller health', () => {
     const book = new SellerHealthBook();
     book.recordSuccess(id('a'), 'm', NOW, { firstTokenMs: 0, streamed: true });
     book.recordSuccess(id('a'), 'm', NOW, { firstTokenMs: 600, streamed: false, outputTokens: 64 });
-    expect(book.stats(id('a'), 'm', NOW)!.firstTokenMs).toBeCloseTo(300 * 0.3);
+    expect(book.stats(id('a'), 'm', NOW)!.firstTokenMs).toBeCloseTo(60 * 0.3);
+  });
+
+  it('a seller answering without a stream at about the default speed keeps its lead over a slower one', () => {
+    const book = new SellerHealthBook();
+    const shape = { inputTokens: 1_000, outputTokens: 500 };
+    const free = (seed: string): Seller => seller(seed, 0, 0);
+    // A answered 500 tokens without a stream in 10.5 s; at the default 50 tokens a second, 10 s of it is generation.
+    // B streamed its first token after 1.5 s, with no measured speed. For a 500-token answer A expects about 11 s,
+    // B 11.5 s.
+    book.recordSuccess(id('a'), 'model-x', NOW, { firstTokenMs: 10_500, streamed: false, outputTokens: 500 });
+    book.recordSuccess(id('b'), 'model-x', NOW, { firstTokenMs: 1_500, streamed: true });
+    const result = orderAdaptiveRoutes([free('a'), free('b')], (s) => s, book, shape, { now: NOW, random: () => 0, explorationRate: 0 });
+    const expected = (seed: string): number => [...result.scores].find(([s]) => s.peerId === id(seed))![1].expectedSeconds;
+    expect(expected('a')).toBeLessThan(expected('b'));
+    expect(result.pool.map((s) => s.peerId[0]).sort()).toEqual(['a', 'b']);
   });
 
   it('an answer without a stream whose generation fits well inside it is split as before', () => {
