@@ -169,7 +169,7 @@ import {
   type PeerFailureReason,
   type PeerHealthEntry,
 } from './peer-health.js'
-import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
+import { CORRELATION_WINDOW_MS, PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
 import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
 import type { CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
@@ -919,6 +919,13 @@ function streamContentType(value: string | undefined): string {
 }
 
 type StreamAnswerState = ReturnType<typeof streamAnswerState>
+
+/** Maps a client-facing stream inspection to the `clientAnswer` shortfall, or undefined when answered. */
+function clientAnswerFromState(state: StreamAnswerState): 'empty' | 'unfinished' | undefined {
+  if (state === 'empty' || state === 'no_events') return 'empty'
+  if (state === 'unfinished') return 'unfinished'
+  return undefined
+}
 
 /** How a seller failure reads when its stream broke, or ended without its end signal. */
 function streamFailureDescription(unfinished: boolean): string {
@@ -3283,6 +3290,17 @@ export class BuyerProxy {
     if (changed) {
       log(`Cleared peer cooldowns for ${peerIds.length} peer(s): ${why}.`)
       this._schedulePeerStatePersist()
+    }
+    // Also undo empty-answer avoidance recorded during the same buyer-side outage window.
+    if (this._emptyAnswerSellers.size > 0 && peerIds.length > 0) {
+      const rolledBack = new Set(peerIds.map((peerId) => peerId.toLowerCase()))
+      const cutoff = this._now() - CORRELATION_WINDOW_MS
+      for (const [key, sellers] of this._emptyAnswerSellers) {
+        for (const [peerId, notedAt] of sellers) {
+          if (rolledBack.has(peerId) && notedAt >= cutoff) sellers.delete(peerId)
+        }
+        if (sellers.size === 0) this._emptyAnswerSellers.delete(key)
+      }
     }
   }
 
@@ -6381,12 +6399,10 @@ export class BuyerProxy {
             ? readSellerStreamState()
             : streamAnswerState(clientContentType, clientBody)
           // How it fell short of a whole answer: nothing in it, or no end signal.
-          if (clientState === 'empty' || clientState === 'no_events') return { ...streamResult, clientAnswer: 'empty' }
           // An adapter ends a stream the seller left unfinished, so the seller's own end signal is required too.
-          if (clientState === 'unfinished' || (streamResponseAdapter && readSellerStreamState() === 'unfinished')) {
-            return { ...streamResult, clientAnswer: 'unfinished' }
-          }
-          return streamResult
+          const clientAnswer = clientAnswerFromState(clientState)
+            ?? (streamResponseAdapter && readSellerStreamState() === 'unfinished' ? 'unfinished' as const : undefined)
+          return clientAnswer ? { ...streamResult, clientAnswer } : streamResult
         }
 
         // Non-streamed response — check if retryable
@@ -6555,11 +6571,7 @@ export class BuyerProxy {
             onNoAnswer()
             if (!pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
           }
-          const clientAnswer = clientState === 'empty' || clientState === 'no_events'
-            ? 'empty' as const
-            : clientState === 'unfinished'
-              ? 'unfinished' as const
-              : undefined
+          const clientAnswer = clientAnswerFromState(clientState)
           return { done: true, emptyAnswer: emptySellerAnswer, ...(clientAnswer ? { clientAnswer } : {}) }
         }
         this._recordPeerFailure(

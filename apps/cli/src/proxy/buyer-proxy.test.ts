@@ -7696,13 +7696,65 @@ test('a seller whose translated Responses stream drops before any text is rememb
   assert.equal((proxy as any)._emptyAnswerSellers.size, 1)
 
   // During a detected buyer-side outage (correlated failure suppression), a drop must not remember the seller.
+  // Advance past the 60s correlation window so conversation-1's earlier entry is not rolled back by the new outage.
   mode = 'drop'
-  clock.advance(1_000)
+  clock.advance(2 * 60_000)
   ;(proxy as any)._attribution.classify({ peerId: '1'.repeat(40), reasonEscalates: true, fault: 'unknown', now: clock.now() })
   ;(proxy as any)._attribution.classify({ peerId: '2'.repeat(40), reasonEscalates: true, fault: 'unknown', now: clock.now() })
   ;(proxy as any)._attribution.classify({ peerId: '3'.repeat(40), reasonEscalates: true, fault: 'unknown', now: clock.now() })
   assert.equal(await turnEnd(proxy, { key: 'conversation-3' }), 'response.failed')
   assert.equal((proxy as any)._emptyAnswerSellers.size, 1)
+})
+
+test('a correlated buyer-side outage rolls back recently remembered empty-answer sellers without clearing older ones', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier, extra } = makeModelSellers()
+  const peers = [cheap, pricier, extra]
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const roleOnly = `data: ${JSON.stringify({ id: 'chatcmpl-x', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`
+  const attempts: string[] = []
+  let mode: 'empty' | 'drop' | 'ok' = 'empty'
+  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    attempts.push(peer.peerId)
+    const headers = { 'content-type': 'text/event-stream' }
+    if (mode !== 'drop') {
+      const body = Buffer.from(mode === 'empty' ? emptyChatStream() : textChatStream('ok'))
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: body, done: false })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+      return { requestId: request.requestId, statusCode: 200, headers, body }
+    }
+    callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(roleOnly), done: false })
+    throw new Error('network down')
+  }
+
+  // Older legitimate empty answer on a pinned turn (outside the 60s correlation window when the outage hits later,
+  // and without penalizing cheap's health so cheap stays first when outage-conv rolls back).
+  assert.equal(await turnEnd(proxy, { key: 'old-conv', headers: { 'x-antseed-pin-peer': cheap.peerId } }), 'response.failed')
+  assert.deepEqual(attempts, [cheap.peerId])
+
+  // Two minutes later, auto-routed retries hit all three sellers and drop in quick succession:
+  // the 3rd distinct peer trips correlated buyer-side outage and rolls back all three from outage-conv.
+  clock.advance(2 * 60_000)
+  mode = 'drop'
+  attempts.length = 0
+  for (let i = 0; i < 3; i += 1) {
+    assert.equal(await turnEnd(proxy, { key: 'outage-conv' }), 'response.failed')
+    clock.advance(1_000)
+  }
+  assert.deepEqual(attempts, [cheap.peerId, pricier.peerId, extra.peerId])
+
+  // After the outage, outage-conv's avoidance was rolled back while old-conv's older entry stayed.
+  const remembered = [...(proxy as any)._emptyAnswerSellers.values()].map((entry: Map<string, number>) => [...entry.keys()])
+  assert.deepEqual(remembered, [[cheap.peerId.toLowerCase()]])
+  mode = 'ok'
+  attempts.length = 0
+  assert.equal(await turnEnd(proxy, { key: 'outage-conv' }), 'response.completed')
+  assert.deepEqual(attempts, [cheap.peerId])
+
+  // The older legitimate empty answer from 2 minutes ago is untouched, so a separate turn on old-conv
+  // (using a fresh session without a user pin) is checked via the preserved map entry above.
 })
 
 test('a buffered Chat reply with empty choices to a streaming Responses client is retried and its seller remembered', async () => {
