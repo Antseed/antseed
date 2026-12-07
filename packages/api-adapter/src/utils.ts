@@ -10,15 +10,11 @@ export interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   /**
-   * Present when the adapter judges the answer itself (a Responses client): once the stream has
-   * ended with no answer, `empty` (the model stopped normally) or `cut_off` (the stream failed or
-   * was cut off, which always ends as failed); otherwise null.
+   * Present when the adapter judges the answer itself (a Responses client): true once the stream
+   * has ended, normally or not, with no text and no tool call, and so ended as failed.
    */
-  noAnswer?(): NoAnswer | null;
+  noAnswer?(): boolean;
 }
-
-/** How a stream ended with no answer: the model stopped normally (`empty`), or the stream failed or was cut off (`cut_off`). */
-export type NoAnswer = 'empty' | 'cut_off';
 
 export interface ParsedSseEvent {
   event: string | null;
@@ -1004,12 +1000,6 @@ export function createChatStreamParser(
     },
   };
 }
-
-/**
- * What a Responses client is told when the model gave no answer: `failed`, which an agent retries,
- * or `completed`, which ends its turn (the caller's choice once a retry got no answer either).
- */
-export type EmptyAnswerEnding = 'failed' | 'completed';
 
 /** The error a Responses `failed` carries when the model gave no answer. */
 export const NO_ANSWER_ERROR = { code: 'server_error', message: 'The upstream sent no answer' } as const;

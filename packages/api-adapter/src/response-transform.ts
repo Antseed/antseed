@@ -16,7 +16,6 @@ import {
   NO_ANSWER_ERROR,
   parseJsonObject,
   reasoningUsageFields,
-  type EmptyAnswerEnding,
   type ReportedUsage,
 } from './utils.js';
 
@@ -27,8 +26,6 @@ export interface ServiceApiResponseTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
-  /** How a streaming Responses client's answer ends when the model gave no answer (default `failed`). */
-  emptyAnswer?: EmptyAnswerEnding;
 }
 
 type ResponseNormalizer = (
@@ -79,7 +76,7 @@ export function transformResponse(
     return {
       ...response,
       headers: streamHeaders(response.headers),
-      body: renderCanonicalResponseStream(options.to, body, canonical, options.emptyAnswer ?? 'failed'),
+      body: renderCanonicalResponseStream(options.to, body, canonical),
     };
   }
 
@@ -158,7 +155,6 @@ function renderCanonicalResponseStream(
   targetProtocol: ServiceApiProtocol,
   body: Record<string, unknown>,
   canonical: CanonicalLlmResponse,
-  emptyAnswer: EmptyAnswerEnding,
 ): Uint8Array {
   if (targetProtocol === 'anthropic-messages') {
     return buildAnthropicMessagesStream(body, canonical.usage);
@@ -169,7 +165,7 @@ function renderCanonicalResponseStream(
   // The same rule as a streamed answer: no answer ends a Responses stream as failed, so an agent retries.
   const text = canonical.output.map((item) => (item.type === 'text' ? item.text : '')).join('');
   const toolCalls = canonical.output.filter((item) => item.type === 'function_call').length;
-  if (emptyAnswer === 'failed' && endedWithoutAnswer(text, toolCalls, canonical.stopReason)) {
+  if (endedWithoutAnswer(text, toolCalls, canonical.stopReason)) {
     return buildOpenAIResponsesStream({ ...body, status: 'failed', error: NO_ANSWER_ERROR, output: [], output_text: '' });
   }
   return buildOpenAIResponsesStream(body);

@@ -19,8 +19,6 @@ import {
   type StreamingResponseAdapter,
   endedWithoutAnswer,
   NO_ANSWER_ERROR,
-  type EmptyAnswerEnding,
-  type NoAnswer,
   reasoningUsageFields,
   responsesEndTurn,
   type ReportedUsage,
@@ -32,8 +30,6 @@ export interface ServiceApiStreamTransformOptions {
   fallbackModel?: string | null;
   /** The client takes the model's reasoning (see `includeReasoning` on transformRequest). */
   includeReasoning?: boolean;
-  /** How a Responses client's stream ends when the model gave no answer (default `failed`). */
-  emptyAnswer?: EmptyAnswerEnding;
 }
 
 interface CanonicalStreamToolCall {
@@ -69,7 +65,6 @@ type CanonicalStreamRenderer = (options: StreamTransformInternals) => ProtocolSt
 interface StreamTransformInternals {
   fallbackModel: string | null;
   includeReasoning: boolean;
-  emptyAnswer: EmptyAnswerEnding;
 }
 
 interface ProtocolStreamNormalizer {
@@ -79,7 +74,7 @@ interface ProtocolStreamNormalizer {
 interface ProtocolStreamRenderer {
   render(events: CanonicalStreamEvent[], chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   /** Whether the stream ended with no answer, for a renderer that judges it (see StreamingResponseAdapter). */
-  noAnswer?(): NoAnswer | null;
+  noAnswer?(): boolean;
 }
 
 const ZERO_USAGE: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
@@ -114,7 +109,6 @@ export function createStreamingAdapter(
   const internals = {
     fallbackModel: options.fallbackModel ?? null,
     includeReasoning: options.includeReasoning === true,
-    emptyAnswer: options.emptyAnswer ?? 'failed',
   };
   const normalizer = createNormalizer(internals);
   const renderer = createRenderer(internals);
@@ -843,7 +837,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   let responseCreated = false;
   let outputStarted = false;
   // Set once the stream ends with no answer (see StreamingResponseAdapter.noAnswer).
-  let noAnswer: NoAnswer | null = null;
+  let noAnswer = false;
   let textBuffer = '';
   // Reasoning the model writes before its answer: the first output item, streamed as it comes
   // (a long think would otherwise leave the client's stream silent) and closed when the answer starts.
@@ -944,6 +938,27 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
         output: [],
         output_text: '',
         usage: openAIResponsesUsage(event?.usage ?? ZERO_USAGE),
+      },
+    });
+  };
+
+  // A failed response lists no output: the client retries it whole.
+  const pushFailed = (
+    emitted: Array<{ event?: string; data: unknown | string }>,
+    error: { code: string; message: string },
+    usage: ReturnType<typeof openAIResponsesUsage> | null,
+  ): void => {
+    pushEvent(emitted, 'response.failed', {
+      response: {
+        id: getResponseId(),
+        object: 'response',
+        model: responseModel,
+        status: 'failed',
+        created_at: createdAt,
+        error,
+        output: [],
+        output_text: '',
+        usage,
       },
     });
   };
@@ -1075,23 +1090,9 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           // done, while `failed` lets the client retry, as it does any upstream failure. Items already
           // streamed are left unfinished, as for any failure: the client retries the response whole.
           if (endedWithoutAnswer(textBuffer, toolCalls.size, event.finishReason)) {
-            noAnswer = 'empty';
-            if (options.emptyAnswer === 'failed') {
-              pushEvent(emitted, 'response.failed', {
-                response: {
-                  id: getResponseId(),
-                  object: 'response',
-                  model: responseModel,
-                  status: 'failed',
-                  created_at: createdAt,
-                  error: NO_ANSWER_ERROR,
-                  output: [],
-                  output_text: '',
-                  usage: openAIResponsesUsage(event.usage),
-                },
-              });
-              continue;
-            }
+            noAnswer = true;
+            pushFailed(emitted, NO_ANSWER_ERROR, openAIResponsesUsage(event.usage));
+            continue;
           }
           const ending = openAIResponsesEnding(event.finishReason);
           const items = answerItems(ending);
@@ -1153,21 +1154,9 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 
         if (event.type === 'response_error') {
           ensureResponseCreated(emitted, null);
-          if (textBuffer.trim().length === 0 && toolCalls.size === 0) noAnswer = 'cut_off';
+          noAnswer = textBuffer.trim().length === 0 && toolCalls.size === 0;
           // No `.done` events: the partial items never finished, and the client has their deltas.
-          pushEvent(emitted, 'response.failed', {
-            response: {
-              id: getResponseId(),
-              object: 'response',
-              model: responseModel,
-              status: 'failed',
-              created_at: createdAt,
-              error: { code: RESPONSES_ERROR_CODES.get(event.code ?? '') ?? 'server_error', message: event.message },
-              output: [],
-              output_text: '',
-              usage: null,
-            },
-          });
+          pushFailed(emitted, { code: RESPONSES_ERROR_CODES.get(event.code ?? '') ?? 'server_error', message: event.message }, null);
         }
       }
 

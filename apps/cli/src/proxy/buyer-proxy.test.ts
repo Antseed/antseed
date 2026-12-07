@@ -7263,95 +7263,25 @@ test('a conversation known only by its session header leaves the seller that ans
   assert.deepEqual(attempts, [extra.peerId])
 })
 
-test('when the seller a retry goes to answers empty too, the answer ends the turn: the client is not asked to pay for another round', async () => {
+test('a stream that broke before any answer moves its seller back like an empty one; one that broke after text does not', async () => {
   const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
   const attempts: string[] = []
-  ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () => emptyChatStream())
+  const chunk = (delta: Record<string, unknown>) => `data: ${JSON.stringify({ id: 'chatcmpl-x', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`
+  const failure = 'event: error\ndata: {"error":{"message":"upstream failed"}}\n\n'
+  const bodies = [chunk({ role: 'assistant' }) + failure, textChatStream('ok'), chunk({ role: 'assistant', content: 'Half an' }) + failure]
+  ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () => bodies.shift()!)
 
+  // Broken before any answer: the client got nothing from the cheaper seller, so its retry goes to the other.
   assert.equal(await turnEnd(proxy, { key: 'conversation-1' }), 'response.failed')
   clock.advance(1_000)
   assert.equal(await turnEnd(proxy, { key: 'conversation-1' }), 'response.completed')
   assert.deepEqual(attempts, [cheap.peerId, extra.peerId])
-  // One retry per request: the client's next request may be retried again.
-  clock.advance(1_000)
-  assert.equal(await turnEnd(proxy, { key: 'conversation-1' }), 'response.failed')
-})
-
-test('the retry allowance belongs to the request: a new prompt, or a request with no conversation, gets its own', async () => {
-  const clock = makeTestClock()
-  const { cheap } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  ;(proxy as any)._node.sendRequestStream = streamingSellers([], () => emptyChatStream())
-  const prompt = (input: string) => makeProxyRequest({ path: '/v1/responses', headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', stream: true, input, prompt_cache_key: 'conversation-1' } })
-  const end = async (request: ReturnType<typeof makeProxyRequest>) => terminalResponsesEvent((await invokeProxy(proxy, request)).body).type
-
-  assert.equal(await end(prompt('first')), 'response.failed')
-  assert.equal(await end(prompt('second')), 'response.failed')
-  assert.equal(await end(prompt('first')), 'response.completed')
-  // No session and no cache key: the same request is still known when it comes back.
-  assert.equal(await end(streamedResponsesRequest()), 'response.failed')
-  assert.equal(await end(streamedResponsesRequest()), 'response.completed')
-})
-
-test('a stream that broke is not a reason to end the retry\'s empty answer as completed', async () => {
-  const clock = makeTestClock()
-  const { cheap, extra } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  const attempts: string[] = []
-  const broken = `data: ${JSON.stringify({ id: 'chatcmpl-x', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`
-    + 'event: error\ndata: {"error":{"message":"upstream failed"}}\n\n'
-  const bodies = [broken, emptyChatStream()]
-  ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () => bodies.shift()!)
-
-  assert.equal(await turnEnd(proxy, { key: 'conversation-1' }), 'response.failed')
-  clock.advance(1_000)
-  assert.equal(await turnEnd(proxy, { key: 'conversation-1' }), 'response.failed')
-  // The broken seller is still tried after the other.
-  assert.deepEqual(attempts, [cheap.peerId, extra.peerId])
-})
-
-test('an Anthropic seller\'s stream that broke is not a reason to end the retry\'s empty answer as completed either', async () => {
-  const clock = makeTestClock()
-  const { cheap, extra } = makeModelSellers()
-  for (const peer of [cheap, extra]) peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['anthropic-messages'] } } }
-  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  const attempts: string[] = []
-  const frame = (event: Record<string, unknown>) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`
-  const start = frame({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'gpt-5', content: [], usage: { input_tokens: 5, output_tokens: 0 } } })
-  const broken = start + 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n'
-  const empty = start + frame({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 0 } }) + frame({ type: 'message_stop' })
-  const bodies = [broken, empty]
-  ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () => bodies.shift()!)
-
-  assert.equal(await turnEnd(proxy, { key: 'conversation-1' }), 'response.failed')
-  clock.advance(1_000)
-  assert.equal(await turnEnd(proxy, { key: 'conversation-1' }), 'response.failed')
-  assert.deepEqual(attempts, [cheap.peerId, extra.peerId])
-})
-
-test('a request told to retry and never sent again is forgotten, so it costs later requests nothing', async () => {
-  const clock = makeTestClock()
-  const { cheap } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  ;(proxy as any)._node.sendRequestStream = streamingSellers([], () => emptyChatStream())
-  assert.equal(await turnEnd(proxy, { key: 'conversation-1' }), 'response.failed')
-  assert.equal((proxy as any)._emptyAnswerRetries.size, 1)
-  clock.advance(3 * 60_000)
-  ;(proxy as any)._node.sendRequestStream = streamingSellers([], () => textChatStream('ok'))
-  assert.equal(await turnEnd(proxy, { key: 'conversation-2' }), 'response.completed')
-  assert.equal((proxy as any)._emptyAnswerRetries.size, 0)
-})
-
-test('a Chat Completions client is never told to retry, so its empty answer leaves no retry to expect', async () => {
-  const clock = makeTestClock()
-  const { cheap } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  ;(proxy as any)._node.sendRequestStream = streamingSellers([], () => emptyChatStream())
-  const res = await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] } }))
-  assert.equal(res.statusCode, 200)
-  assert.equal((proxy as any)._emptyAnswerRetries.size, 0)
+  // Broken after text: a failure of the stream, which seller health already counts, not an empty answer.
+  assert.equal(await turnEnd(proxy, { key: 'conversation-2' }), 'response.failed')
+  const remembered = [...(proxy as any)._emptyAnswerSellers.values()].map((entry: { peerIds: string[] }) => entry.peerIds)
+  assert.deepEqual(remembered, [[cheap.peerId.toLowerCase()]])
 })
 
 test('the seller is remembered when the client is told to retry, before its stream has closed', async () => {
@@ -7533,38 +7463,6 @@ test('a routing service is still offered the seller that answered empty when it 
   assert.equal(retry.statusCode, 200, retry.body)
   assert.equal(terminalResponsesEvent(retry.body).type, 'response.completed')
   assert.deepEqual(attempts, [cheap.peerId, cheap.peerId])
-})
-
-test('a retry keeps its allowance through every recommendation of a routing service', async () => {
-  const clock = makeTestClock()
-  const { cheap, pricier, extra } = makeModelSellers()
-  const rank: string[] = [cheap.peerId, pricier.peerId, extra.peerId]
-  const client: ModelRoutingClientApi = {
-    listModels: listModelsWith(['gpt-5']),
-    async selectRoute(_request, _peers, context) {
-      return context.candidates
-        .map((candidate) => ({ serviceId: 'gpt-5', peerId: candidate.peerId }))
-        .sort((a, b) => rank.indexOf(a.peerId) - rank.indexOf(b.peerId))
-    },
-  }
-  const proxy = makeBuyerProxyWithPeers([cheap, pricier, extra], [cheap, pricier, extra], permissiveRouter(), clock.now, priceAndTrustPreferences, client)
-  setRouter(proxy, { kind: 'router', service: chatRouterSelection('a', 5).service })
-  const attempts: string[] = []
-  const empty = streamingSellers(attempts, () => emptyChatStream())
-  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: Parameters<typeof empty>[2]) => {
-    // The second seller refuses: the routing service's next recommendation is tried.
-    if (peer.peerId === pricier.peerId) {
-      attempts.push(peer.peerId)
-      return jsonResponse(request.requestId, 503, { error: { message: 'busy' } })
-    }
-    return empty(peer, request, callbacks)
-  }
-  const turn = () => makeProxyRequest({ path: '/v1/responses', headers: { accept: 'text/event-stream' }, body: { model: 'antseed', stream: true, input: 'hello', prompt_cache_key: 'conversation-1' } })
-
-  assert.equal(terminalResponsesEvent((await invokeProxy(proxy, turn())).body).type, 'response.failed')
-  clock.advance(1_000)
-  assert.equal(terminalResponsesEvent((await invokeProxy(proxy, turn())).body).type, 'response.completed')
-  assert.deepEqual(attempts, [cheap.peerId, pricier.peerId, extra.peerId])
 })
 
 test('a refusal is an answer: not retried and not counted against the seller', async () => {

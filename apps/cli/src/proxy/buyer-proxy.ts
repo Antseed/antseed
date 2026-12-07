@@ -4,7 +4,7 @@ import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { buildRoutingServices, findPinnedRoutingService } from './routing-services.js'
 import { readFileSync, watchFile, unwatchFile } from 'node:fs'
 import { telemetryClientTool, telemetryProtocol, traceFor, type BuyerTelemetry, type ConversationKeySource, type SwitchReason } from '../telemetry/buyer.js'
@@ -76,9 +76,7 @@ import { canonicalModelKey } from '@antseed/node/model-identity'
 import {
   createStreamingAdapter,
   detectRequestServiceApiProtocol,
-  type EmptyAnswerEnding,
   extractRequestBodyFields,
-  type NoAnswer,
   type ServiceApiProtocol,
   type StreamingResponseAdapter,
   transformRequest,
@@ -426,32 +424,11 @@ const RECOMMENDATION_FALLBACK_STATUS_CODES = new Set([401, 403, 429, 500, 502, 5
  */
 const GATEWAY_AUTO_ROUTE_RETRYABLE_STATUS_CODES = new Set([...RETRYABLE_STATUS_CODES, 402])
 
-/** How many conversations' empty-answer sellers, and how many requests awaiting their retry, are remembered at once. */
+/** How many conversations' empty-answer sellers are remembered at once. */
 const MAX_EMPTY_ANSWER_ENTRIES = 1_000
 /** How long a conversation's next requests try other sellers before one that just answered it empty. */
 const EMPTY_ANSWER_MEMORY_MS = 10 * 60_000
 const MAX_EMPTY_ANSWER_SELLERS_PER_CONVERSATION = 4
-/** How long a request told to retry an empty answer is expected back. */
-const EMPTY_ANSWER_RETRY_MS = 2 * 60_000
-
-/** JSON with every object's keys sorted: a client may send the same request with its keys in another order. */
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
-  if (value !== null && typeof value === 'object') {
-    const entries = Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`)
-    return `{${entries.join(',')}}`
-  }
-  return JSON.stringify(value) ?? 'null'
-}
-
-/** The same client request, asked again: its buyer, path and body, whatever the order of its keys. */
-function requestRetryKey(request: SerializedHttpRequest): string {
-  const body = parseRequestBodyObject(request.body, request.headers)
-  return createHash('sha256')
-    .update(`${request.headers[BUYER_IDENTITY_HEADER] ?? ''}\0${request.path}\0`)
-    .update(body ? canonicalJson(body) : Buffer.from(request.body))
-    .digest('hex')
-}
 
 /** Keeps a bounded map under its cap by dropping its oldest entry. */
 function capOldest(map: Map<string, unknown>): void {
@@ -838,12 +815,6 @@ type BuyerDispatchContext = {
   routingConversationKey: string | null
   /** The conversation, per paying buyer, that sellers which answered it empty are remembered for. */
   emptyAnswerKey: string | null
-  /**
-   * How this client request ends an empty answer: `completed` when it is the
-   * client asking again after it was told to retry one (decided once, for all
-   * its attempts), and its key (see requestRetryKey), worked out when needed.
-   */
-  emptyAnswerRetry: { ending: EmptyAnswerEnding; key: () => string }
   /** Gateway spend tag of the client request; router purchases and attempts get new IDs and inherit it. */
   spendAttributionTag: string | null
 }
@@ -1530,10 +1501,8 @@ export class BuyerProxy {
   private readonly _routingModels = new RoutingModelsCache()
   private readonly _modelRoutingClient: ModelRoutingClientApi
   private readonly _conversations = new ConversationStore()
-  /** Conversation (per buyer) → the sellers whose answers to it the client got empty or broken, until each answers it again. */
+  /** Conversation (per buyer) → the sellers whose answers to it the client got empty, until each answers it again. */
   private readonly _emptyAnswerSellers = new Map<string, { peerIds: string[]; notedAt: number }>()
-  /** Requests whose client was told to retry an empty answer (see requestRetryKey) → when. */
-  private readonly _emptyAnswerRetries = new Map<string, number>()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -4713,12 +4682,6 @@ export class BuyerProxy {
       : baseSelection
     // Any client's conversation, router or not: its tracked identity, else its prompt-cache key.
     const emptyAnswerConversation = trackedConversationId ?? promptCacheKey(serializedReq)
-    // The same request again, after its client was told to retry an empty
-    // answer: an empty answer this time is likely the model's own, so it ends
-    // the turn rather than make the client pay for round after round of it.
-    let retryKey: string | undefined
-    const retryKeyOf = (): string => (retryKey ??= requestRetryKey(serializedReq))
-    const emptyAnswerEnding: EmptyAnswerEnding = isConversationRequest && this._takeEmptyAnswerRetry(retryKeyOf) ? 'completed' : 'failed'
     const context: BuyerDispatchContext = {
       request: serializedReq, requiredParameters, requestPolicy, signal: clientAbortController.signal,
       systemRoutedModel, conversationIdentity, conversationBody, storedConversation,
@@ -4727,7 +4690,6 @@ export class BuyerProxy {
       // Cache-reuse observations only feed a router, so skip them when none is configured.
       routingConversationKey: activeSelection ? routingConversationKey : null,
       emptyAnswerKey: emptyAnswerConversation ? `${buyerIdentity ?? ''}\0${emptyAnswerConversation}` : null,
-      emptyAnswerRetry: { ending: emptyAnswerEnding, key: retryKeyOf },
       spendAttributionTag,
     }
 
@@ -5061,7 +5023,7 @@ export class BuyerProxy {
     else res.once('finish', () => this._conversations.recordAnswer(conversationId, route))
   }
 
-  /** Sellers whose answers to the conversation the client got empty or broken in the last few minutes. */
+  /** Sellers whose answers to the conversation the client got empty in the last few minutes. */
   private _avoidedSellers(key: string | null): Set<string> {
     const entry = key ? this._emptyAnswerSellers.get(key) : undefined
     if (!entry) return new Set()
@@ -5085,26 +5047,6 @@ export class BuyerProxy {
     if (peerIds.length === 0) return
     this._emptyAnswerSellers.set(key, { peerIds: peerIds.slice(-MAX_EMPTY_ANSWER_SELLERS_PER_CONVERSATION), notedAt })
     capOldest(this._emptyAnswerSellers)
-  }
-
-  /** Whether this request is the client asking again after it was told to retry an empty answer; the allowance is used up. */
-  private _takeEmptyAnswerRetry(retryKey: () => string): boolean {
-    // Oldest first: drop the requests whose client never came back.
-    for (const [key, notedAt] of this._emptyAnswerRetries) {
-      if (this._now() - notedAt <= EMPTY_ANSWER_RETRY_MS) break
-      this._emptyAnswerRetries.delete(key)
-    }
-    if (this._emptyAnswerRetries.size === 0) return false
-    const key = retryKey()
-    const notedAt = this._emptyAnswerRetries.get(key)
-    this._emptyAnswerRetries.delete(key)
-    return notedAt !== undefined && this._now() - notedAt <= EMPTY_ANSWER_RETRY_MS
-  }
-
-  private _noteEmptyAnswerRetry(key: string): void {
-    this._emptyAnswerRetries.delete(key)
-    this._emptyAnswerRetries.set(key, this._now())
-    capOldest(this._emptyAnswerRetries)
   }
 
   /** Send a fixed-model or pinned-seller request without buying a model recommendation. */
@@ -5137,19 +5079,11 @@ export class BuyerProxy {
     const { requiredParameters, requestPolicy, signal, effectivePinnedPeer,
       preferredConversationPeerId, routingConversationKey, emptyAnswerKey } = context
     const emptyAnswerSellers = this._avoidedSellers(emptyAnswerKey)
-    const { ending: emptyAnswer, key: retryKeyOf } = context.emptyAnswerRetry
-    // The client got no answer from this seller: its next requests try others
-    // first. A client told to retry a normal empty answer is expected back
-    // with this request.
-    const onNoAnswer = (peerId: string, expectRetry: boolean): void => {
-      this._setAvoidedSeller(emptyAnswerKey, peerId, true)
-      if (expectRetry) this._noteEmptyAnswerRetry(retryKeyOf())
-    }
-    // Afterwards: a broken answer moves its seller back too, and an answer takes it back.
+    // The client got no answer from this seller: its next requests try others first.
+    const onNoAnswer = (peerId: string): void => this._setAvoidedSeller(emptyAnswerKey, peerId, true)
+    // Afterwards: an answer takes the seller back.
     const noteOutcome = (peerId: string, result: PeerDispatchResult): void => {
-      if (!result.done || result.emptyAnswer) return
-      if (result.interrupted === 'seller') this._setAvoidedSeller(emptyAnswerKey, peerId, true)
-      else if (isDispatchAnswer(result, res.statusCode)) this._setAvoidedSeller(emptyAnswerKey, peerId, false)
+      if (result.done && isDispatchAnswer(result, res.statusCode)) this._setAvoidedSeller(emptyAnswerKey, peerId, false)
     }
     const {
       body: servicePinBody,
@@ -5481,8 +5415,7 @@ export class BuyerProxy {
             {
               gatewayRouted: requestPolicy !== null,
               routingConversationKey,
-              emptyAnswer,
-              onNoAnswer: (expectRetry: boolean) => onNoAnswer(selected.peer.peerId, expectRetry),
+              onNoAnswer: () => onNoAnswer(selected.peer.peerId),
               extraAttempt: !comparisonUsed && index + 1 < candidates.length,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
@@ -5556,7 +5489,7 @@ export class BuyerProxy {
       countFailures(null)
       // An empty answer held back for another seller reaches the client after all.
       if (lastRetry && !lastRetry.done && lastRetry.emptyAnswer && lastRetrySeller) {
-        onNoAnswer(lastRetrySeller, emptyAnswer === 'failed' && hasStreamError(lastRetry.responseHeaders['content-type'], lastRetry.responseBody))
+        onNoAnswer(lastRetrySeller)
       }
       return lastRetry ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
         error: {
@@ -5778,7 +5711,7 @@ export class BuyerProxy {
       router,
       true,
       signal,
-      { routingConversationKey, emptyAnswer, onNoAnswer: (expectRetry: boolean) => onNoAnswer(selectedPeer.peerId, expectRetry), teeBinding },
+      { routingConversationKey, onNoAnswer: () => onNoAnswer(selectedPeer.peerId), teeBinding },
     )
     trace?.noteAttemptResult(result, res.statusCode, Date.now())
     // A router's pick is pinned too: its next pick should not be the same empty seller.
@@ -5941,7 +5874,6 @@ export class BuyerProxy {
     {
       gatewayRouted = false,
       routingConversationKey = null,
-      emptyAnswer = 'failed',
       onNoAnswer = () => {},
       extraAttempt = false,
       attemptTimeoutMs = null,
@@ -5949,14 +5881,8 @@ export class BuyerProxy {
     }: {
       gatewayRouted?: boolean
       routingConversationKey?: string | null
-      /** How a Responses client's translated answer ends when the model gave none. */
-      emptyAnswer?: EmptyAnswerEnding
-      /**
-       * The client is getting no answer from this seller (called before the
-       * answer's end is written); `expectRetry` when it is told to retry a
-       * normal empty answer (a Responses client's `failed`).
-       */
-      onNoAnswer?: (expectRetry: boolean) => void
+      /** The client is getting no answer from this seller (called before the answer's end is written). */
+      onNoAnswer?: () => void
       extraAttempt?: boolean
       /** Give up on this seller if it has not started answering by then, so the next one can be tried. */
       attemptTimeoutMs?: number | null
@@ -6052,7 +5978,7 @@ export class BuyerProxy {
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: latencyMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
       }
-      if (recognizedEmptyAnswer) onNoAnswer(emptyAnswer === 'failed' && hasStreamError(response.headers['content-type'], response.body))
+      if (recognizedEmptyAnswer) onNoAnswer()
       res.writeHead(response.statusCode, responseHeaders)
       res.end(Buffer.from(response.body))
       // A reply with no body is no answer for the client either; it is
@@ -6095,7 +6021,6 @@ export class BuyerProxy {
           streamRequested: transformed.streamRequested,
           fallbackModel: transformed.requestedModel,
           includeReasoning: transformed.includeReasoning,
-          emptyAnswer,
         }) ?? response
       if (transformed.streamRequested) {
         streamResponseAdapter = createStreamingAdapter({
@@ -6103,7 +6028,6 @@ export class BuyerProxy {
           to: strategy.from,
           fallbackModel: transformed.requestedModel,
           includeReasoning: transformed.includeReasoning,
-          emptyAnswer,
         })
         if (!streamResponseAdapter) {
           res.writeHead(502, { 'content-type': 'text/plain' })
@@ -6190,11 +6114,11 @@ export class BuyerProxy {
         let clientStreamBytes = 0
         // A Responses client's adapter judges the answer: its verdict is noted
         // before the end it chose is written, as the client may ask again at once.
-        let noAnswer: NoAnswer | null = null
+        let noAnswer = false
         const noteNoAnswer = (): void => {
-          if (noAnswer !== null || !streamResponseAdapter?.noAnswer) return
+          if (noAnswer || !streamResponseAdapter?.noAnswer) return
           noAnswer = streamResponseAdapter.noAnswer()
-          if (noAnswer !== null) onNoAnswer(noAnswer === 'empty' && emptyAnswer === 'failed')
+          if (noAnswer) onNoAnswer()
         }
         const writeToClient = (bytes: Uint8Array): void => {
           const chunk = Buffer.from(bytes)
@@ -6341,11 +6265,15 @@ export class BuyerProxy {
           // ends normally, but the answer never completed.
           const streamFailed = responseForClient.statusCode < 300
             && hasStreamError(response.headers['content-type'], fullBody)
-          // The adapter's verdict when it judged the answer; otherwise the seller's own stream.
+          // "Empty" is judged two ways. A Responses client's adapter says what
+          // the client was told (its rule, endedWithoutAnswer, leaves out an
+          // answer stopped by the output limit or a filter, and counts a stream
+          // cut off before any answer). Every other client is judged on the
+          // seller's own stream (isEmptyAnswer).
           const streamedEmpty = !streamFailed && responseForClient.statusCode < 300 && (streamResponseAdapter?.noAnswer
-            ? noAnswer !== null
+            ? noAnswer
             : isEmptyAnswer(response.headers['content-type'], fullBody))
-          if (streamedEmpty && !streamResponseAdapter?.noAnswer) onNoAnswer(false)
+          if (streamedEmpty && !streamResponseAdapter?.noAnswer) onNoAnswer()
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
           if (streamedEmpty && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')

@@ -68,14 +68,6 @@ describe('a translated Responses stream with no answer in it', () => {
     expect(events.some((e) => e.type === 'response.output_item.done')).toBe(false);
   });
 
-  it('ends an empty answer as completed when the caller asks for that, but never a stream that broke off', () => {
-    const ends = terminal(responsesEvents(chunk({ role: 'assistant' }) + chunk({}, 'stop') + 'data: [DONE]\n\n', { emptyAnswer: 'completed' }));
-    expect(ends.map((e) => e.type)).toEqual(['response.completed']);
-    // A seller's error frame, then the stream closes: no finish reason.
-    const broken = terminal(responsesEvents(chunk({ role: 'assistant' }) + 'event: error\ndata: {"error":{"message":"upstream failed"}}\n\n', { emptyAnswer: 'completed' }));
-    expect(broken.map((e) => e.type)).toEqual(['response.failed']);
-  });
-
   it('tells its caller how a stream with no answer ended', () => {
     const noAnswerOf = (stream: string): unknown => {
       const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to: 'openai-responses', fallbackModel: 'example-model' })!;
@@ -84,9 +76,11 @@ describe('a translated Responses stream with no answer in it', () => {
       adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true });
       return [beforeEnd, adapter.noAnswer!()];
     };
-    expect(noAnswerOf(chunk({ role: 'assistant' }) + chunk({}, 'stop'))).toEqual([null, 'empty']);
-    expect(noAnswerOf(chunk({ role: 'assistant' }))).toEqual([null, 'cut_off']);
-    expect(noAnswerOf(chunk({ role: 'assistant', content: 'Hi.' }) + chunk({}, 'stop'))).toEqual([null, null]);
+    expect(noAnswerOf(chunk({ role: 'assistant' }) + chunk({}, 'stop'))).toEqual([false, true]);
+    expect(noAnswerOf(chunk({ role: 'assistant' }))).toEqual([false, true]);
+    expect(noAnswerOf(chunk({ role: 'assistant', content: 'Hi.' }) + chunk({}, 'stop'))).toEqual([false, false]);
+    // A stream cut off after text: a failure, but the client got an answer.
+    expect(noAnswerOf(chunk({ role: 'assistant', content: 'Hi.' }))).toEqual([false, false]);
     // Only a Responses client's adapter judges the answer.
     expect(createStreamingAdapter({ from: 'openai-chat-completions', to: 'anthropic-messages' })!.noAnswer).toBeUndefined();
   });
@@ -133,16 +127,16 @@ describe('an Anthropic stream with no answer, rendered for a Responses client', 
     expect(terminal(anthropicEvents('end_turn')).map((e) => e.type)).toEqual(['response.failed']);
   });
 
-  it('ends a stream that broke off as failed, even when the caller asks for completed', () => {
+  it('ends a stream that broke off before any answer as failed, and says it had no answer', () => {
     const stream = frame({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [], usage: { input_tokens: 5, output_tokens: 0 } } })
       + 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}\n\n';
-    const adapter = createStreamingAdapter({ from: 'anthropic-messages', to: 'openai-responses', fallbackModel: 'example-model', emptyAnswer: 'completed' })!;
+    const adapter = createStreamingAdapter({ from: 'anthropic-messages', to: 'openai-responses', fallbackModel: 'example-model' })!;
     const out = [
       ...adapter.adaptChunk({ requestId: 'r', data: encoder.encode(stream), done: false }),
       ...adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
     ].map((c) => decoder.decode(c.data)).join('');
     expect(terminal(parseEvents(out)).map((e) => e.type)).toEqual(['response.failed']);
-    expect(adapter.noAnswer!()).toBe('cut_off');
+    expect(adapter.noAnswer!()).toBe(true);
   });
 
   it('ends an empty text block as failed, and keeps one with text in it', () => {
@@ -159,11 +153,11 @@ describe('an Anthropic stream with no answer, rendered for a Responses client', 
 });
 
 describe('a whole chat answer streamed to a Responses client', () => {
-  const streamed = (message: Record<string, unknown>, emptyAnswer?: 'failed' | 'completed'): ResponsesEvent[] => {
+  const streamed = (message: Record<string, unknown>): ResponsesEvent[] => {
     const body = { id: 'chatcmpl-x', object: 'chat.completion', model: 'example-model', choices: [{ index: 0, message: { role: 'assistant', ...message }, finish_reason: 'stop' }] };
     const out = transformResponse(
       { requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(body)) },
-      { from: 'openai-chat-completions', to: 'openai-responses', streamRequested: true, fallbackModel: 'example-model', ...(emptyAnswer ? { emptyAnswer } : {}) },
+      { from: 'openai-chat-completions', to: 'openai-responses', streamRequested: true, fallbackModel: 'example-model' },
     )!;
     return parseEvents(decoder.decode(out.body));
   };
@@ -174,9 +168,8 @@ describe('a whole chat answer streamed to a Responses client', () => {
     expect(ends[0]!.response!.error!.code).toBe('server_error');
   });
 
-  it('completes an answer with text, an empty answer the caller wants completed, and a refusal', () => {
+  it('completes an answer with text, and a refusal', () => {
     expect(terminal(streamed({ content: 'Hi.' })).map((e) => e.type)).toEqual(['response.completed']);
-    expect(terminal(streamed({ content: '' }, 'completed')).map((e) => e.type)).toEqual(['response.completed']);
     const refusal = terminal(streamed({ content: null, refusal: 'I can not help with that.' }));
     expect(refusal.map((e) => e.type)).toEqual(['response.completed']);
     expect(JSON.stringify(refusal[0]!.response!.output)).toContain('I can not help with that.');

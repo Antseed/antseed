@@ -12,8 +12,6 @@ export {
 } from '@antseed/api-adapter'
 
 export type {
-  EmptyAnswerEnding,
-  NoAnswer,
   ServiceApiRequestTransformOptions,
   ServiceApiRequestTransformResult,
   ServiceApiResponseTransformOptions,
