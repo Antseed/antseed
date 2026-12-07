@@ -1,4 +1,4 @@
-import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { headerValue, isMultipartFormData, nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -40,6 +40,7 @@ import {
   rankModelRoutes,
   rotateEqualReputationHead,
   SellerHealthBook,
+  observedFirstTokenMs,
   orderAdaptiveRoutes,
   reportedSuccessPrior,
   adaptiveFirstTokenTimeoutMs,
@@ -550,12 +551,13 @@ function conversationKeySource(
  */
 function requestShape(request: SerializedHttpRequest): RouteRequestShape & { streamed: boolean } {
   const fields = extractRequestBodyFields(request.headers, request.body)
+  const parsedJson = isMultipartFormData(headerValue(request.headers, 'content-type')) ? undefined : fields
   const cap = [fields?.['max_tokens'], fields?.['max_completion_tokens'], fields?.['max_output_tokens']]
     .find((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
   return {
     inputTokens: Math.round(request.body.length / 4),
     outputTokens: Math.min(cap ?? 400, 2_000),
-    streamed: requestWantsStreaming(request.headers, request.body),
+    streamed: requestWantsStreaming(request.headers, request.body, parsedJson),
   }
 }
 /**
@@ -1967,8 +1969,8 @@ export class BuyerProxy {
     return serviceId ? policyModelKey(serviceId) : null
   }
 
-  private _peerLatency(peerId: string, serviceId: string | null): number | null {
-    return this._sellerHealth.stats(peerId, this._healthServiceKey(serviceId), this._now())?.firstTokenMs ?? null
+  private _peerLatency(peerId: string, serviceId: string | null, streamed = false): number | null {
+    return observedFirstTokenMs(this._sellerHealth.stats(peerId, this._healthServiceKey(serviceId), this._now()), streamed)
   }
 
   private _peerThroughput(peerId: string, serviceId: string | null): number | null {
@@ -2166,6 +2168,7 @@ export class BuyerProxy {
     // seen them do: expected cost of a successful answer, spread across the
     // sellers close to the best. An explicit gateway sort or route chain
     // reorders afterwards, but still tries unhealthy sellers late.
+    const shape = requestShape(request)
     const adaptive = orderAdaptiveRoutes(candidates, (candidate) => ({
       peerId: candidate.peerId,
       serviceId: this._healthServiceKey(candidate.serviceId),
@@ -2179,7 +2182,7 @@ export class BuyerProxy {
       saturated: typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0
         && (this._inFlightBySeller.get(candidate.peerId.toLowerCase()) ?? 0) >= candidate.peer.maxConcurrency,
       reported: candidate.offer.performance ?? null,
-    }), this._sellerHealth, requestShape(request), {
+    }), this._sellerHealth, shape, {
       now,
       affinityKey: input.affinityKey ?? null,
       ...this._adaptiveRouting,
@@ -2204,7 +2207,7 @@ export class BuyerProxy {
         peerId: (candidate) => candidate.peerId,
         totalPrice: (candidate) => modelRouteTotalPrice(candidate),
         trustScore: (candidate) => this._modelTrust(candidate.peer, candidate.serviceId).trust,
-        latencyMs: (candidate) => this._peerLatency(candidate.peerId, candidate.serviceId),
+        latencyMs: (candidate) => this._peerLatency(candidate.peerId, candidate.serviceId, shape.streamed),
         coolingDown: isCooling,
         unhealthy: (candidate) => healthOf(candidate).unhealthy,
       })
@@ -2258,7 +2261,7 @@ export class BuyerProxy {
         basis = reported && reportedSuccessPrior(reported) !== null ? ` (seller reports ${reported.requests} requests in the last hour)` : ' (no data yet)'
       }
       verdict.reasons.push(`success ~${Math.round(health.successProbability * 100)}%${basis}`)
-      const latency = this._peerLatency(candidate.peerId, candidate.serviceId)
+      const latency = this._peerLatency(candidate.peerId, candidate.serviceId, shape.streamed)
       if (latency !== null) verdict.reasons.push(`first token ~${Math.round(latency)}ms`)
       const throughput = this._peerThroughput(candidate.peerId, candidate.serviceId)
       if (throughput !== null) verdict.reasons.push(`~${Math.round(throughput)} tok/s`)

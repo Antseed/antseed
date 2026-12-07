@@ -7154,6 +7154,45 @@ test('peer health lists the speed a seller proved beside the one measured on its
   assert.equal(entry?.tokensPerSecond, null)
 })
 
+test('latency policy sorting and route explanations use measured streaming start time for streaming requests', () => {
+  const clock = makeTestClock()
+  const { cheap: fastStreamer, pricier: slowStreamer } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([fastStreamer, slowStreamer], [fastStreamer, slowStreamer], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  // fastStreamer starts streams in 0.5 s, then serves five long buffered replies (6,000 tokens in 60 s each),
+  // raising its blended firstTokenMs above 5 s. slowStreamer starts streams in 1.5 s.
+  proxy['_recordSellerSuccess'](fastStreamer.peerId, 'gpt-5', { firstTokenMs: 500, streamMs: 1_000, outputTokens: 50, streamed: true })
+  for (let i = 0; i < 5; i += 1) {
+    proxy['_recordSellerSuccess'](fastStreamer.peerId, 'gpt-5', { firstTokenMs: 60_000, outputTokens: 6_000, streamed: false })
+  }
+  for (let i = 0; i < 6; i += 1) {
+    proxy['_recordSellerSuccess'](slowStreamer.peerId, 'gpt-5', { firstTokenMs: 1_500, streamMs: 1_000, outputTokens: 50, streamed: true })
+  }
+
+  const streamReq: SerializedHttpRequest = {
+    requestId: 'req-stream-latency',
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] })),
+  }
+  const planned = proxy['_planModelRoutes']({
+    modelPeers: [fastStreamer, slowStreamer],
+    modelPlans: new Map(),
+    request: streamReq,
+    requestProtocol: 'openai-chat-completions',
+    requestedService: 'gpt-5',
+    explicitProvider: null,
+    requiredParameters: [],
+    requestPolicy: { sort: 'latency' },
+    preferredPeerId: null,
+    deterministic: true,
+  })
+  assert.equal(planned.candidates[0]?.peerId, fastStreamer.peerId)
+  const fastVerdict = planned.verdicts.find((v) => v.peer.peerId === fastStreamer.peerId)
+  assert.equal(fastVerdict?.selection?.firstTokenMs, 500)
+  assert.ok(fastVerdict?.reasons.includes('first token ~500ms'))
+})
+
 test('a stream that breaks after its headers does not prove an earlier rejection, and counts against the broken seller', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()

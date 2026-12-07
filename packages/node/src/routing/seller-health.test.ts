@@ -313,12 +313,35 @@ describe('seller health', () => {
     expect(streamed.scores.get(b)!.expectedSeconds).toBeCloseTo(1.5 + 8);
     expect(streamed.ordered.map((s) => s.peerId[0])).toEqual(['a', 'b']);
     expect(streamed.pool.map((s) => s.peerId[0])).toContain('a');
+  });
 
-    // A slow measured streaming start (10 s) also keeps its 40 s streaming timeout after fast buffered replies.
+  it('keeps the measured streaming timeout after fast buffered replies', () => {
+    const book = new SellerHealthBook();
     const c = seller('c', 0, 0);
     for (let i = 0; i < 2; i += 1) streamedAt(book, c, 50, 10_000);
     unstreamed(book, c, 64, 600, 5);
-    expect(adaptiveFirstTokenTimeoutMs(book.stats(c.peerId, 'model-x', NOW), 400, true)).toBe(40_000);
+    expect(adaptiveFirstTokenTimeoutMs(book.stats(c.peerId, c.serviceId, NOW), 400, true)).toBe(40_000);
+  });
+
+  it('network start-time fallback follows the request mode so unmeasured sellers do not jump ahead on buffered requests', () => {
+    const book = new SellerHealthBook();
+    const known = seller('a', 0, 0), unknown = seller('b', 0, 0);
+    // Known seller streams at 50 tok/s after 0.5 s, then answers five slow-start buffered replies (1,000 tokens in 40 s).
+    streamedAt(book, known, 50, 500);
+    unstreamed(book, known, 1_000, 40_000, 5);
+    const knownStats = book.stats(known.peerId, known.serviceId, NOW)!;
+    expect(knownStats.firstTokenMs!).toBeGreaterThan(15_000);
+    expect(knownStats.streamFirstTokenMs).toBeCloseTo(500);
+
+    // Buffered request: unmeasured seller inherits the blended start median (~16.7 s), not 0.5 s, so known stays first.
+    const buffered = for500Tokens(book, [unknown, known], { spreadTolerance: 0 }, false);
+    expect(buffered.seconds(unknown)).toBeCloseTo(knownStats.firstTokenMs! / 1000 + 500 / 50);
+    expect(buffered.order).toEqual(['a', 'b']);
+
+    // Streaming request: unmeasured seller inherits the streaming start median (0.5 s).
+    const streamed = for500Tokens(book, [unknown, known], { spreadTolerance: 0 }, true);
+    expect(streamed.seconds(unknown)).toBeCloseTo(0.5 + 500 / 50);
+    expect(streamed.order).toEqual(['a', 'b']);
   });
 
   it('accepts caller-constructed SellerHealthStats without provenTokensPerSecond', () => {

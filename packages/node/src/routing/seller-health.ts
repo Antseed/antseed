@@ -54,11 +54,7 @@ export const MAX_REPORTED_SUCCESS_PRIOR = 0.95
 const SELLER_WIDE_WEIGHT = 0.5
 const DEFAULT_FIRST_TOKEN_MS = 4_000
 const DEFAULT_TOKENS_PER_SECOND = 50
-/**
- * Of a non-streamed answer's time, the least counted as waiting for its start, so a generation time estimated
- * at a speed no higher than the answer itself proves (it then fills the whole answer, or more) never makes the
- * start 0 ms. Small, so the expected time routing builds on it rises by at most this share of the answer's time.
- */
+/** Minimum share of a buffered reply attributed to waiting for its start. */
 const NON_STREAMED_MIN_START_SHARE = 0.1
 /**
  * One answer proves at most this many times the speed the buyer's record already counted for the seller (its
@@ -198,15 +194,11 @@ export class SellerHealthBook {
           next.tokensPerSecond = ema(stats.tokensPerSecond, outputTokens / (streamMs / 1000))
         }
       } else if (firstTokenMs !== null) {
-        // Only the whole duration is known: take out the generation time at
-        // the speed counted for the seller to estimate when the answer would
-        // have started. At least a share of the answer's time counts as its
-        // start, so a generation time that fills the whole answer never makes
-        // it 0 ms.
         const durationMs = firstTokenMs
-        // Use the updated speed so this answer can inform its own start estimate.
+        // The buffered timing covers the whole reply; use the speed updated by this sample to split it.
         const generationMs = estimateGenerationMs(outputTokens, countedTokensPerSecond(next, DEFAULT_TOKENS_PER_SECOND))
-        next.firstTokenMs = ema(stats.firstTokenMs, Math.max(durationMs * NON_STREAMED_MIN_START_SHARE, durationMs - generationMs))
+        const estimatedStartMs = Math.max(durationMs * NON_STREAMED_MIN_START_SHARE, durationMs - generationMs)
+        next.firstTokenMs = ema(stats.firstTokenMs, estimatedStartMs)
       }
       return next
     })
@@ -382,11 +374,16 @@ function median(values: number[]): number | null {
   return sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2
 }
 
+/** Local start-time observation: prefers directly measured streaming starts for streaming requests. */
+export function observedFirstTokenMs(stats: SellerHealthStats | null, streamed = false): number | null {
+  return (streamed ? stats?.streamFirstTokenMs : null) ?? stats?.firstTokenMs ?? null
+}
+
 /** Typical speed among sellers the buyer has measured, used for sellers it has not. */
-export function networkSpeed(stats: Array<SellerHealthStats | null>): NetworkSpeed {
+export function networkSpeed(stats: Array<SellerHealthStats | null>, streamed = false): NetworkSpeed {
   return {
     firstTokenMs: median(stats.flatMap((entry) => {
-      const ms = entry?.streamFirstTokenMs ?? entry?.firstTokenMs
+      const ms = observedFirstTokenMs(entry, streamed)
       return ms != null ? [ms] : []
     })) ?? DEFAULT_FIRST_TOKEN_MS,
     tokensPerSecond: median(stats.flatMap((entry) => entry?.tokensPerSecond != null ? [entry.tokensPerSecond] : [])) ?? DEFAULT_TOKENS_PER_SECOND,
@@ -402,7 +399,7 @@ export function scoreAdaptiveRoute(
   timeValueUsdPerSecond = DEFAULT_TIME_VALUE_USD_PER_SECOND,
 ): AdaptiveRouteScore {
   const probability = successProbability(stats, reportedSuccessPrior(input.reported) ?? SELLER_SUCCESS_PRIOR)
-  const firstTokenMs = (shape.streamed ? stats?.streamFirstTokenMs : null) ?? stats?.firstTokenMs ?? input.reported?.firstTokenMsP50 ?? network.firstTokenMs
+  const firstTokenMs = observedFirstTokenMs(stats, shape.streamed) ?? input.reported?.firstTokenMsP50 ?? network.firstTokenMs
   const fallbackSpeed = input.reported?.tokensPerSecondP50 ?? network.tokensPerSecond
   const tokensPerSecond = shape.streamed && stats?.tokensPerSecond != null
     ? stats.tokensPerSecond
@@ -477,7 +474,7 @@ export function orderAdaptiveRoutes<T>(
     const { peerId, serviceId } = inputs.get(candidate)!
     return [candidate, book.stats(peerId, serviceId, now)]
   }))
-  const network = networkSpeed([...stats.values()])
+  const network = networkSpeed([...stats.values()], shape.streamed === true)
   const scores = new Map(candidates.map((candidate) => [
     candidate,
     scoreAdaptiveRoute(inputs.get(candidate)!, stats.get(candidate)!, shape, network, now, options.timeValueUsdPerSecond),
@@ -577,7 +574,7 @@ function rendezvousPick<T>(pool: T[], weights: number[], peerId: (candidate: T) 
  */
 export function adaptiveFirstTokenTimeoutMs(stats: SellerHealthStats | null, expectedOutputTokens: number, streamed: boolean): number | null {
   if (!stats || stats.successes < 2) return null
-  const firstTokenMs = (streamed ? stats.streamFirstTokenMs : null) ?? stats.firstTokenMs
+  const firstTokenMs = observedFirstTokenMs(stats, streamed)
   if (firstTokenMs === null) return null
   // A timeout that is too short fails an answer that would have come, and the
   // expected tokens are a guess: count only a speed measured on streams, not
