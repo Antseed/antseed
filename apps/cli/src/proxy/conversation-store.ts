@@ -64,7 +64,7 @@ export const WARM_RETENTION_MS = 5 * 60_000
 /** A chat whose encoded `(buyerIdentity, id)` key is longer than this is not stored. */
 export const MAX_CONVERSATION_KEY_LENGTH = 1_024
 /** Longer route strings (`<peerId>@<service>`) are not kept in memory across the warm tier. */
-const MAX_ROUTE_LENGTH = 512
+export const MAX_ROUTE_LENGTH = 512
 const MAX_LABEL_CHARS = 120
 
 function boundedRoute(value: string | null | undefined): string | null {
@@ -159,6 +159,7 @@ export class ConversationStore {
 
   /** Current route generation for a chat; increases whenever the user changes or deletes its route. */
   generation(id: string, buyerIdentity?: string): number {
+    this._prune()
     const key = entryKey(id, buyerIdentity)
     const entry = this._entries.get(key)
     return entry ? entry.generation : (this._deletedGenerations.get(key) ?? 0)
@@ -395,10 +396,11 @@ export class ConversationStore {
     // A cleared pin has no peer to attribute, so the source resets with it.
     const nextSource: 'auto' | 'user' = nextPin ? peerSource : 'auto'
     const nextSelection = nextPin && nextSource === 'user' ? null : existing.routingSelection
-    if (existing.pinnedModel === nextPin
+    if (nextPin !== null
+      && existing.pinnedModel === nextPin
       && existing.peerSource === nextSource
       && existing.routingSelection === nextSelection
-      && (nextPin !== null || entry.lastAnsweredBy === null)) {
+      && (nextSource === 'user' || entry.lastAnsweredBy === null || entry.lastAnsweredBy === nextPin)) {
       return existing
     }
     const record: StoredConversation = {

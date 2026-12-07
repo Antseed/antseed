@@ -3234,6 +3234,20 @@ test('a stale direct-path turn held in preflight does not write back a cleared r
   }
 })
 
+test('a pinned chat whose warm overflow expired is tracked again on its first turn back', async () => {
+  const clock = makeTestClock()
+  const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
+  assert.equal(await turn('reborn-pin', {}, `${other.peerId}@kimi-k3`), other.peerId)
+  await crowdOut('crowd')
+  clock.advance(5 * 60_000)
+
+  // No store read before the turn arrives: generation() must prune expired overflow first.
+  assert.equal(await turn('reborn-pin'), ranked.peerId)
+  const store = conversationStoreForTest(proxy)
+  assert.notEqual(store.get('vpr:reborn-pin'), null)
+  assert.equal(store.lastAnsweredBy('vpr:reborn-pin'), `${ranked.peerId}@kimi-k3`)
+})
+
 test('BuyerProxy does not forward the Expect header to the seller', async () => {
   const peer = makePeer('c', ['openai'])
   peer.providerServiceApiProtocols = {
