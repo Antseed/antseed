@@ -7397,14 +7397,17 @@ test(`an untimed attempt to a silent seller still fails over at the seller's own
   // A seller that usually starts in a second: its own deadline is 30 s.
   const { clock, cheap, pricier, proxy } = proxyWithSeller(t)
   const attempts: string[] = []
+  let failoverAt = 0
+  const startedAt = Date.now()
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
     attempts.push(peer.peerId)
     if (peer.peerId === cheap.peerId) {
-      // Skipping first-token attribution must never disable adaptive failover.
+      // Skipping first-token attribution must never disable or stretch adaptive failover.
       options.onSellerStart?.(null)
       await abortableSleep(5 * 60_000, options.signal)
     } else {
-      options.onSellerStart?.(Date.now())
+      failoverAt = Date.now()
+      options.onSellerStart?.(failoverAt)
     }
     return jsonResponse(request.requestId, 200, answer())
   }
@@ -7413,6 +7416,7 @@ test(`an untimed attempt to a silent seller still fails over at the seller's own
 
   assert.equal(res.statusCode, 200)
   assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
+  assert.equal(failoverAt - startedAt, 30_000)
   assert.match(sellerHealthOf(proxy, cheap, clock.now()).lastFailureReason, /no answer within 30s/)
 })
 

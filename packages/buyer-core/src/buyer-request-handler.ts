@@ -93,11 +93,10 @@ export interface RequestExecutionOptions {
    */
   channelBinding?: string;
   /**
-   * Called as each attempt goes out, with the time to measure the seller's answer from: the
-   * attempt's send, so a 402 and the channel it opens are not timed. Null when the seller's opening
-   * reserve is not confirmed yet, so the seller may hold the attempt while it mines and the answer
-   * is not timed. The state is read as the attempt goes out. Called before each attempt goes out;
-   * if a 402 negotiation returns an answer without retrying, there is no further call.
+   * Called right before each attempt goes out, with the time to measure the seller's answer from,
+   * so a 402 and the channel it opens are not timed. Null when the seller's opening reserve is not
+   * confirmed yet (so the seller may hold the attempt while it mines) or when reading that state
+   * throws. If a 402 negotiation returns an answer without retrying, there is no further call.
    */
   onSellerStart?: (startedAt: number | null) => void;
   /**
@@ -548,7 +547,6 @@ export class BuyerRequestHandler {
       attemptSent = true;
     });
 
-    // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest).
     // A control-plane call is never charged, so it is not named to the payment manager.
     const paidRequestId = negotiator ? req.requestId : undefined;
     // Provider video APIs may use HTTP 402 for their own errors; only start
