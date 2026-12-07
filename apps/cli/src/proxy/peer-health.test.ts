@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   recordPeerFailureEntry,
   clearPeerHealthEntry,
+  markPeerAnswered,
   isCoolingDown,
   parsePersistedPeerHealth,
   prunePeerHealth,
@@ -126,6 +127,15 @@ test('a success clears the streak and releases the cooldown', () => {
   assert.equal(recovered.cooldownUntil, 0)
   assert.equal(recovered.lastSuccessAt, cooling.lastFailureAt + 1_000)
   assert.equal(isCoolingDown(recovered, recovered.lastSuccessAt), false)
+})
+
+test('an answer that shows reach but not recovery stamps it and keeps the streak and cooldown', () => {
+  const cooling = escalatingFailures(3)
+  const reached = markPeerAnswered(cooling, cooling.lastFailureAt + 1_000)
+  assert.deepEqual(reached, { ...cooling, lastSuccessAt: cooling.lastFailureAt + 1_000 })
+  assert.equal(isCoolingDown(reached, reached.lastSuccessAt), true)
+  assert.equal(markPeerAnswered(undefined, NOW).lastSuccessAt, NOW, 'a peer with no entry gets one')
+  assert.equal(markPeerAnswered(undefined, NOW).failureStreak, 0)
 })
 
 test('isCoolingDown rejects an impossibly distant cooldown', () => {

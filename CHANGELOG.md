@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- CLI: the buyer proxy reads a seller's stream as it arrives, in memory that does not grow with the stream, instead of reading the whole body afterwards. A stream longer than 4 MiB is now judged like any other: one cut off before its end signal counts against its seller instead of as an answer, and its finish reason is recorded. A streamed answer that carries an error event now also tells the buyer's router plugin the request failed. A seller cooling down after failures that sends a stream that is cut off or carries an error stays cooling down; only a whole answer ends its cooldown. A stream a seller sends without a content type is read as the SSE it is served as by every check, so an empty one counts as an empty answer like any other.
+
 ### Fixed
 
 - Sellers (`@antseed/node`, CLI): a seller no longer closes a buyer's channel because a top-up it sent was reported as dropped or replaced although it landed on chain. Before treating such a top-up as failed, the seller reads the channel; when it is active, not asked to close and its deposit holds the new amount, the seller takes the new ceiling from the chain and keeps serving. A deposit still short of the new amount is read once more about 2 seconds later, since the RPC node that answered may be a block behind. Otherwise, or when the read fails, it blocks and closes the channel as before.

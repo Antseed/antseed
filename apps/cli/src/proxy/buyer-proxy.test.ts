@@ -35,6 +35,8 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore } from './conversation-store.js'
+import { isCoolingDown } from './peer-health.js'
+import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
@@ -7792,6 +7794,13 @@ const FINISH_FRAME = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\
 /** An answer cut off after its first text; the same answer, ended with its finish reason and `[DONE]`. */
 const UNFINISHED_FRAMES = [ROLE_FRAME, TEXT_FRAME]
 const COMPLETE_FRAMES = [...UNFINISHED_FRAMES, FINISH_FRAME, 'data: [DONE]\n\n']
+/** About 5 MiB of `frame`, repeated: longer than any stream the buyer once read whole. */
+const overFourMiB = (frame: string): string => frame.repeat(Math.ceil((5 * 1024 * 1024) / frame.length))
+const LONG_TEXT_FRAMES = overFourMiB(`data: ${JSON.stringify({ choices: [{ delta: { content: 'x'.repeat(1000) } }] })}\n\n`)
+const ANTHROPIC_START_FRAME = `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { type: 'message', content: [] } })}\n\n`
+const LONG_ANTHROPIC_TEXT_FRAMES = overFourMiB(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x'.repeat(1000) } })}\n\n`)
+const RESPONSES_CREATED_FRAME = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { status: 'in_progress', output: [] } })}\n\n`
+const LONG_RESPONSES_TEXT_FRAMES = overFourMiB(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'x'.repeat(1000) })}\n\n`)
 
 test('a stream that ends without its end signal counts against its seller, not as an answer', async () => {
   const clock = makeTestClock()
@@ -7859,6 +7868,41 @@ const pinnedStreamCases: Array<{ name: string; frames: string[]; headers?: Recor
   },
   { name: 'a stream sent without a content type and cut off also counts against its seller', frames: UNFINISHED_FRAMES, headers: {}, failures: 1, successes: 0 },
   {
+    name: 'a pinned seller whose chat stream ends unfinished after more than 4 MiB has it counted against it, and the router is told it failed',
+    frames: [ROLE_FRAME, LONG_TEXT_FRAMES],
+    failures: 1,
+    successes: 0,
+    routerSuccess: false,
+  },
+  {
+    name: 'a pinned seller whose Anthropic stream ends unfinished after more than 4 MiB has it counted against it',
+    frames: [ANTHROPIC_START_FRAME, LONG_ANTHROPIC_TEXT_FRAMES],
+    failures: 1,
+    successes: 0,
+    routerSuccess: false,
+  },
+  {
+    name: 'a pinned seller whose Responses stream ends unfinished after more than 4 MiB has it counted against it',
+    frames: [RESPONSES_CREATED_FRAME, LONG_RESPONSES_TEXT_FRAMES],
+    failures: 1,
+    successes: 0,
+    routerSuccess: false,
+  },
+  {
+    name: 'a chat stream longer than 4 MiB with its finish reason and [DONE] is an answer',
+    frames: [ROLE_FRAME, LONG_TEXT_FRAMES, FINISH_FRAME, 'data: [DONE]\n\n'],
+    failures: 0,
+    successes: 1,
+    routerSuccess: true,
+  },
+  {
+    name: 'a pinned seller whose stream carries an error event has it counted against it, and the router is told it failed',
+    frames: [ROLE_FRAME, TEXT_FRAME, 'event: error\ndata: upstream failed\n\n'],
+    failures: 1,
+    successes: 0,
+    routerSuccess: false,
+  },
+  {
     name: 'a stream that stops at the output cap, with its finish reason, is an answer',
     frames: [ROLE_FRAME, TEXT_FRAME, 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'],
     failures: 0,
@@ -7887,6 +7931,40 @@ for (const { name, frames, headers, failures, successes, routerSuccess } of pinn
   })
 }
 
+test('a cooling seller whose stream is cut off or carries an error was reached, but stays cooling until it answers whole', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._cachedPeers = [cheap, pricier]
+  ;(proxy as any)._peerHealth.set(cheap.peerId, {
+    failureStreak: 3,
+    windowStartedAt: clock.now(),
+    episodeStartedAt: clock.now(),
+    cooldownUntil: clock.now() + 60_000,
+    lastFailureAt: clock.now(),
+    lastSuccessAt: 0,
+    lastReason: 'request-failed',
+  })
+  const send = (frames: string[]) => {
+    clock.advance(1_000)
+    ;(proxy as any)._node.sendRequestStream = streamingSeller(frames)
+    return invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': cheap.peerId }, body: { model: 'gpt-5', messages: [], stream: true } }))
+  }
+  const errorFrames = [ROLE_FRAME, TEXT_FRAME, 'event: error\ndata: upstream failed\n\n']
+  for (const [label, frames] of [['cut off', UNFINISHED_FRAMES], ['an error event', errorFrames]] as const) {
+    assert.equal((await send([...frames])).statusCode, 200)
+    const entry = healthOf(proxy, cheap)
+    assert.equal(isCoolingDown(entry, clock.now()), true, `${label}: still cooling`)
+    assert.equal(entry.failureStreak, 3, `${label}: the streak stays`)
+    assert.equal(entry.lastSuccessAt, clock.now(), `${label}: its answer is stamped`)
+    assert.equal((proxy as any)._cachedPeers[0].lastReachedAt, clock.now(), `${label}: it was reached`)
+    assert.equal((proxy as any)._attribution._lastSuccessByPeer.get(cheap.peerId), clock.now(), `${label}: proof the buyer's own side works`)
+  }
+  assert.equal((await send(COMPLETE_FRAMES)).statusCode, 200)
+  assert.equal(isCoolingDown(healthOf(proxy, cheap), clock.now()), false, 'a whole answer releases the cooldown')
+  assert.equal(healthOf(proxy, cheap).failureStreak, 0)
+})
+
 test('a seller a routing service named, whose stream ends unfinished, does not become the chat\'s route', async () => {
   const { proxy, peers, store } = makeConversationRoutingFixture()
   const priorRoute = `${peers[1]!.peerId}@model-b`
@@ -7902,4 +7980,52 @@ test('a seller a routing service named, whose stream ends unfinished, does not b
   assert.equal(store.get('vpr:chat-a')?.pinnedModel, priorRoute, 'the chat keeps its route')
   assert.equal((await turn(COMPLETE_FRAMES)).statusCode, 200)
   assert.equal(store.get('vpr:chat-a')?.pinnedModel, `${peers[0]!.peerId}@model-a`, 'a whole answer from it does make it the route')
+})
+
+/** A Messages stream request through the buyer proxy to a Chat Completions seller streaming `body`; with what each dispatch returned, and every stream summary read. */
+async function adaptedLongStream(body: string) {
+  const peer = makePeer('a', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'example-model': ['openai-chat-completions'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer])
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub([body, ''])
+  const results: unknown[] = []
+  const dispatch = (proxy as any)._dispatchToPeer.bind(proxy)
+  ;(proxy as any)._dispatchToPeer = async (...args: unknown[]) => {
+    const result = await dispatch(...args)
+    results.push(result)
+    return result
+  }
+  const summaries: SseStreamSummary[] = []
+  const finish = SseStreamTracker.prototype.finish
+  SseStreamTracker.prototype.finish = function (this: SseStreamTracker) {
+    const summary = finish.call(this)
+    summaries.push(summary)
+    return summary
+  }
+  try {
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/messages',
+      headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': peer.peerId },
+      body: { model: 'example-model', max_tokens: 4096, messages: [{ role: 'user', content: 'hello' }] },
+    }))
+    return { res, results, summaries }
+  } finally {
+    SseStreamTracker.prototype.finish = finish
+  }
+}
+
+test('an adapted stream longer than 4 MiB is read whole on both sides', async () => {
+  const text = overFourMiB(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'x'.repeat(1000) }, finish_reason: null }] })}\n\n`)
+  const whole = await adaptedLongStream(ROLE_FRAME + text + FINISH_FRAME + 'data: [DONE]\n\n')
+  assert.equal(whole.res.statusCode, 200)
+  assert.ok(whole.res.body.length > 4 * 1024 * 1024, 'the client got all of it, rewritten')
+  assert.match(whole.res.body.slice(-200), /event: message_stop/)
+  assert.deepEqual(whole.results, [{ done: true, outcome: 'completed' }])
+  // The seller's stream, then what the client got: each read to its end.
+  assert.equal(whole.summaries.length, 2)
+  assert.deepEqual(whole.summaries.map((summary) => [summary.streamState, summary.finishReason]), [['answered', 'stop'], ['answered', 'stop']])
+
+  const cut = await adaptedLongStream(ROLE_FRAME + text)
+  assert.deepEqual(cut.results, [{ done: true, outcome: 'seller-interrupted', reason: 'missing-end-signal' }])
+  assert.equal(cut.summaries[0]!.streamState, 'unfinished')
 })

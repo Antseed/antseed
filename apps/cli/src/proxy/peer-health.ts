@@ -144,6 +144,14 @@ export function clearPeerHealthEntry(
   }
 }
 
+/** Stamp an answer from the peer, leaving its streak and cooldown as they are. */
+export function markPeerAnswered(
+  previous: PeerHealthEntry | undefined,
+  now: number,
+): PeerHealthEntry {
+  return { ...(previous ?? emptyEntry()), lastSuccessAt: now }
+}
+
 export function isCoolingDown(entry: PeerHealthEntry | undefined, now: number): boolean {
   if (!entry || entry.cooldownUntil <= now) return false
   // A corrupt or clock-skewed future value must not hold a peer hostage.

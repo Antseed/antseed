@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { hasStreamError, isEmptyAnswer, streamAnswerState } from './response-quality.js'
+import { hasStreamError, isEmptyAnswer, SseStreamTracker, streamAnswerState } from './response-quality.js'
 
 const json = (value: unknown): Uint8Array => Buffer.from(JSON.stringify(value))
 const sse = (...events: unknown[]): Uint8Array => Buffer.from(events.map((event) => `data: ${typeof event === 'string' ? event : JSON.stringify(event)}\n\n`).join(''))
@@ -106,10 +106,10 @@ test('what a client got from a stream: a whole answer, an empty one, no events, 
   const cutBeforeTheBlankLine = Buffer.from(`data: ${JSON.stringify(chat({ content: 'hi' }))}\n\ndata: ${JSON.stringify(chat({}, 'stop'))}\n`)
   assert.equal(streamAnswerState(SSE_TYPE, cutBeforeTheBlankLine), 'unfinished')
   assert.equal(streamAnswerState(SSE_TYPE, sse({ type: 'message_stop' })), 'empty', 'an Anthropic stream that only ends')
-  // What it does not read counts as an answer: another format, a body too long, a cut at the output cap.
+  // What it does not read counts as an answer: another format, a cut at the output cap.
   assert.equal(streamAnswerState(SSE_TYPE, sse({ unknown: 'shape' })), 'answered')
   assert.equal(streamAnswerState(JSON_TYPE, json({ choices: [{ message: { content: '' } }] })), 'answered')
-  assert.equal(streamAnswerState(SSE_TYPE, Buffer.alloc(4 * 1024 * 1024 + 1, 0x20)), 'answered')
+  assert.equal(streamAnswerState(SSE_TYPE, Buffer.alloc(4 * 1024 * 1024 + 1, 0x20)), 'no_events', 'a body longer than 4 MiB is read too: this one has no event')
   assert.equal(streamAnswerState(SSE_TYPE, sse(chat({ content: '' }, 'length'))), 'answered')
 })
 
@@ -128,4 +128,232 @@ test('a stream cut off before any text is unfinished; only one that ended with n
   assert.equal(streamAnswerState(SSE_TYPE, sse(chat({ reasoning_content: 'thinking' }))), 'unfinished', 'only reasoning')
   assert.equal(streamAnswerState(SSE_TYPE, sse({ type: 'message_start', message: { type: 'message', content: [] } })), 'unfinished', 'an Anthropic stream that only opened')
   assert.equal(streamAnswerState(SSE_TYPE, sse(chat({ role: 'assistant', content: '' }), chat({}, 'stop'))), 'empty')
+})
+
+/** About 5 MiB of one SSE frame, repeated: longer than any body this module once read whole. */
+function overFourMiB(frame: string): string {
+  return frame.repeat(Math.ceil((5 * 1024 * 1024) / frame.length))
+}
+const LONG_TEXT = 'x'.repeat(1000)
+const chatFrame = (delta: object, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
+const anthropicFrame = (event: object) => `event: ${(event as { type: string }).type}\ndata: ${JSON.stringify(event)}\n\n`
+const responsesFrame = (event: object) => `event: ${(event as { type: string }).type}\ndata: ${JSON.stringify(event)}\n\n`
+const LONG_CHAT = chatFrame({ role: 'assistant', content: '' }) + overFourMiB(chatFrame({ content: LONG_TEXT }))
+const LONG_ANTHROPIC = anthropicFrame({ type: 'message_start', message: { type: 'message', content: [] } })
+  + anthropicFrame({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+  + overFourMiB(anthropicFrame({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: LONG_TEXT } }))
+const LONG_RESPONSES = responsesFrame({ type: 'response.created', response: { status: 'in_progress', output: [] } })
+  + overFourMiB(responsesFrame({ type: 'response.output_text.delta', delta: LONG_TEXT }))
+
+test('a stream longer than 4 MiB cut off before its end signal is unfinished, in every protocol', () => {
+  assert.equal(streamAnswerState(SSE_TYPE, Buffer.from(LONG_CHAT)), 'unfinished', 'OpenAI chat')
+  assert.equal(streamAnswerState(SSE_TYPE, Buffer.from(LONG_ANTHROPIC)), 'unfinished', 'Anthropic messages')
+  assert.equal(streamAnswerState(SSE_TYPE, Buffer.from(LONG_RESPONSES)), 'unfinished', 'OpenAI Responses')
+})
+
+/** Every check of one stream, fed in chunks of `size` bytes (the whole body when not given). */
+function summarize(body: string | Uint8Array, size?: number, contentType = SSE_TYPE) {
+  const bytes = typeof body === 'string' ? Buffer.from(body) : body
+  const tracker = new SseStreamTracker(contentType)
+  const step = size ?? Math.max(1, bytes.length)
+  for (let at = 0; at < bytes.length; at += step) tracker.feed(bytes.subarray(at, at + step))
+  return tracker.finish()
+}
+
+test('a stream longer than 4 MiB that ends with its end signal is a whole answer, with its finish reason', () => {
+  const chat = summarize(LONG_CHAT + chatFrame({}, 'stop') + 'data: [DONE]\n\n')
+  assert.equal(chat.streamState, 'answered')
+  assert.equal(chat.finishReason, 'stop')
+  assert.equal(chat.classifySeller(false), 'other')
+  const anthropic = summarize(LONG_ANTHROPIC + anthropicFrame({ type: 'message_delta', delta: { stop_reason: 'max_tokens' } }) + anthropicFrame({ type: 'message_stop' }))
+  assert.equal(anthropic.streamState, 'answered')
+  assert.equal(anthropic.finishReason, 'length')
+})
+
+/** A Responses output item with `count` KiB of text. */
+const bigMessage = (count: number) => ({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'y'.repeat(count * 1024) }] })
+const FUNCTION_CALL = { type: 'function_call', call_id: 'call_1', name: 'lookup', arguments: '{}' }
+
+test('a Responses stream whose last event is itself larger than 4 MiB is read to its end', () => {
+  for (const withEventLine of [true, false]) {
+    const last = (event: object) => withEventLine ? responsesFrame(event) : `data: ${JSON.stringify(event)}\n\n`
+    const completed = (output: object[]) => last({ type: 'response.completed', response: { status: 'completed', output } })
+    const text = summarize(LONG_RESPONSES + completed([bigMessage(5 * 1024)]))
+    assert.equal(text.streamState, 'answered', `text (event line: ${withEventLine})`)
+    assert.equal(text.finishReason, 'stop')
+    assert.equal(text.hasError, false)
+    const tool = summarize(LONG_RESPONSES + completed([bigMessage(5 * 1024), FUNCTION_CALL]))
+    assert.equal(tool.streamState, 'answered')
+    assert.equal(tool.finishReason, 'tool_call', `a tool call after 5 MiB of output (event line: ${withEventLine})`)
+    // Cut off inside that last event: it never arrived.
+    const cut = Buffer.from(LONG_RESPONSES + completed([bigMessage(5 * 1024)]))
+    assert.equal(summarize(cut.subarray(0, cut.length - 3)).streamState, 'unfinished')
+  }
+})
+
+test('a Responses stream ending with a response.incomplete larger than 4 MiB is an answer cut at its output cap', () => {
+  // The reason comes after the 5 MiB output, as a seller may order it.
+  const incomplete = responsesFrame({ type: 'response.incomplete', response: { status: 'incomplete', output: [bigMessage(5 * 1024)], incomplete_details: { reason: 'max_output_tokens' } } })
+  const summary = summarize(LONG_RESPONSES + incomplete)
+  assert.equal(summary.streamState, 'answered')
+  assert.equal(summary.isEmpty, false)
+  assert.equal(summary.finishReason, 'length')
+  // With no text at all it is still not judged empty: the cap may be the request's.
+  const nothing = summarize(responsesFrame({ type: 'response.incomplete', response: { status: 'incomplete', output: [{ type: 'reasoning', summary: [{ type: 'summary_text', text: ' '.repeat(5 * 1024 * 1024) }] }], incomplete_details: { reason: 'max_output_tokens' } } }))
+  assert.equal(nothing.streamState, 'answered')
+  assert.equal(nothing.isEmpty, false)
+})
+
+test('a Responses stream ending with a response.failed larger than 4 MiB reported an error', () => {
+  const failed = responsesFrame({ type: 'response.failed', response: { status: 'failed', output: [bigMessage(5 * 1024)], error: { code: 'server_error', message: 'boom' } } })
+  const summary = summarize(LONG_RESPONSES + failed)
+  assert.equal(summary.hasError, true)
+  assert.equal(summary.classifySeller(false), 'error')
+  assert.equal(summary.classifySeller(true), 'error')
+})
+
+test('a stream in a format this does not read counts as an answer, whatever its length', () => {
+  const summary = summarize(overFourMiB(`data: ${JSON.stringify({ unknown: LONG_TEXT })}\n\n`))
+  assert.equal(summary.streamState, 'answered')
+  assert.equal(summary.isEmpty, false)
+  assert.equal(summary.classifySeller(false), 'other')
+  assert.equal(summarize('not json at all\n\n' + overFourMiB('data: plain text\n\n')).streamState, 'no_events')
+  // A body that is not SSE is not read.
+  const json = summarize(JSON.stringify({ choices: [{ message: { content: '' } }] }), undefined, JSON_TYPE)
+  assert.deepEqual([json.streamState, json.isEmpty, json.hasError, json.finishReason, json.classifySeller(false)], ['answered', false, false, 'unknown', 'other'])
+})
+
+test('JSON-looking text inside a string of an oversized event is only text', () => {
+  // Before and after the cut of a string longer than what is kept of it: quotes and backslashes included.
+  const fake = '{"type":"response.failed","error":{"message":"x"}} {"finish_reason":"stop"} \\"type\\":\\"error\\" \\\\'
+  const sneaky = fake + 'z'.repeat(70 * 1024) + fake
+  const chat = summarize(chatFrame({ role: 'assistant', content: '' }) + `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: sneaky }, finish_reason: null }] })}\n\n`)
+  assert.equal(chat.hasError, false)
+  assert.equal(chat.streamState, 'unfinished', 'no finish reason was sent, only text that looks like one')
+  assert.equal(chat.finishReason, 'unknown')
+  const responses = summarize(responsesFrame({ type: 'response.output_text.delta', delta: sneaky }))
+  assert.equal(responses.hasError, false)
+  assert.equal(responses.streamState, 'unfinished')
+})
+
+test('a string longer than what is kept of it keeps whether it had text', () => {
+  const content = (text: string) => chatFrame({ role: 'assistant', content: '' }) + chatFrame({ content: text }) + chatFrame({}, 'stop')
+  assert.equal(summarize(content(' '.repeat(70 * 1024))).streamState, 'empty', 'only whitespace')
+  assert.equal(summarize(content(' '.repeat(70 * 1024))).isEmpty, true)
+  assert.equal(summarize(content(' '.repeat(70 * 1024) + 'a')).streamState, 'answered', 'its only text after the cut')
+  assert.equal(summarize(content('\n\t'.repeat(40 * 1024) + 'é')).streamState, 'answered', 'escaped whitespace, then a letter after the cut')
+  assert.equal(summarize(content('\n\t'.repeat(40 * 1024))).streamState, 'empty', 'only escaped whitespace')
+  assert.equal(summarize(content('a'.repeat(127) + '😀'.repeat(40 * 1024))).streamState, 'answered', 'a surrogate pair across the cut')
+})
+
+test('an event too large to read even compacted is judged on its type', () => {
+  const huge = (event: object) => {
+    const json = JSON.stringify(event)
+    // 100,000 output items: their compacted skeleton alone is larger than what is kept.
+    return json.replace('"output":[]', `"output":[${Array.from({ length: 100_000 }, () => '{"type":"message","content":[]}').join(',')}]`)
+  }
+  const completed = summarize(responsesFrame({ type: 'response.output_item.added', item: FUNCTION_CALL })
+    + `event: response.completed\ndata: ${huge({ type: 'response.completed', response: { status: 'completed', output: [] } })}\n\n`)
+  assert.equal(completed.streamState, 'answered')
+  assert.equal(completed.finishReason, 'tool_call', 'from the tool call seen before it')
+  const incomplete = summarize(`data: ${huge({ type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [] } })}\n\n`)
+  assert.equal(incomplete.streamState, 'answered')
+  assert.equal(incomplete.finishReason, 'length')
+  const failed = summarize(LONG_RESPONSES + `data: ${huge({ type: 'response.failed', response: { status: 'failed', output: [] } })}\n\n`)
+  assert.equal(failed.hasError, true)
+  // An error object at the top, with no type and no event name.
+  const errorObject = summarize(LONG_CHAT + `data: ${huge({ error: { message: 'boom' }, response: { output: [] } })}\n\n`)
+  assert.equal(errorObject.hasError, true)
+  // An error object nested deeper, or text naming one, is not the event's error.
+  assert.equal(summarize(LONG_CHAT + `data: ${huge({ note: '"error":{"message":"x"}', response: { error: { message: 'inner' }, output: [] } })}\n\n`).hasError, false)
+  // Cut off before its blank line: its error still arrived.
+  const cutHuge = `data: ${huge({ type: 'response.failed', response: { status: 'failed', output: [] } })}`
+  assert.equal(summarize(LONG_RESPONSES + cutHuge.slice(0, -100)).hasError, true)
+  assert.equal(summarize(LONG_RESPONSES + `data: ${huge({ error: { message: 'boom' }, response: { output: [] } })}`.slice(0, -100)).hasError, true)
+  assert.equal(summarize(LONG_RESPONSES + `data: ${huge({ type: 'response.in_progress', response: { output: [] } })}`.slice(0, -100)).hasError, false)
+  // Text that names a type inside a string never counts as the event's type.
+  const named = summarize(LONG_RESPONSES + `data: ${huge({ note: '"type":"response.completed"', type: 'response.in_progress', response: { output: [] } })}\n\n`)
+  assert.equal(named.streamState, 'unfinished')
+})
+
+test('a stream with more chat choices than are tracked is not judged on its choices', () => {
+  const frames = Array.from({ length: 70 }, (_, index) => `data: ${JSON.stringify({ choices: [{ index, delta: { content: 'hi' }, finish_reason: null }] })}\n\n`).join('')
+  assert.equal(summarize(frames).streamState, 'answered')
+  const fewer = Array.from({ length: 3 }, (_, index) => `data: ${JSON.stringify({ choices: [{ index, delta: { content: 'hi' }, finish_reason: null }] })}\n\n`).join('')
+  assert.equal(summarize(fewer).streamState, 'unfinished')
+})
+
+test('an error event is seen, and its precedence kept, whatever the chunks', () => {
+  const body = chatFrame({ content: 'par' }) + 'event: error\ndata: upstream failed\n\n'
+  for (const size of [1, 3, 7]) {
+    const summary = summarize(body, size)
+    assert.equal(summary.hasError, true, `chunks of ${size}`)
+    assert.equal(summary.classifySeller(false), 'error')
+  }
+  // The error frame of a stream cut off before its blank line still arrived.
+  assert.equal(summarize(chatFrame({ content: 'par' }) + 'event: error').hasError, true)
+  // A Responses failure named by its event line, cut off in the middle of its data.
+  assert.equal(summarize(responsesFrame({ type: 'response.output_text.delta', delta: 'par' }) + 'event: response.failed\ndata: {"type":"response.fai', 1).hasError, true)
+  assert.equal(summarize(responsesFrame({ type: 'response.output_text.delta', delta: 'par' }) + 'event: response.failed').hasError, true)
+  assert.equal(summarize(responsesFrame({ type: 'response.output_text.delta', delta: 'par' }) + 'event: response.completed\ndata: {"type":"response.compl').hasError, false)
+  assert.equal(summarize(chatFrame({ content: 'par' }) + 'data: {"type":"error","error":{"type":"overloaded_error"}}').hasError, true)
+  assert.equal(summarize(chatFrame({ content: 'par' }) + 'data: {"type":"err').hasError, false)
+  // A cut-off answer counts against the seller only when the client did not leave first.
+  const cut = summarize(chatFrame({ role: 'assistant', content: '' }))
+  assert.equal(cut.classifySeller(false), 'unfinished')
+  assert.equal(cut.classifySeller(true), 'empty')
+  assert.equal(summarize(chatFrame({ content: 'hi' })).classifySeller(true), 'other')
+})
+
+test('a stream is read the same whatever its chunk boundaries and line endings', () => {
+  const events = [
+    chatFrame({ role: 'assistant', content: '' }),
+    chatFrame({ content: '😀 é 中文' }),
+    // One event split over several data lines, its prefix with and without a space.
+    'data: {"choices":[{"index":0,"delta":{"content":\ndata:"multi"},"finish_reason":"stop"}]}\n\n',
+    ': a comment\nid: 1\nretry: 10\n\n',
+    'data: [DONE]\n\n',
+  ].join('')
+  const variants: Record<string, string> = {
+    lf: events,
+    crlf: events.replace(/\n/g, '\r\n'),
+    cr: events.replace(/\n/g, '\r'),
+  }
+  for (const [name, body] of Object.entries(variants)) {
+    for (const size of [1, 3, body.length]) {
+      const summary = summarize(body, size)
+      assert.equal(summary.streamState, 'answered', `${name}, chunks of ${size}`)
+      assert.equal(summary.finishReason, 'stop', `${name}, chunks of ${size}`)
+      assert.equal(summary.hasError, false)
+    }
+  }
+  // Without its [DONE] or finish reason the same text is cut off, in every variant.
+  for (const [name, body] of Object.entries(variants)) {
+    const cut = body.slice(0, body.indexOf('data: {"choices":[{"index":0,"delta":{"content":'))
+    for (const size of [1, 3]) assert.equal(summarize(cut, size).streamState, 'unfinished', `${name}, chunks of ${size}`)
+  }
+  // A text with only its first byte of a multi-byte character, then the rest, is the same text.
+  const emoji = Buffer.from(chatFrame({ content: '😀' }) + chatFrame({}, 'stop'))
+  assert.equal(summarize(emoji, 1).streamState, 'answered')
+  // A data field with no space after its colon, and an event name with none.
+  assert.equal(summarize('event:error\ndata:x\n\n').hasError, true)
+  assert.equal(summarize('event:  error \ndata: x\n\n').hasError, true)
+  assert.equal(summarize('data:{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n').streamState, 'answered')
+})
+
+test('an empty chunk between a carriage return and its line feed keeps them one line break', () => {
+  const body = Buffer.from(chatFrame({ content: 'hi' }).replace(/\n/g, '\r\n') + chatFrame({}, 'stop').replace(/\n/g, '\r\n'))
+  const tracker = new SseStreamTracker(SSE_TYPE)
+  for (const byte of body) {
+    tracker.feed(Uint8Array.of(byte))
+    tracker.feed(new Uint8Array(0))
+  }
+  assert.equal(tracker.finish().streamState, 'answered')
+  // Were the `\r` and `\n` read as two line breaks, this event would end after its first data line, and neither half is JSON.
+  const split = new SseStreamTracker(SSE_TYPE)
+  for (const part of ['data: {"choices":[{"delta":{"content":\r', '', '\ndata: "hi"},"finish_reason":"stop"}]}\r', '', '\n\r', '', '\n']) split.feed(Buffer.from(part))
+  assert.equal(split.finish().streamState, 'answered')
+  // A bare `\r\r` is a line break and a blank line.
+  const bare = summarize('data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\r\r', 1)
+  assert.equal(bare.streamState, 'answered')
 })
