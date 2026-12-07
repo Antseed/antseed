@@ -146,7 +146,8 @@ function completeSseEventData(text: string): string[] {
 
 /**
  * What a client got from an SSE stream, to tell a whole answer from one that is
- * not. For answer attribution only, never for routing or seller health:
+ * not. For answer attribution; only `unfinished`, read on the seller's own
+ * stream, also counts against the seller (the buyer proxy's streamed branch):
  * `empty` (recognised, with no text, refusal or tool call), `no_events` (no
  * complete event with a JSON payload at all), `unfinished` (content, but no
  * complete end event: a finish or stop reason, `[DONE]`, Anthropic's
