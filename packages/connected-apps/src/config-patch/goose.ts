@@ -5,12 +5,12 @@
  */
 import { existsSync, readFileSync, renameSync, rmSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
-import { ANTSEED_MODEL_CONTEXT_WINDOW } from '@antseed/protocol/service-api';
 import type { GooseConfigPatchDef, ResolvedTarget } from '../config-patch.js';
 import {
   ROUTED_MODEL_ALIAS,
   backupConfigFile,
   forgetSelection,
+  modelContextWindow,
   pickModel,
   readSelection,
   rememberSelection,
@@ -217,7 +217,7 @@ export function applyGooseCustomProviderToFile(filePath: string, patch: GooseCon
   const pick = pickModel(t, owned ? previousModel : undefined);
   const selected = pick.selected ?? (owned && !legacyPatch ? previousModel : undefined);
   const models = t.modelsLoaded
-    ? pick.models.map((model) => ({ name: model.id, context_limit: ANTSEED_MODEL_CONTEXT_WINDOW }))
+    ? pick.models.map((model) => ({ name: model.id, context_limit: modelContextWindow(model) }))
     : existingProvider.models;
   if (!owned) rememberGooseSelection(filePath, previous);
   // Everything from here to the config write comes undone together on a

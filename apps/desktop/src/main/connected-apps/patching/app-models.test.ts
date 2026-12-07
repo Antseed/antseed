@@ -96,3 +96,28 @@ test('the patch target carries the models, the unlisted models and whether the l
   assert.equal(target.defaultModel, 'z-ai/glm-5');
   assert.equal(patchTarget(endpoint, { models: [], unlisted: [], recommended: [], modelsLoaded: false }).modelsLoaded, false);
 });
+
+test('the apps are told the window, reply limit and image input the sellers announce', () => {
+  const endpoint = { mode: 'local', origin: 'http://127.0.0.1:1', apiKey: 'key' } as GatewayEndpoint;
+  const entries: GatewayModelEntry[] = [
+    // As the gateway lists them: its guaranteed (lowest) limits, and each seller's own.
+    {
+      id: 'small-7b', type: 'text', context_length: 32_768, max_output_tokens: 4_096, architecture: { input_modalities: ['text'] },
+      peers: [seller('a', { ...trusted, ...free, capabilities: { contextWindow: 32_768, maxOutputTokens: 4_096, inputs: ['text'] } })],
+    },
+    {
+      id: 'vision', type: 'text', architecture: { input_modalities: ['image', 'text'] },
+      peers: [
+        seller('b', { ...trusted, ...paid, capabilities: { contextWindow: 200_000, inputs: ['text', 'image'] } }),
+        // The gateway may route to either seller, so the smaller window is the one an app can count on.
+        seller('c', { ...trusted, ...paid, capabilities: { contextWindow: 128_000, inputs: ['text', 'image'] } }),
+      ],
+    },
+    // A seller announcing nothing: the app keeps its defaults, as before.
+    { id: 'quiet', type: 'text', peers: [seller('d', { ...trusted, ...paid })] },
+  ];
+  const byId = Object.fromEntries(patchTarget(endpoint, appModelsFromEntries(entries)).models.map((model) => [model.id, model]));
+  assert.deepEqual(byId['small-7b'], { id: 'small-7b', label: 'small-7b', contextWindow: 32_768, maxOutputTokens: 4_096, images: false });
+  assert.deepEqual(byId['vision'], { id: 'vision', label: 'vision', contextWindow: 128_000, images: true });
+  assert.deepEqual(byId['quiet'], { id: 'quiet', label: 'quiet' });
+});

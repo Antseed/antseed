@@ -8,6 +8,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, w
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { findModelById } from '@antseed/protocol/model-identity';
+import { ANTSEED_MODEL_CONTEXT_WINDOW, ANTSEED_MODEL_MAX_OUTPUT_TOKENS } from '@antseed/protocol/service-api';
 import type { ResolvedTarget } from './config-patch.js';
 
 /**
@@ -26,7 +27,44 @@ export type ConfigPatchModel = {
   readonly label?: string;
   /** A seller reports reasoning support: the app's picker offers effort levels for it. */
   readonly reasoning?: boolean;
+  /**
+   * The context window the gateway reports for the model: the lowest its
+   * sellers announce. Unset, the app is told ANTSEED_MODEL_CONTEXT_WINDOW.
+   */
+  readonly contextWindow?: number;
+  /** The most output tokens per reply, the lowest its sellers announce. Unset: ANTSEED_MODEL_MAX_OUTPUT_TOKENS. */
+  readonly maxOutputTokens?: number;
+  /**
+   * Whether the model takes image input. Unset (a caller that does not know),
+   * the app is told it does, as every model was before the gateway's
+   * capabilities reached the apps.
+   */
+  readonly images?: boolean;
 };
+
+const positiveTokens = (value: number | undefined): number | undefined =>
+  value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+
+/** The context window an app is told for the model. */
+export function modelContextWindow(model: ConfigPatchModel): number {
+  return positiveTokens(model.contextWindow) ?? ANTSEED_MODEL_CONTEXT_WINDOW;
+}
+
+/**
+ * The reply limit an app is told for the model: at most half its window, as
+ * the desktop chat does (`chatCompaction`). Apps that compact keep the reply
+ * limit free in the window, so a small model announcing a reply limit near its
+ * window would leave no room for the prompt.
+ */
+export function modelMaxOutputTokens(model: ConfigPatchModel): number {
+  const output = positiveTokens(model.maxOutputTokens) ?? ANTSEED_MODEL_MAX_OUTPUT_TOKENS;
+  return Math.max(1, Math.min(output, Math.floor(modelContextWindow(model) / 2)));
+}
+
+/** Whether an app may send the model images. */
+export function modelTakesImages(model: ConfigPatchModel): boolean {
+  return model.images ?? true;
+}
 
 /** Effort levels offered for a reasoning model, where an app lets its config name them. */
 export const CONNECTED_APP_REASONING_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh'];

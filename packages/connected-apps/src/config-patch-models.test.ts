@@ -343,3 +343,117 @@ exit 0
     }
   });
 });
+
+// What the gateway reports per model reaches each app's config: a small
+// text-only model must not be listed with the default window or image input.
+const SMALL: ConfigPatchModel = { id: 'small-7b', label: 'Small 7B', contextWindow: 32_768, maxOutputTokens: 4_096, images: false };
+const ROOMY: ConfigPatchModel = { id: 'roomy', label: 'Roomy', contextWindow: 200_000, maxOutputTokens: 64_000, images: true };
+// A reply limit as large as the window leaves the prompt no room: half the window.
+const TIGHT: ConfigPatchModel = { id: 'tight', label: 'Tight', contextWindow: 8_192, maxOutputTokens: 8_192, images: false };
+// A caller that reports no capabilities gets what every model got before.
+const PLAIN: ConfigPatchModel = { id: 'plain', label: 'Plain' };
+
+type Caps = { context?: number; output?: number; images?: boolean };
+
+const CAPS_READERS: Array<{ name: string; caps: (dir: string) => Promise<Record<string, Caps>> }> = [
+  {
+    name: 'OpenCode',
+    caps: async (dir) => Object.fromEntries(Object.entries((await readJson(path.join(dir, 'opencode.json')))['provider']['antseed']['models'])
+      .map(([id, model]: [string, any]) => {
+        // OpenCode decides on attachments from both fields; they must agree.
+        assert.equal(model['attachment'], model['modalities']['input'].includes('image'), id);
+        return [id, { context: model['limit']['context'], output: model['limit']['output'], images: model['attachment'] }];
+      })),
+  },
+  {
+    name: 'Droid',
+    caps: async (dir) => Object.fromEntries((await readJson(path.join(dir, 'droid.json')))['customModels']
+      .map((entry: any) => [entry['model'], { output: entry['maxOutputTokens'] }])),
+  },
+  {
+    name: 'pi',
+    caps: async (dir) => Object.fromEntries((await readJson(path.join(dir, 'models.json')))['providers']['antseed']['models']
+      .map((model: any) => [model['id'], { context: model['contextWindow'], output: model['maxTokens'] }])),
+  },
+  {
+    name: 'Crush',
+    caps: async (dir) => Object.fromEntries((await readJson(path.join(dir, 'crush.json')))['providers']['antseed']['models']
+      .map((model: any) => [model['id'], { context: model['context_window'], output: model['default_max_tokens'] }])),
+  },
+  {
+    name: 'goose',
+    caps: async (dir) => Object.fromEntries((await readJson(path.join(dir, 'custom_providers', 'custom_antseed.json')))['models']
+      .map((model: any) => [model['name'], { context: model['context_limit'] }])),
+  },
+  {
+    name: 'Hermes',
+    caps: async (dir) => Object.fromEntries(Object.entries((await readYaml(path.join(dir, 'hermes.yaml')))['providers']['antseed']['models'])
+      .map(([id, model]: [string, any]) => [id, { context: model['context_length'] }])),
+  },
+  {
+    name: 'Zed',
+    caps: async (dir) => Object.fromEntries((await readJson(path.join(dir, 'zed.json')))['language_models']['openai_compatible']['Antseed']['available_models']
+      .map((model: any) => [model['name'], { context: model['max_tokens'] }])),
+  },
+];
+
+const EXPECTED_CAPS: Record<string, Required<Caps>> = {
+  [SMALL.id]: { context: 32_768, output: 4_096, images: false },
+  [ROOMY.id]: { context: 200_000, output: 64_000, images: true },
+  [TIGHT.id]: { context: 8_192, output: 4_096, images: false },
+  [PLAIN.id]: { context: 280_000, output: 8_192, images: true },
+};
+
+for (const reader of CAPS_READERS) {
+  test(`${reader.name}: each model is listed with the window, reply limit and image input the gateway reports`, async () => {
+    await withDir(async (dir) => {
+      const writer = WRITERS.find((candidate) => candidate.name === reader.name)!;
+      writeConfigPatch(writer.patch(dir), target([SMALL, ROOMY, TIGHT, PLAIN]));
+      const caps = await reader.caps(dir);
+      for (const [id, expected] of Object.entries(EXPECTED_CAPS)) {
+        // Each app keeps only some of the fields; compare those it writes.
+        const written = caps[id];
+        assert.ok(written, `${reader.name} lists ${id}`);
+        for (const field of Object.keys(written) as Array<keyof Caps>) {
+          assert.equal(written[field], expected[field], `${reader.name} ${id} ${field}`);
+        }
+      }
+    });
+  });
+}
+
+test('Codex: the catalog gives each model its own window, and the config the selected one\'s', { skip: process.platform === 'win32' }, async () => {
+  await withDir(async (dir) => {
+    const bin = path.join(dir, 'bin');
+    await mkdir(bin);
+    await writeFile(path.join(bin, 'codex'), `#!/bin/sh
+if [ "$3" = "--bundled" ]; then echo '{"models":[{"base_instructions":"be good","truncation_policy":{"mode":"tokens","limit":1}}]}'; exit 0; fi
+exit 0
+`, { mode: 0o755 });
+    const originalPath = process.env['PATH'];
+    process.env['PATH'] = `${bin}${path.delimiter}${originalPath}`;
+    try {
+      const configPath = path.join(dir, 'config.toml');
+      const patch: ConfigPatchDef = { format: 'codex', configPath, providerKey: 'antseed', providerName: 'Antseed', baseURL: 'http://localhost:{buyerPort}/v1' };
+      const apply = async (t: ConfigPatchTarget) => {
+        writeConfigPatch(patch, t);
+        await finishConfigPatch(patch, t);
+      };
+      await apply(target([SMALL, PLAIN]));
+      const catalog = (await readJson(path.join(dir, 'antseed-models.json')))['models'];
+      assert.deepEqual(
+        Object.fromEntries(catalog.map((model: { slug: string; context_window: number }) => [model.slug, model.context_window])),
+        { [SMALL.id]: 32_768, [PLAIN.id]: 280_000 },
+      );
+      const window = async () => /^model_context_window = (\d+)$/m.exec(await readFile(configPath, 'utf8'))?.[1];
+      assert.equal(await window(), '32768');
+      // The user moves to the other model; the next refresh follows.
+      await writeFile(configPath, (await readFile(configPath, 'utf8')).replace(/^model = ".*"$/m, `model = "${PLAIN.id}"`), 'utf8');
+      await apply(target([SMALL, PLAIN]));
+      assert.equal(await window(), '280000');
+      removeConfigPatch(patch);
+    } finally {
+      process.env['PATH'] = originalPath;
+    }
+  });
+});

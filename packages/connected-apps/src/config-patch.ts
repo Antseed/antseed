@@ -1,4 +1,4 @@
-import { ANTSEED_MODEL_CONTEXT_WINDOW, ANTSEED_MODEL_MAX_OUTPUT_TOKENS } from '@antseed/protocol/service-api';
+import { ANTSEED_MODEL_MAX_OUTPUT_TOKENS } from '@antseed/protocol/service-api';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -20,6 +20,9 @@ import {
   backupConfigFile,
   expandTilde,
   forgetSelection,
+  modelContextWindow,
+  modelMaxOutputTokens,
+  modelTakesImages,
   parseJsoncObject,
   pickModel,
   pickModels,
@@ -822,10 +825,10 @@ function applyOpencodeProviderToFile(filePath: string, patch: OpencodeConfigPatc
     models: t.modelsLoaded
       ? Object.fromEntries(pick.models.map((model) => [model.id, {
         name: modelLabel(model),
-        attachment: true,
-        modalities: { input: ['text', 'image'], output: ['text'] },
+        attachment: modelTakesImages(model),
+        modalities: { input: modelTakesImages(model) ? ['text', 'image'] : ['text'], output: ['text'] },
         ...(model.reasoning ? { reasoning: true } : {}),
-        limit: { context: ANTSEED_MODEL_CONTEXT_WINDOW, output: ANTSEED_MODEL_MAX_OUTPUT_TOKENS },
+        limit: { context: modelContextWindow(model), output: modelMaxOutputTokens(model) },
       }]))
       : asObject(asObject(providers[patch.providerKey])['models']),
   };
@@ -1096,6 +1099,7 @@ function applyDroidModelToFile(filePath: string, patch: DroidConfigPatchDef, bas
       id: droidGatewayModelId(model, index),
       displayName: modelLabel(model),
       ...commonFields,
+      maxOutputTokens: modelMaxOutputTokens(model),
       // Droid has no per-model list of levels: it offers off/low/medium/high
       // for a model that names a default effort, starting at that one.
       ...(model.reasoning ? { reasoningEffort: DROID_DEFAULT_REASONING } : {}),
@@ -1349,8 +1353,8 @@ function applyPiProviderToFiles(modelsPath: string, settingsPath: string, patch:
         id: model.id,
         name: modelLabel(model),
         ...(model.reasoning ? { reasoning: true } : {}),
-        contextWindow: ANTSEED_MODEL_CONTEXT_WINDOW,
-        maxTokens: ANTSEED_MODEL_MAX_OUTPUT_TOKENS,
+        contextWindow: modelContextWindow(model),
+        maxTokens: modelMaxOutputTokens(model),
       }))
       : savedList(asObject(providers[patch.providerKey])['models']),
   };
@@ -1462,8 +1466,8 @@ function applyCrushProviderToFile(filePath: string, patch: CrushConfigPatchDef, 
       ? pick.models.map((model) => ({
         id: model.id,
         name: modelLabel(model),
-        context_window: ANTSEED_MODEL_CONTEXT_WINDOW,
-        default_max_tokens: ANTSEED_MODEL_MAX_OUTPUT_TOKENS,
+        context_window: modelContextWindow(model),
+        default_max_tokens: modelMaxOutputTokens(model),
         ...(model.reasoning
           ? { can_reason: true, reasoning_levels: [...CONNECTED_APP_REASONING_LEVELS], default_reasoning_effort: CONNECTED_APP_DEFAULT_REASONING }
           : {}),
@@ -1581,7 +1585,7 @@ function applyHermesConfigPatch(patch: HermesConfigPatchDef, t: ResolvedTarget):
   const providerDefault = selected ?? (t.modelsLoaded ? undefined : saved['default_model']);
   const models = t.modelsLoaded
     ? Object.fromEntries(pick.models.map((model) => [model.id, {
-      context_length: ANTSEED_MODEL_CONTEXT_WINDOW,
+      context_length: modelContextWindow(model),
     }]))
     : asObject(saved['models']);
   document.setIn(['providers', patch.providerKey], {
@@ -1686,7 +1690,7 @@ function applyZedConfigPatch(patch: ZedConfigPatchDef, t: ResolvedTarget): void 
     api_url: t.baseUrl(patch.baseURL),
     available_models: t.modelsLoaded
       ? pick.models.map((model) => (
-        { name: model.id, display_name: modelLabel(model), max_tokens: ANTSEED_MODEL_CONTEXT_WINDOW }
+        { name: model.id, display_name: modelLabel(model), max_tokens: modelContextWindow(model) }
       ))
       : savedList(asObject(compatible[patch.providerName])['available_models']),
   };
