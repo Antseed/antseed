@@ -10,7 +10,7 @@ import type {
   CloseChannelRejectCode,
 } from '../types/protocol.js';
 import { DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS, VIDEO_JOB_HOLD_CODES } from '../types/protocol.js';
-import { ChannelsClient } from './evm/channels-client.js';
+import { ChannelsClient, type ChannelInfo } from './evm/channels-client.js';
 import {
   SPENDING_AUTH_TYPES,
   RESERVE_AUTH_TYPES,
@@ -110,6 +110,8 @@ const RESERVE_BACKPRESSURE_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000, 4_000] as 
 const CHANNEL_VISIBILITY_RETRY_DELAYS_MS = [500, 1_000, 2_000, 4_000] as const;
 /** `ChannelNotActive()` selector, matched when ethers could not decode the revert. */
 const CHANNEL_NOT_ACTIVE_SELECTOR = '0xac853123';
+/** Wait before reading a failed top-up's channel again when its deposit was still short: about one block. */
+const LANDED_TOP_UP_RECHECK_MS = 2_000;
 
 /** How long a one-off plan offered in a 402 stays valid for the buyer's opening auth. */
 const ONE_OFF_PLAN_TTL_MS = 2 * 60_000;
@@ -298,6 +300,8 @@ export class SellerPaymentManager {
   private readonly _overCeilingAuths = new Map<string, Set<Promise<unknown>>>();
   /** Set once a stopping node closed its connections: nothing finished after it reaches a buyer. */
   private _connectionsClosed = false;
+  /** Wait before a failed top-up's second chain read (tests shorten it). */
+  private _landedTopUpRecheckMs = LANDED_TOP_UP_RECHECK_MS;
   private readonly _topUpsWanted = new Set<string>();
   /** channelId -> ceiling of the topUp() being submitted now. */
   private readonly _topUpInFlight = new Map<string, bigint>();
@@ -3121,22 +3125,36 @@ export class SellerPaymentManager {
    * Whether a top-up to `newMaxAmount` is on chain: the channel is active, not asked to close
    * (unless the seller serves while a close is pending), and its deposit covers the amount. If so,
    * the ceiling and deadline are taken from the chain and the stored top-up is cleared. A failed
-   * read counts as not landed.
+   * read counts as not landed. A deposit still short of the amount is read once more after a short
+   * wait, since the RPC backend that answered may not have the top-up's block yet; a stopping
+   * seller does not wait.
    */
   private async _topUpLandedOnChain(channelId: string, newMaxAmount: bigint): Promise<boolean> {
+    let channel = await this._readServableChannel(channelId);
+    if (channel && channel.deposit < newMaxAmount && !this._connectionsClosed) {
+      debugWarn(`[SellerPayment] Failed topUp's channel deposit ${channel.deposit} is below ${newMaxAmount}; reading it again: channel=${channelId.slice(0, 18)}...`);
+      await new Promise((resolve) => setTimeout(resolve, this._landedTopUpRecheckMs));
+      channel = await this._readServableChannel(channelId);
+    }
+    if (!channel || channel.deposit < newMaxAmount) return false;
+    const current = this._reserveMax.get(channelId) ?? 0n;
+    this._updateReserveCeiling(channelId, channel.deposit > current ? channel.deposit : current, Number(channel.deadline));
+    this._clearPersistedTopUp(channelId, newMaxAmount);
+    return true;
+  }
+
+  /** The channel as read on chain if it is active and not asked to close (unless the seller serves while a close is pending); null otherwise or if the read fails. */
+  private async _readServableChannel(channelId: string): Promise<ChannelInfo | null> {
     let state: ReturnType<typeof classifyOnChainChannel>;
     try {
       state = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
     } catch (err) {
       debugWarn(`[SellerPayment] Could not read a failed topUp's channel: channel=${channelId.slice(0, 18)}... error=${this._formatError(err)}`);
-      return false;
+      return null;
     }
-    if (!state.exists || state.status !== 'active' || state.channel.deposit < newMaxAmount) return false;
-    if (state.channel.closeRequestedAt > 0n && !this._serveWhileClosePending) return false;
-    const current = this._reserveMax.get(channelId) ?? 0n;
-    this._updateReserveCeiling(channelId, state.channel.deposit > current ? state.channel.deposit : current, Number(state.channel.deadline));
-    this._clearPersistedTopUp(channelId, newMaxAmount);
-    return true;
+    if (!state.exists || state.status !== 'active') return null;
+    if (state.channel.closeRequestedAt > 0n && !this._serveWhileClosePending) return null;
+    return state.channel;
   }
 
   /** Raise the ceiling to the on-chain deposit when it is behind. Returns whether the read succeeded. */
