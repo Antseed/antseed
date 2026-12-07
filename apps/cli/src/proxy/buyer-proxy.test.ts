@@ -7406,7 +7406,7 @@ test('a stream that broke before any answer moves its seller back like an empty 
   assert.deepEqual(attempts, [cheap.peerId, extra.peerId])
   // Broken after text: a failure of the stream, which seller health already counts, not an empty answer.
   assert.equal(await turnEnd(proxy, { key: 'conversation-2' }), 'response.failed')
-  const remembered = [...(proxy as any)._emptyAnswerSellers.values()].map((entry: { peerIds: string[] }) => entry.peerIds)
+  const remembered = [...(proxy as any)._emptyAnswerSellers.values()].map((entry: Map<string, number>) => [...entry.keys()])
   assert.deepEqual(remembered, [[cheap.peerId.toLowerCase()]])
 })
 
@@ -7565,7 +7565,9 @@ test('recommendations for a seller that just answered the conversation empty are
 
   assert.equal(terminalResponsesEvent((await invokeProxy(proxy, turn())).body).type, 'response.failed')
   clock.advance(1_000)
-  assert.equal(terminalResponsesEvent((await invokeProxy(proxy, turn())).body).type, 'response.completed')
+  const second = await invokeProxy(proxy, turn())
+  assert.equal(terminalResponsesEvent(second.body).type, 'response.completed')
+  assert.equal(second.headers['x-antseed-router-rank'], '2')
   assert.deepEqual(attempts, [cheap.peerId, pricier.peerId])
   assert.deepEqual(offered[1]?.sort(), [cheap.peerId, pricier.peerId].sort())
 })
@@ -7653,6 +7655,7 @@ test('a remembered seller stays a router fallback when the first recommendation 
   const retry = await invokeProxy(proxy, routedTurn())
   assert.equal(retry.statusCode, 200, retry.body)
   assert.equal(terminalResponsesEvent(retry.body).type, 'response.completed')
+  assert.equal(retry.headers['x-antseed-router-rank'], '1')
   assert.deepEqual(attempts, [pricier.peerId, cheap.peerId])
   assert.deepEqual(offered[1]?.sort(), [cheap.peerId, pricier.peerId].sort())
 })
@@ -7691,6 +7694,15 @@ test('a seller whose translated Responses stream drops before any text is rememb
   clock.advance(1_000)
   assert.equal(await turnEnd(proxy, { key: 'conversation-2' }), 'response.failed')
   assert.equal((proxy as any)._emptyAnswerSellers.size, 1)
+
+  // During a detected buyer-side outage (correlated failure suppression), a drop must not remember the seller.
+  mode = 'drop'
+  clock.advance(1_000)
+  ;(proxy as any)._attribution.classify({ peerId: '1'.repeat(40), reasonEscalates: true, fault: 'unknown', now: clock.now() })
+  ;(proxy as any)._attribution.classify({ peerId: '2'.repeat(40), reasonEscalates: true, fault: 'unknown', now: clock.now() })
+  ;(proxy as any)._attribution.classify({ peerId: '3'.repeat(40), reasonEscalates: true, fault: 'unknown', now: clock.now() })
+  assert.equal(await turnEnd(proxy, { key: 'conversation-3' }), 'response.failed')
+  assert.equal((proxy as any)._emptyAnswerSellers.size, 1)
 })
 
 test('a buffered Chat reply with empty choices to a streaming Responses client is retried and its seller remembered', async () => {
@@ -7710,7 +7722,7 @@ test('a buffered Chat reply with empty choices to a streaming Responses client i
   assert.equal(await turnEnd(proxy, { key: 'conversation-1' }), 'response.completed')
   assert.deepEqual(attempts, [cheap.peerId, extra.peerId])
   assert.equal(sellerHealthOf(proxy, cheap, clock.now()).failures, 1)
-  const remembered = [...(proxy as any)._emptyAnswerSellers.values()].map((entry: { peerIds: string[] }) => entry.peerIds)
+  const remembered = [...(proxy as any)._emptyAnswerSellers.values()].map((entry: Map<string, number>) => [...entry.keys()])
   assert.deepEqual(remembered, [[cheap.peerId.toLowerCase()]])
 })
 
@@ -7762,6 +7774,77 @@ test('a transport reset after a translated stream already finished does not pena
   assert.equal(store.lastAnsweredBy(`claude-code:${session}`), `${cheap.peerId}@gpt-5`)
 })
 
+test('a transport reset after a translated Messages stream finished empty still counts as an empty answer', async () => {
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  const emptyFinishedFrames = `data: ${JSON.stringify({ id: 'chatcmpl-x', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`
+    + `data: ${JSON.stringify({ id: 'chatcmpl-x', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`
+  let first = true
+  ;(proxy as any)._node.sendRequestStream = async (peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    attempts.push(peer.peerId)
+    const headers = { 'content-type': 'text/event-stream' }
+    if (first) {
+      first = false
+      callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+      callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(emptyFinishedFrames), done: false })
+      throw new Error('ECONNRESET')
+    }
+    const body = Buffer.from(textChatStream('ok'))
+    callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: body, done: false })
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+    return { requestId: request.requestId, statusCode: 200, headers, body }
+  }
+
+  const session = '33333333-4444-4555-8666-777777777777'
+  const messagesTurn = () => makeProxyRequest({
+    path: '/v1/messages',
+    headers: { accept: 'text/event-stream', 'anthropic-version': '2023-06-01', 'x-claude-code-session-id': session },
+    body: { model: 'gpt-5', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'hello' }] },
+  })
+  const res = await invokeProxy(proxy, messagesTurn())
+  assert.equal(res.statusCode, 200)
+  assert.match(res.body, /event: message_stop/)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 1)
+  const store = conversationStoreForTest(proxy)
+  assert.equal(store.get(`claude-code:${session}`)?.pinnedModel ?? null, null)
+  assert.equal(store.lastAnsweredBy(`claude-code:${session}`), null)
+
+  // Next turn tries the other seller first because cheap was remembered as empty.
+  clock.advance(1_000)
+  await invokeProxy(proxy, messagesTurn())
+  assert.deepEqual(attempts, [cheap.peerId, extra.peerId])
+})
+
+test('empty-answer avoidance expires per seller after 10 minutes', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier, extra } = makeModelSellers()
+  const peers = [cheap, pricier, extra]
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  let mode: 'empty' | 'ok' = 'empty'
+  ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () => (mode === 'empty' ? emptyChatStream() : textChatStream('ok')))
+
+  // Minute 0: cheap answers empty.
+  assert.equal(await turnEnd(proxy, { key: 'conversation-1' }), 'response.failed')
+  assert.deepEqual(attempts, [cheap.peerId])
+
+  // Minute 9: pricier answers empty (cheap is avoided, so pricier is chosen).
+  attempts.length = 0
+  clock.advance(9 * 60_000)
+  assert.equal(await turnEnd(proxy, { key: 'conversation-1' }), 'response.failed')
+  assert.deepEqual(attempts, [pricier.peerId])
+
+  // Minute 11: cheap's 10-minute avoidance has expired, while pricier is still avoided.
+  attempts.length = 0
+  mode = 'ok'
+  clock.advance(2 * 60_000)
+  assert.equal(await turnEnd(proxy, { key: 'conversation-1' }), 'response.completed')
+  assert.deepEqual(attempts, [cheap.peerId])
+})
+
 test('a non-2xx streamed response or client-cancelled stream never counts as the seller\'s empty answer', async () => {
   const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
@@ -7796,6 +7879,7 @@ test('a non-2xx streamed response or client-cancelled stream never counts as the
   }
   await (proxy as any)._handleRequest(conversationTurn({ key: 'conv-abort' }), res)
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 0)
   assert.equal((proxy as any)._emptyAnswerSellers.size, 0)
 })
 

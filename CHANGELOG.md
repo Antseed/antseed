@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
-- Buyer proxy (CLI, and the desktop and gateway through it): after a seller sends a conversation no answer (an empty answer, or, to a Responses client, a stream cut off before any answer), that conversation's next requests try other sellers first for 10 minutes, through automatic routing or a routing service, until the seller answers it again. This needs a session id or a prompt-cache key to tell the conversation apart, and it does not apply when a model route fixes the order or no other seller is ready. Through a routing service, recommendations for remembered sellers are tried after the others so they remain available as fallbacks.
+- Buyer proxy (CLI, and the desktop and gateway through it): after a seller sends a conversation no answer (an empty answer, or, to a Responses client, a stream cut off before any answer), that conversation's next requests try other sellers first for 10 minutes per seller, through automatic routing or a routing service, until the seller answers it again. This needs a session id or a prompt-cache key to tell the conversation apart, overrides conversation affinity (including a soft `x-antseed-prefer-peer` preference), and does not apply when a model route or pinned seller fixes the order or no other seller is ready. Through a routing service, recommendations for remembered sellers are tried after the others so they remain available as fallbacks.
 
 ### Fixed
 

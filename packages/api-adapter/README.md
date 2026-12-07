@@ -143,7 +143,9 @@ empty `response.completed`, so an agent asks again instead of ending its turn.
 This holds for a stream and for a whole answer rendered as one
 (`transformResponse` with `streamRequested`). A stop at the output limit or by a
 content filter stays `incomplete`, and a refusal stays an answer. The Responses
-stream adapter's `noAnswer()` says whether its stream ended with no answer.
+stream adapter's `noAnswer()` says whether its stream ended with no answer, and
+every streaming adapter's `finished()` says whether the stream ended as
+completed or incomplete (not failed, cut off, or ended with no answer).
 
 ## API Reference
 

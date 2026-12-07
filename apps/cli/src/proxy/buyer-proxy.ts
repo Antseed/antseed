@@ -1547,8 +1547,8 @@ export class BuyerProxy {
   private readonly _routingModels = new RoutingModelsCache()
   private readonly _modelRoutingClient: ModelRoutingClientApi
   private readonly _conversations = new ConversationStore()
-  /** Conversation (per buyer) → the sellers whose answers to it the client got empty, until each answers it again. */
-  private readonly _emptyAnswerSellers = new Map<string, { peerIds: string[]; notedAt: number }>()
+  /** Conversation (per buyer) → sellers whose answers to it the client got empty, keyed by seller with each seller's timestamp. */
+  private readonly _emptyAnswerSellers = new Map<string, Map<string, number>>()
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -4811,17 +4811,6 @@ export class BuyerProxy {
           if (conversationId) this._trackRequestConversation(requestId, conversationId, undefined, 'routing')
         },
       })
-      // A seller that just answered this conversation empty stays a fallback,
-      // not an exclusion: move its recommendations stably behind the others.
-      const avoided = this._avoidedSellers(context.emptyAnswerKey)
-      if (avoided.size > 0 && recommendations.length > 1) {
-        const isAvoided = (recommendation: RouteRecommendation): boolean =>
-          Boolean(recommendation.peerId && avoided.has(recommendation.peerId.toLowerCase()))
-        recommendations = [
-          ...recommendations.filter((recommendation) => !isAvoided(recommendation)),
-          ...recommendations.filter(isAvoided),
-        ]
-      }
     } catch (error) {
       // Report routing failures rather than silently choosing a model for the user.
       const message = error instanceof Error ? error.message : String(error)
@@ -4839,11 +4828,25 @@ export class BuyerProxy {
       return
     }
 
+    // A seller that just answered this conversation empty stays a fallback,
+    // not an exclusion: move its recommendations stably behind the others
+    // while preserving each recommendation's original router rank.
+    const avoided = this._avoidedSellers(context.emptyAnswerKey)
+    let rankedRecommendations = recommendations.map((recommendation, index) => ({ recommendation, routerRank: index + 1 }))
+    if (avoided.size > 0 && rankedRecommendations.length > 1) {
+      const isAvoided = ({ recommendation }: { recommendation: RouteRecommendation }): boolean =>
+        Boolean(recommendation.peerId && avoided.has(recommendation.peerId.toLowerCase()))
+      rankedRecommendations = [
+        ...rankedRecommendations.filter((entry) => !isAvoided(entry)),
+        ...rankedRecommendations.filter(isAvoided),
+      ]
+    }
+
     let lastFailure: DispatchFailure | null = null
-    for (const [index, recommendation] of recommendations.entries()) {
+    for (const { recommendation, routerRank } of rankedRecommendations) {
       // Never switch sellers once the user has disconnected or a response has started.
       if (signal.aborted || res.headersSent || res.writableEnded) return
-      res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
+      res.setHeader(ROUTER_RANK_HEADER, String(routerRank))
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
@@ -5051,10 +5054,14 @@ export class BuyerProxy {
     else res.once('finish', () => this._conversations.recordAnswer(conversationId, route))
   }
 
-  private _activeEmptyAnswerEntry(key: string): { peerIds: string[]; notedAt: number } | null {
+  private _activeEmptyAnswerEntry(key: string): Map<string, number> | null {
     const entry = this._emptyAnswerSellers.get(key)
     if (!entry) return null
-    if (this._now() - entry.notedAt > EMPTY_ANSWER_MEMORY_MS) {
+    const now = this._now()
+    for (const [peerId, notedAt] of entry) {
+      if (now - notedAt > EMPTY_ANSWER_MEMORY_MS) entry.delete(peerId)
+    }
+    if (entry.size === 0) {
       this._emptyAnswerSellers.delete(key)
       return null
     }
@@ -5064,7 +5071,7 @@ export class BuyerProxy {
   /** Sellers whose answers to the conversation the client got empty in the last few minutes. */
   private _avoidedSellers(key: string | null): Set<string> {
     const entry = key ? this._activeEmptyAnswerEntry(key) : null
-    return entry ? new Set(entry.peerIds) : new Set()
+    return entry ? new Set(entry.keys()) : new Set()
   }
 
   /** Adds a seller to the conversation's avoided sellers (`avoid`), or takes it back once it answers. */
@@ -5072,13 +5079,20 @@ export class BuyerProxy {
     if (!key) return
     const seller = peerId.toLowerCase()
     const entry = this._activeEmptyAnswerEntry(key)
-    if (!avoid && !entry?.peerIds.includes(seller)) return
-    const notedAt = avoid ? this._now() : entry!.notedAt
-    const peerIds = (entry?.peerIds ?? []).filter((id) => id !== seller)
-    if (avoid) peerIds.push(seller)
+    if (!avoid) {
+      if (!entry?.delete(seller)) return
+      if (entry.size === 0) this._emptyAnswerSellers.delete(key)
+      return
+    }
+    const sellers = entry ?? new Map<string, number>()
+    sellers.delete(seller)
+    sellers.set(seller, this._now())
+    while (sellers.size > MAX_EMPTY_ANSWER_SELLERS_PER_CONVERSATION) {
+      const oldest = sellers.keys().next().value
+      if (oldest !== undefined) sellers.delete(oldest)
+    }
     this._emptyAnswerSellers.delete(key)
-    if (peerIds.length === 0) return
-    this._emptyAnswerSellers.set(key, { peerIds: peerIds.slice(-MAX_EMPTY_ANSWER_SELLERS_PER_CONVERSATION), notedAt })
+    this._emptyAnswerSellers.set(key, sellers)
     capOldest(this._emptyAnswerSellers)
   }
 
@@ -6146,6 +6160,21 @@ export class BuyerProxy {
     // Non-2xx streams and client-cancelled requests never count against the seller.
     let noAnswer = false
     let streamedStatusCode = 0
+    // What the client got, read to tell whether it got a whole answer. Kept
+    // only when the adapter rewrites the stream (otherwise it is the seller's
+    // own stream), and only up to the size the check reads.
+    let clientContentType = 'text/event-stream'
+    // Null once a stream outgrows what the check reads, so its start is not kept for nothing.
+    let clientStream: Buffer[] | null = streamResponseAdapter ? [] : null
+    let clientStreamBytes = 0
+    const writeToClient = (bytes: Uint8Array): void => {
+      const chunk = Buffer.from(bytes)
+      res.write(chunk)
+      if (clientStream === null) return
+      clientStreamBytes += chunk.length
+      if (clientStreamBytes > MAX_INSPECTED_ANSWER_BYTES) clientStream = null
+      else clientStream.push(chunk)
+    }
     const noteNoAnswer = (): void => {
       if (noAnswer || !streamResponseAdapter?.noAnswer || streamedStatusCode <= 0 || streamedStatusCode >= 300 || requestSignal.aborted) return
       noAnswer = streamResponseAdapter.noAnswer()
@@ -6158,21 +6187,6 @@ export class BuyerProxy {
         let streamed = false
         let firstFrameAt = 0
         let streamStartBody: Uint8Array = new Uint8Array()
-        // What the client got, read to tell whether it got a whole answer. Kept
-        // only when the adapter rewrites the stream (otherwise it is the seller's
-        // own stream), and only up to the size the check reads.
-        let clientContentType = 'text/event-stream'
-        // Null once a stream outgrows what the check reads, so its start is not kept for nothing.
-        let clientStream: Buffer[] | null = streamResponseAdapter ? [] : null
-        let clientStreamBytes = 0
-        const writeToClient = (bytes: Uint8Array): void => {
-          const chunk = Buffer.from(bytes)
-          res.write(chunk)
-          if (clientStream === null) return
-          clientStreamBytes += chunk.length
-          if (clientStreamBytes > MAX_INSPECTED_ANSWER_BYTES) clientStream = null
-          else clientStream.push(chunk)
-        }
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
             if (!metadata.streaming) return
@@ -6291,18 +6305,21 @@ export class BuyerProxy {
         }
         // A stream the seller started with a success status: the checks below read it.
         const streamedOk = streamed && responseForClient.statusCode < 300
-        // What that stream amounts to. A cut-off or empty answer is a failure like an
-        // error event, unless the client left first.
-        const sellerStreamAsSent = streamedOk && !requestSignal.aborted
-          ? classifySellerStream(response.headers['content-type'], fullBody, () => readSellerStreamState() === 'unfinished')
+        // What that stream amounts to. A cut-off answer is a failure like an
+        // error event, unless the client left first; an explicit error event
+        // still counts even after cancellation.
+        const sellerStreamAsSent = streamedOk
+          ? classifySellerStream(response.headers['content-type'], fullBody, () => !requestSignal.aborted && readSellerStreamState() === 'unfinished')
           : 'other'
         // "Empty" is judged two ways. A Responses client's adapter says what
         // the client was told (its rule, endedWithoutAnswer, leaves out an
         // answer stopped by the output limit or a filter, and reads any source
         // protocol); every other client is judged on the seller's own stream.
-        const sellerStream = streamedOk && !requestSignal.aborted && streamResponseAdapter?.noAnswer && (sellerStreamAsSent === 'empty' || sellerStreamAsSent === 'other')
-          ? (noAnswer ? 'empty' : 'other')
-          : sellerStreamAsSent
+        const sellerStream = requestSignal.aborted
+          ? (sellerStreamAsSent === 'error' ? 'error' : 'other')
+          : streamedOk && streamResponseAdapter?.noAnswer && (sellerStreamAsSent === 'empty' || sellerStreamAsSent === 'other')
+            ? (noAnswer ? 'empty' : 'other')
+            : sellerStreamAsSent
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
             // A stream cut off without its end signal is a failure here too; one
@@ -6334,7 +6351,7 @@ export class BuyerProxy {
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
               this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(sellerStream === 'unfinished'))
             }
-          } else if (responseForClient.statusCode < 400) {
+          } else if (streamedOk && !requestSignal.aborted) {
             // An answer that could not be timed still gives its speed, from the first frame to the end.
             this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, {
               firstTokenMs: sellerClock.elapsedAt(firstFrameAt),
@@ -6519,16 +6536,31 @@ export class BuyerProxy {
           // No final chunk came, so a translated stream has not ended in the client's protocol yet. The adapter
           // ends it: as cut off, unless the answer had already finished.
           const ending = streamResponseAdapter?.adaptChunk({ requestId: requestForPeer.requestId, data: new Uint8Array(0), done: true }) ?? []
-          if (fault !== 'buyer') noteNoAnswer()
+          if (fault !== 'buyer' && this._attribution.snapshot(this._now()).suppressedUntil === 0) noteNoAnswer()
           for (const chunk of ending) {
-            if (chunk.data.length > 0) res.write(Buffer.from(chunk.data))
+            if (chunk.data.length > 0) writeToClient(chunk.data)
           }
           res.end()
         }
         // A transport fault after the adapter already delivered a finished answer (completed or incomplete)
-        // did not interrupt what the client received: skip failure bookkeeping and record the answer.
+        // did not interrupt what the client received: skip transport-failure bookkeeping and judge the answer
+        // the client actually got (so an empty Messages/Chat finish still counts as empty).
         if (fault !== 'buyer' && streamResponseAdapter?.finished?.() && streamedStatusCode > 0 && streamedStatusCode < 300) {
-          return { done: true }
+          const clientBody = clientStream && Buffer.concat(clientStream, clientStreamBytes)
+          const clientState = clientBody !== null && isCompletionRequestPath(requestForPeer.path)
+            ? streamAnswerState(clientContentType, clientBody)
+            : 'answered'
+          const emptySellerAnswer = !streamResponseAdapter.noAnswer && clientState === 'empty'
+          if (emptySellerAnswer) {
+            onNoAnswer()
+            if (!pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
+          }
+          const clientAnswer = clientState === 'empty' || clientState === 'no_events'
+            ? 'empty' as const
+            : clientState === 'unfinished'
+              ? 'unfinished' as const
+              : undefined
+          return { done: true, emptyAnswer: emptySellerAnswer, ...(clientAnswer ? { clientAnswer } : {}) }
         }
         this._recordPeerFailure(
           selectedPeer.peerId,
