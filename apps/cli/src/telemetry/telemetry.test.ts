@@ -8,6 +8,7 @@ import test, { type TestContext } from 'node:test'
 import type { PeerInfo, RequestStreamCallbacks } from '@antseed/node'
 import type { PostHogEvent } from '@antseed/telemetry'
 import { BuyerProxy } from '../proxy/buyer-proxy.js'
+import { streamingSellerStub } from '../proxy/proxy-test-support.js'
 import { BuyerTelemetry, ConversationMemory, MAX_ATTEMPT_EVENTS, RequestTrace, RetryMemory, attemptEventProperties, publicModelId, telemetryClientTool } from './buyer.js'
 import { finishReasonFromBody } from './finish-reason.js'
 import { CLIENT_TOOLS, CLI_EVENT_CATALOG } from './catalog.js'
@@ -581,18 +582,9 @@ test('a traced request that ends after telemetry was turned off and on again is 
   assert.deepEqual(events.filter((event) => event.event === 'buyer_request_finished' || event.event === 'buyer_seller_attempt'), [])
 })
 
-/** A seller that streams `body` as its whole answer, with `headers`. */
 /** A seller that streams `chunks` (one string: a single chunk) as its whole answer, with `headers`. */
-function streamingSeller(proxy: BuyerProxy, chunks: string | string[], headers: Record<string, string> = { 'content-type': 'text/event-stream' }): void {
-  const parts = typeof chunks === 'string' ? [chunks] : chunks
-  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, sent: { requestId: string }, callbacks: RequestStreamCallbacks) => {
-    const start = { requestId: sent.requestId, statusCode: 200, headers, body: new Uint8Array() }
-    callbacks.onResponseStart!(start, { streaming: true })
-    for (const [index, part] of parts.entries()) {
-      await callbacks.onResponseChunk!({ requestId: sent.requestId, data: Buffer.from(part), done: index === parts.length - 1 })
-    }
-    return { ...start, body: Buffer.from(parts.join('')) }
-  }
+function streamingSeller(proxy: BuyerProxy, chunks: string | string[], headers?: Record<string, string>): void {
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub(typeof chunks === 'string' ? [chunks] : chunks, headers)
 }
 
 /**
@@ -646,14 +638,21 @@ test('a refusal the protocol adapter leaves out is no answer for the client that
   assert.equal(next['seller_choice'], 'kept_previous')
 })
 
-test('an end the adapter writes for a stream its seller never ended does not make it a whole answer', async (t) => {
-  // A chat client, an Anthropic seller that sends text and then closes without message_stop:
-  // the transport's last, empty chunk makes the adapter end the client's stream as if it had.
+/**
+ * An Anthropic seller's stream that sends text and then closes without message_stop, as its chunks: the
+ * transport's last, empty chunk makes the protocol adapter end the client's stream as if it had.
+ */
+function unfinishedAnthropicStream(): [string, string] {
   const event = (data: object) => `event: ${(data as { type: string }).type}\ndata: ${JSON.stringify(data)}\n\n`
   const partial = event({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'gpt-5', content: [], usage: { input_tokens: 5, output_tokens: 0 } } })
     + event({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
     + event({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'The first half of' } })
-  const { streamedTurn, next } = await streamedTurnBetweenAnswers(t, [partial, ''], { bProtocol: 'anthropic-messages' })
+  return [partial, '']
+}
+
+test('an end the adapter writes for a stream its seller never ended does not make it a whole answer', async (t) => {
+  // A chat client and an Anthropic seller that never ends its stream.
+  const { streamedTurn, next } = await streamedTurnBetweenAnswers(t, unfinishedAnthropicStream(), { bProtocol: 'anthropic-messages' })
   assert.equal(streamedTurn['seller_choice'], 'no_answer')
   assert.equal(next['seller_choice'], 'kept_previous')
 })
@@ -674,6 +673,67 @@ test('a stream without a content type changes neither the seller health nor the 
   assert.equal(store.get(`claude-code:${session}`)?.pinnedModel, `${SECRET_PEER}@gpt-5`)
   // The client got the stream as SSE, with nothing in it: no answer for attribution.
   assert.equal(store.lastAnsweredBy(`claude-code:${session}`), null)
+})
+
+/** Records the seller-health successes and failures the proxy counts. */
+function sellerHealthCalls(proxy: BuyerProxy): string[] {
+  const health: string[] = []
+  ;(proxy as any)._recordSellerFailure = (peerId: string, _serviceId: string | null, reason: string) => { health.push(`failure ${peerId} ${reason}`) }
+  ;(proxy as any)._recordSellerSuccess = (peerId: string) => { health.push(`success ${peerId}`) }
+  return health
+}
+
+test('an automatically chosen seller whose stream ends unfinished has it counted against it and is not the chat\'s route', async (t) => {
+  const { proxy, telemetry, events } = await proxyWithTelemetry(t, {}, 200)
+  streamingSeller(proxy, chatEvent({ role: 'assistant', content: '' }) + chatEvent({ content: 'The first half of' }))
+  const health = sellerHealthCalls(proxy)
+  const session = '8b2f4d61-3c9e-4a07-b5d8-1e6a9c0f7b32'
+  await send(proxy, request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] }, { 'x-claude-code-session-id': session }), new FakeResponse('flushed'))
+  await telemetry.close()
+  assert.deepEqual(health, [`failure ${SECRET_PEER} stream ended unfinished`])
+  const chat = (proxy as any)._conversations.get(`claude-code:${session}`)
+  assert.ok(chat, 'the chat is tracked')
+  assert.equal(chat.pinnedModel, null, 'the cutting seller is not its route')
+  const finished = events.find((event) => event.event === 'buyer_request_finished')!.properties
+  const attempt = events.find((event) => event.event === 'buyer_seller_attempt')!.properties
+  assert.equal(finished['outcome'], 'failed', 'the request is reported as failed')
+  assert.equal(finished['failure_reason'], 'seller_dropped_mid_answer')
+  assert.equal(finished['output_tokens'], undefined, 'with no token counts')
+  assert.equal(attempt['outcome'], 'failed', 'and so is its seller attempt')
+  assert.equal(attempt['failure_reason'], 'seller_dropped_mid_answer')
+})
+
+test('a seller whose stream the adapter rewrites has its own unfinished stream counted against it', async (t) => {
+  // A chat client, an Anthropic seller that sends text and then closes without message_stop: the
+  // adapter ends the client's stream, but the seller's own stream never ended.
+  const { proxy, telemetry } = await proxyWithTelemetry(t, {}, 200)
+  const seller = ((await (proxy as any)._getPeers()) as PeerInfo[])[0]!
+  seller.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['anthropic-messages'] } } } as never
+  streamingSeller(proxy, unfinishedAnthropicStream())
+  const health = sellerHealthCalls(proxy)
+  const res = await send(proxy, request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] }, { 'x-antseed-pin-peer': SECRET_PEER }), new FakeResponse('flushed'))
+  await telemetry.close()
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(health, [`failure ${SECRET_PEER} stream ended unfinished`])
+})
+
+test('a client that hangs up mid-answer is not counted against the seller whose stream then ends unfinished', async (t) => {
+  const { proxy, telemetry } = await proxyWithTelemetry(t, {}, 200)
+  const res = new FakeResponse()
+  const text = chatEvent({ role: 'assistant', content: '' }) + chatEvent({ content: 'The first half of' })
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, sent: { requestId: string }, callbacks: RequestStreamCallbacks, options: { signal: AbortSignal }) => {
+    const start = { requestId: sent.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }
+    callbacks.onResponseStart!(start, { streaming: true })
+    await callbacks.onResponseChunk!({ requestId: sent.requestId, data: Buffer.from(text), done: false })
+    // The user presses stop; the seller's stream then ends where it was, without an error.
+    queueMicrotask(() => res.emit('close'))
+    await new Promise((resolve) => options.signal.addEventListener('abort', resolve, { once: true }))
+    return { ...start, body: Buffer.from(text) }
+  }
+  const health = sellerHealthCalls(proxy)
+  await send(proxy, request({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] }), res)
+  await telemetry.close()
+  assert.equal(health.some((entry) => entry.startsWith('failure')), false, `nothing against the seller (${health.join(', ')})`)
 })
 
 test('a whole streamed answer is the one before the next turn', async (t) => {

@@ -20,6 +20,8 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
 
+- CLI: a seller whose streamed answer ends without its protocol's end signal (no finish reason or end marker, and no error event) is no longer counted as having answered. The buyer proxy counts it against the seller like a broken stream: automatic routing moves away from a seller that cuts answers off, an automatically routed chat no longer takes that seller as its route, and telemetry and the buyer's router plugin see the request as failed.
+
 ### Fixed
 
 - Desktop: on macOS the Dock icon no longer grows when the app starts. Packaged builds used to replace the app's own icon, which macOS draws at the size of other apps, with a larger bitmap at launch (`app.dock.setIcon`); they now keep it, and only development runs still set one. The macOS icon is also redrawn as an `824x824` shape on a `1024x1024` canvas, the size Apple's macOS app icon template uses, instead of `928x928`, so it is the right size where macOS shows it as is. Windows and Linux icons are unchanged.
