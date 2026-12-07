@@ -868,6 +868,11 @@ function streamContentType(value: string | undefined): string {
 
 type StreamAnswerState = ReturnType<typeof streamAnswerState>
 
+/** How a seller failure reads when its stream broke, or ended without its end signal. */
+function streamFailureDescription(unfinished: boolean): string {
+  return unfinished ? 'stream ended unfinished' : 'stream interrupted'
+}
+
 function isBuyerFault(result: DispatchFailure): boolean {
   return result.responseHeaders[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() === 'buyer'
 }
@@ -4940,23 +4945,20 @@ export class BuyerProxy {
 
   /**
    * How a streamed completion the client got fell short of a whole answer:
-   * nothing in it, or no end signal. `client` reads what the client got (null
-   * when it was too long to read). `upstream` reads the seller's own stream
-   * when an adapter rewrote it: the adapter ends a stream the seller left
-   * unfinished, so the seller's own end signal is required too.
+   * nothing in it, or no end signal. `client` is the state of what the client
+   * got (null when it was too long to read). `upstream` is the state of the
+   * seller's own stream when an adapter rewrote it: the adapter ends a stream
+   * the seller left unfinished, so the seller's own end signal is required too.
    */
   private _clientStreamAnswer(
     statusCode: number,
     path: string,
-    client: (() => StreamAnswerState) | null,
-    upstream: (() => StreamAnswerState) | null,
+    client: StreamAnswerState | null,
+    upstream: StreamAnswerState | null,
   ): { clientAnswer?: 'empty' | 'unfinished' } {
     if (statusCode >= 300 || client === null || !isCompletionRequestPath(path)) return {}
-    const state = client()
-    if (state === 'empty' || state === 'no_events') return { clientAnswer: 'empty' }
-    if (state === 'unfinished' || upstream?.() === 'unfinished') {
-      return { clientAnswer: 'unfinished' }
-    }
+    if (client === 'empty' || client === 'no_events') return { clientAnswer: 'empty' }
+    if (client === 'unfinished' || upstream === 'unfinished') return { clientAnswer: 'unfinished' }
     return {}
   }
 
@@ -5355,7 +5357,7 @@ export class BuyerProxy {
             if (result.interrupted === 'seller') {
               failedSellers.set(selected.peer.peerId, {
                 serviceId: selected.serviceId,
-                failure: { description: result.clientAnswer === 'unfinished' ? 'stream ended unfinished' : 'stream interrupted', sellerOnly: true, weight: 1 },
+                failure: { description: streamFailureDescription(result.clientAnswer === 'unfinished'), sellerOnly: true, weight: 1 },
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
@@ -6143,17 +6145,17 @@ export class BuyerProxy {
         if (modelNotFound) {
           this._onModelNotFound(selectedPeer.peerId, requestedService)
         }
+        // A stream the seller started with a success status: the checks below read it.
+        const streamedOk = streamed && responseForClient.statusCode < 300
         // The seller's provider failed after the stream started: the wire
         // ends normally, but the answer never completed.
-        const streamFailed = streamed && responseForClient.statusCode < 300
-          && hasStreamError(response.headers['content-type'], fullBody)
-        const streamedEmpty = streamed && !streamFailed && responseForClient.statusCode < 300
-          && isEmptyAnswer(response.headers['content-type'], fullBody)
+        const streamFailed = streamedOk && hasStreamError(response.headers['content-type'], fullBody)
+        const streamedEmpty = streamedOk && !streamFailed && isEmptyAnswer(response.headers['content-type'], fullBody)
         // The seller's own stream ended without its protocol's end signal and
         // without an error: the answer was cut off, a failure like an error
         // event, not an answer. If the client left first, it is not the
         // seller's doing.
-        const streamUnfinished = streamed && !streamFailed && !streamedEmpty && responseForClient.statusCode < 300
+        const streamUnfinished = streamedOk && !streamFailed && !streamedEmpty
           && !requestSignal.aborted
           && readSellerStreamState() === 'unfinished'
         if (router && responseFault !== 'buyer') {
@@ -6183,7 +6185,7 @@ export class BuyerProxy {
             // Auto-routing attributes it with the other attempts; a pinned
             // request has no other attempts, so count it here.
             if (pinned && this._attribution.isBuyerHealthy(this._now())) {
-              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamUnfinished ? 'stream ended unfinished' : 'stream interrupted')
+              this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(streamUnfinished))
             }
           } else if (streamTiming) this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, streamTiming)
           // Headers already sent to client, can't retry
@@ -6197,18 +6199,21 @@ export class BuyerProxy {
             return { done: true, interrupted: 'seller', clientAnswer: 'unfinished' }
           }
           // What the client got: the seller's own stream, unless an adapter rewrote it.
-          const clientBody = !streamResponseAdapter ? fullBody : clientStream && Buffer.concat(clientStream, clientStreamBytes)
+          // Too long to read (null): an answer, as the check counts any stream it does not read.
+          // Not read at all when the status already rules the check out.
+          const clientBody = !streamedOk ? null
+            : !streamResponseAdapter ? fullBody : clientStream && Buffer.concat(clientStream, clientStreamBytes)
+          const clientState = clientBody === null ? null
+            : clientBody === fullBody && clientContentType === inspectionContentType ? readSellerStreamState()
+              : streamAnswerState(clientContentType, clientBody)
           return {
             done: true,
             emptyAnswer: streamedEmpty,
             ...this._clientStreamAnswer(
               responseForClient.statusCode,
               requestForPeer.path,
-              // Too long to read (null): an answer, as the check counts any stream it does not read.
-              clientBody === null ? null
-                : clientBody === fullBody && clientContentType === inspectionContentType ? readSellerStreamState
-                  : () => streamAnswerState(clientContentType, clientBody),
-              streamResponseAdapter ? readSellerStreamState : null,
+              clientState,
+              streamedOk && streamResponseAdapter ? readSellerStreamState() : null,
             ),
           }
         }
