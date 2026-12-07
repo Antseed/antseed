@@ -491,7 +491,7 @@ export class SellerPaymentManager {
 
         // Close requested while this seller was offline — the event poller
         // starts at the current block and would miss it. Handle it as if live.
-        if (onChainState.channel.closeRequestedAt > 0n && !this._serveWhileClosePending) {
+        if (this._mustStopServingForPendingClose(onChainState.channel)) {
           await this.handleCloseRequested(channel.sessionId);
           evicted++;
           continue;
@@ -2316,7 +2316,7 @@ export class SellerPaymentManager {
       // since a lagging read could still show the channel before the close.
       // The channel can end during topUp() or the reads (closed when its buyer disconnected, say):
       // then nothing is left to adopt or close, and an ended channel is not read at all.
-      const stillActive = () => this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER)?.sessionId === channelId;
+      const stillActive = () => this.getChannelByPeer(buyerPeerId)?.sessionId === channelId;
       const closeRequested = !this._serveWhileClosePending && this._isCloseAlreadyRequestedRevert(retryErr);
       if (failureKind === 'non-retryable' && !this._isChannelNotActiveRevert(retryErr) && !closeRequested) {
         const landed = stillActive() ? await this._landedTopUpChannel(channelId, pendingTopUp.newMaxAmount) : null;
@@ -2325,7 +2325,7 @@ export class SellerPaymentManager {
           return 'permanent-failure';
         }
         if (landed) {
-          const current = this._reserveMax.get(channelId) ?? 0n;
+          const current = this.getReserveMax(channelId);
           const ceiling = landed.deposit > current ? landed.deposit : current;
           this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, ceiling, Number(landed.deadline));
           debugWarn(
@@ -2367,7 +2367,7 @@ export class SellerPaymentManager {
     const onChain = onChainState.channel;
 
     // Active status hides a running withdraw timer that may already have matured.
-    if (onChain.closeRequestedAt > 0n && !this._serveWhileClosePending) {
+    if (this._mustStopServingForPendingClose(onChain)) {
       debugWarn(
         `[SellerPayment] Refusing to recover channel ${channelId.slice(0, 18)}... — ` +
         `buyer requested close on-chain at ${onChain.closeRequestedAt}; funds served against it ` +
@@ -3171,6 +3171,11 @@ export class SellerPaymentManager {
     return channel && channel.deposit >= newMaxAmount ? channel : null;
   }
 
+  /** The buyer asked to close the channel and this seller does not serve while a close is pending. */
+  private _mustStopServingForPendingClose(channel: ChannelInfo): boolean {
+    return channel.closeRequestedAt > 0n && !this._serveWhileClosePending;
+  }
+
   /** The channel as read on chain if it is active and not asked to close (unless the seller serves while a close is pending); null otherwise or if the read fails. */
   private async _readServableChannel(channelId: string): Promise<ChannelInfo | null> {
     let state: OnChainChannelState;
@@ -3181,7 +3186,7 @@ export class SellerPaymentManager {
       return null;
     }
     if (!state.exists || state.status !== 'active') return null;
-    if (state.channel.closeRequestedAt > 0n && !this._serveWhileClosePending) return null;
+    if (this._mustStopServingForPendingClose(state.channel)) return null;
     return state.channel;
   }
 
