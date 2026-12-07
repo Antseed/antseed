@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Sellers (`@antseed/node`, CLI): a seller no longer closes a buyer's channel because a top-up it sent was reported as dropped or replaced although it landed on chain. Before treating such a top-up as failed, the seller reads the channel; when it is active, not asked to close and its deposit holds the new amount, the seller takes the new ceiling from the chain and keeps serving. A deposit still short of the new amount is read once more about 2 seconds later, since the RPC node that answered may be a block behind. Otherwise, or when the read fails, it blocks and closes the channel as before.
+
 ## 2026-12-07 — Desktop 0.2.107
 
 ### Desktop
