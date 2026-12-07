@@ -43,6 +43,8 @@ export {
   type TokenUsage,
   extractRequestBodyFields,
   parseJsonObject,
+  isStreamError,
+  isStreamErrorType,
   parseMultipartFormFields,
   isDeliveredImageOutput,
   isImageEditPath,

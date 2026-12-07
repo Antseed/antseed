@@ -118,6 +118,17 @@ export function openAIResponsesFunctionCallId(callId: string): string {
   return callId.startsWith('fc_') ? callId : `fc_${callId}`;
 }
 
+/** Whether an SSE event type or name reports a failure: an Anthropic `error` or an OpenAI Responses `response.failed`. */
+export function isStreamErrorType(type: unknown): boolean {
+  return type === 'error' || type === 'response.failed';
+}
+
+/** Whether a parsed stream event reports a failure: an error event in the OpenAI chat, OpenAI Responses or Anthropic Messages stream. */
+export function isStreamError(event: Record<string, unknown>): boolean {
+  const error = event.error;
+  return isStreamErrorType(event.type) || (Boolean(error) && typeof error === 'object' && !Array.isArray(error));
+}
+
 export function parseJsonSafe(raw: string): unknown {
   try {
     return JSON.parse(raw) as unknown;

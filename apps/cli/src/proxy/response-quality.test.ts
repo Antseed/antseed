@@ -276,6 +276,75 @@ test('an event too large to read even compacted is judged on its type', () => {
   assert.equal(named.streamState, 'unfinished')
 })
 
+/** `count` logprob entries of one token, each with its top alternatives: over 64 KiB compacted from about 1,000. */
+const topLogprobs = (count: number) => ({
+  content: Array.from({ length: count }, (_, i) => ({ token: `t${i}`, logprob: -0.5, bytes: [116, 48], top_logprobs: [{ token: 'a', logprob: -1, bytes: [97] }, { token: 'b', logprob: -2, bytes: [98] }] })),
+})
+/** `count` items of metadata no check reads: over 64 KiB compacted from about 2,000. */
+const extraMeta = (count: number) => Array.from({ length: count }, (_, i) => ({ k: i, v: [1, 2, 3], w: { z: true } }))
+const CHAT_ROLE = chatFrame({ role: 'assistant', content: '' })
+const CHAT_END = chatFrame({}, 'stop') + 'data: [DONE]\n\n'
+const chatChunk = (chunk: object) => `data: ${JSON.stringify(chunk)}\n\n`
+
+test('a chat chunk too large to keep whole keeps its text: logprobs are dropped, and anything else unread counts as text', () => {
+  const answered = summarize(CHAT_ROLE + chatChunk({ choices: [{ index: 0, delta: { content: 'hi' }, logprobs: topLogprobs(4000), finish_reason: null }] }) + CHAT_END)
+  assert.equal(answered.streamState, 'answered')
+  assert.equal(answered.isEmpty, false)
+  assert.equal(answered.finishReason, 'stop')
+  // With its logprobs dropped the chunk is read whole, so an empty one is still empty.
+  const empty = summarize(CHAT_ROLE + chatChunk({ choices: [{ index: 0, delta: { content: '' }, logprobs: topLogprobs(4000), finish_reason: null }] }) + CHAT_END)
+  assert.equal(empty.streamState, 'empty')
+  assert.equal(empty.isEmpty, true)
+  // Metadata no check reads, too large to keep: the chunk cannot be read, so its text is taken as there.
+  const unread = CHAT_ROLE + chatChunk({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: null }], extra_meta: extraMeta(20_000) })
+  for (const size of [undefined, 4093]) {
+    const whole = summarize(unread + CHAT_END, size)
+    assert.equal(whole.streamState, 'answered', `chunks of ${size}`)
+    assert.equal(whole.isEmpty, false)
+    assert.equal(whole.finishReason, 'stop')
+    assert.equal(summarize(unread, size).streamState, 'unfinished', `cut off, chunks of ${size}`)
+  }
+  // Its finish reason after the metadata, or before its index, still ends its choice.
+  const late = summarize(CHAT_ROLE + chatChunk({ extra_meta: extraMeta(20_000), choices: [{ delta: { content: 'hi' }, extra: extraMeta(20_000), finish_reason: 'stop', index: 0 }] }))
+  assert.equal(late.streamState, 'answered')
+  assert.equal(late.finishReason, 'stop')
+  const two = summarize(chatChunk({ choices: [{ index: 0, delta: { role: 'assistant' } }, { index: 1, delta: { role: 'assistant' } }] })
+    + chatChunk({ choices: [{ finish_reason: 'length', index: 1, delta: {} }, { delta: { content: 'hi' }, index: 0, finish_reason: null }], extra_meta: extraMeta(20_000) }))
+  assert.equal(two.streamState, 'unfinished', 'choice 0 has not finished')
+  assert.equal(two.finishReason, 'length')
+})
+
+test('a data-only Responses last event with its type after a huge output is still read', () => {
+  const items = (item: string) => Array.from({ length: 100_000 }, () => item).join(',')
+  const message = '{"type":"message","content":[]}'
+  const lastEvent = (response: string, type: string) => `data: {"response":${response},"type":"${type}"}\n\n`
+  const completed = summarize(LONG_RESPONSES + lastEvent(`{"status":"completed","output":[${items(message)}]}`, 'response.completed'))
+  assert.equal(completed.streamState, 'answered')
+  assert.equal(completed.finishReason, 'stop')
+  const toolCall = summarize(LONG_RESPONSES + lastEvent(`{"status":"completed","output":[${items(message)},${JSON.stringify(FUNCTION_CALL)}]}`, 'response.completed'))
+  assert.equal(toolCall.finishReason, 'tool_call', 'a tool call after the huge output')
+  const incomplete = summarize(LONG_RESPONSES + lastEvent(`{"status":"incomplete","output":[${items(message)}],"incomplete_details":{"reason":"max_output_tokens"}}`, 'response.incomplete'))
+  assert.equal(incomplete.streamState, 'answered')
+  assert.equal(incomplete.finishReason, 'length')
+  const failed = summarize(LONG_RESPONSES + lastEvent(`{"status":"failed","output":[${items(message)}]}`, 'response.failed'))
+  assert.equal(failed.hasError, true)
+  // A `type` nested deeper than the top is not the event's.
+  const nested = summarize(LONG_RESPONSES + `data: {"response":{"output":[${items(message)}],"type":"response.completed"}}\n\n`)
+  assert.equal(nested.streamState, 'unfinished')
+})
+
+test('an oversized Anthropic event is judged on its stop reason and type', () => {
+  const pad = (event: object) => JSON.stringify({ ...event, extra: extraMeta(20_000) })
+  const delta = summarize(LONG_ANTHROPIC + `data: ${pad({ type: 'message_delta', delta: { stop_reason: 'max_tokens' } })}\n\n`)
+  assert.equal(delta.streamState, 'answered')
+  assert.equal(delta.finishReason, 'length')
+  const stop = summarize(anthropicFrame({ type: 'message_start', message: { type: 'message', content: [] } }) + `data: ${pad({ type: 'message_stop' })}\n\n`)
+  assert.equal(stop.streamState, 'empty', 'ended with no content block')
+  const block = summarize(anthropicFrame({ type: 'message_start', message: { type: 'message', content: [] } })
+    + `data: ${pad({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '' } })}\n\n` + anthropicFrame({ type: 'message_stop' }))
+  assert.equal(block.streamState, 'answered', 'an unread content block counts as text')
+})
+
 test('a stream with more chat choices than are tracked is not judged on its choices', () => {
   const frames = Array.from({ length: 70 }, (_, index) => `data: ${JSON.stringify({ choices: [{ index, delta: { content: 'hi' }, finish_reason: null }] })}\n\n`).join('')
   assert.equal(summarize(frames).streamState, 'answered')

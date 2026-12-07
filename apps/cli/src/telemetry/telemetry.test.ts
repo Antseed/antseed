@@ -1447,17 +1447,17 @@ test('gateway_step: consent is read live, and a failing observer never breaks th
 
 test('buyer_seller_attempt: each way a dispatch finished is recorded as it was', () => {
   const SELLER = '3'.repeat(40)
-  const cases: Array<{ result: CompletedPeerDispatch; status: number; firstByte?: boolean; outcome: string; failureReason: string; emptyAnswer: boolean; answered: boolean }> = [
+  const cases: Array<{ result: CompletedPeerDispatch; status: number; firstByte?: boolean; outcome: string; failureReason: string; emptyAnswer: boolean; unfinished?: boolean; answered: boolean }> = [
     { result: { done: true, outcome: 'completed' }, status: 200, outcome: 'success', failureReason: 'none', emptyAnswer: false, answered: true },
     { result: { done: true, outcome: 'empty' }, status: 200, outcome: 'success', failureReason: 'none', emptyAnswer: true, answered: false },
     { result: { done: true, outcome: 'incomplete-client-answer', reason: 'empty' }, status: 200, outcome: 'success', failureReason: 'none', emptyAnswer: true, answered: false },
-    { result: { done: true, outcome: 'incomplete-client-answer', reason: 'unfinished' }, status: 200, outcome: 'success', failureReason: 'none', emptyAnswer: false, answered: false },
+    { result: { done: true, outcome: 'incomplete-client-answer', reason: 'unfinished' }, status: 200, outcome: 'success', failureReason: 'none', emptyAnswer: false, unfinished: true, answered: false },
     { result: { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }, status: 200, firstByte: true, outcome: 'failed', failureReason: 'seller_dropped_mid_answer', emptyAnswer: false, answered: false },
-    { result: { done: true, outcome: 'seller-interrupted', reason: 'missing-end-signal' }, status: 200, outcome: 'failed', failureReason: 'seller_dropped_before_output', emptyAnswer: false, answered: false },
+    { result: { done: true, outcome: 'seller-interrupted', reason: 'missing-end-signal' }, status: 200, outcome: 'failed', failureReason: 'seller_dropped_before_output', emptyAnswer: false, unfinished: true, answered: false },
     { result: { done: true, outcome: 'buyer-interrupted' }, status: 200, outcome: 'failed', failureReason: 'local_error', emptyAnswer: false, answered: false },
     { result: { done: true, outcome: 'cancelled' }, status: 499, outcome: 'cancelled', failureReason: 'none', emptyAnswer: false, answered: false },
   ]
-  for (const { result, status, firstByte, outcome, failureReason, emptyAnswer, answered } of cases) {
+  for (const { result, status, firstByte, outcome, failureReason, emptyAnswer, unfinished = false, answered } of cases) {
     const label = JSON.stringify(result)
     const trace = new RequestTrace(0, true)
     trace.model = 'gpt-5'
@@ -1468,7 +1468,7 @@ test('buyer_seller_attempt: each way a dispatch finished is recorded as it was',
     assert.equal(record.outcome, outcome, label)
     assert.equal(record.failureReason, failureReason, label)
     assert.equal(record.emptyAnswer, emptyAnswer, label)
-    assert.equal(record.unfinished === true, (result.outcome === 'incomplete-client-answer' && result.reason === 'unfinished') || (result.outcome === 'seller-interrupted' && result.reason === 'missing-end-signal'), label)
+    assert.equal(record.unfinished === true, unfinished, label)
     assert.equal(trace.answeringSeller('success'), answered ? SELLER : null, label)
     trace.finish(status, false, 20)
     const [attempt] = attemptEventProperties(trace)

@@ -3204,7 +3204,9 @@ export class BuyerProxy {
       // A stream that carried an error or was cut off reached the peer, but
       // shows no recovery: its streak and cooldown stay as they are.
       if (options?.streamFailed) {
-        this._rememberReachedPeer(peerId, this._now())
+        const now = this._now()
+        this._rememberReachedPeer(peerId, now)
+        this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), now))
         this._schedulePeerStatePersist()
         return
       }
@@ -3281,7 +3283,8 @@ export class BuyerProxy {
    * A peer answered and so recovered from the failures behind its streak:
    * stamp its reach (`_rememberReachedPeer`), wipe the streak and release the
    * cooldown. An answer that shows reach but not recovery (a stream that
-   * carried an error or was cut off) goes to `_rememberReachedPeer` alone.
+   * carried an error or was cut off) only stamps the reach and the answer
+   * (`markPeerAnswered`), in `_recordPeerResponseHealth`.
    */
   private _rememberSuccessfulPeer(peerId: string): void {
     const now = this._now()
@@ -3304,14 +3307,12 @@ export class BuyerProxy {
    *
    * A response is also proof that the buyer's own network, DHT, chain RPC and
    * wallet are working, which is what lets other peers' failures be attributed
-   * to them rather than to us. Its health entry's `lastSuccessAt` is stamped
-   * too, leaving the streak and cooldown to the caller.
+   * to them rather than to us.
    *
-   * The caller schedules the state write after its own health update.
+   * The caller writes the peer's health entry once, then schedules the state write.
    */
   private _rememberReachedPeer(peerId: string, now: number): void {
     this._attribution.recordSuccess(peerId, now)
-    this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), now))
 
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)
     if (cached) {
@@ -6149,19 +6150,19 @@ export class BuyerProxy {
         }
 
         const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
-        // A stream's first frame (Anthropic's message_start) can carry the
-        // input and cache counts, so its usage is read from the whole body.
-        const fullBody = streamed && streamStartBody.length > 0
-          ? Buffer.concat([streamStartBody, response.body])
-          : response.body
         // What the seller's stream amounted to, and what the client got of it.
         const sellerSummary = streamed ? sellerTracker?.finish() ?? null : null
         const clientSummary = clientTracker?.finish() ?? sellerSummary
         const usageTrace = responseForClient.statusCode < 400 ? traceFor(res) : undefined
         if (usageTrace) {
-          const fullTelemetry = fullBody === response.body
-            ? telemetry
-            : computeResponseTelemetry(requestForPeer, { ...response, body: fullBody }, selectedPeer)
+          // A stream's first frame (Anthropic's message_start) can carry the
+          // input and cache counts, so its usage is read from the whole body.
+          const fullTelemetry = streamed && streamStartBody.length > 0
+            ? computeResponseTelemetry(requestForPeer, {
+              ...response,
+              body: Buffer.concat([streamStartBody, response.body]),
+            }, selectedPeer)
+            : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
             finishReason: sellerSummary?.finishReason ?? finishReasonFromBody(response.headers['content-type'], response.body),

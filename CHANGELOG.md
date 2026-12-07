@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
-- CLI: the buyer proxy reads a seller's stream as it arrives, in memory that does not grow with the stream, instead of reading the whole body afterwards. A stream longer than 4 MiB is now judged like any other: one cut off before its end signal counts against its seller instead of as an answer, and its finish reason is recorded. A streamed answer that carries an error event now also tells the buyer's router plugin the request failed. A seller cooling down after failures that sends a stream that is cut off or carries an error stays cooling down; only a whole answer ends its cooldown. A stream a seller sends without a content type is read as the SSE it is served as by every check, so an empty one counts as an empty answer like any other.
+- CLI: the buyer proxy now checks seller SSE streams for completion, errors, and finish reasons as chunks arrive, using bounded tracking state instead of waiting to inspect the buffered response body. A stream longer than 4 MiB is now judged like any other: one cut off before its end signal counts against its seller instead of as an answer, and its finish reason is recorded. A streamed answer that carries an error event now also tells the buyer's router plugin the request failed. An SSE stream that reports an error or ends unfinished no longer clears an existing seller cooldown. A stream a seller sends without a content type is read as the SSE it is served as by every check, so an empty one counts as an empty answer like any other.
 
 ### Fixed
 
