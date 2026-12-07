@@ -35,7 +35,7 @@ import {
 } from '@antseed/api-adapter';
 import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '@antseed/protocol/messages';
 import { buyerFault, peerFault } from './errors.js';
-import type { SellerTopUpMark } from './buyer-payment-manager.js';
+import type { BuyerPaymentManager, SellerTopUpMark } from './buyer-payment-manager.js';
 import { adaptPeerFaultErrorResponse } from './peer-error-response.js';
 
 export interface RequestStreamResponseMetadata {
@@ -421,18 +421,26 @@ export class BuyerRequestHandler {
         reject(error);
       };
 
+      // A paid request can wait at the seller for a reserve to land on-chain. When it may, the
+      // wait cannot be told apart from the seller's own time. The read serves timing only: if it
+      // fails, the request still goes out, untimed and with no evidence about a top-up.
+      let timing: ReturnType<BuyerPaymentManager['sellerTimingState']> | undefined;
       try {
-        // A paid request can wait at the seller for a reserve to land on-chain. When it may, the
-        // wait cannot be told apart from the seller's own time.
-        attemptTopUp = undefined;
-        const timing = negotiator ? bpm?.sellerTimingState(peer.peerId) : undefined;
-        attemptTopUp = timing?.topUp;
-        options?.onSellerStart?.(timing?.mayWaitForPayment ? null : Date.now());
+        timing = negotiator ? bpm?.sellerTimingState(peer.peerId) : undefined;
       } catch (error) {
-        fail(error instanceof Error ? error : new Error(String(error)));
+        debugWarn(`[BuyerRequest] Could not read the payment state to time ${req.requestId.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`);
+        timing = { mayWaitForPayment: true };
       }
-      // The read or the callback failed, or the callback aborted the request: then nothing is sent.
-      if (settled) return;
+      attemptTopUp = timing?.topUp;
+      if (options?.onSellerStart) {
+        try {
+          options.onSellerStart(timing?.mayWaitForPayment ? null : Date.now());
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)));
+        }
+        // The callback may have aborted the request, or failed: then nothing is sent.
+        if (settled) return;
+      }
 
       requestSent = true;
       mux.sendProxyRequest(

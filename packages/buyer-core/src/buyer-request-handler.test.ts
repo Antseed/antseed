@@ -674,17 +674,16 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(negotiator.bpm.noteAnsweredAfterTopUp).not.toHaveBeenCalled();
   });
 
-  it('rejects with the error of a payment state read that throws, sends nothing and leaves no timer or listener', async () => {
-    const { handler, negotiator, sendProxyRequest, connection } = makeHandler([]);
+  it('still sends a request when reading the payment state for its timing throws, and does not time it', async () => {
+    const { handler, negotiator, sendProxyRequest } = makeHandler([]);
     sendProxyRequest.mockImplementation(after(1_000, ok));
     negotiator.bpm.sellerTimingState.mockImplementation(() => { throw new Error('store read failed'); });
+    const starts: Array<number | null> = [];
 
-    const err = await handler.sendRequest(chatPeer(), chatRequest()).catch((e: unknown) => e);
-
-    expect((err as Error).message).toBe('store read failed');
-    expect(sendProxyRequest).not.toHaveBeenCalled();
-    expect(vi.getTimerCount()).toBe(0);
-    expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
+    expect((await send(handler, chatPeer(), chatRequest(), starts)).statusCode).toBe(200);
+    expect(sendProxyRequest).toHaveBeenCalledOnce();
+    expect(starts).toEqual([null]);
+    expect(negotiator.bpm.noteAnsweredAfterTopUp).not.toHaveBeenCalled();
   });
 
   it('sends nothing when the timing callback aborts the request', async () => {
