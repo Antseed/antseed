@@ -9,6 +9,9 @@
 
 type Json = Record<string, unknown>
 
+/** Bodies longer than this are not read: they count as answers. */
+export const MAX_INSPECTED_ANSWER_BYTES = 4 * 1024 * 1024
+
 function asObject(value: unknown): Json | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Json : null
 }
@@ -23,6 +26,9 @@ class AnswerContent {
   answered = false
   /** The answer stopped at the output cap: emptiness may be the request's max_tokens, not the seller. */
   truncated = false
+
+  /** `choices`: where a stream check tracks which chat choices have finished. */
+  constructor(private readonly choices: ChatChoices | null = null) {}
 
   /** OpenAI chat or legacy completion choice, or one streamed chunk of it. */
   chatChoice(choice: Json): void {
@@ -66,7 +72,9 @@ class AnswerContent {
     if (Array.isArray(event['choices'])) {
       for (const choice of event['choices']) {
         const parsed = asObject(choice)
-        if (parsed) this.chatChoice(parsed)
+        if (!parsed) continue
+        this.choices?.feed(parsed)
+        this.chatChoice(parsed)
       }
       return
     }
@@ -112,12 +120,103 @@ class AnswerContent {
 }
 
 /**
+ * True for an event that ends its protocol's stream: Anthropic's `message_stop` or stop reason, or the
+ * Responses API's last event. A chat stream ends choice by choice (`ChatChoices`).
+ */
+function endsStream(event: Json): boolean {
+  if (Array.isArray(event['choices'])) return false
+  const type = event['type']
+  if (type === 'message_stop') return true
+  if (type === 'message_delta') return typeof asObject(event['delta'])?.['stop_reason'] === 'string'
+  return type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed'
+}
+
+/** The choices of a chat stream: it has ended when each choice in it has its finish reason (`length` included). */
+class ChatChoices {
+  /** Whether each choice seen has finished; a later chunk never reopens a finished one. */
+  private readonly finishedByIndex = new Map<number, boolean>()
+
+  /** One choice of a streamed chunk. */
+  feed(choice: Json): void {
+    const index = typeof choice['index'] === 'number' ? choice['index'] : 0
+    if (typeof choice['finish_reason'] === 'string') this.finishedByIndex.set(index, true)
+    else if (!this.finishedByIndex.has(index)) this.finishedByIndex.set(index, false)
+  }
+
+  get ended(): boolean {
+    return this.finishedByIndex.size > 0 && [...this.finishedByIndex.values()].every(Boolean)
+  }
+}
+
+/** Event types of an Anthropic message stream: one of them makes the stream recognised, even with no content block in it. */
+const ANTHROPIC_STREAM_EVENTS = new Set(['message_start', 'message_delta', 'message_stop', 'content_block_start', 'content_block_delta', 'content_block_stop'])
+
+/**
+ * The data of each complete event in an SSE body: its `data:` fields joined
+ * with newlines, as the SSE spec reads them. A last event with no blank line
+ * after it never finished arriving, so it is left out.
+ */
+function completeSseEventData(text: string): string[] {
+  const blocks = text.replace(/\r\n?/g, '\n').split('\n\n')
+  blocks.pop()
+  const events: string[] = []
+  for (const block of blocks) {
+    const data = block.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).replace(/^ /, ''))
+    if (data.length > 0) events.push(data.join('\n'))
+  }
+  return events
+}
+
+/**
+ * What a client got from an SSE stream, to tell a whole answer from one that is
+ * not. For answer attribution; only `unfinished`, read on the seller's own
+ * stream, also counts against the seller (the buyer proxy's streamed branch):
+ * `unfinished` (recognised, with or without content, but no complete end
+ * event: a finish reason on each of a chat stream's choices, `[DONE]`,
+ * Anthropic's stop reason or `message_stop`, or the Responses API's last
+ * event), `empty` (ended with no text, refusal or tool call, and not cut at
+ * the output cap), `no_events` (no complete event with a JSON payload at
+ * all) or `answered`. A stream too long to read, or in a format this does not
+ * recognise, counts as `answered`.
+ */
+export function streamAnswerState(contentType: string | undefined, body: Uint8Array): 'answered' | 'empty' | 'no_events' | 'unfinished' {
+  if (body.length > MAX_INSPECTED_ANSWER_BYTES || !(contentType ?? '').toLowerCase().includes('text/event-stream')) return 'answered'
+  const choices = new ChatChoices()
+  const content = new AnswerContent(choices)
+  let events = 0
+  let anthropicStream = false
+  let ended = false
+  for (const data of completeSseEventData(Buffer.from(body).toString('utf8'))) {
+    const payload = data.trim()
+    if (payload === '[DONE]') {
+      ended = true
+      continue
+    }
+    try {
+      const event = asObject(JSON.parse(payload))
+      if (!event) continue
+      events += 1
+      if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) anthropicStream = true
+      content.feed(event)
+      if (endsStream(event)) ended = true
+    } catch {
+      // Not JSON: judge on the rest.
+    }
+  }
+  if (events === 0) return 'no_events'
+  if (!(content.recognised || anthropicStream)) return 'answered'
+  if (!ended && !choices.ended) return 'unfinished'
+  // A cut at the output cap is not judged empty: the request's own max_tokens may have caused it.
+  return content.answered || content.truncated ? 'answered' : 'empty'
+}
+
+/**
  * True when a 2xx inference response carried no text, no refusal and no tool call. A
  * response cut off at the output cap is not judged: the request's own
  * max_tokens may have caused it.
  */
 export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array): boolean {
-  if (body.length > 4 * 1024 * 1024) return false
+  if (body.length > MAX_INSPECTED_ANSWER_BYTES) return false
   const content = new AnswerContent()
   const text = Buffer.from(body).toString('utf8')
   if ((contentType ?? '').toLowerCase().includes('text/event-stream')) {
@@ -180,4 +279,24 @@ export function hasStreamError(contentType: string | undefined, body: Uint8Array
 /** Receipt failures that can only be the seller's: the signed response differs from what arrived. */
 export function isSellerVerificationFailure(verificationError: string | null | undefined): boolean {
   return verificationError === 'response_hash_mismatch' || verificationError === 'invalid_signature'
+}
+
+/**
+ * What a seller's stream, started with a success status, amounts to, checked in
+ * this order: `error` (its provider failed after the stream started: the wire
+ * ends normally, but the answer never completed), `unfinished` (it ended
+ * without its protocol's end signal and without an error, so the answer was
+ * cut off, before or after any text; `isUnfinished` says so, and says no when
+ * the client left first, which is not the seller's doing), `empty` (no text
+ * or tool call) or `other`.
+ */
+export function classifySellerStream(
+  contentType: string | undefined,
+  body: Uint8Array,
+  isUnfinished: () => boolean,
+): 'error' | 'unfinished' | 'empty' | 'other' {
+  if (hasStreamError(contentType, body)) return 'error'
+  if (isUnfinished()) return 'unfinished'
+  if (isEmptyAnswer(contentType, body)) return 'empty'
+  return 'other'
 }

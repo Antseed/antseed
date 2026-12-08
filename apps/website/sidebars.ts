@@ -29,6 +29,7 @@ const sidebars: SidebarsConfig = {
         'gateway/chat',
         'gateway/funding',
         'gateway/budgets',
+        'gateway/alerts',
         'gateway/routing',
         'gateway/api',
         'gateway/activity',
@@ -147,16 +148,6 @@ const sidebars: SidebarsConfig = {
         'reference/flags',
         'reference/contracts',
         'reference/faq',
-      ],
-    },
-    {
-      type: 'category',
-      label: 'Papers',
-      className: 'sidebar-icon sidebar-icon--papers',
-      collapsible: true,
-      collapsed: true,
-      items: [
-        'lightpaper',
       ],
     },
     {

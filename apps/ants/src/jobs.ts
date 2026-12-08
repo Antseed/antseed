@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { JobView, JobStep } from './api-types.js';
 import type { StepReporter } from './service/steps.js';
+import { poolRevertMessage } from './pool-errors.js';
 
 const JOB_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -64,6 +65,12 @@ export class JobRunner {
     return this.jobs.get(id);
   }
 
+  /** The running job, if it belongs to `owner` (case-insensitive address match). */
+  runningFor(owner: string): JobView | undefined {
+    const job = this.active ? this.jobs.get(this.active) : undefined;
+    return job?.status === 'running' && job.owner?.toLowerCase() === owner.toLowerCase() ? job : undefined;
+  }
+
   get busy(): boolean {
     return this.active !== null;
   }
@@ -122,6 +129,23 @@ export class JobRunner {
     return job;
   }
 
+  /**
+   * Record a transaction the wallet sent after its request was cancelled. The job already failed and
+   * ran no later step; this keeps the confirmed transaction in Activity so it is not retried blindly.
+   */
+  recordLate(id: string, label: string, hash: string): void {
+    const job = this.jobs.get(id);
+    if (!job || job.steps.some(step => step.hash === hash)) return;
+    job.steps.push({ at: Date.now(), label, hash });
+    if (job.status === 'failed') job.error = 'You cancelled this wallet request, but your wallet sent it anyway and it confirmed on-chain. Later steps of this action were not run. Check your positions before retrying.';
+    try {
+      this.persist();
+    } catch {
+      // The confirmation is still shown for this session; only the saved copy is missing.
+      job.error = `${job.error ?? 'Your wallet sent this transaction after you cancelled.'} Activity could not be saved, so it is not kept after a restart.`;
+    }
+  }
+
   private prune(): void {
     const cutoff = Date.now() - JOB_RETENTION_MS;
     for (const [id, job] of this.jobs) {
@@ -134,6 +158,9 @@ export class JobRunner {
 export function describeError(error: unknown): string {
   if (!(error instanceof Error)) return String(error);
   const candidate = error as Error & { reason?: string; shortMessage?: string; info?: { error?: { message?: string } }; code?: string };
+  // Without the pool's errors in the ABI, ethers reports "unknown custom error"; name it instead.
+  const poolError = poolRevertMessage(error);
+  if (poolError && candidate.code === 'CALL_EXCEPTION') return `The staking pool rejected the transaction: ${poolError}`;
   const revert = candidate.reason ?? candidate.info?.error?.message;
   if (revert && revert !== candidate.message) return `${candidate.shortMessage ?? candidate.message} (${revert})`;
   return candidate.shortMessage ?? candidate.message;

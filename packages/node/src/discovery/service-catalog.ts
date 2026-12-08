@@ -1,7 +1,7 @@
 import { CODING_ONLY_SUFFIX_RE, canonicalModelKey } from '../model-identity.js';
 import { parseVerifierCapabilities } from './verifier-capabilities.js';
 import { AUDIO_SPEECH_PROTOCOLS, NATIVE_VIDEO_PROTOCOLS, isAudioSpeechProtocol, isNativeVideoProtocol, isRoutingProtocol, type AudioSpeechProtocol, type NativeVideoProtocol } from '@antseed/protocol/service-api';
-import { isServiceHealthFailing, providerServiceHealthFor, providerServicePerformanceFor, type ServiceHealth, type ServicePerformance, type SpeechOptions, type VideoOptions } from '@antseed/protocol/peer-metadata';
+import { isServiceHealthFailing, providerServiceHealthFor, providerServicePerformanceFor, type ServiceCapabilities, type ServiceHealth, type ServicePerformance } from '@antseed/protocol/peer-metadata';
 import type { ProviderServiceHealthMatrixEntry, ProviderServicePerformanceMatrixEntry } from '@antseed/protocol/peer-pricing';
 import { componentMatchesAttributes } from '@antseed/protocol/billing';
 
@@ -14,17 +14,10 @@ export type CatalogServiceProtocol =
   | NativeVideoProtocol
   | AudioSpeechProtocol;
 
-export type CatalogServiceCapabilities = {
-  contextWindow?: number;
-  maxOutputTokens?: number;
+/** Signed capabilities, with modalities as plain strings. */
+export type CatalogServiceCapabilities = Omit<ServiceCapabilities, 'inputs' | 'outputs'> & {
   inputs?: string[];
   outputs?: string[];
-  reasoning?: boolean;
-  toolUse?: boolean;
-  structuredOutput?: boolean;
-  supportedParameters?: string[];
-  video?: VideoOptions;
-  speech?: SpeechOptions;
 };
 
 export type NetworkServiceCatalogPeer = {
@@ -248,9 +241,11 @@ function resolvePricing(peer: NetworkServiceCatalogPeer, provider: string, servi
     ?? defaults?.outputUsdPerMillion
     ?? defaults?.output
     ?? peer.defaultOutputUsdPerMillion;
-  const cachedInputUsdPerMillion = servicePricing?.cachedInputUsdPerMillion
-    ?? defaults?.cachedInputUsdPerMillion
-    ?? peer.defaultCachedInputUsdPerMillion;
+  // A service with its own price bills cached input by that price alone (its
+  // input price when it sets none), as seller and buyer do: never the default.
+  const cachedInputUsdPerMillion = servicePricing
+    ? servicePricing.cachedInputUsdPerMillion
+    : defaults?.cachedInputUsdPerMillion ?? peer.defaultCachedInputUsdPerMillion;
   return { inputUsdPerMillion, outputUsdPerMillion, cachedInputUsdPerMillion };
 }
 

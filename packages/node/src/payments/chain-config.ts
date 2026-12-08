@@ -1,5 +1,6 @@
 import type { ChainId } from './types.js';
 import { DEPLOYED_CONTRACT_ADDRESSES } from './generated-contract-addresses.js';
+import { MULTICALL3_ADDRESS } from './evm/multicall.js';
 
 export interface RecognizedUsageDeployment {
   status: 'deployed' | 'active';
@@ -42,6 +43,8 @@ export interface ChainConfig {
    * after the primary).
    */
   fallbackRpcUrls?: string[];
+  /** Multicall3 deployment, for clients that batch view calls; absent where none is deployed (local chains). */
+  multicall3Address?: string;
   registryContractAddress?: string;
   depositsContractAddress: string;
   channelsContractAddress: string;
@@ -74,8 +77,6 @@ export interface ChainConfig {
   statsContractAddress?: string;
   /** Deployment block of AntseedStats for cold-start indexer backfill. */
   statsDeployBlock?: number;
-  /** Public URL of the @antseed/network-stats aggregator that indexes the stats contract for this chain. */
-  networkStatsUrl?: string;
   /** Public REST API of the chain explorer (Antscan). Serves per-seller on-chain stats at /api/sellers. */
   explorerApiUrl?: string;
   /**
@@ -94,6 +95,8 @@ export interface ChainConfig {
   depositRelayAddress?: string;
   /** Where sellers swap USDC for ETH to refuel gas; absent on chains without a deep pool. */
   usdcEthSwap?: UsdcEthSwapDeployment;
+  /** Chainlink ETH/USD aggregator (8 decimals) the deposit-sweep relayer prices gas with. */
+  ethUsdPriceFeedAddress?: string;
 }
 
 /**
@@ -105,6 +108,7 @@ const CHAIN_CONFIGS: Record<ChainId, ChainConfig> = {
   'base-mainnet': {
     ...DEPLOYED_CONTRACT_ADDRESSES['base-mainnet'],
     chainId: 'base-mainnet',
+    multicall3Address: MULTICALL3_ADDRESS,
     // Benchmarked 2026-08-10 (3-concurrent eth_call, archive-depth support):
     //   tenderly — ~150ms, 9/9 reliable, serves archive calls (primary)
     //   drpc     — ~175ms, 9/9 reliable, serves archive calls
@@ -122,7 +126,6 @@ const CHAIN_CONFIGS: Record<ChainId, ChainConfig> = {
       'https://base-public.nodies.app',
       'https://mainnet.base.org',
     ],
-    networkStatsUrl: 'https://network.antseed.com',
     explorerApiUrl: 'https://antscan.co',
     // Uniswap v3: the deep USDC/WETH 0.05% pool.
     usdcEthSwap: {
@@ -131,10 +134,13 @@ const CHAIN_CONFIGS: Record<ChainId, ChainConfig> = {
       weth: '0x4200000000000000000000000000000000000006',
       poolFee: 500,
     },
+    // Chainlink ETH / USD on Base.
+    ethUsdPriceFeedAddress: '0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70',
   },
   'base-sepolia': {
     ...DEPLOYED_CONTRACT_ADDRESSES['base-sepolia'],
     chainId: 'base-sepolia',
+    multicall3Address: MULTICALL3_ADDRESS,
     rpcUrl: 'https://sepolia.base.org',
     // depositRelayAddress: TODO — set after AntseedDepositRelay sepolia deployment
   },

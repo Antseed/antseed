@@ -67,7 +67,10 @@ Custom bootstrap nodes can be supplied and are merged (deduplicated by `host:por
 **Source:** `packages/protocol/src/peer-metadata.ts`
 
 ```
-METADATA_VERSION = 16
+METADATA_VERSION = 20
+REASONING_EFFORTS_METADATA_VERSION = 19
+PROMPT_LIMIT_METADATA_VERSION = 20
+QUANTIZATION_METADATA_VERSION = 20
 MIN_SUPPORTED_METADATA_VERSION = 10
 LEGACY_METADATA_VERSION = 12   // served to buyers that do not ask for a version
 METADATA_VERSION_HEADER = "x-antseed-metadata-version"
@@ -80,7 +83,7 @@ METADATA_VERSION_HEADER = "x-antseed-metadata-version"
 | Field       | Type                    | Description                             |
 |-------------|-------------------------|-----------------------------------------|
 | peerId      | PeerId (string)         | 40 hex chars (20-byte EVM address)      |
-| version     | number                  | Supported range is 10 through `METADATA_VERSION` (14) |
+| version     | number                  | Supported range is 10 through `METADATA_VERSION` |
 | displayName | string                  | Optional human-readable node label      |
 | publicAddress | string                | Optional public `host:port` buyers should dial instead of the raw DHT source address |
 | providers   | ProviderAnnouncement[]  | List of provider offerings              |
@@ -106,7 +109,7 @@ METADATA_VERSION_HEADER = "x-antseed-metadata-version"
 | serviceCategories  | object   | Optional per-service map `{ [service]: string[] }` with lowercase tags |
 | serviceApiProtocols| object   | Optional per-service map `{ [service]: string[] }` of supported service API protocols |
 | serviceUnitBillingModels | object | v11+. Optional map `{ [service]: { [protocol]: UnitBillingModelV1 } }` for non-token usage such as `output_images` |
-| serviceCapabilities | object | v12+. Optional map `{ [service]: ServiceCapabilities }` with context/output limits, input/output modalities, reasoning, tool-use, structured-output, and supported-parameter hints. v18+ adds `maxPromptTokens`: the largest prompt the seller accepts for the service, a policy limit distinct from (and usually below) `contextWindow`; a hint buyers may pre-validate against, the seller still enforces |
+| serviceCapabilities | object | v12+. Optional map `{ [service]: ServiceCapabilities }` with context/output limits, input/output modalities, reasoning, tool-use, structured-output, and supported-parameter hints. v19+ adds `reasoningEfforts`. v20+ adds `maxPromptTokens` (the largest prompt the seller accepts for the service, a policy limit distinct from `contextWindow`; an advisory hint buyers may pre-validate against while the seller or upstream remains the authority) and `quantization` (an opaque lowercase precision/quantization label from the seller or upstream, e.g. `bf16`, `fp16`, `fp8`, `int4`, `q4_k_m`, `f16`) |
 | serviceHealth | object | v13+. Optional map `{ [service]: ServiceHealth }` with the seller's own health check result (see below) |
 | servicePerformance | object | v14+. Optional map `{ [service]: ServicePerformance }`: how the service served the seller's buyers in the last hour (see below) |
 | maxConcurrency   | number   | Maximum concurrent requests (>= 1)                           |
@@ -214,21 +217,29 @@ Per provider (repeated providerCount times):
     [service][protocolId:1][modelVersion:1][componentCount:1][components...]
     Components encode unit id, float32 USD price, and optional match key/value pairs.
     Unit ids are positions in UNIT_BILLING_UNITS_V1: output_images=0, completed_requests=1, video_generations=2, video_seconds=3, input_characters=4 (v15+).
-    Match key ids are positions in UNIT_BILLING_MATCH_KEYS_V1: model=0, size=1, quality=2, resolution=3, aspect_ratio=4 and audio=5 (v16+), reference_video=6 (v17+).
+    Match key ids are positions in UNIT_BILLING_MATCH_KEYS_V1: model=0, size=1, quality=2, resolution=3, aspect_ratio=4 and audio=5 (v16+), reference_video=6 (v17+), input_images=7 (v18+).
     A model carries at most 8 components through v15 and 64 in v16+. A seller serving an older version leaves out services that use a newer unit or match key or more components than it allows.
     protocolId is the protocol's index in the append-only WELL_KNOWN_SERVICE_API_PROTOCOLS list.
   [serviceCapabilityEntryCount : 2 bytes uint16 ]    // v12+
   Per capability entry:
     [service][presenceBits:1][optional uint32 token limits][optional input bitset:1][optional output bitset:1][boolean value bits:1][optional supported parameters]
+    [optional video options][optional speech options (v15+)][optional reasoning efforts (v19+)]
+    [optional uint32 maxPromptTokens (v20+)][optional extBits:1 (v20+)][optional quantization (v20+)]
     Presence bits: contextWindow(0), maxOutputTokens(1), inputs(2), reasoning(3),
     toolUse(4), structuredOutput(5), outputs(6), supportedParameters(7).
-    Value bits (boolean byte): reasoning(0), toolUse(1), structuredOutput(2),
-    videoOptions(3), speechOptions(4, v15+), maxPromptTokens(5, v18+). When the
-    maxPromptTokens bit is set a uint32 follows at the end of the entry, after the
-    optional video and speech option blocks.
+    Value bits: reasoning(0), toolUse(1), structuredOutput(2), video options follow(3),
+    speech options follow(4, v15+), reasoning efforts follow(5, v19+),
+    maxPromptTokens follows(6, v20+), extBits byte follows(7, v20+).
+    Extension bits (extBits, non-zero when present): quantization follows(0, v20+);
+    bit 7 is reserved for chaining a further flags byte. Quantization encodes as
+    [len:1][utf8]: an opaque lowercase label (1–32 ASCII letters, digits, `.`, `_`,
+    or `-`, starting with a letter or digit; e.g. `bf16`, `fp8`, `int4`, `q4_k_m`, `f16`).
     Input/output bitsets index into ["text","image","audio","video","pdf"].
     Supported parameters encode as [count:1] then per parameter [len:1][utf8],
     in code-unit sorted order so re-encoding decoded metadata is byte-stable.
+    Reasoning efforts use the same [count:1][len:1][utf8] layout and sort. An empty
+    list sets its value bit with a zero count, so "none" stays distinct from "unknown".
+    See ../reasoning-efforts.md for the labels.
   [serviceHealthEntryCount : 2 bytes uint16 ]        // v13+
   Per health entry (code-unit sorted by service):
     [service][statusId:1][presenceBits:1][checkedAt:8?][sourceId:1?][failingSince:8?]
@@ -284,7 +295,7 @@ Metadata validation is intentionally bounded: buyers accept versions from `MIN_S
 
 The decoder cannot safely ignore unknown newer versions because provider extensions are embedded in the signed binary layout. Metadata v12 widens service and service-map counts from `uint8` to `uint16`; removing optional fields from config does not make a v12 seller emit an older version.
 
-From v13, sellers negotiate the version. A seller signs one document per version it serves (`SERVED_METADATA_VERSIONS`, currently 12 to 16) on every refresh. A buyer sends `x-antseed-metadata-version: <newest version it understands>` on `GET /metadata`; the seller answers with the newest version it signs that is not newer. A buyer that sends no header gets `LEGACY_METADATA_VERSION` (12), so buyers released before negotiation keep working. The v12 document has no health block, so it leaves out services announced as failing (and a provider whose services are all failing), which is how sellers withdrew them before v13.
+From v13, sellers negotiate the version. A seller signs one document per version it serves (`SERVED_METADATA_VERSIONS`, currently 12 to `METADATA_VERSION`) on every refresh. A buyer sends `x-antseed-metadata-version: <newest version it understands>` on `GET /metadata`; the seller answers with the newest version it signs that is not newer. A buyer that sends no header gets `LEGACY_METADATA_VERSION` (12), so buyers released before negotiation keep working. The v12 document has no health block, so it leaves out services announced as failing (and a provider whose services are all failing), which is how sellers withdrew them before v13.
 
 The body (everything except the trailing 65-byte signature) is the data that is signed. `encodeMetadataForSigning()` produces this body without the signature for signing and verification purposes.
 
@@ -314,8 +325,11 @@ The body (everything except the trailing 65-byte signature) is the data that is 
 
 Additional validation rules enforced by `validateMetadata()`:
 
-- `version` must be between `MIN_SUPPORTED_METADATA_VERSION` (10) and `METADATA_VERSION` (14).
+- `version` must be between `MIN_SUPPORTED_METADATA_VERSION` (10) and `METADATA_VERSION`.
 - `serviceHealth` requires v13; each entry must reference an announced service and use known status, source and reason codes.
+- `serviceCapabilities.<service>.reasoningEfforts` requires v19: at most 32 unique labels of 1 to 64 visible ASCII characters (`!` to `~`), and empty when the service announces `reasoning: false`.
+- `serviceCapabilities.<service>.maxPromptTokens` requires v20: positive integer <= `MAX_CAPABILITY_TOKEN_COUNT` (1,000,000,000).
+- `serviceCapabilities.<service>.quantization` requires v20: 1 to 32 lowercase ASCII characters matching `^[a-z0-9][a-z0-9._-]{0,31}$`.
 - `servicePerformance` requires v14; each entry must reference an announced service, with `requests` and `successRate` in range and integer optional figures within their wire sizes.
 - `peerId` must be exactly 40 lowercase hex characters.
 - `region` must not be empty.
@@ -490,7 +504,7 @@ The `PeerLookup` class orchestrates the full discovery flow:
 The `PeerAnnouncer` class handles the seller-side announcement lifecycle:
 
 1. Build a `PeerMetadata` object from the configured providers, current pricing, current load, and region.
-2. Set `version` to `METADATA_VERSION` (14) and `timestamp` to `Date.now()`, including each provider's live `serviceHealth` and `servicePerformance`.
+2. Set `version` to `METADATA_VERSION` and `timestamp` to `Date.now()`, including each provider's live `serviceHealth` and `servicePerformance`.
 3. Include configured seller contract, verification claims, and peer capabilities when present.
 4. For every served version, build that version's document (`getMetadataCodec(v).fromLatest()`) and encode its body (without signature) via `encodeMetadataForSigning()`.
 5. Sign each body with the seller's secp256k1 private key (via EIP-191 personal_sign).

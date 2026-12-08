@@ -1,7 +1,9 @@
 import { FetchRequest, JsonRpcProvider, ZeroAddress, type AbstractProvider, type AbstractSigner } from 'ethers';
+import { getChainConfig } from '@antseed/node';
 import { RotatingJsonRpcProvider } from './rpc-provider.js';
 import { createIndexer, type Indexer } from './indexer.js';
 import { invalidateNetwork } from './network.js';
+import type { LockHistory } from './lock-start.js';
 import {
   ANTSTokenClient,
   DepositsClient,
@@ -52,6 +54,8 @@ export interface AntsChainConfig {
   pointsPolicyRegistryAddress?: string;
   /** AntseedVerificationPointsPolicy: scales points by the seller's model-verification verdicts. */
   verificationPointsPolicyAddress?: string;
+  /** Multicall3 for batching view calls; `null` turns batching off. Defaults to the built-in chain's. */
+  multicall3Address?: string | null;
   recognizedUsage?: { status: 'deployed' | 'active'; effectiveEpoch: number; deploymentBlock?: number };
   /** Explorer REST base (Antscan) for seller profiles; optional. */
   explorerApiUrl?: string;
@@ -112,6 +116,8 @@ export class AntsContext {
   /** The buyer account whose usage rewards are shown; a browser session re-resolves it per connected wallet. */
   buyerAddress: string;
   readonly localPositionIds = new Map<number, string>();
+  /** Lock history of closed positions (immutable once closed), keyed by `pools:id`. */
+  readonly closedLockHistory = new Map<string, LockHistory>();
   readonly positionReadBarriers = new Map<string, { block: number; at: number }>();
   signer: AbstractSigner | undefined;
   private readonly stackTtlMs: number;
@@ -208,7 +214,8 @@ export class AntsContext {
   provider(): AbstractProvider {
     if (this.injectedProvider) return this.injectedProvider;
     if (!this.sharedProvider) {
-      this.sharedProvider = new RotatingJsonRpcProvider(this.rpcOrder ?? [this.chain.rpcUrl, ...(this.chain.fallbackRpcUrls ?? [])], this.chain.evmChainId);
+      this.sharedProvider = new RotatingJsonRpcProvider(this.rpcOrder ?? [this.chain.rpcUrl, ...(this.chain.fallbackRpcUrls ?? [])], this.chain.evmChainId,
+        { multicall: multicall3Address(this.chain) });
     }
     return this.sharedProvider;
   }
@@ -430,6 +437,16 @@ export class AntsContext {
       : [];
     return { legacy, recognized };
   }
+}
+
+/**
+ * The configured Multicall3, else the built-in chain config's when this config is for that chain
+ * (hosts that list contract fields one by one may not pass it through).
+ */
+export function multicall3Address(chain: AntsChainConfig): string | undefined {
+  if (chain.multicall3Address !== undefined) return chain.multicall3Address ?? undefined;
+  const builtIn = getChainConfig(chain.chainId);
+  return builtIn.chainId === chain.chainId && builtIn.evmChainId === chain.evmChainId ? builtIn.multicall3Address : undefined;
 }
 
 const RPC_PROBE_TIMEOUT_MS = 4_000;

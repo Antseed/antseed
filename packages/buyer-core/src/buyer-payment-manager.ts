@@ -1,4 +1,4 @@
-import { hexlify, randomBytes } from 'ethers';
+import { hexlify, randomBytes, verifyTypedData } from 'ethers';
 import { type AbstractSigner } from 'ethers';
 import type { BuyerIdentity } from './interfaces.js';
 import type { PaymentMux } from './payment-mux.js';
@@ -14,6 +14,7 @@ import {
   signSpendingAuth,
   signReserveAuth,
   makeChannelsDomain,
+  RESERVE_AUTH_TYPES,
   computeMetadataHash,
   encodeMetadata,
   OUTPUT_IMAGE_TOKEN_EQUIVALENT,
@@ -225,6 +226,15 @@ interface OneOffChannelState {
   /** The video price: the only amount this channel will ever be asked for. */
   price: bigint;
   cumulative: bigint;
+  /**
+   * What this channel has been reported as spent so far, in memory only. The
+   * serious fee is reported once the seller has taken it, or may have: when
+   * the create is accepted, when it was sent and got no answer, or, for a
+   * refused create, as far as the chain shows it settled. A seller may hold
+   * the fee until its upstream accepts the create and release a refused one
+   * at 0.
+   */
+  reported: bigint;
   confirmed: boolean;
   ackWaiters: Array<(confirmed: boolean) => void>;
 }
@@ -420,12 +430,17 @@ export class BuyerPaymentManager {
       CHANNEL_KIND.ONE_OFF,
     )) {
       if (!channel.oneOffRequestId) continue;
+      const confirmed = channel.reserveAuthPending !== true;
+      const cumulative = BigInt(channel.authMax || '0');
       this._oneOffChannels.set(channel.sessionId, {
         sellerPeerId: channel.peerId,
         requestId: channel.oneOffRequestId,
         price: BigInt(channel.reserveMaxAmount ?? '0'),
-        cumulative: BigInt(channel.authMax || '0'),
-        confirmed: channel.reserveAuthPending !== true,
+        cumulative,
+        // A confirmed channel counts as reported up to what it signed: nothing
+        // stored says otherwise, so a restart never reports it again.
+        reported: confirmed ? cumulative : 0n,
+        confirmed,
         ackWaiters: [],
       });
       this._restoreVideoJob(channel);
@@ -639,6 +654,11 @@ export class BuyerPaymentManager {
     return this._pendingReserveAuth.has(sellerPeerId);
   }
 
+  /** Whether the live channel's opening reserve is still unconfirmed: no AuthAck and no on-chain read has shown it. */
+  isOpeningReservePending(sellerPeerId: string): boolean {
+    return this._pendingReserveAuth.get(sellerPeerId)?.confirmedAmount === 0n;
+  }
+
   clearLockConfirmation(sellerPeerId: string): void {
     this._confirmedPeers.delete(sellerPeerId);
     this._rejectedPeers.delete(sellerPeerId);
@@ -706,6 +726,7 @@ export class BuyerPaymentManager {
       currentCumulative,
       maxSignable,
       'extendCurrentSpendingAuth',
+      targetCumulative,
     );
     maxSignable = reopened.maxSignable;
 
@@ -752,10 +773,11 @@ export class BuyerPaymentManager {
     if (spendingAuth === 'retired') throw writeDropped(sellerPeerId);
     // A SpendingAuth committed while this one was signed already signed past the target.
     if (spendingAuth === 'superseded') return { sessionId: session.sessionId, topUp: extendNeedsTopUp };
-    // Reopening takes everything signed so far as verified. The seller's 402
-    // asked for all it had served, so the requests recorded before now are
-    // paid: counting one on top later would pay for it twice.
-    if (reopened.verifiedCost !== (this._verifiedCost.get(sellerPeerId) ?? 0n)) this._requestLedgers.delete(sellerPeerId);
+    // Reopening counted these responses toward verified cost, each whole:
+    // counting one again later would count it twice. A response recorded
+    // while this was signed was not counted, and stays owed.
+    const ledger = this._requestLedgers.get(sellerPeerId);
+    for (const [countedId, record] of reopened.counted) if (ledger?.get(countedId) === record) ledger.delete(countedId);
     this._verifiedCost.set(sellerPeerId, reopened.verifiedCost);
     this._reportSpend({
       sellerPeerId,
@@ -837,6 +859,25 @@ export class BuyerPaymentManager {
     };
   }
 
+  /**
+   * Whether `signature` is this buyer's ReserveAuth over these terms: the check
+   * a seller makes before it reserves or tops up. Anything that does not parse
+   * or verify is not a reserve.
+   */
+  isOwnReserveAuth(channelId: string, maxAmount: string, deadline: number, signature: string): boolean {
+    try {
+      const recovered = verifyTypedData(
+        this._channelsDomain,
+        RESERVE_AUTH_TYPES,
+        { channelId, maxAmount: BigInt(maxAmount), deadline: BigInt(deadline) },
+        signature,
+      );
+      return recovered.toLowerCase() === this._identity.wallet.address.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
   /** The reserve ceiling `resendReserveAuth` would sign for this seller: what the seller's reserve() then locks. */
   replayReserveAmount(sellerPeerId: string): bigint {
     const replayAmount = this._initialReserveAmount.get(sellerPeerId)
@@ -914,10 +955,19 @@ export class BuyerPaymentManager {
     if (!session) return;
 
     const pending = this._pendingReserveAuth.get(sellerPeerId);
-    const applied = pending != null && onChainAmount >= pending.maxAmount;
+    // A channel's deposit only grows: a read below the deposit already
+    // confirmed comes from an RPC behind the chain, not from the chain.
+    const confirmed = BigInt(session.confirmedReserveAmount ?? '0');
+    const deposit = onChainAmount > confirmed ? onChainAmount : confirmed;
+    const applied = pending != null && deposit >= pending.maxAmount;
     // The chain is authoritative even when it is ahead of our latest locally
     // persisted authorization (for example after recovery on another device).
-    this._currentReserveCeiling.set(sellerPeerId, onChainAmount);
+    // A pending top-up the read has not seen yet keeps the ceiling
+    // topUpReserve gave it; the read only says what is confirmed so far.
+    // Dropping the ceiling below it left the buyer unable to sign for work
+    // already served past the old deposit, once the top-up had landed.
+    const ceiling = this._getCeiling(sellerPeerId);
+    this._currentReserveCeiling.set(sellerPeerId, pending != null && !applied && ceiling > deposit ? ceiling : deposit);
     if (applied) {
       this._pendingReserveAuth.delete(sellerPeerId);
       // An initial ReserveAuth can land on-chain immediately before the browser
@@ -931,7 +981,7 @@ export class BuyerPaymentManager {
     await this._commitAuthorization({
       ...session,
       reserveAuthPending: pending != null && !applied,
-      confirmedReserveAmount: onChainAmount.toString(),
+      confirmedReserveAmount: deposit.toString(),
       updatedAt: Date.now(),
     }, metadata);
   }
@@ -941,33 +991,45 @@ export class BuyerPaymentManager {
     currentCumulative: bigint,
     maxSignable: bigint,
     context: 'extendCurrentSpendingAuth' | 'handleNeedAuth',
+    targetCumulative?: bigint,
     verifiedCost = this._verifiedCost.get(sellerPeerId) ?? 0n,
-  ): { maxSignable: bigint; verifiedCost: bigint } {
-    // Overdraft-window unblock: when the buyer has already signed up to
-    // `verified + maxPerRequest` and the seller returned 402 because `spent`
-    // caught up, advance `verifiedCost` to the current signed cumulative so
-    // the window reopens. The buyer has already committed to pay
-    // `currentCumulative` via the signed SpendingAuth, so the seller can
-    // already claim that much on-chain — advancing verified to match doesn't
-    // expose new funds, it just reclaims overdraft headroom.
+  ): { maxSignable: bigint; verifiedCost: bigint; counted: Array<[string, DeliveredResponse]> } {
+    // A catch-up 402 on a used-up overdraft window (the buyer has signed up to
+    // `verified + maxPerRequest`) reopens it only for responses the buyer
+    // received and priced and has not paid for yet: its open ledger records,
+    // oldest first, each counted whole at the buyer's own price, until verified
+    // cost reaches the seller's target or, if higher, what is already signed.
+    // An attempt cut off is paid only through its NeedAuth. No tolerance applies
+    // here, since the 402 names a total, not a response. Records not reached
+    // stay owed. With nothing counted the window stays used up and nothing
+    // more is signed. The records counted are returned for the caller to
+    // settle in the ledger once it signs.
     //
-    // SECURITY: the trust anchor here is `currentCumulative`, NOT any
-    // seller-supplied target. A malicious seller could overstate required
-    // spend in a 402 / NeedAuth path in an attempt to drain the reserve. We
-    // defend by only advancing verifiedCost to the amount the buyer has
-    // already signed. Seller-provided values remain destination hints bounded
-    // by `verifiedCost + maxPerRequestUsdc` and are never used to mint new
-    // trust directly.
-    if (maxSignable > currentCumulative) return { maxSignable, verifiedCost };
+    // SECURITY: the trust anchor here is the buyer's own ledger. Everything
+    // added to verified cost comes from the buyer's own priced records; the
+    // seller's target only decides how far down the list the buyer goes. The
+    // last record counted may carry verified cost past that point by part of
+    // its price.
+    const counted: Array<[string, DeliveredResponse]> = [];
+    if (maxSignable > currentCumulative) return { maxSignable, verifiedCost, counted };
 
-    if (currentCumulative <= verifiedCost) return { maxSignable, verifiedCost };
+    if (currentCumulative <= verifiedCost) return { maxSignable, verifiedCost, counted };
 
-    const reopened = this._maxSignableForVerified(sellerPeerId, currentCumulative);
+    const cap = targetCumulative != null && targetCumulative > currentCumulative ? targetCumulative : currentCumulative;
+    let nextVerifiedCost = verifiedCost;
+    for (const [requestId, record] of this._requestLedgers.get(sellerPeerId) ?? []) {
+      if (nextVerifiedCost >= cap) break;
+      if (record.cutOff || record.costUsdc <= 0n) continue;
+      nextVerifiedCost += record.costUsdc;
+      counted.push([requestId, record]);
+    }
+    if (counted.length === 0) return { maxSignable, verifiedCost, counted };
+    const reopened = this._maxSignableForVerified(sellerPeerId, nextVerifiedCost);
     debugLog(
-      `[BuyerPayment] ${context}: will advance verifiedCost ${verifiedCost} → ${currentCumulative} ` +
-      `to unblock overdraft window for ${sellerPeerId.slice(0, 12)}...`,
+      `[BuyerPayment] ${context}: will advance verifiedCost ${verifiedCost} → ${nextVerifiedCost} ` +
+      `for received responses to reopen the overdraft window for ${sellerPeerId.slice(0, 12)}...`,
     );
-    return { maxSignable: reopened, verifiedCost: currentCumulative };
+    return { maxSignable: reopened, verifiedCost: nextVerifiedCost, counted };
   }
 
   private _needsCeilingAdvance(requestedAmount: bigint, maxSignable: bigint, ceiling: bigint): boolean {
@@ -1524,11 +1586,14 @@ export class BuyerPaymentManager {
    * seller `answered` it (an error answer, a 402 the buyer retries). When it
    * did not, the attempt was cut off with nothing the buyer can price: the
    * seller may still bill it, and only the overdraft window pays for that.
+   * `sent` says the attempt reached the wire: only a video create that was
+   * sent and got no answer may have been accepted (and its fee taken).
    */
-  endPaidRequest(sellerPeerId: string, requestId?: string, answered = false): void {
+  endPaidRequest(sellerPeerId: string, requestId?: string, answered = false, sent = false): void {
     if (requestId && !answered && !this._requestLedgers.get(sellerPeerId)?.has(requestId)) {
       this.recordDeliveredResponse(sellerPeerId, requestId, { costUsdc: 0n, cutOff: true });
     }
+    if (requestId && !answered && sent) this._oneOffCreateUnanswered(sellerPeerId, requestId);
     const remaining = (this._inFlightPaidRequests.get(sellerPeerId) ?? 0) - 1;
     if (remaining > 0) this._inFlightPaidRequests.set(sellerPeerId, remaining);
     else this._inFlightPaidRequests.delete(sellerPeerId);
@@ -1921,7 +1986,7 @@ export class BuyerPaymentManager {
     ) {
       await this._waitForObservedUnitUsage(payload.requestId, OBSERVED_UNIT_USAGE_WAIT_MS);
     }
-    const session = this.getActiveSession(sellerPeerId);
+    let session = this.getActiveSession(sellerPeerId);
     if (!session) {
       debugWarn(`[BuyerPayment] NeedAuth for unknown seller: ${sellerPeerId.slice(0, 12)}...`);
       return false;
@@ -2163,7 +2228,7 @@ export class BuyerPaymentManager {
     // A NeedAuth never reopens a used-up overdraft window: the seller could
     // repeat the frame and have the buyer sign one more window each time,
     // with no work to show for it. Only the buyer's own 402 retry reopens it
-    // (extendCurrentSpendingAuth).
+    // (extendCurrentSpendingAuth), and only for responses the buyer received.
     if (maxSignable <= currentCumulative && !needsTopUp) {
       countUnsigned();
       debugWarn(
@@ -2187,7 +2252,23 @@ export class BuyerPaymentManager {
     // use: it rejects the new one, can never submit the top-up, and the
     // channel strands work above the deposit. Sign exactly the confirmed
     // deposit first; the next prompt signs the rest.
-    const confirmedDeposit = this._pendingReserveAuth.get(sellerPeerId)?.confirmedAmount ?? 0n;
+    let confirmedDeposit = this._pendingReserveAuth.get(sellerPeerId)?.confirmedAmount ?? 0n;
+    if (confirmedDeposit > 0n && currentCumulative < confirmedDeposit && effectiveAmount > confirmedDeposit) {
+      // A top-up may have landed already, with the seller's catch-up prompt
+      // for it answered before this request crossed the old deposit: no prompt
+      // would come for the rest. Read the deposit first and cap at what is
+      // locked on-chain now; a top-up that fully landed leaves no cap.
+      const ceiling = this._getCeiling(sellerPeerId);
+      const outstanding = await this._outstandingTopUp(sellerPeerId, session.sessionId, ceiling);
+      if (outstanding === null) return false;
+      // A landed top-up was reconciled and stored during the read: sign onto
+      // that row, or the commit below writes the pending reserve back.
+      const current = this.getActiveSession(sellerPeerId);
+      if (current?.sessionId !== session.sessionId) return false;
+      session = current;
+      if (!this._pendingReserveAuth.has(sellerPeerId)) confirmedDeposit = 0n;
+      else if (ceiling - outstanding > confirmedDeposit) confirmedDeposit = ceiling - outstanding;
+    }
     if (confirmedDeposit > 0n && currentCumulative < confirmedDeposit && effectiveAmount > confirmedDeposit) {
       debugLog(`[BuyerPayment] NeedAuth: signing the confirmed deposit ${confirmedDeposit} first (target ${effectiveAmount}) while a top-up is pending`);
       effectiveAmount = confirmedDeposit;
@@ -2421,8 +2502,9 @@ export class BuyerPaymentManager {
    *
    * For a price above the opening reserve, signs the opening ReserveAuth, the
    * contract-required threshold SpendingAuth (the serious fee, credited toward
-   * the price) and the final ReserveAuth together; the seller runs reserve()
-   * and topUp() before acknowledging. Returns the channelId once persisted
+   * the price) and the final ReserveAuth together. The seller runs reserve()
+   * before acknowledging; a seller on an older release also runs topUp()
+   * then, a newer one only once its upstream accepts the create. Returns the channelId once persisted
    * and sent; await `waitForOneOffAck` for the seller's confirmation.
    */
   async openOneOffChannel(
@@ -2472,6 +2554,7 @@ export class BuyerPaymentManager {
       requestId,
       price,
       cumulative: requiredCumulative,
+      reported: 0n,
       confirmed: false,
       ackWaiters: [],
     });
@@ -2518,20 +2601,35 @@ export class BuyerPaymentManager {
     });
   }
 
-  /** Mark the one-off channel confirmed once its full reserve is seen on-chain. */
-  async confirmOneOffChannelOnChain(channelId: string, onChainDeposit: bigint): Promise<void> {
+  /**
+   * Mark the one-off channel confirmed once the chain shows the seller
+   * reserved it: by default its full reserve, or `required` (the opening
+   * reserve, which a seller that tops up only after its upstream accepts the
+   * create shows alone until then).
+   */
+  async confirmOneOffChannelOnChain(channelId: string, onChainDeposit: bigint, required?: bigint): Promise<void> {
     const state = this._oneOffChannels.get(channelId);
-    if (state && onChainDeposit >= state.price) await this._confirmOneOffChannel(channelId, state);
+    if (!state) return;
+    const needed = required != null && required > 0n && required < state.price ? required : state.price;
+    if (onChainDeposit >= needed) await this._confirmOneOffChannel(channelId, state);
   }
 
   /**
    * Forget a one-off channel locally once it is closed or abandoned. If it is
-   * still open on-chain, the buyer can still requestClose() it.
+   * still open on-chain, the buyer can still requestClose() it. With the
+   * amount the chain shows settled, whatever of it was not reported yet is
+   * reported as spent, and the amount is stored on the row.
    */
-  retireOneOffChannel(channelId: string, status: typeof CHANNEL_STATUS[keyof typeof CHANNEL_STATUS] = CHANNEL_STATUS.SETTLED): void {
-    if (!this._oneOffChannels.has(channelId)) return;
+  retireOneOffChannel(
+    channelId: string,
+    status: typeof CHANNEL_STATUS[keyof typeof CHANNEL_STATUS] = CHANNEL_STATUS.SETTLED,
+    settledOnChain?: bigint,
+  ): void {
+    const state = this._oneOffChannels.get(channelId);
+    if (!state) return;
+    if (settledOnChain !== undefined) this._reportOneOffSpendUpTo(state, settledOnChain);
     this.forgetOneOffChannel(channelId);
-    this._channelStore.updateChannelStatus(channelId, status);
+    this._channelStore.updateChannelStatus(channelId, status, settledOnChain?.toString());
   }
 
   /** Drop a one-off channel's in-memory state, failing anyone still waiting for its AuthAck. The store is not touched. */
@@ -2540,6 +2638,52 @@ export class BuyerPaymentManager {
     if (!state) return;
     this._oneOffChannels.delete(channelId);
     for (const waiter of state.ackWaiters.splice(0)) waiter(false);
+  }
+
+  /**
+   * Retire the one-off channel of a create the seller answered without a job.
+   * A seller that holds the serious fee until its upstream accepts releases
+   * the channel at 0; an older one took the fee before the create was sent.
+   * The channel is retired at once; then `readSettled` (one chain read) says
+   * what was settled, which is reported and stored on the row. Without a
+   * read, or when it fails, the fee is reported in full.
+   */
+  async retireRefusedOneOffChannel(channelId: string, readSettled: (() => Promise<bigint>) | null): Promise<void> {
+    const state = this._oneOffChannels.get(channelId);
+    if (!state) return;
+    this.retireOneOffChannel(channelId);
+    let settled: bigint | undefined;
+    if (readSettled) {
+      try {
+        settled = await readSettled();
+      } catch (err) {
+        debugWarn(`[BuyerPayment] Could not read refused one-off channel ${channelId.slice(0, 18)}...; reporting its fee: ${err instanceof Error ? err.message : err}`);
+      }
+    }
+    this._reportOneOffSpendUpTo(state, settled ?? state.cumulative);
+    if (settled !== undefined) this._channelStore.updateChannelStatus(channelId, CHANNEL_STATUS.SETTLED, settled.toString());
+  }
+
+  /**
+   * A create sent on its one-off channel ended with no answer (aborted, timed
+   * out, connection lost). The seller may still have had it accepted and
+   * taken the serious fee, and no later answer will say so: report the fee
+   * now, while the request can still be attributed.
+   */
+  private _oneOffCreateUnanswered(sellerPeerId: string, requestId: string): void {
+    const channelId = this.getOneOffChannelForRequest(sellerPeerId, requestId);
+    const state = channelId ? this._oneOffChannels.get(channelId) : undefined;
+    if (!state?.confirmed) return;
+    this._reportOneOffSpendUpTo(state, state.cumulative);
+  }
+
+  /** Report a one-off channel's spend up to `amount` (never past what the buyer signed), once. */
+  private _reportOneOffSpendUpTo(state: OneOffChannelState, amount: bigint): void {
+    const target = amount < state.cumulative ? amount : state.cumulative;
+    if (target <= state.reported) return;
+    const delta = target - state.reported;
+    state.reported = target;
+    this._reportUnitSpend(state.sellerPeerId, state.requestId, delta);
   }
 
   /**
@@ -2577,12 +2721,11 @@ export class BuyerPaymentManager {
         await this._channelStore.flush?.();
       }
       // Re-checked after the flush: an AuthAck and an on-chain confirmation
-      // can both get here, and only the first may report the fee.
+      // can both get here.
       if (!state.confirmed) {
         state.confirmed = true;
-        // The serious fee counts as spent only once the channel holds it: a
-        // channel the seller never opened (or released at 0) charged nothing.
-        if (state.cumulative > 0n) this._reportUnitSpend(state.sellerPeerId, state.requestId, state.cumulative);
+        // The serious fee is not reported here: the seller may hold it until
+        // its upstream accepts the create, and release the channel at 0 if not.
         debugLog(`[BuyerPayment] One-off channel confirmed: ${channelId.slice(0, 18)}...`);
       }
     }
@@ -2636,8 +2779,10 @@ export class BuyerPaymentManager {
     });
     const spendingAuth = await this._signAndCommitSpendingAuth(channel, state.price, metadata);
     if (typeof spendingAuth === 'string') return;
-    this._reportUnitSpend(sellerPeerId, requestId, state.price - state.cumulative);
+    const delivered = state.price - state.reported;
     state.cumulative = state.price;
+    state.reported = state.price;
+    if (delivered > 0n) this._reportUnitSpend(sellerPeerId, requestId, delivered);
     paymentMux.sendSpendingAuth(spendingAuth);
     this.clearRequestBilling(requestId);
     // The seller closes the channel on receiving this; it pays for nothing else.
@@ -2812,7 +2957,12 @@ export class BuyerPaymentManager {
       createdAtMs: now,
       ...(oneOffChannelId ? { oneOffChannelId } : {}),
     });
-    if (oneOffChannelId) this._persistVideoJob(oneOffChannelId, { protocol, jobId, createdAtMs: now, entry });
+    if (oneOffChannelId) {
+      this._persistVideoJob(oneOffChannelId, { protocol, jobId, createdAtMs: now, entry });
+      // The seller accepted the create, so it keeps the serious fee whatever happens to the job.
+      const state = this._oneOffChannels.get(oneOffChannelId);
+      if (state) this._reportOneOffSpendUpTo(state, state.cumulative);
+    }
     while (this._videoJobs.size > MAX_VIDEO_JOBS) {
       const oldest = this._videoJobs.keys().next().value;
       if (oldest === undefined) break;

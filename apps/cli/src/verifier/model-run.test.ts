@@ -5,12 +5,17 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { Wallet } from 'ethers'
 import {
+  KBF_CALIBRATION_METHOD,
   KBF_PROMPT_VARIANT_IDS,
+  aggregateKbfSelfTestOutcomes,
+  clopperPearsonUpper,
   computeBinomialPower,
+  computeMatchVector,
   computeReferenceId,
   createReferenceQueryProfile,
   getKbfPromptVariant,
   validateKbfReferenceV1,
+  type KbfReferenceCalibrationV1,
   type KbfReferenceV1,
 } from '@antseed/fingerprints'
 import {
@@ -25,11 +30,13 @@ import {
 } from '@antseed/node'
 import { ConcurrencyLimiter } from './audit-concurrency.js'
 import { writeJsonAtomic } from './atomic-files.js'
+import { kbfAuditBatches } from './kbf-batching.js'
 import {
   classifyVerificationTarget,
   classifyVerificationTargetServices,
   loadBuyerProxySnapshot,
   readModelAuditCheckpoints,
+  auditableSellers,
   verifyModelTarget,
   type ModelVerificationResumeInput,
   type ModelVerificationSkip,
@@ -138,7 +145,7 @@ async function runTarget(
     | 'malformed-first-batch' | 'empty-responses' | 'content-filter' | 'sse' | 'transport-failure' | 'hanging'
     | 'rate-limited' | 'semantic-unavailable' | 'blank-length'
     | 'persistent-blank-length' | 'checkpoint-abort' | 'sampling-rejected' | 'thinking-rejected'
-    | 'sparse-then-better' | 'sparse-best-first' = 'valid',
+    | 'sparse-then-better' | 'sparse-best-first' | 'wrong-then-down' = 'valid',
   transientFailures = 0,
   authMode: 'verified' | 'missing' | 'unverified' | 'wrong-request' | 'wrong-seller' | 'wrong-service' = 'verified',
   includeCost = true,
@@ -219,6 +226,8 @@ async function runTarget(
       return new Response('temporarily unavailable', { status: 502 })
     }
     if (answerMode === 'transport-failure') return new Response('unavailable', { status: 502 })
+    // Wrong answers, then every batch past 60% of the questions fails whole, as a seller whose larger batches never answer.
+    if (answerMode === 'wrong-then-down' && firstProbe > count * 0.6) return new Response('unavailable', { status: 502 })
     const values = [...prompt.matchAll(/test probe (\d+) value is ___/g)].map((match) => Number(match[1]))
     // Answers kept per attempt of the batch holding probe 1 (the rest are dropped).
     const sparseKeep = firstProbe === 1 && (answerMode === 'sparse-then-better' || answerMode === 'sparse-best-first')
@@ -230,7 +239,7 @@ async function runTarget(
         return `(${index + 1}) ${count + 100}`
       }
       // In range but wrong: an out-of-range answer would be unscored instead.
-      if (answerMode === 'all-wrong') return `(${index + 1}) ${(value % count) + 1}`
+      if (answerMode === 'all-wrong' || answerMode === 'wrong-then-down') return `(${index + 1}) ${(value % count) + 1}`
       if (answerMode === 'partial-malformed' && index > 0) return `(${index + 1}) unknown`
       return `(${index + 1}) ${value}`
     }).join('\n')
@@ -358,6 +367,7 @@ async function runTarget(
     })
     if (result.status === 'SKIPPED') throw new Error(`unexpected skipped target: ${result.reason}`)
     const evidence = JSON.parse(await readFile(result.evidencePath, 'utf8')) as ProxyAuditEvidenceV1
+    assert.equal(evidence.buyerProxy.statePath, 'buyer.state.json', 'published evidence must not show the machine\'s file paths')
     const checkpoints = await readModelAuditCheckpoints(directory)
     return { result, evidence, checkpoints, requestCount, requests, finalBatchStartedAfterSlow }
   } catch (error) {
@@ -574,6 +584,7 @@ async function runSkippedTarget(response: Response): Promise<{
     })
     assert.equal(result.status, 'SKIPPED')
     const evidence = JSON.parse(await readFile(result.evidencePath!, 'utf8')) as ProxyAuditSkipEvidenceV1
+    assert.equal(evidence.buyerProxy.statePath, 'buyer.state.json', 'published evidence must not show the machine\'s file paths')
     return { result, evidence, requestCount }
   } finally {
     await rm(directory, { recursive: true, force: true })
@@ -787,6 +798,38 @@ test('an exact alias wins over a canonical spelling, whatever the alias order', 
     eligible: true,
     service: 'openai/gpt-5-6-sol-latest',
   })
+})
+
+test('the tokenizer pre-check\'s crowd is every peer the buyer would audit for the model, one entry per peer', () => {
+  const id = (byte: string) => byte.repeat(20) as PeerId
+  const sells = (peerId: PeerId, service: string, overrides: Partial<PeerInfo> = {}) => peer({
+    peerId,
+    providerPricing: { test: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { [service]: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 } } } },
+    reputationScore: 90,
+    ...overrides,
+  })
+  const peers: PeerInfo[] = [
+    // Sellers the run may not audit (finished, held, judged by another auditor, or outside `--peer`) are in it:
+    // the list does not depend on the run's targets.
+    sells(id('a1'), 'gpt-5.6-sol'),
+    sells(id('a2'), 'openai/gpt-5.6-sol'),
+    // The same peer listed twice is one entry.
+    sells(id('a1'), 'gpt-5.6-sol'),
+    // Left out: a peer the buyer would refuse, or one that does not sell the model.
+    sells(id('b1'), 'gpt-5.6-sol', { providerPricing: { test: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'gpt-5.6-sol': { inputUsdPerMillion: 90, outputUsdPerMillion: 90 } } } } }),
+    sells(id('b2'), 'gpt-5.6-sol', { reputationScore: 20 }),
+    sells(id('b3'), 'gpt-5.6-sol', { capabilities: [] }),
+    sells(id('b4'), 'other-model'),
+  ]
+  const policy = { ...targetPolicy, minReputation: 50 }
+  const crowd = auditableSellers(peers, ['gpt-5.6-sol', 'openai/gpt-5.6-sol'], policy)
+  assert.deepEqual(crowd, [
+    { peerId: id('a1'), service: 'gpt-5.6-sol' },
+    { peerId: id('a2'), service: 'openai/gpt-5.6-sol' },
+  ])
+  for (const left of ['b1', 'b2', 'b3', 'b4']) {
+    assert.equal(classifyVerificationTargetServices(peers.find((entry) => entry.peerId === id(left))!, ['gpt-5.6-sol'], policy).eligible, false, left)
+  }
 })
 
 test('buyer proxy snapshot requires a connected live daemon and parses peers', async () => {
@@ -1024,7 +1067,7 @@ test('deleted upstream credentials skip after the first batch with a structured 
   assert.equal(run.evidence.result.outcomeReason?.code, 'upstream_credentials_invalid')
 })
 
-test('a seller refusing temperature is re-asked without it and the omission is recorded', async () => {
+test('a seller refusing temperature is detected, asked without it and judged', async () => {
   const run = await runTarget(40, 'sampling-rejected')
   assert.equal(run.result.status, 'SAME')
   const bodies = run.requests.map((request) => JSON.parse(request.body) as Record<string, unknown>)
@@ -1037,6 +1080,28 @@ test('a seller refusing temperature is re-asked without it and the omission is r
     assert.equal('temperature' in sent, false)
     assert.equal('top_p' in sent, false)
   }
+})
+
+test('a seller is judged against the calibration of its set, sent in the same batches, and the evidence carries it', async () => {
+  const base = reference(40)
+  const outcomes = base.probes.map((probe, index) => {
+    const answers = [index < 4 ? probe.consensus + 5 : probe.consensus]
+    return { probeId: probe.id, answers, matches: computeMatchVector(answers, [probe]) }
+  })
+  const calibration: KbfReferenceCalibrationV1 = {
+    version: 1, method: KBF_CALIBRATION_METHOD, passes: 1, ...aggregateKbfSelfTestOutcomes(outcomes), calibratedAt: '2026-08-06T00:00:00.000Z',
+    batches: kbfAuditBatches(base.probes).map((batch, batchIndex) => ({
+      pass: 0, batchIndex, probeIds: batch.probes.map((probe) => probe.id), promptVariantId: 'v1', attempts: 1,
+    })),
+  }
+  const calibrated = { ...base, calibration }
+  calibrated.referenceId = computeReferenceId(calibrated)
+  const run = await runTarget(40, 'valid', 0, 'verified', true, 10_000, undefined, undefined, calibrated)
+  assert.equal(run.evidence.result.stats.selfHamming, 4)
+  assert.equal(run.evidence.result.stats.selfTotal, 40)
+  assert.ok(run.evidence.result.stats.p0Cp99! > clopperPearsonUpper(base.selfTest.hamming, base.selfTest.total, 0.99))
+  assert.deepEqual(run.evidence.reference.calibration, calibration)
+  assert.deepEqual(run.evidence.exchanges.map((exchange) => exchange.probeIds), calibration.batches.map((batch) => batch.probeIds))
 })
 
 test('canonical audits send temperature and record no omission', async () => {
@@ -1107,6 +1172,19 @@ test('fully parsed wrong answers are DIFF', async () => {
   assert.equal(run.evidence.result.stats.targetHamming, 100)
   assert.equal(run.evidence.result.stats.targetTotal, 100)
   assert.equal(run.result.outcomeReason, null)
+})
+
+test('kbf-coverage-v1: a seller whose answers are far off and whose other batches fail is DIFF under 0.8 coverage, and its evidence names the rule', async () => {
+  const run = await runTarget(100, 'wrong-then-down')
+  assert.equal(run.result.parsedProbeCount, 60)
+  assert.equal(run.evidence.result.stats.targetTotal, 60)
+  assert.equal(run.evidence.result.stats.targetHamming, 60)
+  assert.equal(run.result.status, 'DIFF')
+  assert.equal(run.evidence.result.verdict, 'DIFF')
+  assert.equal(run.evidence.result.coverageRule, 'kbf-coverage-v1')
+  assert.equal(run.result.coverageRule, 'kbf-coverage-v1')
+  assert.match(run.evidence.result.verdictReason ?? '', /over 60 scored answers \(kbf-coverage-v1\), though coverage 0\.6000 is below 0\.8/)
+  assert.deepEqual(run.evidence.exchanges.map((exchange) => exchange.status), [...Array(6).fill('succeeded'), ...Array(4).fill('failed')])
 })
 
 test('selective omissions are unscored, and a batch missing most answers is re-asked', async () => {
@@ -1502,12 +1580,13 @@ test('a seller that stops answering mid-audit is cut off at the idle limit', asy
 
 test('an audit stops at its total time limit, and says it was the auditor\'s limit', async () => {
   const honest: FakeSeller = (body) => ({ content: correctAnswers(body), reasoningTokens: 0 })
-  // Two 150 ms batches answer by 300 ms, 100 ms before the 400 ms limit (the limit counts the auditor's own time
-  // too); the third would end at 450 ms at the earliest, so it and the fourth stop at the limit.
-  const run = await auditWithDiscovery(honest, { batchDelayMs: 150, auditTimeoutMs: 300, auditMaxTimeoutMs: 400, batchConcurrency: 1 })
+  // Two 400 ms batches answer by 800 ms, 300 ms before the 1100 ms limit (the limit counts the auditor's own time
+  // too, which a busy CI runner stretches); the third would end at 1200 ms at the earliest, so it and the fourth
+  // stop at the limit.
+  const run = await auditWithDiscovery(honest, { batchDelayMs: 400, auditTimeoutMs: 600, auditMaxTimeoutMs: 1100, batchConcurrency: 1 })
   assert.deepEqual(run.evidence.exchanges.map((exchange) => exchange.status), ['succeeded', 'succeeded', 'failed', 'failed'])
   for (const exchange of run.evidence.exchanges.slice(2)) {
-    assert.equal(exchange.failureReason, 'seller audit reached its time limit of 400ms')
+    assert.equal(exchange.failureReason, 'seller audit reached its time limit of 1100ms')
   }
   assert.equal(run.result.parsedProbeCount, 20)
 })
@@ -1547,4 +1626,28 @@ test('answers inside a <think> block are ignored, as the reference code strips t
     : { content: `<think>${correctAnswers(body).replace(/\) \d+/g, ') 999')}</think>\n${correctAnswers(body)}`, reasoningTokens: 0 })
   assert.equal(run.result.status, 'SAME')
   assert.equal(run.result.parsedProbeCount, 40)
+})
+
+test('a version 1 checkpoint restarts its audit clean; a version 2 checkpoint carries its finished test records', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-checkpoint-version-'))
+  try {
+    await mkdir(join(directory, '.checkpoints'), { recursive: true })
+    const base = {
+      kind: 'antseed-verifier-audit-checkpoint', parentAuditId: null, runId: 'run-1', epoch: '7', model: 'model-a',
+      targetPeerId: 'aa'.repeat(20), service: 'model-a', referenceId: 'sha256:a', queryProfileHash: '0x00', probeIds: ['p1'],
+      exchanges: [], updatedAt: '2026-11-19T00:00:00.000Z',
+    }
+    // Written before every test ran in one audit: it holds no test records, so its audit is not resumed.
+    await writeFile(join(directory, '.checkpoints', 'old.json'), JSON.stringify({ ...base, version: 1, auditId: 'old' }))
+    const records = { outputCap: { rule: { id: 'output-cap-v1' }, outcome: 'pass', reason: 'within', asks: [] } }
+    await writeFile(join(directory, '.checkpoints', 'new.json'), JSON.stringify({ ...base, version: 2, auditId: 'new', records }))
+    const checkpoints = await readModelAuditCheckpoints(directory)
+    assert.deepEqual(checkpoints.map((entry) => entry.checkpoint.auditId), ['new'])
+    assert.deepEqual(checkpoints[0]!.checkpoint.records, records)
+    // A version 2 checkpoint without its records is not one this CLI wrote.
+    await writeFile(join(directory, '.checkpoints', 'bad.json'), JSON.stringify({ ...base, version: 2, auditId: 'bad' }))
+    await assert.rejects(readModelAuditCheckpoints(directory), /invalid verifier audit checkpoint/)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
 })

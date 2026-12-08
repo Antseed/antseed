@@ -1,6 +1,6 @@
 # Proposal: advertise a per-service prompt-size limit (`maxPromptTokens`)
 
-**Status:** implemented in this change · **Target:** metadata v18 · **Area:** discovery / `serviceCapabilities`
+**Status:** implemented in this change · **Target:** metadata v20 · **Area:** discovery / `serviceCapabilities`
 
 ## Problem
 
@@ -30,7 +30,7 @@ maxPromptTokens?: number;
 Semantics:
 
 - **Hint, not contract.** Buyers SHOULD treat it as advisory and MAY pre-validate or
-  truncate before sending; the seller still enforces and remains the source of truth.
+  truncate before sending; the seller or upstream remains the authority.
 - **Distinct from `contextWindow`.** `contextWindow` is a model capability;
   `maxPromptTokens` is a per-service seller policy that may be lower. A seller may set
   one, both, or neither.
@@ -45,24 +45,28 @@ The per-service capability **presence byte is full** (all 8 bits are assigned:
 precedent set by `speech` at v15: a spare **value bit**, gated by the new version, with
 a payload appended at the end of the entry.
 
-- Add `CAP_VAL_MAX_PROMPT_TOKENS = 1 << 5` to the entry's value-bits byte, admitted only
-  when the negotiated version is ≥ 18 (mirrors `CAP_VAL_SPEECH_OPTIONS`).
-- When set, append a `u32` (the token count) at the end of the capability entry, after
-  the speech options block. Bounded by the existing `MAX_CAPABILITY_TOKEN_COUNT`.
-- Older versions never set the bit and never read the trailing `u32`, so **their signed
-  bytes are unchanged**: buyers re-encoding v10–v17 documents still get identical
-  hashes.
+- Add `CAP_VAL_MAX_PROMPT_TOKENS = 1 << 6` to the entry's value-bits byte, admitted only
+  when the negotiated version is ≥ 20 (mirroring `CAP_VAL_SPEECH_OPTIONS` at v15 and
+  `CAP_VAL_REASONING_EFFORTS` at v19).
+- When set, append a `u32` (the token count) after the reasoning-efforts block, bounded
+  by the existing `MAX_CAPABILITY_TOKEN_COUNT`.
+- Metadata v20 also allocates bit 7 (`CAP_VAL_EXT_FLAGS = 1 << 7`) as an extensible
+  flags byte following `maxPromptTokens`, starting with bit 0 (`CAP_EXT_QUANTIZATION`)
+  for `capabilities.quantization`.
+- Older versions never set bit 6 or bit 7, so **their signed bytes are unchanged**:
+  buyers re-encoding v10–v19 documents still get identical hashes.
 
 ## Version & rollout
 
 Follows the documented "add a version" recipe (`node/src/discovery/metadata/`):
 
-1. `PROMPT_LIMIT_METADATA_VERSION = 18`; bump `METADATA_VERSION` to 18.
-2. `versions/v18.ts` extends the v17 layout, adding `maxPromptTokens` to
-   `capabilityOptions`; register it in `index.ts`.
+1. `PROMPT_LIMIT_METADATA_VERSION = 20` (alongside `QUANTIZATION_METADATA_VERSION = 20`);
+   bump `METADATA_VERSION` to 20.
+2. `versions/v20.ts` extends the v19 layout, adding `maxPromptTokens` and `quantization`
+   to `capabilityOptions`; register it in `index.ts`.
 3. `MIN_SUPPORTED_METADATA_VERSION` and `LEGACY_METADATA_VERSION` are unchanged. Buyers
-   below v18 negotiate down and simply never see the field, as with every prior additive
-   version. The seller keeps the service in older documents and drops only the field.
+   below v20 negotiate down and simply never see the fields, as with every prior additive
+   version. The seller keeps the service in older documents and drops only the fields.
 
 ## Validation
 
@@ -74,7 +78,7 @@ Shared by announce-time validation and provider config parsing so the two cannot
 
 Accept `maxPromptTokens` in the per-service capability config block alongside
 `contextWindow` (`capabilities` / `ANTSEED_SERVICE_CAPABILITIES_JSON`) and in the
-`antseed config seller` wizard, so a seller can declare it without hand-editing metadata.
+`antseed seller setup` wizard, so a seller can declare it without hand-editing metadata.
 
 ## Non-goals
 
@@ -87,14 +91,16 @@ Accept `maxPromptTokens` in the per-service capability config block alongside
 The implementation accompanies this proposal:
 
 - `packages/protocol/src/peer-metadata.ts` adds `ServiceCapabilities.maxPromptTokens`,
-  `PROMPT_LIMIT_METADATA_VERSION` (exported from `@antseed/node` too) and the shared
-  validation, and sets `METADATA_VERSION` to 18.
-- `packages/node/src/discovery/metadata/versions/v18.ts` extends the v17 vocabulary, and
+  `ServiceCapabilities.quantization`, `PROMPT_LIMIT_METADATA_VERSION`, and
+  `QUANTIZATION_METADATA_VERSION` (all exported from `@antseed/node` too) plus shared
+  validation, and sets `METADATA_VERSION` to 20.
+- `packages/node/src/discovery/metadata/versions/v20.ts` extends the v19 vocabulary, and
   `packages/node/src/discovery/metadata/fields/service-capabilities.ts` encodes and decodes
-  the field.
+  `maxPromptTokens` and the extensible capability flags byte (`quantization`).
 - `packages/provider-core/src/config-utils.ts` and the seller wizard
-  (`apps/cli/src/cli/commands/seller/capability-prompts.ts`) accept `maxPromptTokens`.
-- `packages/node/tests/metadata-golden.test.ts` adds a v18 golden hash and checks that older
-  documents omit the field (the v10–v15 golden hashes are unchanged), and
-  `packages/node/tests/metadata-prompt-limit.test.ts` covers the round trip, the
-  older-version projection, the version check and the value bounds.
+  (`apps/cli/src/cli/commands/seller/capability-prompts.ts`) accept `maxPromptTokens`
+  and `quantization`.
+- `packages/node/tests/metadata-golden.test.ts` adds a v20 golden hash and checks that older
+  documents omit the fields (the v10–v19 golden hashes are unchanged), and
+  `packages/node/tests/metadata-prompt-limit.test.ts` covers the round trips, the
+  older-version projection, the version check, the extension-bit checks, and the value bounds.

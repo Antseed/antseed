@@ -20,6 +20,7 @@ test('builds a full capabilities object from per-field answers', async () => {
     '128000',       // context window
     '',             // max prompt tokens (skip)
     '32768',        // max output tokens
+    '',             // quantization (skip)
     'text, image',  // inputs
     'image',        // outputs
     'y',            // reasoning
@@ -47,7 +48,7 @@ test('declining the opening question asks nothing else', async () => {
 });
 
 test('skipping every field yields no capabilities entry', async () => {
-  const rl = scriptedPrompt(['y', '', '', '', '', '', '', '', '', '']);
+  const rl = scriptedPrompt(['y', '', '', '', '', '', '', '', '', '', '']);
   assert.equal(await promptServiceCapabilities(rl), undefined);
   assert.equal(rl.remaining(), 0);
 });
@@ -59,7 +60,7 @@ test('re-asks a field until the answer validates', async () => {
     '-5',            // not positive
     '99999999999',   // above MAX_CAPABILITY_TOKEN_COUNT — must match the JSON-paste path
     '200000',        // valid
-    '', '', '', '', '', '', '', '',
+    '', '', '', '', '', '', '', '', '',
   ]);
   const caps = await promptServiceCapabilities(rl);
   assert.deepEqual(caps, { contextWindow: 200000 });
@@ -69,7 +70,7 @@ test('re-asks a field until the answer validates', async () => {
 test('rejects unknown modalities and bad parameter names before accepting valid ones', async () => {
   const rl = scriptedPrompt([
     'y',
-    '', '', '',
+    '', '', '', '',
     'text, hologram', // invalid input modality
     'text',
     '',               // outputs skipped
@@ -87,6 +88,7 @@ test('a text service may announce a max prompt size below its context window', a
     '131072',  // context window
     '4000',    // max prompt tokens
     '1024',    // max output tokens
+    '',        // quantization (skip)
     '', '', '', '', '', '',
   ]);
   const caps = await promptServiceCapabilities(rl);
@@ -103,10 +105,26 @@ test('re-asks the max prompt size until it is a positive integer within the toke
     '2.5',           // not an integer
     '99999999999',   // above MAX_CAPABILITY_TOKEN_COUNT
     '8000',          // valid
-    '', '', '', '', '', '', '',
+    '', '', '', '', '', '', '', '',
   ]);
   const caps = await promptServiceCapabilities(rl);
   assert.deepEqual(caps, { maxPromptTokens: 8000 });
+  assert.equal(rl.remaining(), 0);
+});
+
+test('accepts and normalizes quantization, and re-asks on invalid labels', async () => {
+  const rl = scriptedPrompt([
+    'y',
+    '',              // context window (skip)
+    '',              // max prompt tokens (skip)
+    '',              // max output tokens (skip)
+    'fp 8',          // space not allowed
+    '-bf16',         // cannot start with hyphen
+    'Q4_K_M',        // normalized to lowercase
+    '', '', '', '', '', '',
+  ]);
+  const caps = await promptServiceCapabilities(rl);
+  assert.deepEqual(caps, { quantization: 'q4_k_m' });
   assert.equal(rl.remaining(), 0);
 });
 
@@ -121,6 +139,12 @@ test('image services get the short protocol-specific question set', async () => 
     inputs: ['text', 'image'],
     supportedParameters: ['background', 'output_format', 'size'],
   });
+  assert.equal(rl.remaining(), 0);
+});
+
+test('video services are asked only for their inputs, so the plugin\'s own parameters and output stay', async () => {
+  const rl = scriptedPrompt(['y', 'text,image']);
+  assert.deepEqual(await promptServiceCapabilities(rl, 'video'), { inputs: ['text', 'image'] });
   assert.equal(rl.remaining(), 0);
 });
 

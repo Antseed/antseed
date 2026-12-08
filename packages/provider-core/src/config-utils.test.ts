@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { MAX_SERVICES_PER_PROVIDER } from '@antseed/node';
-import { isImageModelId, isSpeechModelId, parseFallbackUpstreamsJson, parseServiceCapabilitiesJson, parseServiceUnitBillingModelsJson } from './config-utils.js';
+import { isImageModelId, isSpeechModelId, parseFallbackUpstreamsJson, parseServiceCapabilitiesJson, parseServiceUnitBillingModelsJson, parseRequiredUnitPricing } from './config-utils.js';
 
 describe('isSpeechModelId', () => {
   it('matches OpenAI and Venice text-to-speech models only', () => {
@@ -38,6 +38,12 @@ describe('isImageModelId', () => {
     'venice-sd35',
     'krea-2-turbo',
     'krea-v2-large',
+    'krea-3',
+    'kling-v4-text-to-image',
+    'mai-image-2-7',
+    'mai-image-2-7-flash',
+    'minimax-h3-image',
+    'muse-image',
     'flux-2-pro',
     'hunyuan-image-v3',
     'ideogram-v4',
@@ -64,6 +70,9 @@ describe('isImageModelId', () => {
     'seedream-chat',
     'acme/chroma-chat',
     'my-flux-2-pro-wrapper',
+    'minimax-h3-image-to-video',
+    'kling-v4-text-to-video',
+    'muse-spark-open',
   ])('does not classify text model %s as an image model', (model) => {
     expect(isImageModelId(model)).toBe(false);
   });
@@ -117,6 +126,20 @@ describe('parseServiceUnitBillingModelsJson', () => {
 });
 
 describe('parseServiceCapabilitiesJson', () => {
+  it('preserves seller-defined effort choices and rejects malformed or contradictory values', () => {
+    const capabilities = { model: { reasoning: true, reasoningEfforts: ['adaptive', 'deep-analysis'] } };
+    expect(parseServiceCapabilitiesJson(JSON.stringify(capabilities))).toEqual(capabilities);
+    for (const caps of [{ reasoningEfforts: [''] }, { reasoningEfforts: ['high', 'high'] }, { reasoning: false, reasoningEfforts: ['high'] }]) {
+      expect(() => parseServiceCapabilitiesJson(JSON.stringify({ model: caps }))).toThrow('reasoningEfforts');
+    }
+  });
+  it('preserves and validates maxPromptTokens and quantization', () => {
+    const capabilities = { model: { contextWindow: 131072, maxPromptTokens: 4000, quantization: 'q4_k_m' } };
+    expect(parseServiceCapabilitiesJson(JSON.stringify(capabilities))).toEqual(capabilities);
+    expect(() => parseServiceCapabilitiesJson(JSON.stringify({ model: { maxPromptTokens: 0 } }))).toThrow('maxPromptTokens');
+    expect(() => parseServiceCapabilitiesJson(JSON.stringify({ model: { quantization: 'FP8' } }))).toThrow('quantization');
+    expect(() => parseServiceCapabilitiesJson(JSON.stringify({ model: { quantization: 'fp 8' } }))).toThrow('quantization');
+  });
   it('returns undefined for empty input', () => {
     expect(parseServiceCapabilitiesJson(undefined)).toBeUndefined();
     expect(parseServiceCapabilitiesJson('{}')).toBeUndefined();
@@ -246,5 +269,17 @@ describe('parseFallbackUpstreamsJson', () => {
     ['[{"baseUrl":"https://x.example","serviceAliasMap":{"a":1}}]', '[0].serviceAliasMap must be an object of non-empty strings'],
   ])('rejects %s', (raw, message) => {
     expect(() => parseFallbackUpstreamsJson(raw)).toThrow(message);
+  });
+});
+
+describe('parseRequiredUnitPricing', () => {
+  const priced = { ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: JSON.stringify({ a: { 'fal-video': { version: 1, components: [{ unit: 'video_seconds', priceUsd: 0.1 }] } } }) };
+  it('returns the pricing when every service has a model for the protocol', () => {
+    expect(Object.keys(parseRequiredUnitPricing(priced, ['a'], 'fal-video'))).toEqual(['a']);
+  });
+  it('names the first service without one', () => {
+    expect(() => parseRequiredUnitPricing(priced, ['a', 'b'], 'fal-video')).toThrow('Missing fal-video unit pricing for b');
+    expect(() => parseRequiredUnitPricing(priced, ['a'], 'venice-video')).toThrow('Missing venice-video unit pricing for a');
+    expect(() => parseRequiredUnitPricing({ ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON: undefined }, ['a'], 'fal-video')).toThrow('Missing fal-video unit pricing for a');
   });
 });

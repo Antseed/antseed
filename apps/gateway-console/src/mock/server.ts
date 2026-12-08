@@ -24,6 +24,7 @@ import { fakeAddress, mockNetworkModels, mockNetworkRouters, mockRouteSelection,
 // The card renderer is the seller service's own (no copy in the console).
 import { sellerCardSvg } from '../../../cli/src/seller-monitor/card'
 import { mockCheckVerifications, mockResetSellerOverrides, mockRestartSeller, mockSaveVerifications, mockSellerEvents, mockSellerLogDetail, mockSellerLogs, mockSellerMarket, mockSellerPromote, mockSellerReputation, mockSellerSettingsState, mockSellerStatus, mockSellerUsage, mockTelegramChats, mockTestAlert, mockUpdateSellerAlerts, mockUpdateSellerSettings } from './seller'
+import { mockAlertDeliveries, mockAlerts, mockCreateAlertDestination, mockDeleteAlertDestination, mockRotateAlertSecret, mockSaveAlertSettings, mockTestAlertDestination, mockUpdateAlertDestination } from './alerts'
 import { mockChatModels, mockChatStream, mockChatThread, mockChatThreads, mockDeleteChatThread } from './chat'
 import { mockOperatorState, OPERATOR_SCENARIOS, scenarioOperator, type OperatorScenario } from './operator'
 
@@ -474,6 +475,10 @@ function preview(query: URLSearchParams): RoutePreview {
     if (policy.requireTee && !peer.tee) reasons.push('no TEE')
     if (policy.requireVerified && !peer.verified) reasons.push('not verified')
     if (policy.maxInputUsdPerMillion !== undefined && (service.inputUsdPerMillion ?? 0) > policy.maxInputUsdPerMillion) reasons.push('over input price cap')
+    const cachedCap = policy.maxCachedInputUsdPerMillion ?? policy.maxInputUsdPerMillion
+    if (cachedCap !== undefined && service.cachedInputUsdPerMillion != null && service.cachedInputUsdPerMillion > cachedCap) {
+      reasons.push(policy.maxCachedInputUsdPerMillion !== undefined ? 'over cached input price cap' : 'cached input over input price cap')
+    }
     // The buyer judges its own trust minimum on the effective trust: a live DIFF verdict keeps 10%.
     const buyerMinTrust = db.settings.buyer.routingPreferences.minTrustScore
     if (service.modelCheck?.verdict === 'diff' && peer.trustScore !== null && peer.trustScore * 0.1 < buyerMinTrust) {
@@ -919,6 +924,14 @@ const routes: Array<[string, string, Handler]> = [
     deposit.approval = null
     return deposit
   }],
+  ['GET', '/workspaces/:id/alerts', ({ params }) => { requireWorkspace(params['id']!, 'admin'); return mockAlerts(params['id']!) }],
+  ['PUT', '/workspaces/:id/alerts/settings', ({ params, body }) => { requireWorkspace(params['id']!, 'admin'); return mockSaveAlertSettings(params['id']!, body ?? {}) }],
+  ['POST', '/workspaces/:id/alerts/destinations', ({ params, body }) => { requireWorkspace(params['id']!, 'admin'); return mockCreateAlertDestination(params['id']!, body ?? {}) }],
+  ['PATCH', '/workspaces/:id/alerts/destinations/:dest', ({ params, body }) => { requireWorkspace(params['id']!, 'admin'); return mockUpdateAlertDestination(params['id']!, params['dest']!, body ?? {}) }],
+  ['POST', '/workspaces/:id/alerts/destinations/:dest/rotate-secret', ({ params }) => { requireWorkspace(params['id']!, 'admin'); return mockRotateAlertSecret(params['id']!, params['dest']!) }],
+  ['POST', '/workspaces/:id/alerts/destinations/:dest/test', ({ params }) => { requireWorkspace(params['id']!, 'admin'); return mockTestAlertDestination(params['id']!, params['dest']!) }],
+  ['DELETE', '/workspaces/:id/alerts/destinations/:dest', ({ params }) => { requireWorkspace(params['id']!, 'admin'); return mockDeleteAlertDestination(params['id']!, params['dest']!) }],
+  ['GET', '/workspaces/:id/alerts/deliveries', ({ params }) => { requireWorkspace(params['id']!, 'admin'); return mockAlertDeliveries(params['id']!) }],
   ['GET', '/workspaces/:id/billing-profile', ({ params }) => {
     requireWorkspace(params['id']!, 'admin')
     return mockBillingProfiles.get(params['id']!) ?? null
@@ -950,7 +963,14 @@ const routes: Array<[string, string, Handler]> = [
   ['GET', '/workspaces/:id/statements/:period', ({ params }) => {
     requireWorkspace(params['id']!, 'admin')
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(params['period'] ?? '')) throw new MockError(400, 'invalid_period', 'period must be a month, e.g. 2026-10.')
-    return mockStatement(params['id']!, params['period']!)
+    const statement = mockStatement(params['id']!, params['period']!)
+    const search = new URLSearchParams(window.location.search)
+    const loaded = performance.now() > 8_000
+    // ?funding=pending: the deposit check ends 8 seconds after load; until then the funding is marked as loading.
+    const funding = search.get('funding') === 'pending' && !loaded ? { fundingPending: true } : {}
+    // ?settlements=pending: the explorer lists the settlements 8 seconds after load; until then the statement is a draft without them.
+    if (search.get('settlements') !== 'pending' || loaded) return { ...statement, ...funding }
+    return { ...statement, ...funding, status: 'open', issuedAt: null, settlementsPending: true, suppliers: statement.suppliers.map((supplier) => ({ ...supplier, settlements: null })) }
   }],
   ['GET', '/workspaces/:id/wallet', ({ params }) => {
     const { workspace: ws } = requireWorkspace(params['id']!, 'admin')

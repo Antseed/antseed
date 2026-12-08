@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
 import { decodeFrame } from '../src/p2p/message-protocol.js';
 import { decodeHttpResponse, encodeHttpRequest } from '../src/proxy/request-codec.js';
-import { SellerRequestHandler, assertSameNameUpstreamsAgree } from '../src/seller-request-handler.js';
+import { SellerRequestHandler, assertSameNameUpstreamsAgree, sameNameCapabilitiesKey } from '../src/seller-request-handler.js';
+import { describeUpstreamError } from '../src/health/self-health-error.js';
 import { MessageType } from '../src/types/protocol.js';
 import type { Provider } from '../src/interfaces/seller-provider.js';
 import { VerificationMux } from '../src/verification/index.js';
@@ -110,6 +111,106 @@ describe('seller self health error', () => {
     expect(error.upstream_type).toBe('upstream_unavailable');
   });
 
+  it('reports the upstream error behind an unavailable answer to the seller, with tokens redacted', async () => {
+    const provider = makeProvider('p', 401);
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId, statusCode: 401, headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ error: { code: 'token_expired', message: 'Token sk-abcdefghijklmnopqrstuvwxyz0123 has expired' } })),
+    }));
+    const events: Array<[string, unknown]> = [];
+    await serve([provider], (event, payload) => { events.push([event, payload]); return true; });
+    const masked = events.find(([event]) => event === 'provider:error-masked')?.[1] as { detail: string };
+    expect(masked).toMatchObject({ provider: 'p', service: 'test-model', reason: 'account', statusCode: 503, upstreamStatusCode: 401 });
+    expect(masked.detail).toBe('HTTP 401 token_expired: Token [redacted] has expired');
+  });
+
+  it("reports a Cloudflare block as Cloudflare's refusal, not the seller's account, and still answers unavailable", async () => {
+    const title = '<!DOCTYPE html><html lang="en-US"><head><title>Access denied | api.example.com used Cloudflare to restrict access</title>';
+    // The seller reads the first 2,000 bytes; on a real page the code comes after a long head.
+    const cutPage = `${title}<style>${'x'.repeat(2_500)}</style></head><body><span class="cf-error-code">1010</span></body></html>`.slice(0, 2_000);
+    const shortPage = `${title}</head><body><h1>Error <span class="cf-error-code">1010</span></h1></body></html>`;
+    // The firewall's older block page has its own title.
+    const firewallPage = '<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body><span class="cf-error-code">1020</span></body></html>';
+    const challengePage = '<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title></head><body></body></html>';
+    // What Cloudflare sends a client that accepts JSON (RFC 9457 problem details).
+    const problemJson = JSON.stringify({
+      type: 'https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1010/',
+      title: 'Error 1010: Access denied', status: 403, error_code: 1010, cloudflare_error: true, retryable: false,
+    });
+    for (const [headers, body, block] of [
+      [{ 'content-type': 'text/plain' }, 'error code: 1010', 'Cloudflare error 1010'],
+      [{ 'content-type': 'text/html' }, shortPage, 'Cloudflare error 1010'],
+      [{ 'content-type': 'text/html' }, cutPage, 'Cloudflare error page'],
+      [{ 'content-type': 'text/html' }, firewallPage, 'Cloudflare error 1020'],
+      [{ 'content-type': 'text/html' }, challengePage, 'Cloudflare challenge page'],
+      [{ 'content-type': 'application/problem+json' }, problemJson, 'Cloudflare error 1010'],
+    ] as const) {
+      const provider = makeProvider('p', 403);
+      provider.handleRequest = vi.fn(async (req) => ({
+        requestId: req.requestId, statusCode: 403, headers: { ...headers }, body: new TextEncoder().encode(body),
+      }));
+      const events: Array<[string, unknown]> = [];
+      const response = await serve([provider], (event, payload) => { events.push([event, payload]); return true; });
+      // The buyer gets what it gets for any upstream refusal: the page names the seller's upstream.
+      expect(response.statusCode).toBe(503);
+      const sent = new TextDecoder().decode(response.body);
+      expect(JSON.parse(sent).error).toMatchObject({ code: 'upstream_unavailable', service: 'test-model' });
+      expect(sent).not.toContain('api.example.com');
+      expect(events.find(([event]) => event === 'provider:error-masked')?.[1]).toMatchObject({
+        reason: 'blocked', statusCode: 503, upstreamStatusCode: 403,
+        detail: `HTTP 403 ${block}: Cloudflare in front of the upstream refused the request before it reached the upstream; not an account problem`,
+      });
+    }
+  });
+
+  it('still reads a JSON 403 from an upstream behind Cloudflare as an account error', async () => {
+    const provider = makeProvider('p', 403);
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId, statusCode: 403, headers: { 'content-type': 'application/json', server: 'cloudflare', 'cf-ray': 'abc-AMS' },
+      body: new TextEncoder().encode(JSON.stringify({ error: { code: 'unsupported_country_region_territory', message: 'Country not supported' } })),
+    }));
+    const events: Array<[string, unknown]> = [];
+    await serve([provider], (event, payload) => { events.push([event, payload]); return true; });
+    expect(events.find(([event]) => event === 'provider:error-masked')?.[1]).toMatchObject({ reason: 'account', upstreamStatusCode: 403 });
+  });
+
+  it('names the Cloudflare block in content-free mode without the page', async () => {
+    vi.stubEnv('ANTSEED_CONTENT_FREE_LOGS', '1');
+    try {
+      expect(describeUpstreamError(403, 'error code: 1020')).toBe(
+        'HTTP 403 Cloudflare error 1020: Cloudflare in front of the upstream refused the request before it reached the upstream; not an account problem',
+      );
+      expect(describeUpstreamError(403, 'error code: 9999')).toBe('HTTP 403');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('reports the upstream error behind a self health error to the seller', async () => {
+    const provider = makeProvider('p', 502);
+    provider.serviceHealth = { 'test-model': failing };
+    const events: Array<[string, unknown]> = [];
+    await serve([provider], (event, payload) => { events.push([event, payload]); return true; });
+    expect(events.find(([event]) => event === 'provider:error-masked')?.[1]).toMatchObject({
+      reason: 'self-health', statusCode: 503, upstreamStatusCode: 502, detail: 'HTTP 502: upstream overloaded',
+    });
+  });
+
+  it('reports nothing when the upstream error reaches the buyer as it is', async () => {
+    const events: Array<[string, unknown]> = [];
+    await serve([makeProvider('p', 502)], (event, payload) => { events.push([event, payload]); return true; });
+    expect(events.some(([event]) => event === 'provider:error-masked')).toBe(false);
+  });
+
+  it('keeps the upstream message out of the report in content-free mode', async () => {
+    vi.stubEnv('ANTSEED_CONTENT_FREE_LOGS', '1');
+    try {
+      expect(describeUpstreamError(403, JSON.stringify({ error: { type: 'permission_error', message: 'secret detail' } }))).toBe('HTTP 403 permission_error');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('passes a buyer validation error through', async () => {
     const response = await serve([makeProvider('p', 400)]);
     expect(response.statusCode).toBe(400);
@@ -166,6 +267,22 @@ describe('upstreams sharing a provider name', () => {
     images.serviceApiProtocols = { 'test-model': ['openai-images'] };
     expect(() => assertSameNameUpstreamsAgree([cheap, images])).toThrow(/from one of them only, or on the same terms/);
     expect(() => assertSameNameUpstreamsAgree([cheap, { ...images, name: 'fal-video' }])).not.toThrow();
+  });
+
+  it('compares reasoning efforts as a set, and every other list in order', () => {
+    const withCaps = (capabilities: NonNullable<Provider['serviceCapabilities']>[string] | undefined) =>
+      ({ ...makeProvider('openai', 200), ...(capabilities ? { serviceCapabilities: { 'test-model': capabilities } } : {}) });
+    expect(() => assertSameNameUpstreamsAgree([
+      withCaps({ reasoning: true, reasoningEfforts: ['low', 'high'] }),
+      withCaps({ reasoning: true, reasoningEfforts: ['high', 'low'] }),
+    ])).not.toThrow();
+    expect(() => assertSameNameUpstreamsAgree([withCaps({ reasoningEfforts: ['low'] }), withCaps({ reasoningEfforts: ['low', 'high'] })])).toThrow();
+    // Empty (takes none) and absent (unknown) stay different.
+    expect(() => assertSameNameUpstreamsAgree([withCaps({ reasoningEfforts: [] }), withCaps({})])).toThrow();
+    expect(() => assertSameNameUpstreamsAgree([withCaps({ reasoningEfforts: [] }), withCaps(undefined)])).toThrow();
+    expect(() => assertSameNameUpstreamsAgree([withCaps({ inputs: ['text', 'image'] }), withCaps({ inputs: ['image', 'text'] })])).toThrow();
+    expect(sameNameCapabilitiesKey({ reasoningEfforts: ['b', 'a'], inputs: ['text', 'image'] }))
+      .toBe(sameNameCapabilitiesKey({ inputs: ['text', 'image'], reasoningEfforts: ['a', 'b'] }));
   });
 
   it('refuses two same-name upstreams for one video service, even on the same terms', () => {
@@ -236,6 +353,21 @@ describe('what a seller tells buyers about its upstream', () => {
     const response = await serve([provider]);
     expect(response.statusCode).toBe(429);
     expect(response.headers).toEqual({ 'content-type': 'application/json', 'retry-after': '2' });
+  });
+
+  it('passes on its own busy video download answer unchanged, not as an upstream rate limit', async () => {
+    const busy = JSON.stringify({ error: { code: 'video_download_busy', message: 'Too many concurrent video downloads; retry shortly' } });
+    const provider = makeProvider('p', 429);
+    provider.handleRequest = vi.fn(async (req) => ({
+      requestId: req.requestId,
+      statusCode: 429,
+      headers: { 'content-type': 'application/json', 'retry-after': '5' },
+      body: new TextEncoder().encode(busy),
+    }));
+    const response = await serve([provider]);
+    expect(response.statusCode).toBe(429);
+    expect(new TextDecoder().decode(response.body)).toBe(busy);
+    expect(response.headers).toEqual({ 'content-type': 'application/json', 'retry-after': '5' });
   });
 
   it('answers a streamed upstream usage limit as rate limited, without the plan in any frame', async () => {

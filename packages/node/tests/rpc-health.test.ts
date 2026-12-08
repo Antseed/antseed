@@ -19,9 +19,13 @@ function track(monitor: RpcHealthMonitor): RpcHealthMonitor {
   return monitor;
 }
 
-async function startRpcStub(initiallyHealthy = true): Promise<RpcStub> {
+async function startRpcStub(initiallyHealthy = true, authorization?: string): Promise<RpcStub> {
   let healthy = initiallyHealthy;
-  const server = http.createServer((_req, res) => {
+  const server = http.createServer((req, res) => {
+    if (authorization && req.headers.authorization !== authorization) {
+      res.writeHead(401).end('unauthorized');
+      return;
+    }
     if (!healthy) {
       res.writeHead(500).end('unavailable');
       return;
@@ -90,7 +94,20 @@ describe('RpcHealthMonitor', () => {
     expect(await monitor.probeNow()).toBe(false);
     expect(monitor.status().state).toBe('unreachable');
     expect(monitor.reachable).toBe(false);
-    expect(monitor.status().lastError).toContain('127.0.0.1:1');
+    expect(monitor.status().lastError).toContain('RPC endpoint 1');
+  });
+
+  it('keeps a failed fallback URL out of RPC health status', async () => {
+    const primary = await startRpcStub(false);
+    const backup = await startRpcStub(false);
+    const endpoint = new URL('/example-key?key=example-query', backup.url);
+    endpoint.username = 'example-user';
+    const monitor = track(new RpcHealthMonitor({
+      rpcUrls: [primary.url, endpoint.href], probeTimeoutMs: 500,
+    }));
+
+    expect(await monitor.probeNow()).toBe(false);
+    expect(monitor.status().lastError).toBe('no eth_chainId response from RPC endpoint 2 within 500ms');
   });
 
   it('falls back to a secondary URL when the primary fails', async () => {
@@ -101,6 +118,18 @@ describe('RpcHealthMonitor', () => {
     }));
     expect(await monitor.probeNow()).toBe(true);
     expect(monitor.status().state).toBe('ready');
+  });
+
+  it('authenticates to a fallback URL with userinfo when the primary fails', async () => {
+    const primary = await startRpcStub(false);
+    const backup = await startRpcStub(true, `Basic ${btoa('example-user:example-key')}`);
+    const backupUrl = new URL(backup.url);
+    backupUrl.username = 'example-user';
+    backupUrl.password = 'example-key';
+    const monitor = track(new RpcHealthMonitor({ rpcUrls: [primary.url, backupUrl.href] }));
+
+    expect(await probeRpcEndpoint(backup.url)).toBe(false);
+    expect(await monitor.probeNow()).toBe(true);
   });
 
   it('recovers in the background once the RPC becomes reachable', async () => {

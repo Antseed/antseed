@@ -7,7 +7,10 @@ import { canonicalModelKey } from '@antseed/node/model-identity'
  * optional per-model settings in `verifier.models`.
  *
  * Only the newest version of each model line is audited: older versions that a newer audited
- * model replaces (Claude Sonnet 5, Opus 4.6 and Opus 5, GPT-5.6 Sol, Grok 4.5) are left out.
+ * model replaces (Claude Fable 5.1, Sonnet 5, Opus 4.6 and Opus 5, GPT-5.6 Sol, GPT-6.1 Sol, GPT-6
+ * Astra, Grok 4.5) are left out, and so are Gemini 3 Flash Preview, DeepSeek V4 Pro 0813, and, for
+ * now, Gemini 3.1 Pro Preview and MiniMax M3. A model's line is its name without the version: Gemini
+ * 4 Neon and Gemini 4 Argon are two lines, and both are audited.
  *
  * The key is the service name sellers advertise and the probe-bank directory name
  * (`<dataDir>/verifier/banks/<key>`), so renaming a key orphans its bank.
@@ -22,9 +25,18 @@ export interface AuditedModel {
    * reference code pins one provider per model: an unpinned reference is answered by whichever
    * host OpenRouter picks (often fp4/mxfp4 quantizations), which inflates the self-test error and
    * makes honest sellers look like a different model. Prefer the model maker's own endpoint.
-   * `verifier.models.<model>.referenceProvider` overrides it; a bank keeps the pin it was built with.
+   * `verifier.models.<model>.referenceProvider` overrides it. Each epoch's bank keeps the pin its first
+   * build used; a pinned provider OpenRouter no longer lists is replaced then (`listedProviderOrder`).
    */
   referenceProvider?: readonly string[]
+  /**
+   * Look-alike OpenRouter models a new bank must tell this model apart from, so every verifier's new
+   * banks use the same reviewed set. Each is cheaper than this model (what a substituting seller would
+   * serve) and one the audits' banks already use. Never a `:free` model (daily limits make builds
+   * time out). `verifier.models.<model>.contrastModels` overrides it; a bank keeps the contrasts it
+   * was built with.
+   */
+  contrastModels: readonly string[]
 }
 
 const ANTHROPIC = ['anthropic'] as const
@@ -32,59 +44,76 @@ const GOOGLE = ['google-ai-studio'] as const
 const OPENAI = ['openai'] as const
 
 export const AUDITED_MODELS: Readonly<Record<string, AuditedModel>> = Object.freeze({
-  'claude-fable-5.1': {
-    upstreamModel: 'anthropic/claude-fable-5.1',
+  // Fable 5.1 is not one of Fable 5.2's contrast models: it costs more than Fable 5.2, so no seller gains by serving it.
+  'claude-fable-5.2': {
+    upstreamModel: 'anthropic/claude-fable-5.2',
     referenceProvider: ANTHROPIC,
-    serviceAliases: ['claude-fable-5-1', 'fable-5.1', 'fable-5-1', 'anthropic/claude-fable-5.1'],
+    serviceAliases: ['claude-fable-5-2', 'fable-5.2', 'fable-5-2', 'anthropic/claude-fable-5.2'],
+    contrastModels: ['anthropic/claude-sonnet-5.5', 'openai/gpt-6.1-sol', 'openai/gpt-6.1-terra'],
   },
   'claude-opus-5.5': {
     upstreamModel: 'anthropic/claude-opus-5.5',
     referenceProvider: ANTHROPIC,
     serviceAliases: ['claude-opus-5-5', 'opus-5.5', 'opus-5-5', 'anthropic/claude-opus-5.5'],
+    contrastModels: ['anthropic/claude-haiku-5.5', 'meta/muse-spark-1.3', 'openai/gpt-6.1-terra'],
   },
   'claude-sonnet-5.5': {
     upstreamModel: 'anthropic/claude-sonnet-5.5',
     referenceProvider: ANTHROPIC,
     serviceAliases: ['claude-sonnet-5-5', 'sonnet-5.5', 'sonnet-5-5', 'anthropic/claude-sonnet-5.5'],
-  },
-  'gemini-3-flash-preview': { upstreamModel: 'google/gemini-3-flash-preview', referenceProvider: GOOGLE },
-  'gemini-3.1-pro-preview': {
-    upstreamModel: 'google/gemini-3.1-pro-preview',
-    referenceProvider: GOOGLE,
-    serviceAliases: ['gemini-3-1-pro-preview', 'google/gemini-3.1-pro-preview'],
+    contrastModels: ['anthropic/claude-haiku-5.5', 'xiaomi/mimo-v2.6-pro', 'z-ai/glm-5.3'],
   },
   'gemini-4-argon': {
     upstreamModel: 'google/gemini-4-argon',
     referenceProvider: GOOGLE,
     serviceAliases: ['google/gemini-4-argon'],
+    contrastModels: ['anthropic/claude-haiku-5.5', 'xiaomi/mimo-v2.6-pro', 'z-ai/glm-5.3'],
   },
-  'gpt-6-astra': {
-    upstreamModel: 'openai/gpt-6-astra',
+  // Gemini 4 Argon is the cheaper sibling a seller would serve as Gemini 4 Neon. It takes the place of GLM 5.3, one of
+  // Argon's contrasts, which costs about six times MiMo v2.6 Pro per question set. Gemini 4 Carbon, at Argon's price,
+  // is used by no audit's bank yet, so it is left out.
+  'gemini-4-neon': {
+    upstreamModel: 'google/gemini-4-neon',
+    referenceProvider: GOOGLE,
+    serviceAliases: ['google/gemini-4-neon'],
+    contrastModels: ['anthropic/claude-haiku-5.5', 'xiaomi/mimo-v2.6-pro', 'google/gemini-4-argon'],
+  },
+  // GPT-6 Astra is not one of GPT-6.2 Astra's contrast models: it costs more, so no seller gains by serving it. Nor is
+  // GPT-6.2 Sol: the questions could not tell GPT-6.1 Sol from GPT-6 Astra, so it would cost much and catch nothing.
+  'gpt-6.2-astra': {
+    upstreamModel: 'openai/gpt-6.2-astra',
     referenceProvider: OPENAI,
-    serviceAliases: ['openai/gpt-6-astra', 'openai-gpt-6-astra'],
+    serviceAliases: ['openai/gpt-6.2-astra', 'openai-gpt-62-astra'],
+    contrastModels: ['anthropic/claude-sonnet-5.5', 'openai/gpt-6.1-terra'],
   },
-  'gpt-6.1-sol': {
-    upstreamModel: 'openai/gpt-6.1-sol',
+  // GPT-6.1 Terra and GPT-6 Luna are the cheaper siblings a seller would serve as GPT-6.2 Sol. Luna takes the place
+  // of GLM 5.3, which costs about twenty times Luna per question set. GPT-6.1 Sol is not a contrast: it costs the
+  // same, so no seller gains by serving it.
+  'gpt-6.2-sol': {
+    upstreamModel: 'openai/gpt-6.2-sol',
     referenceProvider: OPENAI,
-    serviceAliases: ['openai-gpt-61-sol', 'gpt-61-sol', 'openai/gpt-6.1-sol'],
+    serviceAliases: ['openai-gpt-62-sol', 'gpt-62-sol', 'openai/gpt-6.2-sol'],
+    contrastModels: ['anthropic/claude-haiku-5.5', 'openai/gpt-6-luna', 'openai/gpt-6.1-terra'],
   },
-  'grok-4.7': { upstreamModel: 'x-ai/grok-4.7', referenceProvider: ['xai'], serviceAliases: ['grok-4-7', 'x-ai/grok-4.7'] },
-  // OpenRouter has no DeepSeek endpoint for this model; Baidu (fp8) had the lowest self-test error
-  // of the hosts that answered past builds.
+  'grok-4.7': {
+    upstreamModel: 'x-ai/grok-4.7',
+    referenceProvider: ['xai'],
+    serviceAliases: ['grok-4-7', 'x-ai/grok-4.7'],
+    contrastModels: ['anthropic/claude-haiku-5.5', 'xiaomi/mimo-v2.6-pro', 'z-ai/glm-5.3'],
+  },
+  // OpenRouter has no DeepSeek endpoint for this model. Nebius (fp8) answers with thinking off, at
+  // 3.9% self-test error and 4.7% on real batches; Baidu no longer reproduced its own bank.
   'deepseek-v4-pro': {
     upstreamModel: 'deepseek/deepseek-v4-pro',
-    referenceProvider: ['baidu/fp8'],
+    referenceProvider: ['nebius/fp8'],
     serviceAliases: ['deepseek/deepseek-v4-pro'],
-  },
-  'deepseek-v4-pro-0813': {
-    upstreamModel: 'deepseek/deepseek-v4-pro-0813',
-    referenceProvider: ['deepseek'],
-    serviceAliases: ['deepseek/deepseek-v4-pro-0813'],
+    contrastModels: ['anthropic/claude-haiku-5.5', 'xiaomi/mimo-v2.6-pro', 'z-ai/glm-5.3'],
   },
   'kimi-k3': {
     upstreamModel: 'moonshotai/kimi-k3',
     referenceProvider: ['moonshotai'],
     serviceAliases: ['moonshotai/kimi-k3', 'moonshot/kimi-k3', 'kimi-k3:fast', 'kimi-k3-fast', 'kimi-k3-fast-api'],
+    contrastModels: ['anthropic/claude-haiku-5.5', 'xiaomi/mimo-v2.6-pro', 'z-ai/glm-5.3'],
   },
   'kimi-k3.1-pro': {
     upstreamModel: 'moonshotai/kimi-k3.1-pro',
@@ -95,11 +124,25 @@ export const AUDITED_MODELS: Readonly<Record<string, AuditedModel>> = Object.fre
       'kimi-k3.1-pro-highspeed',
       'kimi-k3-1-pro-highspeed',
     ],
+    contrastModels: ['anthropic/claude-haiku-5.5', 'xiaomi/mimo-v2.6-pro', 'z-ai/glm-5.3'],
   },
   'glm-5.3': {
     upstreamModel: 'z-ai/glm-5.3',
     referenceProvider: ['z-ai/fp8'],
     serviceAliases: ['glm-5-3', 'z-ai/glm-5.3', 'zai/glm-5.3', 'z-ai-glm-5-3'],
+    contrastModels: ['z-ai/glm-5.3-flash', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna'],
+  },
+  'qwen3.8-27b': {
+    upstreamModel: 'qwen/qwen3.8-27b',
+    referenceProvider: ['alibaba'],
+    serviceAliases: ['qwen-3-8-27b', 'qwen-3.8-27b', 'qwen3-8-27b', 'qwen/qwen3.8-27b'],
+    contrastModels: ['anthropic/claude-haiku-5.5', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna'],
+  },
+  'mimo-v2.6-pro': {
+    upstreamModel: 'xiaomi/mimo-v2.6-pro',
+    referenceProvider: ['xiaomi/fp8'],
+    serviceAliases: ['xiaomi/mimo-v2.6-pro', 'mimo-v2-6-pro'],
+    contrastModels: ['anthropic/claude-haiku-5.5', 'deepseek/deepseek-v4.1-flash-1017', 'openai/gpt-6-luna'],
   },
 })
 
@@ -120,6 +163,12 @@ export function setAuditedModelsForTesting(models: Readonly<Record<string, Audit
  * exact name (any case) wins; otherwise the name is matched by canonical model key the way buyers
  * route, so `anthropic/claude-opus-5.5` or `claude-opus-5-5-latest` finds `claude-opus-5.5`.
  */
+/** The names an audited model is sold under: its key and its aliases; empty for a model not in the list. */
+export function auditedServiceNames(model: string): string[] {
+  const key = findAuditedModelKey(model)
+  return key ? [key, ...(auditedModels()[key]!.serviceAliases ?? [])] : []
+}
+
 export function findAuditedModelKey(service: string): string | undefined {
   const wanted = service.trim().toLowerCase()
   const entries = Object.entries(auditedModels())

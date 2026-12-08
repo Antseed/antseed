@@ -8,11 +8,14 @@ import type {
   SellerProviderConfig,
   TokenPricingUsdPerMillion,
 } from './types.js';
-import { MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers } from '@antseed/node';
+import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers } from '@antseed/node';
 import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
 import { sellerAlertsErrors } from './seller-alerts.js';
+import { ALIAS_MAP_KEY, configUnitPricingProblems, environmentUnitPricing, startProblemsAdded, unpricedServices, type UnpricedService } from './seller-start.js';
+
+const BUYER_PEER_ID_PATTERN = /^(0x)?[0-9a-fA-F]{40}$/;
 
 const SERVICE_CATEGORY_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 const MAX_PUBLIC_ADDRESS_LENGTH = 255;
@@ -46,6 +49,88 @@ function validatePricingLeaf(
   if (value.cachedInputUsdPerMillion != null && (!Number.isFinite(value.cachedInputUsdPerMillion) || value.cachedInputUsdPerMillion < 0)) {
     errors.push(`${path}.cachedInputUsdPerMillion must be a non-negative finite number`);
   }
+}
+
+/**
+ * Why buyers would skip this seller price, or null. A cached-input price above
+ * the input price makes the whole offer invalid to a buyer (router-local), so
+ * the model gets no requests.
+ */
+export function cachedPriceProblem(label: string, pricing: Partial<TokenPricingUsdPerMillion> | undefined): string | null {
+  const cached = pricing?.cachedInputUsdPerMillion;
+  const input = pricing?.inputUsdPerMillion;
+  if (typeof cached !== 'number' || typeof input !== 'number' || !(cached > input)) return null;
+  return `${label}: cached-input price $${cached} per 1M tokens is above the input price $${input}. `
+    + 'Buyers skip an offer priced like this, so it gets no requests. '
+    + 'Set the cached-input price at or below the input price, or leave it out to bill cached input at the input price.';
+}
+
+/** Every seller price buyers would skip, one line each (see `cachedPriceProblem`). */
+export function sellerCachedPriceProblems(providers: Record<string, SellerProviderConfig>): string[] {
+  const problems: string[] = [];
+  for (const [providerName, providerCfg] of Object.entries(providers)) {
+    const providerProblem = cachedPriceProblem(`${providerName} default prices`, providerCfg.defaults);
+    if (providerProblem) problems.push(providerProblem);
+    for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services ?? {})) {
+      const serviceProblem = cachedPriceProblem(`${providerName}/${serviceId}`, serviceCfg.pricing);
+      if (serviceProblem) problems.push(serviceProblem);
+    }
+  }
+  return problems;
+}
+
+/**
+ * The problems `check` finds after a seller config edit that it did not find
+ * before. Only problems the edit adds count, so a bad price saved earlier never
+ * blocks changing something else.
+ */
+export function problemsAdded(
+  check: (providers: Record<string, SellerProviderConfig>) => string[],
+  before: Record<string, SellerProviderConfig>,
+  after: Record<string, SellerProviderConfig>,
+): string[] {
+  return addedEntries(check(before), check(after), (problem) => problem);
+}
+
+/** The entries of `after` whose key no entry of `before` has. */
+function addedEntries<T>(before: readonly T[], after: readonly T[], key: (entry: T) => string): T[] {
+  const existing = new Set(before.map(key));
+  return after.filter((entry) => !existing.has(key(entry)));
+}
+
+/**
+ * Refuses a CLI seller config edit that adds a price buyers would skip, a service the config itself leaves unpriced
+ * (its other services' prices replace the environment's), or anything else the seller would refuse to start on
+ * (`sellerStartProblems`).
+ * A service priced by neither the config nor this shell's environment may still be priced in the seller's own
+ * environment, and two providers sharing a video service may each be started alone (`--provider`), so those are only
+ * warnings; the returned lines are the warnings.
+ */
+export function assertNoNewSellerServiceProblems(before: Record<string, SellerProviderConfig>, after: Record<string, SellerProviderConfig>): string[] {
+  const unpriced = problemsAdded(configUnitPricingProblems, before, after);
+  const fromConfig = startProblemsAdded(before, after, null);
+  const unserved = fromConfig.filter((problem) => problem.kind !== 'shared-video').map((problem) => problem.text);
+  const lines = [
+    ...unserved,
+    ...problemsAdded(sellerCachedPriceProblems, before, after),
+    ...unpriced,
+    ...(unpriced.length > 0 ? ['Set it with `antseed config seller add-service --unit-billing-models`, or as `unitBillingModels` on the service.'] : []),
+  ];
+  if (lines.length > 0) throw new Error(lines.join('\n'));
+  // By protocol too: a service whose plugin now needs another protocol's pricing is a new gap.
+  const key = ({ provider, service, protocol }: UnpricedService) => `${provider}/${service}/${protocol}`;
+  const envPricing = environmentUnitPricing(process.env);
+  // A model this shell's alias map leaves unserved may still be mapped by the seller's own environment.
+  const seen = new Set(fromConfig.map((problem) => problem.text));
+  const unservedHere = startProblemsAdded(before, after, process.env)
+    .filter((problem) => !seen.has(problem.text))
+    .map(({ kind, text }) => kind === 'unserved-model' ? `${text}, unless the seller's own ${ALIAS_MAP_KEY} maps it to one` : `${text}, if the seller's own environment matches this shell's`);
+  return [
+    ...fromConfig.filter((problem) => problem.kind === 'shared-video').map((problem) => problem.text),
+    ...unservedHere,
+    ...addedEntries(unpricedServices(before, envPricing), unpricedServices(after, envPricing), key)
+      .map((entry) => `${entry.provider}/${entry.service} has no ${entry.protocol} unit pricing in the config; the seller starts only if its environment's ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON prices it`),
+  ];
 }
 
 function validateHierarchicalPricing(
@@ -409,6 +494,10 @@ export function validateConfig(config: AntseedConfig): string[] {
     errors.push('buyer.maxStreamDurationMs must be an integer >= 1');
   }
 
+  if (config.buyer.maxVideoDownloads !== undefined && (!Number.isInteger(config.buyer.maxVideoDownloads) || config.buyer.maxVideoDownloads < 1)) {
+    errors.push('buyer.maxVideoDownloads must be an integer >= 1');
+  }
+
   if (typeof config.buyer.disableMetadataV2Services !== 'boolean') {
     errors.push('buyer.disableMetadataV2Services must be a boolean');
   }
@@ -433,6 +522,21 @@ export function validateConfig(config: AntseedConfig): string[] {
   }
 
   if (
+    config.seller.maxInFlightRequestBytes !== undefined &&
+    (!Number.isInteger(config.seller.maxInFlightRequestBytes) || config.seller.maxInFlightRequestBytes < MIN_SELLER_UPLOAD_BODY_BYTES)
+  ) {
+    errors.push('seller.maxInFlightRequestBytes must be an integer >= 1048576');
+  }
+
+  const blockedBuyers: unknown = config.seller.blockedBuyers;
+  if (
+    blockedBuyers !== undefined &&
+    (!Array.isArray(blockedBuyers) || blockedBuyers.some((id) => typeof id !== 'string' || !BUYER_PEER_ID_PATTERN.test(id.trim())))
+  ) {
+    errors.push('seller.blockedBuyers must be a list of buyer peer IDs (40 hex characters, with or without 0x)');
+  }
+
+  if (
     config.seller.maxInboundConnections !== undefined &&
     (!Number.isInteger(config.seller.maxInboundConnections) || config.seller.maxInboundConnections < 1)
   ) {
@@ -444,6 +548,13 @@ export function validateConfig(config: AntseedConfig): string[] {
     (!Number.isInteger(config.seller.maxInboundConnectionsPerIp) || config.seller.maxInboundConnectionsPerIp < 1)
   ) {
     errors.push('seller.maxInboundConnectionsPerIp must be an integer >= 1');
+  }
+
+  if (
+    config.seller.metadataRequestsPerIpPerMinute !== undefined &&
+    (!Number.isInteger(config.seller.metadataRequestsPerIpPerMinute) || config.seller.metadataRequestsPerIpPerMinute < 0)
+  ) {
+    errors.push('seller.metadataRequestsPerIpPerMinute must be an integer >= 0');
   }
 
   if (config.seller.announceProviderIds !== undefined && typeof config.seller.announceProviderIds !== 'boolean') {
@@ -704,6 +815,18 @@ function validateFreeTierProgram(path: string, freeTier: SellerFreeTierCLIConfig
     errors.push(`${path}.stakersOnly must be a boolean`);
   } else if (freeTier.stakersOnly && freeTier.stakeTiers?.length === 0) {
     errors.push(`${path}.stakersOnly requires at least one stake tier`);
+  }
+  for (const key of ['newBuyerMaxInputTokens', 'newBuyerRequests'] as const) {
+    const value = freeTier[key];
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) {
+      errors.push(`${path}.${key} must be a positive safe integer`);
+    }
+  }
+  if (freeTier.newBuyerMaxInputTokens !== undefined && freeTier.maxRequestsPerAddress === undefined) {
+    errors.push(`${path}.newBuyerMaxInputTokens requires maxRequestsPerAddress`);
+  }
+  if (freeTier.movedConversations !== undefined && !FREE_TIER_MOVED_CONVERSATIONS_MODES.includes(freeTier.movedConversations)) {
+    errors.push(`${path}.movedConversations must be one of: ${FREE_TIER_MOVED_CONVERSATIONS_MODES.join(', ')}`);
   }
   if (errors.length > errorsBefore) return;
   // Otherwise valid limits can still be too long to advertise in peer metadata.

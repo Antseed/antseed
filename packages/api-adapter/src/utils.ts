@@ -1,4 +1,5 @@
 import { estimateTokenCount } from 'tokenx';
+import { sameCanonicalModel } from '@antseed/protocol';
 import type { SerializedHttpResponse, SerializedHttpResponseChunk } from './types.js';
 import { isSpeechAudio } from './speech-audio.js';
 
@@ -39,6 +40,80 @@ export function openAIResponsesMessageId(responseId: string): string {
   return `msg_${responseId}_1`;
 }
 
+/**
+ * Marks reasoning this adapter made from a chat model's reasoning: a Responses `reasoning` item's
+ * `encrypted_content` and a Messages `thinking` block's `signature`, which a client keeps and sends
+ * back unchanged. Both hold the marker and the model the request asked for (the seller's label only
+ * when the request named none): the reasoning goes back only to a request for that model.
+ */
+export const ADAPTER_REASONING_TAG = 'antseed.reasoning.v1:';
+
+/**
+ * The `signature` of a `thinking` block this adapter made: the tag, the model, and after a `#` the
+ * answer's id, so that no two blocks share one. Model ids hold `:` and `/`, so the id comes last.
+ * The `.`, `:` and `#` keep it from reading as base64, the form of a real Messages signature.
+ */
+export function adapterThinkingSignature(model: string, responseId: string): string {
+  return `${ADAPTER_REASONING_TAG}${model}#${responseId}`;
+}
+
+/**
+ * The thoughts of a Messages history `thinking` block, when this adapter made the block for a
+ * request for `model` (see `adapterThinkingSignature`). Any other block gives nothing: one with no
+ * signature or another provider's, thoughts for another model (by `sameCanonicalModel`, as for
+ * Responses items), sealed reasoning, and `redacted_thinking`. The model is what stands before the
+ * last `#`, so a response id that itself holds a `#` reads as another model: that block never goes back,
+ * and `withoutAdapterThinkingBlocks` still removes it.
+ */
+export function adapterThinkingTextFor(block: Record<string, unknown>, model: string | null): string {
+  if (block.type !== 'thinking' || typeof block.thinking !== 'string' || model === null) return '';
+  if (typeof block.signature !== 'string' || !block.signature.startsWith(ADAPTER_REASONING_TAG)) return '';
+  const tagged = block.signature.slice(ADAPTER_REASONING_TAG.length);
+  const idStart = tagged.lastIndexOf('#');
+  if (idStart <= 0 || !sameCanonicalModel(tagged.slice(0, idStart), model)) return '';
+  return isEncryptedReasoning(block, block.thinking) ? '' : block.thinking;
+}
+
+/**
+ * A chat model's reasoning as a Responses `reasoning` item: the text as `reasoning_text` content,
+ * which a Responses client keeps in its history and sends back, tagged with `model` (see the tag).
+ */
+export function openAIResponsesReasoningItem(responseId: string, text: string, model: string): Record<string, unknown> {
+  return {
+    type: 'reasoning',
+    id: `rs_${responseId}_0`,
+    summary: [],
+    content: [{ type: 'reasoning_text', text }],
+    encrypted_content: `${ADAPTER_REASONING_TAG}${model}`,
+  };
+}
+
+/** Whether a Responses input item is a reasoning item this adapter made (see `openAIResponsesReasoningItem`). */
+export function isAdapterReasoningItem(item: Record<string, unknown>): boolean {
+  return item.type === 'reasoning'
+    && typeof item.encrypted_content === 'string'
+    && item.encrypted_content.startsWith(ADAPTER_REASONING_TAG);
+}
+
+/**
+ * The reasoning text of a Responses input `reasoning` item, when this adapter made the item for a
+ * request for `model`. Reasoning for another model, and any item the adapter did not make (a
+ * summary, another provider's encrypted state), gives nothing: a model gets back only its own.
+ *
+ * "The same model" is the rule routing uses (`sameCanonicalModel`): sellers spell one model
+ * `kimi-k3.1-pro`, `kimi-k3-1-pro` or `moonshotai/Kimi-K3.1-Pro`, and a thread can move between them.
+ */
+export function responsesReasoningTextFor(item: Record<string, unknown>, model: string | null): string {
+  if (!isAdapterReasoningItem(item) || !Array.isArray(item.content) || model === null) return '';
+  const author = (item.encrypted_content as string).slice(ADAPTER_REASONING_TAG.length);
+  if (!sameCanonicalModel(author, model)) return '';
+  return item.content
+    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
+    .filter((part) => part.type === 'reasoning_text' && typeof part.text === 'string')
+    .map((part) => part.text as string)
+    .join('');
+}
+
 export function openAIResponsesFunctionCallId(callId: string): string {
   return callId.startsWith('fc_') ? callId : `fc_${callId}`;
 }
@@ -69,7 +144,66 @@ export interface TokenUsage {
   cachedInputTokens: number;
 }
 
-export const RESPONSES_FINAL_ANSWER_TOOL = 'final_answer';
+/**
+ * A reply's usage as translation carries it: the counts billing reads, plus how many of the output
+ * tokens were reasoning when the reply itemises that. Billing reads `TokenUsage` (`extractUsage`)
+ * and never this.
+ */
+export interface ReportedUsage extends TokenUsage {
+  /** Reasoning tokens, a part of `outputTokens`. A reported 0 is kept; absent when the reply itemises none. */
+  reasoningTokens?: number;
+}
+
+/** Where each API itemises reasoning inside its usage object: `[details, count]`. */
+const REASONING_TOKEN_FIELDS = {
+  'openai-chat-completions': ['completion_tokens_details', 'reasoning_tokens'],
+  'openai-responses': ['output_tokens_details', 'reasoning_tokens'],
+  'anthropic-messages': ['output_tokens_details', 'thinking_tokens'],
+} as const;
+
+/** The usage object of a reply or stream event, wherever its API puts it (see `extractUsage`). */
+function usageObjectOf(parsed: Record<string, unknown>): Record<string, unknown> {
+  for (const holder of [parsed, parsed.response, parsed.message]) {
+    if (!holder || typeof holder !== 'object') continue;
+    const usage = (holder as Record<string, unknown>).usage;
+    if (usage && typeof usage === 'object') return usage as Record<string, unknown>;
+  }
+  return {};
+}
+
+/** A protocol whose usage itemises reasoning. */
+export type ReasoningUsageProtocol = keyof typeof REASONING_TOKEN_FIELDS;
+
+/**
+ * `extractUsage`, with the reasoning token count when the reply itemises one where `protocol`,
+ * the reply's own, puts it. Another protocol's field in the same usage object is not read.
+ */
+export function extractReportedUsage(parsed: Record<string, unknown>, protocol: ReasoningUsageProtocol): ReportedUsage {
+  const [detailsField, countField] = REASONING_TOKEN_FIELDS[protocol];
+  const details = usageObjectOf(parsed)[detailsField];
+  const count = details && typeof details === 'object' ? (details as Record<string, unknown>)[countField] : undefined;
+  return typeof count === 'number' && Number.isFinite(count) && count >= 0
+    ? { ...extractUsage(parsed), reasoningTokens: Math.floor(count) }
+    : extractUsage(parsed);
+}
+
+/** The reasoning token count as `protocol` itemises it in a usage object; nothing when the reply reported none. */
+export function reasoningUsageFields(
+  usage: ReportedUsage,
+  protocol: ReasoningUsageProtocol,
+): Record<string, unknown> {
+  if (usage.reasoningTokens === undefined) return {};
+  const [detailsField, countField] = REASONING_TOKEN_FIELDS[protocol];
+  return { [detailsField]: { [countField]: usage.reasoningTokens } };
+}
+
+/**
+ * `end_turn` for a chat answer translated to Responses: the turn ends exactly when the answer
+ * makes no tool call. Whether text is a finished answer is the model's to say, not the adapter's.
+ */
+export function responsesEndTurn(toolCallCount: number): boolean {
+  return toolCallCount === 0;
+}
 
 /** Plain API-shape facts parsed from image generation requests. */
 export interface ImageRequestFacts {
@@ -78,6 +212,8 @@ export interface ImageRequestFacts {
   quality?: string;
   resolution?: string;
   requestedImages?: number;
+  /** Image files an edit sends (see parseMultipartForm); unset for a generation. */
+  inputImages?: number;
   /** Estimated token count of the text prompt only — input images never contribute. */
   promptTokens?: number;
 }
@@ -175,7 +311,8 @@ export function extractImageRequestFacts(input: {
 }): ImageRequestFacts {
   const body = input.body ?? {};
   const facts: ImageRequestFacts = {};
-  const normalizedPath = input.path?.split('?')[0];
+  // Any letter case, as protocol detection and providers read the path.
+  const normalizedPath = input.path?.split('?')[0]?.toLowerCase();
   const isOpenAiImageEndpoint = normalizedPath === '/v1/images/generations'
     || normalizedPath === '/v1/images/edits';
 
@@ -202,7 +339,7 @@ export function extractImageRequestFacts(input: {
 }
 
 /** Every request field `extractSpeechRequestFacts` reads. A seller checks each is spelled exactly. */
-export const SPEECH_REQUEST_FIELDS: readonly string[] = ['input', 'voice', 'response_format'];
+export const SPEECH_REQUEST_FIELDS: readonly string[] = ['input', 'voice', 'response_format', 'stream_format'];
 
 /** What an OpenAI `POST /v1/audio/speech` request asks for. */
 export interface SpeechRequestFacts {
@@ -210,6 +347,8 @@ export interface SpeechRequestFacts {
   characters: number;
   voice?: string;
   responseFormat?: string;
+  /** Set when `stream_format` asks for anything but plain audio, such as a stream of events. */
+  eventStream?: true;
 }
 
 /** Speech request facts from a JSON body, or null when `input` is missing or not text. */
@@ -222,6 +361,7 @@ export function extractSpeechRequestFacts(body: Record<string, unknown> | null |
     characters,
     ...(typeof body?.voice === 'string' ? { voice: body.voice } : {}),
     ...(typeof body?.response_format === 'string' ? { responseFormat: body.response_format } : {}),
+    ...(body?.stream_format != null && body.stream_format !== 'audio' ? { eventStream: true as const } : {}),
   };
 }
 
@@ -260,16 +400,74 @@ export function parseMultipartFormFields(
   body: Uint8Array,
   contentType: string | undefined,
 ): Record<string, string> | null {
-  if (!contentType) return null;
+  return parseMultipartForm(body, contentType)?.fields ?? null;
+}
+
+/**
+ * A multipart/form-data body's text fields (as parseMultipartFormFields reads
+ * them) and, in the same pass, how many image files it sends for an OpenAI
+ * `/v1/images/edits` request: file parts named `image`, `image[]` or `mask`.
+ * Upstreams bill each as input, so the count prices the edit (the
+ * `input_images` match key). Parts are named the way sellers read them
+ * (parseFormDataDisposition), so buyer and seller count alike. Null when the
+ * content type names no boundary.
+ */
+export function parseMultipartForm(
+  body: Uint8Array,
+  contentType: string | undefined,
+): { fields: Record<string, string>; imageEditFiles: number } | null {
+  const fields: Record<string, string> = {};
+  let imageEditFiles = 0;
+  const read = forEachMultipartPart(body, contentType, (part) => {
+    if (part.isFile) {
+      if (IMAGE_EDIT_FILE_FIELDS.includes(part.name)) imageEditFiles += 1;
+      return;
+    }
+    // Latin-1 offsets are byte offsets: decode the field's own bytes as UTF-8.
+    if (part.name && !(part.name in fields) && part.end - part.start <= MAX_MULTIPART_TEXT_FIELD_BYTES) {
+      fields[part.name] = decoder.decode(body.subarray(part.start, part.end));
+    }
+  });
+  return read ? { fields, imageEditFiles } : null;
+}
+
+/** The multipart file fields an OpenAI image edit sends images in: the images to edit and the mask. */
+export const IMAGE_EDIT_FILE_FIELDS: readonly string[] = ['image', 'image[]', 'mask'];
+
+/** Whether a content type is multipart/form-data. */
+export function isMultipartFormData(contentType: string): boolean {
+  return /^multipart\/form-data/i.test(contentType.trim());
+}
+
+/** Whether a request path is the OpenAI image edit endpoint, in any letter case (as protocol detection and providers read it). */
+export function isImageEditPath(path: string): boolean {
+  return path.split('?')[0]?.toLowerCase() === '/v1/images/edits';
+}
+
+interface MultipartPart {
+  name: string;
+  /** Whether the part names a filename (a file part). */
+  isFile: boolean;
+  /** Byte offsets of the part's content in the body. */
+  start: number;
+  end: number;
+}
+
+/** Calls `visit` for each part of a multipart/form-data body; false when the content type names no boundary. */
+function forEachMultipartPart(
+  body: Uint8Array,
+  contentType: string | undefined,
+  visit: (part: MultipartPart) => void,
+): boolean {
+  if (!contentType) return false;
   const boundaryMatch = /^multipart\/form-data\s*;.*?boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType.trim());
   const boundary = (boundaryMatch?.[1] ?? boundaryMatch?.[2] ?? '').trim();
-  if (!boundary) return null;
+  if (!boundary) return false;
 
   // latin1 keeps a 1:1 byte-to-char mapping so offsets stay byte-accurate
-  // even through binary file parts; text field values are re-decoded as UTF-8.
+  // even through binary file parts.
   const text = new TextDecoder('latin1').decode(body);
   const delimiter = `--${boundary}`;
-  const fields: Record<string, string> = {};
   let index = text.indexOf(delimiter);
   while (index !== -1) {
     index += delimiter.length;
@@ -278,18 +476,58 @@ export function parseMultipartFormFields(
     if (headerEnd === -1) break;
     const next = text.indexOf(`\r\n${delimiter}`, headerEnd + 4);
     if (next === -1) break;
-    const headerBlock = text.slice(index, headerEnd);
-    const dispositionParams = /content-disposition:\s*form-data\s*;([^\r\n]*)/i.exec(headerBlock)?.[1];
-    if (dispositionParams !== undefined && !/filename\s*=/i.test(dispositionParams)) {
-      const name = /name="([^"]*)"/.exec(dispositionParams)?.[1];
-      // Latin-1 offsets are byte offsets: decode the field's own bytes as UTF-8.
-      if (name && !(name in fields) && next - (headerEnd + 4) <= MAX_MULTIPART_TEXT_FIELD_BYTES) {
-        fields[name] = decoder.decode(body.subarray(headerEnd + 4, next));
-      }
+    // The part's own Content-Disposition header line, read the way sellers read it.
+    const disposition = text.slice(index, headerEnd).split('\r\n')
+      .map((line) => /^content-disposition:(.*)$/i.exec(line)?.[1]?.trim())
+      .find((value) => value !== undefined);
+    const params = disposition === undefined ? undefined : parseFormDataDisposition(disposition);
+    const name = params?.get('name');
+    if (params && name !== undefined) {
+      visit({ name, isFile: params.has('filename') || params.has('filename*'), start: headerEnd + 4, end: next });
     }
     index = next + 2;
   }
-  return fields;
+  return true;
+}
+
+/**
+ * The parameters of a `form-data` disposition, keys in lower case; undefined unless every byte is
+ * read and no key repeats. Written by hand so that no regex runs over buyer-controlled lengths.
+ */
+export function parseFormDataDisposition(value: string): Map<string, string> | undefined {
+  if (!/^form-data(?:[ \t;]|$)/i.test(value)) return undefined;
+  const params = new Map<string, string>();
+  let i = 'form-data'.length;
+  const skipBlanks = () => { while (value[i] === ' ' || value[i] === '\t') i += 1; };
+  for (;;) {
+    skipBlanks();
+    if (i >= value.length) return params;
+    if (value[i] !== ';') return undefined;
+    i += 1;
+    skipBlanks();
+    if (i >= value.length) return params;
+    const start = i;
+    while (i < value.length && /[A-Za-z0-9*_-]/.test(value[i]!)) i += 1;
+    const key = value.slice(start, i).toLowerCase();
+    if (key === '' || value[i] !== '=' || params.has(key)) return undefined;
+    i += 1;
+    let text = '';
+    if (value[i] === '"') {
+      for (i += 1; ; i += 1) {
+        if (i >= value.length) return undefined;
+        if (value[i] === '\\' && (value[i + 1] === '"' || value[i + 1] === '\\')) i += 1;
+        else if (value[i] === '"') break;
+        text += value[i];
+      }
+      i += 1;
+    } else {
+      const from = i;
+      while (i < value.length && value[i] !== ';' && value[i] !== ' ' && value[i] !== '\t') i += 1;
+      text = value.slice(from, i);
+      if (text === '' || /["\\]/.test(text)) return undefined;
+    }
+    params.set(key, text);
+  }
 }
 
 /**
@@ -302,7 +540,7 @@ export function extractRequestBodyFields(
   body: Uint8Array,
 ): Record<string, unknown> | null {
   const contentType = headerValue(headers, 'content-type');
-  if (contentType && /^multipart\/form-data/i.test(contentType.trim())) {
+  if (contentType && isMultipartFormData(contentType)) {
     return parseMultipartFormFields(body, contentType);
   }
   return parseJsonObject(body);
@@ -315,7 +553,7 @@ function toOptionalPositiveInt(value: unknown): number | undefined {
   return parsed;
 }
 
-function setStringAttr(target: ImageRequestFacts, key: keyof Omit<ImageRequestFacts, 'requestedImages' | 'promptTokens'>, value: unknown): void {
+function setStringAttr(target: ImageRequestFacts, key: keyof Omit<ImageRequestFacts, 'requestedImages' | 'inputImages' | 'promptTokens'>, value: unknown): void {
   if (typeof value === 'string' && value.trim().length > 0) {
     target[key] = value.trim();
   }
@@ -331,7 +569,8 @@ function hasImageOutputAttributes(attrs: ImageRequestFacts): boolean {
     || attrs.resolution !== undefined;
 }
 
-function isDeliveredImageOutput(value: unknown): boolean {
+/** Whether an image item (a JSON `data` entry or a streamed completed event) carries an image: a non-empty `b64_json` or `url`. */
+export function isDeliveredImageOutput(value: unknown): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const item = value as Record<string, unknown>;
   return isNonEmptyString(item.b64_json) || isNonEmptyString(item.url);
@@ -355,6 +594,45 @@ function toStringContentBlock(block: Record<string, unknown>): string {
     return toStringContent(block.content);
   }
   return '';
+}
+
+/** Whether reasoning has anything to show: whitespace alone makes no thinking block or reasoning item. */
+export function hasReasoningText(text: string): boolean {
+  return text.trim().length > 0;
+}
+
+/**
+ * The reasoning a Chat Completions message or stream delta carries. Kimi, DeepSeek and most
+ * OpenAI-compatible servers name it `reasoning_content`; some relays name it `reasoning`. A server
+ * that sends both sends the same text twice, so only one is read.
+ */
+export function chatReasoningText(message: Record<string, unknown>): string {
+  const field = chatReasoningField(message);
+  return isEncryptedReasoning(message, field) ? '' : field;
+}
+
+function chatReasoningField(message: Record<string, unknown>): string {
+  if (typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0) return message.reasoning_content;
+  return typeof message.reasoning === 'string' ? message.reasoning : '';
+}
+
+/** How a relay marks an encrypted reasoning item it passes in a chat reasoning field. */
+const ENCRYPTED_REASONING_PREFIX = '__ENCRYPTED_REASONING__';
+
+/**
+ * Whether a chat message or delta's reasoning `field` holds an encrypted reasoning item instead of
+ * text: the relay marks it `reasoning_encrypted: true` or prefixes it `__ENCRYPTED_REASONING__`.
+ */
+export function isEncryptedReasoning(message: Record<string, unknown>, field: unknown): boolean {
+  return message.reasoning_encrypted === true || (typeof field === 'string' && field.includes(ENCRYPTED_REASONING_PREFIX));
+}
+
+/** How many characters at the end of `text` could be the start of the encrypted-reasoning marker. */
+function possibleMarkerStartLength(text: string): number {
+  for (let length = Math.min(text.length, ENCRYPTED_REASONING_PREFIX.length - 1); length > 0; length--) {
+    if (ENCRYPTED_REASONING_PREFIX.startsWith(text.slice(text.length - length))) return length;
+  }
+  return 0;
 }
 
 export function toStringContent(value: unknown): string {
@@ -482,13 +760,14 @@ export function parseChatCompletionResponse(
 export interface ChatStreamFinishInfo {
   id: string;
   model: string;
-  usage: TokenUsage;
+  usage: ReportedUsage;
   finishReason: string | null;
   toolCalls: Array<{ index: number; id: string; name: string; arguments: string }>;
 }
 
 export interface ChatStreamCallbacks {
   onText(delta: string): void;
+  onReasoning?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
   onFinish(info: ChatStreamFinishInfo): void;
@@ -508,9 +787,44 @@ export function createChatStreamParser(
   const streamDecoder = new TextDecoder();
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
-  let usage: TokenUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+  let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
+  // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
+  // send parallel calls under one index (or none) and tell them apart only by
+  // `id`: an id seen before resumes its call, a new one starts a new call
+  // instead of appending to the last.
+  const slotByIndex = new Map<number, number>();
+  const slotById = new Map<string, number>();
+  let lastSlot: number | null = null;
+  // Once any reasoning is encrypted, the rest of this answer's reasoning is dropped: an encrypted
+  // item continues in later deltas without its marker. Text that may be the start of the marker
+  // (`__ENCRYPTED_` with `REASONING__…` in the next delta) is held back until the next delta decides.
+  let reasoningEncrypted = false;
+  let heldReasoning = '';
+  const flushHeldReasoning = () => {
+    if (heldReasoning.length > 0 && !reasoningEncrypted) callbacks.onReasoning?.(heldReasoning);
+    heldReasoning = '';
+  };
+  const onReasoningDelta = (deltaFields: Record<string, unknown>, reasoningDelta: string) => {
+    if (reasoningEncrypted) return;
+    if (deltaFields.reasoning_encrypted === true) {
+      reasoningEncrypted = true;
+      heldReasoning = '';
+      return;
+    }
+    const text = heldReasoning + reasoningDelta;
+    const marker = text.indexOf(ENCRYPTED_REASONING_PREFIX);
+    if (marker >= 0) {
+      reasoningEncrypted = true;
+      heldReasoning = '';
+      if (marker > 0) callbacks.onReasoning?.(text.slice(0, marker));
+      return;
+    }
+    const held = possibleMarkerStartLength(text);
+    heldReasoning = text.slice(text.length - held);
+    if (text.length > held) callbacks.onReasoning?.(text.slice(0, text.length - held));
+  };
 
   return {
     getId: () => id,
@@ -532,7 +846,7 @@ export function createChatStreamParser(
         if (typeof p.model === 'string' && p.model.length > 0) model = p.model;
 
         if (p.usage && typeof p.usage === 'object') {
-          usage = extractUsage(p);
+          usage = extractReportedUsage(p, 'openai-chat-completions');
         }
 
         const choices = Array.isArray(p.choices) ? p.choices : [];
@@ -545,22 +859,39 @@ export function createChatStreamParser(
           finishReason = firstChoice.finish_reason;
         }
 
+        if (delta) {
+          const reasoningDelta = chatReasoningField(delta);
+          if (reasoningDelta.length > 0 || delta.reasoning_encrypted === true) onReasoningDelta(delta, reasoningDelta);
+        }
+
         const textDelta = typeof delta?.content === 'string' ? delta.content : '';
+        const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
+        if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
           callbacks.onText(textDelta);
         }
 
-        const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
         for (const tcRaw of deltaToolCalls) {
           if (!tcRaw || typeof tcRaw !== 'object') continue;
           const tc = tcRaw as Record<string, unknown>;
-          const rawIdx = typeof tc.index === 'number' ? tc.index : 0;
-          const idx = Number.isFinite(rawIdx) ? Math.max(0, Math.floor(rawIdx)) : 0;
           const fn = tc.function && typeof tc.function === 'object'
             ? tc.function as Record<string, unknown> : {};
+          const incomingId = typeof tc.id === 'string' && tc.id.length > 0 ? tc.id : '';
+          const hasIndex = typeof tc.index === 'number' && Number.isFinite(tc.index);
+          const rawIdx = hasIndex ? Math.max(0, Math.floor(tc.index as number)) : null;
+          let idx = incomingId ? slotById.get(incomingId) : undefined;
+          if (idx === undefined) {
+            idx = rawIdx !== null ? slotByIndex.get(rawIdx) : (lastSlot ?? undefined);
+            const current = idx !== undefined ? toolCalls.get(idx) : undefined;
+            if (idx === undefined || (incomingId && current?.id && incomingId !== current.id)) {
+              idx = toolCalls.size;
+            }
+          }
+          if (incomingId) slotById.set(incomingId, idx);
+          if (rawIdx !== null) slotByIndex.set(rawIdx, idx);
+          lastSlot = idx;
           const existing = toolCalls.get(idx);
-          const tcId = typeof tc.id === 'string' && tc.id.length > 0
-            ? tc.id : (existing?.id ?? '');
+          const tcId = incomingId || (existing?.id ?? '');
           const tcName = typeof fn.name === 'string' && fn.name.length > 0
             ? fn.name : (existing?.name ?? '');
           const argsDelta = typeof fn.arguments === 'string' ? fn.arguments : '';
@@ -582,6 +913,7 @@ export function createChatStreamParser(
       }
 
       if (done) {
+        flushHeldReasoning();
         const sorted = [...toolCalls.entries()]
           .sort((a, b) => a[0] - b[0])
           .map(([index, tc]) => ({ index, ...tc }));

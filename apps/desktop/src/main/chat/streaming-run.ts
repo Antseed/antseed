@@ -9,6 +9,7 @@
  */
 import { isReplyCutOff, REPLY_CUT_OFF_MESSAGE } from './stream-stop.js';
 import { trackChatRun } from './served-peer.js';
+import { lastServingSeller } from './auto-seller.js';
 import { PendingRuns, registerActiveRun } from './pending-runs.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -65,10 +66,14 @@ import { normalizeServiceId } from './normalize.js';
 import { asErrorMessage } from '../utils.js';
 import {
   GATEWAY_PROVIDER_ID,
+  chatTokenLimits,
   makeGatewayModel,
+  setChatModel,
   type ChatModel,
 } from './gateway-model.js';
-import { modelAcceptsImages, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
+import { modelAcceptsImages, modelReasons, routeModeOf, splitPinnedModel } from '../../shared/pinned-model.js';
+import { cutReplyGuard } from './cut-reply-guard.js';
+import { registerGatewayProvider } from './gateway-provider.js';
 import { createGatewayBashTool } from './gateway-bash-tool.js';
 import { grantShellGateway } from './gateway-shell-relay.js';
 import { resolveSystemPrompt } from './system-prompt.js';
@@ -120,6 +125,8 @@ export type ResolvedChatModel = {
   model: ChatModel | null;
   /** Seller offers the gateway reported for the model (telemetry pricing only). */
   offers: Parameters<typeof modelPricingSnapshot>[0];
+  /** In Auto, the seller the chat asks the gateway to prefer (its protocol is the model's `protocol`). */
+  preferredPeerId: string | null;
 };
 
 /**
@@ -143,7 +150,8 @@ export type StreamingRunContext = {
   sendToRenderer: (channel: string, payload: unknown) => void;
   appendSystemLog: (line: string) => void;
   getEndpoint: () => Promise<GatewayEndpoint>;
-  resolveModel: (endpoint: GatewayEndpoint, modelId: string) => Promise<ResolvedChatModel>;
+  /** `lastSeller`: the seller that answered the chat last, preferred again in Auto. */
+  resolveModel: (endpoint: GatewayEndpoint, modelId: string, lastSeller?: string | null) => Promise<ResolvedChatModel>;
   requestToolApproval: (request: ToolApprovalRequest) => Promise<ToolApprovalDecision>;
   emitChatStreamError: (payload: ChatStreamErrorPayload) => void;
   clearActiveRun: (run: ActiveRun | null) => void;
@@ -240,7 +248,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
 
     // Nothing goes out under a policy that is still changing, and a chat sent
     // in Private doesn't go out once Private is off.
-    const mustBePrivate = requiresPrivate(options, (await store.get(conversationId))?.messages ?? []);
+    const priorMessages = (await store.get(conversationId))?.messages ?? [];
+    const mustBePrivate = requiresPrivate(options, priorMessages);
     const refused = await passPrivacyGate(ctx.privacy, mustBePrivate);
     if (signal.aborted) return stoppedBeforeSend(conversationId, options);
     if (refused) return { ok: false, error: refused };
@@ -276,7 +285,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       return { ok: false, error: 'Choose a model for this chat.' };
     }
 
-    const { model: chatModel, offers } = await resolveModel(endpoint, serviceId);
+    const { model: chatModel, offers, preferredPeerId } = await resolveModel(endpoint, serviceId, lastServingSeller(priorMessages));
     if (chatModel && chatModel.type !== 'text') {
       return {
         ok: false,
@@ -290,6 +299,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
     // the list failed) is spoken to over chat completions, text only.
     const protocol = chatModel?.protocol ?? 'openai-chat-completions';
     const supportsImages = chatModel ? modelAcceptsImages(chatModel, serviceId) : false;
+    const reasoning = chatModel ? modelReasons(chatModel, serviceId) : false;
     const modelLabel = chatModel?.label ?? serviceId;
 
     // Permissions belong to the model, whichever seller serves it.
@@ -305,18 +315,22 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       );
     }
     const effectiveAttachmentImages = supportsImages ? attachmentImages : [];
+    const tokenLimits = chatTokenLimits(chatModel, serviceId);
     const gatewayModel = makeGatewayModel({
       modelId: serviceId,
       endpoint,
       protocol,
       supportsImages,
+      reasoning,
       conversationId,
-      ...(chatModel?.contextWindow ? { contextWindow: chatModel.contextWindow } : {}),
+      preferredPeerId,
+      ...tokenLimits,
     });
 
     const authStorage = AuthStorage.inMemory();
     authStorage.setRuntimeApiKey(GATEWAY_PROVIDER_ID, endpoint.apiKey);
     const modelRegistry = ModelRegistry.inMemory(authStorage);
+    registerGatewayProvider(modelRegistry, gatewayModel.api);
 
     // Pass the system prompt via resourceLoader so it is applied on every turn.
     // (agent-session rebuilds _baseSystemPrompt from the loader each turn, so a
@@ -333,8 +347,15 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       );
     }
     const settingsManager = SettingsManager.create(chatWorkspaceDir, CHAT_AGENT_DIR);
+    const cutReplies = cutReplyGuard(gatewayModel.maxTokens);
     const toolApprovalExtension = (pi: ExtensionAPI) => {
+      pi.on('message_end', (event) => {
+        if (event.message.role === 'assistant') cutReplies.replyEnded(event.message.stopReason);
+      });
       pi.on('tool_call', async (event) => {
+        // Before approval: the user is never asked about a call whose arguments are cut off.
+        const cut = cutReplies.toolCall();
+        if (cut) return cut;
         if (!requiresToolApproval(permissionMode, event.toolName)) {
           return undefined;
         }
@@ -397,6 +418,8 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       cwd: chatWorkspaceDir,
       agentDir: CHAT_AGENT_DIR,
       sessionManager,
+      // The session's own settings, where `setChatModel` sets the compaction reserve.
+      settingsManager,
       authStorage,
       modelRegistry,
       model: gatewayModel,
@@ -422,7 +445,7 @@ export function createStreamingRunner(ctx: StreamingRunContext) {
       SHOW_MEDIA_TOOL_NAME, GET_CHAT_IMAGE_PATH_TOOL_NAME, GET_CHAT_VIDEO_PATH_TOOL_NAME,
     ]);
 
-    await session.setModel(gatewayModel);
+    await setChatModel(session, gatewayModel);
     session.agent.sessionId = conversationId;
 
     const firstUserMessageText = getMessageText(session.messages.find((message) => message.role === 'user')) || trimmedMessage;

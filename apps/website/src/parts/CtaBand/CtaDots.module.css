@@ -1,0 +1,2 @@
+.host { position: absolute; inset: 0; z-index: -1; overflow: hidden; pointer-events: none; }
+.canvas { position: absolute; top: 0; left: 0; }

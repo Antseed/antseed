@@ -5,6 +5,7 @@ import { resolvePluginPackage } from '../../../plugins/registry.js';
 import {
   isDynamicKey,
   redactConfig,
+  removeSellerService,
   resolveConfigKeyPath,
   setConfigValue,
   setValidatedConfigValue,
@@ -166,3 +167,37 @@ test('set still accepts whole provider and service objects and free-form capabil
   assert.deepEqual(providers.inference.defaults, { inputUsdPerMillion: 1.5, outputUsdPerMillion: 2 });
   assert.equal(providers.other.plugin, 'openai');
 });
+
+test('config seller set refuses a cached-input price above the input price, but not other edits beside an old one', async () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'config-set-cached-')), 'config.json');
+  writeFileSync(path, JSON.stringify({ seller: { providers: { inference: { plugin: 'openai', services: {
+    'kimi-k2': { pricing: { inputUsdPerMillion: 0.1, outputUsdPerMillion: 0.2 } },
+    old: { pricing: { inputUsdPerMillion: 0.1, outputUsdPerMillion: 0.2, cachedInputUsdPerMillion: 5 } },
+  } } } } }));
+  await assert.rejects(
+    patchValidatedConfig(path, (raw) => setValidatedConfigValue(raw, 'seller.providers.inference.services.kimi-k2.pricing.cachedInputUsdPerMillion', '50000')),
+    /inference\/kimi-k2: cached-input price \$50000 per 1M tokens is above the input price \$0\.1/,
+  );
+  // A bad price saved earlier doesn't block changing something else.
+  await patchValidatedConfig(path, (raw) => setValidatedConfigValue(raw, 'seller.providers.inference.services.kimi-k2.pricing.cachedInputUsdPerMillion', '0.01'));
+  const services = JSON.parse(readFileSync(path, 'utf-8')).seller.providers.inference.services;
+  assert.equal(services['kimi-k2'].pricing.cachedInputUsdPerMillion, 0.01);
+});
+
+test('remove-service refuses the last service of any provider, whatever its plugin', () => {
+  const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
+  const providers = () => ({
+    runware: { plugin: 'runware-video', services: { seedance: { upstreamModel: 'bytedance:seedance@2.5', unitBillingModels: { 'fal-video': perSecond } } } },
+    router: { plugin: 'free-model-router', services: { 'free-router': {} } },
+    openai: { plugin: 'openai', services: { chat: {}, embed: {} } },
+  });
+  const edited = providers();
+  // `seller start` stops on a provider with no services, so the edit is refused and nothing changes.
+  assert.throws(() => removeSellerService(edited, 'runware', 'seedance'), /seedance is the last service of runware[^]*remove-provider runware[^]*providers\.runware\.services\.seedance\.enabled false/);
+  assert.throws(() => removeSellerService(edited, 'router', 'free-router'), /free-router is the last service of router[^]*remove-provider router/);
+  assert.deepEqual(Object.keys(edited.runware.services), ['seedance']);
+  assert.deepEqual(Object.keys(edited.router.services), ['free-router']);
+  removeSellerService(edited, 'openai', 'embed');
+  assert.deepEqual(Object.keys(edited.openai.services), ['chat']);
+});
+

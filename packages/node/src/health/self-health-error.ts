@@ -2,6 +2,7 @@ import type { ServiceHealth } from '../discovery/peer-metadata.js';
 import { describeServiceHealth, SELLER_SELF_HEALTH_FAILING_CODE } from '../discovery/peer-metadata.js';
 import type { SerializedHttpResponse } from '../types/http.js';
 import { tryParseJsonObject } from '../utils/json-codec.js';
+import { isContentFreeLogging, upstreamErrorCode } from '../utils/debug.js';
 import { isUpstreamOutOfCredit } from './upstream-credit.js';
 
 export { describeServiceHealth, SELLER_SELF_HEALTH_FAILING_CODE };
@@ -80,6 +81,69 @@ export function isUpstreamAccountError(statusCode: number, text: string): boolea
   return statusCode === 401 || statusCode === 403 || (statusCode >= 400 && isUpstreamOutOfCredit(statusCode, text));
 }
 
+/** Token-like runs (keys, bearer tokens, account ids) an upstream message can quote. */
+const TOKEN_LIKE_PATTERN = /[A-Za-z0-9_\-.]{24,}/g;
+const MAX_LOGGED_MESSAGE_CHARS = 200;
+
+/**
+ * The message of an upstream error body: `error.message`, or `error` when it
+ * is a string. Not JSON (or cut off at the read limit): the raw text. An error
+ * object without a message has none.
+ */
+function upstreamErrorMessage(body: string): string {
+  const error = tryParseJsonObject(new TextEncoder().encode(body))?.['error'];
+  if (typeof error === 'string') return error;
+  if (error && typeof error === 'object') {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === 'string') return message;
+  }
+  return error ? '' : body;
+}
+
+/**
+ * The Cloudflare block behind an upstream 403, when there is one: Cloudflare
+ * in front of the upstream refused the request before it reached the upstream
+ * (bot protection, a firewall rule, an IP or country ban), so it says nothing
+ * about the seller's account. Cloudflare answers a script client with
+ * `error code: 1010` as text. Its HTML page says "used Cloudflare to restrict
+ * access" in the title (its firewall's older page: "Attention Required! |
+ * Cloudflare"; its challenge page: "Just a moment..."), near the top of the body
+ * the seller reads, and its code further down. A client that accepts JSON gets
+ * the block as JSON with `cloudflare_error: true` and its `error_code`; any other
+ * JSON error is the upstream's own, even with Cloudflare in front of it.
+ */
+export function upstreamBotBlock(statusCode: number, body: string): string | null {
+  if (statusCode !== 403) return null;
+  const json = tryParseJsonObject(new TextEncoder().encode(body));
+  if (json) {
+    const jsonCode = json['error_code'];
+    return json['cloudflare_error'] === true && typeof jsonCode === 'number' && jsonCode >= 1000 && jsonCode <= 1999
+      ? `Cloudflare error ${jsonCode}`
+      : null;
+  }
+  const code = /^\s*error code:\s*(1\d{3})\s*$/i.exec(body)?.[1];
+  if (code) return `Cloudflare error ${code}`;
+  if (/<title>\s*Just a moment\.\.\.\s*<\/title>/i.test(body)) return 'Cloudflare challenge page';
+  if (!/<title>[^<]*(?:used Cloudflare to restrict access|Attention Required! \| Cloudflare)/i.test(body)) return null;
+  const pageCode = /cf-error-code[^>]*>\s*(1\d{3})\s*</i.exec(body)?.[1];
+  return pageCode ? `Cloudflare error ${pageCode}` : 'Cloudflare error page';
+}
+
+/**
+ * The upstream error behind a 503 a buyer got, for the seller's own log: the
+ * status, the error type and, outside content-free mode, the message with
+ * anything token-like redacted. A Cloudflare block is named as one instead.
+ */
+export function describeUpstreamError(statusCode: number, body: string): string {
+  const block = upstreamBotBlock(statusCode, body);
+  if (block) return `HTTP ${statusCode} ${block}: Cloudflare in front of the upstream refused the request before it reached the upstream; not an account problem`;
+  const code = upstreamErrorCode(body);
+  const head = code ? `HTTP ${statusCode} ${code}` : `HTTP ${statusCode}`;
+  if (isContentFreeLogging()) return head;
+  const text = upstreamErrorMessage(body).replace(TOKEN_LIKE_PATTERN, '[redacted]').replace(/\s+/g, ' ').trim().slice(0, MAX_LOGGED_MESSAGE_CHARS);
+  return text ? `${head}: ${text}` : head;
+}
+
 /** Error code a seller answers with when its upstream account (credit or key) fails a request. */
 export const UPSTREAM_UNAVAILABLE_CODE = 'upstream_unavailable';
 
@@ -103,6 +167,21 @@ export function buildUpstreamUnavailableResponse(requestId: string, service: str
       },
     })),
   };
+}
+
+/**
+ * Error code of a seller's own answer that all its video download slots are
+ * taken. It is the seller's busy signal, not the upstream's, so it reaches the
+ * buyer unchanged, with its `retry-after`.
+ */
+export const VIDEO_DOWNLOAD_BUSY_CODE = 'video_download_busy';
+
+/** Whether a provider's 429 body is the seller's own download-busy answer. */
+export function isVideoDownloadBusy(statusCode: number, text: string): boolean {
+  if (statusCode !== 429 || !text.includes(VIDEO_DOWNLOAD_BUSY_CODE)) return false;
+  const error = tryParseJsonObject(text)?.['error'];
+  if (!error || typeof error !== 'object') return false;
+  return (error as { code?: unknown }).code === VIDEO_DOWNLOAD_BUSY_CODE;
 }
 
 /** Error code a seller answers with when its upstream rate or usage limits a request. */

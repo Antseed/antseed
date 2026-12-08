@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { Command } from 'commander'
 import { createReferenceQueryProfile } from '@antseed/fingerprints'
@@ -12,6 +12,7 @@ import {
   type ProxyAuditEvidenceV1,
 } from '../../../verifier/proxy-evidence.js'
 import { setAuditedModelsForTesting } from '../../../verifier/audited-models.js'
+import { sellerLedgerPath } from '../../../verifier/probe-bank.js'
 import { registerVerifierCommands } from './index.js'
 import { validateRunEpoch } from './submit.js'
 import {
@@ -27,13 +28,15 @@ import {
   validateAssignedModeOptions,
   confirmationPlanKey,
   unauditedConfirmations,
+  flipsMasterFor,
   type ResumeCandidate,
 } from './run.js'
+import { parseFlipsProbe } from '../../../verifier/methods/flips/flips-run.js'
 
 setAuditedModelsForTesting({
-  'model-a': { upstreamModel: 'vendor/model-a' },
-  'model-b': { upstreamModel: 'vendor/model-b' },
-  'model-c': { upstreamModel: 'vendor/model-c' },
+  'model-a': { upstreamModel: 'vendor/model-a', contrastModels: [] },
+  'model-b': { upstreamModel: 'vendor/model-b', contrastModels: [] },
+  'model-c': { upstreamModel: 'vendor/model-c', contrastModels: [] },
 })
 
 function command(): Command {
@@ -42,12 +45,12 @@ function command(): Command {
   return program
 }
 
-test('verifier exposes run, assignment, models, overview, reference, status, submit, watch, rewards, and check workflows', () => {
+test('verifier exposes run, assignment, logs, models, overview, status, submit, watch, rewards, and check workflows', () => {
   const verifier = command().commands.find((entry) => entry.name() === 'verifier')
   assert.ok(verifier)
   assert.deepEqual(
     verifier.commands.map((entry) => entry.name()).sort(),
-    ['assignment', 'check', 'models', 'overview', 'profile', 'reference', 'rewards', 'run', 'status', 'submit', 'watch'],
+    ['assignment', 'check', 'logs', 'models', 'overview', 'profile', 'rewards', 'run', 'status', 'submit', 'watch'],
   )
 })
 
@@ -59,21 +62,13 @@ test('verifier submit and rewards expose the auditor controls', () => {
   assert.deepEqual(options('rewards'), ['--epochs', '--claim', '--yes', '--auditor', '--rpc-url'])
 })
 
-test('verifier reference exposes only the explicit build workflow', () => {
-  const verifier = command().commands.find((entry) => entry.name() === 'verifier')!
-  const reference = verifier.commands.find((entry) => entry.name() === 'reference')!
-  assert.deepEqual(reference.commands.map((entry) => entry.name()), ['build'])
-  assert.deepEqual(reference.commands[0]!.registeredArguments.map((argument) => argument.name()), ['model'])
-  assert.deepEqual(reference.commands[0]!.options.map((option) => option.long), ['--all'])
-})
-
 test('verifier run accepts one model, all configured models, or an auditor assignment', () => {
   const verifier = command().commands.find((entry) => entry.name() === 'verifier')!
   const run = verifier.commands.find((entry) => entry.name() === 'run')!
   assert.deepEqual(
     run.options.map((option) => option.long),
     ['--all', '--auditor', '--peer', '--resume-run', '--fresh', '--skip-version-check',
-      '--allow-probe-reuse', '--no-enroll', '--max-enrollment-requests', '--ignore-pre-run-checks', '--max-rounds', '--no-confirm'],
+      '--no-enroll', '--max-enrollment-requests', '--ignore-pre-run-checks', '--max-rounds', '--no-confirm'],
   )
   assert.deepEqual(run.registeredArguments.map((argument) => argument.name()), ['model'])
 })
@@ -301,13 +296,15 @@ test('automatic resume ignores candidates whose archived bank reservation no lon
     exchanges: [],
   }
   try {
-    const modelBankDir = join(banksDir, 'claude-opus-4-6')
-    await mkdir(modelBankDir, { recursive: true })
-    await writeFile(join(modelBankDir, 'bank.json'), JSON.stringify({
-      referenceCosts: [],
-      referenceTemplate: {
-        generator: { name: 'antseed-simple-reference-builder', version: '3' },
-      },
+    // Its reservation is on no question set any more (an archived bank).
+    const ledgerPath = sellerLedgerPath(banksDir, candidate.model, candidate.peerId)
+    await mkdir(dirname(ledgerPath), { recursive: true })
+    await writeFile(ledgerPath, JSON.stringify({
+      version: 1, kind: 'antseed-kbf-seller-probe-ledger', model: candidate.model, sellerPeerId: candidate.peerId,
+      assignments: [{
+        auditId: candidate.reservationAuditId, runId: 'archived-run', epoch: '2026-08-12', service: candidate.service,
+        referenceId: candidate.referenceId, probeIds: candidate.probeIds, selection: 'epoch-shared-set-v1', reservedAt: '2026-08-12T00:00:00.000Z',
+      }],
     }))
     const candidates = new Map([['candidate', candidate]])
     const automatic = await filterCompatibleResumeCandidates({
@@ -324,7 +321,7 @@ test('automatic resume ignores candidates whose archived bank reservation no lon
         epoch: '2026-08-13',
         strict: true,
       }),
-      /incompatible with the active probe bank: probe bank for claude-opus-4-6 uses reference enrollment/,
+      /incompatible with the active probe bank: audit reservation 0x3{64} is on no claude-opus-4-6 question set of epoch 2026-08-12/,
     )
   } finally {
     await rm(directory, { recursive: true, force: true })
@@ -360,7 +357,13 @@ test('assigned mode gives the auditor its round-robin share of the models for th
   )
   assert.throws(
     () => resolveAssignedAuditModels(config, auditors[1]!, { epoch: '2026-10-28', startedAt: 0, endsAt: 1, source: 'utc-day' }, auditors),
-    /on-chain epoch is unavailable/,
+    (error: Error) => {
+      // A short RPC outage: watch retries it. Auditing a model by hand would not help, its evidence could not be submitted.
+      assert.match(error.message, /on-chain epoch unavailable/)
+      assert.match(error.message, /`verifier watch` tries again at its next tick/)
+      assert.doesNotMatch(error.message, /verifier run <model>|--all/)
+      return true
+    },
   )
 })
 
@@ -425,7 +428,7 @@ test('a model whose question build fails is retried in the next round, not dropp
   const last = await runVerifierRounds(3, async (round) => { rounds.push(round); return outcomes[round - 1]! }, (line) => lines.push(line))
   assert.deepEqual(rounds, [1, 2, 3])
   assert.equal(last?.left, 0)
-  assert.ok(!lines.some((line) => line.includes('could not be built')), lines.join('\n'))
+  assert.ok(!lines.some((line) => line.includes('Not audited this run')), lines.join('\n'))
 })
 
 test('a build that keeps failing is reported once at the end, and a round without progress stops', async () => {
@@ -438,7 +441,7 @@ test('a build that keeps failing is reported once at the end, and a round withou
   assert.equal(last?.enrollmentFailures?.size, 1)
   const report = lines.join('\n')
   assert.match(report, /made no progress/)
-  assert.match(report, /fresh questions could not be built \(1\)/)
+  assert.match(report, /Not audited this run \(1\)/)
   assert.match(report, /glm-5\.3: no contrast models selected/)
 })
 
@@ -466,4 +469,83 @@ test('a confirmation the plan cannot audit is reported with its reason, not drop
     [777n, 'the buyer sees no peer for this seller agent now'],
     [42n, 'grok-4.7 is not audited in this run (see the warnings above)'],
   ])
+})
+
+test('a retry after an extra set carries the settled tests of its seller file, checked against the file itself', async () => {
+  const { writeSignedAuditRun, referenceFixture } = await import('../../../verifier/model-audit-fixtures.test-support.js')
+  const { loadEpochCarriedTests } = await import('./run.js')
+  const { Wallet } = await import('ethers')
+  const { readFile } = await import('node:fs/promises')
+  const directory = await mkdtemp(join(tmpdir(), 'antseed-carried-tests-'))
+  try {
+    const evidenceDir = join(directory, 'evidence')
+    const seller = new Wallet(Wallet.createRandom().privateKey)
+    const capPass = { rule: { id: 'output-cap-v1' }, outcome: 'pass', reason: 'within', asks: [] } as never
+    const manifest = await writeSignedAuditRun({
+      evidenceDir, banksDir: join(directory, 'banks'), runId: 'run-1', epoch: '7', auditor: new Wallet(Wallet.createRandom().privateKey),
+      audits: [{ agentId: '1', seller, model: 'model-a', service: 'model-a', verdict: 'SAME', reference: referenceFixture('model-a', 20), outputCap: capPass }],
+    })
+    const summary = JSON.parse(await readFile(manifest.models[0]!.summaryPath, 'utf8')) as ModelAuditSummaryV1
+    // As a run writes an undecided close call after its extra set: the questions' own verdict and the pooled look say so.
+    const result = {
+      ...summary.results[0]!, status: 'UNDETERMINED' as const, questionsStatus: 'UNDETERMINED' as const,
+      extension: { rule: 'kbf-extension-v2', pooled: { verdict: 'UNDETERMINED' } } as never,
+    }
+    const cell = (row: typeof result) => ({ action: 'retry', model: 'model-a', result: row })
+    const state = (row: typeof result) => ({ cells: new Map([['k', cell(row)]]) }) as never
+    const carried = await loadEpochCarriedTests(state(result), ['model-a'])
+    const entry = [...carried.values()][0]!
+    assert.deepEqual(Object.keys(entry.records), ['outputCap'])
+    assert.deepEqual([entry.service, entry.confirming], ['model-a', null])
+    // A summary row that names another service than its own file carries nothing.
+    assert.equal((await loadEpochCarriedTests(state({ ...result, service: 'model-b' }), ['model-a'])).size, 0)
+    // Without an extra set the row is a resume candidate instead, not a carry.
+    const { extension: _extension, ...firstLook } = result
+    assert.equal((await loadEpochCarriedTests(state(firstLook as typeof result), ['model-a'])).size, 0)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('the FLIPS key is made once, atomically, readable by its owner only; a key others can read is refused', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-flips-key-'))
+  try {
+    const keys = await Promise.all(Array.from({ length: 6 }, () => flipsMasterFor(dir, '7')))
+    assert.equal(new Set(keys).size, 1, 'concurrent runs share one key')
+    assert.match(keys[0]!, /^[0-9a-f]{64}$/)
+    assert.equal(await flipsMasterFor(dir, '7'), keys[0])
+    const keyAt = await findKey(dir)
+    const path = join(dir, ...keyAt)
+    const files = await readdir(dirname(path))
+    assert.equal(files.filter((name) => name.endsWith('.tmp')).length, 0, 'no partial file is left')
+    await chmod(path, 0o644)
+    await assert.rejects(flipsMasterFor(dir, '7'), /flips-master\.key is readable by others .*chmod 600/)
+    await chmod(path, 0o600)
+    await writeFile(path, '')
+    await assert.rejects(flipsMasterFor(dir, '7'), /flips-master\.key is unreadable: rename it/, 'an empty key is never taken for a new one')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+async function findKey(root: string, at: string[] = []): Promise<string[]> {
+  for (const entry of await readdir(join(root, ...at), { withFileTypes: true })) {
+    if (entry.isFile() && entry.name === 'flips-master.key') return [...at, entry.name]
+    if (entry.isDirectory()) {
+      const found = await findKey(root, [...at, entry.name]).catch(() => [])
+      if (found.length) return found
+    }
+  }
+  return []
+}
+
+test('a FLIPS probe value that cannot be read is no probe, with the reason, and never stops the run', () => {
+  assert.deepEqual(parseFlipsProbe(undefined), { probe: null, problem: null })
+  assert.match(parseFlipsProbe('{nope').problem!, /not JSON/)
+  assert.match(parseFlipsProbe('[]').problem!, /not an object/)
+  assert.match(parseFlipsProbe('{"pairs":[["amber","amber"],["dune","ember"]]}').problem!, /pairs must be/)
+  assert.match(parseFlipsProbe('{"stage":"third"}').problem!, /stage must be/)
+  assert.match(parseFlipsProbe('{"pairs":[[{"toString":null},"basin"],["dune","ember"]]}').problem!, /pairs must be/, 'a word is a string, never an object')
+  assert.deepEqual(parseFlipsProbe('{"stage":"confirm","followUpFirstFlags":true}'), { probe: { stage: 'confirm', followUpFirstFlags: true }, problem: null })
+  assert.deepEqual(parseFlipsProbe('{"pairs":[["amber","basin"],["dune","ember"]]}').probe, { pairs: [['amber', 'basin'], ['dune', 'ember']] })
 })

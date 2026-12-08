@@ -71,6 +71,19 @@ describe('ChannelStore', () => {
     expect(loaded!.settledAmount).toBeNull();
   });
 
+  it('finds a channel by its id in any hex case, and by its exact spelling when both are stored', () => {
+    const lower = '0x' + 'ab'.repeat(32);
+    const upper = '0x' + 'AB'.repeat(32);
+    store.upsertChannel(makeChannel({ sessionId: upper, peerId: 'peer-upper' }));
+
+    expect(store.getChannelIgnoringCase(lower)?.sessionId).toBe(upper);
+    expect(store.getChannelIgnoringCase('0x' + 'cd'.repeat(32))).toBeNull();
+
+    store.upsertChannel(makeChannel({ sessionId: lower, peerId: 'peer-lower', nonce: 2 }));
+    expect(store.getChannelIgnoringCase(lower)?.sessionId).toBe(lower);
+    expect(store.getChannelIgnoringCase(upper)?.sessionId).toBe(upper);
+  });
+
   it('test_updateStatus: update to settled, verify', () => {
     const channel = makeChannel();
     store.upsertChannel(channel);
@@ -98,6 +111,36 @@ describe('ChannelStore', () => {
     store.close();
     store = new ChannelStore(tempDir);
     expect(store.getChannel(channel.sessionId)).toMatchObject({ confirmedReserveAmount: '5000000', reserveAuthPending: false });
+  });
+
+  it('stores a seller top-up\'s new deadline with its new ceiling', () => {
+    const opened = makeChannel({ role: CHANNEL_ROLE.SELLER, previousConsumption: '1000000' });
+    store.upsertChannel(opened);
+
+    // As the seller records a top-up that landed: a write of the same row with its new ceiling and deadline.
+    const newDeadline = opened.deadline + 3600;
+    store.upsertChannel({ ...opened, previousConsumption: '2000000', deadline: newDeadline, updatedAt: Date.now() });
+
+    expect(store.getChannel(opened.sessionId)).toMatchObject({ previousConsumption: '2000000', deadline: newDeadline });
+  });
+
+  it('stores a buyer top-up\'s deadline, matching the latest reserve deadline', () => {
+    const opened = makeChannel({ latestReserveDeadline: null });
+    store.upsertChannel(opened);
+
+    // As the buyer commits a top-up ReserveAuth: deadline and latestReserveDeadline both take its deadline.
+    const newDeadline = opened.deadline + 3600;
+    store.commitAuthorization({
+      ...opened,
+      deadline: newDeadline,
+      reserveMaxAmount: '2000000',
+      latestReserveAuthSig: '0x' + '11'.repeat(65),
+      latestReserveDeadline: newDeadline,
+      reserveAuthPending: true,
+      updatedAt: Date.now(),
+    });
+
+    expect(store.getChannel(opened.sessionId)).toMatchObject({ deadline: newDeadline, latestReserveDeadline: newDeadline });
   });
 
   it('upgrades a version-five database without changing existing channels', () => {

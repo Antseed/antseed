@@ -2,6 +2,7 @@ import type { AntseedProviderPlugin, Provider } from '@antseed/node';
 import {
   BaseProvider,
   StaticTokenProvider,
+  fallbackServesService,
   isImageModelId,
   isSpeechModelId,
   normalizeServiceModelMap,
@@ -13,10 +14,16 @@ import {
   parseServiceUnitBillingModelsJson,
   parseServiceAliasMap,
   parseServicePricingJson,
+  OPENAI_LISTING_PROTOCOLS,
+  servicesAwaitingQuantization,
+  servicesAwaitingReasoning,
+  stripRelayRequestHeaders,
+  upstreamModelOf,
 } from '@antseed/provider-core';
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
 import { announceVeniceSpeechVoices, withSpeechServiceCapabilityDefaults } from './speech.js';
+import { announceUpstreamReasoning, describedProtocols, modelsListingPath } from './reasoning.js';
 
 const SPECIAL_OPENAI_COMPAT_PROVIDERS = ['openrouter', 'venice'] as const;
 type OpenAiCompatFlavor = 'generic' | (typeof SPECIAL_OPENAI_COMPAT_PROVIDERS)[number];
@@ -230,13 +237,13 @@ const plugin: AntseedProviderPlugin = {
     { key: 'ANTSEED_CACHED_INPUT_USD_PER_MILLION', label: 'Cached Input Price', type: 'number', required: false, description: 'Cached input price in USD per 1M tokens (defaults to input price)' },
     { key: 'ANTSEED_SERVICE_PRICING_JSON', label: 'Service Pricing JSON', type: 'string', required: false, description: 'Per-service pricing JSON' },
     { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Service Unit Billing Models JSON', type: 'string', required: false, description: 'Per-service/protocol unit billing model JSON' },
-    { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Service Capabilities JSON', type: 'string', required: false, description: 'Per-service model capability JSON (contextWindow, maxOutputTokens, inputs, outputs, reasoning, toolUse, structuredOutput, supportedParameters)' },
+    { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Service Capabilities JSON', type: 'string', required: false, description: 'Per-service model capability JSON (contextWindow, maxPromptTokens, maxOutputTokens, quantization, inputs, outputs, reasoning, reasoningEfforts, toolUse, structuredOutput, supportedParameters)' },
     { key: 'ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON', label: 'Service Extra Protocols JSON', type: 'string', required: false, description: 'Per-text-service extra protocols: openai-responses and anthropic-messages (in addition to openai-chat-completions)' },
     { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Max Concurrency', type: 'number', required: false, default: 10, description: 'Max concurrent requests' },
     { key: 'ANTSEED_ALLOWED_SERVICES', label: 'Allowed Services', type: 'string[]', required: false, description: 'Service allow-list' },
     { key: 'ANTSEED_SERVICE_ALIAS_MAP_JSON', label: 'Service Alias Map', type: 'string', required: false, description: 'JSON map of announced service → upstream model name (generic, works across all providers)' },
     { key: 'ANTSEED_SERVICE_IMAGE_EDIT_MODEL_MAP_JSON', label: 'Image Edit Model Map', type: 'string', required: false, description: 'JSON map of announced image service → Venice native edit model' },
-    { key: 'OPENAI_PATH_REWRITE_JSON', label: 'Path Rewrite', type: 'string', required: false, description: 'JSON map of path prefix rewrites, e.g. {"/v1":"/v4"} for APIs that use a different version prefix' },
+    { key: 'OPENAI_PATH_REWRITE_JSON', label: 'Path Rewrite', type: 'string', required: false, description: 'JSON map of exact request paths to rewrite, e.g. {"/v1/chat/completions":"/v4/chat/completions"} for APIs that use a different version prefix' },
     { key: 'ANTSEED_FALLBACK_UPSTREAMS_JSON', label: 'Fallback Upstreams', type: 'string', required: false, description: 'JSON array of backup upstreams for the same services ({baseUrl, apiKey?, services?, serviceAliasMap?, pathRewrite?}), tried in order when the main upstream fails' },
   ],
 
@@ -287,7 +294,7 @@ const plugin: AntseedProviderPlugin = {
     const imageEditModelMap = parseImageEditModelMap(config['ANTSEED_SERVICE_IMAGE_EDIT_MODEL_MAP_JSON']);
     validateVeniceEditModelMap(flavor, allowedServices, serviceApiProtocols, imageEditModelMap);
     const serviceUnitBillingModels = parseServiceUnitBillingModelsJson(config['ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON']);
-    const serviceCapabilities = withSpeechServiceCapabilityDefaults(serviceApiProtocols, withImageServiceCapabilityDefaults(
+    const configuredCapabilities = withSpeechServiceCapabilityDefaults(serviceApiProtocols, withImageServiceCapabilityDefaults(
       serviceApiProtocols,
       parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']),
       flavor,
@@ -301,6 +308,40 @@ const plugin: AntseedProviderPlugin = {
       ...(fallback.serviceAliasMap ? { serviceRewriteMap: fallback.serviceAliasMap } : {}),
       ...(fallback.pathRewrite ? { pathRewrite: fallback.pathRewrite } : {}),
     }));
+    // The listing describes the primary upstream's model, and only the formats `describedProtocols` names:
+    // a service with another format, or that a fallback upstream may serve, can meet other levels.
+    // Venice publishes its levels for `reasoning_effort`, so on Venice they describe Chat Completions only.
+    const described = describedProtocols(pathRewrite, bodyInject)
+      .filter((protocol) => flavor !== 'venice' || protocol === 'openai-chat-completions');
+    const primaryOnlyServices = allowedServices.filter((service) => !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
+    const reasoningServices = primaryOnlyServices.filter((service) => (serviceApiProtocols?.[service] ?? []).every((protocol) => described.includes(protocol)));
+    const hasListingForModel = modelsListingPath(pathRewrite) !== null && !Object.hasOwn(bodyInject, 'model');
+    const quantizationServices = hasListingForModel ? primaryOnlyServices : [];
+    // Venice lists reasoning and quantization in `model_spec`. OpenRouter lists per model but not per host,
+    // so its catalogue is not read.
+    const readsListing = flavor === 'generic' || flavor === 'venice';
+    const fillsCapabilities = readsListing && (
+      servicesAwaitingReasoning(reasoningServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0
+      || servicesAwaitingQuantization(quantizationServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0
+    );
+    // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
+    const serviceCapabilities = configuredCapabilities ?? (fillsCapabilities ? {} : undefined);
+
+    const modelOf = upstreamModelOf(serviceRewriteMap);
+    // Upstreams that list each model's reasoning levels or quantization (by response shape) fill what the seller left unset.
+    const fillCapabilities = fillsCapabilities && serviceCapabilities
+      ? () => announceUpstreamReasoning(
+          baseUrl,
+          pathRewrite,
+          // The headers a chat request carries, in the relay's order (extra headers after the key), filtered as the relay filters them.
+          stripRelayRequestHeaders({ authorization: `Bearer ${apiKey}`, ...extraHeaders }, { stripHeaderPrefixes: effectiveStripHeaderPrefixes }),
+          reasoningServices,
+          serviceApiProtocols,
+          serviceCapabilities,
+          modelOf,
+          { quantizationServices },
+        )
+      : undefined;
 
     const baseProvider = new BaseProvider({
       name: 'openai',
@@ -309,6 +350,8 @@ const plugin: AntseedProviderPlugin = {
       ...(serviceApiProtocols ? { serviceApiProtocols } : {}),
       ...(serviceUnitBillingModels ? { serviceUnitBillingModels } : {}),
       ...(serviceCapabilities ? { serviceCapabilities } : {}),
+      // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
+      fillCapabilities,
       relay: {
         baseUrl,
         authHeaderName: 'authorization',
@@ -332,7 +375,7 @@ const plugin: AntseedProviderPlugin = {
           allowedServices,
           serviceApiProtocols,
           serviceCapabilities,
-          (service) => serviceRewriteMap?.[service.trim().toLowerCase()] ?? service,
+          modelOf,
         )
       : undefined;
     return new VeniceImageEditProvider(baseProvider, imageEditModelMap ?? {}, announceSpeechVoices);

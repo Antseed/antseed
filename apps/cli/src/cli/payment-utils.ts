@@ -1,4 +1,6 @@
 import { join } from 'node:path';
+import { isIPv4 } from 'node:net';
+import { withEventCache } from '../verifier/event-cache.js';
 import chalk from 'chalk';
 import {
   DepositsClient,
@@ -10,6 +12,7 @@ import {
   resolveChainConfig,
   resolveContractStack,
   resolveLegacyContractAddresses,
+  type ChainConfig,
   type ContractStackResolution,
   type LivePaymentSessions,
 } from '@antseed/node';
@@ -29,6 +32,7 @@ import {
   SellerPoolsRewardsClient,
   SellerRegistryClient,
 } from '@antseed/node/payments';
+import { parseCsv } from '@antseed/provider-core';
 import type { Identity } from '@antseed/node';
 import type { AntseedConfig } from '../config/types.js';
 import { isBuyerProcessAlive } from '../status/node-status.js';
@@ -45,6 +49,8 @@ export interface RpcUrlOverrideInput {
 export interface CryptoConfigOverrides {
   /** Runtime-only RPC URL override. Wins over environment variables and config.json. */
   rpcUrl?: string;
+  /** Runtime-only fallback list. An empty list disables configured and built-in fallbacks. */
+  fallbackRpcUrls?: string[];
   /** Environment to read ANTSEED_BASE_RPC_URL from. Defaults to process.env. */
   env?: NodeJS.ProcessEnv;
 }
@@ -52,10 +58,14 @@ export interface CryptoConfigOverrides {
 export function normalizeHttpRpcUrl(value: string | undefined, label = ANTSEED_BASE_RPC_URL_ENV): string | undefined {
   const trimmed = value?.trim();
   if (!trimmed) return undefined;
+  parseHttpRpcUrl(trimmed, label);
+  return trimmed;
+}
 
+function parseHttpRpcUrl(value: string, label: string): URL {
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(value);
   } catch {
     throw new Error(`${label} must be a valid http(s) URL`);
   }
@@ -63,8 +73,7 @@ export function normalizeHttpRpcUrl(value: string | undefined, label = ANTSEED_B
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`${label} must use http:// or https://`);
   }
-
-  return trimmed;
+  return parsed;
 }
 
 function normalizeRpcUrl(value: string | undefined): string | undefined {
@@ -79,6 +88,27 @@ export function resolveBaseRpcUrlOverride(input: RpcUrlOverrideInput = {}): stri
   return normalizeRpcUrl(
     input.flagValue ?? (input.env ?? process.env)[ANTSEED_BASE_RPC_URL_ENV],
   );
+}
+
+export function resolveBaseFallbackRpcUrls(
+  chain: Pick<ChainConfig, 'rpcUrl' | 'fallbackRpcUrls'>,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] | undefined {
+  const name = 'ANTSEED_BASE_FALLBACK_RPC_URLS';
+  const runtimeUrls = parseCsv(env[name]);
+  if (runtimeUrls.length === 0) return chain.fallbackRpcUrls;
+
+  const parsedUrls = runtimeUrls.map((url) => parseHttpRpcUrl(url, name));
+  for (const { protocol, hostname } of parsedUrls) {
+    const loopback = hostname === 'localhost' || hostname === '[::1]' || (isIPv4(hostname) && hostname.startsWith('127.'));
+    if (protocol !== 'https:' && !loopback) {
+      throw new Error(`${name} must use HTTPS except on loopback`);
+    }
+  }
+
+  const urls = new Set([...runtimeUrls, ...(chain.fallbackRpcUrls ?? [])]);
+  urls.delete(chain.rpcUrl);
+  return [...urls];
 }
 
 /** Format ANTS token amounts (18 decimals) to human-readable string. */
@@ -118,13 +148,15 @@ export function shortId(value: string, len = 10): string {
   return value.length > len ? `${value.slice(0, len)}...` : value;
 }
 
-/** Parse human-readable USDC to base units (6 decimals). */
+/** Parse a positive human-readable USDC amount into 6-decimal base units, without floating point. */
 export function parseUsdcToBaseUnits(amount: string): bigint {
-  const amountFloat = parseFloat(amount);
-  if (isNaN(amountFloat) || amountFloat <= 0) {
-    throw new Error('Amount must be a positive number.');
+  const match = amount.trim().match(/^(\d*)(?:\.(\d{0,6}))?$/);
+  if (!match || (!match[1] && !match[2])) {
+    throw new Error('Amount must be a positive number with at most 6 decimals.');
   }
-  return BigInt(Math.round(amountFloat * 1_000_000));
+  const baseUnits = BigInt(match[1] || '0') * 1_000_000n + BigInt((match[2] ?? '').padEnd(6, '0') || '0');
+  if (baseUnits <= 0n) throw new Error('Amount must be a positive number.');
+  return baseUnits;
 }
 
 export interface CryptoContext {
@@ -197,12 +229,12 @@ export function requireCryptoConfig(
     ...crypto,
     ...(rpcUrlOverride ? { rpcUrl: rpcUrlOverride } : {}),
   });
+  const fallbackRpcUrls = overrides.fallbackRpcUrls
+    ?? (resolved.fallbackRpcUrls?.length ? resolved.fallbackRpcUrls : undefined);
   return {
     ...crypto,
     rpcUrl: rpcUrlOverride || crypto.rpcUrl || resolved.rpcUrl,
-    ...(resolved.fallbackRpcUrls && resolved.fallbackRpcUrls.length > 0
-      ? { fallbackRpcUrls: resolved.fallbackRpcUrls }
-      : {}),
+    ...(fallbackRpcUrls !== undefined ? { fallbackRpcUrls } : {}),
     usdcContractAddress: crypto.usdcContractAddress || resolved.usdcContractAddress,
     depositsContractAddress: crypto.depositsContractAddress || resolved.depositsContractAddress,
     channelsContractAddress: crypto.channelsContractAddress || resolved.channelsContractAddress,
@@ -408,26 +440,50 @@ export function createLegacyStakingClient(config: AntseedConfig): StakingClient 
   });
 }
 
-const VERIFIER_LOG_QUERY_CHUNK_BLOCKS = 1_000
+/** Blocks per `eth_getLogs` request unless `verifier.logQueryChunkBlocks` says otherwise: every public Base RPC accepts 1,000. */
+export const VERIFIER_LOG_QUERY_CHUNK_BLOCKS = 1_000
+
+let verifierEventCacheDataDir: string | null = null
 
 /**
- * Create a VerifierClient from the CLI config.
+ * Keeps the KBF audits contract's events of every verifier client this process creates in
+ * `<dataDir>/verifier/chain-cache/`, so scans only read new blocks (`verifier/event-cache.ts`).
+ * Called by the verifier commands before they create a client; without it the cache is per process.
+ */
+export function useVerifierEventCache(dataDir: string): void {
+  verifierEventCacheDataDir = dataDir;
+}
+
+/**
+ * Create a VerifierClient from the CLI config. Its `ServiceAudited` and `ModelAudited` queries are
+ * served from the process's event cache (`withEventCache`).
  */
 export function createVerifierClient(config: AntseedConfig, overrides?: CryptoConfigOverrides): VerifierClient {
   const crypto = requireCryptoConfig(config, overrides);
   if (!crypto.verificationContractAddress) {
     throw new Error('No KBF audits contract address configured. Set payments.crypto.verificationContractAddress in your config file.');
   }
-  return new VerifierClient({
+  const client = new VerifierClient({
     rpcUrl: crypto.rpcUrl,
     ...fallbackClientOpts(crypto),
     contractAddress: crypto.verificationContractAddress,
     ...(crypto.verificationResultsAddress ? { resultsAddress: crypto.verificationResultsAddress } : {}),
     evmChainId: crypto.evmChainId,
-    logQueryChunkBlocks: VERIFIER_LOG_QUERY_CHUNK_BLOCKS,
+    logQueryChunkBlocks: config.verifier?.logQueryChunkBlocks ?? VERIFIER_LOG_QUERY_CHUNK_BLOCKS,
+    receiptWaitLimitMs: VERIFIER_RECEIPT_WAIT_LIMIT_MS,
     ...(crypto.verificationDeployBlock !== undefined ? { deploymentBlock: crypto.verificationDeployBlock } : {}),
   });
+  // stderr: commands such as `verifier check --json` print their result on stdout.
+  return withEventCache(client, verifierEventCacheDataDir, (message) => console.error(chalk.dim(message)));
 }
+
+/**
+ * Longest `verifier submit` waits for one audit's transaction to mine. Base mines a block every
+ * 200 ms and a stalled transaction is re-sent with higher fees up to four times in its first two minutes, so one
+ * still pending after 10 minutes is stuck. Without a limit the submit, and the `verifier watch` tick
+ * running it, waited forever. The next submit sends nothing while it is pending.
+ */
+export const VERIFIER_RECEIPT_WAIT_LIMIT_MS = 10 * 60_000
 
 /**
  * Create a DepositRelayClient from the CLI config.

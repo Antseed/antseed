@@ -1,7 +1,8 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {createPortal} from 'react-dom';
 import clsx from 'clsx';
-import MiniSearch, {type SearchResult} from 'minisearch';
+import type MiniSearch from 'minisearch';
+import type {SearchResult} from 'minisearch';
 import {useHistory} from '@docusaurus/router';
 import type {SearchEntry} from '@site/plugins/docs-search';
 import styles from './styles.module.css';
@@ -47,9 +48,10 @@ let indexPromise: Promise<MiniSearch<SearchEntry>> | null = null;
 // A failed load (say, the network dropped) clears the cached promise so the
 // next call retries.
 function loadIndex(): Promise<MiniSearch<SearchEntry>> {
-  indexPromise ??= import('@generated/docs-search/default/search-index.json').then((mod) => {
+  // the library and the index load together, on the first open (or hover), never with the page
+  indexPromise ??= Promise.all([import('minisearch'), import('@generated/docs-search/default/search-index.json')]).then(([lib, mod]) => {
     const entries = (mod.default ?? mod) as SearchEntry[];
-    const search = new MiniSearch<SearchEntry>({
+    const search = new lib.default<SearchEntry>({
       idField: 'url',
       fields: ['heading', 'page', 'summary', 'text'],
       storeFields: ['page', 'heading', 'category', 'summary', 'url'],
@@ -89,6 +91,16 @@ function SearchIcon({className}: {className?: string}) {
       strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
       <circle cx="8.75" cy="8.75" r="5.75" />
       <path d="M13 13l4 4" />
+    </svg>
+  );
+}
+
+// The phone menu's cross: a phone has no Esc key to show
+function CloseIcon({className}: {className?: string}) {
+  return (
+    <svg className={className} viewBox="0 0 16 16" fill="none" stroke="currentColor"
+      strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+      <path d="M3.75 3.75l8.5 8.5M12.25 3.75l-8.5 8.5" />
     </svg>
   );
 }
@@ -236,7 +248,10 @@ function SearchModal({onClose}: {onClose: () => void}) {
             role="combobox" aria-expanded={hits.length > 0} aria-controls="docs-search-results"
             aria-activedescendant={hits.length ? `docs-search-hit-${active}` : undefined}
             autoComplete="off" autoCorrect="off" spellCheck={false} />
-          <button type="button" className={styles.kbdButton} onClick={onClose}>Esc</button>
+          <button type="button" className={styles.kbdButton} onClick={onClose} aria-label="Close search">
+            <span className={styles.closeKey}>Esc</span>
+            <CloseIcon className={styles.closeIcon} />
+          </button>
         </div>
         <div className={styles.body}>{body}</div>
         <div className={styles.footer}>

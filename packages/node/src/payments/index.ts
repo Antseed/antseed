@@ -14,7 +14,7 @@ export { BalanceManager } from './balance-manager.js';
 export type { UnifiedBalance } from './balance-manager.js';
 
 // Base EVM client
-export { BaseEvmClient } from './evm/base-evm-client.js';
+export { BaseEvmClient, ReceiptWaitTimeoutError, withUrlCredentials } from './evm/base-evm-client.js';
 
 // Deposits client (buyer deposits + seller payouts)
 export { DepositsClient } from './evm/deposits-client.js';
@@ -54,6 +54,11 @@ export {
   VERIFICATION_REWARDS_OFF,
   validateAuditorProfile,
 } from './evm/verifier-client.js';
+// The verifier's tokenizer pre-check: which probe text counts are compared on, and the input tokens a seller signed
+export { isSafeProbe, PROBE_GUARD_RANGES } from './evm/tokenizer-probe-guard.js';
+export { promptTokensOfBody } from './evm/tokenizer-usage.js';
+export { responseBodyInputUsage, signedResponseInputUsage } from './evm/tokenizer-signed-usage.js';
+export type { SignedInputUsage } from './evm/tokenizer-signed-usage.js';
 export {
   DEFAULT_LOG_QUERY_CHUNK_BLOCKS,
   queryInBlockChunks,
@@ -151,7 +156,7 @@ export { PointsPolicyRegistryClient } from './evm/points-policy-registry-client.
 export type { PointsPolicyRegistryClientConfig } from './evm/points-policy-registry-client.js';
 export { SellerRewardsPoolClient } from './evm/seller-rewards-pool-client.js';
 export type { SellerRewardsPoolClientConfig } from './evm/seller-rewards-pool-client.js';
-export { multicallRead, MULTICALL3_ADDRESS } from './evm/multicall.js';
+export { multicallRead, MULTICALL3_ADDRESS, MULTICALL3_AGGREGATE3 } from './evm/multicall.js';
 export type { MulticallRequest } from './evm/multicall.js';
 export {
   ContractStackMismatchError,
@@ -180,8 +185,8 @@ export { BuyerFreeUsageManager } from './buyer-free-usage-manager.js';
 export type { BuyerFreeUsageConfig } from './buyer-free-usage-manager.js';
 export { SellerFreeUsageManager } from './seller-free-usage-manager.js';
 export type { SellerFreeUsageConfig } from './seller-free-usage-manager.js';
-export { SellerFreeTierLimiter, DEFAULT_FREE_TIER_WINDOW_MS, normalizeRemoteIp } from './seller-free-tier-limiter.js';
-export type { SellerFreeTierConfig, SellerFreeTierProgramConfig, FreeTierDecision } from './seller-free-tier-limiter.js';
+export { SellerFreeTierLimiter, DEFAULT_FREE_TIER_WINDOW_MS, FREE_TIER_MOVED_CONVERSATIONS_MODES, normalizeRemoteIp } from './seller-free-tier-limiter.js';
+export type { SellerFreeTierConfig, SellerFreeTierProgramConfig, FreeTierDecision, FreeTierMovedConversationsMode } from './seller-free-tier-limiter.js';
 export { SellerBuyerLimiter } from './seller-buyer-limiter.js';
 export type { SellerBuyerLimitsConfig, SellerNewBuyerLimitsConfig } from './seller-buyer-limiter.js';
 export {
@@ -229,7 +234,7 @@ export type { BuyerNegotiatorConfig, Handle402Result, NegotiationEmitter } from 
 
 // Seller payment manager
 export { SellerPaymentManager, DEFAULT_MIN_SETTLE_DELTA_STR } from './seller-payment-manager.js';
-export type { SellerPaymentConfig } from './seller-payment-manager.js';
+export type { SellerPaymentConfig, ReserveFailure } from './seller-payment-manager.js';
 
 // Pricing utilities
 export {
@@ -249,3 +254,4 @@ export type { ReadinessCheck } from './readiness.js';
 // Chain RPC reachability (background monitor with retry)
 export { RpcHealthMonitor, probeRpcEndpoint } from './rpc-health.js';
 export type { RpcHealthState, RpcHealthStatus, RpcHealthMonitorOptions } from './rpc-health.js';
+export { redactRpcUrls, replaceHttpUrls } from './rpc-error-log.js';

@@ -197,3 +197,69 @@ describe('Claude Code identity system prompt', () => {
     ]);
   });
 });
+
+
+describe('sampling fields', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  async function upstreamBody(model: string): Promise<Record<string, unknown>> {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const fetchMock = vi.fn().mockResolvedValue(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const provider = plugin.createProvider({ CLAUDE_ACCESS_TOKEN: 'test-access-token' });
+    await provider.handleRequest({
+      requestId: 'req-1',
+      method: 'POST',
+      path: '/v1/messages',
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({ model, max_tokens: 16, temperature: 0.7, messages: [{ role: 'user', content: 'hi' }] })),
+    });
+    const [, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+    return JSON.parse(new TextDecoder().decode(options.body as Uint8Array)) as Record<string, unknown>;
+  }
+
+  it('are dropped for a model that rejects them', async () => {
+    expect('temperature' in await upstreamBody('claude-sonnet-5-5')).toBe(false);
+  });
+
+  it('are kept for a model that accepts them', async () => {
+    expect((await upstreamBody('claude-sonnet-4-5')).temperature).toBe(0.7);
+  });
+});
+
+describe('reasoning efforts from the Models API', () => {
+  it('fills the levels when the host asks, with the relay token and Claude Code headers, and reads nothing before', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({
+      data: [{ id: 'claude-x', capabilities: { effort: { supported: true, medium: { supported: true }, xhigh: { supported: true } }, thinking: { supported: true } } }],
+      has_more: false,
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const provider = plugin.createProvider({ CLAUDE_ACCESS_TOKEN: 'oauth-token', ANTSEED_ALLOWED_SERVICES: 'claude-x' });
+      expect(fetchMock).not.toHaveBeenCalled();
+      await provider.fillCapabilities!();
+      expect(provider.serviceCapabilities?.['claude-x']).toEqual({ reasoning: true, reasoningEfforts: ['medium', 'xhigh'] });
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url.startsWith('https://api.anthropic.com/v1/models?')).toBe(true);
+      expect(init.headers).toMatchObject({
+        authorization: 'Bearer oauth-token',
+        'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20',
+        'anthropic-version': '2023-06-01',
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('offers no fill when every list is configured', () => {
+    const provider = plugin.createProvider({
+      CLAUDE_ACCESS_TOKEN: 'oauth-token',
+      ANTSEED_ALLOWED_SERVICES: 'claude-x',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({ 'claude-x': { reasoning: false } }),
+    });
+    expect(provider.fillCapabilities).toBeUndefined();
+  });
+});

@@ -1,0 +1,1724 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import nodeModule from 'node:module'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
+import test from 'node:test'
+import { Command } from 'commander'
+import { computeKbfVerdict, createReferenceQueryProfile, queryProfileHash } from '@antseed/fingerprints'
+import type { PeerInfo } from '@antseed/node'
+import type { AuditEpochWindow } from '../../../verifier/audit-epoch.js'
+import type { RunOptions, VerifierRoundOutcome } from './run.js'
+
+/**
+ * Drives the real `runVerifierRound`. Everything that reaches the chain, the buyer, a reference or a
+ * seller is replaced; planning, the lanes, status, manifests and audit windows are the real ones.
+ */
+type Fakes = Record<string, (...args: never[]) => unknown>
+const FAKE_EXPORTS: Readonly<Record<string, readonly string[]>> = {
+  'cli/payment-utils.js': ['createVerifierClient'],
+  'cli/commands/verifier/auditor-identity.js': ['resolveAuditorAddress'],
+  'verifier/auditor-set.js': ['loadAuditorSetEvents'],
+  'verifier/pending-confirmations.js': ['confirmationTargetsByModel', 'loadEpochAuditEvents', 'pendingConfirmations'],
+  'verifier/same-check.js': ['attachFirstFlags'],
+  'config/loader.js': ['loadConfig'],
+  'config/effective.js': ['resolveEffectiveBuyerConfig'],
+  'verifier/audit-epoch.js': ['resolveAuditEpochWindow'],
+  'verifier/audit-price.js': ['resolveAuditPriceCaps'],
+  'verifier/ensure-auditable-reference.js': ['ensureEpochQuestionSet'],
+  'verifier/model-consensus-evidence.js': ['writeModelProbeConsensusEvidence', 'writeModelAuditManifest'],
+  'verifier/model-run.js': ['classifyVerificationTargetServices', 'loadBuyerProxySnapshot', 'verifyModelTarget'],
+  'verifier/probe-bank.js': [
+    'epochSetCalibrationProblem', 'loadEpochQuestionSet', 'missingBankReferenceExchanges',
+    'reserveExtensionReference', 'reserveModelAuditReference', 'voidModelAuditReference', 'isRetiredEpochQuestionSetReference',
+    'loadModelAuditReservation',
+  ],
+  'verifier/response-auth-reader.js': ['openResponseAuthReader'],
+  'verifier/proxy-evidence.js': ['verifyProxyAuditEvidenceFile'],
+}
+const sourceRoot = new URL('../../../', import.meta.url).href
+const fakeHolder = globalThis as unknown as { laneFakes: Fakes }
+
+const { registerHooks } = nodeModule as unknown as {
+  registerHooks(hooks: {
+    load(url: string, context: unknown, nextLoad: (url: string, context: unknown) => unknown): unknown
+  }): void
+}
+registerHooks({
+  load(url, context, nextLoad) {
+    const names = url.startsWith(sourceRoot) ? FAKE_EXPORTS[url.slice(sourceRoot.length)] : undefined
+    if (!names) return nextLoad(url, context)
+    // A module's own exports win over `export *`, so only the named exports are replaced.
+    const fakes = names.map((name) => `export const ${name} = (...args) => globalThis.laneFakes.${name}(...args)`)
+    return { format: 'module', shortCircuit: true, source: [`export * from '${url}?real'`, ...fakes].join('\n') }
+  },
+})
+
+const { setAuditedModelsForTesting } = await import('../../../verifier/audited-models.js')
+const { runVerifierRound, updateRetryGiveUps } = await import('./run.js')
+const { readVerifierStatus } = await import('../../../verifier/audit-artifacts.js')
+const { emptyAuditCostSummary } = await import('../../../verifier/proxy-evidence.js')
+const { auditWindowSellersLeft, readAuditWindow } = await import('../../../verifier/audit-window.js')
+const {
+  AUDITOR_FAILURE_ATTEMPTS, CONFIRMATION_ATTEMPTS, CONFIRMATION_RECHECK_SPACING_SECONDS, SELLER_RETRY_SPACING_SECONDS, epochCellKey, loadEpochState, readRetryGiveUps,
+  reportCellKey, reportKey,
+} = await import('../../../verifier/epoch-plan.js')
+const { FLIPS_AUDITOR_FAILURE, FLIPS_WAITING_FOR_REFERENCE } = await import('../../../verifier/methods/flips/flips.js')
+
+setAuditedModelsForTesting({
+  'model-a': { upstreamModel: 'vendor/model-a', contrastModels: [] },
+  'model-b': { upstreamModel: 'vendor/model-b', contrastModels: [] },
+})
+console.log = () => undefined
+console.warn = () => undefined
+
+const EPOCH = '7'
+const AUDITOR = '0x1111111111111111111111111111111111111111'
+const nowSeconds = Math.floor(Date.now() / 1_000)
+const OUTCOME_REASON = { code: 'policy_rejected', summary: 'refused', retryable: false, source: 'policy', affectedBatchCount: 0, totalBatchCount: 0, nextAction: 'none' }
+
+function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => { resolve = done })
+  return { promise, resolve }
+}
+
+function seller(peerId: string, models: string[], refusedModels: string[] = []): PeerInfo {
+  return {
+    peerId, displayName: null, models, refusedModels, lastSeen: Date.now(),
+    providerPricing: { openai: { services: Object.fromEntries(models.map((model) => [model, {}])) } },
+  } as unknown as PeerInfo
+}
+
+function snapshot(peers: PeerInfo[]) {
+  return {
+    baseUrl: 'http://127.0.0.1:1', statePath: 'buyer.state.json', pid: 1, peers,
+    settings: { minPeerReputation: 0, maxPricing: { inputUsdPerMillion: 1_000, outputUsdPerMillion: 1_000 } },
+  }
+}
+
+interface Scenario {
+  dir: string
+  evidenceDir: string
+  /** What happened, in order. */
+  log: string[]
+  window: AuditEpochWindow
+  /** The buyer's snapshot for each read; the last one repeats. */
+  snapshots: Array<ReturnType<typeof snapshot>>
+  build: (model: string) => Promise<void>
+  audit: (model: string, peerId: string, context: { proxy: unknown }) => Promise<void>
+  /** For each audit, whether the run marked it the auditor's last attempt at the seller (`lastAuditorAttempt`). */
+  lastAuditorAttempts: boolean[]
+  /** What a seller's first audit returns; a SKIPPED result when unset. */
+  firstResult?: (model: string, peerId: string) => Record<string, unknown>
+  /** Audit IDs whose question reservation was voided. */
+  voided: string[]
+  /** Reservations and voids in the order they were made ('reserve <auditId> <referenceId>', 'void <auditId>'). */
+  reservationLog: string[]
+  /** A new reservation fails (the bank cannot reserve). */
+  reserveFails?: boolean
+  /** Extra-set reservations written, as `<model> <seller>`. */
+  extensionReservations: string[]
+  /** The first audit's reference each extra-set reservation was asked for. */
+  extensionFirstReferenceIds: string[]
+  /** References of question sets a submit has retired. */
+  retiredReferenceIds: Set<string>
+  /** What `loadModelAuditReservation` returns on its n-th call (from 0); not found when unset. */
+  reservation?: (call: number) => { reference: unknown; retired: boolean }
+  reservationReads: number
+  questionSets: Set<string>
+  maxConcurrentModels?: number
+  /** Models whose summary can't be written. */
+  brokenModels: Set<string>
+  /** The confirmations waiting for this auditor, as model and seller agent id. Needs `confirm: true`. */
+  confirmations: Array<{ model: string; agentId: string }>
+  /** The waiting reports are a DIFF, so the run marks its results `confirmsDiff`. */
+  confirmationsWaitOnDiff?: boolean
+  /** The chain time of the waiting report (0 by default: long enough ago to be confirmed). */
+  firstReportedAt?: number
+  /** The tests the waiting report names; the questions when unset. */
+  firstChecks?: string[]
+  /** Run the auditor's assigned models (no `--all`); the auditor is approved before the epoch starts. */
+  assigned: boolean
+  /** A KBF audits contract is configured even without confirmations. */
+  clientAvailable: boolean
+  /** Seller agents whose service has a recorded DIFF, with the epoch it was recorded in (`serviceStatusByHash`). */
+  recordedDiffs: Map<number, bigint>
+  /** `approvedAuditor` on the contract; counted in `approvalReads`. */
+  approved: () => Promise<boolean>
+  approvalReads: number
+  run(options?: Partial<RunOptions>): Promise<VerifierRoundOutcome>
+}
+
+async function withScenario(body: (scenario: Scenario) => Promise<void>): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), 'antseed-run-lanes-'))
+  const evidenceDir = join(dir, 'evidence')
+  const scenario: Scenario = {
+    dir,
+    evidenceDir,
+    log: [],
+    window: { epoch: EPOCH, startedAt: nowSeconds - 3_600, endsAt: nowSeconds + 86_400, source: 'onchain' },
+    snapshots: [snapshot([seller('aa'.repeat(20), ['model-a', 'model-b'])])],
+    build: async () => undefined,
+    audit: async () => undefined,
+    lastAuditorAttempts: [],
+    questionSets: new Set(['model-a', 'model-b']),
+    brokenModels: new Set(),
+    confirmations: [],
+    assigned: false,
+    clientAvailable: false,
+    recordedDiffs: new Map(),
+    approved: async () => true,
+    approvalReads: 0,
+    voided: [],
+    reservationLog: [],
+    extensionReservations: [],
+    extensionFirstReferenceIds: [],
+    retiredReferenceIds: new Set(),
+    reservationReads: 0,
+    async run(options = {}) {
+      const command = new Command().option('--data-dir <path>').option('--config <path>')
+      command.setOptionValue('dataDir', dir)
+      command.setOptionValue('config', join(dir, 'config.json'))
+      return runVerifierRound(undefined, {
+        ...(scenario.assigned ? {} : { all: true }), confirm: false, skipVersionCheck: true, ...options,
+      }, command)
+    },
+  }
+  let snapshotReads = 0
+  let reservationsMade = 0
+  const realNow = Date.now
+  fakeHolder.laneFakes = {
+    createVerifierClient: () => {
+      if (scenario.confirmations.length === 0 && !scenario.assigned && !scenario.clientAvailable) throw new Error('no KBF audits contract configured')
+      return {
+        provider: { getBlock: async () => null },
+        requiredReports: async () => ({ DIFF: 2 }),
+        deploymentBlock: 0,
+        approvedAuditor: async () => {
+          scenario.approvalReads += 1
+          return scenario.approved()
+        },
+        // VERIFIER_VERDICT: 2 is DIFF, 0 no verdict.
+        serviceStatusByHash: async (agentId: bigint) => {
+          const epoch = scenario.recordedDiffs.get(Number(agentId))
+          return epoch === undefined ? { verdict: 0, epoch: 0n } : { verdict: 2, epoch }
+        },
+      }
+    },
+    resolveAuditorAddress: () => ({ address: AUDITOR, source: 'flag' }),
+    loadAuditorSetEvents: () => (scenario.assigned
+      ? [{ auditor: AUDITOR, approved: true, blockNumber: 1, logIndex: 0, timestamp: scenario.window.startedAt - 100, transactionHash: '0x01' }]
+      : []),
+    loadEpochAuditEvents: () => [],
+    pendingConfirmations: () => [],
+    // The first auditor's DIFF was flagged by its questions, long enough ago to be confirmed.
+    attachFirstFlags: (targets: Map<string, Map<string, { waiting: Array<{ verdict: string }>; firstChecks?: string[]; firstReportedAt?: number }>>) => {
+      for (const agents of targets.values()) {
+        for (const target of agents.values()) {
+          if (!target.waiting.some((tally) => tally.verdict === 'DIFF')) continue
+          target.firstChecks = scenario.firstChecks ?? ['kbf']
+          target.firstReportedAt = scenario.firstReportedAt ?? 0
+        }
+      }
+    },
+    confirmationTargetsByModel: () => {
+      const targets = new Map<string, Map<string, unknown>>()
+      for (const { model, agentId } of scenario.confirmations) {
+        const waiting = scenario.confirmationsWaitOnDiff ? [{ verdict: 'DIFF', reports: 1, required: 2 }] : []
+        targets.set(model, new Map([[agentId, { agentId: BigInt(agentId), service: model, waiting, ownReportedAt: null }]]))
+      }
+      return targets
+    },
+    loadConfig: () => ({
+      buyer: { proxyPort: 1 },
+      verifier: {
+        evidenceDir, banksDir: join(dir, 'banks'), referencesDir: join(dir, 'references'),
+        auditMaxConcurrentModels: scenario.maxConcurrentModels,
+      },
+    }),
+    resolveEffectiveBuyerConfig: () => ({ minPeerReputation: 0, maxPricing: { defaults: {} } }),
+    resolveAuditEpochWindow: () => ({ window: scenario.window, warning: null }),
+    resolveAuditPriceCaps: (_config: unknown, models: string[]) => ({
+      caps: new Map(models.map((model) => [model, {
+        model, source: 'configured', ratio: 1, reference: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+      }])),
+      unpriced: new Map(),
+    }),
+    ensureEpochQuestionSet: async (input: { model: string }) => {
+      scenario.log.push(`build ${input.model}`)
+      await scenario.build(input.model)
+      scenario.log.push(`built ${input.model}`)
+    },
+    writeModelProbeConsensusEvidence: (input: { model: string }) => {
+      if (scenario.brokenModels.has(input.model)) throw new Error(`disk full for ${input.model}`)
+      return { referenceIntegrityPaths: [] }
+    },
+    writeModelAuditManifest: () => undefined,
+    classifyVerificationTargetServices: (peer: { models: string[]; refusedModels: string[] }, services: string[]) => {
+      const service = services.find((entry) => peer.models.includes(entry))
+      if (!service) return { eligible: false, code: 'model_not_advertised', service: null, reason: 'not advertised' }
+      return peer.refusedModels.includes(service)
+        ? { eligible: false, code: 'policy_rejected', service, reason: 'refused' }
+        : { eligible: true, service }
+    },
+    loadBuyerProxySnapshot: async () => {
+      const entry = scenario.snapshots[Math.min(snapshotReads, scenario.snapshots.length - 1)]!
+      snapshotReads += 1
+      return entry
+    },
+    verifyModelTarget: async (input: {
+      target: { peerId: string }; service: string; context: { proxy: unknown }; extension?: boolean; resume?: unknown; auditId: string
+      confirming?: { checks: readonly string[]; reportedAt?: number }
+      lastAuditorAttempt?: boolean
+    }) => {
+      scenario.lastAuditorAttempts.push(input.lastAuditorAttempt === true)
+      const label = `${input.service} ${input.target.peerId.slice(0, 2)}${input.extension ? ' extension' : ''}${input.resume ? ' resume' : ''}`
+      scenario.log.push(`audit ${label}`)
+      await scenario.audit(input.service, input.target.peerId, input.context)
+      scenario.log.push(`audited ${label}`)
+      // As `verifyModelTarget` does: a confirmation's result names the report it confirms.
+      const confirmingFields = input.confirming
+        ? { confirming: [...input.confirming.checks], ...(input.confirming.reportedAt !== undefined ? { confirmingReportedAt: input.confirming.reportedAt } : {}) }
+        : {}
+      if (!input.extension && scenario.firstResult) return { ...scenario.firstResult(input.service, input.target.peerId), ...confirmingFields, auditId: input.auditId }
+      return {
+        status: 'SKIPPED', peerId: input.target.peerId, displayName: null, agentId: null, service: input.service,
+        code: 'policy_rejected', reason: 'refused', outcomeReason: OUTCOME_REASON, source: 'runtime',
+        auditId: null, evidencePath: null, evidenceHash: null,
+      }
+    },
+    epochSetCalibrationProblem: () => null,
+    loadEpochQuestionSet: (input: { model: string }) => (scenario.questionSets.has(input.model) ? {} : null),
+    missingBankReferenceExchanges: () => [],
+    reserveExtensionReference: (input: { model: string; sellerPeerId: string; extensionIndex: number; firstReferenceId: string }) => {
+      scenario.extensionReservations.push(`${input.model} ${input.sellerPeerId.slice(0, 2)}`)
+      scenario.extensionFirstReferenceIds.push(input.firstReferenceId)
+      return {
+        auditId: `extension-${input.model}-${input.sellerPeerId}-${input.extensionIndex}`,
+        reference: { referenceId: `extension-reference-${input.model}`, probes: [] },
+      }
+    },
+    // Every reservation gets its own audit ID, as the real one (it includes the time it was made).
+    reserveModelAuditReference: (input: { model: string; sellerPeerId: string }) => {
+      if (scenario.reserveFails) throw new Error('the bank cannot reserve')
+      const reserved = { auditId: `audit-${input.model}-${input.sellerPeerId}-${++reservationsMade}`, reference: { referenceId: `reference-${input.model}` } }
+      scenario.reservationLog.push(`reserve ${reserved.auditId} ${reserved.reference.referenceId}`)
+      return reserved
+    },
+    voidModelAuditReference: (input: { auditId: string }) => {
+      scenario.voided.push(input.auditId)
+      scenario.reservationLog.push(`void ${input.auditId}`)
+    },
+    openResponseAuthReader: () => ({ close: () => undefined }),
+    // A first audit's evidence names the reference it was asked, here one per evidence file.
+    verifyProxyAuditEvidenceFile: (path: string) => {
+      if (!basename(path).startsWith('first-audit-')) throw new Error(`no evidence at ${path}`)
+      return {
+        reference: { referenceId: `first-reference:${basename(path)}`, queryProfileHash: FIXTURE_QUERY_PROFILE_HASH, probes: [{ id: 'p1' }] },
+        exchanges: [],
+        // As every evidence file: when it was written (the planner orders a confirmation by it), in the all-tests format.
+        createdAt: new Date().toISOString(),
+        tests: 'all-tests-v1',
+      }
+    },
+    loadModelAuditReservation: (input: { auditId: string }) => {
+      const call = scenario.reservationReads++
+      if (!scenario.reservation) throw new Error(`active audit reservation ${input.auditId} not found`)
+      return scenario.reservation(call)
+    },
+    isRetiredEpochQuestionSetReference: async (input: { referenceId: string }) => scenario.retiredReferenceIds.has(input.referenceId),
+  } as unknown as Fakes
+  try {
+    await body(scenario)
+  } finally {
+    Date.now = realNow
+    process.exitCode = undefined
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+const status = async (scenario: Scenario) => {
+  const value = await readVerifierStatus(scenario.evidenceDir)
+  assert.ok(value)
+  return value
+}
+const runManifests = async (scenario: Scenario) => (await loadEpochState(scenario.evidenceDir, EPOCH)).manifests
+
+const LANE_TIMEOUT = { timeout: 15_000 }
+
+test('one slow build does not delay another model\'s audit', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const otherAudited = deferred()
+  // model-a's build ends only once model-b has been audited, so a run that waits for it never ends.
+  scenario.build = async (model) => { if (model === 'model-a') await otherAudited.promise }
+  scenario.audit = async (model) => { if (model === 'model-b') otherAudited.resolve() }
+
+  const outcome = await scenario.run()
+
+  assert.ok(scenario.log.indexOf('audited model-b aa') < scenario.log.indexOf('built model-a'), scenario.log.join('\n'))
+  assert.ok(scenario.log.includes('audited model-a aa'))
+  assert.equal(outcome.enrollmentFailures?.size, 0)
+  const [manifest] = await runManifests(scenario)
+  assert.deepEqual(manifest!.modelOrder, ['model-a', 'model-b'])
+  const final = await status(scenario)
+  assert.equal(final.state, 'completed')
+  assert.equal(final.modelsCompleted, 2)
+  assert.equal(final.queuedAudits, 0)
+  for (const model of ['model-a', 'model-b']) assert.ok(await readAuditWindow(scenario.evidenceDir, EPOCH, model))
+}))
+
+test('a finished model is on record while another model\'s build still runs, so a stopped run keeps it', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const otherAudited = deferred()
+  let recordedDuringBuild: { state: string; models: string[] } | null = null
+  // model-a's build waits until model-b's audits are recorded, as a build that takes hours would.
+  scenario.build = async (model) => {
+    if (model !== 'model-a') return
+    await otherAudited.promise
+    for (let attempt = 0; attempt < 500 && !recordedDuringBuild; attempt += 1) {
+      const [manifest] = await runManifests(scenario)
+      if (manifest) recordedDuringBuild = { state: manifest.state, models: manifest.modelOrder }
+      else await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+  }
+  scenario.audit = async (model) => { if (model === 'model-b') otherAudited.resolve() }
+
+  await scenario.run()
+
+  assert.deepEqual(recordedDuringBuild, { state: 'running', models: ['model-b'] })
+  const [manifest] = await runManifests(scenario)
+  assert.equal(manifest!.state, 'completed')
+  assert.deepEqual(manifest!.modelOrder, ['model-a', 'model-b'])
+}))
+
+test('a seller skipped after a paid pre-check: its cost is in its model\'s total, and the models add up to the run\'s', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const paid = { ...emptyAuditCostSummary(), inputTokens: 300, outputTokens: 40, totalTokens: 340, estimatedCostUsd: 0.004, pricedExchangeCount: 4 }
+  // model-a's seller answers its pre-check, then is skipped while it is asked its questions; model-b's is skipped first.
+  scenario.firstResult = (model, peerId) => ({
+    status: 'SKIPPED', peerId, displayName: null, agentId: null, service: model,
+    code: 'policy_rejected', reason: 'refused', outcomeReason: OUTCOME_REASON, source: 'runtime',
+    evidencePath: null, evidenceHash: null,
+    ...(model === 'model-a' ? { cost: paid } : {}),
+  })
+
+  await scenario.run()
+
+  const final = await status(scenario)
+  assert.equal(final.skipped, 2)
+  assert.deepEqual(final.cost, paid)
+  const [manifest] = await runManifests(scenario)
+  const byModel = new Map(manifest!.models.map((entry) => [entry.model, entry]))
+  assert.deepEqual(byModel.get('model-a')!.cost, paid)
+  assert.deepEqual(byModel.get('model-b')!.cost, emptyAuditCostSummary())
+  // The persisted summary, which the model's HTML report reads, carries the same total.
+  const summary = JSON.parse(await readFile(byModel.get('model-a')!.summaryPath, 'utf8')) as { cost: unknown }
+  assert.deepEqual(summary.cost, paid)
+}))
+
+test('a waiting build holds no audit slot, and audits stay under the cap', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.maxConcurrentModels = 1
+  scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a']), seller('bb'.repeat(20), ['model-b'])])]
+  const otherAudited = deferred()
+  let active = 0
+  let most = 0
+  scenario.build = async (model) => { if (model === 'model-a') await otherAudited.promise }
+  scenario.audit = async (model) => {
+    active += 1
+    most = Math.max(most, active)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    active -= 1
+    if (model === 'model-b') otherAudited.resolve()
+  }
+  await scenario.run()
+  assert.equal(most, 1)
+  assert.ok(scenario.log.includes('audited model-a aa'))
+}))
+
+test('a failed build stops only its model, and the run is reported as not finished', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.build = async (model) => { if (model === 'model-a') throw new Error('out of reference credit') }
+
+  const outcome = await scenario.run()
+
+  assert.equal(outcome.enrollmentFailures?.get('model-a'), 'out of reference credit')
+  assert.ok(outcome.left >= 1)
+  assert.ok(!scenario.log.some((entry) => entry.startsWith('audit model-a')))
+  assert.ok(scenario.log.includes('audited model-b aa'))
+  const [manifest] = await runManifests(scenario)
+  assert.deepEqual(manifest!.modelOrder, ['model-b'])
+  assert.deepEqual(manifest!.models.map((entry) => entry.model), ['model-b'])
+  const final = await status(scenario)
+  assert.equal(final.state, 'completed')
+  assert.equal(final.modelsTotal, 1)
+  assert.equal(final.modelsCompleted, 1)
+  assert.equal(final.queuedAudits, 0)
+  assert.equal(await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'), null)
+}))
+
+test('with no model ready the status is final and no empty manifest is written', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.build = async () => { throw new Error('reference down') }
+
+  const outcome = await scenario.run()
+
+  assert.equal(outcome.enrollmentFailures?.size, 2)
+  assert.equal(outcome.left, 2)
+  assert.equal(outcome.epochChanged, undefined)
+  assert.deepEqual(await runManifests(scenario), [])
+  const final = await status(scenario)
+  assert.equal(final.state, 'failed')
+  assert.ok(final.completedAt)
+  assert.equal(final.queuedAudits, 0)
+}))
+
+test('an epoch change during a build keeps the audited model and returns epochChanged', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const otherAudited = deferred()
+  scenario.build = async (model) => {
+    if (model !== 'model-a') return
+    await otherAudited.promise
+    scenario.window = { ...scenario.window, epoch: '8' }
+  }
+  scenario.audit = async (model) => { if (model === 'model-b') otherAudited.resolve() }
+
+  const outcome = await scenario.run()
+
+  assert.equal(outcome.epochChanged, '8')
+  assert.ok(!scenario.log.some((entry) => entry.startsWith('audit model-a')))
+  const [manifest] = await runManifests(scenario)
+  assert.deepEqual(manifest!.modelOrder, ['model-b'])
+  assert.equal((await status(scenario)).queuedAudits, 0)
+}))
+
+test('a lane that waits for its audit slot past the epoch\'s end audits nothing and returns epochChanged', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.maxConcurrentModels = 1
+  scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a']), seller('bb'.repeat(20), ['model-b'])])]
+  // Both question sets are ready; the first model to take the one audit slot holds it until the epoch ends.
+  let first: string | undefined
+  scenario.audit = async (model) => {
+    first ??= model
+    if (model === first) scenario.window = { ...scenario.window, epoch: '8' }
+  }
+
+  const outcome = await scenario.run()
+
+  assert.ok(first)
+  const audited = scenario.log.filter((entry) => entry.startsWith('audit ')).map((entry) => entry.split(' ')[1])
+  assert.deepEqual(audited, [first], scenario.log.join('\n'))
+  assert.equal(outcome.epochChanged, '8')
+  const waited = first === 'model-a' ? 'model-b' : 'model-a'
+  assert.equal(await readAuditWindow(scenario.evidenceDir, EPOCH, waited), null)
+  const [manifest] = await runManifests(scenario)
+  assert.deepEqual(manifest!.modelOrder, [first])
+  assert.equal((await status(scenario)).queuedAudits, 0)
+}))
+
+test('an epoch change with nothing audited returns epochChanged and writes no manifest', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.build = async () => {
+    scenario.window = { ...scenario.window, epoch: '8' }
+    throw new Error('the build failed too')
+  }
+
+  const outcome = await scenario.run()
+
+  assert.equal(outcome.epochChanged, '8')
+  assert.equal(outcome.left, 0)
+  assert.deepEqual(await runManifests(scenario), [])
+  assert.equal((await status(scenario)).state, 'failed')
+}))
+
+test('--no-enroll never builds; a missing set stops that model, not the run', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.questionSets = new Set(['model-b'])
+
+  const outcome = await scenario.run({ enroll: false })
+
+  assert.ok(!scenario.log.some((entry) => entry.startsWith('build')))
+  assert.match(outcome.enrollmentFailures?.get('model-a') ?? '', /no question set for epoch 7 yet/)
+  assert.ok(outcome.left >= 1)
+  assert.ok(scenario.log.includes('audited model-b aa'))
+  const [manifest] = await runManifests(scenario)
+  assert.deepEqual(manifest!.modelOrder, ['model-b'])
+}))
+
+test('--ignore-pre-run-checks still continues into the audit', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.questionSets = new Set(['model-b'])
+  scenario.window = { ...scenario.window, source: 'utc-day' }
+
+  const outcome = await scenario.run({ enroll: false, ignorePreRunChecks: true })
+
+  assert.equal(outcome.enrollmentFailures?.size, 0)
+  assert.ok(scenario.log.includes('audited model-a aa'))
+  assert.ok(scenario.log.includes('audited model-b aa'))
+}))
+
+test('the chain is checked before any build', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.window = { ...scenario.window, source: 'utc-day' }
+  await assert.rejects(scenario.run(), /the chain can't be reached/)
+  assert.deepEqual(scenario.log, [])
+}))
+
+test('a lane plans again from the buyer\'s fresh peers without counting anything twice', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const stays = 'aa'.repeat(20)
+  const refused = 'bb'.repeat(20)
+  const gone = 'cc'.repeat(20)
+  const arrived = 'dd'.repeat(20)
+  const before = snapshot([seller(stays, ['model-a']), seller(refused, ['model-a'], ['model-a']), seller(gone, ['model-a'])])
+  const after = snapshot([seller(stays, ['model-a']), seller(arrived, ['model-a'])])
+  scenario.snapshots = [before, after]
+  const proxies = new Map<string, unknown>()
+  scenario.audit = async (_model, peerId, context) => { proxies.set(peerId, context.proxy) }
+
+  await scenario.run()
+
+  assert.deepEqual([...proxies.keys()].sort(), [stays, arrived])
+  for (const proxy of proxies.values()) assert.equal(proxy, after)
+  const final = await status(scenario)
+  assert.equal(final.queuedAudits, 0)
+  // Both audits end SKIPPED here (`verifyModelTarget` above), and the refused seller left the plan.
+  assert.equal(final.skipped, 2)
+  assert.equal(final.reasonCounts?.policy_rejected, 2)
+  const window = await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a')
+  assert.deepEqual(window?.sellers, [stays, arrived])
+}))
+
+test('a lane whose sellers left stops without a manifest when no other model ran', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const finished = 'aa'.repeat(20)
+  const leaving = 'bb'.repeat(20)
+  const finishedSeller = seller(finished, ['model-a', 'model-b'])
+  scenario.snapshots = [snapshot([finishedSeller])]
+  // A seller that failed waits for its retry, so the next run has nothing to do for it.
+  scenario.audit = async () => { throw new Error('seller connection closed') }
+  await scenario.run()
+  assert.equal((await runManifests(scenario)).length, 1)
+
+  // The second run plans the new seller, which is gone by the time the build ends.
+  scenario.log.length = 0
+  let reads = 0
+  const withLeaving = snapshot([finishedSeller, seller(leaving, ['model-a'])])
+  const withoutLeaving = snapshot([finishedSeller])
+  fakeHolder.laneFakes.loadBuyerProxySnapshot = (async () => {
+    reads += 1
+    return reads === 1 ? withLeaving : withoutLeaving
+  }) as Fakes[string]
+  await rm(join(scenario.evidenceDir, 'epochs', EPOCH, 'windows'), { recursive: true, force: true })
+
+  const outcome = await scenario.run()
+
+  assert.equal(outcome.left, 0)
+  assert.equal(outcome.enrollmentFailures?.size, 0)
+  assert.equal((await runManifests(scenario)).length, 1)
+  const final = await status(scenario)
+  assert.equal(final.state, 'completed')
+  assert.equal(final.message, 'nothing left to audit')
+  assert.equal(final.queuedAudits, 0)
+}))
+
+test('a --peer seller gone after the build fails its lanes instead of the run', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const selected = 'aa'.repeat(20)
+  scenario.snapshots = [snapshot([seller(selected, ['model-a', 'model-b'])]), snapshot([seller('bb'.repeat(20), ['model-a'])])]
+
+  const outcome = await scenario.run({ peer: selected })
+
+  assert.equal(outcome.enrollmentFailures?.size, 2)
+  assert.match(outcome.enrollmentFailures?.get('model-a') ?? '', /not present in the buyer proxy/)
+  assert.deepEqual(await runManifests(scenario), [])
+  assert.equal((await status(scenario)).state, 'failed')
+}))
+
+test('a buyer that stops during one build fails that lane and keeps the audited model', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const otherAudited = deferred()
+  scenario.build = async (model) => {
+    if (model !== 'model-a') return
+    await otherAudited.promise
+    fakeHolder.laneFakes.loadBuyerProxySnapshot = (async () => { throw new Error('buyer proxy is not connected') }) as Fakes[string]
+  }
+  scenario.audit = async (model) => { if (model === 'model-b') otherAudited.resolve() }
+
+  const outcome = await scenario.run()
+
+  assert.equal(outcome.enrollmentFailures?.get('model-a'), 'buyer proxy is not connected')
+  const [manifest] = await runManifests(scenario)
+  assert.deepEqual(manifest!.modelOrder, ['model-b'])
+}))
+
+test('a model that started but wrote no summary stays out of the manifest, and its window stays open', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.brokenModels.add('model-a')
+
+  const outcome = await scenario.run()
+
+  assert.equal(outcome.enrollmentFailures?.get('model-a'), 'disk full for model-a')
+  const state = await loadEpochState(scenario.evidenceDir, EPOCH)
+  assert.deepEqual(state.manifests[0]!.modelOrder, ['model-b'])
+  const window = await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a')
+  assert.ok(window)
+  assert.equal(window.state, 'open')
+  assert.deepEqual(auditWindowSellersLeft(window, state), ['aa'.repeat(20)])
+  assert.equal((await status(scenario)).modelsTotal, 1)
+}))
+
+const FAILING = 'bb'.repeat(20)
+const STILL_LEFT = 'cc'.repeat(20)
+
+/** Runs `body` as if the seller retry spacing had passed. */
+async function afterRetrySpacing(body: () => Promise<void>): Promise<void> {
+  const realNow = Date.now
+  Date.now = () => realNow() + (SELLER_RETRY_SPACING_SECONDS + 60) * 1_000
+  try {
+    await body()
+  } finally {
+    Date.now = realNow
+  }
+}
+
+/** A first run in which the given sellers of model-a fail, leaving each with a retry. */
+async function firstRunFails(scenario: Scenario, sellers: string[]): Promise<void> {
+  scenario.snapshots = [snapshot(sellers.map((peerId) => seller(peerId, ['model-a'])))]
+  scenario.audit = async () => { throw new Error('seller connection closed') }
+  await scenario.run()
+  scenario.log.length = 0
+}
+
+const events = async (scenario: Scenario): Promise<Array<Record<string, string>>> => (
+  (await readFile(join(scenario.evidenceDir, 'epochs', EPOCH, 'events.jsonl'), 'utf8')).trim().split('\n')
+    .map((line) => JSON.parse(line) as Record<string, string>)
+)
+
+test('a seller that stopped listing the model is given up once its retry is due, and the window closes', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  await firstRunFails(scenario, [FAILING])
+  await afterRetrySpacing(async () => {
+    scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
+
+    const outcome = await scenario.run()
+
+    assert.equal(outcome.left, 0)
+    assert.deepEqual(scenario.log, [])
+    const window = await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a')
+    assert.equal(window?.state, 'closed')
+    assert.deepEqual(window?.givenUpSellers, [FAILING])
+    assert.match(window?.closeReason ?? '', /retry given up for 1 seller/)
+    const event = (await events(scenario)).find((entry) => entry.type === 'retry-given-up')
+    assert.equal(event?.peerId, FAILING)
+    assert.match(event?.reason ?? '', /no longer offers model-a/)
+    const cell = (await loadEpochState(scenario.evidenceDir, EPOCH)).cells.get(epochCellKey('model-a', FAILING))
+    assert.equal(cell?.state, 'failed')
+    assert.equal(cell?.action, 'done')
+  })
+}))
+
+test('a seller still listed but no longer offering the model is given up, and one that offers it is not', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  await firstRunFails(scenario, [FAILING, STILL_LEFT])
+  await afterRetrySpacing(async () => {
+    await updateRetryGiveUps({
+      evidenceDir: scenario.evidenceDir, epoch: EPOCH, servicesFor: () => ['model-a'],
+      peers: [seller(FAILING, ['model-b']), seller(STILL_LEFT, ['model-a'])],
+    })
+    assert.deepEqual((await readRetryGiveUps(scenario.evidenceDir, EPOCH)).map((entry) => entry.peerId), [FAILING])
+  })
+}))
+
+test('a seller still listing the model but refused by the run (priced above its cap) is given up, and its window closes', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  await firstRunFails(scenario, [FAILING])
+  await afterRetrySpacing(async () => {
+    // It raised its price after its first look: the planner skips it, so no run would ever audit it again.
+    scenario.snapshots = [snapshot([seller(FAILING, ['model-a'], ['model-a'])])]
+    scenario.audit = async () => undefined
+    await scenario.run()
+
+    assert.deepEqual(scenario.log, [])
+    const [entry, ...rest] = await readRetryGiveUps(scenario.evidenceDir, EPOCH)
+    assert.equal(rest.length, 0)
+    assert.equal(entry?.peerId, FAILING)
+    assert.match(entry!.reason, /a run would skip it: refused/)
+    assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'closed')
+  })
+}))
+
+test('a refused seller\'s give-up is not taken back while it is still refused', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  await firstRunFails(scenario, [FAILING, STILL_LEFT])
+  await afterRetrySpacing(async () => {
+    // The other seller fails again, so its retry keeps the window open.
+    scenario.snapshots = [snapshot([seller(FAILING, ['model-a'], ['model-a']), seller(STILL_LEFT, ['model-a'])])]
+    await scenario.run()
+    await scenario.run()
+    assert.deepEqual((await readRetryGiveUps(scenario.evidenceDir, EPOCH)).map((entry) => entry.peerId), [FAILING])
+    assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'open')
+    assert.ok(!(await events(scenario)).some((entry) => entry.type === 'retry-restored'))
+  })
+}))
+
+test('a seller gone before its retry is due keeps the retry and the window', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  await firstRunFails(scenario, [FAILING])
+  scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
+
+  await scenario.run()
+
+  assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'open')
+  assert.equal(await readRetryGiveUps(scenario.evidenceDir, EPOCH).then((entries) => entries.length), 0)
+}))
+
+test('a run that can\'t read the buyer\'s peers gives nothing up', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  await firstRunFails(scenario, [FAILING])
+  await afterRetrySpacing(async () => {
+    fakeHolder.laneFakes.loadBuyerProxySnapshot = (async () => { throw new Error('buyer proxy is not connected') }) as Fakes[string]
+    await assert.rejects(scenario.run(), /buyer proxy is not connected/)
+    assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'open')
+    assert.equal((await readRetryGiveUps(scenario.evidenceDir, EPOCH)).length, 0)
+  })
+}))
+
+test('a stale peer list gives nothing up', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  await firstRunFails(scenario, [FAILING])
+  await afterRetrySpacing(async () => {
+    const stale = { ...seller('aa'.repeat(20), ['model-a']), lastSeen: Date.now() - 3_600_000 } as PeerInfo
+    await updateRetryGiveUps({ evidenceDir: scenario.evidenceDir, epoch: EPOCH, peers: [stale], servicesFor: () => ['model-a'] })
+    assert.equal((await readRetryGiveUps(scenario.evidenceDir, EPOCH)).length, 0)
+  })
+}))
+
+test('a seller listed again before the window closes is audited as normal', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  await firstRunFails(scenario, [FAILING, STILL_LEFT])
+  await afterRetrySpacing(async () => {
+    // The other seller fails again, so its retry keeps the window open (and is not due in the next run).
+    const failsAgain = seller(STILL_LEFT, ['model-a'])
+    scenario.snapshots = [snapshot([failsAgain])]
+    await scenario.run()
+    assert.equal((await readRetryGiveUps(scenario.evidenceDir, EPOCH)).length, 1)
+    assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'open')
+
+    scenario.snapshots = [snapshot([failsAgain, seller(FAILING, ['model-a'])])]
+    fakeHolder.laneFakes.loadBuyerProxySnapshot = (async () => scenario.snapshots[0]!) as Fakes[string]
+    scenario.audit = async () => undefined
+    await scenario.run()
+
+    assert.ok(scenario.log.includes(`audited model-a ${FAILING.slice(0, 2)}`), scenario.log.join('\n'))
+    assert.equal((await readRetryGiveUps(scenario.evidenceDir, EPOCH)).length, 0)
+    assert.ok((await events(scenario)).some((entry) => entry.type === 'retry-restored'))
+  })
+}))
+
+test('a seller listed again after the window closed stays given up', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  await firstRunFails(scenario, [FAILING])
+  await afterRetrySpacing(async () => {
+    scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
+    await scenario.run()
+
+    fakeHolder.laneFakes.loadBuyerProxySnapshot = (async () => snapshot([seller(FAILING, ['model-a'])])) as Fakes[string]
+    const outcome = await scenario.run()
+
+    assert.equal(outcome.left, 0)
+    assert.deepEqual(scenario.log, [])
+    assert.equal((await readRetryGiveUps(scenario.evidenceDir, EPOCH)).length, 1)
+  })
+}))
+
+/** Moves the wall clock, which the round's chain clock falls back to here, for the rest of the test. */
+function moveClockOnce(seconds: number): () => void {
+  let moved = false
+  return () => {
+    if (moved) return
+    moved = true
+    const before = Date.now
+    Date.now = () => before() + seconds * 1_000
+  }
+}
+
+const secondsFromNow = (seconds: number): number => Math.floor(Date.now() / 1_000) + seconds
+const INTO_LAST_45_MINUTES = 20 * 60
+
+test('a build that ends inside the last 45 minutes opens no window and starts no audit', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.window = { ...scenario.window, endsAt: secondsFromNow(3_600) }
+  const moveClock = moveClockOnce(INTO_LAST_45_MINUTES)
+  scenario.build = async () => { moveClock() }
+
+  const outcome = await scenario.run()
+
+  assert.ok(!scenario.log.some((entry) => entry.startsWith('audit ')), scenario.log.join('\n'))
+  for (const model of ['model-a', 'model-b']) assert.equal(await readAuditWindow(scenario.evidenceDir, EPOCH, model), null)
+  // Not a failure, and not work left: the models wait for the next epoch.
+  assert.equal(outcome.left, 0)
+  assert.equal(outcome.enrollmentFailures?.size, 0)
+  assert.equal(process.exitCode, undefined)
+  assert.deepEqual(await runManifests(scenario), [])
+  const final = await status(scenario)
+  assert.equal(final.state, 'completed')
+  assert.equal(final.message, 'too late in the epoch to open an audit window')
+  assert.equal(final.queuedAudits, 0)
+  assert.equal(final.modelsTotal, 0)
+}))
+
+test('a late build stops only its model; a model already audited keeps its results', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.window = { ...scenario.window, endsAt: secondsFromNow(3_600) }
+  const otherAudited = deferred()
+  const moveClock = moveClockOnce(INTO_LAST_45_MINUTES)
+  scenario.build = async (model) => {
+    if (model !== 'model-a') return
+    await otherAudited.promise
+    moveClock()
+  }
+  scenario.audit = async (model) => { if (model === 'model-b') otherAudited.resolve() }
+
+  const outcome = await scenario.run()
+
+  assert.ok(!scenario.log.some((entry) => entry.startsWith('audit model-a')))
+  assert.equal(await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'), null)
+  assert.equal(outcome.enrollmentFailures?.size, 0)
+  const [manifest] = await runManifests(scenario)
+  assert.deepEqual(manifest!.modelOrder, ['model-b'])
+  const final = await status(scenario)
+  assert.equal(final.modelsTotal, 1)
+  assert.equal(final.queuedAudits, 0)
+}))
+
+test('a model whose window is open keeps finishing past the cutoff', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  await firstRunFails(scenario, [FAILING])
+  await afterRetrySpacing(async () => {
+    scenario.window = { ...scenario.window, endsAt: secondsFromNow(3_600) }
+    scenario.audit = async () => undefined
+    scenario.snapshots = [snapshot([seller(FAILING, ['model-a']), seller(STILL_LEFT, ['model-b'])])]
+    fakeHolder.laneFakes.loadBuyerProxySnapshot = (async () => scenario.snapshots[0]!) as Fakes[string]
+    const moveClock = moveClockOnce(INTO_LAST_45_MINUTES)
+    // model-b, which has no window yet, meets the cutoff first; model-a's build ends after that.
+    scenario.build = async (model) => {
+      if (model === 'model-b') moveClock()
+      else await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+
+    await scenario.run()
+
+    assert.ok(scenario.log.includes(`audited model-a ${FAILING.slice(0, 2)}`), scenario.log.join('\n'))
+    assert.ok(!scenario.log.some((entry) => entry.startsWith('audit model-b')), scenario.log.join('\n'))
+    assert.equal(await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-b'), null)
+  })
+}))
+
+test('a build that ends with time to spare still opens its window and audits', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.window = { ...scenario.window, endsAt: secondsFromNow(3_600) }
+  const moveClock = moveClockOnce(10 * 60)
+  scenario.build = async () => { moveClock() }
+
+  await scenario.run()
+
+  for (const model of ['model-a', 'model-b']) {
+    assert.ok(scenario.log.includes(`audited ${model} aa`), scenario.log.join('\n'))
+    assert.ok(await readAuditWindow(scenario.evidenceDir, EPOCH, model))
+  }
+}))
+
+test('a model that waits for an audit slot past the cutoff opens no window', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.maxConcurrentModels = 1
+  scenario.window = { ...scenario.window, endsAt: secondsFromNow(3_600) }
+  scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a']), seller('bb'.repeat(20), ['model-b'])])]
+  const moveClock = moveClockOnce(INTO_LAST_45_MINUTES)
+  scenario.audit = async () => {
+    // Long enough for the other lane to be through its build and waiting for this slot.
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    moveClock()
+  }
+
+  const outcome = await scenario.run()
+
+  const audited = scenario.log.filter((entry) => entry.startsWith('audited '))
+  assert.equal(audited.length, 1, scenario.log.join('\n'))
+  const waited = audited[0]!.includes('model-a') ? 'model-b' : 'model-a'
+  assert.equal(await readAuditWindow(scenario.evidenceDir, EPOCH, waited), null)
+  assert.equal(outcome.enrollmentFailures?.size, 0)
+  assert.equal((await status(scenario)).queuedAudits, 0)
+}))
+
+test('past the cutoff a model\'s confirmations are still audited, outside any window', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const confirming = 'aa'.repeat(20)
+  const other = 'bb'.repeat(20)
+  scenario.window = { ...scenario.window, endsAt: secondsFromNow(3_600) }
+  scenario.confirmations = [{ model: 'model-a', agentId: '5' }]
+  scenario.snapshots = [snapshot([
+    { ...seller(confirming, ['model-a']), onChainAgentId: 5 } as PeerInfo,
+    seller(other, ['model-a']),
+  ])]
+  const moveClock = moveClockOnce(INTO_LAST_45_MINUTES)
+  scenario.build = async () => { moveClock() }
+
+  const outcome = await scenario.run({ confirm: true })
+
+  assert.ok(scenario.log.includes('audited model-a aa'), scenario.log.join('\n'))
+  assert.ok(!scenario.log.includes('audit model-a bb'))
+  assert.equal(await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'), null)
+  assert.equal(outcome.enrollmentFailures?.size, 0)
+  assert.deepEqual((await runManifests(scenario))[0]!.modelOrder, ['model-a'])
+}))
+
+test('a question set that can\'t be used is no failure once the model is past the cutoff', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.window = { ...scenario.window, endsAt: secondsFromNow(3_600) }
+  scenario.questionSets = new Set()
+  const moveClock = moveClockOnce(INTO_LAST_45_MINUTES)
+  scenario.build = async () => { moveClock() }
+
+  const outcome = await scenario.run()
+
+  assert.equal(outcome.left, 0)
+  assert.equal(outcome.enrollmentFailures?.size, 0)
+}))
+
+test('a model whose window is closed is left out of a later run instead of failing as not advertised', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const first = { ...seller('aa'.repeat(20), ['model-a', 'model-b']), onChainAgentId: 5 } as PeerInfo
+  scenario.snapshots = [snapshot([first])]
+  await scenario.run()
+  assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'closed')
+
+  // A later tick has other work: a confirmation on model-b for a seller that was not in its window.
+  scenario.log.length = 0
+  scenario.confirmations = [{ model: 'model-b', agentId: '6' }]
+  scenario.snapshots = [snapshot([first, { ...seller('bb'.repeat(20), ['model-b']), onChainAgentId: 6 } as PeerInfo])]
+
+  const outcome = await scenario.run({ confirm: true })
+
+  assert.ok(scenario.log.includes('audited model-b bb'), scenario.log.join('\n'))
+  assert.ok(!scenario.log.some((line) => line.includes('model-a')), scenario.log.join('\n'))
+  assert.equal(outcome.failed, false)
+  assert.equal((await status(scenario)).failures, 0)
+  assert.equal(outcome.left, 0)
+}))
+
+test('a round says whether an audit failed in it, for the command\'s exit code', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
+  scenario.audit = async () => { throw new Error('seller connection closed') }
+  assert.equal((await scenario.run()).failed, true)
+  assert.equal(process.exitCode, undefined, 'the round does not set the exit code; the last round of the command decides')
+}))
+
+test('assigned mode: an auditor removed before the run starts builds nothing and pays nobody', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.assigned = true
+  scenario.approved = async () => false
+  await assert.rejects(scenario.run(), /was removed as an approved auditor during epoch 7/)
+  assert.deepEqual(scenario.log, [])
+}))
+
+test('assigned mode: a removal during the run stops the next seller audit, and later models are not audited', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.assigned = true
+  scenario.maxConcurrentModels = 1
+  scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a']), seller('bb'.repeat(20), ['model-b'])])]
+  let approved = true
+  scenario.approved = async () => approved
+  const realNow = Date.now
+  scenario.audit = async (model) => {
+    if (model !== 'model-a') return
+    // The owner removes the auditor while model-a is audited; the gate reads it again after its minute.
+    approved = false
+    Date.now = () => realNow() + 120_000
+  }
+  await scenario.run()
+  const audited = scenario.log.filter((line) => line.startsWith('audit '))
+  assert.equal(audited.length, 1, scenario.log.join('\n'))
+  assert.ok(scenario.approvalReads >= 2, `approval read ${scenario.approvalReads} times`)
+}))
+
+const FIXTURE_QUERY_PROFILE = createReferenceQueryProfile({ upstreamModel: 'vendor/model-a' })
+const FIXTURE_QUERY_PROFILE_HASH = queryProfileHash(FIXTURE_QUERY_PROFILE)
+
+/** A first audit of 100 questions with 22 wrong at 10% self-error: a close call (0.005 <= p < 0.20). */
+function closeCallResult(model: string, peerId: string): Record<string, unknown> {
+  const verdict = computeKbfVerdict({
+    selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8,
+    targetMatchVector: Array.from({ length: 100 }, (_, index) => index < 22 ? 0 : 1),
+  })
+  return {
+    peerId, displayName: null, agentId: '7', service: model, status: verdict.verdict,
+    auditId: `audit-${model}-${peerId}`, parsedProbeCount: 100, probeCount: 100,
+    correctProbeCount: 78, incorrectProbeCount: 22, correctRate: 0.78, requestCount: 10,
+    cost: emptyAuditCostSummary(),
+    evidencePath: join(tmpdir(), `first-audit-${model}-${peerId.slice(0, 8)}.json`), evidenceHash: `0x${'ab'.repeat(32)}`,
+    stats: { ...verdict.stats, selfCoverage: 1 }, responseAuthVerified: true, outcomeReason: null,
+    // As a real summary: its earliest request, here the (faked) time it was audited.
+    firstRequestAt: Math.floor(Date.now() / 1_000),
+  }
+}
+
+/** An assigned run whose one first audit is a close call, with the auditor removed during that audit. */
+async function removeDuringCloseCall(scenario: Scenario): Promise<void> {
+  scenario.assigned = true
+  scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
+  let approved = true
+  scenario.approved = async () => approved
+  const realNow = Date.now
+  scenario.firstResult = closeCallResult
+  scenario.audit = async () => {
+    // The owner removes the auditor during the first audit; the gate reads it again after its minute.
+    approved = false
+    Date.now = () => realNow() + 120_000
+  }
+  await scenario.run()
+}
+
+test('assigned mode: a removal during a close call\'s first audit starts no extension, and the close call stays pending', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  await removeDuringCloseCall(scenario)
+  assert.deepEqual(scenario.log.filter((line) => line.startsWith('audit ')), ['audit model-a aa'], scenario.log.join('\n'))
+  assert.ok(scenario.approvalReads >= 2, `approval read ${scenario.approvalReads} times`)
+  const files = await readdir(scenario.evidenceDir, { recursive: true })
+  const summaryFile = files.find((file) => file.includes('model-a') && file.endsWith('summary.json'))
+  assert.ok(summaryFile, files.join('\n'))
+  const summary = JSON.parse(await readFile(join(scenario.evidenceDir, summaryFile), 'utf8')) as {
+    results: Array<{ peerId: string; extensionPending?: { reason: string }; extension?: unknown }>
+  }
+  assert.equal(summary.results.length, 1)
+  assert.ok(summary.results[0]!.extensionPending, JSON.stringify(summary.results[0]))
+  assert.equal(summary.results[0]!.extension, undefined)
+  assert.deepEqual(scenario.voided, [])
+}))
+
+test('assigned mode: a removal during a close call\'s first audit writes no extra-set reservation', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  await removeDuringCloseCall(scenario)
+  assert.deepEqual(scenario.extensionReservations, [])
+}))
+
+test('assigned mode: a removal while a seller task waits for the seller\'s slot starts no audit of it', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  // One seller offers both models, so model-b's task waits for model-a's audit of that seller.
+  scenario.assigned = true
+  let approved = true
+  scenario.approved = async () => approved
+  const realNow = Date.now
+  const auditingA = deferred()
+  scenario.build = async (model) => { if (model === 'model-b') await auditingA.promise }
+  scenario.audit = async (model) => {
+    if (model !== 'model-a') return
+    auditingA.resolve()
+    // Wait until model-b's lane has started: its seller task has then passed the check before the slot.
+    const laneStarted = async () => (await events(scenario).catch(() => []))
+      .some((event) => event.type === 'model-started' && event.model === 'model-b')
+    while (!(await laneStarted())) await new Promise((resolve) => setTimeout(resolve, 5))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    approved = false
+    Date.now = () => realNow() + 120_000
+  }
+  await scenario.run()
+  assert.deepEqual(scenario.log.filter((line) => line.startsWith('audit ')), ['audit model-a aa'], scenario.log.join('\n'))
+  const final = await status(scenario)
+  assert.equal(final.failures, 0)
+  assert.equal(final.queuedAudits, 0)
+}))
+
+test('a close call\'s extra set is reserved for the reference its first audit was asked', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.snapshots = [snapshot([seller('aa'.repeat(20), ['model-a'])])]
+  scenario.firstResult = closeCallResult
+  await scenario.run()
+  assert.deepEqual(scenario.extensionFirstReferenceIds, ['first-reference:first-audit-model-a-aaaaaaaa.json'])
+}))
+
+test('a close call asked on a set a submit has since published is finished: no build, no audit, and given up for good', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  // A targeted run opens no audit window, like a confirmation: its close call's extra set can't run.
+  const peer = 'aa'.repeat(20)
+  scenario.snapshots = [snapshot([seller(peer, ['model-a'])])]
+  scenario.firstResult = closeCallResult
+  await scenario.run({ peer })
+  assert.deepEqual(scenario.log.filter((line) => line.startsWith('audit ')), ['audit model-a aa', 'audit model-a aa extension'])
+  // A submit then publishes the set its first audit was asked.
+  scenario.retiredReferenceIds.add('first-reference:first-audit-model-a-aaaaaaaa.json')
+  scenario.log.length = 0
+  scenario.extensionReservations.length = 0
+  await scenario.run({ peer })
+  assert.deepEqual(scenario.log.filter((line) => /^(build|audit) /.test(line)), [], scenario.log.join('\n'))
+  assert.deepEqual(scenario.extensionReservations, [])
+  const giveUps = await readRetryGiveUps(scenario.evidenceDir, EPOCH)
+  assert.deepEqual(giveUps.map((entry) => [entry.model, entry.extraQuestionsPublished]), [['model-a', true]])
+}))
+
+test('a confirmation close call asked on a set a submit has since published is audited again from the start, up to its attempt limit', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const peer = 'aa'.repeat(20)
+  scenario.snapshots = [snapshot([{ ...seller(peer, ['model-a']), onChainAgentId: 5 } as PeerInfo])]
+  scenario.confirmations = [{ model: 'model-a', agentId: '5' }]
+  scenario.confirmationsWaitOnDiff = true
+  scenario.firstResult = closeCallResult
+  const run = () => scenario.run({ peer, confirm: true })
+  const audits = () => scenario.log.filter((line) => line.startsWith('audit '))
+  // Run 1: the confirmation is a close call, and its extra set can't run.
+  await run()
+  assert.deepEqual(audits(), ['audit model-a aa', 'audit model-a aa extension'])
+  // A submit then publishes the set its first audit was asked. In this test every attempt ends as such a
+  // close call again, so it shows what bounds the re-audits.
+  scenario.retiredReferenceIds.add('first-reference:first-audit-model-a-aaaaaaaa.json')
+  scenario.reservation = () => ({ reference: {}, retired: true })
+  const realNow = Date.now
+  for (const attempt of [2, 3, 4]) {
+    scenario.log.length = 0
+    scenario.extensionReservations.length = 0
+    Date.now = () => realNow() + attempt * (CONFIRMATION_RECHECK_SPACING_SECONDS + 60) * 1_000
+    await run()
+    if (attempt <= CONFIRMATION_ATTEMPTS) {
+      // A new first audit on the current set: not resumed, no extra set of the published one.
+      assert.deepEqual(audits(), ['audit model-a aa', 'audit model-a aa extension'], `attempt ${attempt}: ${scenario.log.join('\n')}`)
+    } else {
+      assert.deepEqual(audits(), [], `after ${CONFIRMATION_ATTEMPTS} attempts nothing more is audited: ${scenario.log.join('\n')}`)
+    }
+  }
+  const cell = (await loadEpochState(scenario.evidenceDir, EPOCH)).cells.get(epochCellKey('model-a', peer))!
+  assert.equal(cell.attempts, CONFIRMATION_ATTEMPTS)
+  assert.equal(cell.action, 'done')
+  assert.equal(cell.state, 'undetermined')
+  assert.match(cell.result?.outcomeReason?.summary ?? '', /extra questions were published before they could be asked/)
+  assert.equal(cell.givenUp, undefined, 'never given up as a finished close call')
+}))
+
+test('a confirmation close call carried pending through later runs is one attempt: once its set is published it still gets fresh audits up to the limit', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const peer = 'aa'.repeat(20)
+  scenario.snapshots = [snapshot([{ ...seller(peer, ['model-a']), onChainAgentId: 5 } as PeerInfo])]
+  scenario.confirmations = [{ model: 'model-a', agentId: '5' }]
+  scenario.confirmationsWaitOnDiff = true
+  scenario.firstResult = closeCallResult
+  const realNow = Date.now
+  let minutes = 0
+  const run = async () => {
+    scenario.log.length = 0
+    minutes += 11
+    Date.now = () => realNow() + minutes * 60_000
+    const printed: string[] = []
+    const quiet = console.log
+    console.log = (...args: unknown[]) => { printed.push(args.join(' ')) }
+    try {
+      await scenario.run({ peer, confirm: true })
+    } finally {
+      console.log = quiet
+    }
+    return { audits: scenario.log.filter((line) => line.startsWith('audit ')), printed }
+  }
+  assert.deepEqual((await run()).audits, ['audit model-a aa', 'audit model-a aa extension'])
+  // Two more runs carry the close call on, and its extra set fails again each time.
+  for (let carry = 0; carry < 2; carry += 1) assert.deepEqual((await run()).audits, ['audit model-a aa extension'])
+  let cell = (await loadEpochState(scenario.evidenceDir, EPOCH)).cells.get(epochCellKey('model-a', peer))!
+  assert.equal(cell.attempts, 1, 'one audit so far, written into three summaries')
+  // A submit then publishes its set: the seller still gets fresh audits, attempts 2 and 3.
+  scenario.retiredReferenceIds.add('first-reference:first-audit-model-a-aaaaaaaa.json')
+  const afterRetire = await run()
+  assert.ok(afterRetire.printed.some((line) => /audited again on new questions \(attempt 1 of 3 used\)/.test(line)), afterRetire.printed.join('\n'))
+  assert.deepEqual(afterRetire.audits, ['audit model-a aa', 'audit model-a aa extension'])
+  assert.deepEqual((await run()).audits, ['audit model-a aa', 'audit model-a aa extension'])
+  assert.deepEqual((await run()).audits, [])
+  cell = (await loadEpochState(scenario.evidenceDir, EPOCH)).cells.get(epochCellKey('model-a', peer))!
+  assert.equal(cell.attempts, CONFIRMATION_ATTEMPTS)
+  assert.equal(cell.action, 'done')
+}))
+
+test('a confirmation is never offered a first look\'s attempt: it is a new audit on its own reservation, and the first look\'s is kept', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const peer = 'aa'.repeat(20)
+  scenario.snapshots = [snapshot([{ ...seller(peer, ['model-a']), onChainAgentId: 5 } as PeerInfo])]
+  // Run 1, a first look: the seller's connection breaks; its UNDETERMINED would be resumed later this epoch.
+  scenario.firstResult = (model, peerId) => ({
+    ...closeCallResult(model, peerId), status: 'UNDETERMINED', responseAuthVerified: false,
+    outcomeReason: { code: 'transport_error', summary: 'connection reset', retryable: true, source: 'transport', affectedBatchCount: 1, totalBatchCount: 10, nextAction: 'retry later' },
+  })
+  await scenario.run({ peer })
+  scenario.log.length = 0
+  // Run 2: a DIFF now waits for this auditor to confirm. The first look's set was asked of the seller already.
+  const realNow = Date.now
+  Date.now = () => realNow() + (SELLER_RETRY_SPACING_SECONDS + 60) * 1_000
+  scenario.confirmations = [{ model: 'model-a', agentId: '5' }]
+  scenario.confirmationsWaitOnDiff = true
+  scenario.reservation = () => ({ reference: { referenceId: 'first-reference:first-audit-model-a-aaaaaaaa.json', queryProfile: FIXTURE_QUERY_PROFILE, probes: [{ id: 'p1' }] }, retired: false })
+  scenario.reservationLog.length = 0
+  scenario.log.length = 0
+  await scenario.run({ peer, confirm: true })
+  const audits = scenario.log.filter((line) => line.startsWith('audit '))
+  assert.ok(audits.length > 0 && audits.every((line) => !line.endsWith(' resume')), scenario.log.join('\n'))
+  // What happens: retry material is picked by the report it was made for, so the first look's attempt is not offered.
+  // The confirmation reserves its own audit on the epoch's one shared set (the same questions, asked in full), and
+  // the first look's reservation is not voided: it stays the first look's.
+  assert.deepEqual(scenario.reservationLog, [`reserve audit-model-a-${peer}-2 reference-model-a`])
+  assert.deepEqual(scenario.voided, [])
+}))
+
+test('a retry whose set a submit published after the plan is not resumed: a new audit on the current set, the old reservation voided', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const peer = 'aa'.repeat(20)
+  scenario.snapshots = [snapshot([seller(peer, ['model-a'])])]
+  // Run 1: the seller's connection breaks; its UNDETERMINED is retried later this epoch.
+  scenario.firstResult = (model, peerId) => ({
+    ...closeCallResult(model, peerId), status: 'UNDETERMINED', responseAuthVerified: false,
+    outcomeReason: { code: 'transport_error', summary: 'connection reset', retryable: true, source: 'transport', affectedBatchCount: 1, totalBatchCount: 10, nextAction: 'retry later' },
+  })
+  await scenario.run()
+  scenario.log.length = 0
+  // Run 2, once the retry is due: its plan resumes the partial audit; by the seller's turn the set is published.
+  const realNow = Date.now
+  Date.now = () => realNow() + (SELLER_RETRY_SPACING_SECONDS + 60) * 1_000
+  const reference = { referenceId: 'first-reference:first-audit-model-a-aaaaaaaa.json', queryProfile: FIXTURE_QUERY_PROFILE, probes: [{ id: 'p1' }] }
+  scenario.reservation = (call) => ({ reference, retired: call > 0 })
+  await scenario.run()
+  assert.equal(scenario.reservationReads, 2, 'read by the plan and again at the seller\'s turn')
+  assert.deepEqual(scenario.log.filter((line) => line.startsWith('audit ')), ['audit model-a aa'], scenario.log.join('\n'))
+  assert.deepEqual(scenario.voided, [`audit-model-a-${peer}-1`])
+}))
+
+test('assigned mode: an approval that cannot be read never stops a run', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.assigned = true
+  scenario.approved = async () => { throw new Error('rpc down') }
+  await scenario.run()
+  assert.ok(scenario.log.includes('audited model-a aa'), scenario.log.join('\n'))
+  assert.ok(scenario.log.includes('audited model-b aa'), scenario.log.join('\n'))
+}))
+
+test('a seller whose DIFF was recorded last epoch is held: not audited, while the other seller is', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.clientAvailable = true
+  scenario.snapshots = [snapshot([
+    { ...seller('aa'.repeat(20), ['model-a']), onChainAgentId: 5 } as PeerInfo,
+    { ...seller('bb'.repeat(20), ['model-a']), onChainAgentId: 6 } as PeerInfo,
+  ])]
+  scenario.recordedDiffs.set(5, BigInt(EPOCH) - 1n)
+  // A DIFF recorded this epoch is the third-opinion rule's, not the hold's.
+  scenario.recordedDiffs.set(6, BigInt(EPOCH))
+  await scenario.run()
+  assert.ok(scenario.log.includes('audited model-a bb'), scenario.log.join('\n'))
+  assert.ok(!scenario.log.some((line) => line.endsWith('model-a aa')), scenario.log.join('\n'))
+}))
+
+test('a held seller is still audited to confirm another auditor\'s repeat DIFF; a held seller with no confirmation is not', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.clientAvailable = true
+  scenario.confirmations = [{ model: 'model-a', agentId: '5' }]
+  scenario.confirmationsWaitOnDiff = true
+  scenario.snapshots = [snapshot([
+    { ...seller('aa'.repeat(20), ['model-a']), onChainAgentId: 5 } as PeerInfo,
+    { ...seller('bb'.repeat(20), ['model-a']), onChainAgentId: 6 } as PeerInfo,
+  ])]
+  scenario.recordedDiffs.set(5, BigInt(EPOCH) - 1n)
+  scenario.recordedDiffs.set(6, BigInt(EPOCH) - 1n)
+  await scenario.run({ confirm: true })
+  assert.ok(scenario.log.includes('audited model-a aa'), scenario.log.join('\n'))
+  assert.ok(!scenario.log.some((line) => line.endsWith('model-a bb')), scenario.log.join('\n'))
+}))
+
+test('a seller is audited again two epochs after its DIFF, once the hold is over', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.clientAvailable = true
+  scenario.snapshots = [snapshot([{ ...seller('aa'.repeat(20), ['model-a']), onChainAgentId: 5 } as PeerInfo])]
+  scenario.recordedDiffs.set(5, BigInt(EPOCH) - 2n)
+  await scenario.run()
+  assert.ok(scenario.log.includes('audited model-a aa'), scenario.log.join('\n'))
+}))
+
+test('--all never asks for the approval: an unapproved auditor can try an audit', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.clientAvailable = true
+  scenario.approved = async () => false
+  await scenario.run()
+  assert.equal(scenario.approvalReads, 0)
+  assert.ok(scenario.log.includes('audited model-a aa'), scenario.log.join('\n'))
+}))
+
+test('the command\'s exit code: a failure in round 1 that round 2 finishes is 0, a failure in the last round is 1', async () => {
+  const { runCommandExitCode, runVerifierRounds } = await import('./run.js')
+  const quiet = () => undefined
+  const rounds = (...outcomes: VerifierRoundOutcome[]) => (round: number) => Promise.resolve(outcomes[round - 1]!)
+  const finishedLater = await runVerifierRounds(3, rounds(
+    { left: 1, secondsLeftInEpoch: 86_400, failed: true, enrollmentFailures: new Map() },
+    { left: 0, secondsLeftInEpoch: 86_400, failed: false, enrollmentFailures: new Map() },
+  ), quiet)
+  assert.equal(runCommandExitCode(finishedLater), 0)
+  const failedLast = await runVerifierRounds(2, rounds(
+    { left: 1, secondsLeftInEpoch: 86_400, failed: false, enrollmentFailures: new Map() },
+    { left: 1, secondsLeftInEpoch: 86_400, failed: true, enrollmentFailures: new Map() },
+  ), quiet)
+  assert.equal(runCommandExitCode(failedLast), 1)
+  assert.equal(runCommandExitCode({ failed: false, enrollmentFailures: new Map([['model-a', 'out of credit']]) }), 1)
+  assert.equal(runCommandExitCode(null), 0)
+})
+
+test('--fresh does not reopen a closed window: its questions may be public, and the run says so', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  scenario.snapshots = [snapshot([{ ...seller('aa'.repeat(20), ['model-a']), onChainAgentId: 5 } as PeerInfo])]
+  await scenario.run()
+  assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'closed')
+
+  scenario.log.length = 0
+  const printed: string[] = []
+  const quiet = console.log
+  console.log = (...args: unknown[]) => { printed.push(args.join(' ')) }
+  try {
+    await scenario.run({ fresh: true })
+  } finally {
+    console.log = quiet
+  }
+  assert.ok(!scenario.log.some((line) => line.startsWith('audit model-a')), scenario.log.join('\n'))
+  assert.ok(printed.some((line) => /model-a: --fresh does not audit it again: its audit window closed earlier this epoch/.test(line)), printed.join('\n'))
+}))
+
+test('a waiting extra set answers a report only for a confirmation of that report fresh for it; otherwise a new audit', LANE_TIMEOUT, async () => {
+  const peer = 'aa'.repeat(20)
+  const now = Math.floor(Date.now() / 1_000)
+  // [the first set's earliest request, a report waits, its time in the second run, what the second run asks]
+  const cases: Array<[string, number | null, boolean, number, string[], number?]> = [
+    ['fresh, same report', now, true, now - 7_200, ['audit model-a aa extension']],
+    ['stale for the report', now - 7_200, true, now - 7_200, ['audit model-a aa', 'audit model-a aa extension']],
+    ['no time', null, true, now - 7_200, ['audit model-a aa', 'audit model-a aa extension']],
+    ['another report now', now, true, now - 3_600 * 3, ['audit model-a aa', 'audit model-a aa extension']],
+    // The first set is fresh, but an extra set already pooled with it is from before the cutoff.
+    ['stale second set', now, true, now - 7_200, ['audit model-a aa', 'audit model-a aa extension'], now - 7_200],
+  ]
+  for (const [label, firstRequestAt, waits, laterReportedAt, expected, pooledAt] of cases) {
+    await withScenario(async (scenario) => {
+      scenario.snapshots = [snapshot([{ ...seller(peer, ['model-a']), onChainAgentId: 5 } as PeerInfo])]
+      scenario.confirmations = waits ? [{ model: 'model-a', agentId: '5' }] : []
+      scenario.confirmationsWaitOnDiff = waits
+      scenario.firstReportedAt = now - 7_200
+      scenario.firstResult = (model, peerId) => {
+        const { firstRequestAt: _time, ...rest } = closeCallResult(model, peerId)
+        // A first extra set already pooled, still a close call, so a second extra set is waited for.
+        const pooled = pooledAt === undefined ? {} : {
+          extension: {
+            rule: 'kbf-extension-v2', auditId: 'pooled-set', status: 'UNDETERMINED', referenceId: 'ref-2', probeCount: 100, parsedProbeCount: 100,
+            correctProbeCount: 78, responseAuthVerified: true, stats: rest['stats'], cost: emptyAuditCostSummary(), evidencePath: '/x', evidenceHash: '0x01',
+            firstLook: { status: 'UNDETERMINED', pValue: 0.04 }, firstRequestAt: pooledAt,
+            pooled: { selfHamming: 60, selfTotal: 600, targetHamming: 44, targetTotal: 200, pValueBinomial: 0.04, verdict: 'UNDETERMINED', verdictReason: null, extendNext: true },
+          },
+        }
+        return firstRequestAt === null ? { ...rest, ...pooled } : { ...rest, ...pooled, firstRequestAt }
+      }
+      await scenario.run({ peer, confirm: true })
+      scenario.log.length = 0
+      scenario.firstReportedAt = laterReportedAt
+      await scenario.run({ peer, confirm: true })
+      assert.deepEqual(scenario.log.filter((line) => line.startsWith('audit ')), expected, label)
+    })
+  }
+  // With no report waiting, a first look's close call keeps its extra set whatever its time.
+  await withScenario(async (scenario) => {
+    scenario.snapshots = [snapshot([seller(peer, ['model-a'])])]
+    scenario.firstResult = (model, peerId) => ({ ...closeCallResult(model, peerId), firstRequestAt: now - 86_400 })
+    await scenario.run()
+    scenario.log.length = 0
+    await scenario.run()
+    assert.deepEqual(scenario.log.filter((line) => line.startsWith('audit ')), ['audit model-a aa extension'])
+  })
+})
+
+/**
+ * Reports A, B, A for one seller: each report is planned by its own cell (result, attempts and spacing), first looks
+ * apart. One scenario per point, each a few runs with the clock moved on between them.
+ */
+test('a FLIPS that cannot run is the auditor\'s failure: retried on the auditor\'s attempts, and on the last one no result, so the seller ends SAME', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const peer = 'aa'.repeat(20)
+  scenario.snapshots = [snapshot([seller(peer, ['model-a'])])]
+  const same = (model: string, peerId: string) => {
+    const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
+    return { ...closeCallResult(model, peerId), status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 }, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1 }
+  }
+  scenario.firstResult = same
+  // The FLIPS reference is down on every attempt: where FLIPS counts the audit fails with the auditor's text, unless the
+  // run marked it the auditor's last attempt, where FLIPS has no result and the questions' SAME stands.
+  scenario.audit = async () => {
+    if (!scenario.lastAuditorAttempts.at(-1)) throw new Error(`${FLIPS_AUDITOR_FAILURE}: reference down`)
+  }
+  const realNow = Date.now
+  const step = SELLER_RETRY_SPACING_SECONDS + 60
+  const cell = async () => (await loadEpochState(scenario.evidenceDir, EPOCH)).ordinaryCells?.get(epochCellKey('model-a', peer))
+  for (const index of [0, 1, 2]) {
+    Date.now = () => realNow() + index * step * 1_000
+    try {
+      await scenario.run()
+    } finally {
+      Date.now = realNow
+    }
+    if (index < 2) {
+      const failed = await cell()
+      // Blamed on the auditor: never one of the seller's attempts.
+      assert.deepEqual([failed?.state, failed?.blame, failed?.attempts, failed?.auditorAttempts, failed?.action], ['failed', 'auditor', 0, index + 1, 'retry'])
+    }
+  }
+  assert.deepEqual(scenario.lastAuditorAttempts, [false, false, true])
+  const done = await cell()
+  assert.deepEqual([done?.state, done?.action], ['same', 'done'], 'the seller ends SAME')
+}))
+
+test('a confirmation of FLIPS whose reference is not whole is not started: the auditor\'s attempt, never done, holding no window; it runs without FLIPS on the last attempt only when the report names another test', LANE_TIMEOUT, async () => {
+  const peer = 'aa'.repeat(20)
+  const ordinary = 'bb'.repeat(20)
+  const now = Math.floor(Date.now() / 1_000)
+  const step = Math.max(CONFIRMATION_RECHECK_SPACING_SECONDS, SELLER_RETRY_SPACING_SECONDS) + 60
+  const same = (model: string, peerId: string) => {
+    const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
+    return { ...closeCallResult(model, peerId), status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 }, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1 }
+  }
+  type Cell = Awaited<ReturnType<typeof loadEpochState>>['ordinaryCells'] extends Map<string, infer C> | undefined ? C | undefined : never
+  const scenarioFor = async (checks: string[]): Promise<Cell[]> => {
+   const runs: Cell[] = []
+   await withScenario(async (scenario) => {
+    scenario.snapshots = [snapshot([{ ...seller(peer, ['model-a']), onChainAgentId: 5 } as PeerInfo, seller(ordinary, ['model-a'])])]
+    scenario.firstResult = same
+    scenario.confirmations = [{ model: 'model-a', agentId: '5' }]
+    scenario.confirmationsWaitOnDiff = true
+    scenario.firstReportedAt = now - 7_200
+    scenario.firstChecks = checks
+    // As verifyModelTarget does with a confirm-stage reference that is not whole (`flipsReferenceDecision`): the
+    // confirmation is not started; on the auditor's last attempt it runs only when the report names another test.
+    const onlyFlips = checks.every((check) => check === 'flips')
+    scenario.audit = async (_model, peerId) => {
+      if (peerId === peer && (onlyFlips || !scenario.lastAuditorAttempts.at(-1))) throw new Error(`${FLIPS_AUDITOR_FAILURE}: ${FLIPS_WAITING_FOR_REFERENCE}`)
+    }
+    const realNow = Date.now
+    const cell = async () => (await loadEpochState(scenario.evidenceDir, EPOCH)).reportCells?.get(reportCellKey('model-a', peer, reportKey('model-a', now - 7_200, checks)))
+    for (const index of [0, 1, 2, 3]) {
+      Date.now = () => realNow() + index * step * 1_000
+      try {
+        await scenario.run({ confirm: true })
+      } finally {
+        Date.now = realNow
+      }
+      runs.push(await cell())
+    }
+    // The ordinary seller's first look closed the model's window in the first run: the confirmation held nothing.
+    assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'closed')
+   })
+   return runs
+  }
+  // A report only FLIPS flagged: not started in every run, counted on the auditor's side only, never done.
+  const onlyFlips = await scenarioFor(['flips'])
+  assert.deepEqual(onlyFlips.map((cell) => [cell?.attempts, cell?.blame, cell?.action]), [[0, 'auditor', 'retry'], [0, 'auditor', 'retry'], [0, 'auditor', 'retry'], [0, 'auditor', 'retry']])
+  assert.match(onlyFlips.at(-1)?.reason ?? '', /waiting for its reference/)
+  // A report that names the questions too: on the auditor's third attempt it runs without FLIPS, and its result stands.
+  const both = await scenarioFor(['kbf', 'flips'])
+  assert.deepEqual(both.slice(0, 2).map((cell) => [cell?.attempts, cell?.blame, cell?.action]), [[0, 'auditor', 'retry'], [0, 'auditor', 'retry']])
+  assert.notEqual(both[2]?.state, 'failed', 'the last attempt ran')
+})
+
+test('reports A, B, A: each report keeps its own result, attempts and spacing; first looks answer none', LANE_TIMEOUT, async () => {
+  const peer = 'aa'.repeat(20)
+  const now = Math.floor(Date.now() / 1_000)
+  const A = now - 7_200
+  const B = now - 7_000
+  const step = Math.max(CONFIRMATION_RECHECK_SPACING_SECONDS, SELLER_RETRY_SPACING_SECONDS) + 60
+  const undecided = (model: string, peerId: string) => ({
+    ...closeCallResult(model, peerId), status: 'UNDETERMINED', responseAuthVerified: false,
+    outcomeReason: { code: 'transport_error', summary: 'connection reset', retryable: true, source: 'transport', affectedBatchCount: 1, totalBatchCount: 10, nextAction: 'retry later' },
+  })
+  const decided = (model: string, peerId: string) => {
+    const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
+    return { ...closeCallResult(model, peerId), status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 }, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1 }
+  }
+  const scenarioWith = async (body: (input: {
+    scenario: Scenario
+    run: (input: { report: number | null; at: number }) => Promise<string[]>
+    attempts: (report: number) => Promise<number | undefined>
+  }) => Promise<void>) => withScenario(async (scenario) => {
+    scenario.snapshots = [snapshot([{ ...seller(peer, ['model-a']), onChainAgentId: 5 } as PeerInfo])]
+    const realNow = Date.now
+    const run = async ({ report, at }: { report: number | null; at: number }) => {
+      scenario.log.length = 0
+      scenario.confirmations = report === null ? [] : [{ model: 'model-a', agentId: '5' }]
+      scenario.confirmationsWaitOnDiff = report !== null
+      scenario.firstReportedAt = report ?? 0
+      Date.now = () => realNow() + at * 1_000
+      try {
+        await scenario.run({ peer, confirm: true })
+      } finally {
+        Date.now = realNow
+      }
+      return scenario.log.filter((line) => line.startsWith('audit '))
+    }
+    const attempts = async (report: number) => (await loadEpochState(scenario.evidenceDir, EPOCH))
+      .reportCells?.get(reportCellKey('model-a', peer, reportKey('model-a', report, ['kbf'])))?.attempts
+    await body({ scenario, run, attempts })
+  })
+
+  // A, then B, then A again: A's second attempt is A's own, B's attempt counts on B only.
+  await scenarioWith(async ({ scenario, run, attempts }) => {
+    scenario.firstResult = undecided
+    scenario.reservation = () => ({ reference: { referenceId: 'first-reference:first-audit-model-a-aaaaaaaa.json', queryProfile: FIXTURE_QUERY_PROFILE, probes: [{ id: 'p1' }] }, retired: false })
+    assert.equal((await run({ report: A, at: 0 })).length > 0, true)
+    // B a little later: a new report starts at zero, whatever A used.
+    assert.equal((await run({ report: B, at: step - 30 })).length > 0, true)
+    assert.deepEqual([await attempts(A), await attempts(B)], [1, 1])
+    // A waits again one spacing after its own last attempt, though B's was only 30 seconds before: A is planned, and
+    // it resumes A's own attempt, never B's.
+    const third = await run({ report: A, at: step })
+    assert.deepEqual(third, ['audit model-a aa resume'], 'A\'s own attempt is resumed')
+    assert.deepEqual(scenario.voided, [], 'B\'s reservation is B\'s: nothing is closed')
+    assert.equal(await attempts(A), 2)
+    assert.equal(await attempts(B), 1)
+    await run({ report: A, at: 2 * step })
+    assert.equal(await attempts(A), CONFIRMATION_ATTEMPTS)
+    // A's attempts are used up: the seller is held for A, although B has attempts left.
+    assert.deepEqual(await run({ report: A, at: 3 * step }), [])
+    assert.equal(await attempts(B), 1)
+  })
+  // A report whose every attempt failed stops at the confirmation limit too.
+  await scenarioWith(async ({ scenario, run, attempts }) => {
+    scenario.audit = async () => { throw new Error('connection reset by the seller') }
+    for (const index of [0, 1, 2]) await run({ report: A, at: index * step })
+    assert.equal(await attempts(A), CONFIRMATION_ATTEMPTS, 'each failure counts on A')
+    assert.deepEqual(await run({ report: A, at: 3 * step }), [], 'and then the seller is not audited for A again')
+  })
+  // B's decided result never answers A; A's own decided, fresh result does, with no new audit.
+  await scenarioWith(async ({ scenario, run }) => {
+    scenario.firstResult = decided
+    await run({ report: B, at: 0 })
+    assert.equal((await run({ report: A, at: step })).length > 0, true, 'B\'s result does not answer A')
+    assert.deepEqual(await run({ report: A, at: 2 * step }), [], 'A\'s own decided result answers A')
+  })
+  // A first look whose evidence cannot be read is audited again within the ordinary attempts, then left done: its
+  // result could never be sent.
+  await scenarioWith(async ({ scenario, run }) => {
+    scenario.firstResult = (model: string, peerId: string) => ({ ...decided(model, peerId), evidencePath: join(tmpdir(), `gone-first-${model}-${peerId.slice(0, 8)}.json`) })
+    assert.equal((await run({ report: null, at: 0 })).length > 0, true)
+    assert.deepEqual(await run({ report: null, at: 30 }), [], 'not before the retry spacing')
+    // Audited again, now with evidence that reads: the seller is done.
+    scenario.firstResult = decided
+    assert.equal((await run({ report: null, at: step })).length > 0, true, 'audited again: its evidence cannot be read')
+    assert.deepEqual(await run({ report: null, at: 2 * step }), [], 'a readable result: done')
+  })
+  // A's decided result whose evidence cannot be read answers nothing: A is audited again (spaced), the seller's later
+  // failures count toward A's limit as if there were no result, and then A is finished.
+  await scenarioWith(async ({ scenario, run, attempts }) => {
+    scenario.firstResult = (model: string, peerId: string) => ({ ...decided(model, peerId), evidencePath: join(tmpdir(), `gone-${model}-${peerId.slice(0, 8)}.json`) })
+    await run({ report: A, at: 0 })
+    assert.equal(await attempts(A), 1)
+    assert.deepEqual(await run({ report: A, at: 30 }), [], 'not again before its spacing')
+    scenario.audit = async () => { throw new Error('connection reset by the seller') }
+    assert.equal((await run({ report: A, at: step })).length > 0, true, 'reopened: the unreadable result answers nothing')
+    assert.equal((await run({ report: A, at: 2 * step })).length > 0, true)
+    assert.equal(await attempts(A), CONFIRMATION_ATTEMPTS, 'the later failures count on A')
+    assert.deepEqual(await run({ report: A, at: 3 * step }), [], 'A is finished: the seller is not audited for it again')
+  })
+  // A's UNDETERMINED of the auditor's own making whose evidence cannot be read: the plan keeps it 'retry' (only the
+  // seller's attempts finish a report), so the auditor's own cap ends it: three auditor attempts, then not again.
+  await scenarioWith(async ({ scenario, run }) => {
+    scenario.firstResult = (model: string, peerId: string) => ({
+      ...closeCallResult(model, peerId), status: 'UNDETERMINED', responseAuthVerified: false,
+      outcomeReason: { code: 'policy_rejected', summary: 'the seller is outside your buyer routing policy', retryable: true, source: 'verifier', affectedBatchCount: 1, totalBatchCount: 10, nextAction: 'retry later' },
+      evidencePath: join(tmpdir(), `gone-auditor-${model}-${peerId.slice(0, 8)}.json`),
+    })
+    for (const index of [0, 1, 2]) assert.equal((await run({ report: A, at: index * step })).length > 0, true, `auditor attempt ${index + 1}`)
+    const cell = (await loadEpochState(scenario.evidenceDir, EPOCH)).reportCells?.get(reportCellKey('model-a', peer, reportKey('model-a', A, ['kbf'])))
+    assert.deepEqual([cell?.attempts, cell?.auditorAttempts, cell?.action], [0, AUDITOR_FAILURE_ATTEMPTS, 'retry'])
+    assert.deepEqual(await run({ report: A, at: 3 * step }), [], 'capped by the auditor\'s attempts, whatever the action')
+  })
+  // A finished first look answers no report, and two failed first looks leave A at zero.
+  await scenarioWith(async ({ scenario, run, attempts }) => {
+    scenario.firstResult = decided
+    await run({ report: null, at: 0 })
+    assert.equal((await run({ report: A, at: step })).length > 0, true, 'a first look does not answer A')
+    assert.equal(await attempts(A), 1)
+  })
+  await scenarioWith(async ({ scenario, run, attempts }) => {
+    scenario.audit = async () => { throw new Error('connection reset by the seller') }
+    await run({ report: null, at: 0 })
+    await run({ report: null, at: step })
+    scenario.audit = async () => undefined
+    scenario.firstResult = undecided
+    assert.equal((await run({ report: A, at: 2 * step })).length > 0, true)
+    assert.equal(await attempts(A), 1, 'A starts at zero: the first looks\' failures are theirs')
+  })
+})
+
+test('in an ordinary window, a first look with a DIFF whose evidence cannot be read keeps the window open, is audited again after the spacing, and its new result closes it', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const peer = 'aa'.repeat(20)
+  scenario.snapshots = [snapshot([seller(peer, ['model-a'])])]
+  const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, (_, index) => (index < 60 ? 0 : 1)) })
+  assert.equal(verdict.verdict, 'DIFF')
+  const diff = (model: string, peerId: string) => ({
+    ...closeCallResult(model, peerId), status: 'DIFF', questionsStatus: 'DIFF', stats: { ...verdict.stats, selfCoverage: 1 },
+    correctProbeCount: 40, incorrectProbeCount: 60, correctRate: 0.4,
+  })
+  const realNow = Date.now
+  const runAt = async (at: number) => {
+    scenario.log.length = 0
+    Date.now = () => realNow() + at * 1_000
+    try {
+      await scenario.run()
+    } finally {
+      Date.now = realNow
+    }
+    return scenario.log.filter((line) => line.startsWith('audit '))
+  }
+  // The first look's DIFF is on file, but its evidence cannot be read: submit would refuse it.
+  scenario.firstResult = (model: string, peerId: string) => ({ ...diff(model, peerId), evidencePath: join(tmpdir(), `gone-window-${model}-${peerId.slice(0, 8)}.json`) })
+  assert.equal((await runAt(0)).length > 0, true)
+  assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'open', 'the window waits for the seller to be audited again')
+  assert.deepEqual(await runAt(30), [], 'not before the retry spacing')
+  // After the spacing it is audited again in its window, now with readable evidence, and the window closes.
+  scenario.firstResult = diff
+  const step = SELLER_RETRY_SPACING_SECONDS + 60
+  assert.equal((await runAt(step)).length > 0, true, 'audited again in its window')
+  assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'closed')
+}))
+
+test('a window closes on a finished confirmation: a first look due a retry whose seller the other auditor\'s report took over never holds it to the end of the epoch', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const peer = 'aa'.repeat(20)
+  const other = 'bb'.repeat(20)
+  const now = Math.floor(Date.now() / 1_000)
+  const step = Math.max(CONFIRMATION_RECHECK_SPACING_SECONDS, SELLER_RETRY_SPACING_SECONDS) + 60
+  scenario.snapshots = [snapshot([{ ...seller(peer, ['model-a']), onChainAgentId: 5 } as PeerInfo, seller(other, ['model-a'])])]
+  const decided = (model: string, peerId: string) => {
+    const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
+    return { ...closeCallResult(model, peerId), status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 }, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1 }
+  }
+  // The first look of one seller fails on the seller's side and is due a retry; the other seller's is decided.
+  scenario.firstResult = (model: string, peerId: string) => (peerId === peer
+    ? { ...closeCallResult(model, peerId), status: 'UNDETERMINED', responseAuthVerified: false, outcomeReason: { code: 'transport_error', summary: 'connection reset', retryable: true, source: 'transport', affectedBatchCount: 1, totalBatchCount: 10, nextAction: 'retry later' } }
+    : decided(model, peerId))
+  const realNow = Date.now
+  const runAt = async (at: number, confirm: boolean) => {
+    Date.now = () => realNow() + at * 1_000
+    try {
+      await scenario.run(confirm ? { confirm: true } : {})
+    } finally {
+      Date.now = realNow
+    }
+  }
+  await runAt(0, false)
+  assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'open', 'its first look is due a retry')
+  // The other auditor's DIFF on that seller: the planner audits it by the report's own cell from now on, and its first
+  // look is never retried. The confirmation decides: the window closes on it.
+  scenario.confirmations = [{ model: 'model-a', agentId: '5' }]
+  scenario.confirmationsWaitOnDiff = true
+  scenario.firstReportedAt = now - 7_200
+  scenario.firstResult = decided
+  await runAt(step, true)
+  const ordinary = (await loadEpochState(scenario.evidenceDir, EPOCH)).ordinaryCells?.get(epochCellKey('model-a', peer))
+  assert.equal(ordinary?.action, 'retry', 'the first look itself is still the retry it was')
+  assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'closed', 'closed on the finished confirmation, not held to the end of the epoch')
+}))
+
+test('a confirmation waiting for its close call\'s extra questions holds the window, so the next submit does not publish its set', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const peer = 'aa'.repeat(20)
+  const other = 'bb'.repeat(20)
+  const now = Math.floor(Date.now() / 1_000)
+  scenario.snapshots = [snapshot([{ ...seller(peer, ['model-a']), onChainAgentId: 5 } as PeerInfo, seller(other, ['model-a'])])]
+  scenario.confirmations = [{ model: 'model-a', agentId: '5' }]
+  scenario.confirmationsWaitOnDiff = true
+  scenario.firstReportedAt = now - 7_200
+  scenario.firstResult = (model: string, peerId: string) => {
+    const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, () => 1) })
+    const done = { ...closeCallResult(model, peerId), status: verdict.verdict, stats: { ...verdict.stats, selfCoverage: 1 }, correctProbeCount: 100, incorrectProbeCount: 0, correctRate: 1 }
+    // The confirmation is a close call waiting for its extra questions.
+    return peerId === peer ? { ...closeCallResult(model, peerId), status: 'UNDETERMINED', confirmsDiff: true, extensionPending: { reason: 'close call', since: new Date().toISOString() } } : done
+  }
+  await scenario.run({ confirm: true })
+  const latest = (await loadEpochState(scenario.evidenceDir, EPOCH)).cells.get(epochCellKey('model-a', peer))
+  assert.equal(latest?.action, 'extend')
+  assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'open', 'the window waits for the extra questions')
+}))
+
+test('a first look still to be recovered stops holding its window once a completed run did not plan its seller', LANE_TIMEOUT, () => withScenario(async (scenario) => {
+  const peer = 'aa'.repeat(20)
+  const other = 'bb'.repeat(20)
+  scenario.snapshots = [snapshot([seller(peer, ['model-a']), seller(other, ['model-a'])])]
+  const verdict = computeKbfVerdict({ selfHamming: 30, selfTotal: 300, minCoverage: 0.5, minDiffCoverage: 0.8, targetMatchVector: Array.from({ length: 100 }, (_, index) => (index < 60 ? 0 : 1)) })
+  const diff = (model: string, peerId: string) => ({
+    ...closeCallResult(model, peerId), status: 'DIFF', questionsStatus: 'DIFF', stats: { ...verdict.stats, selfCoverage: 1 },
+    correctProbeCount: 40, incorrectProbeCount: 60, correctRate: 0.4,
+    // The seller's evidence cannot be read; the other seller's can.
+    ...(peerId === peer ? { evidencePath: join(tmpdir(), `gone-left-${model}-${peerId.slice(0, 8)}.json`) } : {}),
+  })
+  scenario.firstResult = diff
+  const realNow = Date.now
+  const runAt = async (at: number) => {
+    Date.now = () => realNow() + at * 1_000
+    try {
+      await scenario.run()
+    } finally {
+      Date.now = realNow
+    }
+  }
+  await runAt(0)
+  assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'open', 'held for the recovery')
+  // A run's own times are the wall clock's: the first run is moved back by the spacing, so the next one is after it.
+  const step = SELLER_RETRY_SPACING_SECONDS + 60
+  for (const manifest of await runManifests(scenario)) {
+    const path = join(scenario.evidenceDir, 'runs', `${manifest.runId}.json`)
+    const back = (time: string) => new Date(Date.parse(time) - step * 1_000).toISOString()
+    await writeFile(path, JSON.stringify({ ...manifest, startedAt: back(manifest.startedAt), completedAt: back(manifest.completedAt) }))
+  }
+  // The seller stops offering the model: the buyer's fresh peer list, read once it is due again, no longer has it.
+  scenario.snapshots = [snapshot([{ ...seller(other, ['model-a']), lastSeen: Date.now() + step * 1_000 }])]
+  await runAt(step)
+  // From then on it is no longer waited for: the next close (this run's end, or the next run's start) closes the window.
+  if ((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state !== 'closed') await runAt(step + 60)
+  assert.equal((await readAuditWindow(scenario.evidenceDir, EPOCH, 'model-a'))?.state, 'closed', 'never held until the end of the epoch')
+}))
