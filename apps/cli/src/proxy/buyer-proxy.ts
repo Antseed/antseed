@@ -22,6 +22,7 @@ import {
   SELF_HEALTH_ERROR_STATUS,
   SELLER_SELF_HEALTH_FAILING_CODE,
   isFreeTierExhaustedResponse,
+  isFreeUnitBillingModel,
   computeTrustScore,
   decodeSweepRequest,
   faultAttributionOf,
@@ -1914,6 +1915,9 @@ export class BuyerProxy {
     // Trust is judged per model on every path (automatic, pinned, offer listing): a live DIFF
     // verdict on the offer's model cuts it to 10%.
     const modelTrust = this._modelTrust(peer, offer?.serviceId ?? null)
+    const hasPaidUnitBilling = offer ? this._offerHasPaidUnitBilling(peer, offer) : false
+    const isSpeech = offer?.type === 'speech'
+    const speechTokenPricingPaid = isSpeech && !this._offerHasZeroTokenPricing(peer, offer)
     return {
       peerId: peer.peerId,
       trustScore: modelTrust.trust,
@@ -1923,9 +1927,48 @@ export class BuyerProxy {
       outputUsdPerMillion: offer?.outputUsdPerMillion ?? null,
       cachedInputUsdPerMillion: offer?.cachedInputUsdPerMillion ?? null,
       imageUsdPerImage: offer?.maxImageUsdPerImage ?? offer?.minImageUsdPerImage ?? null,
+      ...(isSpeech ? { speechUsdPerCharacter: speechOfferUsdPerCharacter(offer) } : {}),
+      ...(speechTokenPricingPaid ? { speechTokenPricingPaid: true } : {}),
+      ...(hasPaidUnitBilling ? { hasPaidUnitBilling: true } : {}),
       unverifiedReason: this._unverifiedReason(peer),
       ...this._teeFacts(peer),
     }
+  }
+
+  /**
+   * Mirrors `buyer-core`'s `selectTokenPricing` + `isZeroTokenPricing` for
+   * unit-billed offers whose catalog entries omit token prices: true only when
+   * resolved input, output, and cached-input prices are all explicitly $0.
+   */
+  private _offerHasZeroTokenPricing(peer: PeerInfo, offer: NetworkServiceOffer): boolean {
+    const providerKey = Object.keys(peer.providerPricing ?? {})
+      .find((key) => key.toLowerCase() === offer.provider.toLowerCase())
+    const providerPricing = providerKey ? peer.providerPricing?.[providerKey] : undefined
+    const servicePricing = providerPricing?.services?.[offer.serviceId]
+    const defaults = providerPricing?.defaults
+    const input = servicePricing?.inputUsdPerMillion ?? defaults?.inputUsdPerMillion ?? peer.defaultInputUsdPerMillion
+    const output = servicePricing?.outputUsdPerMillion ?? defaults?.outputUsdPerMillion ?? peer.defaultOutputUsdPerMillion
+    const cached = servicePricing ? servicePricing.cachedInputUsdPerMillion : (defaults?.cachedInputUsdPerMillion ?? peer.defaultCachedInputUsdPerMillion)
+    return input === 0 && output === 0 && (cached === undefined || cached === 0)
+  }
+
+  /**
+   * True when any unit billing model announced for this offer's provider and
+   * service is non-free (covering multi-protocol services and unit components
+   * other than `output_images`, such as `input_images` or `input_characters`).
+   */
+  private _offerHasPaidUnitBilling(peer: PeerInfo, offer: NetworkServiceOffer): boolean {
+    const providerKey = Object.keys(peer.providerServiceUnitBillingModels ?? {})
+      .find((key) => key.toLowerCase() === offer.provider.toLowerCase())
+    const advertised = providerKey
+      ? peer.providerServiceUnitBillingModels?.[providerKey]?.services?.[offer.serviceId]
+      : undefined
+    for (const models of [offer.unitBillingModels, advertised]) {
+      for (const model of Object.values(models ?? {})) {
+        if (model && (model.version !== 1 || !isFreeUnitBillingModel(model as Parameters<typeof isFreeUnitBillingModel>[0]))) return true
+      }
+    }
+    return false
   }
 
   /**
@@ -4715,13 +4758,14 @@ export class BuyerProxy {
         sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_routing', message: invalidRouting, param: 'routing' } })
         return
       }
-      const refusal = await this._routerRefusal(activeSelection, requestPolicy)
+      const routerPeers = await this._getPeers()
+      const refusal = await this._routerRefusal(activeSelection, requestPolicy, routerPeers)
       if (refusal) {
         log(`Routing service refused before ranking: ${refusal.error.message}`)
         sendJson(res, 403, refusal)
         return
       }
-      await this._dispatchViaModelRouter(res, context, activeSelection)
+      await this._dispatchViaModelRouter(res, context, activeSelection, routerPeers)
     } else {
       await this._dispatchDirectModelRequest(res, context)
     }
@@ -4735,6 +4779,7 @@ export class BuyerProxy {
     res: ServerResponse,
     context: BuyerDispatchContext,
     selection: RouterSelection,
+    peersSnapshot?: PeerInfo[],
   ): Promise<void> {
     const { request, requiredParameters, requestPolicy, signal, routingConversationKey, spendAttributionTag } = context
     const conversationId = this._trackRouterConversation(context)
@@ -4748,7 +4793,7 @@ export class BuyerProxy {
     try {
       const client = this._modelRoutingClient
       if (!selection.service) throw new Error('Select an exact routing-service target')
-      const peers = await this._getPeers()
+      const peers = peersSnapshot ?? await this._getPeers()
       // The router reads the whole conversation, so "TEE sellers only" holds it to a passing TEE check too.
       let routerBinding: string | undefined
       if (this._effectivePolicy(requestPolicy)?.requireTee === true) {
@@ -4839,16 +4884,20 @@ export class BuyerProxy {
    * its model), its seller rules and strict model routes, and the buyer's
    * hard limits, all through `routingServicePolicy`. A ranking is not priced
    * by the token and image caps, but under a free-only policy (every cap $0)
-   * only a routing service whose ranking is free may be paid. Empty when
-   * allowed.
+   * only a routing service whose ranking is free may be paid, and a missing
+   * peer fails closed. Empty when allowed.
    */
-  private _routerExclusionReasons(peer: PeerInfo, serviceId: string, requestPolicy: RoutingPolicy | null): string[] {
+  private _routerExclusionReasons(peer: PeerInfo | undefined, serviceId: string, requestPolicy: RoutingPolicy | null): string[] {
+    const UNKNOWN_RANKING_PRICE_REASON = 'ranking price unknown, free sellers only'
+    const effectivePolicy = this._effectivePolicy(requestPolicy)
+    const freeOnly = isFreeOnlyPolicy(effectivePolicy)
+    if (!peer) return freeOnly ? [UNKNOWN_RANKING_PRICE_REASON] : []
     const facts = this._policyFacts(peer, null)
     const reasons = requestPolicy ? pinnedPeerExclusionReasons(routingServicePolicy(requestPolicy), facts, serviceId) : []
-    if (requestPolicy && !policyAllowsModel(this._effectivePolicy(requestPolicy), serviceId)) reasons.unshift('model not allowed')
-    if (isFreeOnlyPolicy(this._effectivePolicy(requestPolicy))) {
+    if (requestPolicy && !policyAllowsModel(effectivePolicy, serviceId)) reasons.unshift('model not allowed')
+    if (freeOnly) {
       const price = routingServiceRankingPriceUsdc(peer, serviceId)
-      if (price === null) reasons.push('ranking price unknown, free sellers only')
+      if (price === null) reasons.push(UNKNOWN_RANKING_PRICE_REASON)
       else if (price > 0n) reasons.push('paid ranking, free sellers only')
     }
     addBuyerConfigReasons(reasons, policyExclusionReasons(routingServicePolicy(this._buyerHardPolicy()), facts))
@@ -4857,15 +4906,18 @@ export class BuyerProxy {
 
   /**
    * A 403 body when the policy forbids paying this router for a ranking; null
-   * when allowed, or when its peer is unknown (no ranking can be bought from
-   * it) unless the policy is free-only, which cannot read its price.
+   * when allowed, or when its peer is unknown unless the policy is free-only.
    */
-  private async _routerRefusal(selection: RouterSelection, requestPolicy: RoutingPolicy | null): Promise<{ error: { type: string; code: string; message: string; param?: string } } | null> {
+  private async _routerRefusal(
+    selection: RouterSelection,
+    requestPolicy: RoutingPolicy | null,
+    peersSnapshot?: PeerInfo[],
+  ): Promise<{ error: { type: string; code: string; message: string; param?: string } } | null> {
     const service = selection.service
     if (!service) return null
-    const peer = (await this._getPeers()).find((candidate) => candidate.peerId.toLowerCase() === service.peerId.toLowerCase())
-    if (!peer && !isFreeOnlyPolicy(this._effectivePolicy(requestPolicy))) return null
-    const reasons = peer ? this._routerExclusionReasons(peer, service.serviceId, requestPolicy) : ['ranking price unknown, free sellers only']
+    const peers = peersSnapshot ?? await this._getPeers()
+    const peer = peers.find((candidate) => candidate.peerId.toLowerCase() === service.peerId.toLowerCase())
+    const reasons = this._routerExclusionReasons(peer, service.serviceId, requestPolicy)
     if (reasons.length === 0) return null
     const label = `${service.peerId.slice(0, 12)}...@${service.serviceId}`
     if (reasons[0] === 'model not allowed') {

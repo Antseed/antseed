@@ -249,6 +249,7 @@ export async function startGatewayRuntime(options: GatewayRuntimeOptions): Promi
     spendFeedState: () => spendFeed.state,
     refreshSpendFeed: () => spendFeed.pollOnce(),
     videoBudgetEnforced: () => spendFeed.videoBudgetEnforced,
+    freeOnlyRoutingEnforced: () => spendFeed.freeOnlyRoutingEnforced,
     listenPort: options.listenPort,
     listenHost,
     onLog: options.onLog,

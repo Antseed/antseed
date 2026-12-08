@@ -4,7 +4,7 @@ import * as http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { SpendAttributionFeed, SPEND_ATTRIBUTION_HEADER } from '../proxy/spend-attribution.js'
+import { SpendAttributionFeed, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { BUYER_IDENTITY_HEADER } from '../proxy/request-utils.js'
 import { GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
@@ -18,14 +18,16 @@ const NO_LIMITS = { daily: null, weekly: null, monthly: null, total: null }
 
 type Captured = { url: string; headers: http.IncomingHttpHeaders; body: string }
 
-async function fakeBuyer(options: { costUsdc?: number } = {}) {
+async function fakeBuyer(options: { costUsdc?: number; capabilities?: string[] } = {}) {
   const feed = new SpendAttributionFeed()
   const captured: Captured[] = []
   let counter = 0
   const server = http.createServer((req, res) => {
     if (req.url?.startsWith('/_antseed/attributed-spend')) {
       const after = Number(new URL(req.url, 'http://x').searchParams.get('after') ?? '0')
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, ...feed.page(after) }))
+      const page = feed.page(after)
+      const body = options.capabilities ? { ok: true, ...page, capabilities: options.capabilities } : { ok: true, ...page }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body))
       return
     }
     const chunks: Buffer[] = []
@@ -72,10 +74,10 @@ async function fakeBuyer(options: { costUsdc?: number } = {}) {
   }
 }
 
-async function setup(options: { costUsdc?: number; controlSecret?: string | null; buyerPolicyUnsupported?: () => boolean; console?: { handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean> } } = {}) {
+async function setup(options: { costUsdc?: number; capabilities?: string[]; controlSecret?: string | null; buyerPolicyUnsupported?: () => boolean; console?: { handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean> } } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'antseed-gw-policy-'))
   const store = new GatewayStore(dir)
-  const buyer = await fakeBuyer({ costUsdc: options.costUsdc })
+  const buyer = await fakeBuyer({ costUsdc: options.costUsdc, capabilities: options.capabilities })
   const accounting = new GatewayAccounting(store, { holdUsdc: 100_000, settleGraceMs: 20 })
   const feed = new SpendFeedPoller({ buyerPort: buyer.port, onPage: (page) => { accounting.ingest(page.bootId, page.events) }, intervalMs: 60_000 })
   const server = new GatewayServer({
@@ -85,6 +87,8 @@ async function setup(options: { costUsdc?: number; controlSecret?: string | null
     identityAddress: async () => null,
     spendFeedState: () => feed.state,
     refreshSpendFeed: () => feed.pollOnce(),
+    videoBudgetEnforced: () => feed.videoBudgetEnforced,
+    freeOnlyRoutingEnforced: () => feed.freeOnlyRoutingEnforced,
     controlSecret: options.controlSecret === undefined ? 'control-secret' : options.controlSecret,
     ...(options.buyerPolicyUnsupported ? { buyerPolicyUnsupported: options.buyerPolicyUnsupported } : {}),
     console: options.console ?? null,
@@ -526,6 +530,43 @@ test('a $0 spend limit fails closed when the buyer cannot be held to free seller
     } finally {
       await ctx.close()
     }
+  }
+})
+
+test('an older buyer without free-only enforcement keeps normal budget admission for $0 and free-only keys', async () => {
+  // Simulates an attached buyer that accepts routing policies and reports spend, but predates free-only router/unit-billing guards.
+  const ctx = await setup({ costUsdc: 400_000, capabilities: [VIDEO_BUDGET_CAPABILITY] })
+  try {
+    const zero = ctx.store.createKey({ label: 'zero', limits: { ...NO_LIMITS, daily: 0 }, expiresAt: null })
+    const zeroRefused = await ctx.send(zero.secret, '/v1/chat/completions', { model: 'free-model' })
+    assert.equal(zeroRefused.status, 402, JSON.stringify(zeroRefused.body))
+    assert.equal(zeroRefused.body.error.code, 'spend_limit_reached')
+    assert.equal(ctx.buyer.captured.length, 0)
+
+    const ws = ctx.store.createWorkspace({ name: 'OldBuyer', buyerIdentity: 'ws-old', limits: { ...NO_LIMITS, weekly: 300_000 } })
+    const paid = ctx.store.createKey({ label: 'paid', workspaceId: ws.id, limits: NO_LIMITS, expiresAt: null })
+    const free = ctx.store.createKey({ label: 'free', workspaceId: ws.id, limits: NO_LIMITS, expiresAt: null, routingPolicy: FREE_ONLY })
+    assert.equal((await ctx.send(paid.secret, '/v1/chat/completions', { model: 'm' })).status, 200)
+    await ctx.feed.pollOnce()
+    const freeRefused = await ctx.send(free.secret, '/v1/chat/completions', { model: 'free-model' })
+    assert.equal(freeRefused.status, 402, JSON.stringify(freeRefused.body))
+    assert.equal(freeRefused.body.error.code, 'spend_limit_reached')
+    assert.equal(ctx.buyer.captured.length, 1)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('a $0 spend limit still enforces normal budget admission on video creates', async () => {
+  const ctx = await setup()
+  try {
+    const zero = ctx.store.createKey({ label: 'zero-video', limits: { ...NO_LIMITS, daily: 0 }, expiresAt: null })
+    const refused = await ctx.send(zero.secret, '/api/v1/video/queue', { model: 'video-model', prompt: 'An ant' })
+    assert.equal(refused.status, 402, JSON.stringify(refused.body))
+    assert.equal(refused.body.error.code, 'spend_limit_reached')
+    assert.equal(ctx.buyer.captured.length, 0)
+  } finally {
+    await ctx.close()
   }
 })
 

@@ -174,6 +174,8 @@ interface ForwardedRequest {
   video: NativeVideoRoute | null
   /** Room left under the key's caps at admission (a video create's reserved allowance); null when nothing is capped. */
   remainingUsdc: number | null
+  /** Admitted without a budget hold because the buyer holds it to free sellers; not held across a buyer restart. */
+  freeOnly: boolean
   /** Identifies a retry of this request (`streamFingerprint`); null when its stream is not kept for one. */
   resumeKey: string | null
 }
@@ -230,6 +232,13 @@ export interface GatewayServerOptions {
    * refused: the price must be checked before a job starts.
    */
   videoBudgetEnforced?: () => boolean
+  /**
+   * Whether the buyer enforces free-only price caps across inference sellers
+   * (including unit-billed and token-billed image offers) and routing services.
+   * Older buyers strip price caps on routers, so without it the gateway keeps
+   * normal budget admission instead of bypassing caps.
+   */
+  freeOnlyRoutingEnforced?: () => boolean
   /** x402 top-ups into a key's buyer wallet; null disables `POST /v1/key/topup`. */
   topup?: GatewayTopupOptions | null
   listenPort?: number
@@ -485,11 +494,17 @@ export class GatewayServer {
       sendError(res, 404, 'invalid_request_error', 'video_route_not_found', 'Unknown video job')
       return
     }
-    // A request the buyer holds to free sellers (every price cap $0, sent with the control secret: see
-    // `_routingPolicy`) spends nothing, so no cap needs room for it. Video stays accounted: a retrieve
-    // can deliver, and so charge, a job created before the key was limited to free sellers.
-    const freeOnly = route.paid && !video && isFreeOnlyPolicy(policy.policy) && ROUTING_POLICY_HEADER in policy.headers
-    const capped = route.paid && !freeOnly && this._options.accounting.hasBudgets(key, context)
+    // A request the buyer holds to free sellers (every price cap $0, sent with the control secret,
+    // and on a buyer that enforces free-only routing across inference and routers) spends nothing,
+    // so no cap needs room for it. Video stays accounted: a retrieve can deliver, and so charge,
+    // a job created before the key was limited to free sellers.
+    const freeOnly = route.paid
+      && !video
+      && isFreeOnlyPolicy(policy.policy)
+      && ROUTING_POLICY_HEADER in policy.headers
+      && await this._freeOnlyRoutingEnforced()
+    const needsBudgetAdmission = route.paid && !freeOnly
+    const capped = needsBudgetAdmission && this._options.accounting.hasBudgets(key, context)
     // Caps are only as good as the spend that reaches the ledger, so a key
     // with caps fails closed while its buyer is not reporting spend.
     if (capped) {
@@ -517,9 +532,7 @@ export class GatewayServer {
       resumed.resume(res)
       return
     }
-    const admission = freeOnly
-      ? { tag: newRequestTag(), remainingUsdc: null }
-      : this._admit(res, route, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
+    const admission = this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
     if (!admission) return
     const { tag } = admission
 
@@ -538,6 +551,7 @@ export class GatewayServer {
       modelListPolicy: route.prefix === MODELS_PATH && policy.policy.allowedModels ? policy.policy : null,
       video,
       remainingUsdc: admission.remainingUsdc,
+      freeOnly,
       resumeKey,
     }
     try {
@@ -671,9 +685,9 @@ export class GatewayServer {
     return { allowed: true, headers: { [ROUTING_POLICY_HEADER]: encodePolicyHeader(routed), [GATEWAY_CONTROL_HEADER]: controlSecret }, policy }
   }
 
-  /** The request's tag; a paid request is admitted against its budgets first (402 answered here when one is spent). */
-  private _admit(res: http.ServerResponse, route: CanonicalRoute, key: ApiKeyRecord, context: KeyContext, video: AdmitOptions): { tag: string; remainingUsdc: number | null } | null {
-    if (!route.paid) return { tag: newRequestTag(), remainingUsdc: null }
+  /** The request's tag; a request needing budget admission checks its caps first (402 answered here when one is spent). */
+  private _admit(res: http.ServerResponse, needsBudgetAdmission: boolean, key: ApiKeyRecord, context: KeyContext, video: AdmitOptions): { tag: string; remainingUsdc: number | null } | null {
+    if (!needsBudgetAdmission) return { tag: newRequestTag(), remainingUsdc: null }
     const admission = this._options.accounting.admit(key, context, video)
     if (admission.ok) return { tag: admission.tag, remainingUsdc: admission.remainingUsdc }
     if (admission.breach === null) {
@@ -699,6 +713,17 @@ export class GatewayServer {
       return false
     }
     return this._options.videoBudgetEnforced()
+  }
+
+  /** Read from the buyer now, not from the last poll: a replacement buyer may predate free-only enforcement. */
+  private async _freeOnlyRoutingEnforced(): Promise<boolean> {
+    if (!this._options.freeOnlyRoutingEnforced) return false
+    try {
+      await this._options.refreshSpendFeed()
+    } catch {
+      return false
+    }
+    return this._options.freeOnlyRoutingEnforced()
   }
 
   /** Whether `key` created the video job, as remembered by its commitment or, for older jobs, the request log. */
@@ -1091,9 +1116,10 @@ export class GatewayServer {
               refusedSince = Date.now()
               this._log(`gateway holding request until the buyer is back: key=${key.id}`)
             }
-            // A capped video create is not held: the buyer that comes back may be an older one, which would
-            // start the job without checking its price (see `_videoBudgetEnforced`).
-            if (!(request.video?.action === 'create' && request.remainingUsdc !== null) && this._holdForBuyer(refusedSince)) {
+            // A capped video create or an unadmitted free-only request is not held: the buyer that comes
+            // back may be an older one that does not enforce its price check (see `_videoBudgetEnforced`
+            // and `_freeOnlyRoutingEnforced`).
+            if (!request.freeOnly && !(request.video?.action === 'create' && request.remainingUsdc !== null) && this._holdForBuyer(refusedSince)) {
               retryTimer = setTimeout(send, BUYER_RETRY_INTERVAL_MS)
               return
             }

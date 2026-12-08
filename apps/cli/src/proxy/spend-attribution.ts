@@ -56,6 +56,14 @@ export type SpendPurpose = 'routing'
  */
 export const VIDEO_BUDGET_CAPABILITY = 'video-budget'
 
+/**
+ * The buyer enforces free-only price caps on every path — paid inference
+ * sellers, token-billed or unit-billed services, and paid routing services.
+ * A gateway skips spend-limit admission for free-only requests only through
+ * a buyer that announces this capability.
+ */
+export const FREE_ONLY_ROUTING_CAPABILITY = 'free-only-routing'
+
 export interface AttributedSpendPage {
   /**
    * Identifies the event sequence. A feed backed by a file keeps it (and its
@@ -246,7 +254,7 @@ export class SpendAttributionFeed {
    */
   page(after: number, options: { ack?: boolean } = {}): AttributedSpendPage {
     const cursorIn = Number.isSafeInteger(after) ? Math.max(after, 0) : 0
-    const capabilities = [VIDEO_BUDGET_CAPABILITY]
+    const capabilities = [VIDEO_BUDGET_CAPABILITY, FREE_ONLY_ROUTING_CAPABILITY]
     if (!this._db.open) return { bootId: this.bootId, oldestSeq: cursorIn + 1, cursor: cursorIn, events: [], capabilities }
     if (options.ack && cursorIn > 0) this._ack.run(cursorIn, cursorIn)
     const rows = this._select.all(cursorIn, MAX_EVENTS_PER_PAGE) as SpendEventRow[]

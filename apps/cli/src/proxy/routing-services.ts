@@ -18,11 +18,16 @@ export function routingServicesOf(peer: PeerInfo): Array<{ provider: PeerProvide
     || all.filter(other => other.protocol === entry.protocol).length === 1)
 }
 
+/** Canonical comparison key for a routing service id (exact, case-insensitive, without collapsing model aliases). */
+function routingServiceIdKey(id: string): string {
+  return id.trim().toLowerCase()
+}
+
 /** The routing service a `<peerId>@<serviceId>` pin names, when that peer advertises it as a routing service. */
 export function findPinnedRoutingService(peers: PeerInfo[], peerId: string, serviceId: string): RoutingServiceTarget | null {
   const peer = peers.find(candidate => candidate.peerId.toLowerCase() === peerId.toLowerCase())
-  const wanted = serviceId.trim().toLowerCase()
-  const routing = peer ? routingServicesOf(peer).find(entry => entry.serviceId.trim().toLowerCase() === wanted) : undefined
+  const wanted = routingServiceIdKey(serviceId)
+  const routing = peer ? routingServicesOf(peer).find(entry => routingServiceIdKey(entry.serviceId) === wanted) : undefined
   if (!peer || !routing) return null
   return { peerId: peer.peerId, provider: routing.provider.provider, serviceId: routing.serviceId }
 }
@@ -44,8 +49,8 @@ function rankingPriceUsdc(peer: PeerInfo, { provider, serviceId, protocol }: Ret
  * peer announces no such routing service or one of its prices cannot be read.
  */
 export function routingServiceRankingPriceUsdc(peer: PeerInfo, serviceId: string): bigint | null {
-  const wanted = serviceId.trim().toLowerCase()
-  const entries = routingServicesOf(peer).filter(entry => entry.serviceId.trim().toLowerCase() === wanted)
+  const wanted = routingServiceIdKey(serviceId)
+  const entries = routingServicesOf(peer).filter(entry => routingServiceIdKey(entry.serviceId) === wanted)
   let highest: bigint | null = null
   for (const entry of entries) {
     const price = rankingPriceUsdc(peer, entry)

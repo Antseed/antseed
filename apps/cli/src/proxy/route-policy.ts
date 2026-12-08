@@ -99,6 +99,12 @@ export interface PolicyPeerFacts {
   cachedInputUsdPerMillion: number | null
   /** Highest per-image price the offer can charge (null for non-image offers). */
   imageUsdPerImage: number | null
+  /** Per-character price of a speech offer (undefined for non-speech offers; null when speech billing is unreadable). */
+  speechUsdPerCharacter?: number | null
+  /** True when a speech offer's resolved token pricing is missing or non-zero (mirrors buyer-core's isZeroTokenPricing). */
+  speechTokenPricingPaid?: boolean
+  /** True when any advertised unit billing model on this service charges more than $0. */
+  hasPaidUnitBilling?: boolean
   /** Null when the seller passes or can be verified; otherwise why it cannot. */
   unverifiedReason: string | null
   /** Whether the seller advertises the TEE verifier capability and has not failed its attestation. */
@@ -137,26 +143,30 @@ export function policyExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerF
     if (facts.reputation === null) reasons.push(`reputation unknown, minimum ${policy.minReputation}`)
     else if (facts.reputation < policy.minReputation) reasons.push(`reputation ${Math.round(facts.reputation)} below ${policy.minReputation}`)
   }
+  const freeOnly = isFreeOnlyPolicy(policy)
   const isImageOffer = facts.imageUsdPerImage !== null
+  const isSpeechOffer = facts.speechUsdPerCharacter !== undefined
   if (isImageOffer) {
     reasons.push(...priceCapReasons('image', facts.imageUsdPerImage, policy.maxImageUsdPerImage, true))
-    // An image seller also bills the tokens its model reports: free only means those cost nothing too.
-    if (isFreeOnlyPolicy(policy)) {
-      reasons.push(...priceCapReasons('input', facts.inputUsdPerMillion, 0, false))
-      reasons.push(...priceCapReasons('output', facts.outputUsdPerMillion, 0, false))
-      reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, 0, false))
-    }
-  } else {
-    reasons.push(...priceCapReasons('input', facts.inputUsdPerMillion, policy.maxInputUsdPerMillion, true))
-    reasons.push(...priceCapReasons('output', facts.outputUsdPerMillion, policy.maxOutputUsdPerMillion, true))
+  } else if (isSpeechOffer && freeOnly) {
+    reasons.push(...priceCapReasons('speech', facts.speechUsdPerCharacter ?? null, 0, true))
+    if (facts.speechTokenPricingPaid) reasons.push('speech token pricing non-zero, free sellers only')
+  }
+  const allowUnknownTokens = isImageOffer || (isSpeechOffer && freeOnly)
+  if (!allowUnknownTokens || freeOnly) {
+    reasons.push(...priceCapReasons('input', facts.inputUsdPerMillion, policy.maxInputUsdPerMillion, !allowUnknownTokens))
+    reasons.push(...priceCapReasons('output', facts.outputUsdPerMillion, policy.maxOutputUsdPerMillion, !allowUnknownTokens))
     // Cached input is input: without its own cap, the input cap bounds it. A
     // seller without a cached-input price never charges a cached rate, so the
     // cap only bites when one is advertised.
     if (policy.maxCachedInputUsdPerMillion !== undefined) {
       reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxCachedInputUsdPerMillion, false))
     } else {
-      reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxInputUsdPerMillion, false, 'input cap'))
+      reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxInputUsdPerMillion, false, allowUnknownTokens ? 'cap' : 'input cap'))
     }
+  }
+  if (freeOnly && facts.hasPaidUnitBilling) {
+    reasons.push('unit-priced service, free sellers only')
   }
   if (policy.requireVerified && facts.unverifiedReason) reasons.push(facts.unverifiedReason)
   if (policy.requireTee && !facts.teeCapable) reasons.push(facts.teeFailure ? `TEE attestation failed: ${facts.teeFailure}` : 'no TEE')
