@@ -7152,6 +7152,12 @@ test('peer health lists the speed a seller proved beside the one measured on its
   const entry = JSON.parse(health.body).sellerHealth.find((row: { peerId: string }) => row.peerId === cheap.peerId)
   assert.equal(entry?.provenTokensPerSecond, 100)
   assert.equal(entry?.tokensPerSecond, null)
+  assert.equal(entry?.streamFirstTokenMs, null)
+
+  proxy['_recordSellerSuccess'](cheap.peerId, 'gpt-5', { firstTokenMs: 500, streamMs: 1_000, outputTokens: 50, streamed: true })
+  const afterStream = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/peer-health' }))
+  const updated = JSON.parse(afterStream.body).sellerHealth.find((row: { peerId: string }) => row.peerId === cheap.peerId)
+  assert.equal(updated?.streamFirstTokenMs, 500)
 })
 
 test('latency policy sorting and route explanations use measured streaming start time for streaming requests', async () => {
@@ -7192,15 +7198,34 @@ test('latency policy sorting and route explanations use measured streaming start
   assert.equal(fastVerdict?.selection?.firstTokenMs, 500)
   assert.ok(fastVerdict?.reasons.includes('first token ~500ms'))
 
-  // A streaming route preview matches deterministic streaming dispatch, while the default preview stays buffered.
-  const streamedPreview = await proxy['_routePreview']('gpt-5', { sort: 'latency' }, true)
-  assert.deepEqual(streamedPreview.map((c) => c.peerId), planned.candidates.map((c) => c.peerId))
-  assert.equal(streamedPreview[0]?.selection?.firstTokenMs, 500)
-  assert.equal(streamedPreview[0]?.selection?.tokensPerSecond, 50)
-  const bufferedPreview = await proxy['_routePreview']('gpt-5', { sort: 'latency' })
-  assert.equal(bufferedPreview[0]?.peerId, slowStreamer.peerId)
-  // Buffered preview shows the proven throughput actually used to score fastStreamer (above its 50 tok/s stream rate).
-  const fastBuffered = bufferedPreview.find((c) => c.peerId === fastStreamer.peerId)
+  // Route preview always plans in streaming mode and matches deterministic streaming dispatch.
+  const preview = await proxy['_routePreview']('gpt-5', { sort: 'latency' })
+  assert.deepEqual(preview.map((c) => c.peerId), planned.candidates.map((c) => c.peerId))
+  assert.equal(preview[0]?.selection?.firstTokenMs, 500)
+  assert.equal(preview[0]?.selection?.tokensPerSecond, 50)
+
+  // A buffered request still uses and displays the higher proven throughput for fastStreamer.
+  const bufferedReq: SerializedHttpRequest = {
+    requestId: 'req-buffered-latency',
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5', stream: false, messages: [{ role: 'user', content: 'hi' }] })),
+  }
+  const plannedBuffered = proxy['_planModelRoutes']({
+    modelPeers: [fastStreamer, slowStreamer],
+    modelPlans: new Map(),
+    request: bufferedReq,
+    requestProtocol: 'openai-chat-completions',
+    requestedService: 'gpt-5',
+    explicitProvider: null,
+    requiredParameters: [],
+    requestPolicy: { sort: 'latency' },
+    preferredPeerId: null,
+    deterministic: true,
+  })
+  assert.equal(plannedBuffered.candidates[0]?.peerId, slowStreamer.peerId)
+  const fastBuffered = plannedBuffered.verdicts.find((v) => v.peer.peerId === fastStreamer.peerId)
   assert.ok((fastBuffered?.selection?.tokensPerSecond ?? 0) > 50)
 })
 

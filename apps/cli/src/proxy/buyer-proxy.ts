@@ -2362,9 +2362,9 @@ export class BuyerProxy {
   }
 
   /** `GET /_antseed/route-preview`: what routing would do for a model-only request, ineligible sellers included. */
-  private async _routePreview(model: string, requestPolicy: RoutingPolicy | null, streamed = false): Promise<RoutePreviewCandidate[]> {
+  private async _routePreview(model: string, requestPolicy: RoutingPolicy | null): Promise<RoutePreviewCandidate[]> {
     const peers = await this._getPeers()
-    const plan = this._planChatModelRoutes(peers, model, requestPolicy, { streamed })
+    const plan = this._planChatModelRoutes(peers, model, requestPolicy)
     const effective = plan.effectivePolicy
     const modelAllowed = policyAllowsModel(effective, model)
     // Routing never considers a service its seller announces as failing, so
@@ -2476,11 +2476,7 @@ export class BuyerProxy {
     return true
   }
 
-  /**
-   * `GET /_antseed/route-preview?model=<id>&stream=true`, optionally under a
-   * policy header. `stream=true` ranks with streaming estimates; omitting
-   * `stream` keeps the buffered preview.
-   */
+  /** `GET /_antseed/route-preview?model=<id>`, optionally under a policy header. */
   private async _handleRoutePreview(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const model = url.searchParams.get('model')?.trim() ?? ''
     if (!model) {
@@ -2498,11 +2494,10 @@ export class BuyerProxy {
       }
       if (Object.keys(meaningfulPolicy(policy)).length === 0) policy = null
     }
-    const streamed = url.searchParams.get('stream') === 'true'
     // `buyer`: the top level of the chain (hard limits plus routing
     // preferences), so the console can show it (max pricing lives in the
     // router plugin's config).
-    sendJson(res, 200, { model, candidates: await this._routePreview(model, policy, streamed), buyer: this._buyerPolicy() })
+    sendJson(res, 200, { model, candidates: await this._routePreview(model, policy), buyer: this._buyerPolicy() })
   }
 
   /** `GET /_antseed/balances?identity=<name>`: on-chain balances of a buyer identity. */
@@ -3642,6 +3637,7 @@ export class BuyerProxy {
           successes: Math.round(stats.successes * 100) / 100,
           failures: Math.round(stats.failures * 100) / 100,
           firstTokenMs: stats.firstTokenMs === null ? null : Math.round(stats.firstTokenMs),
+          streamFirstTokenMs: stats.streamFirstTokenMs == null ? null : Math.round(stats.streamFirstTokenMs),
           tokensPerSecond: stats.tokensPerSecond === null ? null : Math.round(stats.tokensPerSecond),
           provenTokensPerSecond: stats.provenTokensPerSecond == null ? null : Math.round(stats.provenTokensPerSecond),
           lastSuccessAt: stats.lastSuccessAt,
@@ -4323,7 +4319,7 @@ export class BuyerProxy {
     // kind would use: the cheapest compatible one, not the first one advertised.
     const routable = new Set<string>()
     for (const protocol of CHAT_REQUEST_PROTOCOLS) {
-      for (const verdict of this._planChatModelRoutes(peers, serviceId, requestPolicy, { requestProtocol: protocol, openChannels }).verdicts) {
+      for (const verdict of this._planChatModelRoutes(peers, serviceId, requestPolicy, protocol, openChannels).verdicts) {
         if (verdict.eligible) routable.add(verdict.peer.peerId)
       }
       if (routable.size === peers.length) break
@@ -4336,26 +4332,13 @@ export class BuyerProxy {
    * mean by routable. Without a protocol it covers every kind of model (images,
    * video, speech); with one it resolves the provider a request of that kind uses.
    */
-  private _planChatModelRoutes(
-    peers: PeerInfo[],
-    model: string,
-    requestPolicy: RoutingPolicy | null,
-    {
-      requestProtocol = null,
-      openChannels,
-      streamed = false,
-    }: {
-      requestProtocol?: ServiceApiProtocol | null
-      openChannels?: () => Set<string> | null
-      streamed?: boolean
-    } = {},
-  ) {
+  private _planChatModelRoutes(peers: PeerInfo[], model: string, requestPolicy: RoutingPolicy | null, requestProtocol: ServiceApiProtocol | null = null, openChannels?: () => Set<string> | null) {
     const request: SerializedHttpRequest = {
       requestId: randomUUID(),
       method: 'POST',
       path: '/v1/chat/completions',
       headers: { 'content-type': 'application/json' },
-      body: new TextEncoder().encode(JSON.stringify(streamed ? { model, stream: true } : { model })),
+      body: new TextEncoder().encode(JSON.stringify({ model, stream: true })),
     }
     const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, 'strict')
     return this._planModelRoutes({

@@ -88,9 +88,9 @@ export type SellerHealthStats = {
   /**
    * Moving average of capped whole-answer throughput samples, including time
    * spent waiting for the answer to start. This estimate can fall as slower
-   * samples arrive; route scoring uses it for non-streamed requests when it
-   * exceeds the otherwise selected speed, while streaming requests use
-   * directly measured streaming throughput or the fallback.
+   * samples arrive; route scoring uses it when it exceeds the otherwise
+   * selected speed, except that streaming requests keep directly measured
+   * streaming throughput when available.
    */
   provenTokensPerSecond?: number | null
   lastSuccessAt: number
@@ -381,13 +381,21 @@ export function observedFirstTokenMs(stats: SellerHealthStats | null, streamed =
   return (streamed ? stats?.streamFirstTokenMs : null) ?? stats?.firstTokenMs ?? null
 }
 
-/** Local throughput observation: measured streaming speed for streams, or the higher of measured and proven for buffered replies. */
-export function observedTokensPerSecond(stats: SellerHealthStats | null, streamed = false): number | null {
+/**
+ * Local throughput observation: measured streaming speed for streams when
+ * present, or proven whole-answer speed when it exceeds the measured speed
+ * (or the fallback while no stream has been measured).
+ */
+export function observedTokensPerSecond(
+  stats: SellerHealthStats | null,
+  streamed = false,
+  fallback = DEFAULT_TOKENS_PER_SECOND,
+): number | null {
   const measured = stats?.tokensPerSecond ?? null
-  if (streamed) return measured
+  if (streamed && measured !== null) return measured
   const proven = stats?.provenTokensPerSecond ?? null
-  if (measured === null) return proven
-  return proven === null ? measured : Math.max(measured, proven)
+  if (measured !== null) return proven !== null && proven > measured ? proven : measured
+  return proven !== null && proven > fallback ? proven : null
 }
 
 /** Typical speed among sellers the buyer has measured, used for sellers it has not. */
@@ -412,8 +420,12 @@ export function scoreAdaptiveRoute(
   const probability = successProbability(stats, reportedSuccessPrior(input.reported) ?? SELLER_SUCCESS_PRIOR)
   const firstTokenMs = observedFirstTokenMs(stats, shape.streamed) ?? input.reported?.firstTokenMsP50 ?? network.firstTokenMs
   const fallbackSpeed = input.reported?.tokensPerSecondP50 ?? network.tokensPerSecond
-  const tokensPerSecond = shape.streamed
-    ? stats?.tokensPerSecond ?? fallbackSpeed
+  // Streaming requests trust a directly measured streaming speed when present,
+  // but still fall back to proven whole-answer throughput when the seller has
+  // no measured stream speed yet (a seller that never streams is recorded
+  // streamed: false even on streaming client requests).
+  const tokensPerSecond = shape.streamed && stats?.tokensPerSecond != null
+    ? stats.tokensPerSecond
     : countedTokensPerSecond(stats, fallbackSpeed)
   const expectedSeconds = firstTokenMs / 1000 + shape.outputTokens / Math.max(1, tokensPerSecond)
     + (input.channelOpen === false ? NEW_RESERVE_SECONDS : 0)

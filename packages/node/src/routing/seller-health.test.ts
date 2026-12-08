@@ -3,6 +3,7 @@ import {
   SELLER_HEALTH_HALF_LIFE_MS,
   SellerHealthBook,
   adaptiveFirstTokenTimeoutMs,
+  observedTokensPerSecond,
   orderAdaptiveRoutes,
   scoreAdaptiveRoute,
   type AdaptiveOrderOptions,
@@ -296,14 +297,21 @@ describe('seller health', () => {
     const buffered = for500Tokens(book, [a, b], { spreadTolerance: 0 }, false);
     expect(buffered.order).toEqual(['a', 'b']);
 
-    // A seller with only buffered answers (no measured stream speed) does not use proven throughput on streaming requests.
+    // A fast seller with only buffered answers (no measured stream speed) still benefits from proven throughput on streaming requests.
     const bufferedOnly = seller('d', 0, 0), fastStreamer = seller('c', 0, 0);
     unstreamed(book, bufferedOnly, 60, 600, 3);
     streamedAt(book, fastStreamer, 60, 500);
-    // Network streaming median between B (40) and C (60) is 50 tok/s: bufferedOnly scores at 50 (10.06 s), behind C (8.83 s).
     const streamedVsBufferedOnly = for500Tokens(book, [bufferedOnly, b, fastStreamer], { spreadTolerance: 0 }, true);
-    expect(streamedVsBufferedOnly.seconds(bufferedOnly)).toBeCloseTo(0.06 + 500 / 50);
-    expect(streamedVsBufferedOnly.order[0]).toBe('c');
+    expect(streamedVsBufferedOnly.seconds(bufferedOnly)).toBeCloseTo(0.06 + 500 / 100);
+    expect(streamedVsBufferedOnly.order[0]).toBe('d');
+
+    // Observed throughput matches what scoring uses: never reports a low proven rate below the fallback.
+    const slowBuffered = seller('e', 0, 0);
+    unstreamed(book, slowBuffered, 50, 23_000, 3);
+    expect(observedTokensPerSecond(book.stats(slowBuffered.peerId, 'model-x', NOW), false)).toBeNull();
+    expect(observedTokensPerSecond(book.stats(bufferedOnly.peerId, 'model-x', NOW), true)).toBeCloseTo(100);
+    expect(observedTokensPerSecond(book.stats(a.peerId, 'model-x', NOW), true)).toBeCloseTo(25);
+    expect(observedTokensPerSecond(book.stats(a.peerId, 'model-x', NOW), false)!).toBeGreaterThan(40);
   });
 
   it('long buffered replies do not displace a seller with a faster measured streaming start', () => {

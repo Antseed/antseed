@@ -83,16 +83,9 @@ export async function previewRoute(
   buyer: BuyerClient,
   requested: string,
   target: PreviewTarget,
-  {
-    resolve = resolvePolicy,
-    configPath = null,
-    streamed = false,
-  }: {
-    resolve?: typeof resolvePolicy
-    /** Config file the buyer's max pricing is read from; null leaves it out. */
-    configPath?: string | null
-    streamed?: boolean
-  } = {},
+  resolve: typeof resolvePolicy = resolvePolicy,
+  /** Config file the buyer's max pricing is read from; null leaves it out. */
+  configPath: string | null = null,
 ): Promise<RoutePreview> {
   const model = PINNED_MODEL_RE.exec(requested)?.[1] ?? requested
   const { policy, sources } = resolve(store, target)
@@ -100,9 +93,8 @@ export async function previewRoute(
   if (!modelAllowed) {
     return { model, policy, sources: await withBuyerSource(sources, configPath, null), modelAllowed, candidates: [] }
   }
-  const streamQuery = streamed ? '&stream=true' : ''
   const [preview, peers] = await Promise.all([
-    buyerJson(buyer, `/_antseed/route-preview?model=${encodeURIComponent(model)}${streamQuery}`, { policy }),
+    buyerJson(buyer, `/_antseed/route-preview?model=${encodeURIComponent(model)}`, { policy }),
     optionalBuyerJson(buyer, '/_antseed/peers'),
   ])
   return {

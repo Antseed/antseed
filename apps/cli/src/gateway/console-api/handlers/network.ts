@@ -66,8 +66,7 @@ export function registerNetworkRoutes(router: ConsoleRouter, deps: ConsoleDeps, 
   router.add('GET', '/route-preview', async (request): Promise<RoutePreview> => {
     const requested = param(request, 'model')
     if (!requested) throw new ConsoleError(400, 'bad_request', 'model is required.')
-    const streamed = param(request, 'stream') === 'true'
-    return previewRoute(deps.store, buyer, requested, previewTarget(request), { resolve, configPath: deps.configPath, streamed })
+    return previewRoute(deps.store, buyer, requested, previewTarget(request), resolve, deps.configPath)
   }, { allow: ['member', 'token', 'key'] })
 
   /** The buyer's hard limits, which apply to every key whatever its policy. */
