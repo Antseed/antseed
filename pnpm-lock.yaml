@@ -706,7 +706,7 @@ importers:
         specifier: ^2.2.0
         version: 2.4.0
       '@phala/dcap-qvl':
-        specifier: ^0.5.2
+        specifier: ^0.5.4
         version: 0.5.4(encoding@0.1.13)
       '@phala/dstack-verifier-wasm':
         specifier: 0.1.0
