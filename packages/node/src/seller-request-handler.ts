@@ -76,7 +76,7 @@ import {
 import { parseResponseUsage, type ResponseUsage } from './utils/response-usage.js';
 import { exposedResponseHeaders } from './utils/response-headers.js';
 import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/response-body.js';
-import { usageForBilling } from '@antseed/buyer-core';
+import { usageForBilling, usageForCancelledBilling } from '@antseed/buyer-core';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
 import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy } from './health/self-health-error.js';
@@ -1215,7 +1215,7 @@ export class SellerRequestHandler {
           } else {
             // An answer delivered without a usage figure is still paid for: it is billed by
             // estimate, the same one the buyer makes from the same bytes.
-            const billed = isServedFree ? { usage: parseResponseUsage(response.body), estimated: false } : usageForBilling(request.body, response);
+            const billed = isServedFree ? { usage: parseResponseUsage(response.body), estimated: false } : (cancelled() ? usageForCancelledBilling : usageForBilling)(request.body, response);
             responseUsage = billed.usage;
             if (billed.estimated) {
               debugWarn(`[SellerHandler] No usage figure from provider="${provider.name}" model="${requestedModel}": billing an estimate (in=${responseUsage.inputTokens} out=${responseUsage.outputTokens})`);
@@ -1238,13 +1238,14 @@ export class SellerRequestHandler {
           if (cancelled() && !isDownload) {
             // The buyer gave the request up and the provider stopped: no error to send to anyone.
             failureMessage = 'cancelled by the buyer';
+            if (videoRoute?.action === 'create') this._closeOneOffBestEffort(oneOffChannelId, 'video create cancelled');
             debugLog(`[SellerHandler] Request ${request.requestId.slice(0, 8)} cancelled by the buyer (${Date.now() - startTime}ms)`);
             if (streamedResponseStarted && streamAuthHeaders !== null) {
               // Billed like any answer without a usage figure: by estimate from the bytes the buyer got.
               responseBody = concatBytes(streamedToBuyer);
               responseForAuth = { requestId: request.requestId, statusCode: streamAuthStatusCode, headers: streamAuthHeaders, body: responseBody };
               statusCode = streamAuthStatusCode;
-              responseUsage = isServedFree ? parseResponseUsage(responseBody) : usageForBilling(request.body, responseForAuth).usage;
+              responseUsage = isServedFree ? parseResponseUsage(responseBody) : usageForCancelledBilling(request.body, responseForAuth).usage;
             } else {
               // Nothing was answered yet: nothing is billed.
               statusCode = 499;

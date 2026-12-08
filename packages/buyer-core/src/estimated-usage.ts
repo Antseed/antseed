@@ -193,3 +193,37 @@ export function usageForBilling(
   const estimate = estimateChatAnswerUsage(requestBody, response.body);
   return estimate ? { usage: estimate, estimated: true } : { usage, estimated: false };
 }
+
+/** The text an Anthropic Messages stream delivered (text, thinking and tool-input deltas); null for a stream that failed or has none. */
+function anthropicStreamText(body: Uint8Array): string | null {
+  let answer: string | null = null;
+  for (const event of readStreamEvents(decoder.decode(body))) {
+    if (event.names.includes('error')) return null;
+    for (const value of event.values) {
+      if (!isRecord(value)) continue;
+      if (isStreamError(value)) return null;
+      if (value.type !== 'content_block_delta' || !isRecord(value.delta)) continue;
+      answer = (answer ?? '') + [value.delta.text, value.delta.thinking, value.delta.partial_json].filter((part): part is string => typeof part === 'string').join('');
+    }
+  }
+  return answer;
+}
+
+/**
+ * The usage of an answer the buyer cut short. A stream reports its input at the start and its output
+ * at the end (Anthropic: `message_start`, then `message_delta`), so a cut stream can carry the input
+ * and none of the output it delivered. That input is kept, with its cache split, and the output is
+ * estimated from the text that arrived. Anything else is billed as `usageForBilling` does.
+ */
+export function usageForCancelledBilling(
+  requestBody: Uint8Array,
+  response: { statusCode: number; body: Uint8Array },
+): { usage: ResponseUsage; estimated: boolean } {
+  const reported = parseResponseUsage(response.body);
+  if (response.statusCode >= 400 || reported.outputTokens > 0 || reported.inputTokens === 0) return usageForBilling(requestBody, response);
+  const text = chatAnswerText(response.body) ?? anthropicStreamText(response.body);
+  if (text === null) return { usage: reported, estimated: false };
+  const outputTokens = estimateTokensFromBytes(encoder.encode(text));
+  const maxOutputTokens = chatOutputLimit(parseJsonObject(requestBody));
+  return { usage: { ...reported, outputTokens: maxOutputTokens > 0 ? Math.min(outputTokens, maxOutputTokens) : outputTokens }, estimated: true };
+}

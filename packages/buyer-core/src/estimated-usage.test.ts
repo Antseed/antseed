@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { estimatePromptTokensForChecks, usageForBilling } from './estimated-usage.js';
+import { estimatePromptTokensForChecks, usageForBilling, usageForCancelledBilling } from './estimated-usage.js';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
 
 const encoder = new TextEncoder();
@@ -108,5 +108,36 @@ describe('usageForBilling of an answer with no usage figure and encrypted reason
     const limits = { max_completion_tokens: 1, max_tokens: answerTokens, n: 2 };
     const { usage } = usageForBilling(encoder.encode(JSON.stringify({ model: 'test-model', ...limits, messages: [] })), { statusCode: 200, body });
     expect(usage.outputTokens).toBe(estimateTokensFromBytes(encoder.encode(answerText + answerText)));
+  });
+});
+
+describe('usageForCancelledBilling', () => {
+  const requestBody = encoder.encode(JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'Write a long story.' }] }));
+  const text = 'Once upon a time there was a very long story. '.repeat(20);
+  const sse = (...events: Array<Record<string, unknown>>) => encoder.encode(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''));
+  const messageStart = { type: 'message_start', message: { usage: { input_tokens: 1200, output_tokens: 0, cache_read_input_tokens: 200 } } };
+  const delta = { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } };
+
+  it('keeps the input an Anthropic stream reported and estimates the output it delivered before the cut', () => {
+    const body = sse(messageStart, delta);
+    expect(usageForBilling(requestBody, { statusCode: 200, body }).usage.outputTokens, 'what the plain estimate bills').toBe(0);
+    const { usage, estimated } = usageForCancelledBilling(requestBody, { statusCode: 200, body });
+    expect(estimated).toBe(true);
+    expect(usage.freshInputTokens).toBe(1200);
+    expect(usage.cachedInputTokens).toBe(200);
+    expect(usage.inputTokens).toBe(1400);
+    expect(usage.outputTokens).toBe(estimateTokensFromBytes(encoder.encode(text)));
+  });
+
+  it('bills a stream that already reported its output as reported', () => {
+    const body = sse(messageStart, delta, { type: 'message_delta', usage: { output_tokens: 77 } });
+    const { usage, estimated } = usageForCancelledBilling(requestBody, { statusCode: 200, body });
+    expect(estimated).toBe(false);
+    expect(usage.outputTokens).toBe(77);
+  });
+
+  it('estimates input and output of a stream that reported nothing, like usageForBilling', () => {
+    const body = encoder.encode(`data: ${JSON.stringify({ object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: text } }] })}\n\n`);
+    expect(usageForCancelledBilling(requestBody, { statusCode: 200, body })).toEqual(usageForBilling(requestBody, { statusCode: 200, body }));
   });
 });

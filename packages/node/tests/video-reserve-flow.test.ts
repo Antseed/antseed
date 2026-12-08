@@ -76,7 +76,7 @@ interface Harness {
   providerCreates: SerializedHttpRequest[];
   sentAuths: SpendingAuthPayload[];
   releaseTopUp(): void;
-  send(request: SerializedHttpRequest, stream?: { onResponseStart(): void; onResponseChunk(): void }): ReturnType<BuyerRequestHandler['sendRequest']>;
+  send(request: SerializedHttpRequest, stream?: { onResponseStart(): void; onResponseChunk(): void }, options?: { signal?: AbortSignal }): ReturnType<BuyerRequestHandler['sendRequest']>;
   videoRequest(requestId: string, duration?: string): SerializedHttpRequest;
   retrieveRequest(requestId: string, queueId: string): SerializedHttpRequest;
   chatRequest(requestId: string): SerializedHttpRequest;
@@ -107,6 +107,8 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     processingPolls?: number;
     retrieveStatus?: 'FAILED' | 'REFUSED_400' | 'BUSY_429';
     createResponse?: 'rejected';
+    /** The create holds until the buyer cancels it, then the provider throws, as a cancellation-aware one does. */
+    createUntilCancelled?: boolean;
     availableBalance?: bigint;
     reserveEstimateOverdraftUsdc?: bigint;
     freeTier?: { consume: ReturnType<typeof vi.fn>; reportUsageRequest: ReturnType<typeof vi.fn> };
@@ -188,6 +190,11 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       getCapacity: () => ({ current: 0, max: 4 }),
       // The finished video streams as a real 5 s MP4, so it passes the delivery check.
       async handleRequestStream(request, callbacks) {
+        if (options.createUntilCancelled && request.path.endsWith('/video/queue')) {
+          providerCreates.push(request);
+          await new Promise<void>((resolve) => callbacks.signal?.addEventListener('abort', () => resolve(), { once: true }));
+          throw callbacks.signal!.reason;
+        }
         if (options.streamChat && request.path === '/v1/chat/completions') {
           const streamed = await options.streamChat(request, callbacks);
           if (streamed) return streamed;
@@ -336,7 +343,7 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
       reserve, topUp, close, providerCreates, sentAuths,
       disconnect: () => seller.onBuyerDisconnect(buyerIdentity.peerId),
       releaseTopUp: () => { expect(releaseTopUp).not.toBeNull(); releaseTopUp!(); },
-      send: (request, stream) => buyerHandler.sendRequest(peer, request, stream ?? (request.path.endsWith('/video/retrieve') ? { onResponseStart() {}, onResponseChunk() {} } : undefined)),
+      send: (request, stream, options) => buyerHandler.sendRequest(peer, request, stream ?? (request.path.endsWith('/video/retrieve') ? { onResponseStart() {}, onResponseChunk() {} } : undefined), options),
       videoRequest,
       retrieveRequest,
       chatRequest,
@@ -774,6 +781,21 @@ describe('one-off video channel flow over the real buyer and seller stacks', () 
     expect(h.close.mock.calls[0]![2]).toBe(SERIOUS_FEE);
     expect(h.chain.get(channelId)).toMatchObject({ status: 2 });
     expect(h.buyer.getOneOffChannelForRequest(h.peer.peerId, 'video-1')).toBeNull();
+  });
+
+  it('closes the video channel when the buyer cancels a create the provider stops by throwing', async () => {
+    const h = setup({ createUntilCancelled: true });
+    const controller = new AbortController();
+
+    const sent = h.send(h.videoRequest('video-cancelled'), undefined, { signal: controller.signal }).catch((error: unknown) => error);
+    await vi.waitFor(() => expect(h.providerCreates).toHaveLength(1));
+    controller.abort();
+    await sent;
+    await h.settle();
+
+    const { channelId } = onlyOneOff(h);
+    expect(h.close).toHaveBeenCalled();
+    expect(h.chain.get(channelId)).toMatchObject({ status: 2 });
   });
 
   it('retries a failed close of a rejected video on the next timeout check', async () => {
