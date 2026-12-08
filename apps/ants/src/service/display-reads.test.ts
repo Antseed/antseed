@@ -15,7 +15,10 @@ import { poolYield } from './yield.js';
 vi.mock('@antseed/node/payments', async original => ({ ...await original<object>(), multicallRead: vi.fn() }));
 vi.mock('./network.js', () => ({ networkSnapshot: vi.fn() }));
 vi.mock('./explorer.js', () => ({ explorerSellers: async () => ({ byAddress: new Map(), byAgent: new Map() }) }));
-vi.mock('./stake-eligibility.js', () => ({ stakeEligibility: async (_ctx: unknown, ids: number[]) => new Map(ids.map(id => [id, { owner, stakeable: true }])) }));
+vi.mock('./stake-eligibility.js', () => {
+  const eligible = async (_ctx: unknown, ids: number[]) => new Map(ids.map(id => [id, { owner, stakeable: true }]));
+  return { stakeEligibility: eligible, displayStakeEligibility: eligible };
+});
 const owner = '0x0000000000000000000000000000000000000001';
 
 function fixture() {

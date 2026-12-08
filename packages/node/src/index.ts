@@ -83,6 +83,7 @@ export {
   type RoutingWireProtocol,
 } from '@antseed/protocol/routing';
 export * from '@antseed/protocol/irp';
+export { isReasoningEffort } from '@antseed/protocol/reasoning';
 
 // Types (re-export everything)
 export * from './types/index.js';
@@ -260,7 +261,7 @@ export {
   type SweepProfitEstimate,
   type SweepEventConfirmation,
 } from './payments/evm/deposit-relay-client.js';
-export { DepositRelayer, type DepositRelayerConfig, type SweepHandleResult } from './payments/deposit-relayer.js';
+export { DepositRelayer, type DepositRelayerConfig, type SweepHandleResult, type SweepRelayFailure } from './payments/deposit-relayer.js';
 export { ChannelsClient, type ChannelsClientConfig, type ChannelInfo, type AgentStats } from './payments/evm/channels-client.js';
 export {
   FreeUsageClient,
@@ -310,6 +311,7 @@ export {
   shouldEmitDebugLine,
 } from './utils/debug.js';
 export { exposedResponseHeaders, isExposedResponseHeader } from './utils/response-headers.js';
+export { sameNameCapabilitiesKey, sameNameServiceKey } from './seller-request-handler.js';
 export { withFileLock, type FileLockOptions } from './utils/file-lock.js';
 export {
   signSpendingAuth,
@@ -475,6 +477,7 @@ export {
   SELLER_HEALTH_HALF_LIFE_MS,
   type SellerHealthStats,
   type SellerSuccessTiming,
+  type SellerSuccessSample,
   type RouteRequestShape,
   type AdaptiveRouteInput,
   type AdaptiveRouteScore,

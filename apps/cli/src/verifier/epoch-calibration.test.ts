@@ -297,6 +297,24 @@ test('calibration asks each batch of every set exactly as a seller gets it, with
   assert.ok(new Set(asked.map((text) => text.slice(0, 60))).size > 1)
 }))
 
+test('a batch the provider content filter refuses goes unanswered in calibration, asked once, and the set still calibrates', async () => withSet(async ({ directory, set }) => {
+  // As OpenRouter relays Alibaba's content filter (`data_inspection_failed`).
+  const refused = set.reference.probes[0]!.consensus
+  const { sent, fetchFn } = endpoint((values) => (values.includes(refused)
+    ? Response.json(
+      { error: { message: 'Provider returned error', code: 400, metadata: { raw: '{"error":{"code":"data_inspection_failed"}}' } } },
+      { status: 400 },
+    )
+    : labelled(values)))
+  const calibrated = await calibrate(directory, set, fetchFn)
+  assert.equal(calibrated.calibration?.status, 'passed')
+  const refusedBatch = kbfAuditBatches(set.reference.probes).find((batch) => batch.probes.some((probe) => probe.consensus === refused))!
+  assert.equal(sent.filter(({ values }) => values.includes(refused)).length, 1)
+  const calibration = calibrated.reference.calibration!
+  assert.equal(calibration.hamming, 0)
+  assert.equal(calibration.total, set.reference.probes.length - refusedBatch.probes.length)
+}))
+
 test('a calibrated set takes its limit from the calibration trials, not from the enrollment self-test', async () => withSet(async ({ directory, set }) => {
   const missed = new Set([1_001, 1_002, 1_003, 1_004, 1_005, 1_006])
   const { fetchFn } = endpoint((values) => labelled(values.map((value) => (missed.has(value) ? value + 5 : value))))

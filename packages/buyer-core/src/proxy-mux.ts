@@ -93,6 +93,7 @@ interface PendingUpload {
   chunks: Uint8Array[];
   byteCount: number;
   timer: ReturnType<typeof setTimeout>;
+  controller: AbortController;
 }
 
 /**
@@ -114,8 +115,9 @@ export class ProxyMux {
   // Seller side: handler for incoming proxy requests
   private _requestHandler: RequestHandler | null = null;
   // Seller side: one controller per request being served, aborted when the buyer cancels it
-  // (HttpRequestCancel), so the provider can stop generating.
-  private readonly _requestControllers = new Map<string, AbortController>();
+  // (HttpRequestCancel), so the provider can stop generating. Requests that overlap on one ID each
+  // keep their own, so one finishing never strands the other; a cancel aborts them all.
+  private readonly _requestControllers = new Map<string, AbortController[]>();
   // Seller side: the requests among them that are video downloads.
   private readonly _servedDownloads = new Set<string>();
 
@@ -218,7 +220,7 @@ export class ProxyMux {
 
   /** Seller side: aborted when the buyer cancels this request. */
   requestSignal(requestId: string): AbortSignal | undefined {
-    return this._requestControllers.get(requestId)?.signal;
+    return this._requestControllers.get(requestId)?.at(-1)?.signal;
   }
 
   downloadSignal(requestId: string): AbortSignal | undefined {
@@ -231,11 +233,10 @@ export class ProxyMux {
    * handler ends, so a handler still in admission checks reads the cancel when it asks for the signal.
    */
   private _cancelServedRequest(requestId: string): void {
-    const controller = this._requestControllers.get(requestId);
-    if (this._disposeUpload(requestId)) {
-      this._requestControllers.delete(requestId);
-    }
-    controller?.abort(new Error('Cancelled by the buyer'));
+    const controllers = this._requestControllers.get(requestId) ?? [];
+    const upload = this._pendingUploads.get(requestId);
+    if (this._disposeUpload(requestId) && upload) this._releaseController(requestId, upload.controller);
+    for (const controller of controllers) controller.abort(new Error('Cancelled by the buyer'));
     this._finishServedDownload(requestId);
   }
 
@@ -251,11 +252,19 @@ export class ProxyMux {
   }
 
   /** Seller side: the request was served; a download's pending chunk waits end with it. */
-  private _finishServedRequest(requestId: string): void {
-    const controller = this._requestControllers.get(requestId);
-    this._requestControllers.delete(requestId);
-    if (this._servedDownloads.has(requestId)) controller?.abort();
+  /** Seller side: a request ends. Only its own controller goes; with none given, every controller of the ID does. */
+  private _finishServedRequest(requestId: string, owned?: AbortController): void {
+    const controllers = this._requestControllers.get(requestId) ?? [];
+    if (owned) this._releaseController(requestId, owned);
+    else this._requestControllers.delete(requestId);
+    if (this._servedDownloads.has(requestId)) for (const controller of owned ? [owned] : controllers) controller.abort();
     this._finishServedDownload(requestId);
+  }
+
+  private _releaseController(requestId: string, controller: AbortController): void {
+    const rest = (this._requestControllers.get(requestId) ?? []).filter((candidate) => candidate !== controller);
+    if (rest.length > 0) this._requestControllers.set(requestId, rest);
+    else this._requestControllers.delete(requestId);
   }
 
   private _finishServedDownload(requestId: string): void {
@@ -345,7 +354,11 @@ export class ProxyMux {
             if (this._servedDownloads.has(request.requestId)) throw new Error('Duplicate download request');
             this._servedDownloads.add(request.requestId);
           }
-          if (!this._requestControllers.has(request.requestId)) this._requestControllers.set(request.requestId, new AbortController());
+          // A duplicate header of an upload still arriving replaces it and keeps its controller.
+          const controller = this._pendingUploads.get(request.requestId)?.controller ?? new AbortController();
+          if (!this._requestControllers.get(request.requestId)?.includes(controller)) {
+            this._requestControllers.set(request.requestId, [...(this._requestControllers.get(request.requestId) ?? []), controller]);
+          }
           debugLog(
             `[ProxyMux] recv request reqId=${request.requestId.slice(0, 8)} chunked=${request.headers[ANTSEED_UPLOAD_CHUNK_HEADER] === 'chunked' ? "true" : "false"} bodyBytes=${request.body?.length ?? 0} bodyType=${typeof request.body}`,
           );
@@ -368,12 +381,13 @@ export class ProxyMux {
               chunks: [],
               byteCount: 0,
               timer,
+              controller,
             });
           } else if (this._requestHandler) {
             try { await this._requestHandler(request); }
-            finally { this._finishServedRequest(request.requestId); }
+            finally { this._finishServedRequest(request.requestId, controller); }
           } else {
-            this._finishServedRequest(request.requestId);
+            this._finishServedRequest(request.requestId, controller);
           }
           break;
         }
@@ -431,9 +445,9 @@ export class ProxyMux {
 
             const { [ANTSEED_UPLOAD_CHUNK_HEADER]: _marker, ...cleanHeaders } = entry.headerReq.headers;
             try { await this._requestHandler({ ...entry.headerReq, headers: cleanHeaders, body }); }
-            finally { this._finishServedRequest(chunk.requestId); }
+            finally { this._finishServedRequest(chunk.requestId, entry.controller); }
           } else {
-            this._finishServedRequest(chunk.requestId);
+            this._finishServedRequest(chunk.requestId, entry.controller);
           }
           break;
         }
@@ -562,7 +576,7 @@ export class ProxyMux {
     for (const [requestId, entry] of this._pendingUploads) {
       clearTimeout(entry.timer);
       for (const c of entry.chunks) c.fill(0);
-      this._requestControllers.delete(requestId);
+      this._releaseController(requestId, entry.controller);
     }
     this._pendingUploads.clear();
     this._releasePending(this._totalPendingUploadBytes);
@@ -604,8 +618,9 @@ export class ProxyMux {
    * response to the buyer.
    */
   private _abortUpload(requestId: string, statusCode: number, reason: string): void {
-    if (!this._disposeUpload(requestId)) return;
-    this._finishServedRequest(requestId);
+    const upload = this._pendingUploads.get(requestId);
+    if (!upload || !this._disposeUpload(requestId)) return;
+    this._finishServedRequest(requestId, upload.controller);
 
     this.sendProxyResponse({
       requestId,

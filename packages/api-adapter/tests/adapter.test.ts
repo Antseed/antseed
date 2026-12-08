@@ -492,7 +492,7 @@ describe('transformRequest anthropic to responses', () => {
 
     const body = JSON.parse(new TextDecoder().decode(transformed!.request.body)) as Record<string, unknown>;
     expect(body.model).toBe('claude-sonnet');
-    expect(body.instructions).toBe('be helpful');
+    expect(body.instructions).toBeUndefined();
     expect(body.stream).toBe(true);
     expect(body.max_output_tokens).toBe(256);
     expect(body.stop).toEqual(['END']);
@@ -513,8 +513,11 @@ describe('transformRequest anthropic to responses', () => {
       },
     }]);
 
+    // The system prompt opens the input as a developer message, not `instructions`, which some
+    // Responses backends leave out of the cached prompt.
     const input = body.input as Array<Record<string, unknown>>;
     expect(input).toEqual([
+      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'be helpful' }] },
       { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
     ]);
   });
@@ -1438,7 +1441,7 @@ describe('transformRequest responses to chat', () => {
     expect(body.user).toBe('user-123');
   });
 
-  it('preserves Responses phases and prevents commentary-only completion in chat tool workflows', () => {
+  it('sends Responses commentary as plain assistant text and adds no instructions', () => {
     const request = makeResponsesRequest({
       body: new TextEncoder().encode(JSON.stringify({
         model: 'gpt-5.6-sol',
@@ -1460,13 +1463,8 @@ describe('transformRequest responses to chat', () => {
     const body = JSON.parse(new TextDecoder().decode(result!.request.body)) as Record<string, unknown>;
     const messages = body.messages as Array<Record<string, unknown>>;
 
-    expect(messages[0]?.role).toBe('system');
-    expect(messages[0]?.content).toContain('do not end with commentary alone');
-    expect(messages[1]).toEqual({
-      role: 'assistant',
-      name: 'commentary',
-      content: 'I am checking the diff.',
-    });
+    expect(messages[0]).toEqual({ role: 'system', content: 'Keep working until the task is complete.' });
+    expect(messages[1]).toEqual({ role: 'assistant', content: 'I am checking the diff.' });
   });
 
   it('converts Responses API flat tools to Chat Completions nested format', () => {
@@ -1484,9 +1482,6 @@ describe('transformRequest responses to chat', () => {
     expect(body.tools).toEqual([{
       type: 'function',
       function: { name: 'search', description: 'Search the web', parameters: { type: 'object' } },
-    }, {
-      type: 'function',
-      function: { name: 'final_answer', parameters: { properties: {}, type: 'object' } },
     }]);
     expect(body.tool_choice).toBe('auto');
   });
@@ -2132,9 +2127,43 @@ describe('transformRequest chat to responses', () => {
     expect(body.stop).toEqual(['END']);
     expect(body.metadata).toEqual({ trace: 'abc' });
     expect(body.user).toBe('user-123');
+    // Without a system prompt the input opens with the conversation itself.
+    expect(body.instructions).toBeUndefined();
     expect(body.input).toEqual([
       { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
     ]);
+  });
+
+  it('sends the system prompt as the opening developer message, not instructions, so a backend that caches only input still caches it', () => {
+    const request: SerializedHttpRequest = {
+      requestId: 'req-chat-system-to-developer',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json' },
+      body: new TextEncoder().encode(JSON.stringify({
+        model: 'gpt-4.1',
+        messages: [
+          { role: 'system', content: 'You are terse.' },
+          { role: 'system', content: 'Answer in English.' },
+          { role: 'user', content: 'hello' },
+          { role: 'assistant', content: 'hi' },
+          { role: 'user', content: 'and again' },
+        ],
+        prompt_cache_key: 'conversation-1',
+      })),
+    };
+    const result = transformRequest(request, { from: 'openai-chat-completions', to: 'openai-responses' });
+    const body = JSON.parse(new TextDecoder().decode(result!.request.body)) as Record<string, unknown>;
+
+    expect(body.instructions).toBeUndefined();
+    expect(body.prompt_cache_key).toBe('conversation-1');
+    expect(body.input).toEqual([
+      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'You are terse.\n\nAnswer in English.' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hi' }] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'and again' }] },
+    ]);
+
   });
 
   it('preserves reasoning effort when converting chat completions to responses', () => {
@@ -2413,34 +2442,7 @@ describe('createStreamingAdapter chat to responses', () => {
     expect(JSON.parse(completed!.data).response.output[0].phase).toBe('commentary');
   });
 
-  it('tells Codex to stop when chat-only models use the explicit final-answer tool', () => {
-    const finalText = 'The test suite now covers both cases.';
-    const request = makeResponsesRequest({
-      body: new TextEncoder().encode(JSON.stringify({
-        model: 'kimi-k3',
-        instructions: 'Continue working with tools until done.',
-        input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Add tests.' }] }],
-        tools: [{ type: 'function', name: 'exec_command', parameters: { type: 'object' } }],
-      })),
-    });
-    const transformed = transformRequest(request, { from: 'openai-responses', to: 'openai-chat-completions' })!;
-    const chatResponse = makeOpenAIResponse({
-      body: new TextEncoder().encode(JSON.stringify({
-        id: 'chatcmpl-interim',
-        model: 'kimi-k3',
-        choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: finalText, tool_calls: [{ id: 'call_final', type: 'function', function: { name: 'final_answer', arguments: '{}' } }] } }],
-        usage: { prompt_tokens: 20, completion_tokens: 7 },
-      })),
-    });
-    const adapted = adaptResponseForTest('openai-chat-completions', 'openai-responses', chatResponse, { fallbackModel: 'kimi-k3' });
-    const body = JSON.parse(new TextDecoder().decode(adapted.body)) as Record<string, unknown>;
-
-    expect(JSON.parse(new TextDecoder().decode(transformed.request.body)).messages[0].content)
-      .toContain('include the next tool call');
-    expect(body.end_turn).toBe(true);
-  });
-
-  it('tells Codex to continue after unmarked chat text responses', () => {
+  it('ends the Codex turn after a chat answer without a tool call', () => {
     const chatResponse = makeOpenAIResponse({
       body: new TextEncoder().encode(JSON.stringify({
         id: 'chatcmpl-final',
@@ -2452,10 +2454,10 @@ describe('createStreamingAdapter chat to responses', () => {
     const adapted = adaptResponseForTest('openai-chat-completions', 'openai-responses', chatResponse, { fallbackModel: 'kimi-k3' });
     const body = JSON.parse(new TextDecoder().decode(adapted.body)) as Record<string, unknown>;
 
-    expect(body.end_turn).toBe(false);
+    expect(body.end_turn).toBe(true);
   });
 
-  it('converts unmarked chat text streams into explicit tool terminations', () => {
+  it('ends the Codex turn after a streamed chat answer without a tool call', () => {
     const adapter = createStreamAdapterForTest('openai-chat-completions', 'openai-responses', '');
     const chunks = adapter.adaptChunk({
       requestId: 'req-interim-stream',

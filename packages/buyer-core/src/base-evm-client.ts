@@ -211,11 +211,17 @@ export class StaggeredFallbackProvider extends FallbackProvider {
     return this._chainId;
   }
 
+  /**
+   * The chain the backend's endpoint answers for. A backend built with a static network answers
+   * `getNetwork()` from its configuration without asking, so a JSON-RPC backend is asked directly.
+   */
   private _backendChainId(provider: AbstractProvider): Promise<bigint> {
     this._backendChainIds ??= new Map();
     let chainId = this._backendChainIds.get(provider);
     if (!chainId) {
-      const read = provider.getNetwork().then((network) => network.chainId);
+      const read = provider instanceof JsonRpcProvider
+        ? provider.send('eth_chainId', []).then((id: string) => getBigInt(id))
+        : provider.getNetwork().then((network) => network.chainId);
       read.catch(() => { if (this._backendChainIds?.get(provider) === read) this._backendChainIds.delete(provider); });
       this._backendChainIds.set(provider, read);
       chainId = read;
@@ -284,6 +290,11 @@ export const ERC20_ABI = [
  *  whose actual gas is even a hair above the estimate reverts with OOG. */
 const GAS_BUFFER_NUMERATOR = 130n;
 const GAS_BUFFER_DENOMINATOR = 100n;
+
+/** The gas limit a write is sent with: `eth_estimateGas` plus the 30% buffer. */
+export function bufferedGasLimit(estimated: bigint): bigint {
+  return (estimated * GAS_BUFFER_NUMERATOR) / GAS_BUFFER_DENOMINATOR;
+}
 
 /** Tip used when no RPC reports one: about a normal Base tip (0.001 gwei), not ethers' 1 gwei fallback. */
 export const DEFAULT_PRIORITY_FEE_WEI = 1_000_000n;
@@ -561,7 +572,7 @@ export abstract class BaseEvmClient {
     return this._sendWithNonce(signerAddress, async (nonce) => {
       populated.nonce = nonce;
       const estimated = await connected.estimateGas(populated);
-      populated.gasLimit = (estimated * GAS_BUFFER_NUMERATOR) / GAS_BUFFER_DENOMINATOR;
+      populated.gasLimit = bufferedGasLimit(estimated);
       if (populated.maxFeePerGas == null && populated.gasPrice == null) Object.assign(populated, await this._feeFields());
       return connected.sendTransaction(populated);
     }, owner);

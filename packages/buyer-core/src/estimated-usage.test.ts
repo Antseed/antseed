@@ -140,4 +140,23 @@ describe('usageForCancelledBilling', () => {
     const body = encoder.encode(`data: ${JSON.stringify({ object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: text } }] })}\n\n`);
     expect(usageForCancelledBilling(requestBody, { statusCode: 200, body })).toEqual(usageForBilling(requestBody, { statusCode: 200, body }));
   });
+
+  it('estimates the output of a stream whose message_start only carries the placeholder count', () => {
+    const opening = { type: 'message_start', message: { usage: { input_tokens: 1200, output_tokens: 1 } } };
+    const cut = usageForCancelledBilling(requestBody, { statusCode: 200, body: sse(opening, delta) });
+    expect(cut.estimated).toBe(true);
+    expect(cut.usage.outputTokens).toBe(estimateTokensFromBytes(encoder.encode(text)));
+    const finished = usageForCancelledBilling(requestBody, { statusCode: 200, body: sse(opening, delta, { type: 'message_delta', usage: { output_tokens: 90 } }) });
+    expect(finished).toMatchObject({ estimated: false, usage: { outputTokens: 90 } });
+  });
+
+  it('estimates a native Responses stream cut before response.completed, and keeps its final usage when present', () => {
+    const textDelta = { type: 'response.output_text.delta', delta: text };
+    const cut = usageForCancelledBilling(requestBody, { statusCode: 200, body: sse({ type: 'response.created', response: { status: 'in_progress' } }, textDelta) });
+    expect(cut.estimated).toBe(true);
+    expect(cut.usage.inputTokens).toBeGreaterThan(0);
+    expect(cut.usage.outputTokens).toBe(estimateTokensFromBytes(encoder.encode(text)));
+    const finished = usageForCancelledBilling(requestBody, { statusCode: 200, body: sse(textDelta, { type: 'response.completed', response: { usage: { input_tokens: 30, output_tokens: 40 } } }) });
+    expect(finished).toMatchObject({ estimated: false, usage: { inputTokens: 30, outputTokens: 40 } });
+  });
 });

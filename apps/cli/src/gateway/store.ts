@@ -11,6 +11,7 @@ import {
   LIMIT_PERIODS,
   NO_BUDGET_LIMITS,
   fullLimits,
+  periodResetsAt,
   periodStart,
   type BudgetLimits,
   type BudgetPeriod,
@@ -19,6 +20,7 @@ import {
   type SpendLimits,
 } from './limits.js'
 import { splitPinnedModel } from './pinned-model.js'
+import { paidStatementSpendSql, statementRollupBackfillSql, statementServiceSql } from './statement-rollup-sql.js'
 import { MIGRATIONS } from './store-migrations.js'
 import { HOUR_MS as ROLLUP_HOUR_MS, USAGE_TOTALS, usageRollupLedgerBackfillSql, usageRollupRequestBackfillSql } from './usage-rollup-sql.js'
 import { parseServedSelection, type ServedSelection } from '../proxy/route-selection.js'
@@ -597,6 +599,32 @@ function median(values: number[]): number | null {
   return sorted[Math.floor((sorted.length - 1) / 2)]!
 }
 
+/** Whether `epochMs` is the first millisecond of a UTC month (the statement rollup's granularity). */
+function isMonthStart(epochMs: number): boolean {
+  return Number.isSafeInteger(epochMs) && periodStart('monthly', epochMs) === epochMs
+}
+
+/**
+ * Runs a rollup backfill one chunk at a time until `step` reports it done,
+ * yielding to the event loop between chunks like `pruneRequests`. Chunks are
+ * sized to take about `BACKFILL_CHUNK_MS` each unless `chunkSize` fixes them.
+ * Resolves true once done; false when `shouldStop` ended it early.
+ */
+async function runBackfillChunks(options: { chunkSize?: number; shouldStop?: () => boolean }, step: (size: number) => boolean): Promise<boolean> {
+  const fixed = options.chunkSize === undefined ? null : Math.max(1, options.chunkSize)
+  let chunkSize = fixed ?? BACKFILL_FIRST_CHUNK
+  for (;;) {
+    const startedAt = performance.now()
+    if (step(chunkSize)) return true
+    if (fixed === null) {
+      const took = Math.max(1, performance.now() - startedAt)
+      chunkSize = Math.min(BACKFILL_MAX_CHUNK, Math.max(BACKFILL_MIN_CHUNK, Math.round(chunkSize * Math.min(1.5, BACKFILL_CHUNK_MS / took))))
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    if (options.shouldStop?.()) return false
+  }
+}
+
 /**
  * Durable state for the API-key gateway and its console: keys, request log,
  * the per-key ledger, and the organization around them (workspaces, members,
@@ -612,8 +640,10 @@ export class GatewayStore {
   private _auditObserver: ((record: AuditRecord) => void) | null = null
   /** Once true, stays true: every row recorded before the rollup existed has been rolled up. */
   private _rollupReady = false
-  /** Tests compare the rollup with the log: true reads usage from the log and the ledger, as before the rollup. */
-  private _usageFromLog = false
+  /** Tests compare the rollups with the log: true reads usage and statements from the log and the ledger, as before the rollups. */
+  private _skipRollups = false
+  /** Once true, stays true: every ledger row recorded before the statement rollup existed has been rolled up. */
+  private _statementRollupReady = false
   /** Hours before this hold no rollup row that is all zeros (swept by `runMaintenance`). */
   private _zeroRowsSweptBefore = 0
 
@@ -1338,35 +1368,31 @@ export class GatewayStore {
   }
 
   private _readsRollup(): boolean {
-    return !this._usageFromLog && this.usageRollupReady()
+    return !this._skipRollups && this.usageRollupReady()
   }
 
-  /** @internal Runs `read` with usage read from the request log and the ledger (tests compare it with the rollup). */
-  usageFromLog<T>(read: () => T): T {
-    this._usageFromLog = true
+  /** @internal Runs `read` with usage and statements read from the request log and the ledger (tests compare them with the rollups). */
+  withoutRollups<T>(read: () => T): T {
+    this._skipRollups = true
     try {
       return read()
     } finally {
-      this._usageFromLog = false
+      this._skipRollups = false
     }
   }
 
   /**
    * Rolls up the rows recorded before the rollup existed (its triggers keep
-   * every later one), one chunk per transaction, yielding to the event loop
-   * between chunks like `pruneRequests`. Chunks are sized to take about
-   * `BACKFILL_CHUNK_MS` each unless `chunkSize` fixes them. Each chunk moves
+   * every later one), one chunk per transaction (`runBackfillChunks`). Each chunk moves
    * the backfill's cursor in the same transaction, so a row is never counted
    * twice, also across restarts and several processes. Resolves true once
    * done; false when `shouldStop` ended it early (the next run resumes there).
    */
   async backfillUsageRollup(options: { chunkSize?: number; shouldStop?: () => boolean } = {}): Promise<boolean> {
-    const fixed = options.chunkSize === undefined ? null : Math.max(1, options.chunkSize)
-    let chunkSize = fixed ?? BACKFILL_FIRST_CHUNK
     const rollRequests = this._stmt(usageRollupRequestBackfillSql())
     const rollLedger = this._stmt(usageRollupLedgerBackfillSql())
     const chunkEnd = this._stmt('SELECT started_at FROM gateway_requests WHERE started_at >= ? AND started_at < ? ORDER BY started_at LIMIT 1 OFFSET ?').pluck()
-    const step = this._db.transaction((): boolean => {
+    const step = this._db.transaction((chunkSize: number): boolean => {
       const state = this._rollupState()
       if (state.ledger_cursor < state.ledger_from) {
         const end = Math.min(state.ledger_cursor + chunkSize, state.ledger_from)
@@ -1384,19 +1410,49 @@ export class GatewayStore {
       }
       return true
     })
-    for (;;) {
-      const startedAt = performance.now()
-      if (step.immediate()) {
-        this._rollupReady = true
-        return true
-      }
-      if (fixed === null) {
-        const took = Math.max(1, performance.now() - startedAt)
-        chunkSize = Math.min(BACKFILL_MAX_CHUNK, Math.max(BACKFILL_MIN_CHUNK, Math.round(chunkSize * Math.min(1.5, BACKFILL_CHUNK_MS / took))))
-      }
-      await new Promise<void>((resolve) => setImmediate(resolve))
-      if (options.shouldStop?.()) return false
-    }
+    const done = await runBackfillChunks(options, (chunkSize) => step.immediate(chunkSize))
+    if (done) this._rollupReady = true
+    return done
+  }
+
+  // ── Statement rollup ────────────────────────────────────────────────────
+
+  /** Whether statement reads come from the monthly rollup: once every ledger row recorded before it existed is in it. */
+  statementRollupReady(): boolean {
+    if (this._statementRollupReady) return true
+    const state = this._statementRollupState()
+    this._statementRollupReady = state.ledger_cursor >= state.ledger_from
+    return this._statementRollupReady
+  }
+
+  private _statementRollupState(): { ledger_from: number; ledger_cursor: number } {
+    return this._stmt('SELECT ledger_from, ledger_cursor FROM statement_rollup_state WHERE id = 1').get() as ReturnType<GatewayStore['_statementRollupState']>
+  }
+
+  private _readsStatementRollup(): boolean {
+    return !this._skipRollups && this.statementRollupReady()
+  }
+
+  /**
+   * Rolls up the ledger rows recorded before the statement rollup existed (its
+   * triggers keep every later one), like `backfillUsageRollup`: one chunk per
+   * transaction with the cursor moved in it (`runBackfillChunks`). Resolves
+   * true once done; false when `shouldStop` ended it early (the next run
+   * resumes there).
+   */
+  async backfillStatementRollup(options: { chunkSize?: number; shouldStop?: () => boolean } = {}): Promise<boolean> {
+    const roll = this._stmt(statementRollupBackfillSql())
+    const step = this._db.transaction((chunkSize: number): boolean => {
+      const state = this._statementRollupState()
+      if (state.ledger_cursor >= state.ledger_from) return true
+      const end = Math.min(state.ledger_cursor + chunkSize, state.ledger_from)
+      roll.run(state.ledger_cursor, end)
+      this._stmt('UPDATE statement_rollup_state SET ledger_cursor = ? WHERE id = 1').run(end)
+      return false
+    })
+    const done = await runBackfillChunks(options, (chunkSize) => step.immediate(chunkSize))
+    if (done) this._statementRollupReady = true
+    return done
   }
 
   /**
@@ -2480,33 +2536,49 @@ export class GatewayStore {
    * A workspace's paid spend in [from, to), per seller (the router, for a
    * routing fee), model and kind: the model the seller served, or for a
    * routing fee the routing service asked for. Requests are counted once however many
-   * charges they carried.
+   * charges they carried. A UTC month reads the monthly rollup once it is
+   * complete; other bounds read the ledger.
    */
   statementLines(workspaceId: string, from: number, to: number): StatementLineRow[] {
-    return (this._stmt(`
-      SELECT seller_peer_id, CASE WHEN routing_fee = 1 THEN model ELSE COALESCE(served_model, model) END AS service, routing_fee, COUNT(DISTINCT COALESCE(request_tag, external_ref)) AS requests,
-        SUM(input_tokens) AS input_tokens, SUM(cached_input_tokens) AS cached_input_tokens, SUM(output_tokens) AS output_tokens,
-        -SUM(amount_usdc) AS spent
-      FROM ledger_entries
-      WHERE kind = 'spend' AND workspace_id = ? AND created_at >= ? AND created_at < ? AND amount_usdc < 0
-      GROUP BY seller_peer_id, service, routing_fee
-    `).all(workspaceId, from, to) as Array<Record<string, unknown>>).map((row) => ({
-      sellerPeerId: row['seller_peer_id'] as string | null,
-      model: row['service'] as string | null,
-      routingFee: row['routing_fee'] === 1,
-      requests: row['requests'] as number,
-      inputTokens: row['input_tokens'] as number,
-      cachedInputTokens: row['cached_input_tokens'] as number,
-      outputTokens: row['output_tokens'] as number,
-      spentUsdc: row['spent'] as number,
+    const rows = (this._readsStatementRollup() && isMonthStart(from) && periodResetsAt('monthly', from) === to
+      ? this._stmt(`
+        SELECT NULLIF(seller_peer_id, '') AS seller_peer_id, NULLIF(service, '') AS service, routing_fee, SUM(requests) AS requests,
+          SUM(input_tokens) AS input_tokens, SUM(cached_input_tokens) AS cached_input_tokens, SUM(output_tokens) AS output_tokens,
+          SUM(spent_usdc) AS spent
+        FROM statement_monthly
+        WHERE workspace_id = ? AND month_start = ?
+        GROUP BY seller_peer_id, service, routing_fee
+        HAVING SUM(spent_usdc) > 0
+      `).all(workspaceId, from)
+      : this._stmt(`
+        SELECT l.seller_peer_id, ${statementServiceSql('l')} AS service, l.routing_fee, COUNT(DISTINCT COALESCE(l.request_tag, l.external_ref)) AS requests,
+          SUM(l.input_tokens) AS input_tokens, SUM(l.cached_input_tokens) AS cached_input_tokens, SUM(l.output_tokens) AS output_tokens,
+          -SUM(l.amount_usdc) AS spent
+        FROM ledger_entries l
+        WHERE ${paidStatementSpendSql('l')} AND l.workspace_id = ? AND l.created_at >= ? AND l.created_at < ?
+        GROUP BY l.seller_peer_id, service, l.routing_fee
+      `).all(workspaceId, from, to)) as StatementLineSqlRow[]
+    return rows.map((row) => ({
+      sellerPeerId: row.seller_peer_id,
+      model: row.service,
+      routingFee: row.routing_fee === 1,
+      requests: row.requests,
+      inputTokens: row.input_tokens,
+      cachedInputTokens: row.cached_input_tokens,
+      outputTokens: row.output_tokens,
+      spentUsdc: row.spent,
     }))
   }
 
-  /** Other workspaces that paid from `buyerIdentity`'s wallet in [from, to) (it can be shared). */
-  workspacesSpendingFrom(buyerIdentity: string, from: number, to: number): string[] {
-    return this._stmt(`SELECT DISTINCT workspace_id FROM ledger_entries
-      WHERE kind = 'spend' AND buyer_identity = ? AND created_at >= ? AND created_at < ? AND amount_usdc < 0 AND workspace_id IS NOT NULL`)
-      .pluck().all(buyerIdentity, from, to) as string[]
+  /** Workspaces that paid from `buyerIdentity`'s wallet (it can be shared) before `before`, a UTC month start. */
+  workspacesSpendingFrom(buyerIdentity: string, before: number): string[] {
+    if (this._readsStatementRollup() && isMonthStart(before)) {
+      return this._stmt(`SELECT DISTINCT workspace_id FROM statement_monthly
+        WHERE buyer_identity = ? AND month_start < ? AND spent_usdc > 0 AND workspace_id <> ''`).pluck().all(buyerIdentity, before) as string[]
+    }
+    return this._stmt(`SELECT DISTINCT l.workspace_id FROM ledger_entries l
+      WHERE ${paidStatementSpendSql('l')} AND l.buyer_identity = ? AND l.created_at < ? AND l.workspace_id IS NOT NULL`)
+      .pluck().all(buyerIdentity, before) as string[]
   }
 
   /** When the workspace first paid for anything; null when it never has. */
@@ -2530,6 +2602,122 @@ export class GatewayStore {
     this._stmt('INSERT INTO purchase_statements (workspace_id, period, issued_at, content) VALUES (?, ?, ?, ?) ON CONFLICT (workspace_id, period) DO NOTHING')
       .run(workspaceId, period, issuedAt, content)
     return this.getStatement(workspaceId, period)!
+  }
+
+  // ── Alerts ──────────────────────────────────────────────────────────────
+
+  /** A workspace's alert thresholds; every one off until an admin sets it. */
+  getAlertSettings(workspaceId: string): AlertSettingsRecord {
+    const row = this._stmt('SELECT * FROM alert_settings WHERE workspace_id = ?').get(workspaceId) as AlertSettingsRow | undefined
+    return row ? alertSettingsRecord(row) : { workspaceId, ...DEFAULT_ALERT_SETTINGS, updatedAt: null }
+  }
+
+  setAlertSettings(workspaceId: string, settings: Omit<AlertSettingsRecord, 'workspaceId' | 'updatedAt'>): AlertSettingsRecord {
+    this._stmt(`
+      INSERT INTO alert_settings (workspace_id, low_balance_usdc, topup_target_usdc, limit_warn_percent, repeat_minutes, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (workspace_id) DO UPDATE SET low_balance_usdc = excluded.low_balance_usdc, topup_target_usdc = excluded.topup_target_usdc,
+        limit_warn_percent = excluded.limit_warn_percent, repeat_minutes = excluded.repeat_minutes, updated_at = excluded.updated_at
+    `).run(workspaceId, settings.lowBalanceUsdc, settings.topupTargetUsdc, settings.limitWarnPercent, settings.repeatMinutes, this._now())
+    return this.getAlertSettings(workspaceId)
+  }
+
+  listAlertDestinations(workspaceId?: string): AlertDestinationRecord[] {
+    const rows = workspaceId === undefined
+      ? this._stmt('SELECT * FROM alert_destinations ORDER BY created_at').all()
+      : this._stmt('SELECT * FROM alert_destinations WHERE workspace_id = ? ORDER BY created_at').all(workspaceId)
+    return (rows as AlertDestinationRow[]).map(alertDestinationRecord)
+  }
+
+  getAlertDestination(id: string): AlertDestinationRecord | null {
+    const row = this._stmt('SELECT * FROM alert_destinations WHERE id = ?').get(id) as AlertDestinationRow | undefined
+    return row ? alertDestinationRecord(row) : null
+  }
+
+  countAlertDestinations(workspaceId: string): number {
+    return this._count('SELECT COUNT(*) AS count FROM alert_destinations WHERE workspace_id = ?', workspaceId)
+  }
+
+  createAlertDestination(input: Pick<AlertDestinationRecord, 'workspaceId' | 'kind' | 'label' | 'target' | 'secret' | 'events' | 'enabled'>): AlertDestinationRecord {
+    const id = newId('ad')
+    this._stmt(`
+      INSERT INTO alert_destinations (id, workspace_id, kind, label, target, secret, events, enabled, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, input.workspaceId, input.kind, input.label, input.target, input.secret, JSON.stringify(input.events), input.enabled ? 1 : 0, this._now())
+    return this.getAlertDestination(id)!
+  }
+
+  updateAlertDestination(id: string, patch: Partial<Pick<AlertDestinationRecord, 'label' | 'target' | 'secret' | 'events' | 'enabled'>>): AlertDestinationRecord {
+    const current = this.getAlertDestination(id)
+    if (!current) throw new Error(`Alert destination ${id} not found`)
+    const next = { ...current, ...Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) }
+    this._stmt('UPDATE alert_destinations SET label = ?, target = ?, secret = ?, events = ?, enabled = ? WHERE id = ?')
+      .run(next.label, next.target, next.secret, JSON.stringify(next.events), next.enabled ? 1 : 0, id)
+    return this.getAlertDestination(id)!
+  }
+
+  deleteAlertDestination(id: string): boolean {
+    return this._stmt('DELETE FROM alert_destinations WHERE id = ?').run(id).changes > 0
+  }
+
+  /** The outcome of the latest delivery to a destination, shown next to it. */
+  markAlertDestination(id: string, result: { ok: boolean; error: string | null }): void {
+    if (result.ok) this._stmt('UPDATE alert_destinations SET last_sent_at = ?, last_error = NULL WHERE id = ?').run(this._now(), id)
+    else this._stmt('UPDATE alert_destinations SET last_error = ? WHERE id = ?').run(result.error, id)
+  }
+
+  getAlertIncident(workspaceId: string, incident: string): AlertIncidentRecord | null {
+    const row = this._stmt('SELECT * FROM alert_incidents WHERE workspace_id = ? AND incident = ?').get(workspaceId, incident) as AlertIncidentRow | undefined
+    return row ? alertIncidentRecord(row) : null
+  }
+
+  /** Opens an incident (kept as it is when already open); true when it was not open. */
+  openAlertIncident(workspaceId: string, incident: string): boolean {
+    return this._stmt('INSERT INTO alert_incidents (workspace_id, incident, opened_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING')
+      .run(workspaceId, incident, this._now()).changes > 0
+  }
+
+  touchAlertIncident(workspaceId: string, incident: string): void {
+    this._stmt('UPDATE alert_incidents SET last_sent_at = ? WHERE workspace_id = ? AND incident = ?').run(this._now(), workspaceId, incident)
+  }
+
+  /** Closes an incident; the closed record, or null when it was not open. */
+  closeAlertIncident(workspaceId: string, incident: string): AlertIncidentRecord | null {
+    const open = this.getAlertIncident(workspaceId, incident)
+    if (open) this._stmt('DELETE FROM alert_incidents WHERE workspace_id = ? AND incident = ?').run(workspaceId, incident)
+    return open
+  }
+
+  listAlertIncidents(workspaceId: string): AlertIncidentRecord[] {
+    return (this._stmt('SELECT * FROM alert_incidents WHERE workspace_id = ?').all(workspaceId) as AlertIncidentRow[])
+      .map(alertIncidentRecord)
+  }
+
+  recordAlertDelivery(input: Omit<AlertDeliveryRecord, 'id' | 'at'>): void {
+    this._stmt(`
+      INSERT INTO alert_deliveries (workspace_id, destination_id, event_id, event_type, summary, ok, error, at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(input.workspaceId, input.destinationId, input.eventId, input.eventType, input.summary, input.ok ? 1 : 0, input.error, this._now())
+    // Only the latest deliveries are kept per workspace.
+    this._stmt(`
+      DELETE FROM alert_deliveries WHERE workspace_id = ? AND id NOT IN (
+        SELECT id FROM alert_deliveries WHERE workspace_id = ? ORDER BY id DESC LIMIT ?
+      )
+    `).run(input.workspaceId, input.workspaceId, ALERT_DELIVERIES_KEPT)
+  }
+
+  listAlertDeliveries(workspaceId: string, limit = 100): AlertDeliveryRecord[] {
+    return (this._stmt('SELECT * FROM alert_deliveries WHERE workspace_id = ? ORDER BY id DESC LIMIT ?').all(workspaceId, limit) as AlertDeliveryRow[]).map((row) => ({
+      id: row.id,
+      workspaceId: row.workspace_id,
+      destinationId: row.destination_id,
+      eventId: row.event_id,
+      eventType: row.event_type,
+      summary: row.summary,
+      ok: row.ok === 1,
+      error: row.error,
+      at: row.at,
+    }))
   }
 
   // ── Settings ────────────────────────────────────────────────────────────
@@ -2900,6 +3088,18 @@ export interface BillingProfileRecord {
   updatedAt: number
 }
 
+/** A statement line as both its queries return it (the monthly rollup's and the ledger's). */
+interface StatementLineSqlRow {
+  seller_peer_id: string | null
+  service: string | null
+  routing_fee: number
+  requests: number
+  input_tokens: number
+  cached_input_tokens: number
+  output_tokens: number
+  spent: number
+}
+
 interface BillingProfileRow {
   workspace_id: string
   company_name: string
@@ -2943,4 +3143,142 @@ function storedRouteSelection(value: unknown): ServedSelection | null {
   } catch {
     return null
   }
+}
+
+/** Deliveries kept per workspace in the alert log. */
+export const ALERT_DELIVERIES_KEPT = 500
+
+export type AlertDestinationKind = 'webhook' | 'telegram' | 'email'
+/** What a destination subscribes to: the workspace's balance, its spend limits, the gateway's spend tracking. */
+export type AlertEventGroup = 'balance' | 'limits' | 'gateway'
+
+/** A workspace's alert thresholds, in USDC base units; null turns one off. */
+export interface AlertSettingsRecord {
+  workspaceId: string
+  /** `balance.low` once the credits available drop below this. */
+  lowBalanceUsdc: number | null
+  /** The balance a top-up should bring the credits back to; the alert suggests the difference. */
+  topupTargetUsdc: number | null
+  /** `limit.near` once a cap is this percent spent. */
+  limitWarnPercent: number | null
+  /** Repeat an alert that stays open every this many minutes; null sends it once. */
+  repeatMinutes: number | null
+  updatedAt: number | null
+}
+
+export const DEFAULT_ALERT_SETTINGS: Readonly<Omit<AlertSettingsRecord, 'workspaceId' | 'updatedAt'>> = Object.freeze({
+  lowBalanceUsdc: null,
+  topupTargetUsdc: null,
+  limitWarnPercent: null,
+  repeatMinutes: null,
+})
+
+interface AlertSettingsRow {
+  workspace_id: string
+  low_balance_usdc: number | null
+  topup_target_usdc: number | null
+  limit_warn_percent: number | null
+  repeat_minutes: number | null
+  updated_at: number
+}
+
+function alertSettingsRecord(row: AlertSettingsRow): AlertSettingsRecord {
+  return {
+    workspaceId: row.workspace_id,
+    lowBalanceUsdc: row.low_balance_usdc,
+    topupTargetUsdc: row.topup_target_usdc,
+    limitWarnPercent: row.limit_warn_percent,
+    repeatMinutes: row.repeat_minutes,
+    updatedAt: row.updated_at,
+  }
+}
+
+/** Where a workspace's alerts go. */
+export interface AlertDestinationRecord {
+  id: string
+  workspaceId: string
+  kind: AlertDestinationKind
+  label: string
+  /** The webhook URL, the Telegram chat id, or the email addresses (comma-separated). */
+  target: string
+  /** The webhook's signing secret or the Telegram bot token; never sent to the console in full. */
+  secret: string | null
+  events: AlertEventGroup[]
+  enabled: boolean
+  createdAt: number
+  lastSentAt: number | null
+  lastError: string | null
+}
+
+interface AlertDestinationRow {
+  id: string
+  workspace_id: string
+  kind: AlertDestinationKind
+  label: string
+  target: string
+  secret: string | null
+  events: string
+  enabled: number
+  created_at: number
+  last_sent_at: number | null
+  last_error: string | null
+}
+
+function alertDestinationRecord(row: AlertDestinationRow): AlertDestinationRecord {
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    kind: row.kind,
+    label: row.label,
+    target: row.target,
+    secret: row.secret,
+    events: parseJson<AlertEventGroup[]>(row.events, []),
+    enabled: row.enabled === 1,
+    createdAt: row.created_at,
+    lastSentAt: row.last_sent_at,
+    lastError: row.last_error,
+  }
+}
+
+/** An alert condition that is open: alerted once (and repeated per `repeatMinutes`) until it closes. */
+export interface AlertIncidentRecord {
+  workspaceId: string
+  incident: string
+  openedAt: number
+  lastSentAt: number | null
+}
+
+interface AlertIncidentRow {
+  workspace_id: string
+  incident: string
+  opened_at: number
+  last_sent_at: number | null
+}
+
+function alertIncidentRecord(row: AlertIncidentRow): AlertIncidentRecord {
+  return { workspaceId: row.workspace_id, incident: row.incident, openedAt: row.opened_at, lastSentAt: row.last_sent_at }
+}
+
+export interface AlertDeliveryRecord {
+  id: number
+  workspaceId: string
+  destinationId: string
+  eventId: string
+  eventType: string
+  summary: string
+  ok: boolean
+  error: string | null
+  at: number
+}
+
+interface AlertDeliveryRow {
+  id: number
+  workspace_id: string
+  destination_id: string
+  event_id: string
+  event_type: string
+  summary: string
+  ok: number
+  error: string | null
+  at: number
 }

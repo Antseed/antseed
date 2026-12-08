@@ -33,9 +33,17 @@ async function fakeBuyer(options: { costUsdc?: number } = {}) {
     req.on('end', () => {
       captured.push({ url: req.url ?? '', headers: req.headers, body: Buffer.concat(chunks).toString('utf8') })
       const requestId = `req-${++counter}`
+      const models = [{ id: 'good-model', aliases: [] }, { id: 'other', aliases: ['other-model'] }, { id: 'GOOD', aliases: ['good-model-v2'] }, { id: 'vendor/Image-Model', aliases: [] }]
       if (req.url === '/v1/models') {
         res.writeHead(200, { 'content-type': 'application/json', 'x-antseed-request-id': requestId })
-        res.end(JSON.stringify({ object: 'list', data: [{ id: 'good-model', aliases: [] }, { id: 'other', aliases: ['other-model'] }, { id: 'GOOD', aliases: ['good-model-v2'] }] }))
+        res.end(JSON.stringify({ object: 'list', data: models }))
+        return
+      }
+      if (req.url?.startsWith('/v1/models/')) {
+        const id = decodeURIComponent(new URL(req.url, 'http://x').pathname.slice('/v1/models/'.length))
+        const model = models.find((entry) => entry.id === id)
+        res.writeHead(model ? 200 : 404, { 'content-type': 'application/json', 'x-antseed-request-id': requestId })
+        res.end(JSON.stringify(model ?? { error: { code: 'model_not_found' } }))
         return
       }
       const tag = req.headers[SPEND_ATTRIBUTION_HEADER] as string | undefined
@@ -282,7 +290,37 @@ test('/v1/models lists only the models the key may use, even when the buyer is n
     const limited = ctx.store.createKey({ label: 'limited', limits: NO_LIMITS, expiresAt: null, routingPolicy: { allowedModels: ['good-model', 'good-model-v2'] } })
     assert.deepEqual(await listModels(limited.secret), ['good-model', 'GOOD'])
     const open = ctx.store.createKey({ label: 'open', limits: NO_LIMITS, expiresAt: null })
-    assert.deepEqual(await listModels(open.secret), ['good-model', 'other', 'GOOD'])
+    assert.deepEqual(await listModels(open.secret), ['good-model', 'other', 'GOOD', 'vendor/Image-Model'])
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('/v1/models/<id> answers one model, and only one the key may use', async () => {
+  const ctx = await setup({ controlSecret: null })
+  try {
+    const getModel = async (secret: string, path: string) => {
+      const response = await fetch(`http://127.0.0.1:${ctx.port}${path}`, { headers: { authorization: `Bearer ${secret}` } })
+      return { status: response.status, json: (await response.json()) as { id?: string; error?: { code?: string } } }
+    }
+    const open = ctx.store.createKey({ label: 'open', limits: NO_LIMITS, expiresAt: null })
+    assert.deepEqual(await getModel(open.secret, '/v1/models/other'), { status: 200, json: { id: 'other', aliases: ['other-model'] } })
+    // The id reaches the buyer as sent: its case and any slash in it.
+    assert.equal((await getModel(open.secret, '/v1/models/vendor/Image-Model?x=1')).json.id, 'vendor/Image-Model')
+    assert.equal(ctx.buyer.captured.at(-1)!.url, '/v1/models/vendor/Image-Model?x=1')
+    assert.equal((await getModel(open.secret, '/models/other')).status, 200)
+    assert.equal((await getModel(open.secret, '/v1/models/missing')).status, 404)
+
+    const limited = ctx.store.createKey({ label: 'limited', limits: NO_LIMITS, expiresAt: null, routingPolicy: { allowedModels: ['good-model', 'good-model-v2'] } })
+    assert.equal((await getModel(limited.secret, '/v1/models/good-model')).status, 200)
+    // Allowed through its alias, like in the listing.
+    assert.equal((await getModel(limited.secret, '/v1/models/GOOD')).status, 200)
+    const refused = await getModel(limited.secret, '/v1/models/other')
+    assert.equal(refused.status, 404)
+    assert.equal(refused.json.error?.code, 'model_not_found')
+    const logged = ctx.store.listRequests({ keyId: limited.key.id })
+    assert.ok(logged.every((row) => row.path === '/v1/models'))
+    assert.ok(logged.some((row) => row.status === 404))
   } finally {
     await ctx.close()
   }

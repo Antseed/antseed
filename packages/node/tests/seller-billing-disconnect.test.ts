@@ -895,3 +895,23 @@ describe.each<AnswerKind>(['cancellable-throws', 'cancellable-ends'])('a streame
     expect(h.manager.getCumulativeSpend(CHANNEL_A)).toBe(0n);
   });
 });
+
+describe('a buffered answer the provider finishes after the buyer cancelled', () => {
+  it('is neither sent nor billed', async () => {
+    const h = await setup('buffered');
+    expect(await h.openChannel(CHANNEL_A)).toBe('reserved');
+    // The provider ignores the cancel and returns a billable answer once released.
+    const release = h.upstream.hold();
+    const answered = h.send('cancelled-buffered');
+    await h.upstream.started(1);
+
+    await h.cancel('cancelled-buffered');
+    release();
+    await answered;
+
+    expect(h.manager.getCumulativeSpend(CHANNEL_A)).toBe(0n);
+    // Any NeedAuth the seller sends for a cancelled request asks for nothing.
+    expect(h.needAuths.mock.calls.every(([need]) => need.lastRequestCost === '0' && need.requiredCumulativeAmount === '0')).toBe(true);
+    expect(h.responseTo('cancelled-buffered'), 'the answer the buyer gave up on').toBeUndefined();
+  });
+});

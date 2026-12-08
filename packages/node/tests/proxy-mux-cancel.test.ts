@@ -84,3 +84,25 @@ it('drops a chunked upload the buyer cancels before its body has arrived', async
   expect(seller.pendingUploadBytes()).toBe(0);
   expect(handled).not.toHaveBeenCalled();
 });
+
+it('keeps a cancel reaching a request whose ID another request finished sharing', async () => {
+  const { buyer, seller, errors } = pair();
+  const signals: AbortSignal[] = [];
+  const release: Array<() => void> = [];
+  seller.onProxyRequest(async (incoming) => {
+    signals.push(seller.requestSignal(incoming.requestId)!);
+    await new Promise<void>((resolve) => release.push(resolve));
+  });
+
+  // Two requests overlap on one ID; the first ends while the second is still being served.
+  buyer.sendProxyRequest(request('shared'), () => {}, () => {});
+  buyer.sendProxyRequest(request('shared'), () => {}, () => {});
+  await vi.waitFor(() => expect(signals).toHaveLength(2));
+  release[0]!();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  buyer.cancelProxyRequest('shared');
+  await vi.waitFor(() => expect(signals[1]!.aborted).toBe(true));
+  release[1]!();
+  expect(errors).toEqual([]);
+});

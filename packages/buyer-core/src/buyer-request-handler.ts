@@ -92,6 +92,19 @@ export interface RequestExecutionOptions {
    * bound to. A request that would go out on any other connection is refused before sending.
    */
   channelBinding?: string;
+  /**
+   * Called right before each attempt goes out, with the time to measure the seller's answer from,
+   * so a 402 and the channel it opens are not timed. Null when the seller's opening reserve is not
+   * confirmed yet (so the seller may hold the attempt while it mines) or when reading that state
+   * throws. If a 402 negotiation returns an answer without retrying, there is no further call.
+   */
+  onSellerStart?: (startedAt: number | null) => void;
+  /**
+   * Called when the seller's answer was a 402 the buyer is about to negotiate (sign, reserve and
+   * wait for it), before the retry and its onSellerStart. A callback that aborts the request or
+   * throws stops it before anything is negotiated.
+   */
+  onPaymentWait?: () => void;
 }
 
 export interface BuyerRequestHandlerConfig {
@@ -278,6 +291,10 @@ export class BuyerRequestHandler {
       : undefined;
 
     let startTime = Date.now();
+    // Whether the latest attempt reached the wire: a create given up before it is sent was never the seller's to accept.
+    let attemptSent = false;
+    // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest) and flags unconfirmed opening reserves.
+    const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
 
     const executeRequest = (): Promise<SerializedHttpResponse> => new Promise<SerializedHttpResponse>((resolve, reject) => {
       const timeoutMs = this._config.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
@@ -399,6 +416,28 @@ export class BuyerRequestHandler {
         reject(error);
       };
 
+      // A paid request can wait at the seller while an opening reserve lands on-chain. When it
+      // may, that wait cannot be told apart from the seller's own time. The read serves timing
+      // only: if it fails, the request still goes out, untimed.
+      let openingReservePending = false;
+      if (negotiator && bpm) {
+        try {
+          openingReservePending = bpm.isOpeningReservePending(peer.peerId);
+        } catch (error) {
+          debugWarn(`[BuyerRequest] Could not read the payment state to time ${req.requestId.slice(0, 8)}: ${error instanceof Error ? error.message : String(error)}`);
+          openingReservePending = true;
+        }
+      }
+      if (options?.onSellerStart) {
+        try {
+          options.onSellerStart(openingReservePending ? null : Date.now());
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)));
+        }
+        // The callback may have aborted the request, or failed: then nothing is sent.
+        if (settled) return;
+      }
+
       requestSent = true;
       mux.sendProxyRequest(
         req,
@@ -504,10 +543,10 @@ export class BuyerRequestHandler {
           });
         },
       );
+      // Only once the send returned: one that throws (a closed connection) never left.
+      attemptSent = true;
     });
 
-    // Paid work in flight sizes the buyer's reserve top-ups (see beginPaidRequest).
-    const bpm = isFreeService ? undefined : this._deps.negotiator?.bpm;
     // A control-plane call is never charged, so it is not named to the payment manager.
     const paidRequestId = negotiator ? req.requestId : undefined;
     // Provider video APIs may use HTTP 402 for their own errors; only start
@@ -519,6 +558,7 @@ export class BuyerRequestHandler {
     const executeCountedRequest = async (): Promise<SerializedHttpResponse> => {
       bpm?.beginPaidRequest(peer.peerId);
       let answered = false;
+      attemptSent = false;
       try {
         const answer = await executeRequest();
         answered = true;
@@ -530,7 +570,7 @@ export class BuyerRequestHandler {
         }
         return answer;
       } finally {
-        bpm?.endPaidRequest(peer.peerId, paidRequestId, answered);
+        bpm?.endPaidRequest(peer.peerId, paidRequestId, answered, attemptSent);
       }
     };
     const response = await executeCountedRequest();
@@ -573,6 +613,11 @@ export class BuyerRequestHandler {
       let paymentResponse = response;
       let retriedResponse: SerializedHttpResponse;
       for (let retry = 1; ; retry++) {
+        if (options?.onPaymentWait) {
+          // A throw rejects the request here, before anything is signed or reserved.
+          options.onPaymentWait();
+          if (options.signal?.aborted) throw new Error(`Request ${req.requestId} aborted`);
+        }
         const result = await negotiator.handle402(paymentResponse, peer, conn, req, mux.activeRequestCount() + 1);
         if (result.action === 'return') {
           return adaptPeerResponse(result.response);

@@ -1,5 +1,21 @@
 import type { AntseedProviderPlugin, Provider } from '@antseed/node';
-import { BaseProvider, StaticTokenProvider, parseServiceAliasMap, parseNonNegativeNumber, parseServicePricingJson, buildServiceApiProtocols, parseServiceCapabilitiesJson, anthropicMessagesRelay } from '@antseed/provider-core';
+import {
+  ANTHROPIC_DEFAULT_VERSION,
+  ANTHROPIC_LISTING_PROTOCOLS,
+  BaseProvider,
+  StaticTokenProvider,
+  announceAnthropicReasoning,
+  anthropicMessagesRelay,
+  buildServiceApiProtocols,
+  parseNonNegativeNumber,
+  parseServiceAliasMap,
+  parseServiceCapabilitiesJson,
+  parseServicePricingJson,
+  servicesAwaitingReasoning,
+  upstreamModelOf,
+} from '@antseed/provider-core';
+
+const ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
 
 const plugin: AntseedProviderPlugin = {
   name: 'anthropic',
@@ -47,7 +63,22 @@ const plugin: AntseedProviderPlugin = {
     const tokenProvider = new StaticTokenProvider(apiKey);
     const serviceApiProtocols = buildServiceApiProtocols(allowedServices, 'anthropic-messages');
     const serviceRewriteMap = parseServiceAliasMap(config['ANTSEED_SERVICE_ALIAS_MAP_JSON']);
-    const serviceCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
+    const configuredCapabilities = parseServiceCapabilitiesJson(config['ANTSEED_SERVICE_CAPABILITIES_JSON']);
+    const fillsReasoning = servicesAwaitingReasoning(allowedServices, serviceApiProtocols, configuredCapabilities, ANTHROPIC_LISTING_PROTOCOLS).length > 0;
+    // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
+    const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
+    // The Models API lists each model's effort levels; fill the lists the seller left unset.
+    const fillReasoning = fillsReasoning && serviceCapabilities
+      ? () => announceAnthropicReasoning(
+          ANTHROPIC_BASE_URL,
+          // The headers the relay sends with a Messages request that names no version.
+          { 'x-api-key': apiKey, 'anthropic-version': ANTHROPIC_DEFAULT_VERSION },
+          allowedServices,
+          serviceApiProtocols,
+          serviceCapabilities,
+          upstreamModelOf(serviceRewriteMap),
+        )
+      : undefined;
 
     return new BaseProvider({
       name: 'anthropic',
@@ -55,9 +86,11 @@ const plugin: AntseedProviderPlugin = {
       pricing,
       ...(serviceApiProtocols ? { serviceApiProtocols } : {}),
       ...(serviceCapabilities ? { serviceCapabilities } : {}),
+      // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
+      fillCapabilities: fillReasoning,
       relay: {
         ...anthropicMessagesRelay,
-        baseUrl: 'https://api.anthropic.com',
+        baseUrl: ANTHROPIC_BASE_URL,
         authHeaderName: 'x-api-key',
         authHeaderValue: '',
         tokenProvider,

@@ -1,6 +1,6 @@
-import { parseJsonObject } from '@antseed/api-adapter';
+import { isEncryptedReasoning, parseJsonObject } from '@antseed/api-adapter';
 import { estimateTokensFromBytes, estimateTokensFromBytesSampled } from './pricing.js';
-import { parseResponseUsage, readStreamEvents, type ResponseUsage } from './response-usage.js';
+import { parseResponseUsage, readStreamEvents, streamUsage, type ResponseUsage } from './response-usage.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -17,8 +17,6 @@ const ATTACHMENT_PARTS = new Set(['image_url', 'input_audio', 'file', 'input_ima
 const ATTACHMENT_TOKENS = 1_290;
 /** The reasoning fields of a chat message or delta, which some upstreams fill with an encrypted item instead of text. */
 const REASONING_FIELDS = new Set(['reasoning_content', 'reasoning']);
-/** How a relay marks an encrypted reasoning item it passes in a reasoning field. */
-const ENCRYPTED_REASONING_PREFIX = '__ENCRYPTED_REASONING__';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -35,14 +33,10 @@ function generatedText(value: unknown): string {
   if (Array.isArray(value)) return value.map(generatedText).join('');
   if (!isRecord(value)) return '';
   return Object.entries(value)
+    // An encrypted reasoning item's size says nothing about the tokens the model reasoned.
     .filter(([key, field]) => GENERATED_FIELDS.has(key) && !(REASONING_FIELDS.has(key) && isEncryptedReasoning(value, field)))
     .map(([, field]) => generatedText(field))
     .join('');
-}
-
-/** An encrypted reasoning item: its size says nothing about the tokens the model reasoned. */
-function isEncryptedReasoning(message: Record<string, unknown>, field: unknown): boolean {
-  return message.reasoning_encrypted === true || (typeof field === 'string' && field.startsWith(ENCRYPTED_REASONING_PREFIX));
 }
 
 /** The text of the choices in a chat response or stream event; null when it has no choices. */
@@ -194,36 +188,54 @@ export function usageForBilling(
   return estimate ? { usage: estimate, estimated: true } : { usage, estimated: false };
 }
 
-/** The text an Anthropic Messages stream delivered (text, thinking and tool-input deltas); null for a stream that failed or has none. */
-function anthropicStreamText(body: Uint8Array): string | null {
+/** The text a native Messages or Responses event stream delivered (text, thinking and tool-input deltas); null for a stream that failed or has none. */
+function nativeStreamText(body: Uint8Array): string | null {
   let answer: string | null = null;
   for (const event of readStreamEvents(decoder.decode(body))) {
     if (event.names.includes('error')) return null;
     for (const value of event.values) {
       if (!isRecord(value)) continue;
       if (isStreamError(value)) return null;
-      if (value.type !== 'content_block_delta' || !isRecord(value.delta)) continue;
-      answer = (answer ?? '') + [value.delta.text, value.delta.thinking, value.delta.partial_json].filter((part): part is string => typeof part === 'string').join('');
+      // Messages: content_block_delta { delta: { text | thinking | partial_json } }; Responses: response.*.delta { delta: string }.
+      const parts = value.type === 'content_block_delta' && isRecord(value.delta)
+        ? [value.delta.text, value.delta.thinking, value.delta.partial_json]
+        : typeof value.type === 'string' && value.type.startsWith('response.') && value.type.endsWith('.delta') ? [value.delta] : [];
+      const text = parts.filter((part): part is string => typeof part === 'string').join('');
+      if (text) answer = (answer ?? '') + text;
     }
   }
   return answer;
 }
 
 /**
+ * Whether a body carries the answer's final output count. An Anthropic `message_start` opens with a
+ * placeholder (`output_tokens: 1`) that says nothing about what the model went on to write.
+ */
+function hasFinalOutputUsage(body: Uint8Array): boolean {
+  if (parseJsonObject(body)) return parseResponseUsage(body).outputTokens > 0;
+  const events = [...readStreamEvents(decoder.decode(body))].map((event) => ({ ...event, values: event.values.filter((value) => !(isRecord(value) && value.type === 'message_start')) }));
+  return streamUsage(events).outputTokens > 0;
+}
+
+/**
  * The usage of an answer the buyer cut short. A stream reports its input at the start and its output
  * at the end (Anthropic: `message_start`, then `message_delta`), so a cut stream can carry the input
- * and none of the output it delivered. That input is kept, with its cache split, and the output is
- * estimated from the text that arrived. Anything else is billed as `usageForBilling` does.
+ * and none of the output it delivered. The reported input and cache split are kept, and the output is
+ * estimated from the text that arrived (a stream with no usage at all is estimated whole). Anything
+ * that carries its final output count is billed as `usageForBilling` does.
  */
 export function usageForCancelledBilling(
   requestBody: Uint8Array,
   response: { statusCode: number; body: Uint8Array },
 ): { usage: ResponseUsage; estimated: boolean } {
+  if (response.statusCode >= 400 || hasFinalOutputUsage(response.body)) return usageForBilling(requestBody, response);
   const reported = parseResponseUsage(response.body);
-  if (response.statusCode >= 400 || reported.outputTokens > 0 || reported.inputTokens === 0) return usageForBilling(requestBody, response);
-  const text = chatAnswerText(response.body) ?? anthropicStreamText(response.body);
+  const text = chatAnswerText(response.body) ?? nativeStreamText(response.body);
   if (text === null) return { usage: reported, estimated: false };
+  const request = parseJsonObject(requestBody);
+  const prompt = promptTokens(request, requestBody);
+  const input = reported.inputTokens > 0 ? reported : { ...reported, inputTokens: prompt, freshInputTokens: prompt, cachedInputTokens: 0 };
   const outputTokens = estimateTokensFromBytes(encoder.encode(text));
-  const maxOutputTokens = chatOutputLimit(parseJsonObject(requestBody));
-  return { usage: { ...reported, outputTokens: maxOutputTokens > 0 ? Math.min(outputTokens, maxOutputTokens) : outputTokens }, estimated: true };
+  const maxOutputTokens = chatOutputLimit(request);
+  return { usage: { ...input, outputTokens: maxOutputTokens > 0 ? Math.min(outputTokens, maxOutputTokens) : outputTokens }, estimated: true };
 }

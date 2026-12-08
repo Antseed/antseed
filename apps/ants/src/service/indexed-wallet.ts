@@ -2,8 +2,12 @@ import type { AntsContext } from './context.js';
 import type { RewardPositions } from './position-feed.js';
 import { IndexerSyncingError } from '../read-state.js';
 
-/** Live position status older than this is rejected; Antscan refreshes it every 15s. */
-const LIVE_MAX_AGE_SECONDS = 15;
+/**
+ * Live position status older than this is rejected. Antscan serves a snapshot until it is 15s old
+ * (`cacheTtlSeconds`, stamped in whole seconds), and a wallet with several pages takes a few more
+ * seconds to read, so a 15s limit rejected sound data about one load in four.
+ */
+const LIVE_MAX_AGE_SECONDS = 30;
 const REWARDS_MAX_AGE_SECONDS = 3600;
 /** Tolerated clock skew between Antscan and this machine. */
 const CLOCK_SKEW_SECONDS = 30;

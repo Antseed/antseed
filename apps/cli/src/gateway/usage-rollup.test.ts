@@ -1,13 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { test } from 'node:test'
 import { GatewayAccounting } from './accounting.js'
 import { OBSERVABILITY_SETTING } from './observability.js'
+import { pick, removeAdditiveMigrations, seeded, tempDir } from './rollup-test-helpers.js'
 import { GatewayServer } from './server.js'
-import { MIGRATIONS } from './store-migrations.js'
 import { GatewayStore, type UsageFilter, type UsageGroupBy } from './store.js'
+import { usageRollupMigrationSql } from './usage-rollup-sql.js'
 
 const NO_LIMITS = { daily: null, weekly: null, monthly: null, total: null }
 const HOUR = 3_600_000
@@ -15,23 +13,6 @@ const BASE = Date.UTC(2026, 0, 5, 9)
 const PEER_A = 'a'.repeat(40)
 const PEER_B = 'b'.repeat(40)
 const ROUTER = 'c'.repeat(40)
-
-function tempDir(): { dir: string; cleanup: () => void } {
-  const dir = mkdtempSync(join(tmpdir(), 'antseed-usage-rollup-'))
-  return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
-}
-
-/** A small seeded generator (mulberry32), so a failing workload replays the same. */
-function seeded(seed: number): () => number {
-  let state = seed >>> 0
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0
-    let t = state
-    t = Math.imul(t ^ (t >>> 15), t | 1)
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
-    return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296
-  }
-}
 
 interface Workload {
   random: () => number
@@ -41,10 +22,6 @@ interface Workload {
   /** Requests started (finished or not), which later spend may name. */
   started: Array<{ tag: string; keyId: string; startedAt: number }>
   next: number
-}
-
-function pick<T>(random: () => number, values: readonly T[]): T {
-  return values[Math.floor(random() * values.length)]!
 }
 
 function setUp(store: GatewayStore, seed: number): Workload {
@@ -155,7 +132,7 @@ function assertRollupMatchesLog(store: GatewayStore, w: Workload): void {
       for (const [groupBy, splitBy] of GROUPINGS) {
         const scoped = { ...filter, ...window }
         const fromRollup = normalized(store.usageReport(scoped, groupBy, splitBy))
-        const fromLog = normalized(store.usageFromLog(() => store.usageReport(scoped, groupBy, splitBy)))
+        const fromLog = normalized(store.withoutRollups(() => store.usageReport(scoped, groupBy, splitBy)))
         assert.deepEqual(fromRollup, fromLog, `usage report ${JSON.stringify({ scoped, groupBy, splitBy })}`)
       }
     }
@@ -163,25 +140,25 @@ function assertRollupMatchesLog(store: GatewayStore, w: Workload): void {
   const sinces = [0, BASE + HOUR, BASE + HOUR + 123_456, BASE + 9 * HOUR]
   for (const keyId of w.keys) {
     for (const since of sinces) {
-      assert.deepEqual(store.usageStats(keyId, since), store.usageFromLog(() => store.usageStats(keyId, since)), `usage stats ${keyId} since ${since}`)
+      assert.deepEqual(store.usageStats(keyId, since), store.withoutRollups(() => store.usageStats(keyId, since)), `usage stats ${keyId} since ${since}`)
     }
   }
   for (const since of sinces) {
-    assert.deepEqual(store.keyUsageSummaries(w.keys, since), store.usageFromLog(() => store.keyUsageSummaries(w.keys, since)), `key summaries since ${since}`)
+    assert.deepEqual(store.keyUsageSummaries(w.keys, since), store.withoutRollups(() => store.keyUsageSummaries(w.keys, since)), `key summaries since ${since}`)
   }
   const bySeller = (rows: ReturnType<GatewayStore['peerStats']>) => [...rows].sort((a, b) => a.peerId.localeCompare(b.peerId))
   for (const since of [0, BASE + 90 * 60_000]) {
-    assert.deepEqual(bySeller(store.peerStats(since)), bySeller(store.usageFromLog(() => store.peerStats(since))), `peer stats since ${since}`)
+    assert.deepEqual(bySeller(store.peerStats(since)), bySeller(store.withoutRollups(() => store.peerStats(since))), `peer stats since ${since}`)
   }
   // Spend and tokens per model match; requests count each billed request once (see the savings test).
   const models = (rows: ReturnType<GatewayStore['usageByModelForKeys']>) =>
     [...rows].map(({ requests: _requests, ...usage }) => usage).sort((a, b) => a.model.localeCompare(b.model))
-  assert.deepEqual(models(store.usageByModelForKeys(w.keys)), models(store.usageFromLog(() => store.usageByModelForKeys(w.keys))))
+  assert.deepEqual(models(store.usageByModelForKeys(w.keys)), models(store.withoutRollups(() => store.usageByModelForKeys(w.keys))))
 }
 
 test('the hourly rollup answers every usage read exactly as the request log and the ledger do', () => {
   for (const seed of [1, 2, 3]) {
-    const { dir, cleanup } = tempDir()
+    const { dir, cleanup } = tempDir('antseed-usage-rollup-')
     const store = new GatewayStore(dir, () => BASE + 6 * HOUR)
     try {
       const w = setUp(store, seed)
@@ -195,7 +172,7 @@ test('the hourly rollup answers every usage read exactly as the request log and 
 })
 
 test('usage reports read the rollup: they keep their totals without the rows they came from', () => {
-  const { dir, cleanup } = tempDir()
+  const { dir, cleanup } = tempDir('antseed-usage-rollup-')
   const store = new GatewayStore(dir, () => BASE + 6 * HOUR)
   try {
     const w = setUp(store, 7)
@@ -208,22 +185,12 @@ test('usage reports read the rollup: they keep their totals without the rows the
     store.database.exec('DELETE FROM gateway_requests; DELETE FROM ledger_entries')
     assert.deepEqual(store.usageReport(window, 'model'), report)
     assert.deepEqual(store.usageStats(w.keys[0]!), stats)
-    assert.equal(store.usageFromLog(() => store.usageReport(window, null)).totals.requests, 0)
+    assert.equal(store.withoutRollups(() => store.usageReport(window, null)).totals.requests, 0)
   } finally {
     store.close()
     cleanup()
   }
 })
-
-/** Takes the rollup out of a database (its triggers, tables and version), as a gateway from before it left one. */
-function beforeTheRollup(store: GatewayStore): void {
-  store.database.exec(`
-    DROP TRIGGER usage_hourly_request_insert; DROP TRIGGER usage_hourly_request_update;
-    DROP TRIGGER usage_hourly_ledger_insert; DROP TRIGGER usage_hourly_ledger_update;
-    DROP TABLE usage_hourly; DROP TABLE usage_rollup_state;
-  `)
-  store.database.pragma(`user_version = ${MIGRATIONS.length - 1}`)
-}
 
 /** Puts a rolled-up database back to how migration 18 finds an older one: every row so far waits for the backfill. */
 function forgetRollup(dir: string): void {
@@ -241,7 +208,7 @@ function forgetRollup(dir: string): void {
 
 test('the backfill rolls up older rows exactly while new requests, outcomes and spend keep arriving', async () => {
   for (const seed of [11, 12]) {
-    const { dir, cleanup } = tempDir()
+    const { dir, cleanup } = tempDir('antseed-usage-rollup-')
     try {
       let store = new GatewayStore(dir, () => BASE + 6 * HOUR)
       const w = setUp(store, seed)
@@ -273,7 +240,7 @@ test('the backfill rolls up older rows exactly while new requests, outcomes and 
 })
 
 test('the backfill rolls up request rows a chunk at a time, also with no ledger rows to roll up', async () => {
-  const { dir, cleanup } = tempDir()
+  const { dir, cleanup } = tempDir('antseed-usage-rollup-')
   try {
     let store = new GatewayStore(dir, () => BASE + 6 * HOUR)
     const { key } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
@@ -302,7 +269,7 @@ test('the backfill rolls up request rows a chunk at a time, also with no ledger 
 })
 
 test('a backfill stopped early resumes where it left off', async () => {
-  const { dir, cleanup } = tempDir()
+  const { dir, cleanup } = tempDir('antseed-usage-rollup-')
   try {
     let store = new GatewayStore(dir, () => BASE + 6 * HOUR)
     const w = setUp(store, 21)
@@ -325,13 +292,13 @@ test('a backfill stopped early resumes where it left off', async () => {
 })
 
 test('migration 18 on a database with history keeps pruned counts and rolls the rest up in the background', async () => {
-  const { dir, cleanup } = tempDir()
+  const { dir, cleanup } = tempDir('antseed-usage-rollup-')
   try {
     let store = new GatewayStore(dir, () => BASE + 6 * HOUR)
     const w = setUp(store, 31)
     run(store, w, 600, BASE)
     // As an older gateway left it: no rollup, and request counts of rows it pruned in request_rollups.
-    beforeTheRollup(store)
+    removeAdditiveMigrations(store, usageRollupMigrationSql())
     store.database.prepare(`INSERT INTO request_rollups (hour_start, key_id, workspace_id, member_id, model, seller_peer_id, end_user, router_peer_id, requests, failed_requests)
       VALUES (?, ?, ?, NULL, 'm1', NULL, NULL, NULL, 40, 3)`).run(BASE - 30 * 24 * HOUR, w.keys[0], 'ws_default')
     store.close()
@@ -372,13 +339,13 @@ const PRUNED_WINDOWS: Array<{ from?: number; to?: number }> = [
 ]
 
 test('reports over hours pruned before the rollup count them as they always did, partial edges included', async () => {
-  const { dir, cleanup } = tempDir()
+  const { dir, cleanup } = tempDir('antseed-usage-rollup-')
   try {
     let store = new GatewayStore(dir, () => BASE + 6 * HOUR)
     const w = setUp(store, 51)
     run(store, w, 800, BASE)
     // An older gateway: no rollup yet, and its retention pruned the log up to 10:40 (mid-hour).
-    beforeTheRollup(store)
+    removeAdditiveMigrations(store, usageRollupMigrationSql())
     pruneLikeBefore(store, BASE + HOUR + 40 * 60_000)
     store.close()
 
@@ -399,7 +366,7 @@ test('reports over hours pruned before the rollup count them as they always did,
 })
 
 test('a report ending inside an hour pruned after the rollup counts the hour\'s pruned requests whole and its spend exactly', async () => {
-  const { dir, cleanup } = tempDir()
+  const { dir, cleanup } = tempDir('antseed-usage-rollup-')
   const store = new GatewayStore(dir, () => BASE + 6 * HOUR)
   try {
     const w = setUp(store, 61)
@@ -427,7 +394,7 @@ test('a report ending inside an hour pruned after the rollup counts the hour\'s 
 })
 
 test('savings count each billed request once per model, and stray spend as a request of its own', () => {
-  const { dir, cleanup } = tempDir()
+  const { dir, cleanup } = tempDir('antseed-usage-rollup-')
   const store = new GatewayStore(dir, () => BASE + HOUR)
   try {
     const { key } = store.createKey({ label: 'k', limits: NO_LIMITS, expiresAt: null })
@@ -472,7 +439,7 @@ test('savings count each billed request once per model, and stray spend as a req
 })
 
 test('a gateway rolls up older usage in the background, then applies the retention it held back', async () => {
-  const { dir, cleanup } = tempDir()
+  const { dir, cleanup } = tempDir('antseed-usage-rollup-')
   try {
     let store = new GatewayStore(dir)
     const w = setUp(store, 41)
