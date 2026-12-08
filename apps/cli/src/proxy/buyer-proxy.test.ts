@@ -7240,6 +7240,43 @@ test('a route explanation gives a speed of the buyer\'s own only where routing c
   assert.ok(verdictOf(cheap)?.reasons.includes('~200 tok/s'))
 })
 
+test('a request is planned and timed with its own output limit and delivery mode', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => jsonResponse(request.requestId, 200, answer())
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: SerializedHttpRequest,
+    callbacks: { onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void },
+  ) => {
+    const response = jsonResponse(request.requestId, 200, answer())
+    callbacks.onResponseStart(response, { streaming: false })
+    return response
+  }
+  const planned: Array<{ outputTokens: number; streamed?: boolean }> = []
+  const timed: unknown[] = []
+  const plan = (proxy as any)._planModelRoutes.bind(proxy)
+  ;(proxy as any)._planModelRoutes = (input: { shape: { outputTokens: number; streamed?: boolean } }) => {
+    planned.push(input.shape)
+    return plan(input)
+  }
+  const timeout = (proxy as any)._attemptTimeoutMs.bind(proxy)
+  ;(proxy as any)._attemptTimeoutMs = (timedLike: unknown, shape: unknown) => {
+    timed.push(shape)
+    return timeout(timedLike, shape)
+  }
+
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], max_tokens: 64 } }))).statusCode, 200)
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], max_tokens: 96, stream: true } }))).statusCode, 200)
+  assert.deepEqual(planned.map(({ outputTokens, streamed }) => ({ outputTokens, streamed })), [
+    { outputTokens: 64, streamed: false },
+    { outputTokens: 96, streamed: true },
+  ])
+  // The seller tried first, with another one left to try, is timed for the request that was planned.
+  assert.deepEqual(timed, planned)
+})
+
 test('a stream that breaks after its headers does not prove an earlier rejection, and counts against the broken seller', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()

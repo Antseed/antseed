@@ -551,6 +551,16 @@ describe('seller health', () => {
     expect(restored().streamFirstTokenMs).toBe(restored().firstTokenMs);
     delete raw[0]![1]['tokensPerSecond'];
     expect(restored().streamFirstTokenMs).toBeNull();
+
+    // A record saved since: a measured speed and no stream start (its streams went out while a payment channel
+    // was opening, so none was timed). The start it has is an estimate for an answer without a stream, and is
+    // not taken for a stream's.
+    const saved = new SellerHealthBook();
+    saved.recordSuccess(a.peerId, a.serviceId, NOW, { firstTokenMs: null, streamed: true, streamMs: 1_000, outputTokens: 64 });
+    unstreamed(saved, a, 50, 23_000);
+    const reloaded = SellerHealthBook.parse(JSON.parse(JSON.stringify(saved.serialize(NOW))), NOW).stats(a.peerId, a.serviceId, NOW)!;
+    expect(reloaded).toMatchObject({ tokensPerSecond: 64, firstTokenMs: saved.stats(a.peerId, a.serviceId, NOW)!.firstTokenMs, streamFirstTokenMs: null });
+    expect(reloaded.firstTokenMs).toBeGreaterThan(20_000);
   });
 
   it('keeps each conversation on one seller while different conversations spread', () => {
