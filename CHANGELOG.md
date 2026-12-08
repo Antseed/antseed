@@ -8,6 +8,8 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
+- CLI seller: `antseed config seller remove-service` now refuses a provider's last service whatever its plugin and the shell's environment, since `seller start` stops on a provider with no services; remove the provider or turn the service off instead. It used to refuse only for plugins that need their services listed, and only when the shell didn't set `ANTSEED_ALLOWED_SERVICES`, and otherwise removed the service with a warning that the seller would start the provider from its environment or its plugin's defaults. The `--skip-prereq-check` help and the prerequisites error now say it skips the on-chain registration and stake checks only, and `scripts/deploy-provider.sh`, which deployed a seller configured only through `ANTSEED_ALLOWED_SERVICES`, is removed.
+
 - CLI: a seller whose streamed answer ends without its protocol's end signal (no finish reason or end marker, and no error event) is no longer counted as having answered. The buyer proxy counts it against the seller like a broken stream: automatic routing moves away from a seller that cuts answers off, an automatically routed chat no longer takes that seller as its route, and telemetry and the buyer's router plugin see the request as failed.
 
 ### Fixed
