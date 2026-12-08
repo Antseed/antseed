@@ -125,6 +125,7 @@ import {
   getExplicitProviderOverride,
   getExplicitPeerIdOverride,
   isOfferFreeByPrice,
+  narrowOfferToFreeProtocols,
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
   resolvePeerRoutePlan,
@@ -4204,7 +4205,15 @@ export class BuyerProxy {
     const listPolicy = requestPolicy ?? (url.searchParams.get('scope') === 'network' ? null : {})
     // Each model is planned once, among only the sellers offering it: a list
     // holds hundreds of models, so planning across all peers takes over a second.
-    const offers = buildNetworkServiceOffers(peers)
+    const rawOffers = buildNetworkServiceOffers(peers)
+    const freeOnlyList = listPolicy !== null && isFreeOnlyPolicy(listPolicy)
+    const offers = freeOnlyList
+      ? rawOffers.flatMap((offer) => {
+        const peer = peerById.get(offer.peerId)
+        const narrowed = peer ? narrowOfferToFreeProtocols(peer, offer) : null
+        return narrowed ? [narrowed] : []
+      })
+      : rawOffers
     // Sets keep first-seen order and dedupe by peer.
     const sellersByModel = new Map<string, Set<PeerInfo>>()
     if (listPolicy) {
@@ -4316,13 +4325,34 @@ export class BuyerProxy {
   private async _networkRouters(peers: PeerInfo[], requestPolicy: RoutingPolicy | null): Promise<NetworkRouterEntry[]> {
     const policy = this._effectivePolicy(requestPolicy)
     const services = await buildRoutingServices(peers, this._modelRoutingClient, this._node, this._routingModels)
+    const peerById = new Map<string, PeerInfo>(peers.map((peer) => [peer.peerId, peer]))
+    let eligibleDestinations: Set<string> | null = null
+    if (requestPolicy) {
+      const freeOnly = isFreeOnlyPolicy(requestPolicy)
+      const destinationKey = (provider: string, serviceId: string): string =>
+        `${provider.toLowerCase()}\0${serviceId.trim().toLowerCase()}`
+      eligibleDestinations = new Set<string>()
+      for (const rawOffer of buildNetworkServiceOffers(peers)) {
+        const peer = peerById.get(rawOffer.peerId)
+        if (!peer) continue
+        const offer = freeOnly ? narrowOfferToFreeProtocols(peer, rawOffer) : rawOffer
+        if (!offer || (offer.type ?? 'text') !== 'text') continue
+        if (this._policyAllowsOffer(requestPolicy, peer, offer)) {
+          eligibleDestinations.add(destinationKey(offer.provider, offer.serviceId))
+        }
+      }
+    }
     const created = Math.floor(this._now() / 1000)
     const byId = new Map<string, NetworkRouterEntry>()
     for (const service of services) {
-      const peer = peers.find((candidate) => candidate.peerId === service.peerId)
+      const peer = peerById.get(service.peerId)
       if (!peer || this._routerExclusionReasons(peer, service.provider, service.serviceId, requestPolicy).length > 0) continue
       const models = service.catalog
-        ? [...new Set(service.catalog.models.map((model) => model.serviceId))]
+        ? [...new Set(
+          service.catalog.models
+            .filter((model) => !eligibleDestinations || eligibleDestinations.has(`${model.provider.toLowerCase()}\0${model.serviceId.trim().toLowerCase()}`))
+            .map((model) => model.serviceId),
+        )]
           .filter((model) => !policy || policyAllowsModel(policy, model))
           .sort((a, b) => a.localeCompare(b))
         : null

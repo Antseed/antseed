@@ -4,7 +4,7 @@ import * as http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { SpendAttributionFeed, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
+import { CAPABILITIES_ONLY_PARAM, SpendAttributionFeed, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { BUYER_IDENTITY_HEADER } from '../proxy/request-utils.js'
 import { FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
@@ -646,41 +646,57 @@ test('free-only bypass falls back to normal admission when the buyer closes the 
   }
 })
 
-test('capability probe cancels when the client disconnects and rejects oversized responses', async () => {
+test('capability probe cancels when the client disconnects', async () => {
+  let resolveProbeStarted = (): void => {}
+  let resolveProbeClosed = (): void => {}
   let releaseProbe = (): void => {}
+  const probeStarted = new Promise<void>((resolve) => { resolveProbeStarted = resolve })
+  const probeClosed = new Promise<void>((resolve) => { resolveProbeClosed = resolve })
   const ctxSlow = await setup({
-    spendFeedHandler: (_req, res) => {
+    spendFeedHandler: (req, res) => {
+      if (!req.url?.includes(`${CAPABILITIES_ONLY_PARAM}=1`)) {
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          ok: true, bootId: 'abort-test', oldestSeq: 1, cursor: 0, events: [],
+        }))
+        return
+      }
       res.writeHead(200, { 'content-type': 'application/json' })
-      releaseProbe = () => res.end(JSON.stringify({ ok: true, capabilities: ['free-only-routing'] }))
+      res.once('close', () => resolveProbeClosed())
+      releaseProbe = () => {
+        if (!res.writableEnded && !res.destroyed) {
+          res.end(JSON.stringify({ ok: true, capabilities: ['free-only-routing'] }))
+        }
+      }
+      resolveProbeStarted()
     },
   })
   try {
     const zero = ctxSlow.store.createKey({ label: 'zero-disconnect', limits: { ...NO_LIMITS, daily: 0 }, expiresAt: null })
-    const aborted = new Promise<void>((resolve) => {
-      const req = http.request({
-        hostname: '127.0.0.1',
-        port: ctxSlow.port,
-        path: '/v1/chat/completions',
-        method: 'POST',
-        headers: { authorization: `Bearer ${zero.secret}`, 'content-type': 'application/json' },
-      })
-      req.on('error', () => resolve())
-      req.end(JSON.stringify({ model: 'free-model' }))
-      setTimeout(() => req.destroy(), 50)
+    const clientReq = http.request({
+      hostname: '127.0.0.1',
+      port: ctxSlow.port,
+      path: '/v1/chat/completions',
+      method: 'POST',
+      headers: { authorization: `Bearer ${zero.secret}`, 'content-type': 'application/json' },
     })
-    await aborted
-    await new Promise((r) => setTimeout(r, 80))
+    const clientClosed = new Promise<void>((resolve) => { clientReq.on('error', () => resolve()); clientReq.on('close', () => resolve()) })
+    clientReq.end(JSON.stringify({ model: 'free-model' }))
+    await probeStarted
+    clientReq.destroy()
+    await Promise.all([clientClosed, probeClosed])
     releaseProbe()
-    await new Promise((r) => setTimeout(r, 80))
+    await new Promise<void>((resolve) => setImmediate(resolve))
     assert.equal(ctxSlow.buyer.captured.length, 0, 'aborted client must not start inference after probe completes')
   } finally {
     await ctxSlow.close()
   }
+})
 
+test('capability probe rejects oversized responses and falls back to normal admission', async () => {
   const huge = JSON.stringify({ ok: true, capabilities: ['free-only-routing'], pad: 'x'.repeat(80 * 1024) })
   const ctxHuge = await setup({
     spendFeedHandler: (req, res) => {
-      if (req.url?.includes('capabilitiesOnly=1')) {
+      if (req.url?.includes(`${CAPABILITIES_ONLY_PARAM}=1`)) {
         res.writeHead(200, { 'content-type': 'application/json' }).end(huge)
         return
       }

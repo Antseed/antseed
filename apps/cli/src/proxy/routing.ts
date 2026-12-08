@@ -1,8 +1,10 @@
 import {
   buildNetworkServiceOffers,
+  isAudioSpeechProtocol,
   isRouteFreeByPrice,
   isServiceHealthFailing,
   providerServiceHealthFor,
+  resolveServiceProtocol,
   selectLowestPricedNetworkServiceOffer,
   speechVoiceProblem,
   type NetworkServiceOffer,
@@ -189,6 +191,16 @@ function findAdvertisedServiceOffers(
   })
 }
 
+function pickAdvertisedServiceOffer(
+  requestedService: string,
+  offers: NetworkServiceOffer[],
+): NetworkServiceOffer | null {
+  if (CODING_ONLY_SERVICE_ID.test(requestedService)) {
+    return offers[0] ?? null
+  }
+  return selectLowestPricedNetworkServiceOffer(offers)
+}
+
 export function findAdvertisedServiceOffer(
   peer: PeerInfo,
   provider: string,
@@ -197,10 +209,7 @@ export function findAdvertisedServiceOffer(
   includeFailing = false,
 ): NetworkServiceOffer | null {
   const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
-  if (CODING_ONLY_SERVICE_ID.test(requestedService)) {
-    return offers[0] ?? null
-  }
-  return selectLowestPricedNetworkServiceOffer(offers)
+  return pickAdvertisedServiceOffer(requestedService, offers)
 }
 
 /**
@@ -350,6 +359,61 @@ export function isOfferFreeByPrice(
   return isRouteFreeByPrice(peer, offer.provider, offer.serviceId, 'openai-chat-completions')
 }
 
+/**
+ * Retains only the protocols on `offer` that are free under `buyer-core`'s
+ * billing predicate, updating `protocol`, `protocols`, and `type` to match.
+ * Returns `null` when no protocol on `offer` is free.
+ */
+export function narrowOfferToFreeProtocols(
+  peer: PeerInfo,
+  offer: NetworkServiceOffer,
+): NetworkServiceOffer | null {
+  const candidateProtocols = offer.protocols.length > 0
+    ? offer.protocols
+    : (offer.protocol ? [offer.protocol] : [])
+  const freeProtocols = candidateProtocols.length > 0
+    ? candidateProtocols.filter((proto) => isRouteFreeByPrice(peer, offer.provider, offer.serviceId, proto as ServiceApiProtocol))
+    : (isRouteFreeByPrice(peer, offer.provider, offer.serviceId, 'openai-chat-completions') ? ['openai-chat-completions'] : [])
+  if (freeProtocols.length === 0) return null
+  const protocol = resolveServiceProtocol(freeProtocols, offer.provider)
+  const type: NetworkServiceOffer['type'] = isNativeVideoProtocol(protocol)
+    ? 'video'
+    : isAudioSpeechProtocol(protocol)
+      ? 'speech'
+      : protocol === 'typesafe-systemone'
+        ? 'decision'
+        : protocol === 'openai-images' || offer.capabilities?.outputs?.includes('image')
+          ? 'image'
+          : 'text'
+  const unitPriced = type === 'video' || type === 'speech'
+  const {
+    minImageUsdPerImage,
+    maxImageUsdPerImage,
+    unitBillingModels,
+    inputUsdPerMillion,
+    outputUsdPerMillion,
+    cachedInputUsdPerMillion,
+    ...rest
+  } = offer
+  const filteredUnitModels = unitPriced && unitBillingModels
+    ? Object.fromEntries(Object.entries(unitBillingModels).filter(([proto]) => freeProtocols.includes(proto)))
+    : undefined
+  return {
+    ...rest,
+    protocol,
+    protocols: freeProtocols,
+    type,
+    ...(type === 'image' && minImageUsdPerImage !== undefined ? { minImageUsdPerImage } : {}),
+    ...(type === 'image' && maxImageUsdPerImage !== undefined ? { maxImageUsdPerImage } : {}),
+    ...(!unitPriced ? {
+      inputUsdPerMillion: inputUsdPerMillion ?? 0,
+      outputUsdPerMillion: outputUsdPerMillion ?? 0,
+      cachedInputUsdPerMillion: cachedInputUsdPerMillion ?? 0,
+    } : {}),
+    ...(filteredUnitModels ? { unitBillingModels: filteredUnitModels } : {}),
+  }
+}
+
 type CompatiblePlan = PeerProtocolRoutePlan & {
   selection: NonNullable<PeerProtocolRoutePlan['selection']>
 }
@@ -444,27 +508,23 @@ export function resolvePeerRoutePlan(
 
   if (!requestProtocol) {
     if (requestedService) {
-      const pickBest = (pool: NetworkServiceOffer[]): NetworkServiceOffer | null => (
-        CODING_ONLY_SERVICE_ID.test(requestedService)
-          ? (pool[0] ?? null)
-          : selectLowestPricedNetworkServiceOffer(pool)
-      )
       for (const includeFailing of healthPasses) {
         let fallback: PeerProtocolRoutePlan | null = null
         for (const provider of candidates) {
           const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
           if (offers.length === 0) continue
           if (preferFreeRoutes) {
-            const bestFree = pickBest(offers.filter((offer) => isOfferFreeByPrice(peer, offer)))
+            const bestFree = pickAdvertisedServiceOffer(
+              requestedService,
+              offers.filter((offer) => isOfferFreeByPrice(peer, offer)),
+            )
             if (bestFree) return { provider, selection: null, serviceId: bestFree.serviceId }
-            if (!fallback) {
-              const best = pickBest(offers)
-              if (best) fallback = { provider, selection: null, serviceId: best.serviceId }
-            }
-          } else {
-            const best = pickBest(offers)
-            if (best) return { provider, selection: null, serviceId: best.serviceId }
           }
+          if (!fallback) {
+            const best = pickAdvertisedServiceOffer(requestedService, offers)
+            if (best) fallback = { provider, selection: null, serviceId: best.serviceId }
+          }
+          if (!preferFreeRoutes && fallback) return fallback
         }
         if (fallback) return fallback
       }

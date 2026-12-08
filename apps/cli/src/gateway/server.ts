@@ -552,6 +552,7 @@ export class GatewayServer {
       if (needsFreeOnlyBuyer && !buyerAgent) {
         // A $0 spend limit was raised while probing an unverified buyer; refuse rather than
         // forwarding stale free-only headers to a buyer that has not proven it enforces them.
+        this._options.accounting.videoNotAccepted(admission.tag)
         this._options.accounting.release(admission.tag)
         this._sendFreeOnlyUpgradeRequired(res)
         return

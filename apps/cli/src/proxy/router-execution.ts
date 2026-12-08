@@ -8,6 +8,16 @@ import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, rou
 
 const MODELS_TIMEOUT_MS = 5_000
 
+/** Stamps `x-antseed-provider` case-insensitively so buyer-core bills and routes under the chosen provider. */
+function withProviderHeader(request: SerializedHttpRequest, provider: string): SerializedHttpRequest {
+  const headers: Record<string, string> = {}
+  for (const [key, value] of Object.entries(request.headers)) {
+    if (key.toLowerCase() !== 'x-antseed-provider') headers[key] = value
+  }
+  headers['x-antseed-provider'] = provider
+  return { ...request, headers }
+}
+
 /**
  * Router model catalogs (free, per routing protocol) in a TanStack Query Core cache: reused for
  * `ttlMs`, shared by concurrent callers so a burst of requests sends one models request, and
@@ -213,11 +223,12 @@ export async function executeRouterSelection(args: {
         if (peer.peerId !== routingService.peerId) throw new Error('Routing request must use the selected routing-service peer')
         // Routing and inference are separate purchases, so they need separate billing IDs.
         if (!serviceRequest.requestId || serviceRequest.requestId === request.requestId) throw new Error('Routing purchases require a distinct request ID')
-        if (args.freeOnly && !isRequestFreeByPrice(peer, serviceRequest)) {
+        const stampedRequest = withProviderHeader(serviceRequest, routingService.provider)
+        if (args.freeOnly && !isRequestFreeByPrice(peer, stampedRequest)) {
           throw new Error('Routing service billing route is not free under free-only policy')
         }
-        args.onRoutingRequest?.(serviceRequest.requestId)
-        return node.sendRequest(peer, serviceRequest, {
+        args.onRoutingRequest?.(stampedRequest.requestId)
+        return node.sendRequest(peer, stampedRequest, {
           ...options, signal,
           ...(args.buyerIdentity ? { buyerIdentity: args.buyerIdentity } : {}),
           ...(args.channelBinding ? { channelBinding: args.channelBinding } : {}),
