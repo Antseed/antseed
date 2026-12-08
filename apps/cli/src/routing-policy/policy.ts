@@ -84,6 +84,29 @@ export interface RoutingPolicy {
   modelRoutes?: Record<string, ModelRoute>
 }
 
+/**
+ * Every price cap at $0: only free sellers may serve. The gateway narrows a
+ * key with a $0 spend limit to it, since such a key can never pay a seller.
+ */
+export const FREE_ONLY_PRICE_CAPS: Readonly<Pick<RoutingPolicy, 'maxInputUsdPerMillion' | 'maxOutputUsdPerMillion' | 'maxCachedInputUsdPerMillion' | 'maxImageUsdPerImage'>> = Object.freeze({
+  maxInputUsdPerMillion: 0,
+  maxOutputUsdPerMillion: 0,
+  maxCachedInputUsdPerMillion: 0,
+  maxImageUsdPerImage: 0,
+})
+
+/**
+ * Whether the policy lets only free sellers serve: every price cap is $0 (an
+ * unset cached-input cap is bounded by the input cap). A request under it
+ * spends nothing, so it needs no room under a spend limit.
+ */
+export function isFreeOnlyPolicy(policy: RoutingPolicy | null | undefined): boolean {
+  return policy?.maxInputUsdPerMillion === 0
+    && policy.maxOutputUsdPerMillion === 0
+    && policy.maxImageUsdPerImage === 0
+    && (policy.maxCachedInputUsdPerMillion === undefined || policy.maxCachedInputUsdPerMillion === 0)
+}
+
 /** One allow spec: a seller matches when it is in `peerIds` or in any of `peerLists`. */
 export interface AllowGroup {
   peerIds?: string[]

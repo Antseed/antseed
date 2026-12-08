@@ -1179,7 +1179,7 @@ test('a seller that answers with an error does not become the chat\'s route', as
   assert.equal((h.proxy as any)._conversations.get('antseed-chat:thread-err')?.pinnedModel ?? null, null)
 })
 
-function makeRoutingPeer(seed: string): PeerInfo {
+function makeRoutingPeer(seed: string, rankingPriceUsd = 0.001): PeerInfo {
   return {
     peerId: seed.repeat(40) as PeerInfo['peerId'],
     lastSeen: Date.now(),
@@ -1190,7 +1190,7 @@ function makeRoutingPeer(seed: string): PeerInfo {
       providers: [{ provider: 'alpha', services: ['alpha-route'], maxConcurrency: 1, currentLoad: 0,
         defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
         serviceApiProtocols: { 'alpha-route': ['irp-suggest'] },
-        serviceUnitBillingModels: { 'alpha-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0.001 }] } } },
+        serviceUnitBillingModels: { 'alpha-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: rankingPriceUsd }] } } },
       }],
     } as unknown as NonNullable<PeerInfo['metadata']>,
   }
@@ -1284,6 +1284,97 @@ test('a pinned routing service is held to the key policy\'s seller rules and mod
   const capped = await chat(h, withPolicy({ maxInputUsdPerMillion: 5, maxOutputUsdPerMillion: 5 }), model)
   assert.equal(capped.status, 200, await capped.text())
   assert.equal(contexts.length, 1)
+})
+
+/** Every price cap at $0, as the gateway sends for a key that may only use free sellers. */
+const FREE_ONLY: RoutingPolicy = { maxInputUsdPerMillion: 0, maxOutputUsdPerMillion: 0, maxCachedInputUsdPerMillion: 0, maxImageUsdPerImage: 0 }
+
+test('under free-only price caps a paid routing service is refused before any ranking is bought; a free one still ranks', async (t) => {
+  const free = makePeer('e', { input: 0, output: 0, trust: 70 })
+  const paidRouter = makeRoutingPeer('d')
+  const freeRouter = makeRoutingPeer('c', 0)
+  const contexts: Array<{ options?: Record<string, unknown>; candidates: Array<{ peerId?: string }> }> = []
+  const h = await startHarness(t, [free, cheap, paidRouter, freeRouter], { modelRoutingClient: routerClient(free, contexts) as any })
+
+  const refused = await chat(h, withPolicy(FREE_ONLY), `${paidRouter.peerId}@alpha-route`)
+  assert.equal(refused.status, 403)
+  const error = ((await refused.json()) as any).error
+  assert.equal(error.code, 'peer_not_allowed')
+  assert.match(error.message, /ranking/)
+  assert.equal(contexts.length, 0)
+  assert.equal(h.dispatched.length, 0)
+
+  // A routing service the policy cannot pay is not listed either.
+  const routers = await fetch(`${h.url}/v1/models?type=router`, { headers: withPolicy({ ...FREE_ONLY, allowedModels: ['alpha-route', 'gpt-5'] }) })
+  const listed = ((await routers.json()) as any).data as Array<{ peers: Array<{ peerId: string }> }>
+  assert.deepEqual(listed.flatMap((entry) => entry.peers.map((peer) => peer.peerId)), [freeRouter.peerId])
+
+  const ranked = await chat(h, withPolicy(FREE_ONLY), `${freeRouter.peerId}@alpha-route`)
+  assert.equal(ranked.status, 200, await ranked.text())
+  assert.equal(contexts.length, 1)
+  assert.deepEqual(contexts[0]!.candidates.map((candidate) => candidate.peerId), [free.peerId])
+  assert.deepEqual(h.dispatched.map((entry) => entry.peerId), [freeRouter.peerId, free.peerId])
+})
+
+/** A seller of the image service `img-model` at `perImage` USD per image and `perMillionTokens` USD per million tokens. */
+function makeImagePeer(seed: string, perImage: number, perMillionTokens: number): PeerInfo {
+  return {
+    peerId: seed.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    onChainReputationScore: 80,
+    displayName: `Test image seller ${seed}`,
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: perMillionTokens, outputUsdPerMillion: perMillionTokens } } },
+    providerServiceApiProtocols: { openai: { services: { 'img-model': ['openai-images'] } } },
+    providerServiceUnitBillingModels: { openai: { services: { 'img-model': {
+      'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: perImage }] },
+    } } } },
+  }
+}
+
+function draw(h: Harness, headers: Record<string, string> = {}, model = 'img-model'): Promise<Response> {
+  return fetch(`${h.url}/v1/images/generations`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ model, prompt: 'An ant' }),
+  })
+}
+
+test('under free-only price caps paid sellers are refused on every path and free ones serve', async (t) => {
+  const freeText = makePeer('e', { input: 0, output: 0, trust: 60 })
+  const paidText = makePeer('a', { input: 1, output: 1, trust: 95 })
+  const policy = withPolicy(FREE_ONLY)
+
+  // Text: automatic routing skips the more trusted paid seller; pinning it is refused.
+  const text = await startHarness(t, [paidText, freeText])
+  assert.equal((await chat(text, withPolicy({ ...FREE_ONLY, sort: 'trust' }))).status, 200)
+  const pinnedText = await chat(text, { ...policy, 'x-antseed-pin-peer': paidText.peerId })
+  assert.equal(pinnedText.status, 403)
+  assert.equal(((await pinnedText.json()) as any).error.code, 'peer_not_allowed')
+  assert.equal((await chat(text, policy, `${paidText.peerId}@gpt-5`)).status, 403)
+  assert.equal((await chat(text, policy, `${freeText.peerId}@gpt-5`)).status, 200)
+  assert.deepEqual(text.dispatched.map((entry) => entry.peerId), [freeText.peerId, freeText.peerId])
+
+  // Images: a seller is free only when neither its images nor the tokens it bills cost anything.
+  const paidImage = makeImagePeer('a', 0.04, 0)
+  const tokenBilled = makeImagePeer('b', 0, 5)
+  const freeImage = makeImagePeer('e', 0, 0)
+  const images = await startHarness(t, [paidImage, tokenBilled, freeImage])
+  assert.equal((await draw(images, withPolicy({ ...FREE_ONLY, sort: 'trust' }))).status, 200)
+  for (const seller of [paidImage, tokenBilled]) {
+    const pinned = await draw(images, { ...policy, 'x-antseed-pin-peer': seller.peerId })
+    assert.equal(pinned.status, 403, `pinned ${seller.displayName}`)
+    assert.equal(((await pinned.json()) as any).error.code, 'peer_not_allowed')
+  }
+  assert.equal((await draw(images, policy, `${freeImage.peerId}@img-model`)).status, 200)
+  assert.deepEqual(images.dispatched.map((entry) => entry.peerId), [freeImage.peerId, freeImage.peerId])
+
+  // Speech is billed per character: a paid speech seller is refused, automatic or pinned.
+  const paidSpeech = makeSpeechPeer('a', 0.00003, 95)
+  const speech = await startHarness(t, [paidSpeech])
+  assert.notEqual((await speak(speech, policy)).status, 200)
+  assert.equal((await speak(speech, { ...policy, 'x-antseed-pin-peer': paidSpeech.peerId })).status, 403)
+  assert.equal(speech.dispatched.length, 0)
 })
 
 test('spend on a pinned router, ranking and inference, is attributed to the gateway key', async (t) => {

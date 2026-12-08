@@ -5,7 +5,7 @@ import { downloadVideo, VideoDownloadSlots } from './video-download.js'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
 import { BUYER_SHUTDOWN_DRAIN_MS } from '../shutdown-timeouts.js'
 import { randomUUID } from 'node:crypto'
-import { buildRoutingServices, findPinnedRoutingService } from './routing-services.js'
+import { buildRoutingServices, findPinnedRoutingService, routingServiceRankingPriceUsdc } from './routing-services.js'
 import { readFileSync, watchFile, unwatchFile } from 'node:fs'
 import { telemetryClientTool, telemetryProtocol, traceFor, type BuyerTelemetry, type ConversationKeySource, type SwitchReason } from '../telemetry/buyer.js'
 import { finishReasonFromBody } from '../telemetry/finish-reason.js'
@@ -193,6 +193,7 @@ import {
   ROUTING_POLICY_HEADER,
   decodePolicyHeader,
   findModelRoute,
+  isFreeOnlyPolicy,
   meaningfulPolicy,
   narrowPolicy,
   normalizePeerId as normalizePolicyPeerId,
@@ -4836,23 +4837,35 @@ export class BuyerProxy {
    * Why a routing service may not be paid, the way a pinned seller is judged:
    * the gateway policy's model allow list (the router's service id counts as
    * its model), its seller rules and strict model routes, and the buyer's
-   * hard limits, all through `routingServicePolicy`. Empty when allowed.
+   * hard limits, all through `routingServicePolicy`. A ranking is not priced
+   * by the token and image caps, but under a free-only policy (every cap $0)
+   * only a routing service whose ranking is free may be paid. Empty when
+   * allowed.
    */
   private _routerExclusionReasons(peer: PeerInfo, serviceId: string, requestPolicy: RoutingPolicy | null): string[] {
     const facts = this._policyFacts(peer, null)
     const reasons = requestPolicy ? pinnedPeerExclusionReasons(routingServicePolicy(requestPolicy), facts, serviceId) : []
     if (requestPolicy && !policyAllowsModel(this._effectivePolicy(requestPolicy), serviceId)) reasons.unshift('model not allowed')
+    if (isFreeOnlyPolicy(this._effectivePolicy(requestPolicy))) {
+      const price = routingServiceRankingPriceUsdc(peer, serviceId)
+      if (price === null) reasons.push('ranking price unknown, free sellers only')
+      else if (price > 0n) reasons.push('paid ranking, free sellers only')
+    }
     addBuyerConfigReasons(reasons, policyExclusionReasons(routingServicePolicy(this._buyerHardPolicy()), facts))
     return reasons
   }
 
-  /** A 403 body when the policy forbids paying this router for a ranking; null when allowed or its peer is unknown. */
+  /**
+   * A 403 body when the policy forbids paying this router for a ranking; null
+   * when allowed, or when its peer is unknown (no ranking can be bought from
+   * it) unless the policy is free-only, which cannot read its price.
+   */
   private async _routerRefusal(selection: RouterSelection, requestPolicy: RoutingPolicy | null): Promise<{ error: { type: string; code: string; message: string; param?: string } } | null> {
     const service = selection.service
     if (!service) return null
     const peer = (await this._getPeers()).find((candidate) => candidate.peerId.toLowerCase() === service.peerId.toLowerCase())
-    if (!peer) return null
-    const reasons = this._routerExclusionReasons(peer, service.serviceId, requestPolicy)
+    if (!peer && !isFreeOnlyPolicy(this._effectivePolicy(requestPolicy))) return null
+    const reasons = peer ? this._routerExclusionReasons(peer, service.serviceId, requestPolicy) : ['ranking price unknown, free sellers only']
     if (reasons.length === 0) return null
     const label = `${service.peerId.slice(0, 12)}...@${service.serviceId}`
     if (reasons[0] === 'model not allowed') {

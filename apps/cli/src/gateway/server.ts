@@ -7,7 +7,7 @@ import { SPEND_ATTRIBUTION_HEADER } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
 import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-utils.js'
-import { GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, meaningfulPolicy, narrowPolicy, policyAllowsModel, type RoutingPolicy } from '../routing-policy/policy.js'
+import { FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, type RoutingPolicy } from '../routing-policy/policy.js'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
 import { withDeadlineFallback } from './deadline.js'
 import { errorMessage } from './errors.js'
@@ -451,17 +451,6 @@ export class GatewayServer {
       return
     }
 
-    // Caps are only as good as the spend that reaches the ledger, so a key
-    // with caps fails closed while its buyer is not reporting spend.
-    if (route.paid && this._options.accounting.hasBudgets(key, context)) {
-      if (!await this._spendFeedReporting(res)) return
-      // Caps count accepted video jobs; refuse rather than admit against commitments that could be lost.
-      if (!this._options.accounting.videoCommitmentsReady()) {
-        sendError(res, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
-        return
-      }
-    }
-
     let body = await readBody(req)
     if (!body) return sendBodyTooLarge(res)
     const contentType = req.headers['content-type']
@@ -496,8 +485,23 @@ export class GatewayServer {
       sendError(res, 404, 'invalid_request_error', 'video_route_not_found', 'Unknown video job')
       return
     }
+    // A request the buyer holds to free sellers (every price cap $0, sent with the control secret: see
+    // `_routingPolicy`) spends nothing, so no cap needs room for it. Video stays accounted: a retrieve
+    // can deliver, and so charge, a job created before the key was limited to free sellers.
+    const freeOnly = route.paid && !video && isFreeOnlyPolicy(policy.policy) && ROUTING_POLICY_HEADER in policy.headers
+    const capped = route.paid && !freeOnly && this._options.accounting.hasBudgets(key, context)
+    // Caps are only as good as the spend that reaches the ledger, so a key
+    // with caps fails closed while its buyer is not reporting spend.
+    if (capped) {
+      if (!await this._spendFeedReporting(res)) return
+      // Caps count accepted video jobs; refuse rather than admit against commitments that could be lost.
+      if (!this._options.accounting.videoCommitmentsReady()) {
+        sendError(res, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
+        return
+      }
+    }
     // Read from the buyer now, not from the last poll: a buyer just replaced by an older one must not start the job.
-    if (video?.action === 'create' && route.paid && this._options.accounting.hasBudgets(key, context) && !await this._videoBudgetEnforced()) {
+    if (video?.action === 'create' && capped && !await this._videoBudgetEnforced()) {
       sendError(res, 503, 'api_error', 'buyer_upgrade_required', 'Videos cannot be started on a key with spend limits until the Antseed buyer is updated: this buyer cannot check a video\'s price against the limit before it starts.')
       return
     }
@@ -513,7 +517,9 @@ export class GatewayServer {
       resumed.resume(res)
       return
     }
-    const admission = this._admit(res, route, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
+    const admission = freeOnly
+      ? { tag: newRequestTag(), remainingUsdc: null }
+      : this._admit(res, route, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
     if (!admission) return
     const { tag } = admission
 
@@ -640,7 +646,9 @@ export class GatewayServer {
   ): { allowed: false } | { allowed: true; headers: Record<string, string>; policy: RoutingPolicy } {
     const resolved = resolvePolicy(this._options.store, { key, preset, member: context.member, workspace: context.workspace }).policy
     // The request's own requirements only narrow its key's.
-    const policy = requested ? narrowPolicy(resolved, requested) : resolved
+    let policy = requested ? narrowPolicy(resolved, requested) : resolved
+    // A $0 spend limit can never pay a seller: such a key may only use free ones.
+    if (route.paid && this._options.accounting.hasZeroBudget(key, context)) policy = narrowPolicy(policy, FREE_ONLY_PRICE_CAPS)
     if ((route.paid || model) && !policyAllowsModel(policy, model)) {
       sendError(res, 403, 'permission_error', 'model_not_allowed', model
         ? `Model "${model}" is not allowed for this API key`

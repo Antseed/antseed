@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Gateway, CLI buyer: an API key with a $0 spend limit (on the key, its member or its workspace) can use free sellers again. Every request was refused with `402 spend_limit_reached` before it reached the buyer, free models included. The gateway now holds such a key to free sellers only (every price cap at $0) and admits its requests without holding room under the limit; a key whose routing policy already caps every price at $0 is admitted the same way, even once its budget is spent. If the buyer cannot apply routing policies, these requests fail closed with `503` instead of routing unrestricted. Video requests are still checked against the limit as before. Under free-only price caps the buyer also refuses a paid routing service before buying a ranking, and an image seller that charges for tokens.
+
 ## 2026-12-08 — CLI 0.1.277, Desktop 0.2.109
 
 ### Packages

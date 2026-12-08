@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import type { ModelRoutingPreferences } from '@antseed/node'
 import {
   findModelRoute,
+  isFreeOnlyPolicy,
   normalizePeerId,
   policyAllowsPeer,
   type RoutingPolicy,
@@ -139,6 +140,12 @@ export function policyExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerF
   const isImageOffer = facts.imageUsdPerImage !== null
   if (isImageOffer) {
     reasons.push(...priceCapReasons('image', facts.imageUsdPerImage, policy.maxImageUsdPerImage, true))
+    // An image seller also bills the tokens its model reports: free only means those cost nothing too.
+    if (isFreeOnlyPolicy(policy)) {
+      reasons.push(...priceCapReasons('input', facts.inputUsdPerMillion, 0, false))
+      reasons.push(...priceCapReasons('output', facts.outputUsdPerMillion, 0, false))
+      reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, 0, false))
+    }
   } else {
     reasons.push(...priceCapReasons('input', facts.inputUsdPerMillion, policy.maxInputUsdPerMillion, true))
     reasons.push(...priceCapReasons('output', facts.outputUsdPerMillion, policy.maxOutputUsdPerMillion, true))

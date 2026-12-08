@@ -27,18 +27,41 @@ export function findPinnedRoutingService(peers: PeerInfo[], peerId: string, serv
   return { peerId: peer.peerId, provider: routing.provider.provider, serviceId: routing.serviceId }
 }
 
+/** What one ranking costs, in USDC base units, by the service's announced billing; null when it cannot be read. */
+function rankingPriceUsdc(peer: PeerInfo, { provider, serviceId, protocol }: ReturnType<typeof routingServicesOf>[number]): bigint | null {
+  const model = provider.serviceUnitBillingModels?.[serviceId]?.[protocol]
+  if (!model || validateUnitBillingModelForProtocolV1(protocol, model).length) return null
+  try {
+    return evaluateUnitBilling(model, { sellerPeerId: peer.peerId, provider: provider.provider, service: serviceId, serviceApiProtocol: protocol }, { units: { completed_requests: 1 } })
+  } catch {
+    return null
+  }
+}
+
+/**
+ * What one ranking from the peer's routing service `serviceId` costs, in USDC
+ * base units: the highest price it announces under any provider. Null when the
+ * peer announces no such routing service or one of its prices cannot be read.
+ */
+export function routingServiceRankingPriceUsdc(peer: PeerInfo, serviceId: string): bigint | null {
+  const wanted = serviceId.trim().toLowerCase()
+  const entries = routingServicesOf(peer).filter(entry => entry.serviceId.trim().toLowerCase() === wanted)
+  let highest: bigint | null = null
+  for (const entry of entries) {
+    const price = rankingPriceUsdc(peer, entry)
+    if (price === null) return null
+    if (highest === null || price > highest) highest = price
+  }
+  return highest
+}
+
 export async function buildRoutingServices(peers: PeerInfo[], client: ModelRoutingClientApi, node: Pick<AntseedNode, 'sendRequest'>, modelsCache = new RoutingModelsCache()) {
   const offers = buildNetworkServiceOffers(peers)
-  const services = peers.flatMap(peer => routingServicesOf(peer).flatMap(({ provider, serviceId, protocol }) => {
-    try {
-      const target = { peerId: peer.peerId, provider: provider.provider, serviceId }
-      const model = provider.serviceUnitBillingModels?.[serviceId]?.[protocol]
-      if (!model || validateUnitBillingModelForProtocolV1(protocol, model).length) return []
-      const price = evaluateUnitBilling(model, { sellerPeerId: peer.peerId, provider: provider.provider, service: serviceId, serviceApiProtocol: protocol }, { units: { completed_requests: 1 } })
-      return [{ peer, target, protocol, priceMicroUsdc: price.toString() }]
-    } catch {
-      return []
-    }
+  const services = peers.flatMap(peer => routingServicesOf(peer).flatMap((entry) => {
+    const price = rankingPriceUsdc(peer, entry)
+    if (price === null) return []
+    const target = { peerId: peer.peerId, provider: entry.provider.provider, serviceId: entry.serviceId }
+    return [{ peer, target, protocol: entry.protocol, priceMicroUsdc: price.toString() }]
   }))
   return Promise.all(services.map(async ({ peer, target, protocol, priceMicroUsdc }) => {
     const service = {
