@@ -1,7 +1,7 @@
 import { QueryClient } from '@tanstack/query-core'
 import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
-import { findMissingRouteParameters, getExplicitProviderOverride, resolvePeerRoutePlan } from './routing.js'
+import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, resolvePeerRoutePlan } from './routing.js'
 import { overrideRoutedModelInBody } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -65,9 +65,11 @@ export function eligibleRouterCandidates(
   requiredParameters: readonly string[],
   preferences: ModelRoutingPreferences | null,
   allowsPeer: (request: SerializedHttpRequest, peer: PeerInfo) => boolean,
+  options: { preferFreeRoutes?: boolean } = {},
 ): ExecutionCandidate[] {
   const protocol = detectRequestServiceApiProtocol(request)
   const explicitProvider = getExplicitProviderOverride(request)
+  const preferFreeRoutes = options.preferFreeRoutes === true
   // A seller may advertise one model under several names (`glm-5.3`, `glm-5-3`, `z-ai-glm-5-3`)
   // that all resolve to the same service. Keep one destination per seller, provider and service:
   // routing protocols require unique candidate IDs. The cheapest advertised offer wins.
@@ -81,22 +83,26 @@ export function eligibleRouterCandidates(
     const peer = peers.find(candidate => candidate.peerId === offer.peerId)
     if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider !== explicitProvider)) continue
     if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
-    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider)
+    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes })
     if (!plan?.serviceId || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
+    const selectedOffer = plan.serviceId === offer.serviceId
+      ? offer
+      : findExactAdvertisedServiceOffer(peer, offer.provider, plan.serviceId)
+    if (!selectedOffer || selectedOffer.inputUsdPerMillion === undefined || selectedOffer.outputUsdPerMillion === undefined) continue
     const rewritten = overrideRoutedModelInBody(request.body, request.headers, plan.serviceId)
     // Check peer policy against the model/provider we would actually send, not the automatic alias.
     const policyRequest = { ...request, body: rewritten.body, headers: { ...rewritten.headers, 'x-antseed-provider': offer.provider } }
     if (!allowsPeer(policyRequest, peer)) continue
     const candidate = {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
-      inputUsdPerMillion: offer.inputUsdPerMillion, outputUsdPerMillion: offer.outputUsdPerMillion,
-      ...(offer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: offer.cachedInputUsdPerMillion } : {}),
+      inputUsdPerMillion: selectedOffer.inputUsdPerMillion, outputUsdPerMillion: selectedOffer.outputUsdPerMillion,
+      ...(selectedOffer.cachedInputUsdPerMillion !== undefined ? { cachedInputUsdPerMillion: selectedOffer.cachedInputUsdPerMillion } : {}),
     }
     const effectiveReputationScore = effectiveModelReputationScore(
       normalizedModelReputationScore(peer),
-      offer.cachedInputUsdPerMillion !== undefined,
+      selectedOffer.cachedInputUsdPerMillion !== undefined,
       preferCachedPricing,
-      offer.inputUsdPerMillion === 0 && offer.outputUsdPerMillion === 0,
+      selectedOffer.inputUsdPerMillion === 0 && selectedOffer.outputUsdPerMillion === 0,
       // The verdict of the service the request is sent to, not of the alias that resolved to it.
       hasLiveDiffVerdict(peer, plan.serviceId),
     )

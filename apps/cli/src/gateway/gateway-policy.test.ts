@@ -588,6 +588,20 @@ test('an older buyer without free-only enforcement refuses $0 and explicit free-
     const positiveRefused = await ctx.send(positiveFree.secret, '/v1/chat/completions', { model: 'free-model' })
     assert.equal(positiveRefused.status, 503, JSON.stringify(positiveRefused.body))
     assert.equal(positiveRefused.body.error.code, 'buyer_upgrade_required')
+
+    // Explicit free-only video creates and free-only model discovery must also refuse against an older buyer.
+    const positiveVideoRefused = await ctx.send(positiveFree.secret, '/api/v1/video/queue', { model: 'video-model', prompt: 'An ant' })
+    assert.equal(positiveVideoRefused.status, 503, JSON.stringify(positiveVideoRefused.body))
+    assert.equal(positiveVideoRefused.body.error.code, 'buyer_upgrade_required')
+
+    for (const secret of [zero.secret, positiveFree.secret]) {
+      const listRefused = await fetch(`http://127.0.0.1:${ctx.port}/v1/models`, { headers: { authorization: `Bearer ${secret}` } })
+      assert.equal(listRefused.status, 503)
+      assert.equal(((await listRefused.json()) as any).error.code, 'buyer_upgrade_required')
+      const detailRefused = await fetch(`http://127.0.0.1:${ctx.port}/v1/models/good-model`, { headers: { authorization: `Bearer ${secret}` } })
+      assert.equal(detailRefused.status, 503)
+      assert.equal(((await detailRefused.json()) as any).error.code, 'buyer_upgrade_required')
+    }
     assert.equal(ctx.buyer.captured.length, 0)
 
     const ws = ctx.store.createWorkspace({ name: 'OldBuyer', buyerIdentity: 'ws-old', limits: { ...NO_LIMITS, weekly: 300_000 } })
@@ -599,6 +613,21 @@ test('an older buyer without free-only enforcement refuses $0 and explicit free-
     assert.equal(freeRefused.status, 503, JSON.stringify(freeRefused.body))
     assert.equal(freeRefused.body.error.code, 'buyer_upgrade_required')
     assert.equal(ctx.buyer.captured.length, 1)
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('gateway rejects client-supplied external spending authorizations before forwarding', async () => {
+  const ctx = await setup()
+  try {
+    const zero = ctx.store.createKey({ label: 'zero-auth', limits: { ...NO_LIMITS, daily: 0 }, expiresAt: null })
+    const refused = await ctx.send(zero.secret, '/v1/chat/completions', { model: 'free-model' }, {
+      'x-antseed-spending-auth': 'signed-auth-payload',
+    })
+    assert.equal(refused.status, 400, JSON.stringify(refused.body))
+    assert.equal(refused.body.error.code, 'spending_auth_not_allowed')
+    assert.equal(ctx.buyer.captured.length, 0)
   } finally {
     await ctx.close()
   }
@@ -705,13 +734,52 @@ test('a $0 spend limit still enforces normal budget admission on video creates, 
     assert.ok(retrieveHeader, 'non-price restrictions stay on committed retrieve')
     assert.deepEqual(decodePolicyHeader(retrieveHeader), { blockedPeerIds: [blockedPeer] })
 
-    // Simulate a failed initial commitment load that succeeds on retry during the first retrieve.
-    ;(ctx.accounting as any)._videoCommitments.clear()
-    ;(ctx.accounting as any)._videoCommitmentsLoaded = false
+    // Simulate a failed startup commitment read through store fault injection, then restore reads before the first retrieve.
     ctx.store.updateKey(owner.key.id, { routingPolicy: null })
-    const retried = await ctx.send(owner.secret, '/api/v1/video/retrieve', { model: 'seedance', queue_id: 'job-1' })
-    assert.equal(retried.status, 200, JSON.stringify(retried.body))
-    assert.equal(ctx.buyer.captured.at(-1)!.headers[ROUTING_POLICY_HEADER], undefined, 'retried load sees commitment before policy resolution')
+    const originalList = ctx.store.listVideoCommitments.bind(ctx.store)
+    let failReads = true
+    ctx.store.listVideoCommitments = (now) => {
+      if (failReads) throw new Error('database is locked')
+      return originalList(now)
+    }
+    const restartedAccounting = new GatewayAccounting(ctx.store, { holdUsdc: 100_000, settleGraceMs: 20 })
+    const restartedServer = new GatewayServer({
+      store: ctx.store,
+      accounting: restartedAccounting,
+      buyerPort: ctx.buyer.port,
+      identityAddress: async () => null,
+      spendFeedState: () => ctx.feed.state,
+      refreshSpendFeed: () => ctx.feed.pollOnce(),
+      buyerHasCapability: (name) => ctx.feed.hasCapability(name),
+      controlSecret: 'control-secret',
+      console: null,
+    })
+    try {
+      const restartedPort = await restartedServer.start()
+      assert.equal(restartedAccounting.videoCommitmentsReady(), false)
+      failReads = false
+      const retried = await new Promise<{ status: number; body: any }>((resolve, reject) => {
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port: restartedPort,
+          path: '/api/v1/video/retrieve',
+          method: 'POST',
+          headers: { authorization: `Bearer ${owner.secret}`, 'content-type': 'application/json' },
+        }, (res) => {
+          const chunks: Buffer[] = []
+          res.on('data', (chunk: Buffer) => chunks.push(chunk))
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }))
+        })
+        req.on('error', reject)
+        req.end(JSON.stringify({ model: 'seedance', queue_id: 'job-1' }))
+      })
+      assert.equal(retried.status, 200, JSON.stringify(retried.body))
+      assert.equal(ctx.buyer.captured.at(-1)!.headers[ROUTING_POLICY_HEADER], undefined, 'retried load sees commitment before policy resolution')
+    } finally {
+      ctx.store.listVideoCommitments = originalList
+      await restartedServer.stop()
+      restartedAccounting.dispose()
+    }
   } finally {
     await ctx.close()
   }

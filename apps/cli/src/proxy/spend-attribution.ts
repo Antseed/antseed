@@ -11,6 +11,12 @@ import Database from 'better-sqlite3'
  */
 export const SPEND_ATTRIBUTION_HEADER = 'x-antseed-attribution-tag'
 
+/** Local buyer endpoint serving attributed spend events and capability probes. */
+export const ATTRIBUTED_SPEND_PATH = '/_antseed/attributed-spend'
+
+/** Query parameter requesting buyer capability flags without reading spend events. */
+export const CAPABILITIES_ONLY_PARAM = 'capabilitiesOnly'
+
 /** The feed's database file in the buyer's data dir. */
 export const SPEND_ATTRIBUTION_DB_FILE = 'attributed-spend.db'
 

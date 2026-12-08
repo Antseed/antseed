@@ -583,6 +583,19 @@ describe('isRouteFreeByPrice and isRequestFreeByPrice', () => {
       body: Buffer.from(JSON.stringify({ service: 'img-paid', prompt: 'An ant' })),
     })).toBe(false);
 
+    // External spending authorization is never free-by-price, even when the route itself is free.
+    expect(isRequestFreeByPrice(peer, {
+      requestId: 'ext-auth-1',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {
+        'content-type': 'application/json',
+        'x-antseed-provider': 'openai',
+        'x-antseed-spending-auth': 'signed-auth-payload',
+      },
+      body: Buffer.from(JSON.stringify({ model: 'multi-svc', messages: [] })),
+    })).toBe(false);
+
     // Missing token pricing on an image route is NOT free (buyer-core enters paid negotiation).
     const unknownTokenImagePeer: BuyerPeerView = {
       peerId: toPeerId('8'.repeat(40)),

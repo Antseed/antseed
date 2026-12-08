@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
-import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
+import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, ANTSEED_SPENDING_AUTH_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
 import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
@@ -453,6 +453,10 @@ export class GatewayServer {
       else sendJson(res, 200, { data: await this._keyInfo(key, fresh) })
       return
     }
+    if (ANTSEED_SPENDING_AUTH_HEADER in req.headers) {
+      sendError(res, 400, 'invalid_request_error', 'spending_auth_not_allowed', 'Client-supplied spending authorizations are not allowed on the API gateway')
+      return
+    }
 
     let body = await readBody(req)
     if (!body) return sendBodyTooLarge(res)
@@ -506,52 +510,43 @@ export class GatewayServer {
       resumed.resume(res)
       return
     }
-    // A request the buyer holds to free sellers (every price cap $0, sent with the control secret,
-    // and bound to the same live TCP connection to a buyer announcing `free-only-routing`) spends
-    // nothing, so no cap needs room for it. Video stays accounted: a retrieve can deliver, and so
-    // charge, a job created before the key was limited to free sellers.
-    const freeOnlyCandidate = route.paid
-      && !video
+    // Any request carrying a free-only policy (inference, video creates, or model discovery)
+    // must reach a buyer verified on the forwarding socket to advertise `free-only-routing`.
+    // Only non-video paid routes skip budget admission once bound; video stays accounted.
+    const needsFreeOnlyBuyer = (route.paid || route.prefix === MODELS_PATH)
+      && !committedVideoRetrieve
       && isFreeOnlyPolicy(policy.policy)
       && ROUTING_POLICY_HEADER in policy.headers
     let buyerAgent: http.Agent | null = null
-    if (freeOnlyCandidate) {
-      if (res.destroyed || res.writableEnded) return
-      const probeAbort = new AbortController()
-      const onClientClose = (): void => {
-        if (!res.writableFinished) probeAbort.abort()
-      }
-      res.once('close', onClientClose)
-      try {
-        buyerAgent = await this._bindCapableBuyer(FREE_ONLY_ROUTING_CAPABILITY, probeAbort.signal)
-      } finally {
-        res.removeListener('close', onClientClose)
-      }
-      if (probeAbort.signal.aborted || res.destroyed || res.writableEnded) {
-        buyerAgent?.destroy()
-        return
-      }
-      if (!buyerAgent && policy.explicitFreeOnly) {
-        sendError(res, 503, 'api_error', 'buyer_upgrade_required',
-          'Free-only routing policies require an updated Antseed buyer that enforces free-only routing.')
+    if (needsFreeOnlyBuyer) {
+      const bound = await this._bindCapableBuyerForResponse(res, FREE_ONLY_ROUTING_CAPABILITY)
+      if (bound === 'client-closed') return
+      buyerAgent = bound
+      if (!buyerAgent && (policy.explicitFreeOnly || !route.paid)) {
+        this._sendFreeOnlyUpgradeRequired(res)
         return
       }
     }
-    const freeOnly = buyerAgent !== null
-    const needsBudgetAdmission = route.paid && !freeOnly
+    const skipBudgetAdmission = route.paid && !video && buyerAgent !== null
+    const needsBudgetAdmission = route.paid && !skipBudgetAdmission
     const capped = needsBudgetAdmission && this._options.accounting.hasBudgets(key, context)
     // Caps are only as good as the spend that reaches the ledger, so a key
     // with caps fails closed while its buyer is not reporting spend.
     if (capped) {
-      if (!await this._spendFeedReporting(res)) return
+      if (!await this._spendFeedReporting(res)) {
+        buyerAgent?.destroy()
+        return
+      }
       // Caps count accepted video jobs; refuse rather than admit against commitments that could be lost.
       if (!this._options.accounting.videoCommitmentsReady()) {
+        buyerAgent?.destroy()
         sendError(res, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
         return
       }
     }
     // Read from the buyer now, not from the last poll: a buyer just replaced by an older one must not start the job.
     if (video?.action === 'create' && capped && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
+      buyerAgent?.destroy()
       sendError(res, 503, 'api_error', 'buyer_upgrade_required', 'Videos cannot be started on a key with spend limits until the Antseed buyer is updated: this buyer cannot check a video\'s price against the limit before it starts.')
       return
     }
@@ -560,12 +555,11 @@ export class GatewayServer {
       buyerAgent?.destroy()
       return
     }
-    if (freeOnlyCandidate && !freeOnly) {
+    if (needsFreeOnlyBuyer && !buyerAgent) {
       // A $0 spend limit was raised while probing an unverified buyer; refuse rather than
       // forwarding stale free-only headers to a buyer that has not proven it enforces them.
       this._options.accounting.release(admission.tag)
-      sendError(res, 503, 'api_error', 'buyer_upgrade_required',
-        'Free-only routing policies require an updated Antseed buyer that enforces free-only routing.')
+      this._sendFreeOnlyUpgradeRequired(res)
       return
     }
     const { tag } = admission
@@ -761,15 +755,36 @@ export class GatewayServer {
     return this._options.buyerHasCapability(capability)
   }
 
-  /** Binds one live keep-alive connection to a buyer advertising `capability`. */
-  private _bindCapableBuyer(capability: string, signal?: AbortSignal): Promise<http.Agent | null> {
-    if (!this._options.buyerHasCapability) return Promise.resolve(null)
-    return probeBuyerCapability({
-      port: this._options.buyerPort,
-      controlSecret: this._options.controlSecret,
-      capability,
-      ...(signal ? { signal } : {}),
-    })
+  /** Binds one live keep-alive connection to a buyer advertising `capability`, tied to `res`'s lifecycle. */
+  private async _bindCapableBuyerForResponse(res: http.ServerResponse, capability: string): Promise<http.Agent | null | 'client-closed'> {
+    if (res.destroyed || res.writableEnded) return 'client-closed'
+    if (!this._options.buyerHasCapability) return null
+    const probeAbort = new AbortController()
+    const onClientClose = (): void => {
+      if (!res.writableFinished) probeAbort.abort()
+    }
+    res.once('close', onClientClose)
+    let agent: http.Agent | null = null
+    try {
+      agent = await probeBuyerCapability({
+        port: this._options.buyerPort,
+        controlSecret: this._options.controlSecret,
+        capability,
+        signal: probeAbort.signal,
+      })
+    } finally {
+      res.removeListener('close', onClientClose)
+    }
+    if (probeAbort.signal.aborted || res.destroyed || res.writableEnded) {
+      agent?.destroy()
+      return 'client-closed'
+    }
+    return agent
+  }
+
+  private _sendFreeOnlyUpgradeRequired(res: http.ServerResponse): void {
+    sendError(res, 503, 'api_error', 'buyer_upgrade_required',
+      'Free-only routing policies require an updated Antseed buyer that enforces free-only routing.')
   }
 
   /** Whether `key` created the video job, as remembered by its commitment or, for older jobs, the request log. */
@@ -1707,6 +1722,7 @@ const STRIPPED_HEADERS = new Set([
   GATEWAY_INTERNAL_KEY_HEADER,
   END_USER_HEADER,
   ANTSEED_REQUIRE_TEE_HEADER,
+  ANTSEED_SPENDING_AUTH_HEADER,
   // Proxy-internal hooks for the local verifier; a key holder must not choose them.
   'x-antseed-request-id',
   'x-antseed-capture-response-auth-preimages',

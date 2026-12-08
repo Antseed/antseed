@@ -9,6 +9,7 @@ import type { PeerInfo, SerializedHttpRequest } from '@antseed/node'
 import { encodeFreeTierCapabilities } from '@antseed/node/free-tier-program'
 import { BuyerProxy, type BuyerBalanceReader, type BuyerProxyConfig } from './buyer-proxy.js'
 import { BUYER_IDENTITY_HEADER } from './request-utils.js'
+import { resolvePeerRoutePlan } from './routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection } from './route-selection.js'
 import {
@@ -1597,6 +1598,77 @@ test('under free-only price caps a paid provider on the same seller cannot hide 
   assert.deepEqual(ids, ['free-model'])
   assert.equal((await fetch(`${hModels.url}/v1/models/free-model`, { headers: policy })).status, 200)
   assert.equal((await fetch(`${hModels.url}/v1/models/paid-only-model`, { headers: policy })).status, 404)
+})
+
+test('under free-only price caps router candidate planning picks the free cached-input alias, external spending auth is refused, and protocol-neutral previews pick the cheapest alias', async (t) => {
+  const policy = withPolicy(FREE_ONLY_PRICE_CAPS)
+  // Two canonical aliases on one provider both have $0 input/output, but the
+  // lexically first alias charges for cached input while the second is truly free.
+  const cachedTieSeller: PeerInfo = {
+    peerId: '3'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    onChainReputationScore: 90,
+    providerPricing: {
+      openai: {
+        defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+        services: {
+          'a/gpt-5': { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0.5 },
+          'b/gpt-5': { inputUsdPerMillion: 0, outputUsdPerMillion: 0, cachedInputUsdPerMillion: 0 },
+        },
+      },
+    },
+    providerServiceApiProtocols: {
+      openai: { services: { 'a/gpt-5': ['openai-chat-completions'], 'b/gpt-5': ['openai-chat-completions'] } },
+    },
+  }
+  const freeRouter = makeRoutingPeer('c', 0)
+  const contexts: Array<{ options?: Record<string, unknown>; candidates: Array<{ peerId?: string; serviceId?: string }> }> = []
+  const h = await startHarness(t, [cachedTieSeller, freeRouter], {
+    modelRoutingClient: {
+      listModels: async () => [{ id: 'gpt-5' }],
+      async selectRoute(_request: SerializedHttpRequest, _peers: PeerInfo[], context: any) {
+        contexts.push(context)
+        await context.sendRequest(
+          _peers.find((peer) => peer.peerId === context.routingService.peerId)!,
+          { requestId: `rank-${contexts.length}`, method: 'POST', path: '/v1/routing/rank', headers: {}, body: new Uint8Array() },
+        )
+        const routes = [{ serviceId: 'b/gpt-5', peerId: cachedTieSeller.peerId, provider: 'openai' }]
+        assert.equal(context.acceptRecommendations(routes), true)
+        return routes
+      },
+    } as any,
+  })
+  const routed = await chat(h, policy, `${freeRouter.peerId}@alpha-route`)
+  assert.equal(routed.status, 200, await routed.text())
+  assert.deepEqual(contexts[0]!.candidates.map((candidate) => candidate.serviceId), ['b/gpt-5'])
+
+  // External spending auth must be refused under a free-only policy even on a free route.
+  const extAuth = await chat(h, { ...policy, 'x-antseed-spending-auth': 'signed-auth-payload' }, `${cachedTieSeller.peerId}@b/gpt-5`)
+  assert.equal(extAuth.status, 403)
+  assert.equal(((await extAuth.json()) as any).error.code, 'spending_auth_not_allowed')
+  assert.equal(h.dispatched.length, 2)
+
+  // Protocol-neutral route preview selects the cheapest matching alias even when a pricier alias is listed first.
+  const multiAliasPeer: PeerInfo = {
+    peerId: '2'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    onChainReputationScore: 90,
+    providerPricing: {
+      openai: {
+        defaults: { inputUsdPerMillion: 10, outputUsdPerMillion: 10 },
+        services: {
+          'expensive/gpt-5': { inputUsdPerMillion: 10, outputUsdPerMillion: 10 },
+          'cheap/gpt-5': { inputUsdPerMillion: 1, outputUsdPerMillion: 2 },
+        },
+      },
+    },
+    providerServiceApiProtocols: {
+      openai: { services: { 'expensive/gpt-5': ['openai-chat-completions'], 'cheap/gpt-5': ['openai-chat-completions'] } },
+    },
+  }
+  assert.equal(resolvePeerRoutePlan(multiAliasPeer, null, 'gpt-5', null)?.serviceId, 'cheap/gpt-5')
 })
 
 test('attributed-spend?capabilitiesOnly=1 returns capabilities without events and still requires the control secret', async (t) => {

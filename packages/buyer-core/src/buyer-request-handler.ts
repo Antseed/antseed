@@ -823,16 +823,15 @@ export function selectBillingRoute(
   const provider = selectProviderForService(peer, service, extractRequestedProvider(request), request);
   if (!provider) return null;
   const serviceApiProtocol = selectProtocolForService(peer, provider, service, request);
-  const { unitModel, tokenPricing } = resolveRoutePricing(peer, provider, service, serviceApiProtocol);
+  const pricing = resolveRoutePricing(peer, provider, service, serviceApiProtocol);
   const videoOptions = peer.providerServiceCapabilities?.[provider]?.services[service]?.video;
   return {
     sellerPeerId: peer.peerId,
     provider,
     service,
     serviceApiProtocol,
-    ...(unitModel ? { unitModel } : {}),
+    ...pricing,
     ...(videoOptions ? { videoOptions } : {}),
-    ...(tokenPricing ? { tokenPricing } : {}),
   };
 }
 
@@ -1133,6 +1132,9 @@ export function isRequestFreeByPrice(
   peer: BuyerPeerView,
   request: SerializedHttpRequest,
 ): boolean {
+  if (Object.keys(request.headers).some((name) => name.toLowerCase() === ANTSEED_SPENDING_AUTH_HEADER)) {
+    return false;
+  }
   const requestedService = extractRequestedService(peer, request);
   if (!requestedService) return false;
   const billingRoute = selectBillingRoute(peer, request, requestedService);

@@ -1,4 +1,4 @@
-import type { AttributedSpendPage } from '../proxy/spend-attribution.js'
+import { ATTRIBUTED_SPEND_PATH, type AttributedSpendPage } from '../proxy/spend-attribution.js'
 import { GATEWAY_CONTROL_HEADER } from '../routing-policy/policy.js'
 
 const DEFAULT_POLL_INTERVAL_MS = 2_000
@@ -76,7 +76,7 @@ export class SpendFeedPoller {
       let response: Response
       try {
         response = await fetchImpl(
-          `http://127.0.0.1:${this._options.buyerPort}/_antseed/attributed-spend?after=${this._after}`,
+          `http://127.0.0.1:${this._options.buyerPort}${ATTRIBUTED_SPEND_PATH}?after=${this._after}`,
           {
             signal: AbortSignal.timeout(POLL_TIMEOUT_MS),
             ...(this._options.controlSecret ? { headers: { [GATEWAY_CONTROL_HEADER]: this._options.controlSecret } } : {}),

@@ -1,5 +1,6 @@
 import * as http from 'node:http'
 import type { Socket } from 'node:net'
+import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM } from '../proxy/spend-attribution.js'
 import { GATEWAY_CONTROL_HEADER } from '../routing-policy/policy.js'
 
 const PROBE_DEADLINE_MS = 3_000
@@ -63,7 +64,7 @@ export async function probeBuyerCapability(options: BuyerCapabilityProbeOptions)
         hostname: '127.0.0.1',
         port,
         method: 'GET',
-        path: '/_antseed/attributed-spend?capabilitiesOnly=1',
+        path: `${ATTRIBUTED_SPEND_PATH}?${CAPABILITIES_ONLY_PARAM}=1`,
         agent,
         headers: {
           connection: 'keep-alive',
