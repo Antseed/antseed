@@ -27,7 +27,7 @@ test('conversation router settings are kept per chat, clone inputs and clear bac
   assert.equal(store.get(first.id)?.peerSource, 'auto')
   assert.equal(store.get(second.id)?.routingSelection, null)
   store.touch({ tool: 'vpr', sessionKey: 'first', lastModel: 'actual-model' })
-  store.recordRoutedModel(first.id, 'a'.repeat(40) + '@actual-model')
+  store.recordTurnRoutedModel(store.beginTurn(first.id), 'a'.repeat(40) + '@actual-model')
   assert.equal(store.get(first.id)?.routingSelection?.service.serviceId, 'alpha-route')
   store.setRoutingSelection(first.id, null)
   assert.equal(store.get(first.id)?.routingSelection, null)
@@ -196,47 +196,6 @@ test('turn tokens reject stale route, router, and answer writes across route cha
   assert.equal(store.lastAnsweredBy(id), `${'c'.repeat(40)}@gpt-5`)
 })
 
-test('buyer identities keep independent state, answers and generations for the same chat id', () => {
-  const store = new ConversationStore()
-  const routeA = `${'a'.repeat(40)}@gpt-5`
-  const routeB = `${'b'.repeat(40)}@gpt-5`
-  const a = store.touch({ tool: 'vpr', sessionKey: 'shared', buyerIdentity: 'team-a' })
-  const b = store.touch({ tool: 'vpr', sessionKey: 'shared', buyerIdentity: 'team-b' })
-  store.touch({ tool: 'vpr', sessionKey: 'shared' })
-
-  store.recordTurnAnswer(store.beginTurn(a.id, 'team-a'), routeA)
-  store.setPinnedModel(b.id, routeB, 'user', { buyerIdentity: 'team-b' })
-  store.recordTurnAnswer(store.beginTurn(b.id, 'team-b'), routeB)
-
-  assert.equal(store.lastAnsweredBy(a.id, 'team-a'), routeA)
-  assert.equal(store.lastAnsweredBy(b.id, 'team-b'), routeB)
-  assert.equal(store.lastAnsweredBy(a.id), null)
-  assert.equal(store.get(a.id, 'team-a')?.peerSource, 'auto')
-  assert.equal(store.get(b.id, 'team-b')?.peerSource, 'user')
-  // Default list() contains only the default identity, with unique ids.
-  assert.deepEqual(store.list().map((c) => c.id), ['vpr:shared'])
-  assert.deepEqual(store.list('team-a').map((c) => c.id), ['vpr:shared'])
-})
-
-test('crowding one buyer identity does not expire another identity\'s listed chat after the warm cutoff', () => {
-  let now = 1_000
-  const store = new ConversationStore(() => now)
-  const route = `${'a'.repeat(40)}@gpt-5`
-  const kept = store.touch({ tool: 'vpr', sessionKey: 'only-chat', buyerIdentity: 'team-a' })
-  store.setPinnedModel(kept.id, route, 'user', { buyerIdentity: 'team-a' })
-
-  for (let i = 0; i < MAX_LISTED_CONVERSATIONS + 5; i += 1) {
-    store.touch({ tool: 'vpr', sessionKey: `other-${i}`, buyerIdentity: 'team-b' })
-  }
-  now += WARM_RETENTION_MS
-
-  // team-b's overflow chats expired, while team-a's single listed chat and its pin survived.
-  assert.equal(store.get('vpr:other-0', 'team-b'), null)
-  assert.equal(store.list('team-b').length, MAX_LISTED_CONVERSATIONS)
-  assert.equal(store.get(kept.id, 'team-a')?.pinnedModel, route)
-  assert.deepEqual(store.list('team-a').map((c) => c.id), [kept.id])
-})
-
 test('route edits keep lastActiveAt, unchanged routes do not wipe lastAnsweredBy, and live turns survive tombstone churn', () => {
   let now = 1_000
   const store = new ConversationStore(() => now)
@@ -383,11 +342,12 @@ test('a route change made while a request is in flight survives that request com
   assert.equal(store.get(id)?.peerSource, 'auto')
 
   // Request starts: the proxy captures the chat's pin.
-  const pinAtRouting = store.get(id)?.pinnedModel ?? null
+  const turn = store.beginTurn(id)
+  const pinAtRouting = turn.record?.pinnedModel ?? null
   // User switches the chat's model mid-flight.
   store.setPinnedModel(id, 'claude-sonnet', 'auto')
   // The old request then completes on the old route.
-  const recorded = store.recordRoutedModel(id, oldRoute, { pinAtRouting })
+  const recorded = store.recordTurnRoutedModel(turn, oldRoute, pinAtRouting)
 
   assert.equal(recorded?.pinnedModel, 'claude-sonnet')
   assert.equal(recorded?.peerSource, 'auto')
@@ -395,7 +355,8 @@ test('a route change made while a request is in flight survives that request com
 
   // A request routed after the switch records its actual peer normally.
   const nextRoute = 'b'.repeat(40) + '@claude-sonnet'
-  const next = store.recordRoutedModel(id, nextRoute, { pinAtRouting: store.get(id)?.pinnedModel ?? null })
+  const nextTurn = store.beginTurn(id)
+  const next = store.recordTurnRoutedModel(nextTurn, nextRoute, nextTurn.record?.pinnedModel ?? null)
   assert.equal(next?.pinnedModel, nextRoute)
   assert.equal(next?.lastModel, nextRoute)
 })
@@ -482,7 +443,7 @@ test('reaffirming a router selection fences stale touchTurn pin fills, and forei
   assert.equal(touched?.pinnedModel, null)
 
   // A forged or foreign turn token cannot mutate any entry.
-  const foreignTurn = { id, buyerIdentity: undefined, record: null, lastAnsweredBy: null }
+  const foreignTurn = { id, record: null, lastAnsweredBy: null }
   assert.equal(store.touchTurn(foreignTurn, { tool: 'vpr', sessionKey: 'router-reaffirm', lastModel: `${'b'.repeat(40)}@gpt-5` }), null)
   assert.equal(store.setTurnPinnedModel(foreignTurn, `${'b'.repeat(40)}@gpt-5`), null)
   assert.equal(store.recordTurnRoutedModel(foreignTurn, `${'b'.repeat(40)}@gpt-5`), null)
@@ -509,10 +470,10 @@ test('only a recorded answer makes a route the one that answered last, and a rem
   const { id } = store.touch({ tool: 'codex', sessionKey: 's1' })
   const answered = 'a'.repeat(40) + '@gpt-5'
   const unanswered = 'b'.repeat(40) + '@gpt-5'
-  store.recordRoutedModel(id, answered)
+  store.recordTurnRoutedModel(store.beginTurn(id), answered)
   assert.equal(store.lastAnsweredBy(id), null, 'a routed model is not an answer')
   store.recordTurnAnswer(store.beginTurn(id), answered)
-  store.recordRoutedModel(id, unanswered)
+  store.recordTurnRoutedModel(store.beginTurn(id), unanswered)
   assert.equal(store.get(id)?.lastModel, unanswered)
   assert.equal(store.lastAnsweredBy(id), answered)
   store.recordTurnAnswer(store.beginTurn('codex:unknown'), answered)

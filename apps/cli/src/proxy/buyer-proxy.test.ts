@@ -871,7 +871,7 @@ test('gateway routing policy limits which sellers and models the router may reco
     body: Buffer.from(JSON.stringify({ model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] })) }
   const dispatch = (requestPolicy: unknown) => (proxy as any)._dispatchViaModelRouter(makeProxyResponse(), {
     request, requiredParameters: [], requestPolicy, signal: new AbortController().signal,
-    conversationIdentity: null, routingConversationKey: null,
+    conversationIdentity: null, routingConversationKey: null, isTitleTurn: false,
   }, chatRouterSelection('a', 5))
   await dispatch(null)
   await dispatch({ allowedPeerIds: [peers[1]!.peerId], allowedModels: ['model-b'] })
@@ -2858,8 +2858,6 @@ function makeTwoSellerChatProxy(now?: () => number) {
   other.reputationScore = 70
   other.providerServiceApiProtocols = { openai: { services: { 'kimi-k3': ['openai-chat-completions'] } } }
   const proxy = makeBuyerProxyWithPeers([ranked, other], [ranked, other], permissiveRouter(), now)
-  ;(proxy as any)._mayUseBuyerIdentity = () => true
-  ;(proxy as any)._resolveBuyerIdentity = async (name: string | undefined) => name ?? null
   const attempts: string[] = []
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
     attempts.push(peer.peerId)
@@ -2953,21 +2951,6 @@ test('a chat whose route the user cleared is not steered to its last seller', as
   }))
   assert.equal(cleared.statusCode, 200, cleared.body)
   assert.equal(await turn('cleared-chat'), ranked.peerId)
-})
-
-test('a dropped chat\'s last seller is remembered per buyer identity', async () => {
-  const { other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
-  const teamA = { 'x-antseed-buyer-identity': 'team-a' }
-  const teamB = { 'x-antseed-buyer-identity': 'team-b' }
-  assert.equal(await turn('shared-key', { ...teamA, 'x-antseed-prefer-peer': other.peerId }), other.peerId)
-  await crowdOut('crowd-a')
-
-  // Each identity's chat keeps its own last seller.
-  assert.equal(await turn('shared-key', teamB), ranked.peerId)
-  await crowdOut('crowd-b')
-  assert.equal(await turn('shared-key'), ranked.peerId)
-  await crowdOut('crowd-c')
-  assert.equal(await turn('shared-key', teamA), other.peerId)
 })
 
 for (const [name, session, update] of [
@@ -3156,17 +3139,6 @@ test('a routed turn delayed in preflight does not overwrite lastRouter after a n
   assert.equal(store.get('vpr:stale-router-meta')?.lastRouter, null)
 })
 
-test('one buyer identity pinning a chat leaves another identity\'s last seller for the same chat', async () => {
-  const { other, ranked, turn, crowdOut } = makeTwoSellerChatProxy()
-  const teamA = { 'x-antseed-buyer-identity': 'team-a' }
-  const teamB = { 'x-antseed-buyer-identity': 'team-b' }
-  assert.equal(await turn('shared-pin', { ...teamA, 'x-antseed-prefer-peer': other.peerId }), other.peerId)
-  await crowdOut('crowd-a')
-  assert.equal(await turn('shared-pin', teamB, `${ranked.peerId}@kimi-k3`), ranked.peerId)
-  await crowdOut('crowd-b')
-  assert.equal(await turn('shared-pin', teamA), other.peerId)
-})
-
 test('pinning a chat to its automatic seller stops an older reply from replacing it', { timeout: 10_000 }, async () => {
   const { proxy, other, ranked, sendTurn, turn, crowdOut } = makeTwoSellerChatProxy()
   assert.equal(await turn('soft-hard', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
@@ -3264,58 +3236,6 @@ test('a pinned chat whose warm overflow expired is tracked again on its first tu
   const store = conversationStoreForTest(proxy)
   assert.notEqual(store.get('vpr:reborn-pin'), null)
   assert.equal(store.lastAnsweredBy('vpr:reborn-pin'), `${ranked.peerId}@kimi-k3`)
-})
-
-test('conversation control endpoints manage named-identity chats while keeping identities isolated', async () => {
-  const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
-  ;(proxy as any)._resolveBuyerIdentity = async (name: string | undefined) => {
-    if (!name || name === 'default') return null
-    return name === 'team-a' || name === 'team-b' ? name : undefined
-  }
-  const teamA = { 'x-antseed-buyer-identity': 'team-a' }
-  const teamB = { 'x-antseed-buyer-identity': 'team-b' }
-  assert.equal(await turn('shared-control', { ...teamA, 'x-antseed-prefer-peer': other.peerId }), other.peerId)
-  assert.equal(await turn('shared-control', { ...teamB, 'x-antseed-prefer-peer': other.peerId }), other.peerId)
-
-  // Default list omits named-identity chats; ?identity= lists and looks up the named identity's chat.
-  const defaultList = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/conversations' }))
-  assert.equal(defaultList.statusCode, 200)
-  assert.deepEqual(JSON.parse(defaultList.body).conversations, [])
-
-  const teamAList = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/conversations?identity=team-a' }))
-  assert.equal(teamAList.statusCode, 200)
-  assert.deepEqual(JSON.parse(teamAList.body).conversations.map((c: { id: string }) => c.id), ['vpr:shared-control'])
-
-  const teamAGet = await invokeProxy(proxy, makeProxyRequest({
-    method: 'GET',
-    path: `/_antseed/conversations/${encodeURIComponent('vpr:shared-control')}?identity=team-a`,
-  }))
-  assert.equal(teamAGet.statusCode, 200, teamAGet.body)
-
-  // Clearing team-a's route affects only team-a, leaving team-b on `other`.
-  const cleared = await invokeProxy(proxy, makeProxyRequest({
-    path: '/_antseed/conversations/update',
-    body: { id: 'vpr:shared-control', identity: 'team-a', pinnedModel: '' },
-  }))
-  assert.equal(cleared.statusCode, 200, cleared.body)
-  assert.equal(await turn('shared-control', teamA), ranked.peerId)
-  assert.equal(await turn('shared-control', teamB), other.peerId)
-
-  // Deleting team-a's chat removes only team-a's record.
-  const deleted = await invokeProxy(proxy, makeProxyRequest({
-    path: '/_antseed/conversations/update',
-    body: { id: 'vpr:shared-control', identity: 'team-a', delete: true },
-  }))
-  assert.equal(deleted.statusCode, 200, deleted.body)
-  assert.equal(conversationStoreForTest(proxy).get('vpr:shared-control', 'team-a'), null)
-  assert.notEqual(conversationStoreForTest(proxy).get('vpr:shared-control', 'team-b'), null)
-
-  // Unknown identity returns 404; unauthorized identity returns 401.
-  const unknown = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/conversations?identity=ghost' }))
-  assert.equal(unknown.statusCode, 404)
-  ;(proxy as any)._mayUseBuyerIdentity = () => false
-  const denied = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/conversations?identity=team-b' }))
-  assert.equal(denied.statusCode, 401)
 })
 
 test('router update returns 404 when an overflow chat expires or is replaced while validating router options', async () => {
@@ -3435,18 +3355,14 @@ test('an inherited peer-pinned default on an unpinned chat does not cancel an ea
   assert.equal(await turn('unpinned-switch', {}, 'antseed'), other.peerId)
 })
 
-test('a late title reply on the same session does not steal seller affinity while still attributing spend', { timeout: 10_000 }, async () => {
+test('a title reply arriving after a genuine turn does not steal seller affinity while still attributing spend', async () => {
   const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
-  const titleEntered = deferred()
-  const titleRelease = deferred()
   const originalSend = (proxy as any)._node.sendRequest
   let titleRequestId = ''
   ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string; body: Uint8Array }) => {
     const parsed = JSON.parse(Buffer.from(request.body).toString('utf8')) as { messages?: Array<{ content?: string }> }
     if (parsed.messages?.[0]?.content?.startsWith('Generate a title')) {
       titleRequestId = request.requestId
-      titleEntered.resolve()
-      await titleRelease.promise
     }
     return originalSend(peer, request)
   }
@@ -3454,16 +3370,14 @@ test('a late title reply on the same session does not steal seller affinity whil
   // Genuine user turn creates the chat and answers on `ranked`.
   assert.equal(await turn('title-race'), ranked.peerId)
 
-  // Concurrent title request runs on `other` and finishes after the genuine turn.
-  const titleTurn = sendTurn(
+  // Title request runs on `other` and finishes after the genuine turn.
+  const titleTurn = await sendTurn(
     'title-race',
     { 'x-antseed-prefer-peer': other.peerId },
     'kimi-k3',
     'Generate a title for this conversation: hello',
   )
-  await titleEntered.promise
-  titleRelease.resolve()
-  assert.equal((await titleTurn).statusCode, 200)
+  assert.equal(titleTurn.statusCode, 200)
 
   const store = conversationStoreForTest(proxy)
   assert.equal(store.get('vpr:title-race')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
@@ -3480,41 +3394,6 @@ test('a late title reply on the same session does not steal seller affinity whil
     outputTokens: '5',
   })
   assert.equal(store.get('vpr:title-race')?.spentUsdc, '250')
-})
-
-test('two buyer identities sharing a session key use distinct router conversation keys', async () => {
-  const { proxy } = makeRankedRoutingFixture([200, 200])
-  ;(proxy as any)._mayUseBuyerIdentity = () => true
-  ;(proxy as any)._resolveBuyerIdentity = async (name: string | undefined) => name ?? null
-  const routerClient = (proxy as any)._modelRoutingClient as ModelRoutingClientApi
-  const seenKeys: Array<string | null> = []
-  const usageKeys: Array<string | null> = []
-  const originalSelect = routerClient.selectRoute!
-  routerClient.selectRoute = (req, peers, ctx) => {
-    seenKeys.push(ctx.conversationKey)
-    return originalSelect(req, peers, ctx)
-  }
-  routerClient.recordUsage = (obs) => {
-    usageKeys.push(obs.conversationKey)
-  }
-  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => ({
-    requestId: request.requestId,
-    statusCode: 200,
-    headers: { 'content-type': 'application/json' },
-    body: Buffer.from('{"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":80}}}'),
-  })
-
-  for (const identity of ['team-a', 'team-b']) {
-    const res = await invokeProxy(proxy, makeProxyRequest({
-      headers: { 'x-vpr-session-id': 'shared-router-session', 'x-antseed-buyer-identity': identity },
-      body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] },
-    }))
-    assert.equal(res.statusCode, 200, res.body)
-  }
-
-  assert.equal(seenKeys.length, 2)
-  assert.notEqual(seenKeys[0], seenKeys[1])
-  assert.deepEqual(usageKeys, seenKeys)
 })
 
 test('reaffirming an automatic pin through the control endpoint keeps an in-flight turn from overwriting it', { timeout: 10_000 }, async () => {

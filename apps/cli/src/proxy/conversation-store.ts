@@ -60,7 +60,6 @@ export type StoredConversation = {
  */
 export interface ConversationTurn {
   readonly id: string
-  readonly buyerIdentity: string | undefined
   readonly record: StoredConversation | null
   readonly lastAnsweredBy: string | null
 }
@@ -75,7 +74,7 @@ export const MAX_CONVERSATIONS = 10_000
 const MAX_IDLE_MS = 7 * 24 * 60 * 60 * 1000
 /** Conversations beyond the listed tier are kept while active within the prompt-cache window. */
 export const WARM_RETENTION_MS = 5 * 60_000
-/** A chat whose encoded `(buyerIdentity, id)` key is longer than this is not stored. */
+/** A chat whose id is longer than this is not stored. */
 export const MAX_CONVERSATION_KEY_LENGTH = 1_024
 /** Longer route strings (`<peerId>@<service>`) are not kept in memory across the warm tier. */
 export const MAX_ROUTE_LENGTH = 512
@@ -90,14 +89,19 @@ export function conversationId(tool: string, sessionKey: string): string {
   return `${tool}:${sessionKey}`
 }
 
-/** Normalize empty string and undefined to the default buyer identity. */
-function normalizeIdentity(buyerIdentity?: string): string | undefined {
-  return buyerIdentity || undefined
-}
-
-/** Encoded so that no identity or chat id, whatever it contains, gives another pair's key. */
-function entryKey(id: string, buyerIdentity?: string): string {
-  return JSON.stringify([normalizeIdentity(buyerIdentity) ?? '', id])
+function modelPinFields(
+  existing: StoredConversation,
+  value: string | null,
+  source: StoredConversation['peerSource'],
+): Pick<StoredConversation, 'pinnedModel' | 'peerSource' | 'routingSelection'> {
+  const pinnedModel = value || null
+  // A cleared pin has no peer to attribute, so the source resets with it.
+  const peerSource: StoredConversation['peerSource'] = pinnedModel ? source : 'auto'
+  return {
+    pinnedModel,
+    peerSource,
+    routingSelection: pinnedModel && peerSource === 'user' ? null : existing.routingSelection,
+  }
 }
 
 /**
@@ -124,18 +128,15 @@ type TouchInput = {
   tool: string
   sessionKey: string
   lastModel?: string | null
-  buyerIdentity?: string
 }
 
 type ControlWriteOptions = {
-  buyerIdentity?: string
   /** When set, the write succeeds only if the entry still belongs to the same chat lifetime. */
   expectedTurn?: ConversationTurn
 }
 
 type TurnState = {
-  readonly key: string
-  readonly buyerIdentity: string | undefined
+  readonly id: string
   generation: number
   readonly controlGeneration: number
   /** `createdGeneration` of the live entry this turn belongs to, or null if unknown at arrival. */
@@ -145,7 +146,6 @@ type TurnState = {
 
 type StoredEntry = {
   record: StoredConversation
-  readonly buyerIdentity: string | undefined
   /** The route (`<peerId>@<service>`) whose whole answer the buyer last finished writing to the client. */
   lastAnsweredBy: string | null
   /** Current route generation for this live entry; bumped on explicit pin or router edits. */
@@ -154,22 +154,20 @@ type StoredEntry = {
   controlGeneration: number
   /** Arrival sequence of the latest request-driven explicit pin on this entry. */
   lastPinTurnSequence: number
-  /** Strictly increasing per-key lifetime marker; turns from an earlier generation belong to a deleted chat. */
+  /** Strictly increasing per-id lifetime marker; turns from an earlier generation belong to a deleted chat. */
   readonly createdGeneration: number
   /** In-flight turns holding a warm-tier retention lease on this entry. */
   activeTurns: number
 }
 
 export class ConversationStore {
-  /** By encoded `(buyerIdentity, id)` key, oldest activity first. */
+  /** By conversation id, oldest activity first. */
   private readonly _entries = new Map<string, StoredEntry>()
-  /** Live entry count per normalized buyer identity ('' for default), for per-identity listed vs overflow pruning. */
-  private readonly _countByIdentity = new Map<string, number>()
   /** Tombstone generations for deleted or evicted chats so older turns cannot resurrect or overwrite them. */
   private readonly _deletedGenerations = new Map<string, number>()
   /** Internal concurrency state for opaque `ConversationTurn` tokens issued by this store. */
   private readonly _turnStates = new WeakMap<ConversationTurn, TurnState>()
-  /** Floor generation for unknown keys once tombstone history has overflowed MAX_CONVERSATIONS. */
+  /** Floor generation for unknown ids once tombstone history has overflowed MAX_CONVERSATIONS. */
   private _minUnknownGeneration = 0
   private _nextGeneration = 1
   private _nextTurnSequence = 0
@@ -182,66 +180,51 @@ export class ConversationStore {
     return this._entries.size
   }
 
-  private _deleteEntry(key: string): boolean {
-    const entry = this._entries.get(key)
-    if (!entry) return false
-    this._entries.delete(key)
-    const idKey = entry.buyerIdentity ?? ''
-    const nextCount = (this._countByIdentity.get(idKey) ?? 1) - 1
-    if (nextCount <= 0) this._countByIdentity.delete(idKey)
-    else this._countByIdentity.set(idKey, nextCount)
-    this._recordDeletedGeneration(key, this._nextGeneration++)
+  private _deleteEntry(id: string): boolean {
+    if (!this._entries.delete(id)) return false
+    this._recordDeletedGeneration(id, this._nextGeneration++)
     return true
   }
 
   /* The map's insertion order tracks recency (activity re-inserts at the end),
-     so ties on lastActiveAt still evict oldest-first. Listed vs overflow status
-     is decided per buyer identity (newest 50 per identity, independent of active
-     turn leases on older overflow chats), under the global 10,000 cap. */
+     so ties on lastActiveAt still evict oldest-first. The newest 50 chats stay
+     alive up to MAX_IDLE_MS independent of active-turn leases on older overflow
+     chats, under the global 10,000 cap. */
   private _prune(): void {
     const now = this._now()
     const idleCutoff = now - MAX_IDLE_MS
     const warmCutoff = now - WARM_RETENTION_MS
-    let keptByIdentity: Map<string, number> | null = null
-    for (const [key, entry] of this._entries) {
+    let kept = 0
+    for (const [id, entry] of this._entries) {
       const { lastActiveAt } = entry.record
       if (this._entries.size > MAX_CONVERSATIONS || lastActiveAt <= idleCutoff) {
-        this._deleteEntry(key)
+        this._deleteEntry(id)
         continue
       }
       if (lastActiveAt > warmCutoff) break
-
-      const idKey = entry.buyerIdentity ?? ''
-      const total = this._countByIdentity.get(idKey) ?? 0
-      const kept = keptByIdentity?.get(idKey) ?? 0
-      if (total - kept > MAX_LISTED_CONVERSATIONS && entry.activeTurns === 0) {
-        this._deleteEntry(key)
+      if (this._entries.size - kept > MAX_LISTED_CONVERSATIONS && entry.activeTurns === 0) {
+        this._deleteEntry(id)
         continue
       }
-      keptByIdentity ??= new Map()
-      keptByIdentity.set(idKey, kept + 1)
+      kept += 1
     }
   }
 
-  private _touchOrder(key: string, entry: StoredEntry): void {
-    const existed = this._entries.delete(key)
-    this._entries.set(key, entry)
-    if (!existed) {
-      const idKey = entry.buyerIdentity ?? ''
-      this._countByIdentity.set(idKey, (this._countByIdentity.get(idKey) ?? 0) + 1)
-    }
+  private _touchOrder(id: string, entry: StoredEntry): void {
+    this._entries.delete(id)
+    this._entries.set(id, entry)
     this._prune()
   }
 
   private _commitRouteEdit(
-    key: string,
+    id: string,
     entry: StoredEntry,
     record: StoredConversation,
     options: { controlEdit: boolean; lastPinTurnSequence: number },
   ): { record: StoredConversation; generation: number } {
     const nextGeneration = this._nextGeneration++
     // Route edits are not chat activity; keep this entry in place.
-    this._entries.set(key, {
+    this._entries.set(id, {
       ...entry,
       record,
       lastAnsweredBy: null,
@@ -252,9 +235,9 @@ export class ConversationStore {
     return { record, generation: nextGeneration }
   }
 
-  private _reaffirmControlRoute(key: string, entry: StoredEntry): StoredConversation {
+  private _reaffirmControlRoute(id: string, entry: StoredEntry): StoredConversation {
     // Control-plane reaffirmation fences older pending pin and route writes without wiping lastAnsweredBy or generation.
-    this._entries.set(key, {
+    this._entries.set(id, {
       ...entry,
       controlGeneration: this._nextGeneration++,
       lastPinTurnSequence: 0,
@@ -262,9 +245,9 @@ export class ConversationStore {
     return entry.record
   }
 
-  private _recordDeletedGeneration(key: string, generation: number): void {
-    this._deletedGenerations.delete(key)
-    this._deletedGenerations.set(key, generation)
+  private _recordDeletedGeneration(id: string, generation: number): void {
+    this._deletedGenerations.delete(id)
+    this._deletedGenerations.set(id, generation)
     while (this._deletedGenerations.size > MAX_CONVERSATIONS) {
       const oldest = this._deletedGenerations.entries().next().value
       if (oldest === undefined) break
@@ -273,8 +256,8 @@ export class ConversationStore {
     }
   }
 
-  private _unknownGeneration(key: string): number {
-    return this._deletedGenerations.get(key) ?? this._minUnknownGeneration
+  private _unknownGeneration(id: string): number {
+    return this._deletedGenerations.get(id) ?? this._minUnknownGeneration
   }
 
   private _controlTurnMismatch(entry: StoredEntry, expectedTurn?: ConversationTurn): boolean {
@@ -284,22 +267,18 @@ export class ConversationStore {
     return entry.createdGeneration !== state.entryCreation
   }
 
-  private _resolveControlEntry(
-    id: string,
-    options: ControlWriteOptions,
-  ): { key: string; entry: StoredEntry } | null {
+  private _resolveControlEntry(id: string, options: ControlWriteOptions): StoredEntry | null {
     this._prune()
-    const key = entryKey(id, options.buyerIdentity)
-    const entry = this._entries.get(key)
+    const entry = this._entries.get(id)
     if (!entry) return null
     if (this._controlTurnMismatch(entry, options.expectedTurn)) return null
-    return { key, entry }
+    return entry
   }
 
   private _resolveTurnEntry(turn: ConversationTurn): { state: TurnState; entry: StoredEntry } | null {
     const state = this._turnStates.get(turn)
     if (!state || state.entryCreation === null) return null
-    const entry = this._entries.get(state.key)
+    const entry = this._entries.get(state.id)
     if (!entry || entry.createdGeneration !== state.entryCreation) return null
     return { state, entry }
   }
@@ -308,15 +287,10 @@ export class ConversationStore {
     return state.generation === entry.generation && state.controlGeneration === entry.controlGeneration
   }
 
-  private _touchEntry(
-    key: string,
-    id: string,
-    input: TouchInput,
-    turnState?: TurnState,
-  ): StoredEntry | null {
+  private _touchEntry(id: string, input: TouchInput, turnState?: TurnState): StoredEntry | null {
     this._prune()
-    const existing = this._entries.get(key)
-    const currentGen = existing ? existing.generation : this._unknownGeneration(key)
+    const existing = this._entries.get(id)
+    const currentGen = existing ? existing.generation : this._unknownGeneration(id)
     const stale = turnState !== undefined && (existing
       ? !this._routeGenerationsMatch(existing, turnState)
       : turnState.generation !== currentGen)
@@ -358,7 +332,6 @@ export class ConversationStore {
       }
       entry = {
         record,
-        buyerIdentity: normalizeIdentity(input.buyerIdentity),
         lastAnsweredBy: null,
         generation: currentGen,
         controlGeneration: currentGen,
@@ -367,9 +340,9 @@ export class ConversationStore {
         activeTurns: 0,
       }
     }
-    if (key.length <= MAX_CONVERSATION_KEY_LENGTH) {
-      this._deletedGenerations.delete(key)
-      this._touchOrder(key, entry)
+    if (id.length <= MAX_CONVERSATION_KEY_LENGTH) {
+      this._deletedGenerations.delete(id)
+      this._touchOrder(id, entry)
       if (turnState && turnState.entryCreation === null) {
         turnState.entryCreation = entry.createdGeneration
       }
@@ -377,7 +350,7 @@ export class ConversationStore {
     return entry
   }
 
-  private _applySpend(key: string, entry: StoredEntry, delta: SpendDelta, countRequest: boolean): void {
+  private _applySpend(id: string, entry: StoredEntry, delta: SpendDelta, countRequest: boolean): void {
     const existing = entry.record
     let amount: bigint
     let input: bigint
@@ -395,7 +368,7 @@ export class ConversationStore {
     // tokens is malformed — clamp rather than let the subset exceed the whole.
     if (cachedInput > input) cachedInput = input
     if (amount <= 0n && input <= 0n && output <= 0n) return
-    this._entries.set(key, {
+    this._entries.set(id, {
       ...entry,
       record: {
         ...existing,
@@ -408,58 +381,27 @@ export class ConversationStore {
     })
   }
 
-  private _recordRouted(
-    key: string,
-    entry: StoredEntry,
-    routedModel: string,
-    pinAtRouting: string | null | undefined,
-    staleGeneration: boolean,
-  ): StoredConversation {
-    const existing = entry.record
-    const bounded = boundedRoute(routedModel)
-    const keepPin = !bounded
-      || Boolean(existing.peerSource === 'user' && existing.pinnedModel)
-      || (pinAtRouting !== undefined && existing.pinnedModel !== pinAtRouting)
-      || staleGeneration
-    const record: StoredConversation = {
-      ...existing,
-      pinnedModel: keepPin ? existing.pinnedModel : bounded,
-      lastModel: bounded ?? existing.lastModel,
-      lastActiveAt: this._now(),
-    }
-    this._touchOrder(key, { ...entry, record })
-    return record
-  }
-
   /**
    * Begin tracking one arriving turn in a single pruning lookup.
    * Returns an opaque `ConversationTurn` carrying the chat's current route and
    * last answered route, with all concurrency guards kept internal.
    */
-  beginTurn(
-    id: string,
-    buyerIdentity?: string,
-    options: { refreshActivity?: boolean } = {},
-  ): ConversationTurn {
+  beginTurn(id: string, options: { refreshActivity?: boolean } = {}): ConversationTurn {
     this._prune()
-    const normalizedIdentity = normalizeIdentity(buyerIdentity)
-    const key = entryKey(id, normalizedIdentity)
-    let current = this._entries.get(key)
+    let current = this._entries.get(id)
     if (current && options.refreshActivity) {
       current = { ...current, record: { ...current.record, lastActiveAt: this._now() } }
-      this._entries.delete(key)
-      this._entries.set(key, current)
+      this._entries.delete(id)
+      this._entries.set(id, current)
     }
-    const generation = current?.generation ?? this._unknownGeneration(key)
+    const generation = current?.generation ?? this._unknownGeneration(id)
     const turn: ConversationTurn = {
       id,
-      buyerIdentity: normalizedIdentity,
       record: current?.record ?? null,
       lastAnsweredBy: current?.lastAnsweredBy ?? null,
     }
     this._turnStates.set(turn, {
-      key,
-      buyerIdentity: normalizedIdentity,
+      id,
       generation,
       controlGeneration: current?.controlGeneration ?? generation,
       entryCreation: current?.createdGeneration ?? null,
@@ -472,15 +414,12 @@ export class ConversationStore {
    * Record activity for a turn, creating the chat on first sight.
    * Returns null if the chat was deleted, evicted, or replaced since `beginTurn()`.
    */
-  touchTurn(
-    turn: ConversationTurn,
-    input: { tool: string; sessionKey: string; lastModel?: string | null },
-  ): StoredConversation | null {
+  touchTurn(turn: ConversationTurn, input: TouchInput): StoredConversation | null {
     const state = this._turnStates.get(turn)
     if (!state) return null
     const id = conversationId(input.tool, input.sessionKey)
-    if (id !== turn.id) return null
-    return this._touchEntry(state.key, id, { ...input, buyerIdentity: state.buyerIdentity }, state)?.record ?? null
+    if (id !== state.id) return null
+    return this._touchEntry(state.id, input, state)?.record ?? null
   }
 
   /**
@@ -508,26 +447,18 @@ export class ConversationStore {
     }
     const existing = entry.record
     if (pinnedModel.length > MAX_ROUTE_LENGTH) return existing
-    const nextPin = pinnedModel || null
-    const nextSource: 'auto' | 'user' = nextPin ? 'user' : 'auto'
-    const nextSelection = nextPin ? null : existing.routingSelection
-    if (nextPin !== null
-      && existing.pinnedModel === nextPin
-      && existing.peerSource === nextSource
-      && existing.routingSelection === nextSelection) {
+    const next = modelPinFields(existing, pinnedModel, 'user')
+    if (next.pinnedModel !== null
+      && existing.pinnedModel === next.pinnedModel
+      && existing.peerSource === next.peerSource
+      && existing.routingSelection === next.routingSelection) {
       if (explicit) {
-        this._entries.set(state.key, { ...entry, lastPinTurnSequence: state.turnSequence })
+        this._entries.set(state.id, { ...entry, lastPinTurnSequence: state.turnSequence })
       }
       state.generation = entry.generation
       return existing
     }
-    const record: StoredConversation = {
-      ...existing,
-      pinnedModel: nextPin,
-      peerSource: nextSource,
-      routingSelection: nextSelection,
-    }
-    const committed = this._commitRouteEdit(state.key, entry, record, {
+    const committed = this._commitRouteEdit(state.id, entry, { ...existing, ...next }, {
       controlEdit: false,
       lastPinTurnSequence: explicit ? state.turnSequence : entry.lastPinTurnSequence,
     })
@@ -542,7 +473,7 @@ export class ConversationStore {
     const { state, entry } = resolved
     if (entry.record.lastRouter === router) return
     if (!this._routeGenerationsMatch(entry, state)) return
-    this._entries.set(state.key, { ...entry, record: { ...entry.record, lastRouter: router } })
+    this._entries.set(state.id, { ...entry, record: { ...entry.record, lastRouter: router } })
   }
 
   /** Record the route that served this turn, preserving newer pins if the route changed mid-flight. */
@@ -554,7 +485,20 @@ export class ConversationStore {
     const resolved = this._resolveTurnEntry(turn)
     if (!resolved) return null
     const { state, entry } = resolved
-    return this._recordRouted(state.key, entry, routedModel, pinAtRouting, !this._routeGenerationsMatch(entry, state))
+    const existing = entry.record
+    const bounded = boundedRoute(routedModel)
+    const keepPin = !bounded
+      || Boolean(existing.peerSource === 'user' && existing.pinnedModel)
+      || (pinAtRouting !== undefined && existing.pinnedModel !== pinAtRouting)
+      || !this._routeGenerationsMatch(entry, state)
+    const record: StoredConversation = {
+      ...existing,
+      pinnedModel: keepPin ? existing.pinnedModel : bounded,
+      lastModel: bounded ?? existing.lastModel,
+      lastActiveAt: this._now(),
+    }
+    this._touchOrder(state.id, { ...entry, record })
+    return record
   }
 
   /** Remember the route whose whole answer this turn finished writing, if the turn is still current. */
@@ -566,14 +510,14 @@ export class ConversationStore {
     const bounded = boundedRoute(route)
     if (!bounded) return
     const record = { ...entry.record, lastActiveAt: this._now() }
-    this._touchOrder(state.key, { ...entry, record, lastAnsweredBy: bounded })
+    this._touchOrder(state.id, { ...entry, record, lastAnsweredBy: bounded })
   }
 
   /** Attribute a signed spend delta to this turn's chat lifetime; no-ops if deleted or replaced. */
   addTurnSpend(turn: ConversationTurn, delta: SpendDelta, countRequest = true): void {
     const resolved = this._resolveTurnEntry(turn)
     if (!resolved) return
-    this._applySpend(resolved.state.key, resolved.entry, delta, countRequest)
+    this._applySpend(resolved.state.id, resolved.entry, delta, countRequest)
   }
 
   /**
@@ -586,14 +530,14 @@ export class ConversationStore {
     if (!resolved) return () => {}
     const { state, entry } = resolved
     const expectedCreation = entry.createdGeneration
-    this._entries.set(state.key, { ...entry, activeTurns: entry.activeTurns + 1 })
+    this._entries.set(state.id, { ...entry, activeTurns: entry.activeTurns + 1 })
     let released = false
     return () => {
       if (released) return
       released = true
-      const current = this._entries.get(state.key)
+      const current = this._entries.get(state.id)
       if (!current || current.createdGeneration !== expectedCreation) return
-      this._entries.set(state.key, { ...current, activeTurns: Math.max(0, current.activeTurns - 1) })
+      this._entries.set(state.id, { ...current, activeTurns: Math.max(0, current.activeTurns - 1) })
     }
   }
 
@@ -605,20 +549,16 @@ export class ConversationStore {
    * so changing the default never re-routes an existing conversation.
    */
   touch(input: TouchInput): StoredConversation {
-    const id = conversationId(input.tool, input.sessionKey)
-    const key = entryKey(id, input.buyerIdentity)
-    return this._touchEntry(key, id, input)!.record
+    return this._touchEntry(conversationId(input.tool, input.sessionKey), input)!.record
   }
 
   /** Up to `MAX_LISTED_CONVERSATIONS` chats, newest-activity first (stable sort over reversed
       insertion order keeps same-millisecond ties in true recency order). */
-  list(buyerIdentity?: string): StoredConversation[] {
+  list(): StoredConversation[] {
     this._prune()
-    const targetIdentity = normalizeIdentity(buyerIdentity)
-    let skip = Math.max(0, (this._countByIdentity.get(targetIdentity ?? '') ?? 0) - MAX_LISTED_CONVERSATIONS)
+    let skip = Math.max(0, this._entries.size - MAX_LISTED_CONVERSATIONS)
     const out: StoredConversation[] = []
     for (const entry of this._entries.values()) {
-      if (entry.buyerIdentity !== targetIdentity) continue
       if (skip > 0) {
         skip -= 1
         continue
@@ -628,40 +568,27 @@ export class ConversationStore {
     return out.reverse().sort((a, b) => b.lastActiveAt - a.lastActiveAt)
   }
 
-  get(id: string, buyerIdentity?: string): StoredConversation | null {
+  get(id: string): StoredConversation | null {
     this._prune()
-    return this._entries.get(entryKey(id, buyerIdentity))?.record ?? null
+    return this._entries.get(id)?.record ?? null
   }
 
-  getPinnedModel(tool: string, sessionKey: string, buyerIdentity?: string): string | null {
-    return this.get(conversationId(tool, sessionKey), buyerIdentity)?.pinnedModel ?? null
-  }
-
-  /** `pinAtRouting`: the chat's pin when the request was routed. If it has changed since, the newer pin is kept. */
-  recordRoutedModel(
-    id: string,
-    routedModel: string,
-    options: { pinAtRouting?: string | null; buyerIdentity?: string } = {},
-  ): StoredConversation | null {
-    const key = entryKey(id, options.buyerIdentity)
-    const entry = this._entries.get(key)
-    if (!entry) return null
-    return this._recordRouted(key, entry, routedModel, options.pinAtRouting, false)
+  getPinnedModel(tool: string, sessionKey: string): string | null {
+    return this.get(conversationId(tool, sessionKey))?.pinnedModel ?? null
   }
 
   /** The route that last answered the chat while this buyer ran, or null. */
-  lastAnsweredBy(id: string, buyerIdentity?: string): string | null {
+  lastAnsweredBy(id: string): string | null {
     this._prune()
-    return this._entries.get(entryKey(id, buyerIdentity))?.lastAnsweredBy ?? null
+    return this._entries.get(id)?.lastAnsweredBy ?? null
   }
 
   setLabel(id: string, label: string | null, options: ControlWriteOptions = {}): StoredConversation | null {
-    const resolved = this._resolveControlEntry(id, options)
-    if (!resolved) return null
-    const { key, entry } = resolved
+    const entry = this._resolveControlEntry(id, options)
+    if (!entry) return null
     const clean = label?.replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL_CHARS) || null
     const record = { ...entry.record, label: clean }
-    this._entries.set(key, { ...entry, record })
+    this._entries.set(id, { ...entry, record })
     return record
   }
 
@@ -671,29 +598,19 @@ export class ConversationStore {
     peerSource: 'auto' | 'user' = 'auto',
     options: ControlWriteOptions = {},
   ): StoredConversation | null {
-    const resolved = this._resolveControlEntry(id, options)
-    if (!resolved) return null
-    const { key, entry } = resolved
+    const entry = this._resolveControlEntry(id, options)
+    if (!entry) return null
     const existing = entry.record
     if (pinnedModel && pinnedModel.length > MAX_ROUTE_LENGTH) return existing
-    const nextPin = pinnedModel || null
-    // A cleared pin has no peer to attribute, so the source resets with it.
-    const nextSource: 'auto' | 'user' = nextPin ? peerSource : 'auto'
-    const nextSelection = nextPin && nextSource === 'user' ? null : existing.routingSelection
-    if (nextPin !== null
-      && existing.pinnedModel === nextPin
-      && existing.peerSource === nextSource
-      && existing.routingSelection === nextSelection
-      && (nextSource === 'user' || entry.lastAnsweredBy === null || entry.lastAnsweredBy === nextPin)) {
-      return this._reaffirmControlRoute(key, entry)
+    const next = modelPinFields(existing, pinnedModel, peerSource)
+    if (next.pinnedModel !== null
+      && existing.pinnedModel === next.pinnedModel
+      && existing.peerSource === next.peerSource
+      && existing.routingSelection === next.routingSelection
+      && (next.peerSource === 'user' || entry.lastAnsweredBy === null || entry.lastAnsweredBy === next.pinnedModel)) {
+      return this._reaffirmControlRoute(id, entry)
     }
-    const record: StoredConversation = {
-      ...existing,
-      pinnedModel: nextPin,
-      peerSource: nextSource,
-      routingSelection: nextSelection,
-    }
-    return this._commitRouteEdit(key, entry, record, { controlEdit: true, lastPinTurnSequence: 0 }).record
+    return this._commitRouteEdit(id, entry, { ...existing, ...next }, { controlEdit: true, lastPinTurnSequence: 0 }).record
   }
 
   setRoutingSelection(
@@ -704,15 +621,14 @@ export class ConversationStore {
     if (selection !== null && (!isRoutingSelection(selection) || selection.kind !== 'router' || !selection.service)) {
       throw new Error('Conversation routing requires a router and an exact routing-service target')
     }
-    const resolved = this._resolveControlEntry(id, options)
-    if (!resolved) return null
-    const { key, entry } = resolved
+    const entry = this._resolveControlEntry(id, options)
+    if (!entry) return null
     const existing = entry.record
     if (existing.pinnedModel === null
       && existing.peerSource === 'auto'
       && entry.lastAnsweredBy === null
       && JSON.stringify(existing.routingSelection) === JSON.stringify(selection)) {
-      return this._reaffirmControlRoute(key, entry)
+      return this._reaffirmControlRoute(id, entry)
     }
     const record: StoredConversation = {
       ...existing,
@@ -720,11 +636,11 @@ export class ConversationStore {
       pinnedModel: null,
       peerSource: 'auto',
     }
-    return this._commitRouteEdit(key, entry, record, { controlEdit: true, lastPinTurnSequence: 0 }).record
+    return this._commitRouteEdit(id, entry, record, { controlEdit: true, lastPinTurnSequence: 0 }).record
   }
 
-  remove(id: string, buyerIdentity?: string): boolean {
+  remove(id: string): boolean {
     this._prune()
-    return this._deleteEntry(entryKey(id, buyerIdentity))
+    return this._deleteEntry(id)
   }
 }
