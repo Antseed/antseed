@@ -151,7 +151,15 @@ import {
   withUpstreamSessionHeader,
   type ConversationIdentity,
 } from './conversation-identity.js'
-import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
+import {
+  ConversationStore,
+  MAX_ROUTE_LENGTH,
+  conversationId,
+  removeLegacyConversationFiles,
+  type ConversationRouterSelection,
+  type ConversationTurn,
+  type StoredConversation,
+} from './conversation-store.js'
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
 import { SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag } from './spend-attribution.js'
@@ -844,7 +852,6 @@ type BuyerDispatchContext = {
   systemRoutedModel: boolean
   conversationIdentity: ConversationIdentity | null
   conversationBody: Record<string, unknown> | null
-  storedConversation: StoredConversation | null
   effectivePinnedPeer: string | null
   effectiveRoutedModel: string | null
   chatPinnedModel: string | null
@@ -852,6 +859,8 @@ type BuyerDispatchContext = {
   routingConversationKey: string | null
   /** Gateway spend tag of the client request; router purchases and attempts get new IDs and inherit it. */
   spendAttributionTag: string | null
+  /** Opaque turn token issued by `ConversationStore.beginTurn()` when the request arrived, before any wait. */
+  conversationTurn: ConversationTurn | null
 }
 
 type PeerDispatchResult =
@@ -1507,6 +1516,31 @@ function sendUnknownBuyerIdentity(res: ServerResponse): void {
   sendJson(res, 404, { ok: false, error: 'Unknown buyer identity' })
 }
 
+function sendUnknownConversation(res: ServerResponse): void {
+  sendJson(res, 404, { ok: false, error: 'Unknown conversation' })
+}
+
+function controlPlaneIdentityParam(path: string, bodyIdentity?: string): string | undefined {
+  return bodyIdentity ?? new URL(path, 'http://localhost').searchParams.get('identity') ?? undefined
+}
+
+/** A tracked chat's turn plus the pin it was routed under (a chat switched mid-flight keeps the new route). */
+type TrackedTurn = {
+  turn: ConversationTurn
+  pinAtRouting: string | null
+}
+
+type RequestConversation = {
+  turn: ConversationTurn
+  counted: boolean
+  purpose?: 'routing'
+}
+
+type TrackRequestOptions = {
+  parentRequestId?: string
+  purpose?: 'routing'
+}
+
 export class BuyerProxy {
   private readonly _server: Server
   private readonly _node: AntseedNode
@@ -1529,7 +1563,7 @@ export class BuyerProxy {
   private _defaultRouter: DefaultRouterSelection | null = null
   private readonly _routingModels = new RoutingModelsCache()
   private readonly _modelRoutingClient: ModelRoutingClientApi
-  private readonly _conversations = new ConversationStore()
+  private readonly _conversations = new ConversationStore(() => this._now())
   /**
    * Wall-clock of the last model-request activity (dispatch or streamed
    * frame). Exposed on /_antseed/buyer-usage so the desktop pill can show a
@@ -1620,7 +1654,7 @@ export class BuyerProxy {
    * `counted` guards requestCount: one request can produce several spend
    * deltas (buyer- and seller-initiated auth both advance the cumulative).
    */
-  private readonly _requestConversations = new Map<string, { convId: string; counted: boolean; purpose?: 'routing' }>()
+  private readonly _requestConversations = new Map<string, RequestConversation>()
   /** Signed spend for requests a local gateway tagged, polled over the control plane. */
   private readonly _spendAttribution: SpendAttributionFeed
 
@@ -1747,8 +1781,8 @@ export class BuyerProxy {
     const entry = this._requestConversations.get(event.requestId)
     if (!entry) return
     const routing = entry.purpose === 'routing'
-    this._conversations.addSpend(
-      entry.convId,
+    this._conversations.addTurnSpend(
+      entry.turn,
       {
         amountUsdc: event.amountUsdc,
         inputTokens: event.inputTokens,
@@ -1792,8 +1826,30 @@ export class BuyerProxy {
    * wins); undefined when it names no stored identity.
    */
   private async _controlPlaneIdentity(path: string, bodyIdentity?: string): Promise<string | null | undefined> {
-    const param = bodyIdentity ?? new URL(path, 'http://localhost').searchParams.get('identity') ?? undefined
-    return this._resolveBuyerIdentity(param)
+    return this._resolveBuyerIdentity(controlPlaneIdentityParam(path, bodyIdentity))
+  }
+
+  /**
+   * Authorize and resolve an optional buyer identity on a control-plane request.
+   * Writes 401/404 and returns `{ ok: false }` when unauthorized or unknown.
+   */
+  private async _authorizeControlPlaneIdentity(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    bodyIdentity?: string,
+  ): Promise<{ ok: true; identity: string | undefined } | { ok: false }> {
+    const param = controlPlaneIdentityParam(path, bodyIdentity)
+    if (!this._mayUseBuyerIdentity(req, param)) {
+      sendJson(res, 401, { ok: false, error: 'gateway_auth_required' })
+      return { ok: false }
+    }
+    const identity = await this._resolveBuyerIdentity(param)
+    if (identity === undefined) {
+      sendUnknownBuyerIdentity(res)
+      return { ok: false }
+    }
+    return { ok: true, identity: identity ?? undefined }
   }
 
   /**
@@ -2560,11 +2616,20 @@ export class BuyerProxy {
    * a grace window — the seller-initiated auth path can land just after the
    * response is returned. Bounded so a leaked id can't grow the map forever.
    */
-  private _trackRequestConversation(requestId: string, convId: string, parentRequestId?: string, purpose?: 'routing'): void {
+  private _trackRequestConversation(
+    requestId: string,
+    turn: ConversationTurn,
+    { parentRequestId, purpose }: TrackRequestOptions = {},
+  ): void {
     if (this._requestConversations.has(requestId)) throw new Error('Request ID already tracked')
     // Inference retries share one turn counter; recommendation purchases have their own cost entry.
     const parent = !purpose && parentRequestId ? this._requestConversations.get(parentRequestId) : undefined
-    this._requestConversations.set(requestId, parent?.convId === convId ? parent : { convId, counted: false, purpose })
+    this._requestConversations.set(
+      requestId,
+      parent && parent.turn === turn
+        ? parent
+        : { turn, counted: false, purpose },
+    )
     while (this._requestConversations.size > MAX_TRACKED_REQUEST_CONVERSATIONS) {
       const oldest = this._requestConversations.keys().next().value
       if (oldest === undefined) break
@@ -3754,104 +3819,34 @@ export class BuyerProxy {
       return
     }
 
-    if (path === '/_antseed/conversations' && method === 'GET') {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ ok: true, conversations: this._conversations.list() }))
+    const controlPathname = path.split('?')[0] ?? path
+
+    if (controlPathname === '/_antseed/conversations' && method === 'GET') {
+      const auth = await this._authorizeControlPlaneIdentity(req, res, path)
+      if (!auth.ok) return
+      sendJson(res, 200, { ok: true, conversations: this._conversations.list(auth.identity) })
       return
     }
 
-    const conversationMatch = path.match(/^\/_antseed\/conversations\/(.+)$/)
+    const conversationMatch = controlPathname.match(/^\/_antseed\/conversations\/(.+)$/)
     if (conversationMatch && method === 'GET') {
+      const auth = await this._authorizeControlPlaneIdentity(req, res, path)
+      if (!auth.ok) return
       let id = ''
       try {
         id = decodeURIComponent(conversationMatch[1] ?? '')
       } catch {
-        res.writeHead(400, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ ok: false, error: 'Invalid conversation id' }))
+        sendJson(res, 400, { ok: false, error: 'Invalid conversation id' })
         return
       }
-      const conversation = this._conversations.get(id)
-      res.writeHead(conversation ? 200 : 404, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(conversation
-        ? { ok: true, conversation }
-        : { ok: false, error: 'Unknown conversation' }))
+      const conversation = this._conversations.get(id, auth.identity)
+      if (!conversation) return sendUnknownConversation(res)
+      sendJson(res, 200, { ok: true, conversation })
       return
     }
 
-    if (path === '/_antseed/conversations/update' && method === 'POST') {
-      const chunks: Buffer[] = []
-      let totalSize = 0
-      for await (const chunk of req) {
-        totalSize += (chunk as Buffer).length
-        if (totalSize > 8192) {
-          res.writeHead(413, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: 'Request body too large' }))
-          return
-        }
-        chunks.push(chunk as Buffer)
-      }
-      let parsed: Record<string, unknown>
-      try {
-        parsed = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid conversation update')
-      } catch {
-        res.writeHead(400, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ ok: false, error: 'Invalid JSON body' }))
-        return
-      }
-      const id = typeof parsed.id === 'string' ? parsed.id : ''
-      if (!id) {
-        res.writeHead(400, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ ok: false, error: 'id is required' }))
-        return
-      }
-      if (parsed.delete === true) {
-        const removed = this._conversations.remove(id)
-        res.writeHead(removed ? 200 : 404, { 'content-type': 'application/json' })
-        res.end(JSON.stringify(removed ? { ok: true } : { ok: false, error: 'Unknown conversation' }))
-        return
-      }
-      let conversation = this._conversations.get(id)
-      if (!conversation) {
-        res.writeHead(404, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ ok: false, error: 'Unknown conversation' }))
-        return
-      }
-      if ('routingSelection' in parsed) {
-        try {
-          if ('pinnedModel' in parsed) throw new Error('Update routingSelection or pinnedModel, not both')
-          if (parsed.routingSelection !== null) {
-            this._validateRouterSelection(parsed.routingSelection)
-            await this._checkRouterOptions(parsed.routingSelection)
-          }
-        } catch (error) {
-          res.writeHead(400, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }))
-          return
-        }
-        const selection = parsed.routingSelection as ConversationRouterSelection | null
-        conversation = this._conversations.setRoutingSelection(id, selection)!
-      }
-      if ('pinnedModel' in parsed) {
-        const pin = typeof parsed.pinnedModel === 'string' ? parsed.pinnedModel.trim() : ''
-        if (pin.length > 0 && !isValidRoutedModelTarget(pin)) {
-          res.writeHead(400, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: 'pinnedModel must be "<service>", "<peerId>@<service>", or empty to clear' }))
-          return
-        }
-        // 'user' marks a seller the user chose for this specific chat — the
-        // desktop's re-point sweep skips those; everything else stays 'auto'.
-        const peerSource = parsed.peerSource === 'user' ? 'user' : 'auto'
-        conversation = this._conversations.setPinnedModel(id, pin.length > 0 ? pin : null, peerSource)
-        log(`Conversation ${id.slice(0, 40)} pin: ${pin || 'cleared'}${pin ? ` (${peerSource})` : ''}`)
-      }
-      if ('label' in parsed) {
-        const label = typeof parsed.label === 'string' ? parsed.label : null
-        conversation = this._conversations.setLabel(id, label)
-      }
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ ok: true, conversation }))
-      return
+    if (controlPathname === '/_antseed/conversations/update' && method === 'POST') {
+      return this._handleConversationUpdate(req, res, path)
     }
 
     if (path === '/_antseed/connect' && method === 'POST') {
@@ -4064,7 +4059,6 @@ export class BuyerProxy {
     // Hot-wallet deposit watcher (auto-sweep). The desktop and `antseed
     // deposit` drive the daemon's single watcher through these instead of
     // running a second signer against the same wallet.
-    const controlPathname = path.split('?')[0]
     if (controlPathname === '/_antseed/deposits/status' && method === 'GET') {
       const identity = await this._controlPlaneIdentity(path)
       if (identity === undefined) return sendUnknownBuyerIdentity(res)
@@ -4598,12 +4592,16 @@ export class BuyerProxy {
     const conversationIdentity = isConversationRequest
       ? extractConversationIdentity(serializedReq.headers, conversationBody)
       : null
-    const routingConversationKey = conversationIdentity ? `${conversationIdentity.tool}:${conversationIdentity.sessionKey}` : null
+    const requestBuyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER] || undefined
+    const rawConversationKey = conversationIdentity ? `${conversationIdentity.tool}:${conversationIdentity.sessionKey}` : null
+    const routingConversationKey = rawConversationKey
+      ? (requestBuyerIdentity ? `${JSON.stringify(requestBuyerIdentity)}\0${rawConversationKey}` : rawConversationKey)
+      : null
     if (isConversationRequest || nativeVideo || isImageOrDecisionRequest(method, serializedReq)) {
       const trace = this._telemetry?.beginRequest(res, this._cachedPeers.length > 0)
       if (trace) {
         trace.clientTool = telemetryClientTool(conversationIdentity?.tool ?? requestClientTool(serializedReq.headers))
-        this._telemetry?.noteRequestBody(trace, method, path, serializedReq.body, conversationBody, `${buyerIdentity ?? ''}\0${routingConversationKey ?? ''}`)
+        this._telemetry?.noteRequestBody(trace, method, path, serializedReq.body, conversationBody, `${buyerIdentity ?? ''}\0${rawConversationKey ?? ''}`)
       }
     }
     // The seller's upstream may route prompt caching by `session_id`; pass the
@@ -4617,7 +4615,15 @@ export class BuyerProxy {
     const trackedConversationId = conversationIdentity
       ? conversationId(conversationIdentity.tool, trackedSessionKey(conversationIdentity))
       : null
-    const storedConversation = trackedConversationId ? this._conversations.get(trackedConversationId) : null
+    // Begin tracking this turn in one store lookup before any async route discovery wait,
+    // refreshing recency only for an existing user thread.
+    const conversationTurn = trackedConversationId
+      ? this._conversations.beginTurn(trackedConversationId, requestBuyerIdentity, {
+        refreshActivity: conversationIdentity?.isUserThread === true,
+      })
+      : null
+    const storedConversation = conversationTurn?.record ?? null
+    const lastAnsweredRoute = conversationTurn?.lastAnsweredBy ?? null
     // Use this chat's router override when present; otherwise follow the buyer's default choice.
     const conversationSelection = storedConversation?.routingSelection ?? null
     // Keep this request's choice stable; later selection changes affect subsequent requests.
@@ -4625,11 +4631,17 @@ export class BuyerProxy {
     const storedAutoRoute = storedConversation?.peerSource === 'auto' && storedConversation.pinnedModel
       ? parsePeerPinnedService(storedConversation.pinnedModel)
       : null
+    const lastAnsweredPeerId = lastAnsweredRoute
+      ? parsePeerPinnedService(lastAnsweredRoute)?.peerId ?? null
+      : null
     const chatPinnedModel = storedConversation?.peerSource === 'user'
       ? storedConversation.pinnedModel
       : storedAutoRoute?.service ?? storedConversation?.pinnedModel ?? null
     const preferredPeerHeader = normalizePeerId(serializedReq.headers['x-antseed-prefer-peer'] ?? '')
-    const preferredConversationPeerId = preferredPeerHeader ?? storedAutoRoute?.peerId ?? null
+    const preferredConversationPeerId = preferredPeerHeader
+      ?? lastAnsweredPeerId
+      ?? storedAutoRoute?.peerId
+      ?? null
     const requestTrace = traceFor(res)
     if (requestTrace) {
       // The key that groups a conversation's requests (it never leaves the
@@ -4642,9 +4654,8 @@ export class BuyerProxy {
         // The buyer's own record of the last whole answer, whether or not
         // telemetry was on when it came; the request's history is read only
         // when telemetry has no count for the conversation.
-        const answeredBy = trackedConversationId ? this._conversations.lastAnsweredBy(trackedConversationId) : null
         this._telemetry?.noteConversation(requestTrace, telemetryKey, {
-          lastSeller: answeredBy ? parsePeerPinnedService(answeredBy)?.peerId ?? null : null,
+          lastSeller: lastAnsweredPeerId,
           earlierTurns: () => hasEarlierTurns(conversationBody),
         })
       }
@@ -4709,12 +4720,13 @@ export class BuyerProxy {
       : baseSelection
     const context: BuyerDispatchContext = {
       request: serializedReq, requiredParameters, requestPolicy, signal: clientAbortController.signal,
-      systemRoutedModel, conversationIdentity, conversationBody, storedConversation,
+      systemRoutedModel, conversationIdentity, conversationBody,
       effectivePinnedPeer, effectiveRoutedModel, chatPinnedModel,
       preferredConversationPeerId,
       // Cache-reuse observations only feed a router, so skip them when none is configured.
       routingConversationKey: activeSelection ? routingConversationKey : null,
       spendAttributionTag,
+      conversationTurn,
     }
 
     const trace = traceFor(res)
@@ -4747,82 +4759,86 @@ export class BuyerProxy {
     selection: RouterSelection,
   ): Promise<void> {
     const { request, requiredParameters, requestPolicy, signal, routingConversationKey, spendAttributionTag } = context
-    const conversationId = this._trackRouterConversation(context)
-    if (conversationId && selection.service) this._conversations.setLastRouter(conversationId, `${selection.service.peerId}@${selection.service.serviceId}`)
-    // Merged into whatever answer this request gets, so a gateway can tell routed requests (and failed rankings) apart.
-    if (selection.service) {
-      res.setHeader(ROUTER_PEER_ID_HEADER, selection.service.peerId.toLowerCase())
-      res.setHeader(ROUTER_SERVICE_HEADER, selection.service.serviceId)
+    const chat = this._trackRouterConversation(context)
+    if (chat && selection.service && !isTitleGenerationRequest(context.conversationBody)) {
+      this._conversations.setTurnLastRouter(chat, `${selection.service.peerId}@${selection.service.serviceId}`)
     }
-    let recommendations: RouteRecommendation[]
-    try {
-      const client = this._modelRoutingClient
-      if (!selection.service) throw new Error('Select an exact routing-service target')
-      const peers = await this._getPeers()
-      // The router reads the whole conversation, so "TEE sellers only" holds it to a passing TEE check too.
-      let routerBinding: string | undefined
-      if (this._effectivePolicy(requestPolicy)?.requireTee === true) {
-        const routerPeer = peers.find((peer) => peer.peerId.toLowerCase() === selection.service!.peerId.toLowerCase())
-        if (!routerPeer) throw new Error('Selected routing service is not on the network')
-        const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
-        const outcome = await this._verifyPeer(routerPeer, signal, { requireTee: true, buyerIdentity })
-        if (!outcome.ok) throw new Error(`Routing service failed its TEE check (${outcome.reason ?? 'failed'})`)
-        routerBinding = outcome.boundTo
+    await this._withActiveConversationTurn(chat, async () => {
+      // Merged into whatever answer this request gets, so a gateway can tell routed requests (and failed rankings) apart.
+      if (selection.service) {
+        res.setHeader(ROUTER_PEER_ID_HEADER, selection.service.peerId.toLowerCase())
+        res.setHeader(ROUTER_SERVICE_HEADER, selection.service.serviceId)
       }
-      // The router may only recommend destinations the buyer's own policies allow.
-      const candidates = eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
-        (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
-          && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
-          && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()))
-      recommendations = await executeRouterSelection({
-        node: this._node, client, request, peers, candidates,
-        conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
-        ...(request.headers[BUYER_IDENTITY_HEADER] ? { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] } : {}),
-        ...(routerBinding ? { channelBinding: routerBinding } : {}),
-        signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
-        onRoutingRequest: requestId => {
-          if (spendAttributionTag) this._spendAttribution.track(requestId, spendAttributionTag, 'routing')
-          if (conversationId) this._trackRequestConversation(requestId, conversationId, undefined, 'routing')
-        },
-      })
-    } catch (error) {
-      // Report routing failures rather than silently choosing a model for the user.
-      const message = error instanceof Error ? error.message : String(error)
-      if (error instanceof InvalidRouterOptionsError) {
-        sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_routing', message, param: 'routing' } })
+      let recommendations: RouteRecommendation[]
+      try {
+        const client = this._modelRoutingClient
+        if (!selection.service) throw new Error('Select an exact routing-service target')
+        const peers = await this._getPeers()
+        // The router reads the whole conversation, so "TEE sellers only" holds it to a passing TEE check too.
+        let routerBinding: string | undefined
+        if (this._effectivePolicy(requestPolicy)?.requireTee === true) {
+          const routerPeer = peers.find((peer) => peer.peerId.toLowerCase() === selection.service!.peerId.toLowerCase())
+          if (!routerPeer) throw new Error('Selected routing service is not on the network')
+          const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
+          const outcome = await this._verifyPeer(routerPeer, signal, { requireTee: true, buyerIdentity })
+          if (!outcome.ok) throw new Error(`Routing service failed its TEE check (${outcome.reason ?? 'failed'})`)
+          routerBinding = outcome.boundTo
+        }
+        // The router may only recommend destinations the buyer's own policies allow.
+        const candidates = eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
+          (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
+            && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
+            && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()))
+        recommendations = await executeRouterSelection({
+          node: this._node, client, request, peers, candidates,
+          conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
+          ...(request.headers[BUYER_IDENTITY_HEADER] ? { buyerIdentity: request.headers[BUYER_IDENTITY_HEADER] } : {}),
+          ...(routerBinding ? { channelBinding: routerBinding } : {}),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+          onRoutingRequest: requestId => {
+            if (spendAttributionTag) this._spendAttribution.track(requestId, spendAttributionTag, 'routing')
+            if (chat) this._trackRequestConversation(requestId, chat, { purpose: 'routing' })
+          },
+        })
+      } catch (error) {
+        // Report routing failures rather than silently choosing a model for the user.
+        const message = error instanceof Error ? error.message : String(error)
+        if (error instanceof InvalidRouterOptionsError) {
+          sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_routing', message, param: 'routing' } })
+          return
+        }
+        writeDispatchFailure(res, error instanceof NoEligibleCandidatesError
+          ? dispatchFailure(422, { 'content-type': 'application/json' }, JSON.stringify({
+            error: { type: 'invalid_request_error', code: 'no_eligible_candidates', message },
+          }))
+          : dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+            error: { type: 'routing_error', message },
+          })))
         return
       }
-      writeDispatchFailure(res, error instanceof NoEligibleCandidatesError
-        ? dispatchFailure(422, { 'content-type': 'application/json' }, JSON.stringify({
-          error: { type: 'invalid_request_error', code: 'no_eligible_candidates', message },
-        }))
-        : dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
-          error: { type: 'routing_error', message },
-        })))
-      return
-    }
 
-    let lastFailure: DispatchFailure | null = null
-    for (const [index, recommendation] of recommendations.entries()) {
-      // Never switch sellers once the user has disconnected or a response has started.
-      if (signal.aborted || res.headersSent || res.writableEnded) return
-      res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
-      // Each attempt has its own billing ID, but all attempts count as one chat turn.
-      const attempt = requestForRecommendation(request, recommendation, randomUUID())
-      if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
-      if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, request.requestId)
-      const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
-      if (result.done) return
-      lastFailure = result
-      // Only try the next recommendation after a clear seller refusal, never after an ambiguous
-      // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
-      if (result.errorMessage !== null || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
-      log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
-    }
-    if (signal.aborted) return
-    writeDispatchFailure(res, lastFailure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
-      error: { type: 'routing_error', message: 'No recommended destination could serve this request' },
-    })))
+      let lastFailure: DispatchFailure | null = null
+      for (const [index, recommendation] of recommendations.entries()) {
+        // Never switch sellers once the user has disconnected or a response has started.
+        if (signal.aborted || res.headersSent || res.writableEnded) return
+        res.setHeader(ROUTER_RANK_HEADER, String(index + 1))
+        // Each attempt has its own billing ID, but all attempts count as one chat turn.
+        const attempt = requestForRecommendation(request, recommendation, randomUUID())
+        if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
+        if (chat) this._trackRequestConversation(attempt.requestId, chat, { parentRequestId: request.requestId })
+        const result = await this._dispatchInference(res, context, attempt, chat, 'recommendation')
+        if (result.done) return
+        lastFailure = result
+        // Only try the next recommendation after a clear seller refusal, never after an ambiguous
+        // transport failure or timeout (the seller may have done paid work) or a buyer-side fault.
+        if (result.errorMessage !== null || isBuyerFault(result) || !RECOMMENDATION_FALLBACK_STATUS_CODES.has(result.statusCode)) break
+        log(`Recommendation ${recommendation.peerId ? `${recommendation.peerId.slice(0, 12)}...@` : ''}${recommendation.serviceId} failed (${result.statusCode}); trying the next recommendation.`)
+      }
+      if (signal.aborted) return
+      writeDispatchFailure(res, lastFailure ?? dispatchFailure(502, { 'content-type': 'application/json' }, JSON.stringify({
+        error: { type: 'routing_error', message: 'No recommended destination could serve this request' },
+      })))
+    })
   }
 
   /**
@@ -4888,30 +4904,181 @@ export class BuyerProxy {
       && policyExclusionReasons(this._buyerHardPolicy(), this._policyFacts(peer, offer)).length === 0
   }
 
+  /** Handle `POST /_antseed/conversations/update`: delete, pin, router selection, or label updates. */
+  private async _handleConversationUpdate(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+    const chunks: Buffer[] = []
+    let totalSize = 0
+    for await (const chunk of req) {
+      totalSize += (chunk as Buffer).length
+      if (totalSize > 8192) {
+        sendJson(res, 413, { ok: false, error: 'Request body too large' })
+        return
+      }
+      chunks.push(chunk as Buffer)
+    }
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid conversation update')
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'Invalid JSON body' })
+      return
+    }
+    if ('identity' in parsed && parsed.identity !== undefined && parsed.identity !== null && typeof parsed.identity !== 'string') {
+      sendJson(res, 400, { ok: false, error: 'identity must be a string' })
+      return
+    }
+    const auth = await this._authorizeControlPlaneIdentity(
+      req,
+      res,
+      path,
+      typeof parsed.identity === 'string' ? parsed.identity : undefined,
+    )
+    if (!auth.ok) return
+    const id = typeof parsed.id === 'string' ? parsed.id : ''
+    if (!id) {
+      sendJson(res, 400, { ok: false, error: 'id is required' })
+      return
+    }
+    if (parsed.delete === true) {
+      if (!this._conversations.remove(id, auth.identity)) return sendUnknownConversation(res)
+      sendJson(res, 200, { ok: true })
+      return
+    }
+    const target = this._conversations.beginTurn(id, auth.identity)
+    if (!target.record) return sendUnknownConversation(res)
+    let conversation: StoredConversation | null = target.record
+    if ('routingSelection' in parsed) {
+      const value = parsed.routingSelection
+      let selection: ConversationRouterSelection | null
+      try {
+        if ('pinnedModel' in parsed) throw new Error('Update routingSelection or pinnedModel, not both')
+        if (value === null) {
+          selection = null
+        } else {
+          this._validateRouterSelection(value)
+          await this._checkRouterOptions(value)
+          selection = value
+        }
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+        return
+      }
+      conversation = this._conversations.setRoutingSelection(id, selection, {
+        buyerIdentity: auth.identity,
+        expectedTurn: target,
+      })
+      if (!conversation) return sendUnknownConversation(res)
+    }
+    if ('pinnedModel' in parsed) {
+      const pin = typeof parsed.pinnedModel === 'string' ? parsed.pinnedModel.trim() : ''
+      if (pin.length > 0 && (!isValidRoutedModelTarget(pin) || pin.length > MAX_ROUTE_LENGTH)) {
+        sendJson(res, 400, { ok: false, error: 'pinnedModel must be "<service>", "<peerId>@<service>", or empty to clear' })
+        return
+      }
+      // 'user' marks a seller the user chose for this specific chat — the
+      // desktop's re-point sweep skips those; everything else stays 'auto'.
+      const peerSource = parsed.peerSource === 'user' ? 'user' : 'auto'
+      conversation = this._conversations.setPinnedModel(id, pin.length > 0 ? pin : null, peerSource, {
+        buyerIdentity: auth.identity,
+        expectedTurn: target,
+      })
+      if (!conversation) return sendUnknownConversation(res)
+      log(`Conversation ${id.slice(0, 40)} pin: ${pin || 'cleared'}${pin ? ` (${peerSource})` : ''}`)
+    }
+    if ('label' in parsed) {
+      const label = typeof parsed.label === 'string' ? parsed.label : null
+      conversation = this._conversations.setLabel(id, label, {
+        buyerIdentity: auth.identity,
+        expectedTurn: target,
+      })
+      if (!conversation) return sendUnknownConversation(res)
+    }
+    sendJson(res, 200, { ok: true, conversation })
+  }
+
   /** Track a router-served chat before buying its recommendation, so routing costs are attributed. */
-  private _trackRouterConversation(context: BuyerDispatchContext): string | null {
-    const { request, conversationIdentity, conversationBody, storedConversation } = context
-    if (!conversationIdentity?.isUserThread) return storedConversation?.id ?? null
-    if (!storedConversation && isTitleGenerationRequest(conversationBody)) return null
-    const { id } = this._conversations.touch({
+  private _trackRouterConversation(context: BuyerDispatchContext): ConversationTurn | null {
+    const { request, conversationIdentity, conversationBody, conversationTurn } = context
+    if (!conversationIdentity?.isUserThread) return conversationTurn?.record ? conversationTurn : null
+    if (!conversationTurn) return null
+    if (isTitleGenerationRequest(conversationBody)
+      && !this._conversations.get(conversationTurn.id, conversationTurn.buyerIdentity)) {
+      return null
+    }
+    const touched = this._conversations.touchTurn(conversationTurn, {
       tool: conversationIdentity.tool,
       sessionKey: trackedSessionKey(conversationIdentity),
       lastModel: null,
     })
+    if (!touched) return null
     // Inference attempts link to this ID so fallbacks count as one chat turn.
-    this._trackRequestConversation(request.requestId, id)
-    return id
+    this._trackRequestConversation(request.requestId, conversationTurn)
+    return conversationTurn
+  }
+
+  /**
+   * Track a direct-routed conversation (subagent traffic rolls up into the parent chat).
+   * Only its identity, route and counters are kept, never its content.
+   */
+  private _trackDirectConversation(
+    context: BuyerDispatchContext,
+    requestId: string,
+    rewritten: { aliasSubstituted: boolean; chatPinOverrideApplied: boolean },
+  ): ConversationTurn | null {
+    const { effectiveRoutedModel, chatPinnedModel, systemRoutedModel,
+      conversationIdentity, conversationBody, conversationTurn } = context
+    if (!conversationIdentity?.isUserThread || !conversationTurn) {
+      return conversationTurn?.record ? conversationTurn : null
+    }
+    const rawModel = typeof conversationBody?.['model'] === 'string' ? conversationBody['model'] : ''
+    const rawModelPin = parsePeerPinnedService(rawModel)
+    const resolvedModel = rewritten.aliasSubstituted
+      ? effectiveRoutedModel
+      : rewritten.chatPinOverrideApplied
+        ? chatPinnedModel
+        : (rawModelPin ? rawModel : null)
+    // A title turn runs on the tool's own small model and races ahead of the
+    // first real turn, so it must not become the chat's model: that pin
+    // outranks the default route for every later turn, which would strand
+    // the whole session on a model the user never picked.
+    const titleTurn = isTitleGenerationRequest(conversationBody)
+    // Some tools (T3/Claude) fire title-only requests when a new chat opens.
+    // Route them normally, but do not create a blank Antseed conversation row
+    // until the first genuine user turn arrives.
+    if (titleTurn && !this._conversations.get(conversationTurn.id, conversationTurn.buyerIdentity)) {
+      return conversationTurn.record ? conversationTurn : null
+    }
+    const touched = this._conversations.touchTurn(conversationTurn, {
+      tool: conversationIdentity.tool,
+      sessionKey: trackedSessionKey(conversationIdentity),
+      lastModel: titleTurn ? null : resolvedModel,
+    })
+    if (!touched) return null
+    // An explicit peer pin participates in turn-sequence switch ordering; an alias or system-routed
+    // turn initializing a pinless chat from a peer-pinned default writes a user pin without
+    // advancing pin ordering, so an earlier explicit seller choice waiting in preflight still wins.
+    const explicitPeerPin = !systemRoutedModel && rawModelPin !== null
+    const inheritedPeerPin = !explicitPeerPin && !chatPinnedModel
+      && (rewritten.aliasSubstituted || systemRoutedModel)
+      && resolvedModel !== null
+      && parsePeerPinnedService(resolvedModel) !== null
+    if (!titleTurn && (explicitPeerPin || inheritedPeerPin) && resolvedModel !== null) {
+      this._conversations.setTurnPinnedModel(conversationTurn, resolvedModel, { explicit: explicitPeerPin })
+    }
+    // Bind the request to the chat so its cost can be attributed when the
+    // payment layer signs for it (see _attributeSpend).
+    this._trackRequestConversation(requestId, conversationTurn)
+    return conversationTurn
   }
 
   /** Apply model aliases and chat pins, then attach inference to its conversation for accounting. */
   private _prepareInferenceRequest(
     res: ServerResponse,
     context: BuyerDispatchContext,
-  ): { request: SerializedHttpRequest; conversationId: string | null } | null {
-    const { effectiveRoutedModel, chatPinnedModel, systemRoutedModel,
-      storedConversation, conversationIdentity, conversationBody } = context
+  ): { request: SerializedHttpRequest; chat: ConversationTurn | null } | null {
+    const { effectiveRoutedModel, chatPinnedModel, systemRoutedModel } = context
     let serializedReq = context.request
-    let trackedConversationId = storedConversation?.id ?? null
     // Resolve the `antseed` model alias to the session's default route first,
     // so the regular `<peerId>@<service>` pin rewrite below picks up the
     // substituted value. Tools connected to the buyer without a gateway can
@@ -4952,66 +5119,44 @@ export class BuyerProxy {
       }
     }
 
-    // Track the conversation (subagent traffic rolls up into the parent
-    // chat). Only its identity, route and counters are kept, never its content.
-    // A thread the tool opened for its own housekeeping is routed and paid
-    // for normally, but is not a chat — Codex titles every new chat from one.
-    if (conversationIdentity?.isUserThread) {
-      const rawModel = typeof conversationBody?.['model'] === 'string' ? conversationBody['model'] : ''
-      const resolvedModel = aliasResult.substituted
-        ? effectiveRoutedModel
-        : chatPinOverrideApplied
-          ? chatPinnedModel
-          : (parsePeerPinnedService(rawModel) ? rawModel : null)
-      const trackedKey = trackedSessionKey(conversationIdentity)
-      const known = this._conversations.get(conversationId(conversationIdentity.tool, trackedKey))
-      // A title turn runs on the tool's own small model and races ahead of the
-      // first real turn, so it must not become the chat's model: that pin
-      // outranks the default route for every later turn, which would strand
-      // the whole session on a model the user never picked.
-      const titleTurn = isTitleGenerationRequest(conversationBody)
-      // Some tools (T3/Claude) fire title-only requests when a new chat opens.
-      // Route them normally, but do not create a blank Antseed conversation row
-      // until the first genuine user turn arrives.
-      if (known || !titleTurn) {
-        const tracked = this._conversations.touch({
-          tool: conversationIdentity.tool,
-          sessionKey: trackedKey,
-          lastModel: titleTurn ? null : resolvedModel,
-        })
-        const explicitConversationPin = resolvedModel && (
-          parsePeerPinnedService(rawModel)
-          || (aliasResult.substituted && parsePeerPinnedService(effectiveRoutedModel ?? ''))
-          || (chatPinOverrideApplied && parsePeerPinnedService(chatPinnedModel ?? ''))
-        )
-        if (explicitConversationPin) {
-          this._conversations.setPinnedModel(tracked.id, resolvedModel, 'user')
-        }
-        trackedConversationId = tracked.id
-        // Bind the request to the chat so its cost can be attributed when the
-        // payment layer signs for it (see _attributeSpend).
-        this._trackRequestConversation(serializedReq.requestId, tracked.id)
-      }
-    }
-    return { request: serializedReq, conversationId: trackedConversationId }
+    const trackedChat = this._trackDirectConversation(context, serializedReq.requestId, {
+      aliasSubstituted: aliasResult.substituted,
+      chatPinOverrideApplied,
+    })
+    return { request: serializedReq, chat: trackedChat }
   }
 
   /**
    * Records the chat's route, and makes it the chat's last answer when the
    * dispatch was a complete answer, once Node has finished writing the reply:
-   * one cut off on its way is not an answer.
+   * one cut off on its way is not an answer. Both writes are guarded by the
+   * turn token so a user route change or delete made meanwhile is preserved.
    */
   private _recordConversationRoute(
     res: ServerResponse,
-    conversationId: string,
-    route: string,
-    pinAtRouting: string | null,
+    tracked: TrackedTurn,
+    peerId: string,
+    serviceId: string,
     result: CompletedPeerDispatch,
   ): void {
-    this._conversations.recordRoutedModel(conversationId, route, pinAtRouting)
+    const route = `${peerId}@${serviceId}`
+    this._conversations.recordTurnRoutedModel(tracked.turn, route, tracked.pinAtRouting)
     if (!isCompleteDispatchAnswer(result, res.statusCode)) return
-    if (res.writableFinished) this._conversations.recordAnswer(conversationId, route)
-    else res.once('finish', () => this._conversations.recordAnswer(conversationId, route))
+    const recordAnswer = (): void => {
+      this._conversations.recordTurnAnswer(tracked.turn, route)
+    }
+    if (res.writableFinished) recordAnswer()
+    else res.once('finish', recordAnswer)
+  }
+
+  /** Hold an active-turn lease on a tracked chat so overflow pruning skips it while streaming. */
+  private async _withActiveConversationTurn<T>(chat: ConversationTurn | null, run: () => Promise<T>): Promise<T> {
+    const release = chat ? this._conversations.acquireTurnLease(chat) : null
+    try {
+      return await run()
+    } finally {
+      release?.()
+    }
   }
 
   /** Send a fixed-model or pinned-seller request without buying a model recommendation. */
@@ -5019,9 +5164,13 @@ export class BuyerProxy {
     const prepared = this._prepareInferenceRequest(res, context)
     if (!prepared) return
     // No router chose this turn's model.
-    if (prepared.conversationId) this._conversations.setLastRouter(prepared.conversationId, null)
-    const result = await this._dispatchInference(res, context, prepared.request, prepared.conversationId, 'direct')
-    if (!result.done) writeDispatchFailure(res, result)
+    if (prepared.chat && !isTitleGenerationRequest(context.conversationBody)) {
+      this._conversations.setTurnLastRouter(prepared.chat, null)
+    }
+    await this._withActiveConversationTurn(prepared.chat, async () => {
+      const result = await this._dispatchInference(res, context, prepared.request, prepared.chat, 'direct')
+      if (!result.done) writeDispatchFailure(res, result)
+    })
   }
 
   /**
@@ -5032,19 +5181,22 @@ export class BuyerProxy {
     res: ServerResponse,
     context: BuyerDispatchContext,
     request: SerializedHttpRequest,
-    trackedConversationId: string | null,
+    /** Opaque turn token issued when the request arrived. */
+    chat: ConversationTurn | null,
     /** `recommendation`: a routing service's pick, whose seller, if it names one, is pinned, but not by the user. */
     source: 'direct' | 'recommendation',
   ): Promise<PeerDispatchResult> {
-    // A chat switched while this request is in flight must keep the new route.
-    const conversationPinAtRouting = trackedConversationId
-      ? this._conversations.get(trackedConversationId)?.pinnedModel ?? null
+    // Title-only requests attribute spend to the chat, but never steer its route or seller affinity.
+    const turn: TrackedTurn | null = chat && !isTitleGenerationRequest(context.conversationBody)
+      ? {
+        turn: chat,
+        pinAtRouting: this._conversations.get(chat.id, chat.buyerIdentity)?.pinnedModel ?? null,
+      }
       : null
 
     const nativeVideo = nativeVideoRoute(request)
     let serializedReq = request
-    const { requiredParameters, requestPolicy, signal, effectivePinnedPeer,
-      preferredConversationPeerId, routingConversationKey } = context
+    const { requiredParameters, requestPolicy, signal, effectivePinnedPeer, preferredConversationPeerId, routingConversationKey } = context
     const {
       body: servicePinBody,
       headers: servicePinHeaders,
@@ -5401,8 +5553,8 @@ export class BuyerProxy {
             countFailures(answered ? selected.peer.peerId : null)
             // Only a seller that answered becomes the chat's route: an error
             // must not pin later turns to it.
-            if (trackedConversationId && answered) {
-              this._recordConversationRoute(res, trackedConversationId, `${selected.peer.peerId}@${selected.serviceId}`, conversationPinAtRouting, result)
+            if (turn && answered) {
+              this._recordConversationRoute(res, turn, selected.peer.peerId, selected.serviceId, result)
             }
             return result
           }
@@ -5672,8 +5824,8 @@ export class BuyerProxy {
     // pinned seller, but only a whole answer makes it the one that answered last.
     // A seller a routing service named is no pin of the user's: as for an
     // automatic pick, only a seller that answered becomes the chat's route.
-    if (result.done && trackedConversationId && pinnedServiceId && (source === 'direct' || isDispatchAnswer(result, res.statusCode))) {
-      this._recordConversationRoute(res, trackedConversationId, `${selectedPeer.peerId}@${pinnedServiceId}`, conversationPinAtRouting, result)
+    if (result.done && turn && pinnedServiceId && (source === 'direct' || isDispatchAnswer(result, res.statusCode))) {
+      this._recordConversationRoute(res, turn, selectedPeer.peerId, pinnedServiceId, result)
     }
     // A pinned peer is never retried against another peer; the caller reports
     // any failure. Failures only the seller can cause still count against it.
