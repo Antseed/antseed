@@ -97,6 +97,13 @@ function injectsThinkingOff(bodyInject: Record<string, unknown>): boolean {
     || kwargs?.thinking === false;
 }
 
+export function responsesNextToListing(listing: string, pathRewrite: Record<string, string> | undefined): boolean {
+  const rewrittenResponses: unknown = pathRewrite?.['/v1/responses'];
+  const responses = typeof rewrittenResponses === 'string' ? rewrittenResponses : '/v1/responses';
+  return listing.endsWith('/models')
+    && responses === `${listing.slice(0, -'/models'.length)}/responses`;
+}
+
 /**
  * The formats the listing describes as the relay serves them. None when there is
  * no listing to read ({@link modelsListingPath}), or when the body injection sets
@@ -111,15 +118,12 @@ function injectsThinkingOff(bodyInject: Record<string, unknown>): boolean {
 export function describedProtocols(pathRewrite: Record<string, string> | undefined, bodyInject: Record<string, unknown>): ServiceApiProtocol[] {
   const listing = modelsListingPath(pathRewrite);
   if (listing === null || Object.hasOwn(bodyInject, 'model') || injectsThinkingOff(bodyInject)) return [];
-  const rewrittenResponses: unknown = pathRewrite?.['/v1/responses'];
-  const responses = typeof rewrittenResponses === 'string' ? rewrittenResponses : '/v1/responses';
   const reasoning = asJsonObject(bodyInject.reasoning);
   const injectsResponsesEffort = Object.hasOwn(bodyInject, 'reasoning') && (!reasoning || Object.hasOwn(reasoning, 'effort'));
   const disablesVeniceThinking = asJsonObject(bodyInject.venice_parameters)?.disable_thinking === true;
-  const responsesNextToListing = listing.endsWith('/models')
-    && responses === `${listing.slice(0, -'/models'.length)}/responses`;
+  const responsesSameDeployment = responsesNextToListing(listing, pathRewrite);
   return OPENAI_LISTING_PROTOCOLS.filter((protocol) => (protocol === 'openai-responses'
-    ? responsesNextToListing && !injectsResponsesEffort
+    ? responsesSameDeployment && !injectsResponsesEffort
     : !Object.hasOwn(bodyInject, 'reasoning_effort') && !disablesVeniceThinking));
 }
 

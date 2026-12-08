@@ -504,6 +504,24 @@ describe('quantization from the upstream model listing', () => {
     expect(provider.serviceCapabilities?.['with-fallback']).toBeUndefined();
   });
 
+  it('skips inferred quantization when a service exposes Responses on a different path prefix from the listing', async () => {
+    mockFetch(() => json({
+      object: 'list',
+      data: [{ id: 'model-fp8', quantization: 'fp8' }],
+    }));
+    const provider = await startedProvider({
+      OPENAI_BASE_URL: 'https://upstream.example',
+      OPENAI_PATH_REWRITE_JSON: '{"/v1/chat/completions":"/v3/chat/completions","/v1/responses":"/v4/responses"}',
+      ANTSEED_ALLOWED_SERVICES: 'chat-only,split-responses,split-override',
+      ANTSEED_SERVICE_ALIAS_MAP_JSON: '{"chat-only":"model-fp8","split-responses":"model-fp8","split-override":"model-fp8"}',
+      ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON: '{"split-responses":["openai-responses"],"split-override":["openai-responses"]}',
+      ANTSEED_SERVICE_CAPABILITIES_JSON: '{"split-override":{"quantization":"bf16"}}',
+    });
+    expect(provider.serviceCapabilities?.['chat-only']).toEqual({ quantization: 'fp8' });
+    expect(provider.serviceCapabilities?.['split-responses']).toBeUndefined();
+    expect(provider.serviceCapabilities?.['split-override']).toEqual({ quantization: 'bf16' });
+  });
+
   it('logs a quantization warning (not reasoning efforts) when only quantization was pending and the listing fails', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
