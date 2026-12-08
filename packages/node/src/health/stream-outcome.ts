@@ -1,4 +1,4 @@
-import { isStreamError, isStreamErrorType } from '@antseed/buyer-core';
+import { isStreamError, isStreamErrorType } from '@antseed/api-adapter';
 
 /**
  * Watches a streamed answer as it passes through the seller: when the first
@@ -15,18 +15,28 @@ export class StreamOutcome {
   private readonly _decoder = new TextDecoder();
   private _partial = '';
   private _event = '';
+  /** The last chunk ended with `\r`: a `\n` opening the next is the same line break. */
+  private _pendingCr = false;
 
   observe(data: Uint8Array, now = Date.now()): void {
     if (data.length === 0 || (this.failed && this.firstTokenAt !== null)) return;
-    const text = this._partial + this._decoder.decode(data, { stream: true });
+    let decoded = this._decoder.decode(data, { stream: true });
+    if (this._pendingCr && decoded.length > 0) {
+      this._pendingCr = false;
+      if (decoded.charCodeAt(0) === 0x0a) decoded = decoded.slice(1);
+    }
+    if (decoded.length === 0) return;
+    const text = this._partial + decoded;
+    // SSE lines end with `\r\n`, `\n` or `\r`.
+    this._pendingCr = text.charCodeAt(text.length - 1) === 0x0d;
     // After the first token only an error matters: skip parsing chunks that cannot hold one.
     if (this.firstTokenAt !== null && !text.includes('error') && !text.includes('response.failed')) {
-      this._partial = text.slice(text.lastIndexOf('\n') + 1);
+      this._partial = text.slice(Math.max(text.lastIndexOf('\n'), text.lastIndexOf('\r')) + 1);
       return;
     }
-    const lines = text.split('\n');
+    const lines = text.split(/\r\n|\r|\n/);
     this._partial = lines.pop() ?? '';
-    for (const raw of lines) this._line(raw.endsWith('\r') ? raw.slice(0, -1) : raw, now);
+    for (const line of lines) this._line(line, now);
   }
 
   private _line(line: string, now: number): void {

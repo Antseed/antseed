@@ -2032,6 +2032,18 @@ function healthOf(proxy: BuyerProxy, peer: PeerInfo) {
   return (proxy as any)._peerHealth.get(peer.peerId)
 }
 
+/** What each dispatch to a peer returns, in order, for the rest of the test. */
+function spyOnDispatch(t: TestContext, proxy: BuyerProxy): unknown[] {
+  const results: unknown[] = []
+  const dispatch = (proxy as any)._dispatchToPeer.bind(proxy)
+  t.mock.method(proxy as any, '_dispatchToPeer', async (...args: unknown[]) => {
+    const result = await dispatch(...args)
+    results.push(result)
+    return result
+  })
+  return results
+}
+
 test('BuyerProxy defaults to the configured 5 min background refresh interval', () => {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
@@ -8050,7 +8062,7 @@ for (const { name, frames, headers, failures, successes, routerSuccess } of pinn
   })
 }
 
-test('a line-delimited stream with an error and no blank line before it fails, and keeps a cooling seller cooling', async () => {
+test('a line-delimited stream with an error and no blank line before it fails, and keeps a cooling seller cooling', async (t) => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
   const routerResults: boolean[] = []
@@ -8065,13 +8077,7 @@ test('a line-delimited stream with an error and no blank line before it fails, a
     lastSuccessAt: 0,
     lastReason: 'request-failed',
   })
-  const results: unknown[] = []
-  const dispatch = (proxy as any)._dispatchToPeer.bind(proxy)
-  ;(proxy as any)._dispatchToPeer = async (...args: unknown[]) => {
-    const result = await dispatch(...args)
-    results.push(result)
-    return result
-  }
+  const results = spyOnDispatch(t, proxy)
   ;(proxy as any)._node.sendRequestStream = streamingSeller([
     ROLE_FRAME,
     'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\ndata: {"error":{"message":"upstream failed"}}\n\n',
@@ -8136,7 +8142,7 @@ test('a seller a routing service named, whose stream ends unfinished, does not b
   assert.equal(store.get('vpr:chat-a')?.pinnedModel, `${peers[0]!.peerId}@model-a`, 'a whole answer from it does make it the route')
 })
 
-test('a translated Responses stream longer than 4 MiB whose last event is named only by its event line is a whole answer', async () => {
+test('a translated Responses stream longer than 4 MiB whose last event is named only by its event line is a whole answer', async (t) => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = { 'openai-responses': { services: { 'example-model': ['openai-responses'] } } }
   const routerResults: boolean[] = []
@@ -8148,13 +8154,7 @@ test('a translated Responses stream longer than 4 MiB whose last event is named 
     // The data leaves out its type: only the event line names it.
     + 'event: response.completed\ndata: {"response":{"id":"resp_1","status":"completed","output":[]}}\n\n'
   ;(proxy as any)._node.sendRequestStream = streamingSellerStub([body, ''])
-  const results: unknown[] = []
-  const dispatch = (proxy as any)._dispatchToPeer.bind(proxy)
-  ;(proxy as any)._dispatchToPeer = async (...args: unknown[]) => {
-    const result = await dispatch(...args)
-    results.push(result)
-    return result
-  }
+  const results = spyOnDispatch(t, proxy)
   const res = await invokeProxy(proxy, makeProxyRequest({
     headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': peer.peerId },
     body: { model: 'example-model', messages: [{ role: 'user', content: 'hello' }], stream: true },
@@ -8166,18 +8166,12 @@ test('a translated Responses stream longer than 4 MiB whose last event is named 
 })
 
 /** A Messages stream request through the buyer proxy to a Chat Completions seller streaming `body`; with what each dispatch returned, and every stream summary read. */
-async function adaptedLongStream(body: string) {
+async function adaptedLongStream(t: TestContext, body: string) {
   const peer = makePeer('a', ['openai'])
   peer.providerServiceApiProtocols = { openai: { services: { 'example-model': ['openai-chat-completions'] } } }
   const proxy = makeBuyerProxyWithPeers([peer], [peer])
   ;(proxy as any)._node.sendRequestStream = streamingSellerStub([body, ''])
-  const results: unknown[] = []
-  const dispatch = (proxy as any)._dispatchToPeer.bind(proxy)
-  ;(proxy as any)._dispatchToPeer = async (...args: unknown[]) => {
-    const result = await dispatch(...args)
-    results.push(result)
-    return result
-  }
+  const results = spyOnDispatch(t, proxy)
   const summaries: SseStreamSummary[] = []
   const finish = SseStreamTracker.prototype.finish
   SseStreamTracker.prototype.finish = function (this: SseStreamTracker) {
@@ -8197,9 +8191,9 @@ async function adaptedLongStream(body: string) {
   }
 }
 
-test('an adapted stream longer than 4 MiB is read whole on both sides', async () => {
+test('an adapted stream longer than 4 MiB is read whole on both sides', async (t) => {
   const text = repeatSseFrameBeyondInspectionLimit(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'x'.repeat(1000) }, finish_reason: null }] })}\n\n`)
-  const whole = await adaptedLongStream(ROLE_FRAME + text + FINISH_FRAME + 'data: [DONE]\n\n')
+  const whole = await adaptedLongStream(t, ROLE_FRAME + text + FINISH_FRAME + 'data: [DONE]\n\n')
   assert.equal(whole.res.statusCode, 200)
   assert.ok(whole.res.body.length > 4 * 1024 * 1024, 'the client got all of it, rewritten')
   assert.match(whole.res.body.slice(-200), /event: message_stop/)
@@ -8208,7 +8202,7 @@ test('an adapted stream longer than 4 MiB is read whole on both sides', async ()
   assert.equal(whole.summaries.length, 2)
   assert.deepEqual(whole.summaries.map((summary) => [summary.streamState, summary.finishReason]), [['answered', 'stop'], ['answered', 'stop']])
 
-  const cut = await adaptedLongStream(ROLE_FRAME + text)
+  const cut = await adaptedLongStream(t, ROLE_FRAME + text)
   assert.deepEqual(cut.results, [{ done: true, outcome: 'seller-interrupted', reason: 'missing-end-signal' }])
   assert.equal(cut.summaries[0]!.streamState, 'unfinished')
 })

@@ -6178,10 +6178,15 @@ export class BuyerProxy {
         // What that stream amounts to. A cut-off answer is a failure like an
         // error event, unless the client left first.
         const sellerStream = streamedOk && sellerSummary ? sellerSummary.classifySeller(requestSignal.aborted) : 'other'
+        // Only a completion streamed with a success status is checked further.
+        const checked = streamedOk && isCompletionRequestPath(requestForPeer.path) && sellerSummary && clientSummary
+        const streamResult = completedStreamDispatch(
+          sellerStream,
+          checked ? sellerSummary.streamState : null,
+          checked ? clientSummary.streamState : null,
+        )
         // An error event or a cut-off answer: the seller was reached, but did not answer.
-        const interruptionReason = sellerStream === 'error' ? 'stream-error' as const
-          : sellerStream === 'unfinished' ? 'missing-end-signal' as const
-          : null
+        const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null
         if (router && responseFault !== 'buyer') {
           router.onResult(selectedPeer, {
             success: !modelNotFound && interruptionReason === null
@@ -6202,7 +6207,7 @@ export class BuyerProxy {
         if (streamed) {
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
-          if (sellerStream === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
+          if (streamResult.outcome === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
           else if (interruptionReason) {
             // Auto-routing attributes it with the other attempts; a pinned
             // request has no other attempts, so count it here.
@@ -6226,13 +6231,7 @@ export class BuyerProxy {
           if (pinned && interruptionReason === 'missing-end-signal') {
             log(`Peer ${selectedPeer.peerId.slice(0, 12)}... ended its stream without finishing the answer; counted as a failed answer.`)
           }
-          // Only a completion streamed with a success status is checked further.
-          const checked = streamedOk && isCompletionRequestPath(requestForPeer.path) && sellerSummary && clientSummary
-          return completedStreamDispatch(
-            sellerStream,
-            checked ? sellerSummary.streamState : null,
-            checked ? clientSummary.streamState : null,
-          )
+          return streamResult
         }
 
         // Non-streamed response — check if retryable

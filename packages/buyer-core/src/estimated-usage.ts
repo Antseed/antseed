@@ -22,7 +22,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-export { isStreamError, isStreamErrorType } from '@antseed/api-adapter';
+export { isStreamError } from '@antseed/api-adapter';
 
 /** Every string the model wrote in a chat message or delta: content, reasoning, tool names and arguments. */
 function generatedText(value: unknown): string {

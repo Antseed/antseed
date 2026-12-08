@@ -424,6 +424,51 @@ test('an event spread over lines that parses as one object is read as one, error
   assert.equal(summary.finishReason, 'stop')
 })
 
+test('a line-delimited stream has an error seen on a line longer than is kept', () => {
+  const text = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: null }] })}\n`
+  const long = 'e'.repeat(80 * 1024)
+  const errorObject = JSON.stringify({ error: { message: long } })
+  for (const [label, line] of [
+    ['an error object', errorObject],
+    ['a Responses failure, its type after its output', `{"response":{"output":[${JSON.stringify(bigMessage(80))}]},"type":"response.failed"}`],
+  ] as const) {
+    for (const [ending, end] of [['ended', '\n\n'], ['at the end of the stream', '']] as const) {
+      for (const size of [undefined, 4096]) {
+        const summary = summarize(text + `data: ${line}` + end, size)
+        assert.equal(summary.hasError, true, `${label}, ${ending}, chunks of ${size}`)
+        assert.equal(summary.classifySeller(false), 'error', label)
+      }
+    }
+  }
+  // A long line with no error in it, or an error line that is not one whole object, is no error.
+  const longText = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: long }, finish_reason: null }] })}\n`
+  assert.equal(summarize(text + longText + '\n').hasError, false)
+  assert.equal(summarize(text + `data: ${errorObject}x\n\n`).hasError, false)
+  // Lines that join into one object are read as one, a long error-looking line inside it included.
+  const pretty = 'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"items":[\n'
+    + `data: ${errorObject}\n`
+    + 'data: ]}\n\n'
+  const summary = summarize(pretty)
+  assert.equal(summary.hasError, false)
+  assert.equal(summary.streamState, 'answered')
+})
+
+test('an oversized Responses event with no output item does not count as an answer', () => {
+  const tools = extraMeta(20_000)
+  const opener = namedFrame({ type: 'response.created', response: { status: 'in_progress', output: [], tools } })
+  const completed = namedFrame({ type: 'response.completed', response: { status: 'completed', output: [] } })
+  const empty = summarize(opener + completed)
+  assert.equal(empty.streamState, 'empty')
+  assert.equal(empty.isEmpty, true)
+  assert.equal(summarize(opener + namedFrame({ type: 'response.output_text.delta', delta: 'hi' }) + completed).streamState, 'answered')
+  // Nor an oversized last event with none.
+  const small = namedFrame({ type: 'response.created', response: { status: 'in_progress', output: [] } })
+  assert.equal(summarize(small + namedFrame({ type: 'response.completed', response: { status: 'completed', output: [], tools } })).streamState, 'empty')
+  // An item in it was not all read, so it counts as an answer.
+  const withItem = namedFrame({ type: 'response.created', response: { status: 'in_progress', output: [{ type: 'message', content: [] }], tools } })
+  assert.equal(summarize(withItem + completed).streamState, 'answered')
+})
+
 test('a stream with more chat choices than are tracked is not judged on its choices', () => {
   const frames = Array.from({ length: 70 }, (_, index) => `data: ${JSON.stringify({ choices: [{ index, delta: { content: 'hi' }, finish_reason: null }] })}\n\n`).join('')
   assert.equal(summarize(frames).streamState, 'answered')

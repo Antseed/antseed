@@ -46,6 +46,8 @@ const MAX_FIELD_VALUE_CHARS = 64
 const MAX_SCALAR_CHARS = 32
 /** Fields no check reads, dropped from a compacted event: a chunk's `logprobs` can be far larger than its text. */
 const SKIPPED_FIELDS = new Set(['logprobs'])
+/** The keys whose string values `fields` reads: only these values, and keys, are decoded. */
+const TRACKED_STRING_VALUE_KEYS = new Set(['type', 'reason', 'stop_reason', 'finish_reason'])
 
 /** One chat choice of an oversized chunk. */
 export type OverflowChoice = { index: number; finishReason: string | null; recognised: boolean }
@@ -68,6 +70,8 @@ export interface OverflowEventFields {
   hasChoices: boolean
   /** A `response.output` array: an OpenAI Responses event, recognised as `AnswerContent` recognises one. */
   hasResponseOutput: boolean
+  /** `response.output` has at least one item. One with none (a stream's opening event) carries no answer. */
+  hasResponseOutputItems: boolean
   /** `response.incomplete_details.reason`. */
   incompleteReason: string | null
   /** `delta.stop_reason` (Anthropic's `message_delta`). */
@@ -117,6 +121,7 @@ export class OverflowJsonCompactor {
     hasErrorObject: false,
     hasChoices: false,
     hasResponseOutput: false,
+    hasResponseOutputItems: false,
     incompleteReason: null,
     anthropicStopReason: null,
     choices: [],
@@ -207,6 +212,7 @@ export class OverflowJsonCompactor {
       case '"':
         this.endScalar()
         this.emit('"')
+        this.markResponseOutputItem()
         this.openString()
         return
       case '{':
@@ -238,8 +244,10 @@ export class OverflowJsonCompactor {
       }
       default:
         this.emit(char)
-        if (this.scalar === null) this.scalar = char
-        else if (this.scalar.length < MAX_SCALAR_CHARS) this.scalar += char
+        if (this.scalar === null) {
+          this.markResponseOutputItem()
+          this.scalar = char
+        } else if (this.scalar.length < MAX_SCALAR_CHARS) this.scalar += char
     }
   }
 
@@ -253,6 +261,7 @@ export class OverflowJsonCompactor {
   }
 
   private openContainer(object: boolean): void {
+    this.markResponseOutputItem()
     const parent = this.tracked()
     if (parent?.object && parent.key !== null && SKIPPED_FIELDS.has(parent.key)) {
       this.emit('null')
@@ -324,7 +333,9 @@ export class OverflowJsonCompactor {
     this.keptHasNonWhitespace = false
     this.discardedHasNonWhitespace = false
     this.lastKeptHighSurrogate = false
-    this.stringHead = this.tracked() ? '' : null
+    const frame = this.tracked()
+    const read = frame !== null && ((frame.object && frame.expectKey) || (frame.key !== null && TRACKED_STRING_VALUE_KEYS.has(frame.key)))
+    this.stringHead = read ? '' : null
   }
 
   private closeString(): void {
@@ -363,6 +374,14 @@ export class OverflowJsonCompactor {
     if (key === 'type' && isResponsesToolCallType(value) && (this.at('item') || this.inResponseOutputItem())) {
       this.fields.sawToolCall = true
     }
+  }
+
+  /** A value opening in `response.output`: it has an item. */
+  private markResponseOutputItem(): void {
+    if (this.fields.hasResponseOutputItems || this.tracked() === null) return
+    const [top, response, output] = this.frames
+    if (this.frames.length === 3 && top!.object && response!.object && response!.parentKey === 'response'
+      && !output!.object && output!.parentKey === 'output') this.fields.hasResponseOutputItems = true
   }
 
   /** The innermost container is an item of `response.output`. */

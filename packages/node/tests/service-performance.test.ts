@@ -124,6 +124,28 @@ describe('StreamOutcome', () => {
     fine.observe(sse('data: {"choices":[{"delta":{"content":"the word \\"error\\": is fine here"}}]}\n\n'), 1);
     expect(fine.failed).toBe(false);
   });
+
+  it('reads lines ended by CR alone, and a CRLF split across chunks, as LF', () => {
+    const crOnly = new StreamOutcome();
+    crOnly.observe(sse('data: {"choices":[{"delta":{"content":"partial"}}]}\r\r'), 1);
+    crOnly.observe(sse('event: response.failed\rdata: {"response":{"status":"failed"}}\r\r'), 2);
+    expect(crOnly.firstTokenAt).toBe(1);
+    expect(crOnly.failed).toBe(true);
+
+    for (const chunks of [
+      ['event: response.failed\r', '\ndata: {"response":{"status":"failed"}}\r\n\r\n'],
+      ['event: custom\r', '\n', 'data: {"response":{"status":"failed"}}\r\n\r\n'],
+      ['data: {"choices":[{"delta":{"content":"x"}}]}\r', '\n\r', '\nevent: response.failed\r\ndata: {}\r\n\r\n'],
+    ]) {
+      const split = new StreamOutcome();
+      const whole = new StreamOutcome();
+      split.observe(sse('data: {"choices":[{"delta":{"content":"partial"}}]}\r\n\r\n'), 1);
+      whole.observe(sse('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'), 1);
+      for (const chunk of chunks) split.observe(sse(chunk), 2);
+      whole.observe(sse(chunks.join('').replace(/\r\n/g, '\n')), 2);
+      expect([split.failed, split.firstTokenAt], chunks.join('|')).toEqual([whole.failed, whole.firstTokenAt]);
+    }
+  });
 });
 
 function metadata(version: number, servicePerformance?: ProviderAnnouncement['servicePerformance']): PeerMetadata {

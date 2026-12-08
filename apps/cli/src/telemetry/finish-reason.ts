@@ -11,8 +11,6 @@ import {
   summarizeStreamBody,
 } from '../proxy/response-quality.js'
 
-export { normalizeFinishReason } from '../proxy/response-quality.js'
-
 /** Why the answer ended; `unknown` when the body says nothing this recognizes. A stream is read whatever its length. */
 export function finishReasonFromBody(contentType: string | undefined, body: Uint8Array): FinishReason {
   if (isSseContentType(contentType)) return summarizeStreamBody(contentType, body).finishReason
