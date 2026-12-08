@@ -3,7 +3,6 @@ import {
   SELLER_HEALTH_HALF_LIFE_MS,
   SellerHealthBook,
   adaptiveFirstTokenTimeoutMs,
-  observedTokensPerSecond,
   orderAdaptiveRoutes,
   scoreAdaptiveRoute,
   type AdaptiveOrderOptions,
@@ -30,7 +29,10 @@ const order = (
 });
 const first = (sellers: Seller[], book: SellerHealthBook, random?: () => number) =>
   order(sellers, book, random ? { random } : {}).ordered[0]!.peerId[0];
-/** What routing makes of free sellers for a 500-token answer: their order, best first, the sharing pool, and the seconds it expects of each. */
+/**
+ * What routing makes of free sellers for a 500-token answer: their order, best first, the sharing pool, the seconds
+ * it expects of each, and the speed of the buyer's own it counted (null where it counted a reported or network one).
+ */
 const for500Tokens = (
   book: SellerHealthBook,
   sellers: Seller[],
@@ -47,6 +49,7 @@ const for500Tokens = (
     order: result.ordered.map((s) => s.peerId[0]),
     pool: result.pool,
     seconds: (s: Seller): number => result.scores.get(s)!.expectedSeconds,
+    speed: (s: Seller): number | null => result.scores.get(s)!.observedTokensPerSecond,
   };
 };
 /** The part of those seconds that is generation: 500 tokens at the speed counted for the seller. */
@@ -257,10 +260,13 @@ describe('seller health', () => {
     const a = reports150('a');
     unstreamed(book, a, 64, 1000, 30);
     expect(generationSeconds(book, a)).toBeCloseTo(500 / 150);
+    // The 64 is then not the speed routing counted, and is not given as one.
+    expect(for500Tokens(book, [a]).speed(a)).toBeNull();
     // 60 tokens in 300 ms prove 200.
     const b = reports150('b');
     unstreamed(book, b, 60, 300, 30);
     expect(generationSeconds(book, b)).toBeCloseTo(500 / 200);
+    expect(for500Tokens(book, [b]).speed(b)).toBeCloseTo(200);
   });
 
   it('a speed a seller proved raises a slower one measured on its streams, and slow answers do not lower that one', () => {
@@ -305,27 +311,27 @@ describe('seller health', () => {
     expect(streamedVsBufferedOnly.seconds(bufferedOnly)).toBeCloseTo(0.06 + 500 / 100);
     expect(streamedVsBufferedOnly.order[0]).toBe('d');
 
-    // Observed throughput matches what scoring uses: never reports a low proven rate below the fallback.
+    // The speed of its own that a score gives is the one it counted: none for a proven speed under the fallback.
     const slowBuffered = seller('e', 0, 0);
     unstreamed(book, slowBuffered, 50, 23_000, 3);
-    expect(observedTokensPerSecond(book.stats(slowBuffered.peerId, 'model-x', NOW), false)).toBeNull();
-    expect(observedTokensPerSecond(book.stats(bufferedOnly.peerId, 'model-x', NOW), true)).toBeCloseTo(100);
-    expect(observedTokensPerSecond(book.stats(a.peerId, 'model-x', NOW), true)).toBeCloseTo(25);
-    expect(observedTokensPerSecond(book.stats(a.peerId, 'model-x', NOW), false)!).toBeGreaterThan(40);
+    expect(for500Tokens(book, [slowBuffered], {}, false).speed(slowBuffered)).toBeNull();
+    expect(for500Tokens(book, [bufferedOnly], {}, true).speed(bufferedOnly)).toBeCloseTo(100);
+    expect(for500Tokens(book, [a], {}, true).speed(a)).toBeCloseTo(25);
+    expect(for500Tokens(book, [a], {}, false).speed(a)!).toBeGreaterThan(40);
   });
 
   it('long buffered replies do not displace a seller with a faster measured streaming start', () => {
     const book = new SellerHealthBook();
     const a = seller('a', 0, 0), b = seller('b', 0, 0);
-    // A streams at 50 tok/s after 0.5 s, then answers five long buffered replies (6,000 tokens in 60 s each),
-    // whose 10% start floor (6 s) raises its shared firstTokenMs to ~5.08 s. B streams at 50 tok/s after 1.5 s.
+    // A streams at 50 tok/s after 0.5 s, then answers five long buffered replies (6,000 tokens in 60 s each).
+    // Each counts 1 s as its start, which raises A's shared firstTokenMs to 0.92 s. B streams at 50 tok/s after 0.7 s.
     streamedAt(book, a, 50, 500);
     unstreamed(book, a, 6_000, 60_000, 5);
-    for (let i = 0; i < 6; i += 1) streamedAt(book, b, 50, 1_500);
-    expect(book.stats(a.peerId, 'model-x', NOW)!.firstTokenMs!).toBeGreaterThan(5_000);
+    for (let i = 0; i < 6; i += 1) streamedAt(book, b, 50, 700);
+    expect(book.stats(a.peerId, 'model-x', NOW)!.firstTokenMs!).toBeCloseTo(916, 0);
     expect(book.stats(a.peerId, 'model-x', NOW)!.streamFirstTokenMs).toBeCloseTo(500);
 
-    // For a 400-token stream, A stays at its measured 0.5 s start (8.5 s total) ahead of B (9.5 s) and in the pool.
+    // For a 400-token stream, A stays at its measured 0.5 s start (8.5 s total) ahead of B (8.7 s) and in the pool.
     const streamed = orderAdaptiveRoutes(
       [a, b],
       (s) => s,
@@ -334,7 +340,7 @@ describe('seller health', () => {
       { now: NOW, random: () => 0, explorationRate: 0 },
     );
     expect(streamed.scores.get(a)!.expectedSeconds).toBeCloseTo(0.5 + 8);
-    expect(streamed.scores.get(b)!.expectedSeconds).toBeCloseTo(1.5 + 8);
+    expect(streamed.scores.get(b)!.expectedSeconds).toBeCloseTo(0.7 + 8);
     expect(streamed.ordered.map((s) => s.peerId[0])).toEqual(['a', 'b']);
     expect(streamed.pool.map((s) => s.peerId[0])).toContain('a');
   });
@@ -345,6 +351,21 @@ describe('seller health', () => {
     for (let i = 0; i < 2; i += 1) streamedAt(book, c, 50, 10_000);
     unstreamed(book, c, 64, 600, 5);
     expect(adaptiveFirstTokenTimeoutMs(book.stats(c.peerId, c.serviceId, NOW), 400, true)).toBe(40_000);
+  });
+
+  it('slow answers without a stream do not lengthen the timeout for a streamed one', () => {
+    const book = new SellerHealthBook();
+    const a = seller('a', 0, 0);
+    // A's streams start after 1 s, at 50 tokens a second. Its answers without a stream are 1,000 tokens in 40 s:
+    // 20 s of generation, so 20 s count as their start, and the shared first-token time climbs to 16.8 s.
+    for (let i = 0; i < 2; i += 1) streamedAt(book, a, 50, 1_000);
+    unstreamed(book, a, 1_000, 40_000, 5);
+    const stats = book.stats(a.peerId, a.serviceId, NOW)!;
+    expect(stats.firstTokenMs!).toBeCloseTo(16_807, 0);
+    // A stream of A's that has not started after the 30 s minimum is late: its streams still start after 1 s.
+    expect(adaptiveFirstTokenTimeoutMs(stats, 400, true)).toBe(30_000);
+    // An answer without a stream is timed on all of it: 4 x (16.8 s + 8 s for 400 tokens).
+    expect(adaptiveFirstTokenTimeoutMs(stats, 400, false)).toBe(Math.round(4 * (stats.firstTokenMs! + 8_000)));
   });
 
   it('fast streams after restoring legacy state decay an established streaming deadline gradually', () => {
@@ -360,7 +381,9 @@ describe('seller health', () => {
     }]];
     const book = SellerHealthBook.parse(legacy, NOW);
     const a = seller('a', 0, 0);
-    // One fast post-upgrade stream (1 s): blended EMA moves from 20 s to 14.3 s (57.2 s deadline).
+    // The saved record has a measured speed, so its 20 s are taken as its stream start too.
+    expect(book.stats(a.peerId, a.serviceId, NOW)!.streamFirstTokenMs).toBe(20_000);
+    // One fast post-upgrade stream (1 s): the stream start moves from 20 s to 14.3 s (57.2 s deadline).
     streamedAt(book, a, 50, 1_000);
     expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, a.serviceId, NOW), 400, true)).toBe(57_200);
     // A second fast stream moves the deadline gradually to 41.24 s (so a 35 s request still completes).
@@ -437,6 +460,21 @@ describe('seller health', () => {
     expect(generationSeconds(book, b)).toBeCloseTo(500 / 40);
   });
 
+  it('a long answer without a stream does not read as a long wait for its start', () => {
+    const book = new SellerHealthBook();
+    const a = seller('a', 0, 0), b = seller('b', 0, 0);
+    // Both prove 100 tokens a second: A with 6,000 tokens in 60 s, B with 60 tokens in 0.6 s. Generation at that
+    // speed fills each answer, so a tenth of it counts as the start, up to 1 s: 1 s for A, not 6 s.
+    unstreamed(book, a, 6_000, 60_000, 3);
+    unstreamed(book, b, 60, 600, 3);
+    expect(book.stats(a.peerId, 'model-x', NOW)!.firstTokenMs).toBeCloseTo(1_000);
+    const routed = for500Tokens(book, [a, b], {}); // Keep the production spread default.
+    expect(routed.seconds(a)).toBeCloseTo(1 + 5);
+    expect(routed.seconds(b)).toBeCloseTo(0.06 + 5);
+    // Equally fast sellers share the traffic whatever the length of the answers they gave before.
+    expect(routed.pool.map((s) => s.peerId[0]).sort()).toEqual(['a', 'b']);
+  });
+
   it('one answer that came back in no time at most doubles the speed counted for a seller, and fades', () => {
     const book = new SellerHealthBook();
     const a = seller('a', 0, 0);
@@ -457,14 +495,34 @@ describe('seller health', () => {
     for (const s of [a, b]) expect(generationSeconds(book, s)).toBeCloseTo(500 / 50);
   });
 
+  it('an answer with no time for its start, or for all of it, proves no speed', () => {
+    const book = new SellerHealthBook();
+    const a = seller('a', 0, 0), b = seller('b', 0, 0);
+    // Sent while the seller's payment channel was opening: counted as a success, with no first-token time.
+    book.recordSuccess(a.peerId, a.serviceId, NOW, { firstTokenMs: null, streamed: false, outputTokens: 64 });
+    expect(book.stats(a.peerId, a.serviceId, NOW)).toMatchObject({ successes: 1, firstTokenMs: null, provenTokensPerSecond: null });
+    // A stream without one still measures the stream's speed, but its whole time is unknown.
+    book.recordSuccess(b.peerId, b.serviceId, NOW, { firstTokenMs: null, streamed: true, streamMs: 1_000, outputTokens: 64 });
+    expect(book.stats(b.peerId, b.serviceId, NOW)).toMatchObject({ tokensPerSecond: 64, provenTokensPerSecond: null });
+  });
+
+  it('a stream delivered in one frame proves a speed over its whole time, and measures none', () => {
+    const book = new SellerHealthBook();
+    const a = seller('a', 0, 0);
+    // 60 tokens arrive at once after 600 ms: the stream itself lasted 0 ms, which measures nothing.
+    book.recordSuccess(a.peerId, a.serviceId, NOW, { firstTokenMs: 600, streamed: true, streamMs: 0, outputTokens: 60 });
+    expect(book.stats(a.peerId, a.serviceId, NOW)).toMatchObject({ tokensPerSecond: null, firstTokenMs: 600, streamFirstTokenMs: 600 });
+    expect(book.stats(a.peerId, a.serviceId, NOW)!.provenTokensPerSecond).toBeCloseTo(100);
+  });
+
   it('the timeout for an answer without a stream is not shortened by the speed a seller proved', () => {
     const book = new SellerHealthBook();
     const a = seller('a', 0, 0);
-    // 3,000 tokens in 40 s prove 75 tokens a second, and the start reads as 4 s. A request with no token limit is
-    // expected to be 400 tokens: at the default 50 the timeout is 4 x (4 s + 8 s), above the 40 s these answers
-    // take. At 75 it would be 37 s, and would cut them off.
+    // 3,000 tokens in 40 s prove 75 tokens a second, and the start reads as 1 s. A request with no token limit is
+    // expected to be 400 tokens: at the default 50 the timeout is 4 x (1 s + 8 s). At 75 it would be
+    // 4 x (1 s + 5.3 s), which is under the 30 s minimum.
     unstreamed(book, a, 3_000, 40_000, 3);
-    expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, 'model-x', NOW), 400, false)).toBe(48_000);
+    expect(adaptiveFirstTokenTimeoutMs(book.stats(a.peerId, 'model-x', NOW), 400, false)).toBe(36_000);
   });
 
   it('a proved speed and measured stream start survive persistence, and malformed or missing values are dropped', () => {
@@ -484,10 +542,14 @@ describe('seller health', () => {
       raw[0]![1]['streamFirstTokenMs'] = malformed;
       expect(restored().streamFirstTokenMs).toBeNull();
     }
-    // A state file written before these figures existed.
+    // A state file written before these figures existed: a seller with a measured speed has streamed, so its
+    // stream start goes on from the first-token time it was part of. Without one, it is still unknown.
     delete raw[0]![1]['provenTokensPerSecond'];
     delete raw[0]![1]['streamFirstTokenMs'];
     expect(restored().provenTokensPerSecond).toBeNull();
+    expect(restored().firstTokenMs).not.toBeNull();
+    expect(restored().streamFirstTokenMs).toBe(restored().firstTokenMs);
+    delete raw[0]![1]['tokensPerSecond'];
     expect(restored().streamFirstTokenMs).toBeNull();
   });
 

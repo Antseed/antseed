@@ -466,8 +466,6 @@ export {
 } from './routing/model-route-ranking.js';
 export {
   SellerHealthBook,
-  observedFirstTokenMs,
-  observedTokensPerSecond,
   orderAdaptiveRoutes,
   scoreAdaptiveRoute,
   successProbability,

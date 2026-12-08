@@ -7160,39 +7160,45 @@ test('peer health lists the speed a seller proved beside the one measured on its
   assert.equal(updated?.streamFirstTokenMs, 500)
 })
 
+/** The route plan for a `gpt-5` chat request, streamed or not, as dispatch makes it (without spreading or probing). */
+function planGpt5Routes(proxy: BuyerProxy, modelPeers: PeerInfo[], stream: boolean, requestPolicy: { sort: 'latency' } | null) {
+  const request: SerializedHttpRequest = {
+    requestId: stream ? 'req-streamed' : 'req-buffered',
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5', stream, messages: [{ role: 'user', content: 'hi' }] })),
+  }
+  return proxy['_planModelRoutes']({
+    modelPeers,
+    modelPlans: new Map(),
+    request,
+    shape: { inputTokens: Math.round(request.body.length / 4), outputTokens: 400, streamed: stream },
+    requestProtocol: 'openai-chat-completions',
+    requestedService: 'gpt-5',
+    explicitProvider: null,
+    requiredParameters: [],
+    requestPolicy,
+    preferredPeerId: null,
+    deterministic: true,
+  })
+}
+
 test('latency policy sorting and route explanations use measured streaming start time for streaming requests', async () => {
   const clock = makeTestClock()
   const { cheap: fastStreamer, pricier: slowStreamer } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([fastStreamer, slowStreamer], [fastStreamer, slowStreamer], permissiveRouter(), clock.now, priceAndTrustPreferences)
   // fastStreamer starts streams in 0.5 s, then serves five long buffered replies (6,000 tokens in 60 s each),
-  // raising its blended firstTokenMs above 5 s. slowStreamer starts streams in 1.5 s.
+  // each counted as starting after 1 s: its blended firstTokenMs rises to 0.92 s. slowStreamer starts streams in 0.7 s.
   proxy['_recordSellerSuccess'](fastStreamer.peerId, 'gpt-5', { firstTokenMs: 500, streamMs: 1_000, outputTokens: 50, streamed: true })
   for (let i = 0; i < 5; i += 1) {
     proxy['_recordSellerSuccess'](fastStreamer.peerId, 'gpt-5', { firstTokenMs: 60_000, outputTokens: 6_000, streamed: false })
   }
   for (let i = 0; i < 6; i += 1) {
-    proxy['_recordSellerSuccess'](slowStreamer.peerId, 'gpt-5', { firstTokenMs: 1_500, streamMs: 1_000, outputTokens: 50, streamed: true })
+    proxy['_recordSellerSuccess'](slowStreamer.peerId, 'gpt-5', { firstTokenMs: 700, streamMs: 1_000, outputTokens: 50, streamed: true })
   }
 
-  const streamReq: SerializedHttpRequest = {
-    requestId: 'req-stream-latency',
-    method: 'POST',
-    path: '/v1/chat/completions',
-    headers: { 'content-type': 'application/json' },
-    body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }] })),
-  }
-  const planned = proxy['_planModelRoutes']({
-    modelPeers: [fastStreamer, slowStreamer],
-    modelPlans: new Map(),
-    request: streamReq,
-    requestProtocol: 'openai-chat-completions',
-    requestedService: 'gpt-5',
-    explicitProvider: null,
-    requiredParameters: [],
-    requestPolicy: { sort: 'latency' },
-    preferredPeerId: null,
-    deterministic: true,
-  })
+  const planned = planGpt5Routes(proxy, [fastStreamer, slowStreamer], true, { sort: 'latency' })
   assert.equal(planned.candidates[0]?.peerId, fastStreamer.peerId)
   const fastVerdict = planned.verdicts.find((v) => v.peer.peerId === fastStreamer.peerId)
   assert.equal(fastVerdict?.selection?.firstTokenMs, 500)
@@ -7205,28 +7211,33 @@ test('latency policy sorting and route explanations use measured streaming start
   assert.equal(preview[0]?.selection?.tokensPerSecond, 50)
 
   // A buffered request still uses and displays the higher proven throughput for fastStreamer.
-  const bufferedReq: SerializedHttpRequest = {
-    requestId: 'req-buffered-latency',
-    method: 'POST',
-    path: '/v1/chat/completions',
-    headers: { 'content-type': 'application/json' },
-    body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5', stream: false, messages: [{ role: 'user', content: 'hi' }] })),
-  }
-  const plannedBuffered = proxy['_planModelRoutes']({
-    modelPeers: [fastStreamer, slowStreamer],
-    modelPlans: new Map(),
-    request: bufferedReq,
-    requestProtocol: 'openai-chat-completions',
-    requestedService: 'gpt-5',
-    explicitProvider: null,
-    requiredParameters: [],
-    requestPolicy: { sort: 'latency' },
-    preferredPeerId: null,
-    deterministic: true,
-  })
+  const plannedBuffered = planGpt5Routes(proxy, [fastStreamer, slowStreamer], false, { sort: 'latency' })
   assert.equal(plannedBuffered.candidates[0]?.peerId, slowStreamer.peerId)
   const fastBuffered = plannedBuffered.verdicts.find((v) => v.peer.peerId === fastStreamer.peerId)
   assert.ok((fastBuffered?.selection?.tokensPerSecond ?? 0) > 50)
+})
+
+test('a route explanation gives a speed of the buyer\'s own only where routing counted it', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  // pricier streams at 80 tokens a second: the typical speed among measured sellers, counted for one with none.
+  // cheap never streams, and 60 tokens in 1 s prove 60: less than the 80 routing counts for it.
+  for (let i = 0; i < 3; i += 1) {
+    proxy['_recordSellerSuccess'](pricier.peerId, 'gpt-5', { firstTokenMs: 500, streamMs: 1_000, outputTokens: 80, streamed: true })
+    proxy['_recordSellerSuccess'](cheap.peerId, 'gpt-5', { firstTokenMs: 1_000, outputTokens: 60, streamed: false })
+  }
+  const verdictOf = (peer: PeerInfo) => planGpt5Routes(proxy, [cheap, pricier], false, null).verdicts.find((v) => v.peer.peerId === peer.peerId)
+  assert.equal(verdictOf(cheap)?.selection?.tokensPerSecond, null)
+  assert.ok(!verdictOf(cheap)?.reasons.some((reason) => reason.includes('tok/s')), 'no speed of its own to give')
+  assert.equal(verdictOf(pricier)?.selection?.tokensPerSecond, 80)
+
+  // 60 tokens in 300 ms prove 200, up to twice the speed counted before each answer: now above the 80.
+  for (let i = 0; i < 30; i += 1) {
+    proxy['_recordSellerSuccess'](cheap.peerId, 'gpt-5', { firstTokenMs: 300, outputTokens: 60, streamed: false })
+  }
+  assert.equal(Math.round(verdictOf(cheap)?.selection?.tokensPerSecond ?? 0), 200)
+  assert.ok(verdictOf(cheap)?.reasons.includes('~200 tok/s'))
 })
 
 test('a stream that breaks after its headers does not prove an earlier rejection, and counts against the broken seller', async () => {

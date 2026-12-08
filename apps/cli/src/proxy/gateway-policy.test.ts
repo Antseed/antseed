@@ -929,19 +929,24 @@ test('without a control secret the attributed-spend feed stays readable and unac
   assert.equal(((await res.json()) as any).ok, true)
 })
 
+/** The buyer's record of a seller on a model. */
+function sellerStats(proxy: BuyerProxy, peerId: string, model: string) {
+  return proxy['_sellerHealth'].stats(peerId, proxy['_healthServiceKey'](model), proxy['_now']())
+}
+
 test('latency and throughput are measured per seller and model', async (t) => {
   const h = await startHarness(t, [cheap])
   const proxy = h.proxy as any
   proxy._recordSellerSuccess(cheap.peerId, 'gpt-5', { firstTokenMs: 100, streamMs: 1000, outputTokens: 50, streamed: true })
   proxy._recordSellerSuccess(cheap.peerId, 'GPT-5', { firstTokenMs: 200, streamMs: 1000, outputTokens: 100, streamed: true })
   proxy._recordSellerSuccess(cheap.peerId, 'big-model', { firstTokenMs: 5000, streamMs: 1000, outputTokens: 5, streamed: true })
-  const statsOf = (p: any, peerId: string, model: string) =>
-    p._sellerHealth.stats(peerId, p._healthServiceKey(model), p._now())
-  assert.equal(statsOf(proxy, cheap.peerId, 'gpt-5')?.firstTokenMs ?? null, 130)
-  assert.equal(statsOf(proxy, cheap.peerId, 'gpt-5')?.tokensPerSecond ?? null, 65)
-  assert.equal(statsOf(proxy, cheap.peerId, 'big-model')?.firstTokenMs ?? null, 5000)
-  assert.equal(statsOf(proxy, cheap.peerId, 'big-model')?.tokensPerSecond ?? null, null, 'too few tokens to measure speed')
-  assert.equal(statsOf(proxy, cheap.peerId, 'other')?.firstTokenMs ?? null, null)
+  const gpt5 = sellerStats(h.proxy, cheap.peerId, 'gpt-5')
+  const bigModel = sellerStats(h.proxy, cheap.peerId, 'big-model')
+  assert.equal(gpt5?.firstTokenMs ?? null, 130)
+  assert.equal(gpt5?.tokensPerSecond ?? null, 65)
+  assert.equal(bigModel?.firstTokenMs ?? null, 5000)
+  assert.equal(bigModel?.tokensPerSecond ?? null, null, 'too few tokens to measure speed')
+  assert.equal(sellerStats(h.proxy, cheap.peerId, 'other')?.firstTokenMs ?? null, null)
 })
 
 test('a streamed answer records time to first frame and tokens per second; a non-streamed one only an estimate of when it started', async (t) => {
@@ -961,7 +966,7 @@ test('a streamed answer records time to first frame and tokens per second; a non
   })
   assert.equal(streamed.status, 200)
   await streamed.text()
-  const stats1 = proxy._sellerHealth.stats(cheap.peerId, proxy._healthServiceKey('gpt-5'), proxy._now())
+  const stats1 = sellerStats(h.proxy, cheap.peerId, 'gpt-5')
   const latency = stats1?.firstTokenMs ?? null
   const throughput = stats1?.tokensPerSecond ?? null
   assert.ok(latency !== null && latency >= 45 && latency < 200, `time to first frame, not the whole answer (${latency})`)
@@ -969,8 +974,7 @@ test('a streamed answer records time to first frame and tokens per second; a non
 
   const h2 = await startHarness(t, [cheap])
   assert.equal((await chat(h2)).status, 200)
-  const p2 = h2.proxy as any
-  const stats2 = p2._sellerHealth.stats(cheap.peerId, p2._healthServiceKey('gpt-5'), p2._now())
+  const stats2 = sellerStats(h2.proxy, cheap.peerId, 'gpt-5')
   assert.notEqual(stats2?.firstTokenMs ?? null, null)
   assert.equal(stats2?.tokensPerSecond ?? null, null)
 })

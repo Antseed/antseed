@@ -40,8 +40,6 @@ import {
   rankModelRoutes,
   rotateEqualReputationHead,
   SellerHealthBook,
-  observedFirstTokenMs,
-  observedTokensPerSecond,
   orderAdaptiveRoutes,
   reportedSuccessPrior,
   adaptiveFirstTokenTimeoutMs,
@@ -550,7 +548,7 @@ function conversationKeySource(
  * Size of a request, for weighing a seller's price against its speed: input
  * from the body size (~4 bytes a token), output from the requested cap.
  */
-function requestShape(request: SerializedHttpRequest): RouteRequestShape & { streamed: boolean } {
+function requestShape(request: SerializedHttpRequest): RouteRequestShape {
   const fields = extractRequestBodyFields(request.headers, request.body)
   const cap = [fields?.['max_tokens'], fields?.['max_completion_tokens'], fields?.['max_output_tokens']]
     .find((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
@@ -1986,10 +1984,10 @@ export class BuyerProxy {
 
   private _attemptTimeoutMs(
     timedLike: { peerId: string; serviceId: string },
-    shape: Pick<ReturnType<typeof requestShape>, 'outputTokens' | 'streamed'>,
+    shape: Pick<RouteRequestShape, 'outputTokens' | 'streamed'>,
   ): number | null {
     const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
-    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed)
+    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed === true)
   }
 
   /** A seller answered: count the success and how fast the answer came. */
@@ -2015,8 +2013,8 @@ export class BuyerProxy {
 
   /**
    * Candidate selection and ranking for a model-only request. The real
-   * routing path and `GET /_antseed/route-preview` both call this, so the
-   * preview shows exactly what routing would do. `verdicts` lists every
+   * routing path and `GET /_antseed/route-preview` both call this; the preview
+   * plans a made-up streamed request. `verdicts` lists every
    * seller advertising the model with why it is (in)eligible; `candidates`
    * are the eligible ones in dispatch order.
    */
@@ -2024,6 +2022,8 @@ export class BuyerProxy {
     modelPeers: PeerInfo[]
     modelPlans: Map<string, PeerProtocolRoutePlan>
     request: SerializedHttpRequest
+    /** `requestShape(request)`, read once by the caller, which plans the same request more than once. */
+    shape: RouteRequestShape
     requestProtocol: ServiceApiProtocol | null
     requestedService: string
     explicitProvider: string | null
@@ -2037,7 +2037,7 @@ export class BuyerProxy {
     /** The buyer's open-channel sellers, when the caller plans many models and read them once. */
     openChannels?: () => Set<string> | null
   }) {
-    const { modelPeers, modelPlans, request, requestProtocol, requestedService, explicitProvider, requiredParameters } = input
+    const { modelPeers, modelPlans, request, shape, requestProtocol, requestedService, explicitProvider, requiredParameters } = input
     const policyRouter = this._node.router as BuyerPolicyRouter | null | undefined
     const requestPolicy = input.requestPolicy
     // Under a gateway policy the buyer's config is the top level of the
@@ -2162,7 +2162,6 @@ export class BuyerProxy {
     // seen them do: expected cost of a successful answer, spread across the
     // sellers close to the best. An explicit gateway sort or route chain
     // reorders afterwards, but still tries unhealthy sellers late.
-    const shape = requestShape(request)
     const adaptive = orderAdaptiveRoutes(candidates, (candidate) => ({
       peerId: candidate.peerId,
       serviceId: this._healthServiceKey(candidate.serviceId),
@@ -2190,8 +2189,6 @@ export class BuyerProxy {
       ? adaptive.ordered
       : [...candidates].sort((a, b) => Number(adaptive.scores.get(a)!.unhealthy) - Number(adaptive.scores.get(b)!.unhealthy))
     const healthOf = (candidate: (typeof ranked)[number]): AdaptiveRouteScore => adaptive.scores.get(candidate)!
-    const latencyOf = (candidate: (typeof ranked)[number]): number | null =>
-      observedFirstTokenMs(healthOf(candidate).stats, shape.streamed)
     let chainPosition: Map<string, number> | null = null
     // Without a gateway policy the buyer's own `preferFreePeers` still puts
     // free sellers first, as it does under one (where it is part of the
@@ -2203,7 +2200,7 @@ export class BuyerProxy {
         peerId: (candidate) => candidate.peerId,
         totalPrice: (candidate) => modelRouteTotalPrice(candidate),
         trustScore: (candidate) => this._modelTrust(candidate.peer, candidate.serviceId).trust,
-        latencyMs: latencyOf,
+        latencyMs: (candidate) => healthOf(candidate).observedFirstTokenMs,
         coolingDown: isCooling,
         unhealthy: (candidate) => healthOf(candidate).unhealthy,
       })
@@ -2257,9 +2254,10 @@ export class BuyerProxy {
         basis = reported && reportedSuccessPrior(reported) !== null ? ` (seller reports ${reported.requests} requests in the last hour)` : ' (no data yet)'
       }
       verdict.reasons.push(`success ~${Math.round(health.successProbability * 100)}%${basis}`)
-      const latency = latencyOf(candidate)
+      // The figures the expected time counted: none where it used the seller's reported or the network's.
+      const latency = health.observedFirstTokenMs
       if (latency !== null) verdict.reasons.push(`first token ~${Math.round(latency)}ms`)
-      const throughput = observedTokensPerSecond(health.stats, shape.streamed)
+      const throughput = health.observedTokensPerSecond
       if (throughput !== null) verdict.reasons.push(`~${Math.round(throughput)} tok/s`)
       const healthKey = this._healthServiceKey(candidate.serviceId)
       const stats = health.stats
@@ -2308,7 +2306,7 @@ export class BuyerProxy {
       else if (conversationFirst || (input.affinityKey && pool.length > 1 && pool.includes(first) && first === adaptive.ordered[0])) firstPick = 'conversation'
       else if (first === adaptive.ordered[0] && pool.includes(first)) firstPick = pool.length > 1 ? 'spread' : 'best'
     }
-    return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick, shape }
+    return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick }
   }
 
   /**
@@ -4338,6 +4336,8 @@ export class BuyerProxy {
       method: 'POST',
       path: '/v1/chat/completions',
       headers: { 'content-type': 'application/json' },
+      // There is no client request to read the delivery mode from: plan for a streamed one, as chat clients
+      // send. A request without a stream can rank the same sellers differently.
       body: new TextEncoder().encode(JSON.stringify({ model, stream: true })),
     }
     const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, 'strict')
@@ -4345,6 +4345,7 @@ export class BuyerProxy {
       modelPeers: candidatePeers,
       modelPlans: routePlanByPeerId,
       request,
+      shape: requestShape(request),
       requestProtocol,
       requestedService: model,
       explicitProvider: null,
@@ -5152,10 +5153,12 @@ export class BuyerProxy {
       // Conversations the client identifies (session id, prompt-cache key)
       // stay on one seller so its prompt cache keeps paying off.
       const affinityKey = routingConversationKey ?? promptCacheKey(serializedReq)
+      const shape = requestShape(serializedReq)
       const planRoutes = (selection: CandidatePeerRouteSelection, deterministic = false) => this._planModelRoutes({
         modelPeers: selection.candidatePeers,
         modelPlans: selection.routePlanByPeerId,
         request: serializedReq,
+        shape,
         requestProtocol,
         requestedService,
         explicitProvider,
@@ -5177,7 +5180,7 @@ export class BuyerProxy {
         plan = planRoutes(selection)
       }
       const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
-      const { candidates, verdicts, effectivePolicy, explored, selections, firstPick, shape } = plan
+      const { candidates, verdicts, effectivePolicy, explored, selections, firstPick } = plan
       const requireVerified = effectivePolicy?.requireVerified === true
       const requireTee = effectivePolicy?.requireTee === true
       if (candidates.length === 0) {
