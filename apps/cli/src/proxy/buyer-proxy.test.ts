@@ -34,7 +34,7 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
-import { ConversationStore, MAX_LISTED_CONVERSATIONS, WARM_RETENTION_MS } from './conversation-store.js'
+import { ConversationStore, MAX_IDLE_MS, MAX_LISTED_CONVERSATIONS } from './conversation-store.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
   BuyerProxy,
@@ -2913,8 +2913,8 @@ test('a chat pushed past the 50 listed chats still goes to the seller that answe
   // The 51st live chat's next turn.
   assert.equal(await turn('kept-chat'), other.peerId)
 
-  // An overflow chat idle for five minutes is pruned.
-  clock.advance(WARM_RETENTION_MS)
+  // A chat idle past MAX_IDLE_MS is pruned.
+  clock.advance(MAX_IDLE_MS)
   assert.equal(store.get('vpr:expired-chat'), null)
   assert.equal(await turn('expired-chat'), ranked.peerId)
 })
@@ -3224,21 +3224,21 @@ test('a stale direct-path turn held in preflight does not write back a cleared r
   }
 })
 
-test('a pinned chat whose warm overflow expired is tracked again on its first turn back', async () => {
+test('a pinned chat that expired after idle pruning is tracked again on its first turn back', async () => {
   const clock = makeTestClock()
   const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
   assert.equal(await turn('reborn-pin', {}, `${other.peerId}@kimi-k3`), other.peerId)
   await crowdOut('crowd')
-  clock.advance(WARM_RETENTION_MS)
+  clock.advance(MAX_IDLE_MS)
 
-  // No store read before the turn arrives: beginTurn() must prune expired overflow first.
+  // No store read before the turn arrives: beginTurn() must prune expired entries first.
   assert.equal(await turn('reborn-pin'), ranked.peerId)
   const store = conversationStoreForTest(proxy)
   assert.notEqual(store.get('vpr:reborn-pin'), null)
   assert.equal(store.lastAnsweredBy('vpr:reborn-pin'), `${ranked.peerId}@kimi-k3`)
 })
 
-test('router update returns 404 when an overflow chat expires or is replaced while validating router options', async () => {
+test('router update returns 404 when a chat expires or is replaced while validating router options', async () => {
   for (const recreate of [false, true]) {
     const clock = makeTestClock()
     const { proxy, other, ranked, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
@@ -3249,7 +3249,7 @@ test('router update returns 404 when an overflow chat expires or is replaced whi
 
     const originalCheck = (proxy as any)._checkRouterOptions
     ;(proxy as any)._checkRouterOptions = async () => {
-      clock.advance(WARM_RETENTION_MS)
+      clock.advance(MAX_IDLE_MS)
       if (recreate) {
         assert.equal(await turn(session, {}, `${other.peerId}@kimi-k3`), other.peerId)
       }
@@ -3445,43 +3445,6 @@ test('reaffirming an automatic pin through the control endpoint keeps an in-flig
   assert.deepEqual(routedModels, [`${ranked.peerId}@kimi-k3`])
 })
 
-test('an overflow chat with a turn running past the warm cutoff is retained until it finishes', { timeout: 10_000 }, async () => {
-  const clock = makeTestClock()
-  const { proxy, other, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
-  assert.equal(await turn('long-stream', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
-
-  // Start a turn on `long-stream` and hold it in flight while other chats push it into the overflow tier.
-  const entered = deferred()
-  const release = deferred()
-  const originalSend = (proxy as any)._node.sendRequest
-  let heldOnce = false
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
-    if (!heldOnce && peer.peerId === other.peerId) {
-      heldOnce = true
-      entered.resolve()
-      await release.promise
-    }
-    return originalSend(peer, request)
-  }
-
-  const longTurn = invokeProxy(proxy, makeProxyRequest({
-    headers: { 'x-vpr-session-id': 'long-stream' },
-    body: { model: 'kimi-k3', messages: [{ role: 'user', content: 'long answer' }] },
-  }))
-  await entered.promise
-
-  // Advance past the 5-minute warm retention window while 50 newer chats stay active, pushing `long-stream` into overflow.
-  clock.advance(WARM_RETENTION_MS + 60_000)
-  await crowdOut('crowd')
-  const store = conversationStoreForTest(proxy)
-  assert.equal(store.get('vpr:long-stream')?.id, 'vpr:long-stream')
-
-  release.resolve()
-  assert.equal((await longTurn).statusCode, 200)
-  assert.equal(store.lastAnsweredBy('vpr:long-stream'), `${other.peerId}@kimi-k3`)
-  assert.equal(await turn('long-stream'), other.peerId)
-})
-
 test('reaffirming the current pin through the control endpoint fences an older pending explicit switch', { timeout: 10_000 }, async () => {
   const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
   assert.equal(await turn('reaffirm-pin', {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
@@ -3504,14 +3467,14 @@ test('reaffirming the current pin through the control endpoint fences an older p
   assert.equal(await turn('reaffirm-pin'), ranked.peerId)
 })
 
-test('an overflow chat whose next turn arrives before expiry keeps its pin even if route discovery crosses the cutoff', { timeout: 10_000 }, async () => {
+test('a chat whose next turn arrives before idle expiry keeps its pin even if route discovery crosses the cutoff', { timeout: 10_000 }, async () => {
   const clock = makeTestClock()
   const { proxy, other, sendTurn, turn, crowdOut } = makeTwoSellerChatProxy(clock.now)
   assert.equal(await turn('arrival-refresh', {}, `${other.peerId}@kimi-k3`), other.peerId)
   await crowdOut('crowd')
 
-  // Advance just short of the 5-minute cutoff; the turn arrives in time, then discovery waits past the cutoff.
-  clock.advance(WARM_RETENTION_MS - 1_000)
+  // Advance just short of the idle cutoff; the turn arrives in time, then discovery waits past the cutoff.
+  clock.advance(MAX_IDLE_MS - 1_000)
   const gate = holdNextPinnedRouterResolution(proxy)
   const inTime = sendTurn('arrival-refresh', {}, 'kimi-k3', 'still warm')
   await gate.entered

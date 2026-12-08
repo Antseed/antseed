@@ -7,8 +7,8 @@ import {
   ConversationStore,
   MAX_CONVERSATIONS,
   MAX_CONVERSATION_KEY_LENGTH,
+  MAX_IDLE_MS,
   MAX_LISTED_CONVERSATIONS,
-  WARM_RETENTION_MS,
   conversationId,
   removeLegacyConversationFiles,
 } from './conversation-store.js'
@@ -127,7 +127,7 @@ test('remove deletes the record; a later touch recreates it fresh', () => {
   assert.equal(recreated.pinnedModel, null)
 })
 
-test('lists at most 50 chats, keeps warm overflow for 5 minutes up to 10,000, and skips oversized keys', () => {
+test('lists at most 50 chats, retains up to 10,000 until idle expiry, and skips oversized keys', () => {
   let now = 1_000
   const store = new ConversationStore(() => now)
   for (let i = 0; i < 60; i += 1) {
@@ -137,19 +137,20 @@ test('lists at most 50 chats, keeps warm overflow for 5 minutes up to 10,000, an
   assert.equal(listed.length, MAX_LISTED_CONVERSATIONS)
   assert.equal(listed.some((c) => c.id === 'codex:s0'), false)
   assert.equal(listed[0]?.id, 'codex:s59')
-  // Overflow chats stay addressable while active within the prompt-cache window.
+  // Chats past the 50-item list stay addressable until idle expiry or the 10,000 cap.
   assert.notEqual(store.get('codex:s0'), null)
   assert.notEqual(store.get('codex:s59'), null)
+  assert.equal(store.size, 60)
 
-  // Once five minutes pass, overflow chats are pruned while the latest 50 stay alive.
-  now += WARM_RETENTION_MS
+  // Idle chats expire after MAX_IDLE_MS while recently active chats stay alive.
+  now += MAX_IDLE_MS - 1_000
+  store.touch({ tool: 'codex', sessionKey: 's59' })
+  now += 1_000
   assert.equal(store.get('codex:s0'), null)
-  assert.equal(store.get('codex:s9'), null)
-  assert.notEqual(store.get('codex:s10'), null)
   assert.notEqual(store.get('codex:s59'), null)
-  assert.equal(store.size, MAX_LISTED_CONVERSATIONS)
+  assert.equal(store.size, 1)
 
-  // The hard cap bounds total retained chats even within the warm window.
+  // The hard cap bounds total retained chats.
   for (let i = 0; i <= MAX_CONVERSATIONS; i += 1) {
     store.touch({ tool: 'codex', sessionKey: `burst-${i}` })
   }
@@ -379,55 +380,6 @@ test('reaffirming an automatic pin fences stale recordTurnRoutedModel writes', (
   const recorded = store.recordTurnRoutedModel(turn, routeB, turn.record?.pinnedModel ?? null)
   assert.equal(recorded?.pinnedModel, routeA)
   assert.equal(recorded?.peerSource, 'auto')
-})
-
-test('an active turn lease protects an overflow chat past the warm cutoff without displacing listed chats', () => {
-  let now = 1_000_000
-  const store = new ConversationStore(() => now)
-  const slow = store.touch({ tool: 'vpr', sessionKey: 'slow-stream', lastModel: `${'a'.repeat(40)}@gpt-5` })
-  const slowTurn = store.beginTurn(slow.id)
-  const release = store.acquireTurnLease(slowTurn)
-
-  // Create 50 newer listed chats, then age ALL chats past the 5-minute warm cutoff.
-  for (let i = 0; i < MAX_LISTED_CONVERSATIONS; i += 1) {
-    now += 1
-    store.touch({ tool: 'vpr', sessionKey: `listed-${i}` })
-  }
-  now += WARM_RETENTION_MS + 10_000
-  // The leased overflow chat stays alive, AND none of the 50 listed chats are displaced or evicted.
-  assert.equal(store.get(slow.id)?.id, slow.id)
-  assert.equal(store.get('vpr:listed-0')?.id, 'vpr:listed-0')
-  assert.equal(store.size, MAX_LISTED_CONVERSATIONS + 1)
-  assert.equal(store.list().length, MAX_LISTED_CONVERSATIONS)
-  assert.equal(store.list().some((c) => c.id === slow.id), false)
-  assert.equal(store.list().some((c) => c.id === 'vpr:listed-0'), true)
-
-  // Releasing the lease (idempotently) allows idle pruning of the overflow chat while all 50 listed chats remain.
-  release()
-  release()
-  assert.equal(store.get(slow.id), null)
-  assert.equal(store.get('vpr:listed-0')?.id, 'vpr:listed-0')
-  assert.equal(store.size, MAX_LISTED_CONVERSATIONS)
-
-  // Explicit removal still deletes a chat immediately even while an active turn lease is held,
-  // and releasing the old lease cannot affect a replacement chat's concurrent lease.
-  const removed = store.touch({ tool: 'vpr', sessionKey: 'removed-while-streaming' })
-  const releaseRemoved = store.acquireTurnLease(store.beginTurn(removed.id))
-  assert.equal(store.remove(removed.id), true)
-  assert.equal(store.get(removed.id), null)
-  const replaced = store.touch({ tool: 'vpr', sessionKey: 'removed-while-streaming' })
-  const releaseFirst = store.acquireTurnLease(store.beginTurn(replaced.id))
-  const releaseSecond = store.acquireTurnLease(store.beginTurn(replaced.id))
-  releaseRemoved()
-  releaseFirst()
-  now += WARM_RETENTION_MS + 10_000
-  for (let i = 0; i < MAX_LISTED_CONVERSATIONS; i += 1) {
-    now += 1
-    store.touch({ tool: 'vpr', sessionKey: `replaced-listed-${i}` })
-  }
-  assert.equal(store.get(replaced.id)?.id, replaced.id)
-  releaseSecond()
-  assert.equal(store.get(replaced.id), null)
 })
 
 test('reaffirming a router selection fences stale touchTurn pin fills, and foreign tokens no-op', () => {

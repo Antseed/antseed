@@ -66,17 +66,15 @@ export interface ConversationTurn {
 
 /** What older versions kept in the buyer data dir: the store, and the temp file of its writes. */
 const LEGACY_FILES = ['conversations.json', 'conversations.json.tmp']
-/** Conversations returned by `list()` and kept up to `MAX_IDLE_MS`. */
+/** Conversations returned by `list()`. */
 export const MAX_LISTED_CONVERSATIONS = 50
-/** Active conversations kept beyond the listed cap for the prompt-cache window. */
+/** Active conversations retained in memory (newest `MAX_LISTED_CONVERSATIONS` are returned by `list()`). */
 export const MAX_CONVERSATIONS = 10_000
-/** Conversations in the listed tier idle longer than this are pruned. */
-const MAX_IDLE_MS = 7 * 24 * 60 * 60 * 1000
-/** Conversations beyond the listed tier are kept while active within the prompt-cache window. */
-export const WARM_RETENTION_MS = 5 * 60_000
+/** Conversations idle longer than this are pruned. */
+export const MAX_IDLE_MS = 7 * 24 * 60 * 60 * 1000
 /** A chat whose id is longer than this is not stored. */
 export const MAX_CONVERSATION_KEY_LENGTH = 1_024
-/** Longer route strings (`<peerId>@<service>`) are not kept in memory across the warm tier. */
+/** Longer route strings (`<peerId>@<service>`) are not kept in memory. */
 export const MAX_ROUTE_LENGTH = 512
 const MAX_LABEL_CHARS = 120
 
@@ -156,8 +154,6 @@ type StoredEntry = {
   lastPinTurnSequence: number
   /** Strictly increasing per-id lifetime marker; turns from an earlier generation belong to a deleted chat. */
   readonly createdGeneration: number
-  /** In-flight turns holding a warm-tier retention lease on this entry. */
-  activeTurns: number
 }
 
 export class ConversationStore {
@@ -174,7 +170,7 @@ export class ConversationStore {
 
   constructor(private readonly _now: () => number = () => Date.now()) {}
 
-  /** How many chats are currently retained across both the listed and warm tiers. */
+  /** How many chats are currently retained in memory. */
   get size(): number {
     this._prune()
     return this._entries.size
@@ -187,26 +183,12 @@ export class ConversationStore {
   }
 
   /* The map's insertion order tracks recency (activity re-inserts at the end),
-     so ties on lastActiveAt still evict oldest-first. The newest 50 chats stay
-     alive up to MAX_IDLE_MS independent of active-turn leases on older overflow
-     chats, under the global 10,000 cap. */
+     so ties on lastActiveAt still evict oldest-first. */
   private _prune(): void {
-    const now = this._now()
-    const idleCutoff = now - MAX_IDLE_MS
-    const warmCutoff = now - WARM_RETENTION_MS
-    let kept = 0
+    const idleCutoff = this._now() - MAX_IDLE_MS
     for (const [id, entry] of this._entries) {
-      const { lastActiveAt } = entry.record
-      if (this._entries.size > MAX_CONVERSATIONS || lastActiveAt <= idleCutoff) {
-        this._deleteEntry(id)
-        continue
-      }
-      if (lastActiveAt > warmCutoff) break
-      if (this._entries.size - kept > MAX_LISTED_CONVERSATIONS && entry.activeTurns === 0) {
-        this._deleteEntry(id)
-        continue
-      }
-      kept += 1
+      if (this._entries.size <= MAX_CONVERSATIONS && entry.record.lastActiveAt > idleCutoff) break
+      this._deleteEntry(id)
     }
   }
 
@@ -337,7 +319,6 @@ export class ConversationStore {
         controlGeneration: currentGen,
         lastPinTurnSequence: 0,
         createdGeneration: currentGen,
-        activeTurns: 0,
       }
     }
     if (id.length <= MAX_CONVERSATION_KEY_LENGTH) {
@@ -518,27 +499,6 @@ export class ConversationStore {
     const resolved = this._resolveTurnEntry(turn)
     if (!resolved) return
     this._applySpend(resolved.state.id, resolved.entry, delta, countRequest)
-  }
-
-  /**
-   * Hold this turn's live chat against warm-tier idle pruning while in flight.
-   * Explicit removal, the 7-day idle limit, and the global cap still apply unconditionally.
-   * Returns an idempotent release callback bound to this chat lifetime.
-   */
-  acquireTurnLease(turn: ConversationTurn): () => void {
-    const resolved = this._resolveTurnEntry(turn)
-    if (!resolved) return () => {}
-    const { state, entry } = resolved
-    const expectedCreation = entry.createdGeneration
-    this._entries.set(state.id, { ...entry, activeTurns: entry.activeTurns + 1 })
-    let released = false
-    return () => {
-      if (released) return
-      released = true
-      const current = this._entries.get(state.id)
-      if (!current || current.createdGeneration !== expectedCreation) return
-      this._entries.set(state.id, { ...current, activeTurns: Math.max(0, current.activeTurns - 1) })
-    }
   }
 
   /**
