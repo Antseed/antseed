@@ -40,6 +40,7 @@ import {
   ANTSEED_BASE_RPC_URL_ENV,
   createIdentityClient,
   createStakingClient,
+  parseUsdcToBaseUnits,
   requireCryptoConfig,
   resolveBaseFallbackRpcUrls,
   resolveBaseRpcUrlOverride,
@@ -358,6 +359,16 @@ function toUSDCBaseUnits(value: string | undefined, fallbackBaseUnits: string): 
   return String(Math.round(parsed * 1_000_000))
 }
 
+/**
+ * The idle-settle threshold in base units. `--min-settle-delta` is decimal USDC and is parsed
+ * exactly, like every other USDC amount the CLI reads; it overrides the config's base-unit string.
+ * Throws when the flag is not a positive amount with at most 6 decimals.
+ */
+export function resolveMinSettleDelta(flag: string | undefined, configured: string | undefined): string {
+  if (flag === undefined) return configured ?? DEFAULT_MIN_SETTLE_DELTA_STR
+  return parseUsdcToBaseUnits(flag).toString()
+}
+
 /** A whole number from an env var, 0 included (it turns a setting off); undefined when unset or malformed. */
 export function parseOptionalNonNegativeIntegerEnv(value: string | undefined): number | undefined {
   if (value === undefined) return undefined
@@ -633,6 +644,13 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         console.error(chalk.red(`Error: ${(err as Error).message}`))
         process.exit(1)
       }
+      let minSettleDelta: string
+      try {
+        minSettleDelta = resolveMinSettleDelta(options.minSettleDelta as string | undefined, config.payments.minSettleDelta)
+      } catch (err) {
+        console.error(chalk.red(`Error: --min-settle-delta: ${(err as Error).message}`))
+        process.exit(1)
+      }
 
       const runtimeOverrides = buildSellerRuntimeOverridesFromFlags({
         reserve: options.reserve as number | undefined,
@@ -895,11 +913,6 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       if (paymentConfig?.crypto?.rpcUrl) {
         for (const line of describeBaseRpc(paymentConfig.crypto.rpcUrl, baseRpcUrlOverride ? 'runtime override' : 'config/default')) console.log(line)
       }
-      // CLI flag (decimal USDC) overrides config JSON (base-unit string).
-      const minSettleDeltaFlag = options.minSettleDelta as string | undefined
-      const minSettleDelta = minSettleDeltaFlag !== undefined
-        ? toUSDCBaseUnits(minSettleDeltaFlag, DEFAULT_MIN_SETTLE_DELTA_STR)
-        : (config.payments.minSettleDelta ?? DEFAULT_MIN_SETTLE_DELTA_STR)
       console.log(chalk.dim(`  min settle delta: ${minSettleDelta} base units`))
       if (config.payments.serveWhileClosePending) {
         console.log(chalk.yellow('  Warning: serveWhileClosePending is enabled. Channels whose buyer already requested close on-chain will still be served, and their withdraw timer may already have matured — work served on them can become uncollectible.'))

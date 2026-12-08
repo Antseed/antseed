@@ -48,6 +48,7 @@ import {
   mergeSellerRuntimeEnv,
   parseOptionalNonNegativeIntegerEnv,
   parseOptionalPositiveIntegerEnv,
+  resolveMinSettleDelta,
   restartSupervisor,
   selectSellerProviderNames,
   summarizeUnreachableRpc,
@@ -483,6 +484,26 @@ test('parseOptionalNonNegativeIntegerEnv accepts 0 and positive integer env valu
   assert.equal(parseOptionalNonNegativeIntegerEnv(undefined), undefined);
   assert.equal(parseOptionalNonNegativeIntegerEnv('-1'), undefined);
   assert.equal(parseOptionalNonNegativeIntegerEnv('30m'), undefined);
+});
+
+test('resolveMinSettleDelta parses --min-settle-delta exactly and rejects amounts it cannot represent', () => {
+  assert.equal(resolveMinSettleDelta('0.002', undefined), '2000');
+  assert.equal(resolveMinSettleDelta(' 1.5 ', '9'), '1500000');
+  assert.equal(resolveMinSettleDelta('.5', undefined), '500000');
+  // Without the flag the config's base-unit string applies, then the node default.
+  assert.equal(resolveMinSettleDelta(undefined, '7000'), '7000');
+  assert.equal(resolveMinSettleDelta(undefined, undefined), '2000');
+  // Below one base unit: rounded to 0, it would settle every delta.
+  assert.throws(() => resolveMinSettleDelta('0.0000004', undefined), /at most 6 decimals/);
+  // Trailing text and a decimal comma were read as the number before them.
+  assert.throws(() => resolveMinSettleDelta('5abc', undefined), /at most 6 decimals/);
+  assert.throws(() => resolveMinSettleDelta('0,5', undefined), /at most 6 decimals/);
+  assert.throws(() => resolveMinSettleDelta('1e3', undefined), /at most 6 decimals/);
+  // More than 6 decimals was rounded silently.
+  assert.throws(() => resolveMinSettleDelta('0.0025005', undefined), /at most 6 decimals/);
+  // A value that is not a positive amount fell back to the default without a word.
+  assert.throws(() => resolveMinSettleDelta('abc', undefined), /at most 6 decimals/);
+  assert.throws(() => resolveMinSettleDelta('0', undefined), /^Error: Amount must be a positive number\.$/);
 });
 
 test('isPublicRpcUrl detects built-in public Base RPC endpoints', () => {
