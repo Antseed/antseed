@@ -42,20 +42,19 @@ export function dispatchInterruption(result: CompletedPeerDispatch): 'seller' | 
 /**
  * How a dispatch whose seller started streaming with a success status
  * finished, from the seller's verdict (`SseStreamSummary.classifySeller`) and
- * what each side's stream amounted to. The states are null when the answer is
+ * what each side's stream amounted to. `states` is null when the answer is
  * not checked further (not a completion, or not a stream that started well).
  */
 export function completedStreamDispatch(
   sellerVerdict: SellerStreamVerdict,
-  sellerState: StreamAnswerState | null,
-  clientState: StreamAnswerState | null,
+  states: { seller: StreamAnswerState; client: StreamAnswerState } | null,
 ): CompletedPeerDispatch {
   if (sellerVerdict === 'error') return { done: true, outcome: 'seller-interrupted', reason: 'stream-error' }
   if (sellerVerdict === 'unfinished') return { done: true, outcome: 'seller-interrupted', reason: 'missing-end-signal' }
   if (sellerVerdict === 'empty') return { done: true, outcome: 'empty' }
-  if (sellerState === null || clientState === null) return { done: true, outcome: 'completed' }
-  if (clientState === 'empty' || clientState === 'no_events') return { done: true, outcome: 'incomplete-client-answer', reason: 'empty' }
+  if (states === null) return { done: true, outcome: 'completed' }
+  if (states.client === 'empty' || states.client === 'no_events') return { done: true, outcome: 'incomplete-client-answer', reason: 'empty' }
   // An adapter ends a stream the seller left unfinished, so the seller's own end signal is required too.
-  if (clientState === 'unfinished' || sellerState === 'unfinished') return { done: true, outcome: 'incomplete-client-answer', reason: 'unfinished' }
+  if (states.client === 'unfinished' || states.seller === 'unfinished') return { done: true, outcome: 'incomplete-client-answer', reason: 'unfinished' }
   return { done: true, outcome: 'completed' }
 }

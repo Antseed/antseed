@@ -171,7 +171,7 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { isEmptyAnswer, isSellerVerificationFailure, SseStreamTracker } from './response-quality.js'
+import { isEmptyAnswer, isSellerVerificationFailure, SseStreamTracker, summarizeStreamedReply } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
@@ -5435,7 +5435,7 @@ export class BuyerProxy {
           if (!retrySamePeer) break
           const delayMs = rateLimitRetryDelayMs(result.responseHeaders, peerAttempt)
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; retrying in ${delayMs}ms.`)
-          if (!await waitForRetry(delayMs, signal)) return { done: true, outcome: 'completed' }
+          if (!await waitForRetry(delayMs, signal)) return { done: true, outcome: 'cancelled' }
         }
         if (index + 1 < candidates.length) {
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... failed retryably; trying next model peer.`)
@@ -6147,18 +6147,21 @@ export class BuyerProxy {
         }
 
         const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
+        // All the seller sent: a stream's first frame comes apart from the rest.
+        let wholeBody: Uint8Array | undefined
+        const fullBody = (): Uint8Array => (wholeBody ??= streamed && streamStartBody.length > 0
+          ? Buffer.concat([streamStartBody, response.body])
+          : response.body)
         // What the seller's stream amounted to, and what the client got of it.
-        const sellerSummary = streamed ? sellerTracker?.finish() ?? null : null
+        const trackedSummary = streamed ? sellerTracker?.finish() ?? null : null
+        const sellerSummary = trackedSummary && summarizeStreamedReply(response.headers['content-type'], trackedSummary, fullBody)
         const clientSummary = clientTracker?.finish() ?? sellerSummary
         const usageTrace = responseForClient.statusCode < 400 ? traceFor(res) : undefined
         if (usageTrace) {
           // A stream's first frame (Anthropic's message_start) can carry the
           // input and cache counts, so its usage is read from the whole body.
           const fullTelemetry = streamed && streamStartBody.length > 0
-            ? computeResponseTelemetry(requestForPeer, {
-              ...response,
-              body: Buffer.concat([streamStartBody, response.body]),
-            }, selectedPeer)
+            ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
             : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
           usageTrace.noteAnswerDetails({
@@ -6182,8 +6185,7 @@ export class BuyerProxy {
         const checked = streamedOk && isCompletionRequestPath(requestForPeer.path) && sellerSummary && clientSummary
         const streamResult = completedStreamDispatch(
           sellerStream,
-          checked ? sellerSummary.streamState : null,
-          checked ? clientSummary.streamState : null,
+          checked ? { seller: sellerSummary.streamState, client: clientSummary.streamState } : null,
         )
         // An error event or a cut-off answer: the seller was reached, but did not answer.
         const interruptionReason = streamResult.outcome === 'seller-interrupted' ? streamResult.reason : null

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isEmptyAnswer, SseStreamTracker, summarizeStreamBody } from './response-quality.js'
+import { isEmptyAnswer, SseStreamTracker, summarizeStreamBody, summarizeStreamedReply } from './response-quality.js'
 import { repeatSseFrameBeyondInspectionLimit } from './proxy-test-support.js'
 
 const json = (value: unknown): Uint8Array => Buffer.from(JSON.stringify(value))
@@ -554,4 +554,200 @@ test('an empty chunk between a carriage return and its line feed keeps them one 
   // A bare `\r\r` is a line break and a blank line.
   const bare = summarize('data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\r\r', 1)
   assert.equal(bare.streamState, 'answered')
+})
+
+const chatLine = (delta: object, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n`
+
+test('a line-delimited stream, with no blank line between its JSON objects, is still judged on its text and finish reason', () => {
+  const empty = chatLine({ role: 'assistant', content: '' }) + chatLine({}, 'stop') + 'data: [DONE]\n\n'
+  const answered = chatLine({ role: 'assistant', content: '' }) + chatLine({ content: 'hello' }) + chatLine({}, 'stop') + 'data: [DONE]\n\n'
+  for (const size of [undefined, 1, 7]) {
+    const none = summarize(empty, size)
+    assert.equal(none.isEmpty, true, `empty, chunks of ${size}`)
+    assert.equal(none.classifySeller(false), 'empty')
+    assert.equal(none.finishReason, 'stop')
+    const some = summarize(answered, size)
+    assert.equal(some.isEmpty, false, `answered, chunks of ${size}`)
+    assert.equal(some.classifySeller(false), 'other')
+    assert.equal(some.finishReason, 'stop')
+    // Its lines are no complete event: they never make the stream a whole answer.
+    assert.equal(none.streamState, 'no_events')
+    assert.equal(some.streamState, 'no_events')
+  }
+  assert.equal(isEmptyAnswer(SSE_TYPE, Buffer.from(empty)), true)
+  assert.equal(isEmptyAnswer(SSE_TYPE, Buffer.from(answered)), false)
+  // A line too long to keep is not read: it counts as text.
+  const long = chatLine({ role: 'assistant', content: '' }) + chatLine({ content: 'x'.repeat(100 * 1024) }) + chatLine({}, 'stop') + '\n'
+  assert.equal(summarize(long).isEmpty, false)
+  assert.equal(summarize(chatLine({ content: 'x'.repeat(100 * 1024) }) + chatLine({ content: '' }) + chatLine({}, 'stop') + '\n').isEmpty, false, 'a long first line')
+  // An answer cut at the output cap is not judged, line by line either.
+  assert.equal(summarize(chatLine({ role: 'assistant', content: '' }) + chatLine({}, 'length') + '\n').isEmpty, false)
+  // Lines that join into one object are read as one: a line of it that parses on its own is part of it.
+  const pretty = 'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"items":[\n'
+    + 'data: {"choices":[{"index":0,"delta":{"content":""},"finish_reason":"length"}]}\n'
+    + 'data: ]}\n\n'
+  assert.equal(summarize(pretty).finishReason, 'stop')
+  assert.equal(summarize(pretty).streamState, 'answered')
+})
+
+test('a last event with no blank line after it has its text and finish reason read, but does not end the stream', () => {
+  const role = chatFrame({ role: 'assistant', content: '' })
+  const last = chatLine({ content: 'hello' }, 'stop')
+  for (const [label, body] of [['ended by a line break', role + last], ['with no line break', role + last.trimEnd()]] as const) {
+    for (const size of [undefined, 1, 7]) {
+      const summary = summarize(body, size)
+      assert.equal(summary.isEmpty, false, `${label}, chunks of ${size}`)
+      assert.equal(summary.finishReason, 'stop', label)
+      assert.equal(summary.streamState, 'unfinished', label)
+    }
+    assert.equal(isEmptyAnswer(SSE_TYPE, Buffer.from(body)), false, label)
+  }
+  // One with no text in it is still empty.
+  assert.equal(isEmptyAnswer(SSE_TYPE, Buffer.from(role + chatLine({}, 'stop'))), true)
+  // Too long to keep whole, and one whole object: not read, so it counts as text.
+  assert.equal(summarize(role + chatLine({ content: 'x'.repeat(100 * 1024) }, 'stop')).isEmpty, false)
+})
+
+test('an oversized last event that is not valid JSON does not end the stream', () => {
+  const deltas = namedFrame({ type: 'response.output_text.delta', delta: 'par' }) + namedFrame({ type: 'response.output_text.delta', delta: 'tial' })
+  // Too large to parse even compacted, and small enough to parse once compacted.
+  const overflowed = JSON.stringify({ type: 'response.completed', note: 'n', response: { status: 'completed', output: extraMeta(20_000) } })
+  const compactable = JSON.stringify({ type: 'response.completed', note: 'n', response: { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'x'.repeat(80 * 1024) }] }] } })
+  const broken: Array<[string, (data: string) => string]> = [
+    ['no comma between two members', (data) => data.replace('"response.completed",', '"response.completed" ')],
+    ['a trailing comma in an object', (data) => `${data.slice(0, -1)},}`],
+    ['a trailing comma in an array', (data) => data.replace(']}}', ',]}}')],
+    ['a comma with nothing before it', (data) => data.replace('{"type"', '{,"type"')],
+    ['no colon after a key', (data) => data.replace('"status":', '"status" ')],
+    ['two colons after a key', (data) => data.replace('"status":', '"status"::')],
+    ['a key that is not a string', (data) => data.replace('"status":', 'status:')],
+    ['a key with no value', (data) => data.replace('"note":"n"', '"note":')],
+    ['a value with no key', (data) => data.replace('"note":"n"', '"n"')],
+    ['a literal that is not JSON', (data) => data.replace('"note":"n"', '"note":tru')],
+    ['a number that is not JSON', (data) => data.replace('"note":"n"', '"note":01')],
+    ['a number longer than is kept that is not JSON', (data) => data.replace('"note":"n"', `"note":${'1'.repeat(40)}x`)],
+    ['a long number with two points', (data) => data.replace('"note":"n"', `"note":0.${'1'.repeat(40)}.5`)],
+    ['a long number of number characters in no order', (data) => data.replace('"note":"n"', `"note":${'1'.repeat(40)}-+e.`)],
+    ['a number with no digit after its exponent', (data) => data.replace('"note":"n"', '"note":1e')],
+    ['a literal with more after it', (data) => data.replace('"note":"n"', '"note":nullx')],
+    ['an escape that is not JSON', (data) => data.replace('"note":"n"', '"note":"\\x"')],
+    ['a unicode escape that is not JSON', (data) => data.replace('"note":"n"', '"note":"\\u12g4"')],
+    ['a control character in a string', (data) => data.replace('"note":"n"', '"note":"a\tb"')],
+  ]
+  for (const [form, whole] of [['too large to parse', overflowed], ['parsed once compacted', compactable]] as const) {
+    assert.equal(summarize(deltas + `data: ${whole}\n\n`).streamState, 'answered', `${form}: whole`)
+    for (const [label, breakIt] of broken) {
+      const data = breakIt(whole)
+      assert.notEqual(data, whole, label)
+      assert.throws(() => JSON.parse(data), SyntaxError, label)
+      for (const name of ['', 'event: response.completed\n']) {
+        const summary = summarize(deltas + `${name}data: ${data}\n\n`)
+        assert.equal(summary.streamState, 'unfinished', `${form}: ${label} ${name ? 'named' : 'data only'}`)
+        assert.equal(summary.finishReason, 'unknown', `${form}: ${label}`)
+      }
+    }
+  }
+  // Items of the output with no comma between them, deeper than the fields are read from; and what is not JSON however deep it nests.
+  const deeply = (inner: string) => overflowed.replace('"note":"n"', `"note":${'['.repeat(1000)}${inner}${']'.repeat(1000)}`)
+  for (const data of [overflowed.replace('},{', '} {'), deeply('1 2'), deeply('"x":1'), deeply('}')]) {
+    assert.throws(() => JSON.parse(data), SyntaxError)
+    assert.equal(summarize(deltas + `data: ${data}\n\n`).streamState, 'unfinished')
+  }
+})
+
+test('an oversized last event in any valid JSON spelling ends the stream', () => {
+  const deltas = namedFrame({ type: 'response.output_text.delta', delta: 'hi' })
+  const nested = (depth: number) => `${'['.repeat(depth)}${']'.repeat(depth)}`
+  const spellings: Array<[string, object]> = [
+    ['numbers and literals', { n: [0, -1, 1.5, -0.25, 1e10, 2.5E-3, 1e+2, true, false, null] }],
+    ['escapes', { s: 'a"b\\c/d\b\f\n\r\té😀' }],
+    ['empty containers', { o: {}, a: [], n: [{}, [], [[]], { a: {} }] }],
+  ]
+  for (const [label, extra] of spellings) {
+    const data = JSON.stringify({ type: 'response.completed', extra, response: { status: 'completed', output: extraMeta(20_000) } })
+    assert.equal(summarize(deltas + `data: ${data}\n\n`).streamState, 'answered', label)
+    // The same, with spaces and tabs between its tokens.
+    const spaced = JSON.stringify(JSON.parse(data), null, '\t').replace(/\n/g, ' ')
+    assert.equal(summarize(deltas + `data: ${spaced}\n\n`).streamState, 'answered', `${label}, spaced`)
+  }
+  // However deep it nests, and whatever the length of a number.
+  const deep = `{"type":"response.completed","deep":${nested(1000)},"long":-0.${'1'.repeat(60)}e+${'2'.repeat(40)},"response":{"status":"completed","output":${JSON.stringify(extraMeta(20_000))}}}`
+  assert.equal(summarize(deltas + `data: ${deep}\n\n`).streamState, 'answered')
+})
+
+test('a chat answer of audio or images is an answer', () => {
+  const audio = { id: 'audio_1', data: 'AAAA', transcript: '' }
+  const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ choices: [{ message: { content: null, audio }, finish_reason: 'stop' }] })), false)
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ choices: [{ message: { content: '', images: [image] }, finish_reason: 'stop' }] })), false)
+  assert.equal(isEmptyAnswer(SSE_TYPE, sse({ choices: [{ delta: { role: 'assistant' } }] }, { choices: [{ delta: { audio: { data: 'AAAA' } } }] }, { choices: [{ delta: {}, finish_reason: 'stop' }] }, '[DONE]')), false)
+  assert.equal(isEmptyAnswer(SSE_TYPE, sse({ choices: [{ delta: { role: 'assistant' } }] }, { choices: [{ delta: { images: [image] } }] }, { choices: [{ delta: {}, finish_reason: 'stop' }] }, '[DONE]')), false)
+  // Neither of them, or none in it: still empty.
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ choices: [{ message: { content: null, audio: null, images: [] }, finish_reason: 'stop' }] })), true)
+  // Longer than 4 MiB: the streams most likely to be.
+  const long = chatFrame({ role: 'assistant' }) + repeatSseFrameBeyondInspectionLimit(chatFrame({ audio: { data: 'A'.repeat(48_000) } })) + CHAT_END
+  const summary = summarize(long)
+  assert.equal(summary.streamState, 'answered')
+  assert.equal(summary.classifySeller(false), 'other')
+})
+
+test('an event name stands in for a type only when it names a stream event', () => {
+  // `message` is the name an SSE event has by default: it does not make its data an Anthropic message.
+  const named = summarize('event: message\ndata: {"id":"x","content":[],"stop_reason":"end_turn"}\n\n')
+  assert.equal(named.streamState, 'answered')
+  assert.equal(named.classifySeller(false), 'other')
+  assert.equal(named.finishReason, 'unknown')
+  // An error is an error under any spelling of its event.
+  assert.equal(summarize('event: error\ndata: {"message":"boom"}\n\n').hasError, true)
+  assert.equal(summarize('event: response.failed\ndata: {"response":{"status":"failed"}}\n\n').hasError, true)
+})
+
+test('a Responses answer that only calls a tool is an answer, whichever tool', () => {
+  for (const type of ['function_call', 'custom_tool_call', 'computer_call', 'local_shell_call', 'mcp_call', 'web_search_call', 'image_generation_call', 'mcp_approval_request']) {
+    assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', status: 'completed', output: [{ type, id: 'x' }] })), false, type)
+    const stream = summarize(namedFrame({ type: 'response.created', response: { status: 'in_progress', output: [] } })
+      + namedFrame({ type: 'response.completed', response: { status: 'completed', output: [{ type, id: 'x' }] } }))
+    assert.equal(stream.classifySeller(false), 'other', type)
+    assert.equal(stream.streamState, 'answered', type)
+  }
+  assert.equal(isEmptyAnswer(JSON_TYPE, json({ object: 'response', status: 'completed', output: [{ type: 'reasoning' }, { type: 'mcp_list_tools' }] })), true)
+  // A call the client runs ends the turn as a tool call; one the API ran itself, before its text, does not.
+  const finishOf = (output: object[]) => summarize(namedFrame({ type: 'response.completed', response: { status: 'completed', output } })).finishReason
+  for (const type of ['function_call', 'custom_tool_call', 'computer_call', 'local_shell_call', 'shell_call', 'apply_patch_call']) {
+    assert.equal(finishOf([{ type, id: 'x' }]), 'tool_call', type)
+  }
+  assert.equal(finishOf([{ type: 'web_search_call', id: 'x' }, { type: 'message', content: [{ type: 'output_text', text: 'hi' }] }]), 'stop')
+})
+
+test('a reply sent over the streaming transport that is one JSON body is read as one', () => {
+  const body = (content: string) => json({ object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }] })
+  const read = (contentType: string | undefined, bytes: Uint8Array) => {
+    // As the buyer proxy reads it: a stream sent with no content type is read as SSE.
+    const tracked = summarize(bytes, undefined, contentType || SSE_TYPE)
+    return summarizeStreamedReply(contentType, tracked, () => bytes)
+  }
+  for (const contentType of [undefined, '', JSON_TYPE]) {
+    const empty = read(contentType, body(''))
+    assert.equal(empty.isEmpty, true, `empty, sent as ${contentType}`)
+    assert.equal(empty.classifySeller(false), 'empty')
+    assert.equal(empty.finishReason, 'stop')
+    const answered = read(contentType, body('a whole answer'))
+    assert.equal(answered.isEmpty, false, `answered, sent as ${contentType}`)
+    assert.equal(answered.classifySeller(false), 'other')
+    assert.equal(answered.finishReason, 'stop')
+  }
+  // A stream is judged as one, whatever it was sent as: its body is not read again.
+  const stream = sse({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'length' }] }, '[DONE]')
+  for (const contentType of [undefined, SSE_TYPE]) {
+    const tracked = summarize(stream, undefined, SSE_TYPE)
+    assert.equal(summarizeStreamedReply(contentType, tracked, () => assert.fail('read again')), tracked, `sent as ${contentType}`)
+  }
+  // No SSE event and no JSON either: an answer in a format this does not read.
+  const other = read(undefined, Buffer.from('plain text'))
+  assert.equal(other.classifySeller(false), 'other')
+  assert.equal(other.finishReason, 'unknown')
+  // A line-delimited stream sent with no content type keeps what its lines said.
+  const lines = read(undefined, Buffer.from(chatLine({ role: 'assistant', content: '' }) + chatLine({}, 'stop') + '\n'))
+  assert.equal(lines.isEmpty, true)
+  assert.equal(lines.finishReason, 'stop')
 })

@@ -9,14 +9,14 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { isStreamError, isStreamErrorType } from '@antseed/api-adapter'
+import { isStreamError, isStreamErrorType, parseJsonObject } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
-import { isResponsesToolCallType, OverflowJsonCompactor, type OverflowEventFields } from './overflow-json-compactor.js'
+import { isResponsesToolCallType, OverflowJsonCompactor, type OverflowEventFields, type OverflowLimits } from './overflow-json-compactor.js'
 
 type Json = Record<string, unknown>
 
 /** Non-streamed bodies longer than this are not read: they count as answers. A stream is read whatever its length. */
-export const MAX_INSPECTED_ANSWER_BYTES = 4 * 1024 * 1024
+const MAX_INSPECTED_ANSWER_BYTES = 4 * 1024 * 1024
 
 /** The most characters one SSE event's data is kept to as it arrives; a longer one is compacted (`OverflowJsonCompactor`). */
 const MAX_SSE_EVENT_CHARS = 64 * 1024
@@ -31,8 +31,21 @@ function asObject(value: unknown): Json | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Json : null
 }
 
+/** `text` as one JSON object; null when it is not one. */
+function parseObject(text: string): Json | null {
+  try {
+    return asObject(JSON.parse(text))
+  } catch {
+    return null
+  }
+}
+
 function hasText(value: unknown): boolean {
   return typeof value === 'string' && value.trim().length > 0
+}
+
+function hasItems(value: unknown): boolean {
+  return Array.isArray(value) && value.length > 0
 }
 
 /** Accumulates what an answer contained, from a full JSON body or from stream events. */
@@ -41,6 +54,18 @@ class AnswerContent {
   answered = false
   /** The answer stopped at the output cap: emptiness may be the request's max_tokens, not the seller. */
   truncated = false
+
+  /** No text, no refusal and no tool call in a shape this reads, and not cut at the output cap. */
+  get empty(): boolean {
+    return this.recognised && !this.answered && !this.truncated
+  }
+
+  /** Adds what another reading found. */
+  merge(other: AnswerContent): void {
+    this.recognised ||= other.recognised
+    this.answered ||= other.answered
+    this.truncated ||= other.truncated
+  }
 
   /** `choices`: where a stream check tracks which chat choices have finished. */
   constructor(private readonly choices: ChatChoices | null = null) {}
@@ -53,8 +78,9 @@ class AnswerContent {
     this.recognised = true
     if (hasText(choice['text'])) this.answered = true
     for (const part of parts) {
+      // Text, a refusal, a tool call, or output that is no text: audio, images.
       if (hasText(part['content']) || hasText(part['refusal']) || asObject(part['function_call'])
-        || (Array.isArray(part['tool_calls']) && part['tool_calls'].length > 0)) this.answered = true
+        || hasItems(part['tool_calls']) || asObject(part['audio']) || hasItems(part['images'])) this.answered = true
       if (Array.isArray(part['content']) && part['content'].some((block) => hasText(asObject(block)?.['text']))) this.answered = true
     }
     if (choice['finish_reason'] === 'length') this.truncated = true
@@ -72,7 +98,8 @@ class AnswerContent {
   responsesItem(item: Json): void {
     this.recognised = true
     const type = item['type']
-    if (isResponsesToolCallType(type) || type === 'image_generation_call') this.answered = true
+    // A call the model made (a function, a built-in or hosted tool, a generated image), or an approval it asks for.
+    if (typeof type === 'string' && (type.endsWith('_call') || type === 'mcp_approval_request')) this.answered = true
     if (type === 'message' && Array.isArray(item['content'])
       && item['content'].some((part) => hasText(asObject(part)?.['text']) || hasText(asObject(part)?.['refusal']))) this.answered = true
   }
@@ -179,6 +206,15 @@ class ChatChoices {
 /** Event types of an Anthropic message stream: one of them makes the stream recognised, even with no content block in it. */
 const ANTHROPIC_STREAM_EVENTS = new Set(['message_start', 'message_delta', 'message_stop', 'content_block_start', 'content_block_delta', 'content_block_stop'])
 
+/**
+ * The type an event has from its `event:` line, when its data leaves its own
+ * out: only a name that is a stream event of a protocol this reads. `message`,
+ * the name every SSE event has by default, says nothing of its data.
+ */
+function typeFromEventName(name: string): string | null {
+  return name.startsWith('response.') || ANTHROPIC_STREAM_EVENTS.has(name) || isStreamErrorType(name) ? name : null
+}
+
 /** Maps one provider reason onto the fixed set. */
 function normalizeFinishReason(reason: unknown): FinishReason | null {
   if (typeof reason !== 'string' || reason.length === 0) return null
@@ -211,7 +247,7 @@ function isResponsesToolCall(item: unknown): boolean {
 }
 
 /** The finish reason one JSON body or stream event carries, if any (telemetry only). */
-export function finishReasonOfEvent(event: Json): FinishReason | null {
+function finishReasonOfEvent(event: Json): FinishReason | null {
   // OpenAI chat and legacy completions: the last choice that says.
   if (Array.isArray(event['choices'])) {
     let found: FinishReason | null = null
@@ -237,7 +273,7 @@ export function finishReasonOfEvent(event: Json): FinishReason | null {
   return null
 }
 
-export function isSseContentType(contentType: string | undefined): boolean {
+function isSseContentType(contentType: string | undefined): boolean {
   return (contentType ?? '').toLowerCase().includes('text/event-stream')
 }
 
@@ -277,10 +313,12 @@ export interface SseStreamSummary {
   /**
    * It carried no text, no refusal and no tool call in a shape this reads, and
    * was not cut at the output cap. Unlike an `empty` stream state, an
-   * Anthropic stream with no content block at all is not judged.
+   * Anthropic stream with no content block at all is not judged, and all that
+   * arrived is read: also a `data:` line that is one JSON object on its own,
+   * in an event that is not one, or in a last event with no blank line after it.
    */
   readonly isEmpty: boolean
-  /** Why the answer ended, for telemetry; `unknown` when no event said. */
+  /** Why the answer ended, for telemetry, read from all that arrived as `isEmpty` is; `unknown` when nothing said. */
   readonly finishReason: FinishReason
   /**
    * The seller's verdict, checked in this order: `error`, `unfinished` (never
@@ -308,20 +346,72 @@ function streamSummary(hasError: boolean, streamState: StreamAnswerState, isEmpt
 /** The data of the event being read, as far as it can be: none, `[DONE]`, a JSON object, or the fields of one too large to parse. */
 type PendingData = { kind: 'json'; event: Json } | { kind: 'done' } | { kind: 'overflow'; fields: OverflowEventFields } | null
 
+/** An event's data keeps this much of itself once compacted. */
+const EVENT_LIMITS: OverflowLimits = { maxOutputChars: MAX_SSE_EVENT_CHARS, maxChoices: MAX_TRACKED_CHOICES }
+/** One line of an event, read on its own, keeps none of itself once too long: only its fields are read. */
+const LINE_LIMITS: OverflowLimits = { maxOutputChars: 0, maxChoices: 0 }
+
+/** JSON text as it arrives: kept whole up to `MAX_SSE_EVENT_CHARS`, then read on by a compactor that keeps `limits` of it. */
+class BoundedJson {
+  text = ''
+  /** Set once the text is too long to keep: it holds all of it, and `text` none. */
+  compactor: OverflowJsonCompactor | null = null
+
+  constructor(private readonly limits: OverflowLimits) {}
+
+  append(text: string): void {
+    if (this.compactor) {
+      this.compactor.write(text)
+      return
+    }
+    if (this.text.length + text.length <= MAX_SSE_EVENT_CHARS) {
+      this.text += text
+      return
+    }
+    this.compactor = new OverflowJsonCompactor(this.limits)
+    this.compactor.write(this.text)
+    this.text = ''
+    this.compactor.write(text)
+  }
+
+  reset(): void {
+    this.text = ''
+    this.compactor = null
+  }
+}
+
+/**
+ * What the `data:` lines of one event amount to, each read on its own as one
+ * JSON object: some sellers send one object per line with no blank line
+ * between them, which is not one JSON event joined. It counts only when the
+ * lines do not join into one object.
+ */
+type LineReading = {
+  /** One of them reports a failure. */
+  error: boolean
+  /** One of them was too long to keep, and is one whole object: it counts as text. */
+  unread: boolean
+  content: AnswerContent
+  finishReason: FinishReason | null
+}
+
 /**
  * Reads one SSE stream as it arrives, a chunk at a time, in memory that does
  * not grow with the stream, for every check of it: whether it reported an
  * error, whether it ended with its protocol's end signal, whether it had any
- * text, and why it ended. Only complete events (ended by a blank line) count:
- * one cut off before its blank line never finished arriving, though an error
- * in it is still seen. A body that is not SSE is not read, and counts as an
- * answer.
+ * text, and why it ended. Only complete events (ended by a blank line) say
+ * whether the stream ended: one cut off before its blank line never finished
+ * arriving. An error, text and a finish reason are read from all that
+ * arrived. A body that is not SSE is not read, and counts as an answer.
  */
 export class SseStreamTracker {
   private readonly sse: boolean
   private readonly decoder = new TextDecoder('utf-8', { fatal: false })
   private readonly choices = new ChatChoices()
+  /** What the complete events contained. */
   private readonly content = new AnswerContent(this.choices)
+  /** What arrived outside a complete event: in lines read on their own, and in a last event with no blank line after it. */
+  private readonly loose = new AnswerContent()
   private summary: SseStreamSummary | null = null
   private sawEvent = false
   private anthropicStream = false
@@ -336,20 +426,15 @@ export class SseStreamTracker {
   private expectOptionalSpace = false
   // The event being read.
   private eventName = ''
-  /** The `data:` lines of the event so far. */
+  /** Its `data:` lines so far. */
   private dataLineCount = 0
-  /**
-   * The current `data:` line after the first, kept (up to `MAX_SSE_EVENT_CHARS`)
-   * to check it for an error on its own: some sellers send one JSON object per
-   * line with no blank line between them, which is not one JSON event joined.
-   */
-  private currentDataLine: string | null = null
-  /** The current `data:` line, once longer than is kept: read for an error as it arrives instead. */
-  private lineCompactor: OverflowJsonCompactor | null = null
-  /** One `data:` line of the event, read on its own, was an error. */
-  private lineErrorInCurrentEvent = false
-  private data = ''
-  private compactor: OverflowJsonCompactor | null = null
+  /** Their text, joined. */
+  private readonly data = new BoundedJson(EVENT_LIMITS)
+  /** The current `data:` line after the first, while it is read on its own. */
+  private readonly line = new BoundedJson(LINE_LIMITS)
+  private readingLine = false
+  /** Set once the event has a second line. */
+  private lines: LineReading | null = null
 
   constructor(contentType: string | undefined) {
     this.sse = isSseContentType(contentType)
@@ -367,12 +452,25 @@ export class SseStreamTracker {
     if (!this.sse) return (this.summary = streamSummary(false, 'answered', false, 'unknown'))
     const rest = this.decoder.decode()
     if (rest.length > 0) this.feedText(rest)
-    // A last event cut off before its blank line did not arrive, but an error in it did.
-    if (isStreamErrorType(this.eventName.trim())) this.hasError = true
+    // A last event cut off before its blank line did not arrive whole, but what it carried did.
+    const name = this.eventName.trim()
+    if (isStreamErrorType(name)) this.hasError = true
     this.finishCurrentDataLine()
-    if (this.pendingPayloadHasError(this.readPendingData())) this.hasError = true
-    const isEmpty = this.content.recognised && !this.content.answered && !this.content.truncated
-    return (this.summary = streamSummary(this.hasError, this.streamState(), isEmpty, this.finishReason ?? 'unknown'))
+    const pending = this.readPendingData()
+    if (this.pendingPayloadHasError(pending)) this.hasError = true
+    this.takeLines(pending)
+    if (pending?.kind === 'json') {
+      const event = typedEvent(pending.event, name)
+      this.loose.feed(event)
+      this.finishReason = finishReasonOfEvent(event) ?? this.finishReason
+    } else if (pending?.kind === 'overflow' && pending.fields.closedObject) {
+      // Too large to read: what was not read is never taken as absent.
+      this.loose.answered = true
+    }
+    const all = new AnswerContent()
+    all.merge(this.content)
+    all.merge(this.loose)
+    return (this.summary = streamSummary(this.hasError, this.streamState(), all.empty, this.finishReason ?? 'unknown'))
   }
 
   private streamState(): StreamAnswerState {
@@ -438,20 +536,8 @@ export class SseStreamTracker {
         return
       }
       const slice = text.slice(i, end)
-      this.appendData(slice)
-      if (this.lineCompactor) {
-        this.lineCompactor.write(slice)
-      } else if (this.currentDataLine !== null) {
-        if (this.currentDataLine.length + slice.length <= MAX_SSE_EVENT_CHARS) {
-          this.currentDataLine += slice
-        } else {
-          // Too long to keep: read on for its error fields alone, keeping none of its text.
-          this.lineCompactor = new OverflowJsonCompactor({ maxOutputChars: 0, maxChoices: 0 })
-          this.lineCompactor.write(this.currentDataLine)
-          this.lineCompactor.write(slice)
-          this.currentDataLine = null
-        }
-      }
+      this.data.append(slice)
+      if (this.readingLine) this.line.append(slice)
       return
     }
   }
@@ -460,14 +546,15 @@ export class SseStreamTracker {
     if (this.fieldName === 'data') {
       this.lineState = 'data'
       this.expectOptionalSpace = true
-      // The first line is checked on its own once a second one shows the event has several.
+      // The first line is read on its own once a second one shows the event has several.
       if (this.dataLineCount === 1) {
-        if (this.compactor) this.lineErrorInCurrentEvent ||= isWholeObjectError(this.compactor.fields)
-        else this.checkDataLineForError(this.data)
+        this.lines = { error: false, unread: false, content: new AnswerContent(), finishReason: null }
+        this.readLine(this.data)
       }
-      if (this.dataLineCount > 0) this.appendData('\n')
+      if (this.dataLineCount > 0) this.data.append('\n')
       this.dataLineCount += 1
-      this.currentDataLine = this.dataLineCount > 1 && !this.lineErrorInCurrentEvent ? '' : null
+      this.readingLine = this.lines !== null
+      if (this.readingLine) this.line.reset()
     } else if (this.fieldName === 'event') {
       this.lineState = 'event'
       this.expectOptionalSpace = true
@@ -487,91 +574,91 @@ export class SseStreamTracker {
     this.expectOptionalSpace = false
   }
 
-  private appendData(text: string): void {
-    if (this.compactor) {
-      this.compactor.write(text)
-      return
-    }
-    if (this.data.length + text.length <= MAX_SSE_EVENT_CHARS) {
-      this.data += text
-      return
-    }
-    this.compactor = new OverflowJsonCompactor({ maxOutputChars: MAX_SSE_EVENT_CHARS, maxChoices: MAX_TRACKED_CHOICES })
-    this.compactor.write(this.data)
-    this.data = ''
-    this.compactor.write(text)
-  }
-
   /** The data of the event being read, decoded. */
   private readPendingData(): PendingData {
     if (this.dataLineCount === 0) return null
-    if (this.compactor?.overflowed) return { kind: 'overflow', fields: this.compactor.fields }
-    // A compacted object that is not one whole object (cut off, or with more after it) is not JSON.
-    if (this.compactor?.fields.isObject && !this.compactor.fields.closedObject) return null
-    const payload = (this.compactor ? this.compactor.output : this.data).trim()
+    const compactor = this.data.compactor
+    if (compactor?.overflowed) return { kind: 'overflow', fields: compactor.fields }
+    // A compacted object that is not one whole object (cut off, not valid JSON, or with more after it) is not JSON.
+    if (compactor?.fields.isObject && !compactor.fields.closedObject) return null
+    const payload = (compactor ? compactor.output : this.data.text).trim()
     if (payload === '[DONE]') return { kind: 'done' }
-    try {
-      const event = asObject(JSON.parse(payload))
-      return event ? { kind: 'json', event } : null
-    } catch {
-      // Not JSON: judge on the rest.
-      return null
-    }
+    // Not JSON: judge on the rest.
+    const event = parseObject(payload)
+    return event ? { kind: 'json', event } : null
   }
 
   /** A blank line: the event read so far is complete. */
   private dispatch(): void {
     const pending = this.readPendingData()
+    const failed = this.pendingPayloadHasError(pending)
+    if (failed) this.hasError = true
     if (pending?.kind === 'done') this.ended = true
     // Data that parses as one event is read as one: a line of it that parsed on its own is part of it.
     else if (pending?.kind === 'json') this.feedEvent(pending.event, this.eventName.trim())
-    else if (pending?.kind === 'overflow') this.dispatchUnreadable(pending.fields, this.pendingPayloadHasError(pending))
-    else if (this.pendingPayloadHasError(pending)) this.hasError = true
+    else if (pending?.kind === 'overflow') this.dispatchUnreadable(pending.fields, failed)
+    this.takeLines(pending)
     this.eventName = ''
     this.dataLineCount = 0
-    this.currentDataLine = null
-    this.lineCompactor = null
-    this.lineErrorInCurrentEvent = false
-    this.data = ''
-    this.compactor = null
+    this.readingLine = false
+    this.lines = null
+    this.data.reset()
+  }
+
+  /** The event's lines, each read on its own, count: its data is not one whole object. */
+  private linesStandAlone(pending: PendingData): boolean {
+    return pending === null || (pending.kind === 'overflow' && !pending.fields.closedObject)
   }
 
   /** Whether the event being read reports a failure in its data (an `event:` name is checked on its own). */
   private pendingPayloadHasError(pending: PendingData): boolean {
-    if (pending === null) return this.lineErrorInCurrentEvent
-    if (pending.kind === 'done') return false
+    if (this.lines?.error && this.linesStandAlone(pending)) return true
+    if (pending === null || pending.kind === 'done') return false
     if (pending.kind === 'json') return isStreamError(pending.event)
-    return hasOverflowPayloadError(pending.fields, this.lineErrorInCurrentEvent)
+    return hasOverflowPayloadError(pending.fields)
   }
 
-  /** The current `data:` line has ended: check it on its own, kept or read as it came. */
+  /** Keeps the text and finish reason the event's lines carried, when they count. */
+  private takeLines(pending: PendingData): void {
+    const lines = this.lines
+    if (!lines || !this.linesStandAlone(pending)) return
+    this.loose.merge(lines.content)
+    if (lines.unread) this.loose.answered = true
+    this.finishReason = lines.finishReason ?? this.finishReason
+  }
+
+  /** The current `data:` line has ended: read it on its own. */
   private finishCurrentDataLine(): void {
-    if (this.lineCompactor) {
-      if (isWholeObjectError(this.lineCompactor.fields)) this.lineErrorInCurrentEvent = true
-      this.lineCompactor = null
+    if (!this.readingLine) return
+    this.readingLine = false
+    this.readLine(this.line)
+  }
+
+  /** One `data:` line of an event with several, read on its own as one JSON object. */
+  private readLine(line: BoundedJson): void {
+    const lines = this.lines
+    if (!lines) return
+    if (line.compactor) {
+      // Too long to keep: only its fields were read. One whole object with no error in it counts as text.
+      const fields = line.compactor.fields
+      if (!fields.closedObject) return
+      if (hasOverflowPayloadError(fields)) lines.error = true
+      else lines.unread = true
       return
     }
-    if (this.currentDataLine !== null) this.checkDataLineForError(this.currentDataLine)
+    const text = line.text.trim()
+    // Not a whole JSON object on its own: part of one event spread over lines.
+    const event = text.startsWith('{') ? parseObject(text) : null
+    if (!event) return
+    if (isStreamError(event)) lines.error = true
+    lines.content.feed(event)
+    lines.finishReason = finishReasonOfEvent(event) ?? lines.finishReason
   }
 
-  /** One `data:` line of an event with several, read on its own: a JSON error object in it is the stream's error. */
-  private checkDataLineForError(line: string): void {
-    this.currentDataLine = null
-    const trimmed = line.trim()
-    if (this.lineErrorInCurrentEvent || !trimmed.startsWith('{')) return
-    try {
-      const event = asObject(JSON.parse(trimmed))
-      if (event && isStreamError(event)) this.lineErrorInCurrentEvent = true
-    } catch {
-      // Not a whole JSON object on its own: part of one event spread over lines.
-    }
-  }
-
-  /** One parsed event; `eventName` (its `event:` line) stands in for a `type` its data leaves out. */
+  /** One parsed event of the stream. */
   private feedEvent(data: Json, eventName: string): void {
-    const event = typeof data['type'] === 'string' || eventName.length === 0 ? data : { ...data, type: eventName }
+    const event = typedEvent(data, eventName)
     this.sawEvent = true
-    if (isStreamError(event)) this.hasError = true
     if (typeof event['type'] === 'string' && ANTHROPIC_STREAM_EVENTS.has(event['type'])) this.anthropicStream = true
     this.content.feed(event)
     if (endsStream(event)) this.ended = true
@@ -592,17 +679,16 @@ export class SseStreamTracker {
    * signal it was seen to carry. An error counts even in data that is not
    * whole JSON; anything else only in one whole object, as a parsed event.
    */
-  private dispatchUnreadable(fields: OverflowEventFields, payloadError: boolean): void {
+  private dispatchUnreadable(fields: OverflowEventFields, failed: boolean): void {
     const name = this.eventName.trim()
-    const type = fields.type ?? name
-    if (payloadError || isStreamErrorType(name)) {
+    if (failed || isStreamErrorType(name)) {
       this.sawEvent = true
-      this.hasError = true
       this.content.recognised = true
       this.ended = true
       return
     }
     if (!fields.closedObject) return
+    const type = fields.type ?? typeFromEventName(name)
     this.sawEvent = true
     if (fields.hasResponseOutput) this.content.recognised = true
     if (fields.sawToolCall) this.sawResponsesToolCall = true
@@ -650,24 +736,22 @@ export class SseStreamTracker {
       }
       return
     }
-    if (typeof type === 'string' && ANTHROPIC_STREAM_EVENTS.has(type)) this.anthropicStream = true
+    if (type !== null && ANTHROPIC_STREAM_EVENTS.has(type)) this.anthropicStream = true
     if (fields.sawToolCall) this.content.recognised = true
     if (mayCarryOutput || fields.sawToolCall) this.content.answered = true
   }
 }
 
-/**
- * An oversized event's data reports a failure: an error or `response.failed`
- * type, a top-level `error` object, or (`lineError`) one of its lines read on
- * its own, when the lines together are not one whole object.
- */
-function hasOverflowPayloadError(fields: OverflowEventFields, lineError = false): boolean {
-  return isStreamErrorType(fields.type) || fields.hasErrorObject || (lineError && !fields.closedObject)
+/** One parsed event with its type: its own, or the one its `event:` line gives it (`typeFromEventName`). */
+function typedEvent(data: Json, eventName: string): Json {
+  if (typeof data['type'] === 'string') return data
+  const type = typeFromEventName(eventName)
+  return type === null ? data : { ...data, type }
 }
 
-/** One `data:` line, read on its own, is one whole JSON object that reports a failure. */
-function isWholeObjectError(fields: OverflowEventFields): boolean {
-  return fields.closedObject && hasOverflowPayloadError(fields)
+/** An oversized event's data reports a failure: an error or `response.failed` type, or a top-level `error` object. */
+function hasOverflowPayloadError(fields: OverflowEventFields): boolean {
+  return isStreamErrorType(fields.type) || fields.hasErrorObject
 }
 
 /** One whole body read as a stream. */
@@ -677,22 +761,49 @@ export function summarizeStreamBody(contentType: string | undefined, body: Uint8
   return tracker.finish()
 }
 
+/** Whether an answer is empty (`SseStreamSummary.isEmpty`), and why it ended. */
+type AnswerReading = Pick<SseStreamSummary, 'isEmpty' | 'finishReason'>
+
+/** One whole JSON body. One that is not a JSON object, or is longer than is read, counts as an answer that does not say why it ended. */
+function readJsonBody(body: Uint8Array): AnswerReading {
+  const parsed = body.length > MAX_INSPECTED_ANSWER_BYTES ? null : parseJsonObject(body)
+  if (!parsed) return { isEmpty: false, finishReason: 'unknown' }
+  const content = new AnswerContent()
+  content.feed(parsed)
+  return { isEmpty: content.empty, finishReason: finishReasonOfEvent(parsed) ?? 'unknown' }
+}
+
+/** One whole body: a stream is read as one whatever its length, any other body as JSON. */
+export function readAnswerBody(contentType: string | undefined, body: Uint8Array): AnswerReading {
+  return isSseContentType(contentType) ? summarizeStreamBody(contentType, body) : readJsonBody(body)
+}
+
 /**
  * True when a 2xx inference response carried no text, no refusal and no tool call. A
  * response cut off at the output cap is not judged: the request's own
  * max_tokens may have caused it.
  */
 export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array): boolean {
-  if (isSseContentType(contentType)) return summarizeStreamBody(contentType, body).isEmpty
-  if (body.length > MAX_INSPECTED_ANSWER_BYTES) return false
-  const content = new AnswerContent()
-  try {
-    const parsed = asObject(JSON.parse(Buffer.from(body).toString('utf8')))
-    if (parsed) content.feed(parsed)
-  } catch {
-    return false
-  }
-  return content.recognised && !content.answered && !content.truncated
+  return readAnswerBody(contentType, body).isEmpty
+}
+
+/**
+ * The summary of a reply that came over the streaming transport, sent with
+ * `contentType`. One that was no SSE stream (sent as another type, or with no
+ * content type and no SSE event in it) may be one whole JSON body, which an
+ * upstream sends when it does not stream: whether it is empty and why it
+ * ended are then read from `body` as from any JSON body.
+ */
+export function summarizeStreamedReply(contentType: string | undefined, summary: SseStreamSummary, body: () => Uint8Array): SseStreamSummary {
+  const stream = contentType ? isSseContentType(contentType) : summary.streamState !== 'no_events'
+  if (stream) return summary
+  const whole = readJsonBody(body())
+  return streamSummary(
+    summary.hasError,
+    summary.streamState,
+    summary.isEmpty || whole.isEmpty,
+    summary.finishReason === 'unknown' ? whole.finishReason : summary.finishReason,
+  )
 }
 
 /** Receipt failures that can only be the seller's: the signed response differs from what arrived. */

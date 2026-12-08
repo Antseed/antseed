@@ -7,12 +7,54 @@
 /** The most characters of each JSON string a compacted event keeps. */
 const MAX_COMPACT_STRING_CHARS = 128
 
-/** The type of an OpenAI Responses output item that calls a tool. */
+/**
+ * The type of an OpenAI Responses output item that hands the turn back to the
+ * client to run a tool: the client answers it with the matching `*_output`
+ * item. A call the API runs itself (a web search, an MCP call) is none.
+ */
+const CLIENT_TOOL_CALL_TYPES = new Set(['function_call', 'custom_tool_call', 'computer_call', 'local_shell_call', 'shell_call', 'apply_patch_call'])
 export function isResponsesToolCallType(type: unknown): boolean {
-  return type === 'function_call' || type === 'custom_tool_call'
+  return typeof type === 'string' && CLIENT_TOOL_CALL_TYPES.has(type)
 }
-const STRING_SPECIAL = /["\\]/g
+/** What ends a run of plain string characters: the closing quote, an escape, or a control character (no JSON string has one raw). */
+const STRING_SPECIAL = /["\\\u0000-\u001f]/g
 const NON_WHITESPACE = /\S/g
+/** A JSON escape. */
+const JSON_ESCAPE = /^\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})$/
+const JSON_LITERALS = new Set(['true', 'false', 'null'])
+
+/** How far a JSON number has been read. */
+type NumberState = 'minus' | 'zero' | 'int' | 'point' | 'fraction' | 'exponent' | 'exponent-sign' | 'exponent-digits' | 'invalid'
+/** The states a number may end in. */
+const WHOLE_NUMBER_STATES = new Set<NumberState>(['zero', 'int', 'fraction', 'exponent-digits'])
+
+function isDigit(char: string): boolean {
+  return char >= '0' && char <= '9'
+}
+
+/** The state a number is in after its first character; null for a character that starts none (a literal's, or nothing JSON has). */
+function numberStart(char: string): NumberState | null {
+  if (char === '-') return 'minus'
+  if (char === '0') return 'zero'
+  return isDigit(char) ? 'int' : null
+}
+
+/** JSON's number grammar, a character at a time: a number of any length is checked in full. */
+function numberNext(state: NumberState, char: string): NumberState {
+  const digit = isDigit(char)
+  const exponent = char === 'e' || char === 'E'
+  switch (state) {
+    case 'minus': return char === '0' ? 'zero' : digit ? 'int' : 'invalid'
+    case 'zero': return char === '.' ? 'point' : exponent ? 'exponent' : 'invalid'
+    case 'int': return digit ? 'int' : char === '.' ? 'point' : exponent ? 'exponent' : 'invalid'
+    case 'point': return digit ? 'fraction' : 'invalid'
+    case 'fraction': return digit ? 'fraction' : exponent ? 'exponent' : 'invalid'
+    case 'exponent': return digit ? 'exponent-digits' : char === '+' || char === '-' ? 'exponent-sign' : 'invalid'
+    case 'exponent-sign': return digit ? 'exponent-digits' : 'invalid'
+    case 'exponent-digits': return digit ? 'exponent-digits' : 'invalid'
+    case 'invalid': return 'invalid'
+  }
+}
 
 function isHighSurrogate(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff
@@ -42,12 +84,15 @@ function decodeJsonEscape(escape: string): string {
 const MAX_TRACKED_DEPTH = 4
 /** The most raw characters of a key or of a string value read for `OverflowEventFields`; a longer one matches nothing. */
 const MAX_FIELD_VALUE_CHARS = 64
-/** The most characters of a number or literal read. */
+/** The most characters of a number or literal kept: enough for a choice's `index` and for any literal. */
 const MAX_SCALAR_CHARS = 32
 /** Fields no check reads, dropped from a compacted event: a chunk's `logprobs` can be far larger than its text. */
 const SKIPPED_FIELDS = new Set(['logprobs'])
 /** The keys whose string values `fields` reads: only these values, and keys, are decoded. */
 const TRACKED_STRING_VALUE_KEYS = new Set(['type', 'reason', 'stop_reason', 'finish_reason'])
+
+/** How much of an oversized event is kept: the characters of its compacted form, and the chat choices read from it. */
+export type OverflowLimits = { maxOutputChars: number; maxChoices: number }
 
 /** One chat choice of an oversized chunk. */
 export type OverflowChoice = { index: number; finishReason: string | null; recognised: boolean }
@@ -57,9 +102,9 @@ export interface OverflowEventFields {
   /** Its data is a JSON object. */
   isObject: boolean
   /**
-   * Its data is one whole JSON object and nothing after it, as far as this
-   * reads: brackets balance and match down to `MAX_TRACKED_DEPTH`. Only an
-   * error is read from an event that is not.
+   * Its data is one whole JSON object and nothing after it: valid JSON, as
+   * `JSON.parse` reads it (`JsonGrammar`). Only an error is read from an
+   * event that is not.
    */
   closedObject: boolean
   /** Its top-level `type`, wherever in the object it comes. */
@@ -98,10 +143,92 @@ type Frame = {
 /** A key too long to read: it matches no field. */
 const UNREAD_KEY = '\u0000'
 
+/** What JSON's grammar allows next. */
+type Expected = 'value' | 'value-or-close' | 'key-or-close' | 'key' | 'colon' | 'comma-or-close' | 'end'
+
+/**
+ * JSON's grammar, checked a token at a time: which token may follow which, in
+ * which container. Each method takes one token and says whether it may come
+ * there. Its memory grows only with how deep the text nests, a bit a level.
+ */
+class JsonGrammar {
+  private expected: Expected = 'value'
+  /** Whether each open container is an object, a bit each. */
+  private kinds = new Uint8Array(32)
+  private depth = 0
+
+  /** A string opens: a key where one is due, a value otherwise. */
+  string(): boolean {
+    if (this.expected === 'key' || this.expected === 'key-or-close') {
+      this.expected = 'colon'
+      return true
+    }
+    return this.value()
+  }
+
+  /** A value that is no container starts: a string, a number or a literal. */
+  value(): boolean {
+    if (!this.valueDue()) return false
+    this.valueEnded()
+    return true
+  }
+
+  open(object: boolean): boolean {
+    if (!this.valueDue()) return false
+    const at = this.depth
+    if (at >> 3 === this.kinds.length) {
+      const grown = new Uint8Array(this.kinds.length * 2)
+      grown.set(this.kinds)
+      this.kinds = grown
+    }
+    const bit = 1 << (at & 7)
+    this.kinds[at >> 3] = object ? this.kinds[at >> 3]! | bit : this.kinds[at >> 3]! & ~bit
+    this.depth += 1
+    this.expected = object ? 'key-or-close' : 'value-or-close'
+    return true
+  }
+
+  close(object: boolean): boolean {
+    if (this.innermost() !== object) return false
+    if (this.expected !== 'comma-or-close' && this.expected !== (object ? 'key-or-close' : 'value-or-close')) return false
+    this.depth -= 1
+    this.valueEnded()
+    return true
+  }
+
+  comma(): boolean {
+    if (this.expected !== 'comma-or-close') return false
+    this.expected = this.innermost() ? 'key' : 'value'
+    return true
+  }
+
+  colon(): boolean {
+    if (this.expected !== 'colon') return false
+    this.expected = 'value'
+    return true
+  }
+
+  /** Whether the innermost open container is an object; null with none open. */
+  private innermost(): boolean | null {
+    if (this.depth === 0) return null
+    const at = this.depth - 1
+    return (this.kinds[at >> 3]! & (1 << (at & 7))) !== 0
+  }
+
+  private valueDue(): boolean {
+    return this.expected === 'value' || this.expected === 'value-or-close'
+  }
+
+  private valueEnded(): void {
+    this.expected = this.depth === 0 ? 'end' : 'comma-or-close'
+  }
+}
+
 /**
  * The data of one SSE event too long to keep whole (a Responses API last
  * event repeats the whole answer), read to its end in memory that does not
- * grow with it, in one pass:
+ * grow with its length (only with how deep it nests, a bit a level), in one
+ * pass:
  *
  * - `output` is the same JSON with every string cut to its first
  *   `MAX_COMPACT_STRING_CHARS` characters, `logprobs` values dropped and no
@@ -129,8 +256,9 @@ export class OverflowJsonCompactor {
     sawToolCall: false,
   }
   private started = false
-  /** Something that is not JSON came: a bracket that does not match, or anything after the top value. */
+  /** Something that is not JSON came: a token where the grammar has none, a number, literal or escape that is none, or anything after the top value. */
   private malformed = false
+  private readonly grammar = new JsonGrammar()
   private inString = false
   /** A backslash escape inside a string, read so far. */
   private escape = ''
@@ -146,12 +274,14 @@ export class OverflowJsonCompactor {
   private untrackedDepth = 0
   /** The depth a dropped value (`SKIPPED_FIELDS`) opened at, while it is being skipped. */
   private skipDepth: number | null = null
-  /** A number or literal being read. */
+  /** A number or literal being read, up to `MAX_SCALAR_CHARS`. */
   private scalar: string | null = null
-  /** A scalar ended at whitespace: another scalar right after it is malformed JSON (`1 2`, `true false`). */
-  private scalarEndedBySpace = false
+  /** It is longer than that: no literal is. */
+  private scalarCut = false
+  /** How far it has been read as a number; null for one that did not start as a number. */
+  private number: NumberState | null = null
 
-  constructor(private readonly limits: { maxOutputChars: number; maxChoices: number }) {}
+  constructor(private readonly limits: OverflowLimits) {}
 
   write(text: string): void {
     let i = 0
@@ -165,12 +295,13 @@ export class OverflowJsonCompactor {
         this.escape += text[i]!
         i += 1
         if ((this.escape.length === 2 && this.escape[1] !== 'u') || this.escape.length === 6) {
+          this.check(JSON_ESCAPE.test(this.escape))
           this.stringUnit(this.escape, decodeJsonEscape(this.escape))
           this.escape = ''
         }
         continue
       }
-      // Plain characters up to the next quote or backslash.
+      // Plain characters up to the next quote, backslash or control character.
       STRING_SPECIAL.lastIndex = i
       const special = STRING_SPECIAL.exec(text)
       const stop = special ? special.index : text.length
@@ -178,7 +309,8 @@ export class OverflowJsonCompactor {
       if (!special) return
       i = stop + 1
       if (special[0] === '"') this.closeString()
-      else this.escape = '\\'
+      else if (special[0] === '\\') this.escape = '\\'
+      else this.fail()
     }
   }
 
@@ -199,10 +331,7 @@ export class OverflowJsonCompactor {
   /** One character outside a string. */
   private token(char: string): void {
     if (char === ' ' || char === '\n' || char === '\r' || char === '\t') {
-      if (this.scalar !== null) {
-        this.endScalar()
-        this.scalarEndedBySpace = true
-      }
+      this.endScalar()
       return
     }
     if (!this.started) {
@@ -215,27 +344,27 @@ export class OverflowJsonCompactor {
     }
     switch (char) {
       case '"':
-        this.scalarEndedBySpace = false
         this.endScalar()
+        this.check(this.grammar.string())
         this.emit('"')
         this.markResponseOutputItem()
         this.openString()
         return
       case '{':
       case '[':
-        this.scalarEndedBySpace = false
         this.endScalar()
+        this.check(this.grammar.open(char === '{'))
         this.openContainer(char === '{')
         return
       case '}':
       case ']':
-        this.scalarEndedBySpace = false
         this.endScalar()
+        this.check(this.grammar.close(char === '}'))
         this.closeContainer(char)
         return
       case ',': {
-        this.scalarEndedBySpace = false
         this.endScalar()
+        this.check(this.grammar.comma())
         this.emit(',')
         const frame = this.frames.at(-1)
         if (frame && this.untrackedDepth === 0) {
@@ -245,24 +374,26 @@ export class OverflowJsonCompactor {
         return
       }
       case ':': {
-        this.scalarEndedBySpace = false
         this.endScalar()
+        this.check(this.grammar.colon())
         this.emit(':')
         const frame = this.frames.at(-1)
         if (frame && this.untrackedDepth === 0) frame.expectKey = false
         return
       }
       default:
-        if (this.scalarEndedBySpace) {
-          this.scalarEndedBySpace = false
-          this.emit(' ')
-          this.fail()
-        }
         this.emit(char)
         if (this.scalar === null) {
+          this.check(this.grammar.value())
           this.markResponseOutputItem()
           this.scalar = char
-        } else if (this.scalar.length < MAX_SCALAR_CHARS) this.scalar += char
+          this.scalarCut = false
+          this.number = numberStart(char)
+        } else {
+          if (this.scalar.length < MAX_SCALAR_CHARS) this.scalar += char
+          else this.scalarCut = true
+          if (this.number !== null) this.number = numberNext(this.number, char)
+        }
     }
   }
 
@@ -287,7 +418,6 @@ export class OverflowJsonCompactor {
     if (parent && this.skipDepth === null) {
       if (this.frames.length === 1 && parent.key === 'error' && object) this.fields.hasErrorObject = true
       if (this.frames.length === 1 && parent.key === 'choices' && !object) this.fields.hasChoices = true
-      if (this.at('response') && parent.key === 'output' && !object) this.fields.hasResponseOutput = true
       if (parent.choice && object && (parent.key === 'delta' || parent.key === 'message')) parent.choice.recognised = true
     }
     if (this.untrackedDepth > 0 || this.frames.length >= MAX_TRACKED_DEPTH) {
@@ -303,6 +433,7 @@ export class OverflowJsonCompactor {
       expectKey: object,
       choice: isChoice && this.skipDepth === null ? { index: 0, finishReason: null, recognised: false } : null,
     })
+    if (this.skipDepth === null && this.frames.length === 3 && this.inResponseOutput()) this.fields.hasResponseOutput = true
   }
 
   private closeContainer(char: string): void {
@@ -331,10 +462,16 @@ export class OverflowJsonCompactor {
     this.fields.closedObject = false
   }
 
+  /** Something JSON must be, and was or was not. */
+  private check(valid: boolean): void {
+    if (!valid) this.fail()
+  }
+
   private endScalar(): void {
     if (this.scalar === null) return
     const scalar = this.scalar
     this.scalar = null
+    this.check(this.number !== null ? WHOLE_NUMBER_STATES.has(this.number) : !this.scalarCut && JSON_LITERALS.has(scalar))
     const frame = this.tracked()
     if (!frame?.choice) return
     if (frame.key !== 'index') return
@@ -391,19 +528,22 @@ export class OverflowJsonCompactor {
     }
   }
 
+  /** The tracked containers open with the top-level object, its `response` and that one's `output` array. */
+  private inResponseOutput(): boolean {
+    const [top, response, output] = this.frames
+    return top?.object === true && response?.object === true && response.parentKey === 'response'
+      && output?.object === false && output.parentKey === 'output'
+  }
+
   /** A value opening in `response.output`: it has an item. */
   private markResponseOutputItem(): void {
     if (this.fields.hasResponseOutputItems || this.tracked() === null) return
-    const [top, response, output] = this.frames
-    if (this.frames.length === 3 && top!.object && response!.object && response!.parentKey === 'response'
-      && !output!.object && output!.parentKey === 'output') this.fields.hasResponseOutputItems = true
+    if (this.frames.length === 3 && this.inResponseOutput()) this.fields.hasResponseOutputItems = true
   }
 
   /** The innermost container is an item of `response.output`. */
   private inResponseOutputItem(): boolean {
-    const [top, response, output, item] = this.frames
-    return this.frames.length === 4 && top!.object && response!.object && response!.parentKey === 'response'
-      && !output!.object && output!.parentKey === 'output' && item!.object
+    return this.frames.length === 4 && this.inResponseOutput() && this.frames[3]!.object
   }
 
   /** Raw characters of the current string, kept for `fields` while short. */

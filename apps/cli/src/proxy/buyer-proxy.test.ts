@@ -7951,6 +7951,39 @@ test('a stream that ends without its end signal counts against its seller, not a
   assert.equal(served[0]! + served[1]!, 1)
 })
 
+/** A whole Chat Completions answer as one JSON body: what an upstream sends when it does not stream. */
+const jsonAnswer = (content: string) => JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }] })
+const EMPTY_JSON_ANSWER = jsonAnswer('')
+const TEXT_JSON_ANSWER = jsonAnswer('a whole answer')
+/** One JSON object per `data:` line, with no blank line between them. */
+const EMPTY_LINE_DELIMITED_STREAM = 'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\ndata: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\ndata: [DONE]\n\n'
+
+test('an empty answer that is no SSE stream, sent over the streaming transport, counts against an automatically chosen seller', async (t) => {
+  for (const [label, body, headers] of [
+    ['JSON with no content type', EMPTY_JSON_ANSWER, {}],
+    ['JSON', EMPTY_JSON_ANSWER, { 'content-type': 'application/json' }],
+    ['a line-delimited stream', EMPTY_LINE_DELIMITED_STREAM, undefined],
+  ] as const) {
+    for (const pinned of [false, true]) {
+      const clock = makeTestClock()
+      const { cheap, pricier } = makeModelSellers()
+      const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+      ;(proxy as any)._node.sendRequestStream = streamingSeller([body], headers)
+      const results = spyOnDispatch(t, proxy)
+      const res = await invokeProxy(proxy, makeProxyRequest({
+        headers: { accept: 'text/event-stream', ...(pinned ? { 'x-antseed-pin-peer': cheap.peerId } : {}) },
+        body: { model: 'gpt-5', messages: [], stream: true },
+      }))
+      assert.equal(res.statusCode, 200, label)
+      // Empty by its shape: no answer of the seller's, so it does not become a chat's route.
+      assert.deepEqual(results, [{ done: true, outcome: 'empty' }], `${label}, ${pinned ? 'pinned' : 'chosen'}`)
+      // Only an automatically chosen seller has it counted against it: a pinned one has no other seller to compare with.
+      const failures = [cheap, pricier].reduce((sum, peer) => sum + (sellerHealthOf(proxy, peer, clock.now())?.failures ?? 0), 0)
+      assert.equal(failures, pinned ? 0 : 1, `${label}, ${pinned ? 'pinned' : 'chosen'}`)
+    }
+  }
+})
+
 const choiceFrame = (index: number, delta: object, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index, delta, finish_reason: finish }] })}\n\n`
 
 /** `routerSuccess`: what the router plugin is told, where the case checks it. */
@@ -7998,6 +8031,7 @@ const pinnedStreamCases: Array<{ name: string; frames: string[]; headers?: Recor
     routerSuccess: false,
   },
   { name: 'a stream sent without a content type and cut off also counts against its seller', frames: UNFINISHED_FRAMES, headers: {}, failures: 1, successes: 0 },
+  { name: 'a JSON answer with text sent over the streaming transport is its seller\'s answer', frames: [TEXT_JSON_ANSWER], headers: {}, failures: 0, successes: 1 },
   {
     name: 'a pinned seller whose chat stream ends unfinished after more than 4 MiB has it counted against it, and the router is told it failed',
     frames: [ROLE_FRAME, LONG_TEXT_FRAMES],
@@ -8172,22 +8206,16 @@ async function adaptedLongStream(t: TestContext, body: string) {
   const proxy = makeBuyerProxyWithPeers([peer], [peer])
   ;(proxy as any)._node.sendRequestStream = streamingSellerStub([body, ''])
   const results = spyOnDispatch(t, proxy)
-  const summaries: SseStreamSummary[] = []
-  const finish = SseStreamTracker.prototype.finish
-  SseStreamTracker.prototype.finish = function (this: SseStreamTracker) {
-    const summary = finish.call(this)
-    summaries.push(summary)
-    return summary
-  }
+  const finish = t.mock.method(SseStreamTracker.prototype, 'finish')
   try {
     const res = await invokeProxy(proxy, makeProxyRequest({
       path: '/v1/messages',
       headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': peer.peerId },
       body: { model: 'example-model', max_tokens: 4096, messages: [{ role: 'user', content: 'hello' }] },
     }))
-    return { res, results, summaries }
+    return { res, results, summaries: finish.mock.calls.map((call) => call.result as SseStreamSummary) }
   } finally {
-    SseStreamTracker.prototype.finish = finish
+    finish.mock.restore()
   }
 }
 

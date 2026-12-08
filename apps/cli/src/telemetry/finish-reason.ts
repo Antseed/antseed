@@ -4,22 +4,9 @@
  * Unrecognized shapes are `unknown`; an unfamiliar reason is `other`.
  */
 import type { FinishReason } from './buyer.js'
-import {
-  finishReasonOfEvent,
-  isSseContentType,
-  MAX_INSPECTED_ANSWER_BYTES,
-  summarizeStreamBody,
-} from '../proxy/response-quality.js'
+import { readAnswerBody } from '../proxy/response-quality.js'
 
 /** Why the answer ended; `unknown` when the body says nothing this recognizes. A stream is read whatever its length. */
 export function finishReasonFromBody(contentType: string | undefined, body: Uint8Array): FinishReason {
-  if (isSseContentType(contentType)) return summarizeStreamBody(contentType, body).finishReason
-  if (body.length === 0 || body.length > MAX_INSPECTED_ANSWER_BYTES) return 'unknown'
-  try {
-    const parsed = JSON.parse(Buffer.from(body).toString('utf8')) as unknown
-    const event = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null
-    return (event && finishReasonOfEvent(event)) ?? 'unknown'
-  } catch {
-    return 'unknown'
-  }
+  return readAnswerBody(contentType, body).finishReason
 }
