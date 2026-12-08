@@ -6261,10 +6261,12 @@ export class BuyerProxy {
         // Only the seller that accepted a video job knows its ID. Remember and
         // persist job ID -> seller so later retrieve requests (even
         // after a proxy restart) are pinned back to that seller.
+        // The route keeps the seller's own service id, not the alias the client asked for (a catalog id can
+        // merge differently named services), so a retrieve pins to a service the seller actually serves.
         if (videoRoute && recordVideoAcceptance(
           videoRoute,
           upstreamResponse,
-          { peerId: selectedPeer.peerId, provider: selectedRoutePlan.provider, service: requestedService },
+          { peerId: selectedPeer.peerId, provider: selectedRoutePlan.provider, service: selectedRoutePlan.serviceId ?? requestedService },
           this._resourceRoutes,
         )) {
           await this._persistResourceRoutes().catch(error => console.error('[proxy] Accepted video route was not persisted:', error))

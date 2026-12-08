@@ -1619,6 +1619,28 @@ test('native video retrieves use the buyer identity that created the job', async
   ])
 })
 
+test('native video retrieves pin the seller service id even when the job was created under an alias', async () => {
+  const peer = makePeer('a', ['fal'])
+  peer.providerServiceApiProtocols = { fal: { services: { 'vendor/video-model/text-to-video': ['fal-video'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], permissiveRouter())
+  ;(proxy as any)._persistResourceRoutes = async () => {}
+  const pinned: Array<{ path: string; service: string | undefined }> = []
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    pinned.push({ path: request.path, service: request.headers['x-antseed-service'] })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ request_id: 'job' })) }
+  }
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    pinned.push({ path: request.path, service: request.headers['x-antseed-service'] })
+    return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ status: 'PROCESSING' })) }
+  }
+  const queued = await invokeProxy(proxy, makeProxyRequest({ path: '/fal/v1/video/queue', body: { model: `${peer.peerId}@video-model-text-to-video`, prompt: 'cat' } }))
+  assert.equal(queued.statusCode, 200, queued.body)
+  const status = await invokeProxy(proxy, makeProxyRequest({ method: 'POST', path: '/fal/v1/video/retrieve', body: { model: `${peer.peerId}@video-model-text-to-video`, request_id: 'job' } }))
+  assert.equal(status.statusCode, 200, status.body)
+  assert.equal(pinned[1]?.path, '/fal/v1/video/retrieve')
+  assert.equal(pinned[1]?.service, 'vendor/video-model/text-to-video')
+})
+
 test('a video create passes the caller spend cap to the buyer and never to the seller', async () => {
   const peer = makePeer('a', ['venice'])
   peer.providerServiceApiProtocols = { venice: { services: { 'video-model': ['venice-video'] } } }
