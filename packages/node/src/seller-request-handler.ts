@@ -109,6 +109,11 @@ export function assertSingleRoutingService(providers: readonly Provider[]): void
   }
 }
 
+/** The key under which the same-name check groups one provider's service: the name, case-insensitive, and the service. */
+export function sameNameServiceKey(providerName: string, service: string): string {
+  return `${providerName.toLowerCase()}\u0000${service}`;
+}
+
 /**
  * Upstreams sharing a provider name must announce a service they both list
  * with the same terms: price, API protocols, unit billing models and
@@ -128,7 +133,7 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
         unitBilling: provider.serviceUnitBillingModels?.[service] ?? null,
         capabilities: comparableCapabilities(provider.serviceCapabilities?.[service]),
       });
-      const key = `${provider.name.toLowerCase()}\u0000${service}`;
+      const key = sameNameServiceKey(provider.name, service);
       const first = terms.get(key);
       if (!first) {
         terms.set(key, { provider, terms: announced });

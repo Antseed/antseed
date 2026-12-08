@@ -5,6 +5,7 @@ import { swapAuthHeader, validateRequestService } from './auth-swap.js';
 import Bottleneck from 'bottleneck';
 import { stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
+import { serviceAliasKey } from './service-alias.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
 
@@ -96,6 +97,17 @@ export interface RelayFallbackUpstream {
   services?: string[];
   /** Path rewrites for this upstream. Defaults to the primary's. */
   pathRewrite?: Record<string, string>;
+}
+
+/** The services a fallback serves, keyed as the relay reads a request's service; null serves every service. */
+function fallbackServiceKeys(services: readonly string[] | undefined): ReadonlySet<string> | null {
+  return services ? new Set(services.map(serviceAliasKey)) : null;
+}
+
+/** Whether the relay may send a request for `service` to this fallback upstream (the rule it picks fallbacks by). */
+export function fallbackServesService(fallback: Pick<RelayFallbackUpstream, 'services'>, service: string): boolean {
+  const keys = fallbackServiceKeys(fallback.services);
+  return keys === null || keys.has(serviceAliasKey(service));
 }
 
 /**
@@ -316,7 +328,7 @@ export class HttpRelay {
         serviceRewriteMap: config.serviceRewriteMap || fallback.serviceRewriteMap
           ? { ...config.serviceRewriteMap, ...fallback.serviceRewriteMap }
           : undefined,
-        services: fallback.services ? new Set(fallback.services.map((m) => m.trim().toLowerCase())) : null,
+        services: fallbackServiceKeys(fallback.services),
         pathRewrite: fallback.pathRewrite ?? config.pathRewrite,
         primary: false,
       })),

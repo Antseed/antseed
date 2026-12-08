@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
-import { HttpRelay, type RelayConfig, type RelayCallbacks } from './http-relay.js';
+import { HttpRelay, fallbackServesService, type RelayConfig, type RelayCallbacks } from './http-relay.js';
 import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpResponseChunk } from '@antseed/node';
 
 function makeRequest(overrides?: Partial<SerializedHttpRequest>): SerializedHttpRequest {
@@ -1480,6 +1480,14 @@ describe('HttpRelay', () => {
 
       expect(responses.map((res) => res.statusCode)).toEqual([429]);
       expect(calls().map((call) => call.url)).toEqual(['https://primary.example.com/v1/chat/completions']);
+    });
+
+    it('says which services a fallback serves by the rule the relay picks fallbacks by', () => {
+      const listed = { services: ['Kimi-K3.1-Pro '] };
+      expect(fallbackServesService(listed, 'kimi-k3.1-pro')).toBe(true);
+      expect(fallbackServesService(listed, ' KIMI-K3.1-PRO')).toBe(true);
+      expect(fallbackServesService(listed, 'glm-5')).toBe(false);
+      expect(fallbackServesService({}, 'glm-5')).toBe(true);
     });
 
     it('tries a failed upstream last until its cooldown ends, per service', async () => {

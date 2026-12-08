@@ -1598,3 +1598,65 @@ interface SerializedChunk {
   done: boolean;
   text: string;
 }
+
+describe('reasoning efforts from the Codex model list', () => {
+  function codexProvider(extra: Record<string, string> = {}) {
+    const authFile = writeAuthFile({
+      tokens: {
+        access_token: makeJwt({
+          exp: Math.floor(Date.now() / 1000) + 3600,
+          'https://api.openai.com/auth': { chatgpt_account_id: 'acct-jwt' },
+        }),
+      },
+    });
+    const provider = plugin.createProvider({ OPENAI_RESPONSES_AUTH_FILE: authFile, ANTSEED_ALLOWED_SERVICES: 'gpt-x', ...extra });
+    return { provider, cleanup: () => rmSync(dirname(authFile), { recursive: true, force: true }) };
+  }
+
+  it('fills the levels when the host asks, with the relay token and account, and reads nothing before', async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => new Response(JSON.stringify({
+      models: [
+        { slug: 'gpt-x', supported_reasoning_levels: [{ effort: 'low', description: 'Fast' }, { effort: 'xhigh', description: 'Deep' }] },
+        { slug: 'gpt-other', supported_reasoning_levels: [{ effort: 'medium' }] },
+      ],
+    }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    const { provider, cleanup } = codexProvider();
+    try {
+      expect(fetchMock).not.toHaveBeenCalled();
+      await provider.fillCapabilities!();
+      expect(provider.serviceCapabilities?.['gpt-x']).toEqual({ reasoning: true, reasoningEfforts: ['low', 'xhigh'] });
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(new URL(url).pathname).toBe('/backend-api/codex/models');
+      expect(new URL(url).searchParams.get('client_version')).toMatch(/^\d+\.\d+\.\d+$/);
+      const headers = init.headers as Record<string, string>;
+      expect(headers['chatgpt-account-id']).toBe('acct-jwt');
+      expect(headers.authorization).toMatch(/^Bearer /);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('leaves capabilities unchanged and logs one line when the list has another shape', async () => {
+    globalThis.fetch = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ data: [] }), { status: 200 })) as unknown as typeof fetch;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { provider, cleanup } = codexProvider();
+    try {
+      await provider.fillCapabilities!();
+      expect(provider.serviceCapabilities?.['gpt-x']).toBeUndefined();
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('offers no fill when every list is configured', () => {
+    const { provider, cleanup } = codexProvider({ ANTSEED_SERVICE_CAPABILITIES_JSON: JSON.stringify({ 'gpt-x': { reasoningEfforts: ['high'] } }) });
+    try {
+      expect(provider.fillCapabilities).toBeUndefined();
+    } finally {
+      cleanup();
+    }
+  });
+});
+
