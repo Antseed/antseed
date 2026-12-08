@@ -584,13 +584,13 @@ async function setRoleScopedValue(
  * Applies `edit` to the config's seller providers, refuses it as `assertNoNewSellerServiceProblems` does (an invalid config
  * too), and saves it. Returns the warnings about the edit, to print after reporting it.
  */
-async function saveSellerProvidersEdit(configPath: string, config: AntseedConfig, edit: (providers: AntseedConfig['seller']['providers']) => string[] | void): Promise<string[]> {
+async function saveSellerProvidersEdit(configPath: string, config: AntseedConfig, edit: (providers: AntseedConfig['seller']['providers']) => void): Promise<string[]> {
   const before = structuredClone(config.seller.providers);
-  const editWarnings = edit(config.seller.providers) ?? [];
+  edit(config.seller.providers);
   assertValidConfig(config);
   const warnings = assertNoNewSellerServiceProblems(before, config.seller.providers);
   await saveConfig(configPath, config);
-  return [...editWarnings, ...warnings];
+  return warnings;
 }
 
 /**
