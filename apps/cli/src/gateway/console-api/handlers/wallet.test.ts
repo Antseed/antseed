@@ -476,8 +476,9 @@ test('GET rewards with fresh=1 keeps the last value when the chain cannot be rea
   const forced = await call(router, 'GET', '/workspaces/ws_team/rewards?fresh=1', member) as Rewards
   assert.equal(forced.pendingAnts, '2.5')
   assert.equal(forced.stale, true)
-  // Plain reads keep the cached value, and neither they nor another fresh read retry the chain during the backoff.
-  assert.equal((await call(router, 'GET', '/workspaces/ws_team/rewards', member) as Rewards).pendingAnts, '2.5')
+  // Plain reads keep the cached value marked stale, and neither they nor another fresh read retry the chain during the backoff.
+  const plain = await call(router, 'GET', '/workspaces/ws_team/rewards', member) as Rewards
+  assert.deepEqual([plain.pendingAnts, plain.stale], ['2.5', true])
   assert.equal((await call(router, 'GET', '/workspaces/ws_team/rewards?fresh=1', member) as Rewards).pendingAnts, '2.5')
   assert.equal(calls, 2)
 })

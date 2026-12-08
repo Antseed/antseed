@@ -255,7 +255,7 @@ export function createApiClient(fetchImpl: FetchLike = (input, init) => fetch(in
       channels: (workspaceId: string, all = false, fresh = false) =>
         get<Channel[]>(`/workspaces/${id(workspaceId)}/channels`, { all: all ? 1 : undefined, fresh: fresh ? 1 : undefined }),
       closeChannel: (workspaceId: string, peerId: string, channelId: string) => post<{ ok: true }>(`/workspaces/${id(workspaceId)}/channels/close`, { peerId, channelId }),
-      /** `fresh` re-reads the rewards from the chain now (after a claim). */
+      /** `fresh` requests a chain refresh after a claim, subject to the gateway's per-wallet cooldown and RPC backoff. */
       rewards: (workspaceId: string, fresh = false) =>
         get<Rewards>(`/workspaces/${id(workspaceId)}/rewards`, { fresh: fresh ? 1 : undefined }),
       /** Stakers sharing their stake with the workspace buyer for staked free-tier allowances. */

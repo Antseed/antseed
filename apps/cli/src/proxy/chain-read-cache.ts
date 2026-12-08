@@ -19,13 +19,13 @@ export interface ReadOptions {
   ttlMs: number
   /** Serve a value up to this much past its TTL immediately, refreshing it in the background. */
   staleWhileRevalidateMs?: number
-  /** Ignore a cached value younger than the TTL (still shares an in-flight load). */
-  force?: boolean
   /**
-   * With `force`: a load already in flight started before this call and may predate the change the
-   * caller is waiting for, so wait for it and load once more. Every such call shares that one load.
+   * Ignore a cached value younger than the TTL. `true` shares a load already in flight;
+   * `'after-in-flight'` treats that load as too old (it may predate the change the caller waits
+   * for), so it waits for it and loads once more, unless that load failed and the backoff holds.
+   * Every such call shares that one load.
    */
-  afterInFlight?: boolean
+  force?: boolean | 'after-in-flight'
   /** False: a failed refresh is an error, never the last value (for reads that must not be stale). */
   serveStaleOnError?: boolean
   /** Overrides the cache's `errorRetryMs` for this read. */
@@ -37,7 +37,7 @@ interface Entry {
   fetchedAt: number
   hasValue: boolean
   loading: Promise<unknown> | null
-  /** The load queued behind `loading` by an `afterInFlight` read. */
+  /** The load queued behind `loading` by an `'after-in-flight'` read. */
   followUp: Promise<unknown> | null
   failedAt: number | null
   error: unknown
@@ -58,7 +58,8 @@ export class ChainReadCache {
   async read<T>(key: string, options: ReadOptions, load: () => Promise<T>): Promise<CachedRead<T>> {
     const entry = this.entry(key)
     const now = this.now()
-    const fresh = entry.hasValue && now - entry.fetchedAt < options.ttlMs
+    // A value whose last refresh failed is not fresh: it is served stale during the backoff, then refreshed.
+    const fresh = entry.hasValue && entry.failedAt === null && now - entry.fetchedAt < options.ttlMs
     if (fresh && !options.force) return { value: entry.value as T, stale: false, fetchedAt: entry.fetchedAt }
     const staleOnError = options.serveStaleOnError !== false
     const recentlyFailed = entry.failedAt !== null && now - entry.failedAt < (options.errorRetryMs ?? this.errorRetryMs)
@@ -66,10 +67,12 @@ export class ChainReadCache {
       if (entry.hasValue && staleOnError) return { value: entry.value as T, stale: true, fetchedAt: entry.fetchedAt }
       throw entry.error
     }
-    const loading = options.force && options.afterInFlight && entry.loading
-      ? this.followUp(key, entry, load)
+    const retryMs = options.errorRetryMs ?? this.errorRetryMs
+    const loading = options.force === 'after-in-flight' && entry.loading
+      ? this.followUp(key, entry, load, retryMs)
       : this.start(key, entry, load)
-    if (entry.hasValue && !options.force && now - entry.fetchedAt < options.ttlMs + (options.staleWhileRevalidateMs ?? 0)) {
+    // After a failed refresh, wait for this one: answering at once would present the old value as current.
+    if (entry.hasValue && entry.failedAt === null && !options.force && now - entry.fetchedAt < options.ttlMs + (options.staleWhileRevalidateMs ?? 0)) {
       loading.catch(() => {})
       return { value: entry.value as T, stale: false, fetchedAt: entry.fetchedAt, revalidating: true }
     }
@@ -125,12 +128,14 @@ export class ChainReadCache {
   }
 
   /** One load after the one in flight settles, shared by every caller that asks before it starts. */
-  private followUp(key: string, entry: Entry, load: () => Promise<unknown>): Promise<unknown> {
+  private followUp(key: string, entry: Entry, load: () => Promise<unknown>, retryMs: number): Promise<unknown> {
     if (entry.followUp) return entry.followUp
     const prior = entry.loading
     const followUp = (async () => {
       await prior?.catch(() => {})
       entry.followUp = null
+      // The load in flight failed: keep its backoff instead of asking the chain again at once.
+      if (entry.failedAt !== null && this.now() - entry.failedAt < retryMs) throw entry.error
       return this.start(key, entry, load, prior)
     })()
     entry.followUp = followUp
