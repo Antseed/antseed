@@ -7540,61 +7540,6 @@ test(`an untimed attempt to a silent seller still fails over at the seller's own
   assert.match(sellerHealthOf(proxy, cheap, clock.now()).lastFailureReason, /no answer within 30s/)
 })
 
-test('the last seller left keeps its own deadline while a seller kept back for a short retry-after can still answer', async (t) => {
-  const { clock, cheap, pricier, proxy } = proxyWithSeller(t)
-  for (let i = 0; i < 3; i += 1) {
-    (proxy as any)._recordSellerSuccess(pricier.peerId, 'gpt-5', { firstTokenMs: 1_000, streamMs: 1_000, outputTokens: 1_000_000, streamed: true })
-  }
-  const attempts: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
-    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'pricier')
-    options.onSellerStart?.(Date.now())
-    if (peer.peerId === pricier.peerId) await abortableSleep(5 * 60_000, options.signal)
-    else if (attempts.length === 1) return tooManyRequests(request.requestId, '5', 'rate_limited')
-    return jsonResponse(request.requestId, 200, answer())
-  }
-
-  const res = await invokeOnSellerDeadlineClock(t, proxy)
-
-  assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: ['cheap', 'pricier', 'cheap'] })
-  assert.match(sellerHealthOf(proxy, pricier, clock.now()).lastFailureReason, /no answer within 30s/)
-})
-
-test('the last free seller keeps the full timeout when the seller kept back for a short retry-after needs funds', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-  const clock = makeTestClock()
-  const { cheap, pricier } = makeModelSellers()
-  const free = makePeer('d', ['openai'])
-  const zero = { inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
-  free.providerPricing = { openai: { defaults: zero, services: { 'gpt-5': zero } } }
-  free.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } }
-  // Ordered by trust (no routing preferences): the two paid sellers first, the free one last.
-  cheap.reputationScore = 90
-  pricier.reputationScore = 85
-  free.reputationScore = 50
-  const proxy = makeBuyerProxyWithPeers([cheap, pricier, free], [cheap, pricier, free], permissiveRouter(), clock.now)
-  for (let i = 0; i < 3; i += 1) {
-    (proxy as any)._recordSellerSuccess(free.peerId, 'gpt-5', { firstTokenMs: 1_000, streamMs: 1_000, outputTokens: 1_000_000, streamed: true })
-  }
-  const attempts: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
-    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : peer.peerId === pricier.peerId ? 'pricier' : 'free')
-    options.onSellerStart?.(Date.now())
-    if (peer.peerId === cheap.peerId) return tooManyRequests(request.requestId, '5', 'rate_limited')
-    if (peer.peerId === pricier.peerId) {
-      const refused = jsonResponse(request.requestId, 402, { error: { message: 'no deposits' } })
-      return { ...refused, headers: { ...refused.headers, [ANTSEED_FAULT_ATTRIBUTION_HEADER]: 'buyer' } }
-    }
-    // Past the free seller's own 30 s deadline, within the full timeout.
-    await abortableSleep(35_000, options.signal)
-    return jsonResponse(request.requestId, 200, answer())
-  }
-
-  const res = await invokeOnSellerDeadlineClock(t, proxy)
-
-  assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: ['cheap', 'pricier', 'free'] })
-})
-
 test(`the seller's own deadline stops while the buyer negotiates its 402`, async (t) => {
   const { clock, cheap, proxy } = proxyWithSeller(t)
   const attempts: string[] = []
@@ -7752,7 +7697,7 @@ const tooManyRequests = (requestId: string, retryAfter: string, code = 'buyer_us
   return { ...response, headers: { ...response.headers, 'retry-after': retryAfter } }
 }
 
-test('a seller\'s 429 with a retry-after longer than the buyer waits is not retried while another seller is left', async () => {
+test('a seller\'s 429 with a retry-after of more than 10 seconds is not retried while another seller is left', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
@@ -7921,44 +7866,6 @@ test('a seller drawn to share traffic but asked to retry later leaves the draw t
   assert.deepEqual({ first, second: attempts }, { first: ['middle', 'cheap (new channel)'], second: ['pricier'] })
 })
 
-// The seller tried instead fails, or refuses the request (a client error, returned
-// at once from the last seller unless another is still to be asked).
-for (const fallback of [
-  { name: 'fails', status: 503, message: 'upstream down' },
-  { name: 'refuses the request', status: 422, message: 'unsupported parameter' },
-]) {
-  test(`a seller kept back for a short retry-after is asked again when the seller tried instead ${fallback.name}`, async (t) => {
-    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-    const clock = makeTestClock()
-    const { cheap, extra } = makeModelSellers()
-    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
-    const attempts: string[] = []
-    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-      attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-      if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, fallback.status, { error: { message: fallback.message } })
-      return attempts.length === 1 ? tooManyRequests(request.requestId, '3', 'rate_limited') : jsonResponse(request.requestId, 200, answer())
-    }
-    const res = await invokeOnSellerDeadlineClock(t, proxy)
-    assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: ['cheap', 'extra', 'cheap'] })
-  })
-}
-
-test('a seller is still asked again for a short retry-after when every seller after it fails verification', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
-  const clock = makeTestClock()
-  const { cheap, extra } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  ;(proxy as any)._verifier = { require: true, prefer: ['antseed-verifier'] }
-  ;(proxy as any)._verifyPeer = async (peer: PeerInfo) => ({ ok: peer.peerId === cheap.peerId, verified: peer.peerId === cheap.peerId })
-  const attempts: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
-    return attempts.length === 1 ? tooManyRequests(request.requestId, '3', 'rate_limited') : jsonResponse(request.requestId, 200, answer())
-  }
-  const res = await invokeOnSellerDeadlineClock(t, proxy)
-  assert.deepEqual({ status: res.statusCode, attempts }, { status: 200, attempts: ['cheap', 'cheap'] })
-})
-
 test('an answer to a request sent before a seller asked to retry later leaves that mark', async () => {
   const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
@@ -8031,6 +7938,25 @@ test('a seller tried last for its retry-after still serves when the others fail,
   extraDown = false
   assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
   assert.deepEqual(attempts, ['cheap', 'extra', 'extra', 'cheap', 'cheap'])
+})
+
+test('a seller asking to retry in 10 seconds or less is asked again as before while another seller is left', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+    return attempts.length === 1 ? tooManyRequests(request.requestId, '5', 'rate_limited') : jsonResponse(request.requestId, 200, answer())
+  }
+  const res = await invokeOnSellerDeadlineClock(t, proxy)
+  // Its answer to the retry ends the mark its 429 set, so it is first again.
+  const next = await invokeOnSellerDeadlineClock(t, proxy)
+  assert.deepEqual(
+    { status: res.statusCode, next: next.statusCode, attempts },
+    { status: 200, next: 200, attempts: ['cheap', 'cheap', 'cheap'] },
+  )
 })
 
 test('the only seller is asked again for a short retry-after, and not for a long one', async (t) => {
