@@ -360,9 +360,9 @@ function toUSDCBaseUnits(value: string | undefined, fallbackBaseUnits: string): 
 }
 
 /**
- * The idle-settle threshold in base units. `--min-settle-delta` is decimal USDC and is parsed
- * exactly, like every other USDC amount the CLI reads; it overrides the config's base-unit string.
- * Throws when the flag is not a positive amount with at most 6 decimals.
+ * Convert a positive --min-settle-delta value from decimal USDC to base units without rounding;
+ * reject values with more than six decimal places. If the flag is omitted, use the config's
+ * base-unit string or the node default.
  */
 export function resolveMinSettleDelta(flag: string | undefined, configured: string | undefined): string {
   if (flag === undefined) return configured ?? DEFAULT_MIN_SETTLE_DELTA_STR

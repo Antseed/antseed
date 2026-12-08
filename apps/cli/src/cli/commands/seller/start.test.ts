@@ -28,6 +28,7 @@ test('media runtime configuration maps each seller endpoint to its credentials a
     }
   }
 });
+import { DEFAULT_MIN_SETTLE_DELTA_STR } from '@antseed/node/payments';
 import { createDefaultConfig } from '../../../config/defaults.js';
 import { resolveEffectiveSellerConfig } from '../../../config/effective.js';
 import { requireCryptoConfig, resolveBaseFallbackRpcUrls, resolveBaseRpcUrlOverride } from '../../payment-utils.js';
@@ -492,7 +493,7 @@ test('resolveMinSettleDelta parses --min-settle-delta exactly and rejects amount
   assert.equal(resolveMinSettleDelta('.5', undefined), '500000');
   // Without the flag the config's base-unit string applies, then the node default.
   assert.equal(resolveMinSettleDelta(undefined, '7000'), '7000');
-  assert.equal(resolveMinSettleDelta(undefined, undefined), '2000');
+  assert.equal(resolveMinSettleDelta(undefined, undefined), DEFAULT_MIN_SETTLE_DELTA_STR);
   // Below one base unit: rounded to 0, it would settle every delta.
   assert.throws(() => resolveMinSettleDelta('0.0000004', undefined), /at most 6 decimals/);
   // Trailing text and a decimal comma were read as the number before them.
