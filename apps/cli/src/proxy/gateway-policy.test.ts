@@ -383,6 +383,21 @@ test('a served request names its seller\'s rank and how it was picked, and a fai
   assert.equal(next?.routeChainPosition, 2)
 })
 
+test('a seller kept back for a short retry-after that answers after another seller failed is reported as a failover', async (t) => {
+  const h = await startHarness(t, [cheap, pricey])
+  let cheapCalls = 0
+  ;(h.proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    if (peer.peerId === cheap.peerId) cheapCalls += 1
+    const status = peer.peerId === pricey.peerId ? 503 : cheapCalls === 1 ? 429 : 200
+    const headers: Record<string, string> = { 'content-type': 'application/json', ...(status === 429 ? { 'retry-after': '3' } : {}) }
+    return { requestId: request.requestId, statusCode: status, headers, body: Buffer.from('{}') }
+  }
+  const res = await chat(h, withPolicy({ modelRoutes: { 'gpt-5': { peerIds: [cheap.peerId, pricey.peerId] } } }))
+  const served = decodeServedSelection(res.headers.get(ROUTE_SELECTION_HEADER) ?? undefined)
+  assert.equal(res.status, 200)
+  assert.deepEqual({ rank: served?.rank, attempt: served?.attempt, pick: served?.pick }, { rank: 1, attempt: 1, pick: 'failover' })
+})
+
 test('a malformed or oversized route-selection header decodes to null', () => {
   assert.equal(decodeServedSelection(undefined), null)
   assert.equal(decodeServedSelection('!!'), null)
