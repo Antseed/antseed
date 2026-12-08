@@ -455,6 +455,22 @@ test('GET rewards maps buyer rewards and caches them for 5 min, then refreshes i
   await rejectsWith(call(router, 'GET', '/workspaces/ws_team/rewards', outsider), 403)
 })
 
+test('GET rewards with fresh=1 re-reads the chain instead of serving the cache', async () => {
+  const now = 1_700_000_000_000
+  let pending = '2000000000000000000'
+  const router = setup({
+    resolveChain: async () => CHAIN,
+    readRewards: async () => rewardsView(pending),
+  }, () => now)
+  const first = await call(router, 'GET', '/workspaces/ws_team/rewards', member) as Rewards
+  assert.equal(first.pendingAnts, '2.5')
+  pending = '0'
+  assert.equal((await call(router, 'GET', '/workspaces/ws_team/rewards', member) as Rewards).pendingAnts, '2.5')
+  const fresh = await call(router, 'GET', '/workspaces/ws_team/rewards?fresh=1', member) as Rewards
+  assert.equal(fresh.pendingAnts, '0.5')
+  assert.equal(fresh.stale, undefined)
+})
+
 test('GET rewards backs off after a failed read instead of retrying the chain on every request', async () => {
   let now = 1_700_000_000_000
   let calls = 0

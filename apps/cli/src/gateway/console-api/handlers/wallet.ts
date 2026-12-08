@@ -458,6 +458,8 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     if (!address) address = mapBalances(await buyerJson(buyer, withIdentity('/_antseed/balances', ws.buyerIdentity))).address
     if (!address) throw new ConsoleError(409, 'wallet_unavailable', 'This workspace has no wallet address yet.')
     const owner = address
+    // `fresh=1` (after a claim) drops the cached read so the page sees the chain's new state at once.
+    if (request.query.get('fresh') === '1') chainCache.invalidate(`rewards:${owner.toLowerCase()}`)
     try {
       // Five-minute cache; a page visit within ten minutes is answered at once while it refreshes.
       const read = await chainCache.read(`rewards:${owner.toLowerCase()}`, { ttlMs: REWARDS_TTL_MS, staleWhileRevalidateMs: REWARDS_TTL_MS },

@@ -66,7 +66,7 @@ export default function Rewards() {
                     <RewardsClaim rewards={data} chain={info} onDone={() => {
                       toast('Rewards claimed')
                       setClaiming(false)
-                      void queryClient.invalidateQueries({ queryKey: qk.rewards(workspace.id) })
+                      void queryClient.fetchQuery({ queryKey: qk.rewards(workspace.id), queryFn: () => api.wallet.rewards(workspace.id, true), staleTime: 0 }).catch(() => undefined)
                     }} />
                   </Suspense>
                 )}

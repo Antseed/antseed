@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Gateway console, CLI: the Rewards page no longer keeps showing "Ready to claim" after a claim went through. The gateway keeps a rewards read for up to 10 minutes and did not drop it when a claim finished, so the page refetched the old amount. The console now asks for a fresh read after a claim (`GET /workspaces/:id/rewards?fresh=1`), which the gateway answers from the chain.
+
 ## 2026-12-08 — CLI 0.1.275, Node 0.2.202
 
 ### Packages
