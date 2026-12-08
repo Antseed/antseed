@@ -148,6 +148,8 @@ export class OverflowJsonCompactor {
   private skipDepth: number | null = null
   /** A number or literal being read. */
   private scalar: string | null = null
+  /** A scalar ended at whitespace: another scalar right after it is malformed JSON (`1 2`, `true false`). */
+  private scalarEndedBySpace = false
 
   constructor(private readonly limits: { maxOutputChars: number; maxChoices: number }) {}
 
@@ -197,7 +199,10 @@ export class OverflowJsonCompactor {
   /** One character outside a string. */
   private token(char: string): void {
     if (char === ' ' || char === '\n' || char === '\r' || char === '\t') {
-      this.endScalar()
+      if (this.scalar !== null) {
+        this.endScalar()
+        this.scalarEndedBySpace = true
+      }
       return
     }
     if (!this.started) {
@@ -210,6 +215,7 @@ export class OverflowJsonCompactor {
     }
     switch (char) {
       case '"':
+        this.scalarEndedBySpace = false
         this.endScalar()
         this.emit('"')
         this.markResponseOutputItem()
@@ -217,15 +223,18 @@ export class OverflowJsonCompactor {
         return
       case '{':
       case '[':
+        this.scalarEndedBySpace = false
         this.endScalar()
         this.openContainer(char === '{')
         return
       case '}':
       case ']':
+        this.scalarEndedBySpace = false
         this.endScalar()
         this.closeContainer(char)
         return
       case ',': {
+        this.scalarEndedBySpace = false
         this.endScalar()
         this.emit(',')
         const frame = this.frames.at(-1)
@@ -236,6 +245,7 @@ export class OverflowJsonCompactor {
         return
       }
       case ':': {
+        this.scalarEndedBySpace = false
         this.endScalar()
         this.emit(':')
         const frame = this.frames.at(-1)
@@ -243,6 +253,11 @@ export class OverflowJsonCompactor {
         return
       }
       default:
+        if (this.scalarEndedBySpace) {
+          this.scalarEndedBySpace = false
+          this.emit(' ')
+          this.fail()
+        }
         this.emit(char)
         if (this.scalar === null) {
           this.markResponseOutputItem()

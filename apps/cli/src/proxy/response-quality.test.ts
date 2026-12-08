@@ -370,6 +370,11 @@ test('an oversized last event that is not one whole JSON object does not end the
   // An error is still seen in a payload that is not whole JSON.
   const failed = JSON.stringify({ type: 'response.failed', response: { status: 'failed', output: extraMeta(20_000) } })
   assert.equal(summarize(deltas + `data: ${failed}x\n\n`).hasError, true)
+  // Whitespace between two scalars in a compactable or overflowed last event stays malformed.
+  const compactableBad = `{"type":"response.completed","sequence_number":1 2,"response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"${'x'.repeat(80 * 1024)}"}]}]}}`
+  assert.equal(summarize(deltas + `data: ${compactableBad}\n\n`).streamState, 'unfinished', 'compactable invalid scalar')
+  const overflowBad = `{"type":"response.completed","sequence_number":1 2,"response":{"status":"completed","output":${JSON.stringify(extraMeta(20_000))}}}`
+  assert.equal(summarize(deltas + `data: ${overflowBad}\n\n`).streamState, 'unfinished', 'overflowed invalid scalar')
 })
 
 test('an event whose data leaves out its type is read by its event name', () => {
