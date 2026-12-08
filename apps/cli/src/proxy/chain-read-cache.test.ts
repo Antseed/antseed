@@ -77,15 +77,15 @@ test('set, force and invalidate', async () => {
   assert.equal(loads, 1)
 })
 
-test('afterInFlight waits for the load in flight and shares one more load', async () => {
+test("force 'after-in-flight' waits for the load in flight and shares one more load", async () => {
   const cache = new ChainReadCache()
   let release: () => void = () => {}
   const held = new Promise<void>((resolve) => { release = resolve })
   let loads = 0
   const load = async () => { loads++; const n = loads; if (n === 1) await held; return n }
   const first = cache.read('k', { ttlMs: 100 }, load)
-  const forced = cache.read('k', { ttlMs: 100, force: true, afterInFlight: true }, load)
-  const shared = cache.read('k', { ttlMs: 100, force: true, afterInFlight: true }, load)
+  const forced = cache.read('k', { ttlMs: 100, force: 'after-in-flight' }, load)
+  const shared = cache.read('k', { ttlMs: 100, force: 'after-in-flight' }, load)
   // Plain force still joins the load in flight.
   const joined = cache.read('k', { ttlMs: 100, force: true }, load)
   release()
@@ -95,4 +95,37 @@ test('afterInFlight waits for the load in flight and shares one more load', asyn
   assert.equal((await shared).value, 2)
   assert.equal(loads, 2)
   assert.equal((await cache.read('k', { ttlMs: 100 }, load)).value, 2)
+})
+
+test('a value whose refresh failed is served stale during the backoff and refreshed after it, within its TTL', async () => {
+  let now = 0
+  const cache = new ChainReadCache({ now: () => now, errorRetryMs: 30 })
+  let fail = false
+  let loads = 0
+  const load = async () => { loads++; if (fail) throw new Error('rpc down'); return loads }
+  assert.equal((await cache.read('k', { ttlMs: 1_000 }, load)).value, 1)
+  fail = true
+  const forced = await cache.read('k', { ttlMs: 1_000, force: true }, load)
+  assert.deepEqual([forced.value, forced.stale], [1, true])
+  now += 10
+  const during = await cache.read('k', { ttlMs: 1_000 }, load)
+  assert.deepEqual([during.value, during.stale, loads], [1, true, 2])
+  fail = false
+  now += 30
+  const after = await cache.read('k', { ttlMs: 1_000 }, load)
+  assert.deepEqual([after.value, after.stale, loads], [3, false, 3])
+})
+
+test("force 'after-in-flight' keeps the backoff when the load in flight fails", async () => {
+  const cache = new ChainReadCache({ errorRetryMs: 60_000 })
+  assert.equal((await cache.read('k', { ttlMs: 0 }, async () => 1)).value, 1)
+  let reject: (error: Error) => void = () => {}
+  const held = new Promise<number>((_resolve, rejectHeld) => { reject = rejectHeld })
+  let loads = 0
+  const plain = cache.read('k', { ttlMs: 0 }, () => { loads++; return held })
+  const forced = cache.read('k', { ttlMs: 0, force: 'after-in-flight' }, async () => { loads++; return 2 })
+  reject(new Error('rpc down'))
+  assert.deepEqual([(await plain).value, (await plain).stale], [1, true])
+  const read = await forced
+  assert.deepEqual([read.value, read.stale, loads], [1, true, 1])
 })

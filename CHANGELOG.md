@@ -6,6 +6,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Fixed
+
+- Gateway console, CLI: after a rewards refresh fails, the Rewards page keeps marking the last amount as out of date, and the gateway reads the chain again once its 30-second backoff ends instead of serving that amount as current until its 5-minute cache expires. A post-claim refresh that waited behind a failed read no longer asks the chain again during the backoff.
+
 ## 2026-12-08 — CLI 0.1.277, Desktop 0.2.109
 
 ### Packages

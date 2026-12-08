@@ -121,6 +121,19 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
   const chainCache = new ChainReadCache({ now: deps.now, errorRetryMs: REWARDS_ERROR_RETRY_MS })
   /** When each wallet's last forced rewards read was let through (oldest first, bounded). */
   const lastFreshRewards = new Map<string, number>()
+  /** Lets a wallet's `fresh=1` rewards read go to the chain at most once per floor; records it before the read. */
+  const allowFreshRewards = (key: string): boolean => {
+    const now = deps.now()
+    const last = lastFreshRewards.get(key)
+    if (last !== undefined && now - last < REWARDS_FRESH_FLOOR_MS) return false
+    lastFreshRewards.delete(key) // Reinsert so the newest admission is last.
+    lastFreshRewards.set(key, now)
+    if (lastFreshRewards.size > 1_000) {
+      const oldest = lastFreshRewards.keys().next().value
+      if (oldest !== undefined) lastFreshRewards.delete(oldest)
+    }
+    return true
+  }
 
   const workspace = (request: ConsoleRequest, minRole: 'member' | 'admin' = 'member'): WorkspaceWallet => {
     const id = request.params['id'] ?? ''
@@ -466,20 +479,10 @@ export function registerWalletRoutes(router: ConsoleRouter, deps: ConsoleDeps, o
     const cacheKey = rewardsCacheKey(owner)
     // `fresh=1` (after a claim) reads the chain now, after any read already in flight, keeping the
     // last value to serve as stale if the chain can't be read. At most once per floor per wallet.
-    let force = false
-    if (request.query.get('fresh') === '1') {
-      const now = deps.now()
-      const last = lastFreshRewards.get(cacheKey)
-      if (last === undefined || now - last >= REWARDS_FRESH_FLOOR_MS) {
-        force = true
-        lastFreshRewards.delete(cacheKey)
-        lastFreshRewards.set(cacheKey, now)
-        if (lastFreshRewards.size > 1_000) lastFreshRewards.delete(lastFreshRewards.keys().next().value!)
-      }
-    }
+    const force = request.query.get('fresh') === '1' && allowFreshRewards(cacheKey)
     try {
       // Five-minute cache; a page visit within ten minutes is answered at once while it refreshes.
-      const read = await chainCache.read(cacheKey, { ttlMs: REWARDS_TTL_MS, staleWhileRevalidateMs: REWARDS_TTL_MS, force, afterInFlight: force },
+      const read = await chainCache.read(cacheKey, { ttlMs: REWARDS_TTL_MS, staleWhileRevalidateMs: REWARDS_TTL_MS, force: force ? 'after-in-flight' : false },
         async () => mapRewards(await readRewards(await resolveChain(), owner), owner))
       return read.stale ? { ...read.value, stale: true } : read.value
     } catch (err) {
