@@ -540,10 +540,14 @@ test('a $0 spend limit on a key, its member or its workspace routes to free sell
     assert.equal((await ctx.send(ofWorkspace.secret, '/v1/chat/completions', { model: 'free-model' })).status, 200)
     assert.deepEqual(sentPolicy(), EXPECTED_ZERO_CAPS)
 
-    // The model list is not a paid request: it reaches the buyer as before, without the price caps.
+    // Model discovery (/v1/models and /v1/models/<id>) receives the inferred $0 price caps without spend admission.
     const models = await fetch(`http://127.0.0.1:${ctx.port}/v1/models`, { headers: { authorization: `Bearer ${zero.secret}` } })
     assert.equal(models.status, 200)
-    assert.equal(ctx.buyer.captured.at(-1)!.headers[ROUTING_POLICY_HEADER], undefined)
+    assert.deepEqual(sentPolicy(), EXPECTED_ZERO_CAPS)
+    const detail = await fetch(`http://127.0.0.1:${ctx.port}/v1/models/good-model`, { headers: { authorization: `Bearer ${zero.secret}` } })
+    assert.equal(detail.status, 200)
+    assert.deepEqual(sentPolicy(), EXPECTED_ZERO_CAPS)
+    assert.equal(ctx.accounting.heldUsdc(zero.key.id), 0)
   } finally {
     await ctx.close()
   }

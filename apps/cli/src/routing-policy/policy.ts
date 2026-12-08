@@ -107,6 +107,18 @@ export function isFreeOnlyPolicy(policy: RoutingPolicy | null | undefined): bool
     && (policy.maxCachedInputUsdPerMillion === undefined || policy.maxCachedInputUsdPerMillion === 0)
 }
 
+/** Return `policy` without its token or image price caps, keeping seller and access restrictions intact. */
+export function withoutPriceCaps(policy: RoutingPolicy): RoutingPolicy {
+  const {
+    maxInputUsdPerMillion: _input,
+    maxOutputUsdPerMillion: _output,
+    maxCachedInputUsdPerMillion: _cached,
+    maxImageUsdPerImage: _image,
+    ...rest
+  } = policy
+  return rest
+}
+
 /** One allow spec: a seller matches when it is in `peerIds` or in any of `peerLists`. */
 export interface AllowGroup {
   peerIds?: string[]

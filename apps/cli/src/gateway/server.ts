@@ -7,7 +7,7 @@ import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CA
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
 import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-utils.js'
-import { FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, type RoutingPolicy } from '../routing-policy/policy.js'
+import { FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
 import { withDeadlineFallback } from './deadline.js'
 import { errorMessage } from './errors.js'
@@ -174,8 +174,6 @@ interface ForwardedRequest {
   video: NativeVideoRoute | null
   /** Room left under the key's caps at admission (a video create's reserved allowance); null when nothing is capped. */
   remainingUsdc: number | null
-  /** Admitted without a budget hold because the buyer holds it to free sellers; not held across a buyer restart. */
-  freeOnly: boolean
   /** Single-socket keep-alive agent already verified to belong to a capable buyer for this request. */
   buyerAgent?: http.Agent
   /** Identifies a retry of this request (`streamFingerprint`); null when its stream is not kept for one. */
@@ -587,7 +585,6 @@ export class GatewayServer {
       modelListPolicy: route.prefix === MODELS_PATH && policy.policy.allowedModels ? policy.policy : null,
       video,
       remainingUsdc: admission.remainingUsdc,
-      freeOnly,
       ...(buyerAgent ? { buyerAgent } : {}),
       resumeKey,
     }
@@ -704,16 +701,9 @@ export class GatewayServer {
     if (committedVideoRetrieve) {
       // An already-committed video job's price was accepted when it was queued:
       // deliver it without price caps while retaining seller and access rules.
-      const {
-        maxInputUsdPerMillion: _input,
-        maxOutputUsdPerMillion: _output,
-        maxCachedInputUsdPerMillion: _cached,
-        maxImageUsdPerImage: _image,
-        ...withoutPriceCaps
-      } = policy
-      policy = withoutPriceCaps
-    } else if (route.paid && this._options.accounting.hasZeroBudget(key, context)) {
-      // A $0 spend limit can never pay a seller: such a key may only use free ones.
+      policy = withoutPriceCaps(policy)
+    } else if ((route.paid || route.prefix === MODELS_PATH) && this._options.accounting.hasZeroBudget(key, context)) {
+      // A $0 spend limit can never pay a seller: such a key may only discover and use free ones.
       policy = narrowPolicy(policy, FREE_ONLY_PRICE_CAPS)
     }
     if ((route.paid || model) && !policyAllowsModel(policy, model)) {
@@ -793,13 +783,12 @@ export class GatewayServer {
       connected = true
       return baseCreate(options, callback)
     }) as typeof agent.createConnection
-    let socket: Socket | null = null
     try {
-      const ok = await new Promise<boolean>((resolve) => {
+      const socket = await new Promise<Socket | null>((resolve) => {
         let settled = false
         let probe: http.ClientRequest | null = null
         let probeResRef: http.IncomingMessage | null = null
-        const settle = (value: boolean): void => {
+        const settle = (value: Socket | null): void => {
           if (settled) return
           settled = true
           clearTimeout(deadline)
@@ -810,8 +799,8 @@ export class GatewayServer {
           }
           resolve(value)
         }
-        const onAbort = (): void => settle(false)
-        const deadline = setTimeout(() => settle(false), PROBE_DEADLINE_MS)
+        const onAbort = (): void => settle(null)
+        const deadline = setTimeout(() => settle(null), PROBE_DEADLINE_MS)
         deadline.unref?.()
         signal?.addEventListener('abort', onAbort, { once: true })
         probe = http.request({
@@ -827,34 +816,35 @@ export class GatewayServer {
           timeout: PROBE_DEADLINE_MS,
         }, (probeRes) => {
           probeResRef = probeRes
-          socket = probeRes.socket
+          const responseSocket = probeRes.socket
           const chunks: Buffer[] = []
           let totalBytes = 0
           probeRes.on('data', (chunk: Buffer) => {
             totalBytes += chunk.length
             if (totalBytes > MAX_PROBE_BODY_BYTES) {
-              settle(false)
+              settle(null)
               return
             }
             chunks.push(chunk)
           })
           probeRes.on('end', () => {
             if (settled) return
-            if (probeRes.statusCode !== 200) { settle(false); return }
+            if (probeRes.statusCode !== 200) { settle(null); return }
             try {
               const page = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { capabilities?: unknown }
-              settle(Array.isArray(page.capabilities) && page.capabilities.includes(capability))
+              const supported = Array.isArray(page.capabilities) && page.capabilities.includes(capability)
+              settle(supported ? responseSocket : null)
             } catch {
-              settle(false)
+              settle(null)
             }
           })
-          probeRes.on('error', () => settle(false))
+          probeRes.on('error', () => settle(null))
         })
-        probe.on('timeout', () => settle(false))
-        probe.on('error', () => settle(false))
+        probe.on('timeout', () => settle(null))
+        probe.on('error', () => settle(null))
         probe.end()
       })
-      if (!ok || signal?.aborted || !socket || (socket as Socket).destroyed || !(socket as Socket).writable) {
+      if (signal?.aborted || !socket || socket.destroyed || !socket.writable) {
         agent.destroy()
         return null
       }
@@ -1257,10 +1247,9 @@ export class GatewayServer {
               refusedSince = Date.now()
               this._log(`gateway holding request until the buyer is back: key=${key.id}`)
             }
-            // A capped video create or an unadmitted free-only request is not held: the buyer that comes
-            // back may be an older one that does not enforce its price check (see `_videoBudgetEnforced`
-            // and `_freeOnlyRoutingEnforced`).
-            if (!request.freeOnly && !(request.video?.action === 'create' && request.remainingUsdc !== null) && this._holdForBuyer(refusedSince)) {
+            // A capped video create or a request bound to a verified buyer socket is not held across a
+            // buyer restart: the replacement buyer may predate the required price-enforcement capability.
+            if (!request.buyerAgent && !(request.video?.action === 'create' && request.remainingUsdc !== null) && this._holdForBuyer(refusedSince)) {
               retryTimer = setTimeout(send, BUYER_RETRY_INTERVAL_MS)
               return
             }

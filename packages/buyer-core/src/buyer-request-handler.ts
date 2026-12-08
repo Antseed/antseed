@@ -239,9 +239,7 @@ export class BuyerRequestHandler {
     const videoRoute = nativeVideoRoute(req);
     if (videoRoute && !billingRoute?.unitModel) throw new Error('Video requests require advertised unit pricing');
     // Free by its announced price. A video retrieve is also free to send, but its job is paid.
-    const isFreeByPrice = requestedService
-      ? (billingRoute ? isBillingRouteFree(billingRoute) : isPeerServiceFree(peer, requestedService))
-      : false;
+    const isFreeByPrice = requestedService ? isResolvedServiceFree(peer, requestedService, billingRoute) : false;
     const isFreeService = videoRoute?.action === 'retrieve' || isFreeByPrice;
     // A free video costs nothing: say so, so a caller does not hold its whole budget for it.
     if (videoRoute?.action === 'create' && isFreeService) videoPriceUsdc = 0n;
@@ -825,8 +823,7 @@ export function selectBillingRoute(
   const provider = selectProviderForService(peer, service, extractRequestedProvider(request), request);
   if (!provider) return null;
   const serviceApiProtocol = selectProtocolForService(peer, provider, service, request);
-  const unitModel = peer.providerServiceUnitBillingModels?.[provider]?.services[service]?.[serviceApiProtocol];
-  const tokenPricing = selectTokenPricing(peer, provider, service);
+  const { unitModel, tokenPricing } = resolveRoutePricing(peer, provider, service, serviceApiProtocol);
   const videoOptions = peer.providerServiceCapabilities?.[provider]?.services[service]?.video;
   return {
     sellerPeerId: peer.peerId,
@@ -835,6 +832,20 @@ export function selectBillingRoute(
     serviceApiProtocol,
     ...(unitModel ? { unitModel } : {}),
     ...(videoOptions ? { videoOptions } : {}),
+    ...(tokenPricing ? { tokenPricing } : {}),
+  };
+}
+
+function resolveRoutePricing(
+  peer: BuyerPeerView,
+  provider: string,
+  service: string,
+  protocol: ServiceApiProtocol,
+): Pick<SelectedBillingRoute, 'tokenPricing' | 'unitModel'> {
+  const unitModel = peer.providerServiceUnitBillingModels?.[provider]?.services[service]?.[protocol];
+  const tokenPricing = selectTokenPricing(peer, provider, service);
+  return {
+    ...(unitModel ? { unitModel } : {}),
     ...(tokenPricing ? { tokenPricing } : {}),
   };
 }
@@ -1082,9 +1093,17 @@ function shouldExpectResponseAuth(
  * resolved token pricing is zero AND the unit model resolved for the selected
  * protocol is absent or free.
  */
-function isBillingRouteFree(route: SelectedBillingRoute): boolean {
+function isBillingRouteFree(route: Pick<SelectedBillingRoute, 'tokenPricing' | 'unitModel'>): boolean {
   return isZeroTokenPricing(route.tokenPricing)
     && (!route.unitModel || isFreeUnitBillingModel(route.unitModel));
+}
+
+function isResolvedServiceFree(
+  peer: BuyerPeerView,
+  service: string,
+  billingRoute: SelectedBillingRoute | null,
+): boolean {
+  return billingRoute ? isBillingRouteFree(billingRoute) : isPeerServiceFree(peer, service);
 }
 
 /**
@@ -1102,10 +1121,7 @@ export function isRouteFreeByPrice(
     ?? Object.keys(peer.providerPricing ?? {}).find((candidate) => candidate.toLowerCase() === wanted)
     ?? Object.keys(peer.providerServiceUnitBillingModels ?? {}).find((candidate) => candidate.toLowerCase() === wanted)
     ?? provider;
-  const tokenPricing = selectTokenPricing(peer, matchedProvider, service);
-  if (!isZeroTokenPricing(tokenPricing)) return false;
-  const unitModel = peer.providerServiceUnitBillingModels?.[matchedProvider]?.services[service]?.[protocol];
-  return !unitModel || isFreeUnitBillingModel(unitModel);
+  return isBillingRouteFree(resolveRoutePricing(peer, matchedProvider, service, protocol));
 }
 
 /**
@@ -1121,7 +1137,7 @@ export function isRequestFreeByPrice(
   if (!requestedService) return false;
   const billingRoute = selectBillingRoute(peer, request, requestedService);
   if (nativeVideoRoute(request) && !billingRoute?.unitModel) return false;
-  return billingRoute ? isBillingRouteFree(billingRoute) : isPeerServiceFree(peer, requestedService);
+  return isResolvedServiceFree(peer, requestedService, billingRoute);
 }
 
 /** Fallback gate when no billing route could be resolved for the service. */

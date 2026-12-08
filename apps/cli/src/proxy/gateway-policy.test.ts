@@ -1548,6 +1548,53 @@ test('under free-only price caps a paid alias cannot slip through via a failing 
   assert.equal(hAlias.dispatched.length, 0)
 })
 
+test('under free-only price caps a paid provider on the same seller cannot hide a free provider', async (t) => {
+  const policy = withPolicy(FREE_ONLY_PRICE_CAPS)
+  // Both providers announce $0/image, so alphabetical tie-break would pick `alpha`
+  // unless free-only filtering excludes token-priced `alpha` before provider ranking.
+  const dualProviderPeer: PeerInfo = {
+    peerId: '4'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['alpha', 'beta'],
+    onChainReputationScore: 90,
+    providerPricing: {
+      alpha: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } },
+      beta: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    },
+    providerServiceApiProtocols: {
+      alpha: { services: { 'img-model': ['openai-images'] } },
+      beta: { services: { 'img-model': ['openai-images'] } },
+    },
+    providerServiceUnitBillingModels: {
+      alpha: { services: { 'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } } } },
+      beta: { services: { 'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } } } },
+    },
+  }
+  const h = await startHarness(t, [dualProviderPeer])
+  const autoRes = await draw(h, policy)
+  assert.equal(autoRes.status, 200, await autoRes.text())
+  const pinnedRes = await draw(h, { ...policy, 'x-antseed-pin-peer': dualProviderPeer.peerId })
+  assert.equal(pinnedRes.status, 200, await pinnedRes.text())
+  assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['beta', 'beta'])
+
+  // /v1/models and /v1/models/<id> under FREE_ONLY_PRICE_CAPS list free models and hide paid-only ones.
+  const freeChat: PeerInfo = {
+    ...makePeer('e', { input: 0, output: 0, trust: 70 }),
+    providerServiceApiProtocols: { openai: { services: { 'free-model': ['openai-chat-completions'] } } },
+  }
+  const paidChat: PeerInfo = {
+    ...makePeer('a', { input: 2, output: 4, trust: 90 }),
+    providerServiceApiProtocols: { openai: { services: { 'paid-only-model': ['openai-chat-completions'] } } },
+  }
+  const hModels = await startHarness(t, [freeChat, paidChat])
+  const listRes = await fetch(`${hModels.url}/v1/models`, { headers: policy })
+  assert.equal(listRes.status, 200)
+  const ids = (((await listRes.json()) as { data: Array<{ id: string }> }).data).map((entry) => entry.id)
+  assert.deepEqual(ids, ['free-model'])
+  assert.equal((await fetch(`${hModels.url}/v1/models/free-model`, { headers: policy })).status, 200)
+  assert.equal((await fetch(`${hModels.url}/v1/models/paid-only-model`, { headers: policy })).status, 404)
+})
+
 test('attributed-spend?capabilitiesOnly=1 returns capabilities without events and still requires the control secret', async (t) => {
   const h = await startHarness(t, [cheap])
   assert.equal((await fetch(`${h.url}/_antseed/attributed-spend?capabilitiesOnly=1`)).status, 401)
