@@ -10,6 +10,7 @@
  * wrote is left untouched.
  */
 import { existsSync, readFileSync } from 'node:fs';
+import { ANTSEED_MODEL_CONTEXT_WINDOW } from '@antseed/protocol/service-api';
 import type { CodexConfigPatchDef, ResolvedTarget } from '../config-patch.js';
 import {
   buildCodexModelCatalog,
@@ -24,7 +25,6 @@ import {
   backupConfigFile,
   expandTilde,
   forgetSelection,
-  modelContextWindow,
   pickModel,
   readSelection,
   rememberSelection,
@@ -122,8 +122,7 @@ export function applyCodexProviderToFile(filePath: string, patch: CodexConfigPat
   const ownedSelection = readTomlTopLevelString(lines, 'model_provider') === patch.providerKey
     ? readTomlTopLevelString(lines, 'model')
     : undefined;
-  const pick = pickModel(t, ownedSelection);
-  const { selected } = pick;
+  const { selected } = pickModel(t, ownedSelection);
   if (readTomlTopLevelString(lines, 'model_provider') !== patch.providerKey) {
     const userCatalog = readTomlTopLevelString(lines, 'model_catalog_json');
     // The value as written: TOML also allows forms like 128_000.
@@ -140,10 +139,7 @@ export function applyCodexProviderToFile(filePath: string, patch: CodexConfigPat
   lines = removeCodexProviderTable(lines, patch.providerKey).lines;
   lines = setTomlTopLevelString(lines, 'model_provider', patch.providerKey);
   if (selected) lines = setTomlTopLevelString(lines, 'model', selected);
-  // Codex applies this window to whichever model the session is on, so it is
-  // the selected model's; the catalog carries each model's own.
-  const selectedModel = pick.models.find((model) => model.id === selected);
-  lines = setTomlTopLevelValue(lines, 'model_context_window', String(modelContextWindow(selectedModel ?? { id: '' })));
+  lines = setTomlTopLevelValue(lines, 'model_context_window', String(ANTSEED_MODEL_CONTEXT_WINDOW));
   while (lines.length > 0 && lines[lines.length - 1]!.trim() === '') lines.pop();
   lines.push(
     '',

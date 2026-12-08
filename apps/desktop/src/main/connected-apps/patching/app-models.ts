@@ -27,11 +27,15 @@ export type AppModel = GatewayModel & {
   images?: boolean;
 };
 
-/** Whether the gateway or a seller says what the model takes as input. */
+/**
+ * Whether the gateway or a seller says what the model takes as input: an
+ * input list, or the `multimodal` category the chat also reads as images.
+ */
 function announcesInputs(entry: GatewayModelEntry): boolean {
   if (Array.isArray(record(entry['architecture'])['input_modalities'])) return true;
   const peers = Array.isArray(entry['peers']) ? entry['peers'] : [];
-  return peers.some((peer) => Array.isArray(record(record(peer)['capabilities'])['inputs']));
+  return peers.some((peer) => Array.isArray(record(record(peer)['capabilities'])['inputs'])
+    || (Array.isArray(record(peer)['categories']) && (record(peer)['categories'] as unknown[]).includes('multimodal')));
 }
 
 function toAppModel(entry: GatewayModelEntry): AppModel {

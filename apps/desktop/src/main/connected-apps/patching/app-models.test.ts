@@ -113,11 +113,18 @@ test('the apps are told the window, reply limit and image input the sellers anno
         seller('c', { ...trusted, ...paid, capabilities: { contextWindow: 128_000, inputs: ['text', 'image'] } }),
       ],
     },
+    // One seller says multimodal by category, the other says nothing: the gateway
+    // may route to the quiet one, so images are off.
+    {
+      id: 'half-known', type: 'text',
+      peers: [seller('e', { ...trusted, ...paid, categories: ['multimodal'] }), seller('f', { ...trusted, ...paid })],
+    },
     // A seller announcing nothing: the app keeps its defaults, as before.
     { id: 'quiet', type: 'text', peers: [seller('d', { ...trusted, ...paid })] },
   ];
   const byId = Object.fromEntries(patchTarget(endpoint, appModelsFromEntries(entries)).models.map((model) => [model.id, model]));
   assert.deepEqual(byId['small-7b'], { id: 'small-7b', label: 'small-7b', contextWindow: 32_768, maxOutputTokens: 4_096, images: false });
   assert.deepEqual(byId['vision'], { id: 'vision', label: 'vision', contextWindow: 128_000, images: true });
+  assert.deepEqual(byId['half-known'], { id: 'half-known', label: 'half-known', images: false });
   assert.deepEqual(byId['quiet'], { id: 'quiet', label: 'quiet' });
 });

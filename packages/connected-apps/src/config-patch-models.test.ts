@@ -422,7 +422,7 @@ for (const reader of CAPS_READERS) {
   });
 }
 
-test('Codex: the catalog gives each model its own window, and the config the selected one\'s', { skip: process.platform === 'win32' }, async () => {
+test('Codex: the catalog gives each model its own window, and the config keeps the shared default', { skip: process.platform === 'win32' }, async () => {
   await withDir(async (dir) => {
     const bin = path.join(dir, 'bin');
     await mkdir(bin);
@@ -445,12 +445,9 @@ exit 0
         Object.fromEntries(catalog.map((model: { slug: string; context_window: number }) => [model.slug, model.context_window])),
         { [SMALL.id]: 32_768, [PLAIN.id]: 280_000 },
       );
-      const window = async () => /^model_context_window = (\d+)$/m.exec(await readFile(configPath, 'utf8'))?.[1];
-      assert.equal(await window(), '32768');
-      // The user moves to the other model; the next refresh follows.
-      await writeFile(configPath, (await readFile(configPath, 'utf8')).replace(/^model = ".*"$/m, `model = "${PLAIN.id}"`), 'utf8');
-      await apply(target([SMALL, PLAIN]));
-      assert.equal(await window(), '280000');
+      // Codex applies the top-level window to whichever model the session is on,
+      // and the user can switch models without a refresh: it stays the default.
+      assert.equal(/^model_context_window = (\d+)$/m.exec(await readFile(configPath, 'utf8'))?.[1], '280000');
       removeConfigPatch(patch);
     } finally {
       process.env['PATH'] = originalPath;
