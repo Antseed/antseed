@@ -527,84 +527,81 @@ export class GatewayServer {
         return
       }
     }
-    const skipBudgetAdmission = route.paid && !video && buyerAgent !== null
-    const needsBudgetAdmission = route.paid && !skipBudgetAdmission
-    const capped = needsBudgetAdmission && this._options.accounting.hasBudgets(key, context)
-    // Caps are only as good as the spend that reaches the ledger, so a key
-    // with caps fails closed while its buyer is not reporting spend.
-    if (capped) {
-      if (!await this._spendFeedReporting(res)) {
-        buyerAgent?.destroy()
-        return
-      }
-      // Caps count accepted video jobs; refuse rather than admit against commitments that could be lost.
-      if (!this._options.accounting.videoCommitmentsReady()) {
-        buyerAgent?.destroy()
-        sendError(res, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
-        return
-      }
-    }
-    // Read from the buyer now, not from the last poll: a buyer just replaced by an older one must not start the job.
-    if (video?.action === 'create' && capped && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
-      buyerAgent?.destroy()
-      sendError(res, 503, 'api_error', 'buyer_upgrade_required', 'Videos cannot be started on a key with spend limits until the Antseed buyer is updated: this buyer cannot check a video\'s price against the limit before it starts.')
-      return
-    }
-    const admission = this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
-    if (!admission) {
-      buyerAgent?.destroy()
-      return
-    }
-    if (needsFreeOnlyBuyer && !buyerAgent) {
-      // A $0 spend limit was raised while probing an unverified buyer; refuse rather than
-      // forwarding stale free-only headers to a buyer that has not proven it enforces them.
-      this._options.accounting.release(admission.tag)
-      this._sendFreeOnlyUpgradeRequired(res)
-      return
-    }
-    const { tag } = admission
-
-    const request: ForwardedRequest = {
-      tag,
-      key,
-      method,
-      path,
-      buyerPath: route.path,
-      requestPath: route.prefix,
-      model: model ? model.slice(0, 200) : null,
-      endUser: extractEndUser(parsed, firstHeader(req.headers[END_USER_HEADER]) || undefined),
-      startedAt: Date.now(),
-      body,
-      policyHeaders: policy.headers,
-      modelListPolicy: route.prefix === MODELS_PATH && policy.policy.allowedModels ? policy.policy : null,
-      video,
-      remainingUsdc: admission.remainingUsdc,
-      ...(buyerAgent ? { buyerAgent } : {}),
-      resumeKey,
-    }
+    let handedOff = false
     try {
-      this._options.store.startRequest({
+      const skipBudgetAdmission = route.paid && !video && buyerAgent !== null
+      const needsBudgetAdmission = route.paid && !skipBudgetAdmission
+      const capped = needsBudgetAdmission && this._options.accounting.hasBudgets(key, context)
+      // Caps are only as good as the spend that reaches the ledger, so a key
+      // with caps fails closed while its buyer is not reporting spend.
+      if (capped) {
+        if (!await this._spendFeedReporting(res)) return
+        // Caps count accepted video jobs; refuse rather than admit against commitments that could be lost.
+        if (!this._options.accounting.videoCommitmentsReady()) {
+          sendError(res, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
+          return
+        }
+      }
+      // Read from the buyer now, not from the last poll: a buyer just replaced by an older one must not start the job.
+      if (video?.action === 'create' && capped && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
+        sendError(res, 503, 'api_error', 'buyer_upgrade_required', 'Videos cannot be started on a key with spend limits until the Antseed buyer is updated: this buyer cannot check a video\'s price against the limit before it starts.')
+        return
+      }
+      const admission = this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
+      if (!admission) return
+      if (needsFreeOnlyBuyer && !buyerAgent) {
+        // A $0 spend limit was raised while probing an unverified buyer; refuse rather than
+        // forwarding stale free-only headers to a buyer that has not proven it enforces them.
+        this._options.accounting.release(admission.tag)
+        this._sendFreeOnlyUpgradeRequired(res)
+        return
+      }
+      const { tag } = admission
+
+      const request: ForwardedRequest = {
         tag,
-        keyId: key.id,
-        buyerIdentity: key.buyerIdentity,
+        key,
         method,
-        path: request.requestPath,
-        model: request.model,
-        startedAt: request.startedAt,
-        workspaceId: key.workspaceId,
-        memberId: key.ownerMemberId,
-        endUser: request.endUser,
-        video: request.video && { action: request.video.action === 'create' ? 'create' : 'poll', jobId: request.video.resourceId ?? null },
-      })
-      this._options.store.touchKey(key.id)
-    } catch (error) {
-      // Nothing was sent; the hold (and a create's reservation) must not keep counting against the caps.
-      buyerAgent?.destroy()
-      this._options.accounting.videoNotAccepted(tag)
-      this._options.accounting.release(tag)
-      throw error
+        path,
+        buyerPath: route.path,
+        requestPath: route.prefix,
+        model: model ? model.slice(0, 200) : null,
+        endUser: extractEndUser(parsed, firstHeader(req.headers[END_USER_HEADER]) || undefined),
+        startedAt: Date.now(),
+        body,
+        policyHeaders: policy.headers,
+        modelListPolicy: route.prefix === MODELS_PATH && policy.policy.allowedModels ? policy.policy : null,
+        video,
+        remainingUsdc: admission.remainingUsdc,
+        ...(buyerAgent ? { buyerAgent } : {}),
+        resumeKey,
+      }
+      try {
+        this._options.store.startRequest({
+          tag,
+          keyId: key.id,
+          buyerIdentity: key.buyerIdentity,
+          method,
+          path: request.requestPath,
+          model: request.model,
+          startedAt: request.startedAt,
+          workspaceId: key.workspaceId,
+          memberId: key.ownerMemberId,
+          endUser: request.endUser,
+          video: request.video && { action: request.video.action === 'create' ? 'create' : 'poll', jobId: request.video.resourceId ?? null },
+        })
+        this._options.store.touchKey(key.id)
+      } catch (error) {
+        // Nothing was sent; the hold (and a create's reservation) must not keep counting against the caps.
+        this._options.accounting.videoNotAccepted(tag)
+        this._options.accounting.release(tag)
+        throw error
+      }
+      handedOff = true
+      this._forward(req, res, request)
+    } finally {
+      if (!handedOff) buyerAgent?.destroy()
     }
-    this._forward(req, res, request)
   }
 
   /** The request's active API key and who it is accounted to; answers 401 itself otherwise. */

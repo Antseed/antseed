@@ -1649,6 +1649,50 @@ test('under free-only price caps router candidate planning picks the free cached
   assert.equal(((await extAuth.json()) as any).error.code, 'spending_auth_not_allowed')
   assert.equal(h.dispatched.length, 2)
 
+  // Multi-provider router peer where providers[0] has a paid irp-suggest unit model
+  // without serviceApiProtocols and providers[1] has a $0 irp-suggest service:
+  // buyer-core would bill providers[0], so free-only mode must refuse before sendRequest.
+  const splitProviderRouter: PeerInfo = {
+    peerId: '1'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['paid-ranker', 'free-ranker'],
+    onChainReputationScore: 90,
+    providerPricing: {
+      'paid-ranker': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      'free-ranker': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    },
+    providerServiceApiProtocols: {
+      'free-ranker': { services: { 'smart-route': ['irp-suggest'] } },
+    },
+    providerServiceUnitBillingModels: {
+      'paid-ranker': { services: { 'smart-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 5 }] } } } },
+      'free-ranker': { services: { 'smart-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0 }] } } } },
+    },
+    metadata: {
+      peerId: '1'.repeat(40), version: 12, timestamp: Date.now(), signature: '', region: 'test',
+      providers: [
+        {
+          provider: 'paid-ranker', services: ['smart-route'], maxConcurrency: 1, currentLoad: 0,
+          defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+          serviceUnitBillingModels: { 'smart-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 5 }] } } },
+        },
+        {
+          provider: 'free-ranker', services: ['smart-route'], maxConcurrency: 1, currentLoad: 0,
+          defaultPricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+          serviceApiProtocols: { 'smart-route': ['irp-suggest'] },
+          serviceUnitBillingModels: { 'smart-route': { 'irp-suggest': { version: 1, components: [{ unit: 'completed_requests', priceUsd: 0 }] } } },
+        },
+      ],
+    } as unknown as NonNullable<PeerInfo['metadata']>,
+  }
+  const hSplit = await startHarness(t, [cachedTieSeller, splitProviderRouter], {
+    modelRoutingClient: routerClient(cachedTieSeller) as any,
+  })
+  const splitRefused = await chat(hSplit, policy, `${splitProviderRouter.peerId}@smart-route`)
+  assert.equal(splitRefused.status, 502)
+  assert.match(await splitRefused.text(), /not free/)
+  assert.equal(hSplit.dispatched.length, 0)
+
   // Protocol-neutral route preview selects the cheapest matching alias even when a pricier alias is listed first.
   const multiAliasPeer: PeerInfo = {
     peerId: '2'.repeat(40) as PeerInfo['peerId'],

@@ -1,5 +1,5 @@
 import { QueryClient } from '@tanstack/query-core'
-import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
+import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
 import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, resolvePeerRoutePlan } from './routing.js'
 import { overrideRoutedModelInBody } from './request-utils.js'
@@ -181,6 +181,8 @@ export async function executeRouterSelection(args: {
   buyerIdentity?: string;
   /** Send the conversation to the router only on this attested connection (a required TEE check's). */
   channelBinding?: string;
+  /** Under a free-only policy, refuse any rank request that buyer-core would classify as paid. */
+  freeOnly?: boolean;
 }): Promise<RouteRecommendation[]> {
   const { node, client, request, peers, conversationKey, signal } = args
   const routingService = args.selection.service
@@ -211,6 +213,9 @@ export async function executeRouterSelection(args: {
         if (peer.peerId !== routingService.peerId) throw new Error('Routing request must use the selected routing-service peer')
         // Routing and inference are separate purchases, so they need separate billing IDs.
         if (!serviceRequest.requestId || serviceRequest.requestId === request.requestId) throw new Error('Routing purchases require a distinct request ID')
+        if (args.freeOnly && !isRequestFreeByPrice(peer, serviceRequest)) {
+          throw new Error('Routing service billing route is not free under free-only policy')
+        }
         args.onRoutingRequest?.(serviceRequest.requestId)
         return node.sendRequest(peer, serviceRequest, {
           ...options, signal,
