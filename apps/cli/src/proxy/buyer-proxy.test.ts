@@ -2886,13 +2886,16 @@ function makeTwoSellerChatProxy(now?: () => number) {
   return { proxy, ranked, other, sendTurn, turn, crowdOut }
 }
 
-/** Pause the next `_resolvePinnedRouter` call until the test releases it, restoring immediately so later turns pass through. */
-function holdNextPinnedRouterResolution(proxy: BuyerProxy): { entered: Promise<void>; release: () => void } {
+/** Pause the next preflight call until the test releases it, restoring immediately so later turns pass through. */
+function holdNextPreflight(
+  proxy: BuyerProxy,
+  method: '_resolvePinnedRouter' | '_routerRefusal' = '_resolvePinnedRouter',
+): { entered: Promise<void>; release: () => void } {
   const entered = deferred()
   const held = deferred()
-  const original = (proxy as any)._resolvePinnedRouter
-  ;(proxy as any)._resolvePinnedRouter = async (...args: unknown[]) => {
-    ;(proxy as any)._resolvePinnedRouter = original
+  const original = (proxy as any)[method]
+  ;(proxy as any)[method] = async (...args: unknown[]) => {
+    ;(proxy as any)[method] = original
     entered.resolve()
     await held.promise
     return original.apply(proxy, args)
@@ -3112,18 +3115,9 @@ test('a routed turn delayed in preflight does not overwrite lastRouter after a n
   assert.ok(store.get('vpr:stale-router-meta')?.lastRouter)
 
   // Pause the next routed turn in `_routerRefusal` preflight.
-  const entered = deferred()
-  const release = deferred()
-  const originalRefusal = (proxy as any)._routerRefusal
-  ;(proxy as any)._routerRefusal = async (...args: unknown[]) => {
-    ;(proxy as any)._routerRefusal = originalRefusal
-    entered.resolve()
-    await release.promise
-    return originalRefusal.apply(proxy, args)
-  }
-
+  const gate = holdNextPreflight(proxy, '_routerRefusal')
   const delayedRouted = routedReq()
-  await entered.promise
+  await gate.entered
 
   // Switch the chat to a direct pin and complete a direct turn, clearing `lastRouter`.
   const directTurn = await invokeProxy(proxy, makeProxyRequest({
@@ -3134,7 +3128,7 @@ test('a routed turn delayed in preflight does not overwrite lastRouter after a n
   assert.equal(store.get('vpr:stale-router-meta')?.lastRouter, null)
 
   // Resuming the stale routed turn must not restore the old `lastRouter`.
-  release.resolve()
+  gate.release()
   assert.equal((await delayedRouted).statusCode, 200)
   assert.equal(store.get('vpr:stale-router-meta')?.lastRouter, null)
 })
@@ -3169,7 +3163,7 @@ test('a stale explicit-pin turn waiting in preflight does not wipe a newer route
   const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
   assert.equal(await turn('stale-pin', { 'x-antseed-prefer-peer': other.peerId }), other.peerId)
 
-  const preflight = holdNextPinnedRouterResolution(proxy)
+  const preflight = holdNextPreflight(proxy)
 
   // An older explicit-pin turn stalls in preflight before preparing the request.
   const stalePin = sendTurn('stale-pin', {}, `${ranked.peerId}@kimi-k3`, 'old')
@@ -3192,7 +3186,7 @@ test('a stale direct-path turn held in preflight does not write back a cleared r
     const id = `vpr:${session}`
     assert.equal(await turn(session), ranked.peerId)
 
-    const preflight = holdNextPinnedRouterResolution(proxy)
+    const preflight = holdNextPreflight(proxy)
 
     // Hold an explicit-pin turn (`other@kimi-k3`) in preflight.
     const staleTurn = sendTurn(session, {}, `${other.peerId}@kimi-k3`, 'old')
@@ -3277,10 +3271,10 @@ test('overlapping explicit-pin turns in preflight always keep the newer pin rega
     assert.equal(await turn(session), ranked.peerId)
 
     // Older turn pins `ranked`; newer turn pins `other`. Both enter preflight before either prepares.
-    const olderGate = holdNextPinnedRouterResolution(proxy)
+    const olderGate = holdNextPreflight(proxy)
     const olderPin = sendTurn(session, {}, `${ranked.peerId}@kimi-k3`, 'first')
     await olderGate.entered
-    const newerGate = holdNextPinnedRouterResolution(proxy)
+    const newerGate = holdNextPreflight(proxy)
     const newerPin = sendTurn(session, {}, `${other.peerId}@kimi-k3`, 'second')
     await newerGate.entered
 
@@ -3312,7 +3306,7 @@ test('an inherited alias or system-routed turn does not cancel an explicit selle
     assert.equal(await turn(session, {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
 
     // Hold an explicit switch to `other` in preflight.
-    const switchGate = holdNextPinnedRouterResolution(proxy)
+    const switchGate = holdNextPreflight(proxy)
     const explicitSwitch = sendTurn(session, {}, `${other.peerId}@kimi-k3`, 'switch')
     await switchGate.entered
 
@@ -3339,7 +3333,7 @@ test('an inherited peer-pinned default on an unpinned chat does not cancel an ea
   setDefaultModel(proxy, `${ranked.peerId}@kimi-k3`)
 
   // On a brand-new (unpinned) chat, hold an explicit seller choice for `other` in preflight.
-  const switchGate = holdNextPinnedRouterResolution(proxy)
+  const switchGate = holdNextPreflight(proxy)
   const explicitChoice = sendTurn('unpinned-switch', {}, `${other.peerId}@kimi-k3`, 'pick other')
   await switchGate.entered
 
@@ -3396,6 +3390,36 @@ test('a title reply arriving after a genuine turn does not steal seller affinity
   assert.equal(store.get('vpr:title-race')?.spentUsdc, '250')
 })
 
+test('a genuine title-like prompt carrying an explicit seller switch saves the new pin for later turns', async () => {
+  for (const kind of ['continuation', 'explicit-pin'] as const) {
+    const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
+    setDefaultModel(proxy, 'kimi-k3')
+    const session = `title-switch-${kind}`
+    assert.equal(await turn(session, {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
+
+    const body = kind === 'continuation'
+      ? {
+        model: `${other.peerId}@kimi-k3`,
+        messages: [
+          { role: 'user', content: 'Draft a post' },
+          { role: 'assistant', content: 'Here is a draft.' },
+          { role: 'user', content: 'Write a short title for this post' },
+        ],
+      }
+      : {
+        model: `${other.peerId}@kimi-k3`,
+        messages: [{ role: 'user', content: 'Write a short title for this post' }],
+      }
+    const switched = await invokeProxy(proxy, makeProxyRequest({
+      headers: { 'x-vpr-session-id': session },
+      body,
+    }))
+    assert.equal(switched.statusCode, 200, switched.body)
+    assert.equal(conversationStoreForTest(proxy).get(`vpr:${session}`)?.pinnedModel, `${other.peerId}@kimi-k3`)
+    assert.equal(await turn(session, {}, 'antseed'), other.peerId)
+  }
+})
+
 test('reaffirming an automatic pin through the control endpoint keeps an in-flight turn from overwriting it', { timeout: 10_000 }, async () => {
   const { proxy, other, ranked, turn } = makeTwoSellerChatProxy()
   other.providerServiceApiProtocols = {
@@ -3449,7 +3473,7 @@ test('reaffirming the current pin through the control endpoint fences an older p
   const { proxy, other, ranked, sendTurn, turn } = makeTwoSellerChatProxy()
   assert.equal(await turn('reaffirm-pin', {}, `${ranked.peerId}@kimi-k3`), ranked.peerId)
 
-  const switchGate = holdNextPinnedRouterResolution(proxy)
+  const switchGate = holdNextPreflight(proxy)
   const pendingSwitch = sendTurn('reaffirm-pin', {}, `${other.peerId}@kimi-k3`, 'switch')
   await switchGate.entered
 
@@ -3475,7 +3499,7 @@ test('a chat whose next turn arrives before idle expiry keeps its pin even if ro
 
   // Advance just short of the idle cutoff; the turn arrives in time, then discovery waits past the cutoff.
   clock.advance(MAX_IDLE_MS - 1_000)
-  const gate = holdNextPinnedRouterResolution(proxy)
+  const gate = holdNextPreflight(proxy)
   const inTime = sendTurn('arrival-refresh', {}, 'kimi-k3', 'still warm')
   await gate.entered
   clock.advance(5_000)

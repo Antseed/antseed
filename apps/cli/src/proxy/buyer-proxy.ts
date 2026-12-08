@@ -4685,7 +4685,11 @@ export class BuyerProxy {
       // Cache-reuse observations only feed a router, so skip them when none is configured.
       routingConversationKey: activeSelection ? routingConversationKey : null,
       spendAttributionTag,
-      isTitleTurn: isTitleGenerationRequest(conversationBody),
+      // Only classify first-turn housekeeping title prompts without an explicit seller pin; a genuine
+      // continuation or an explicit `<peerId>@<model>` selection must still record its route.
+      isTitleTurn: isTitleGenerationRequest(conversationBody)
+        && !hasEarlierTurns(conversationBody)
+        && (systemRoutedModel || parsePeerPinnedService(typeof conversationBody?.['model'] === 'string' ? conversationBody['model'] : '') === null),
       conversationTurn,
     }
 
@@ -4961,20 +4965,16 @@ export class BuyerProxy {
   private _trackDirectConversation(
     context: BuyerDispatchContext,
     requestId: string,
-    rewritten: { aliasSubstituted: boolean; chatPinOverrideApplied: boolean },
+    rewrite: { source: 'alias' | 'chat-pin'; model: string | null } | null,
   ): ConversationTurn | null {
-    const { effectiveRoutedModel, chatPinnedModel, systemRoutedModel,
+    const { chatPinnedModel, systemRoutedModel,
       conversationIdentity, conversationBody, isTitleTurn, conversationTurn } = context
     if (!conversationIdentity?.isUserThread || !conversationTurn) {
       return conversationTurn?.record ? conversationTurn : null
     }
     const rawModel = typeof conversationBody?.['model'] === 'string' ? conversationBody['model'] : ''
     const rawModelPin = parsePeerPinnedService(rawModel)
-    const resolvedModel = rewritten.aliasSubstituted
-      ? effectiveRoutedModel
-      : rewritten.chatPinOverrideApplied
-        ? chatPinnedModel
-        : (rawModelPin ? rawModel : null)
+    const resolvedModel = rewrite ? rewrite.model : (rawModelPin ? rawModel : null)
     // Some tools (T3/Claude) fire title-only requests when a new chat opens.
     // Route them normally, but do not create a blank Antseed conversation row
     // until the first genuine user turn arrives.
@@ -4992,7 +4992,7 @@ export class BuyerProxy {
     // advancing pin ordering, so an earlier explicit seller choice waiting in preflight still wins.
     const explicitPeerPin = !systemRoutedModel && rawModelPin !== null
     const inheritedPeerPin = !explicitPeerPin && !chatPinnedModel
-      && (rewritten.aliasSubstituted || systemRoutedModel)
+      && (rewrite?.source === 'alias' || systemRoutedModel)
       && resolvedModel !== null
       && parsePeerPinnedService(resolvedModel) !== null
     if (!isTitleTurn && (explicitPeerPin || inheritedPeerPin) && resolvedModel !== null) {
@@ -5031,8 +5031,10 @@ export class BuyerProxy {
       }))
       return null
     }
+    let rewrite: { source: 'alias' | 'chat-pin'; model: string | null } | null = null
     if (aliasResult.substituted) {
       serializedReq = { ...serializedReq, body: aliasResult.body, headers: aliasResult.headers }
+      rewrite = { source: 'alias', model: effectiveRoutedModel }
       log(`Model alias applied: ${ROUTED_MODEL_ALIAS} -> ${effectiveRoutedModel}${chatPinnedModel ? ' (chat pin)' : ''}`)
     }
 
@@ -5041,20 +5043,16 @@ export class BuyerProxy {
     // marks the request. A chat pin must still win there, exactly as it
     // does for alias-carrying configs; otherwise pinning a chat in the
     // desktop silently does nothing for intercepted apps.
-    let chatPinOverrideApplied = false
     if (systemRoutedModel && !aliasResult.aliasRequested && chatPinnedModel) {
       const pinOverride = overrideRoutedModelInBody(serializedReq.body, serializedReq.headers, chatPinnedModel)
       if (pinOverride.overridden) {
         serializedReq = { ...serializedReq, body: pinOverride.body, headers: pinOverride.headers }
-        chatPinOverrideApplied = true
+        rewrite = { source: 'chat-pin', model: chatPinnedModel }
         log(`Chat pin applied to system-routed model: -> ${chatPinnedModel}`)
       }
     }
 
-    const trackedChat = this._trackDirectConversation(context, serializedReq.requestId, {
-      aliasSubstituted: aliasResult.substituted,
-      chatPinOverrideApplied,
-    })
+    const trackedChat = this._trackDirectConversation(context, serializedReq.requestId, rewrite)
     return { request: serializedReq, chat: trackedChat }
   }
 

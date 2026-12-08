@@ -232,6 +232,28 @@ test('route edits keep lastActiveAt, unchanged routes do not wipe lastAnsweredBy
   }
   assert.notEqual(store.recordTurnRoutedModel(liveTurn, route, null), null)
   assert.equal(store.touchTurn(preChurnTurn, { tool: 'codex', sessionKey: 'never-existed-before' }), null)
+
+  // Once tombstone history is full, an unrelated old tombstone rolling off after arrival does not invalidate a new chat's turn.
+  const freshTurn = store.beginTurn('codex:after-full-tombstones')
+  const unrelated = store.touch({ tool: 'codex', sessionKey: 'unrelated-evict' })
+  store.remove(unrelated.id)
+  const created = store.touchTurn(freshTurn, { tool: 'codex', sessionKey: 'after-full-tombstones', lastModel: route })
+  assert.notEqual(created, null)
+  store.recordTurnAnswer(freshTurn, route)
+  assert.equal(store.lastAnsweredBy('codex:after-full-tombstones'), route)
+})
+
+test('expired chats behind a newer timestamp are still pruned after a backward clock step', () => {
+  let now = 100_000_000
+  const store = new ConversationStore(() => now)
+  store.touch({ tool: 'vpr', sessionKey: 'before-rollback' })
+  // Wall clock steps backward by 1 hour before the next chat is created.
+  now -= 3_600_000
+  store.touch({ tool: 'vpr', sessionKey: 'after-rollback' })
+  // Advance past MAX_IDLE_MS for `after-rollback`, while `before-rollback` (at the front) is still 1 hour shy of expiry.
+  now += MAX_IDLE_MS
+  assert.equal(store.get('vpr:after-rollback'), null)
+  assert.notEqual(store.get('vpr:before-rollback'), null)
 })
 
 test('deleting, recreating, evicting, and recreating a chat rejects answers, routes, router updates, and late spend from the original lifetime', () => {

@@ -87,11 +87,13 @@ export function conversationId(tool: string, sessionKey: string): string {
   return `${tool}:${sessionKey}`
 }
 
+type ModelPinFields = Pick<StoredConversation, 'pinnedModel' | 'peerSource' | 'routingSelection'>
+
 function modelPinFields(
   existing: StoredConversation,
   value: string | null,
   source: StoredConversation['peerSource'],
-): Pick<StoredConversation, 'pinnedModel' | 'peerSource' | 'routingSelection'> {
+): ModelPinFields {
   const pinnedModel = value || null
   // A cleared pin has no peer to attribute, so the source resets with it.
   const peerSource: StoredConversation['peerSource'] = pinnedModel ? source : 'auto'
@@ -100,6 +102,13 @@ function modelPinFields(
     peerSource,
     routingSelection: pinnedModel && peerSource === 'user' ? null : existing.routingSelection,
   }
+}
+
+function isSameNonEmptyPin(current: ModelPinFields, next: ModelPinFields): boolean {
+  return next.pinnedModel !== null
+    && current.pinnedModel === next.pinnedModel
+    && current.peerSource === next.peerSource
+    && current.routingSelection === next.routingSelection
 }
 
 /**
@@ -136,7 +145,7 @@ type ControlWriteOptions = {
 type TurnState = {
   readonly id: string
   generation: number
-  readonly controlGeneration: number
+  controlGeneration: number
   /** `createdGeneration` of the live entry this turn belongs to, or null if unknown at arrival. */
   entryCreation: number | null
   readonly turnSequence: number
@@ -167,6 +176,9 @@ export class ConversationStore {
   private _minUnknownGeneration = 0
   private _nextGeneration = 1
   private _nextTurnSequence = 0
+  /** Highest activity timestamp seen; if wall clock steps backward, `_prune()` scans past newer entries. */
+  private _maxRecordedActivityAt = -Infinity
+  private _timestampsOrdered = true
 
   constructor(private readonly _now: () => number = () => Date.now()) {}
 
@@ -176,6 +188,11 @@ export class ConversationStore {
     return this._entries.size
   }
 
+  private _noteActivityTimestamp(now: number): void {
+    if (now < this._maxRecordedActivityAt) this._timestampsOrdered = false
+    else this._maxRecordedActivityAt = now
+  }
+
   private _deleteEntry(id: string): boolean {
     if (!this._entries.delete(id)) return false
     this._recordDeletedGeneration(id, this._nextGeneration++)
@@ -183,16 +200,31 @@ export class ConversationStore {
   }
 
   /* The map's insertion order tracks recency (activity re-inserts at the end),
-     so ties on lastActiveAt still evict oldest-first. */
+     so ties on lastActiveAt still evict oldest-first. When timestamps stay
+     monotonic, pruning stops at the first unexpired entry; after a backward
+     wall-clock step it scans through until order is restored. */
   private _prune(): void {
     const idleCutoff = this._now() - MAX_IDLE_MS
+    let prevActiveAt = -Infinity
+    let stillOrdered = true
     for (const [id, entry] of this._entries) {
-      if (this._entries.size <= MAX_CONVERSATIONS && entry.record.lastActiveAt > idleCutoff) break
-      this._deleteEntry(id)
+      const { lastActiveAt } = entry.record
+      if (this._entries.size > MAX_CONVERSATIONS || lastActiveAt <= idleCutoff) {
+        this._deleteEntry(id)
+        continue
+      }
+      if (this._timestampsOrdered) break
+      if (lastActiveAt < prevActiveAt) stillOrdered = false
+      prevActiveAt = lastActiveAt
+    }
+    if (!this._timestampsOrdered && stillOrdered) {
+      this._timestampsOrdered = true
+      this._maxRecordedActivityAt = prevActiveAt
     }
   }
 
   private _touchOrder(id: string, entry: StoredEntry): void {
+    this._noteActivityTimestamp(entry.record.lastActiveAt)
     this._entries.delete(id)
     this._entries.set(id, entry)
     this._prune()
@@ -273,17 +305,27 @@ export class ConversationStore {
     this._prune()
     const existing = this._entries.get(id)
     const currentGen = existing ? existing.generation : this._unknownGeneration(id)
-    const stale = turnState !== undefined && (existing
-      ? !this._routeGenerationsMatch(existing, turnState)
-      : turnState.generation !== currentGen)
+    let modelInput = input.lastModel
     if (turnState) {
-      if (existing && turnState.entryCreation !== null && existing.createdGeneration !== turnState.entryCreation) return null
-      if (stale && (!existing || turnState.generation < existing.createdGeneration)) {
-        return null
+      if (!existing) {
+        // For an unseen ID, `turnState.generation` is the arrival deletion watermark; reject only if
+        // this ID was deleted (or tombstone history rolled past that watermark) after arrival.
+        if (currentGen > turnState.generation) return null
+      } else if (turnState.entryCreation !== null) {
+        if (existing.createdGeneration !== turnState.entryCreation) return null
+        if (!this._routeGenerationsMatch(existing, turnState)) {
+          modelInput = null // Same chat lifetime: refresh activity, but do not update the model.
+        }
+      } else {
+        // Unseen at arrival, now created by a sibling turn: reject if it was deleted/recreated after arrival.
+        if (existing.createdGeneration > turnState.generation) return null
+        if (existing.generation > turnState.generation || existing.controlGeneration > turnState.controlGeneration) {
+          modelInput = null
+        }
       }
     }
     const now = this._now()
-    const model = stale ? null : boundedRoute(input.lastModel)
+    const model = boundedRoute(modelInput)
     let entry: StoredEntry
     if (existing) {
       const record: StoredConversation = {
@@ -326,6 +368,9 @@ export class ConversationStore {
       this._touchOrder(id, entry)
       if (turnState && turnState.entryCreation === null) {
         turnState.entryCreation = entry.createdGeneration
+        // Bind the unseen turn to the created/joined entry's generations unless a route edit already occurred after arrival.
+        if (entry.generation <= turnState.generation) turnState.generation = entry.generation
+        if (entry.controlGeneration <= turnState.controlGeneration) turnState.controlGeneration = entry.controlGeneration
       }
     }
     return entry
@@ -371,11 +416,15 @@ export class ConversationStore {
     this._prune()
     let current = this._entries.get(id)
     if (current && options.refreshActivity) {
-      current = { ...current, record: { ...current.record, lastActiveAt: this._now() } }
+      const now = this._now()
+      this._noteActivityTimestamp(now)
+      current = { ...current, record: { ...current.record, lastActiveAt: now } }
       this._entries.delete(id)
       this._entries.set(id, current)
     }
-    const generation = current?.generation ?? this._unknownGeneration(id)
+    // For unseen IDs, capture the latest generation issued before arrival so unrelated rollover of older
+    // tombstones cannot invalidate this turn while still fencing deletions made after arrival.
+    const arrivalWatermark = this._nextGeneration - 1
     const turn: ConversationTurn = {
       id,
       record: current?.record ?? null,
@@ -383,8 +432,8 @@ export class ConversationStore {
     }
     this._turnStates.set(turn, {
       id,
-      generation,
-      controlGeneration: current?.controlGeneration ?? generation,
+      generation: current ? current.generation : arrivalWatermark,
+      controlGeneration: current ? current.controlGeneration : arrivalWatermark,
       entryCreation: current?.createdGeneration ?? null,
       turnSequence: ++this._nextTurnSequence,
     })
@@ -429,10 +478,7 @@ export class ConversationStore {
     const existing = entry.record
     if (pinnedModel.length > MAX_ROUTE_LENGTH) return existing
     const next = modelPinFields(existing, pinnedModel, 'user')
-    if (next.pinnedModel !== null
-      && existing.pinnedModel === next.pinnedModel
-      && existing.peerSource === next.peerSource
-      && existing.routingSelection === next.routingSelection) {
+    if (isSameNonEmptyPin(existing, next)) {
       if (explicit) {
         this._entries.set(state.id, { ...entry, lastPinTurnSequence: state.turnSequence })
       }
@@ -563,10 +609,7 @@ export class ConversationStore {
     const existing = entry.record
     if (pinnedModel && pinnedModel.length > MAX_ROUTE_LENGTH) return existing
     const next = modelPinFields(existing, pinnedModel, peerSource)
-    if (next.pinnedModel !== null
-      && existing.pinnedModel === next.pinnedModel
-      && existing.peerSource === next.peerSource
-      && existing.routingSelection === next.routingSelection
+    if (isSameNonEmptyPin(existing, next)
       && (next.peerSource === 'user' || entry.lastAnsweredBy === null || entry.lastAnsweredBy === next.pinnedModel)) {
       return this._reaffirmControlRoute(id, entry)
     }
