@@ -332,3 +332,60 @@ test('loopback routes bypass external connectivity outage suppression and rollba
     )
   }
 })
+
+test('Gate 1b correlated-failure counting, suppression, and rollback are scoped per network domain', () => {
+  const L1 = '1'.repeat(40)
+  const L2 = '2'.repeat(40)
+  const L3 = '3'.repeat(40)
+  const R1 = '4'.repeat(40)
+  const R2 = '5'.repeat(40)
+  const R3 = '6'.repeat(40)
+
+  // (a) Loopback correlated failures must not count, roll back, or suppress remote peers.
+  const trackerA = new PeerAttributionTracker()
+  trackerA.recordSuccess(D, 1_000_000)
+  assert.deepEqual(
+    trackerA.classify({ peerId: R1, reasonEscalates: true, fault: 'unknown', loopback: false, now: 1_001_000 }).verdict,
+    { escalate: true },
+  )
+  assert.deepEqual(
+    trackerA.classify({ peerId: L1, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_001_100 }).verdict,
+    { escalate: true },
+  )
+  assert.deepEqual(
+    trackerA.classify({ peerId: L2, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_001_200 }).verdict,
+    { escalate: true },
+  )
+  const localTrip = trackerA.classify({ peerId: L3, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_001_300 })
+  assert.deepEqual(localTrip.verdict, { escalate: false, suppressedBy: 'correlated-failure' })
+  assert.deepEqual([...localTrip.rollbackPeerIds].sort(), [L1, L2, L3].sort())
+  assert.equal(localTrip.rollbackPeerIds.includes(R1), false, 'loopback correlation must not roll back remote peer')
+  assert.deepEqual(
+    trackerA.classify({ peerId: R2, reasonEscalates: true, fault: 'unknown', loopback: false, now: 1_002_000 }).verdict,
+    { escalate: true },
+  )
+
+  // (b) Remote correlated failures must not count, roll back, or suppress loopback peers.
+  const trackerB = new PeerAttributionTracker()
+  trackerB.recordSuccess(D, 1_000_000)
+  assert.deepEqual(
+    trackerB.classify({ peerId: L1, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_001_000 }).verdict,
+    { escalate: true },
+  )
+  assert.deepEqual(
+    trackerB.classify({ peerId: R1, reasonEscalates: true, fault: 'unknown', loopback: false, now: 1_001_100 }).verdict,
+    { escalate: true },
+  )
+  assert.deepEqual(
+    trackerB.classify({ peerId: R2, reasonEscalates: true, fault: 'unknown', loopback: false, now: 1_001_200 }).verdict,
+    { escalate: true },
+  )
+  const remoteTrip = trackerB.classify({ peerId: R3, reasonEscalates: true, fault: 'unknown', loopback: false, now: 1_001_300 })
+  assert.deepEqual(remoteTrip.verdict, { escalate: false, suppressedBy: 'correlated-failure' })
+  assert.deepEqual([...remoteTrip.rollbackPeerIds].sort(), [R1, R2, R3].sort())
+  assert.equal(remoteTrip.rollbackPeerIds.includes(L1), false, 'remote correlation must not roll back loopback peer')
+  assert.deepEqual(
+    trackerB.classify({ peerId: L2, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_002_000 }).verdict,
+    { escalate: true },
+  )
+})

@@ -25,6 +25,12 @@ export interface DHTProbeReachabilityOptions {
   sampleSize?: number;
   /** Host IP to skip when sampling (e.g. the failed seller's own IP). */
   excludeHost?: string;
+  /**
+   * Optional peer TCP endpoints to test when UDP DHT pings all time out.
+   * Distinguishes a UDP-blocked network (where TCP to other peers still works)
+   * from a full buyer internet drop without contacting any external URL.
+   */
+  fallbackTcpEndpoints?: readonly DHTPeerEndpoint[];
 }
 
 export interface DHTNodeConfig {
@@ -155,6 +161,29 @@ export function pickKnownNodes(
   if (candidates.length <= max) return candidates;
   const step = candidates.length / max;
   return Array.from({ length: max }, (_, i) => candidates[Math.floor(i * step)]!);
+}
+
+function pickProbeTargets(
+  rawNodes: readonly unknown[],
+  excludedHost: string | undefined,
+  sampleSize: number,
+): DHTPeerEndpoint[] {
+  const allCandidates = shuffle(
+    collectUniqueEndpoints(rawNodes, (node) => !excludedHost || node.host !== excludedHost),
+  );
+  if (allCandidates.length === 0) return [];
+
+  // Prefer distinct hosts so one dead multi-port host does not fill the whole sample;
+  // fall back to distinct host:port when all entries share a host (e.g. local 127.0.0.1 tests).
+  const distinctHosts: DHTPeerEndpoint[] = [];
+  const seenHosts = new Set<string>();
+  for (const candidate of allCandidates) {
+    if (seenHosts.has(candidate.host)) continue;
+    seenHosts.add(candidate.host);
+    distinctHosts.push(candidate);
+  }
+  const pool = distinctHosts.length <= 1 && allCandidates.length > 1 ? allCandidates : distinctHosts;
+  return pool.slice(0, sampleSize);
 }
 
 async function writeFileAtomic(file: string, body: string): Promise<void> {
@@ -573,24 +602,10 @@ export class DHTNode {
       return Promise.resolve("indeterminate");
     }
 
-    const allCandidates = shuffle(
-      collectUniqueEndpoints(rawNodes, (node) => !excluded || node.host !== excluded),
-    );
-    if (allCandidates.length === 0) {
+    const targets = pickProbeTargets(rawNodes, excluded, sampleSize);
+    if (targets.length === 0) {
       return Promise.resolve("indeterminate");
     }
-
-    // Prefer distinct hosts so one dead multi-port host does not fill the whole sample;
-    // fall back to distinct host:port when all entries share a host (e.g. local 127.0.0.1 tests).
-    const distinctHosts: DHTPeerEndpoint[] = [];
-    const seenHosts = new Set<string>();
-    for (const candidate of allCandidates) {
-      if (seenHosts.has(candidate.host)) continue;
-      seenHosts.add(candidate.host);
-      distinctHosts.push(candidate);
-    }
-    const pool = distinctHosts.length <= 1 && allCandidates.length > 1 ? allCandidates : distinctHosts;
-    const targets = pool.slice(0, sampleSize);
 
     return new Promise<ConnectivityProbeResult>((resolve) => {
       let settled = false;

@@ -183,6 +183,7 @@ import {
   CONNECTIVITY_PROBE_MIN_INTERVAL_MS,
   CONNECTIVITY_PROBE_TIMEOUT_MS,
   hasExternalNetworkInterface,
+  isExternalOutageReason,
   isLoopbackHost,
 } from './peer-attribution.js'
 import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
@@ -322,7 +323,7 @@ export interface BuyerProxyConfig {
   /** OS external network interface check. Injectable for tests; defaults to `os.networkInterfaces()`. */
   hasExternalNetworkInterface?: () => boolean
   /** Active P2P/DHT reachability probe. Injectable for tests; defaults to `node.probeConnectivity()`. */
-  probeConnectivity?: (options?: Pick<DHTProbeReachabilityOptions, 'timeoutMs' | 'excludeHost'>) => Promise<ConnectivityProbeResult>
+  probeConnectivity?: (options?: Pick<DHTProbeReachabilityOptions, 'timeoutMs' | 'excludeHost' | 'fallbackTcpEndpoints'>) => Promise<ConnectivityProbeResult>
 }
 
 /** The DepositsClient reads `GET /_antseed/balances` needs. */
@@ -3211,6 +3212,28 @@ export class BuyerProxy {
     }
   }
 
+  private _fallbackTcpProbeEndpoints(
+    failedPeerId: string,
+    excludeHost: string | undefined,
+  ): Array<{ host: string; port: number }> {
+    const excluded = excludeHost?.trim().toLowerCase()
+    const seenHosts = new Set<string>()
+    const candidates: Array<{ host: string; port: number; lastReachedAt: number }> = []
+    for (const peer of this._cachedPeers) {
+      if (peer.peerId === failedPeerId || !peer.publicAddress) continue
+      const parsed = parsePublicAddress(peer.publicAddress)
+      if (!parsed) continue
+      const hostKey = parsed.host.toLowerCase()
+      if (excluded && hostKey === excluded) continue
+      if (isLoopbackHost(parsed.host)) continue
+      if (seenHosts.has(hostKey)) continue
+      seenHosts.add(hostKey)
+      candidates.push({ host: parsed.host, port: parsed.port, lastReachedAt: peer.lastReachedAt ?? 0 })
+    }
+    candidates.sort((a, b) => b.lastReachedAt - a.lastReachedAt)
+    return candidates.slice(0, 2).map(({ host, port }) => ({ host, port }))
+  }
+
   private _triggerConnectivityProbe(
     peerId: string,
     excludeHost: string | undefined,
@@ -3232,12 +3255,14 @@ export class BuyerProxy {
 
     if (replayEntry) this._pendingProbeReplay.set(peerId, replayEntry)
     this._lastConnectivityProbeStartedAt = now
+    const fallbackTcpEndpoints = this._fallbackTcpProbeEndpoints(peerId, excludeHost)
 
     let rawProbe: Promise<ConnectivityProbeResult>
     try {
       rawProbe = this._probeConnectivity({
         timeoutMs: CONNECTIVITY_PROBE_TIMEOUT_MS,
         ...(excludeHost ? { excludeHost } : {}),
+        ...(fallbackTcpEndpoints.length > 0 ? { fallbackTcpEndpoints } : {}),
       })
     } catch {
       rawProbe = Promise.resolve('indeterminate')
@@ -3273,15 +3298,13 @@ export class BuyerProxy {
 
     this._pendingProbeReplay.clear()
     if (result === 'offline') {
-      const { rollbackPeerIds } = this._attribution.recordConnectivityOutage(
+      const { rollbackPeerIds, rollbackFrom } = this._attribution.recordConnectivityOutage(
         now,
         'connectivity-probe-offline',
         probeStartedAt,
       )
       if (rollbackPeerIds.length > 0) {
-        this._rollbackPeerHealth(rollbackPeerIds, 'buyer connectivity probe failed', {
-          rollbackFrom: Math.min(probeStartedAt, now) - ROLLBACK_LOOKBACK_MS,
-        })
+        this._rollbackPeerHealth(rollbackPeerIds, 'buyer connectivity probe failed', { rollbackFrom })
       }
     }
   }
@@ -3322,7 +3345,7 @@ export class BuyerProxy {
     const isLoopback = isTransportFailure && isLoopbackHost(excludeHost)
     const networkOffline = isTransportFailure && !isLoopback && !this._hasExternalNetworkInterface()
 
-    const { verdict, rollbackPeerIds } = this._attribution.classify({
+    const { verdict, rollbackPeerIds, rollbackFrom } = this._attribution.classify({
       peerId,
       reasonEscalates: canEscalate,
       fault,
@@ -3352,13 +3375,11 @@ export class BuyerProxy {
       const outage = this._attribution.recordConnectivityOutage(now, 'network-interface-down', now)
       if (outage.rollbackPeerIds.length > 0) {
         this._rollbackPeerHealth(outage.rollbackPeerIds, 'network interface down', {
-          rollbackFrom: now - ROLLBACK_LOOKBACK_MS,
+          rollbackFrom: outage.rollbackFrom,
         })
       }
     } else if (rollbackPeerIds.length > 0) {
-      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', {
-        rollbackFrom: now - CORRELATION_WINDOW_MS,
-      })
+      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', { rollbackFrom })
     }
 
     if (verdict.escalate && isCoolingDown(entry, now)) {
@@ -3379,8 +3400,7 @@ export class BuyerProxy {
 
     const alreadyOutageSuppressed = !verdict.escalate && (
       verdict.suppressedBy === 'suspend-detected'
-      || verdict.suppressedBy === 'connectivity-probe-offline'
-      || verdict.suppressedBy === 'network-interface-down'
+      || isExternalOutageReason(verdict.suppressedBy)
     )
     if (
       isTransportFailure
@@ -3409,9 +3429,14 @@ export class BuyerProxy {
    * exempts them: a failing `/v1/models` says nothing about the peer's ability
    * to serve inference.
    */
-  private _recordPeerResponseHealth(peerId: string, statusCode: number, path: string): void {
+  private _recordPeerResponseHealth(
+    peerId: string,
+    statusCode: number,
+    path: string,
+    peerHost?: string,
+  ): void {
     if (isControlPlaneServicesPath(path)) {
-      if (isProofOfLife(statusCode)) this._rememberSuccessfulPeer(peerId)
+      if (isProofOfLife(statusCode)) this._rememberSuccessfulPeer(peerId, peerHost)
       return
     }
 
@@ -3421,7 +3446,7 @@ export class BuyerProxy {
       // A 402, a 400, even a 429 — the peer answered, so it is alive and any
       // cooldown is stale. Throttling still gets stamped as the last reason so
       // "alive but refusing work" stays visible in diagnostics.
-      this._rememberSuccessfulPeer(peerId)
+      this._rememberSuccessfulPeer(peerId, peerHost)
       if (reason) {
         const entry = this._peerHealth.get(peerId)
         if (entry) {
@@ -3436,18 +3461,44 @@ export class BuyerProxy {
       // and buyer connectivity proof, but never clear a cooldown — the peer is
       // still failing.
       const answeredAt = this._now()
-      this._rememberReachedPeer(peerId, answeredAt)
+      this._rememberReachedPeer(peerId, answeredAt, peerHost)
       this._peerHealth.set(peerId, markPeerAnswered(this._peerHealth.get(peerId), answeredAt))
-      this._recordPeerFailure(peerId, reason, 'peer')
+      this._recordPeerFailure(peerId, reason, 'peer', peerHost)
     }
+  }
+
+  /**
+   * Look up and trim the earliest escalated transport episode in `[rollbackFrom, now]`.
+   * Returns `undefined` when the peer has no matching transport escalation, `null` when
+   * it escalated from no prior penalty, or the saved pre-episode health snapshot.
+   */
+  private _takeTransportSnapshot(
+    peerId: string,
+    rollbackFrom: number,
+    now: number,
+  ): PeerHealthEntry | null | undefined {
+    const history = this._transportEscalations.get(peerId)
+    if (!history || history.length === 0) return undefined
+    const firstIdx = history.findIndex((item) => item.at >= rollbackFrom && item.at <= now)
+    if (firstIdx === -1) return undefined
+
+    const preEpisode = history[firstIdx]!.before
+    const kept = history.slice(0, firstIdx)
+    if (kept.length > 0) {
+      this._transportEscalations.set(peerId, kept)
+    } else {
+      this._transportEscalations.delete(peerId)
+    }
+    return preEpisode
   }
 
   /**
    * Undo cooldowns that turned out to be our fault.
    *
-   * When the attribution gates conclude the buyer itself was down — a suspend,
-   * a dropped network — the failures recorded during that window blamed the
-   * wrong party, so the streaks they created are wound back to zero.
+   * Unscoped rollbacks (suspend, manual clear) wind streaks back to zero.
+   * Scoped rollbacks (`rollbackFrom` set) touch only peers with an escalated
+   * transport episode in that window and restore a still-active prior penalty
+   * when available, rather than always winding the streak back to zero.
    */
   private _rollbackPeerHealth(
     peerIds: readonly string[],
@@ -3457,33 +3508,22 @@ export class BuyerProxy {
     const now = this._now()
     let changed = false
     for (const peerId of peerIds) {
-      const entry = this._peerHealth.get(peerId)
+      let preEpisode: PeerHealthEntry | null = null
       if (rollbackFrom === undefined) {
         this._transportEscalations.delete(peerId)
-        if (!entry || (entry.failureStreak === 0 && entry.cooldownUntil === 0)) continue
-        this._peerHealth.set(peerId, resetPeerFailureStreak(entry))
-        changed = true
-        continue
-      }
-
-      const history = this._transportEscalations.get(peerId)
-      if (!history || history.length === 0) continue
-      const firstIdx = history.findIndex((item) => item.at >= rollbackFrom && item.at <= now)
-      if (firstIdx === -1) continue
-
-      const preEpisode = history[firstIdx]!.before
-      const kept = history.slice(0, firstIdx)
-      if (kept.length > 0) {
-        this._transportEscalations.set(peerId, kept)
       } else {
-        this._transportEscalations.delete(peerId)
+        const snapshot = this._takeTransportSnapshot(peerId, rollbackFrom, now)
+        if (snapshot === undefined) continue
+        preEpisode = snapshot
       }
 
+      const entry = this._peerHealth.get(peerId)
       if (!entry || (entry.failureStreak === 0 && entry.cooldownUntil === 0)) continue
 
-      const preEpisodeActive = preEpisode !== null
+      if (
+        preEpisode !== null
         && (isCoolingDown(preEpisode, now) || isWithinPeerFailureWindow(preEpisode.lastFailureAt, now))
-      if (preEpisodeActive) {
+      ) {
         const restored: PeerHealthEntry = {
           ...preEpisode,
           lastSuccessAt: Math.max(preEpisode.lastSuccessAt, entry.lastSuccessAt),
@@ -3540,11 +3580,11 @@ export class BuyerProxy {
    * streak ends and any cooldown is released. An answer that shows reach but
    * not recovery (a 5xx or 408) goes to `_rememberReachedPeer` alone.
    */
-  private _rememberSuccessfulPeer(peerId: string): void {
+  private _rememberSuccessfulPeer(peerId: string, peerHost?: string): void {
     this._pendingProbeReplay.delete(peerId)
     this._transportEscalations.delete(peerId)
     const now = this._now()
-    this._rememberReachedPeer(peerId, now)
+    this._rememberReachedPeer(peerId, now, peerHost)
 
     const previous = this._peerHealth.get(peerId)
     if (previous && (previous.failureStreak > 0 || previous.cooldownUntil > 0)) {
@@ -3563,17 +3603,20 @@ export class BuyerProxy {
    *
    * A response is also proof that the buyer's own network, DHT, chain RPC and
    * wallet are working, which is what lets other peers' failures be attributed
-   * to them rather than to us.
+   * to them rather than to us. Loopback replies are excluded from external
+   * connectivity probe short-circuiting and external outage clearing.
    *
    * The caller owns the peer-health update and schedules the state write.
    */
-  private _rememberReachedPeer(peerId: string, now: number): void {
-    this._attribution.recordSuccess(peerId, now)
-    if (this._activeConnectivityProbe) {
+  private _rememberReachedPeer(peerId: string, now: number, peerHost?: string): void {
+    const cached = this._cachedPeers.find((p) => p.peerId === peerId)
+    const host = peerHost ?? (cached?.publicAddress ? parsePublicAddress(cached.publicAddress)?.host : undefined)
+    const loopback = isLoopbackHost(host)
+    this._attribution.recordSuccess(peerId, now, { loopback })
+    if (this._activeConnectivityProbe && !loopback) {
       this._activeConnectivityProbe.reachedPeer = true
     }
 
-    const cached = this._cachedPeers.find((p) => p.peerId === peerId)
     if (cached) {
       cached.lastReachedAt = now
       this._peersPersistPending = true
@@ -6463,7 +6506,10 @@ export class BuyerProxy {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
           this._recordPeerResponseHealth(
-            selectedPeer.peerId, healthStatusFor(responseForClient), requestForPeer.path,
+            selectedPeer.peerId,
+            healthStatusFor(responseForClient),
+            requestForPeer.path,
+            selectedPeer.publicAddress ? parsePublicAddress(selectedPeer.publicAddress)?.host : undefined,
           )
         }
 
@@ -6599,7 +6645,12 @@ export class BuyerProxy {
         if (responseFault === 'buyer') {
           this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
         } else {
-          this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
+          this._recordPeerResponseHealth(
+            selectedPeer.peerId,
+            healthStatusFor(response),
+            requestForPeer.path,
+            selectedPeer.publicAddress ? parsePublicAddress(selectedPeer.publicAddress)?.host : undefined,
+          )
         }
 
         return finishBufferedResponse(response, {

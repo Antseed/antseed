@@ -1,3 +1,4 @@
+import { createServer, type AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_DHT_CONFIG,
@@ -101,5 +102,36 @@ describe('DHTNode.probeReachability', () => {
     (node as any)._dht = { probeReachability };
     expect(await node.probeConnectivity({ timeoutMs: 500, excludeHost: '203.0.113.5' })).toBe('online');
     expect(probeReachability).toHaveBeenCalledWith({ timeoutMs: 500, excludeHost: '203.0.113.5' });
+  });
+
+  it('AntseedNode.probeConnectivity falls back to TCP peers when UDP DHT is offline', async () => {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = server.address() as AddressInfo;
+
+    try {
+      const node = new AntseedNode({ role: 'buyer' });
+      const probeReachability = vi.fn(async () => 'offline' as const);
+      (node as any)._dht = { probeReachability };
+
+      // Reachable TCP fallback peer proves buyer TCP connectivity is up even when UDP DHT timed out.
+      const online = await node.probeConnectivity({
+        timeoutMs: 500,
+        fallbackTcpEndpoints: [{ host: '127.0.0.1', port }],
+      });
+      expect(online).toBe('online');
+
+      // Once all TCP fallback peers are closed/unreachable, returns offline.
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      const offline = await node.probeConnectivity({
+        timeoutMs: 500,
+        fallbackTcpEndpoints: [{ host: '127.0.0.1', port }],
+      });
+      expect(offline).toBe('offline');
+    } finally {
+      if (server.listening) {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
   });
 });

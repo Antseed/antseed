@@ -93,14 +93,23 @@ export function hasExternalNetworkInterface(
   return false
 }
 
+export type ExternalOutageReason =
+  | 'network-interface-down'
+  | 'connectivity-probe-offline'
+
 export type AttributionSuppressionReason =
   | 'no-corroborating-success'
   | 'correlated-failure'
   | 'suspend-detected'
-  | 'network-interface-down'
-  | 'connectivity-probe-offline'
+  | ExternalOutageReason
   | 'buyer-fault'
   | 'non-escalating-reason'
+
+export function isExternalOutageReason(
+  reason: AttributionSuppressionReason | null | undefined,
+): reason is ExternalOutageReason {
+  return reason === 'network-interface-down' || reason === 'connectivity-probe-offline'
+}
 
 export type AttributionVerdict =
   | { escalate: true }
@@ -137,29 +146,34 @@ const MAX_TRACKED_SUCCESS_PEERS = 512
  * against the peer?" and hands back the set of peers whose recent failures the
  * caller should roll back when it turns out the buyer was the problem.
  */
+type SuccessMark = { at: number; loopback: boolean }
+
 export class PeerAttributionTracker {
   private _lastAnySuccessAt = 0
   private _lastProbeSuccessAt = 0
-  private readonly _lastSuccessByPeer = new Map<string, number>()
+  private readonly _lastSuccessByPeer = new Map<string, SuccessMark>()
   private _recentFailures: FailureMark[] = []
   private _suppressedUntil = 0
   private _lastSuppressedBy: AttributionSuppressionReason | null = null
+  private _correlatedSuppressionLoopback: boolean | null = null
   private _lastHeartbeatAt: number | null = null
 
   /**
    * Record proof of life. Any HTTP response from a peer counts, including error
    * statuses — the peer answered, so our network, DHT, RPC and wallet are fine.
+   * Loopback responses vouch for other loopback peers without clearing
+   * external-outage suppression or proving external connectivity.
    */
-  recordSuccess(peerId: string, now: number): void {
+  recordSuccess(peerId: string, now: number, { loopback = false }: { loopback?: boolean } = {}): void {
     // Re-insert so map order stays least-recently-successful first.
     this._lastSuccessByPeer.delete(peerId)
-    this._lastSuccessByPeer.set(peerId, now)
+    this._lastSuccessByPeer.set(peerId, { at: now, loopback })
     while (this._lastSuccessByPeer.size > MAX_TRACKED_SUCCESS_PEERS) {
       const oldest = this._lastSuccessByPeer.keys().next()
       if (oldest.done) break
       this._lastSuccessByPeer.delete(oldest.value)
     }
-    this._recordConnectivitySuccess(now)
+    this._recordConnectivitySuccess(now, !loopback)
   }
 
   /**
@@ -168,35 +182,41 @@ export class PeerAttributionTracker {
    */
   recordProbeSuccess(now: number): void {
     this._lastProbeSuccessAt = now
-    this._recordConnectivitySuccess(now)
+    this._recordConnectivitySuccess(now, true)
   }
 
   /**
    * Whether another peer or an active reachability probe proved the buyer is
    * online recently enough to skip probing again.
    */
-  hasFreshConnectivityProof(failedPeerId: string, now: number): boolean {
-    return this._hasConnectivityProof(failedPeerId, now, FRESH_PROOF_OF_LIFE_MS)
+  hasFreshConnectivityProof(
+    failedPeerId: string,
+    now: number,
+    { loopback = false }: { loopback?: boolean } = {},
+  ): boolean {
+    return this._hasConnectivityProof(failedPeerId, now, FRESH_PROOF_OF_LIFE_MS, loopback)
   }
 
   /**
    * Suppress transport-failure escalation after an OS link-down or offline probe
-   * signal, and return peers with recent transport failures to roll back.
+   * signal, and return peers with recent transport failures to roll back along
+   * with the cutoff timestamp used to select them.
    * Non-transport marks (e.g. HTTP 5xx where a seller answered) and loopback
    * marks are preserved across external connectivity outages.
    */
   recordConnectivityOutage(
     now: number,
-    reason: 'network-interface-down' | 'connectivity-probe-offline',
+    reason: ExternalOutageReason,
     outageStartedAt = now,
-  ): { rollbackPeerIds: string[] } {
+  ): { rollbackPeerIds: string[]; rollbackFrom: number } {
+    const untrustedFrom = Math.min(outageStartedAt, now) - ROLLBACK_LOOKBACK_MS
     if (now < this._suppressedUntil && this._lastSuppressedBy === 'suspend-detected') {
-      return { rollbackPeerIds: [] }
+      return { rollbackPeerIds: [], rollbackFrom: untrustedFrom }
     }
     this._suppressedUntil = now + CORRELATION_SUPPRESSION_MS
     this._lastSuppressedBy = reason
+    this._correlatedSuppressionLoopback = null
 
-    const untrustedFrom = Math.min(outageStartedAt, now) - ROLLBACK_LOOKBACK_MS
     const rollbackSet = new Set<string>()
     const kept: FailureMark[] = []
     for (const mark of this._recentFailures) {
@@ -207,15 +227,19 @@ export class PeerAttributionTracker {
       }
     }
     this._recentFailures = kept
-    return { rollbackPeerIds: [...rollbackSet] }
+    return { rollbackPeerIds: [...rollbackSet], rollbackFrom: untrustedFrom }
   }
 
   /**
    * Decide whether a failure may escalate, and register it toward correlation
-   * detection. Returns the peers to roll back when this failure is the one that
-   * reveals a buyer-side outage.
+   * detection. Returns the peers to roll back (and the cutoff timestamp) when
+   * this failure is the one that reveals a buyer-side outage.
    */
-  classify(input: AttributionInput): { verdict: AttributionVerdict; rollbackPeerIds: string[] } {
+  classify(input: AttributionInput): {
+    verdict: AttributionVerdict
+    rollbackPeerIds: string[]
+    rollbackFrom?: number
+  } {
     const { peerId, reasonEscalates, fault, networkOffline = false, loopback = false, now } = input
 
     if (fault === 'buyer') {
@@ -244,27 +268,35 @@ export class PeerAttributionTracker {
       }
     }
 
-    // Gate 1b: several distinct peers failing at once means the common factor
-    // is us. Only transport failures count here — an HTTP 5xx/408 (`fault: 'peer'`)
-    // arrived over the network, so the buyer was reachable and must not be rolled back.
+    // Gate 1b: several distinct peers failing at once in the same network domain
+    // means the common factor is us. Only transport failures count here — an
+    // HTTP 5xx/408 (`fault: 'peer'`) arrived over the network, so the buyer was
+    // reachable and must not be rolled back. Loopback and remote failures are
+    // tracked separately so one domain never rolls back or suppresses the other.
     if (transport) {
       const distinctTransportPeers = new Set<string>()
       for (const mark of this._recentFailures) {
-        if (mark.transport) distinctTransportPeers.add(mark.peerId)
+        if (mark.transport && mark.loopback === loopback) {
+          distinctTransportPeers.add(mark.peerId)
+        }
       }
       if (distinctTransportPeers.size >= CORRELATED_DISTINCT_PEERS) {
         this._suppressedUntil = now + CORRELATION_SUPPRESSION_MS
         this._lastSuppressedBy = 'correlated-failure'
+        this._correlatedSuppressionLoopback = loopback
         return {
           verdict: { escalate: false, suppressedBy: 'correlated-failure' },
           rollbackPeerIds: [...distinctTransportPeers],
+          rollbackFrom: now - CORRELATION_WINDOW_MS,
         }
       }
     }
     if (now < this._suppressedUntil) {
-      const externalOutageOnly = this._lastSuppressedBy === 'network-interface-down'
-        || this._lastSuppressedBy === 'connectivity-probe-offline'
-      if (!(loopback && externalOutageOnly)) {
+      const skipExternalOutage = loopback && isExternalOutageReason(this._lastSuppressedBy)
+      const skipOtherCorrelatedDomain = this._lastSuppressedBy === 'correlated-failure'
+        && this._correlatedSuppressionLoopback !== null
+        && this._correlatedSuppressionLoopback !== loopback
+      if (!skipExternalOutage && !skipOtherCorrelatedDomain) {
         return {
           verdict: { escalate: false, suppressedBy: this._lastSuppressedBy ?? 'correlated-failure' },
           rollbackPeerIds: [],
@@ -275,7 +307,7 @@ export class PeerAttributionTracker {
     // Gate 1a: without a recent success on some *other* peer — or a fresh
     // online reachability probe — we have no proof the buyer is healthy, so we
     // cannot fairly blame this peer yet.
-    if (!this._hasConnectivityProof(peerId, now, CORROBORATION_WINDOW_MS)) {
+    if (!this._hasConnectivityProof(peerId, now, CORROBORATION_WINDOW_MS, loopback)) {
       return {
         verdict: { escalate: false, suppressedBy: 'no-corroborating-success' },
         rollbackPeerIds: [],
@@ -302,6 +334,7 @@ export class PeerAttributionTracker {
 
     this._suppressedUntil = now + SUSPEND_QUARANTINE_MS
     this._lastSuppressedBy = 'suspend-detected'
+    this._correlatedSuppressionLoopback = null
 
     // Everything recorded since the last trustworthy tick is suspect: the
     // suspend itself is what killed those requests, not the peers.
@@ -332,17 +365,19 @@ export class PeerAttributionTracker {
       && now - this._lastAnySuccessAt <= CORROBORATION_WINDOW_MS
   }
 
-  private _recordConnectivitySuccess(now: number): void {
+  private _recordConnectivitySuccess(now: number, clearsExternalOutage: boolean): void {
     if (now > this._lastAnySuccessAt) this._lastAnySuccessAt = now
-    if (
-      this._lastSuppressedBy === 'connectivity-probe-offline'
-      || this._lastSuppressedBy === 'network-interface-down'
-    ) {
+    if (clearsExternalOutage && isExternalOutageReason(this._lastSuppressedBy)) {
       this._suppressedUntil = 0
     }
   }
 
-  private _hasConnectivityProof(failedPeerId: string, now: number, maxAgeMs: number): boolean {
+  private _hasConnectivityProof(
+    failedPeerId: string,
+    now: number,
+    maxAgeMs: number,
+    forLoopback: boolean,
+  ): boolean {
     if (
       this._lastProbeSuccessAt > 0
       && this._lastProbeSuccessAt <= now
@@ -350,9 +385,10 @@ export class PeerAttributionTracker {
     ) {
       return true
     }
-    for (const [peerId, at] of this._lastSuccessByPeer) {
+    for (const [peerId, mark] of this._lastSuccessByPeer) {
       if (peerId === failedPeerId) continue
-      if (at <= now && now - at <= maxAgeMs) return true
+      if (!forLoopback && mark.loopback) continue
+      if (mark.at <= now && now - mark.at <= maxAgeMs) return true
     }
     return false
   }

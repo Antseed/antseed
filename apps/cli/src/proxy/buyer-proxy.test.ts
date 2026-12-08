@@ -29,6 +29,8 @@ import {
   type RequestStreamCallbacks,
   type NodeRequestOptions,
   type SellerSuccessSample,
+  type ConnectivityProbeResult,
+  type DHTProbeReachabilityOptions,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 
@@ -8049,6 +8051,34 @@ function makeConnectivityProxy(
   return proxy
 }
 
+function makeControlledProbe() {
+  let resolveCurrent: ((result: ConnectivityProbeResult) => void) | null = null
+  let callCount = 0
+  const recordedOptions: Array<
+    Pick<DHTProbeReachabilityOptions, 'timeoutMs' | 'excludeHost' | 'fallbackTcpEndpoints'> | undefined
+  > = []
+  return {
+    get calls() { return callCount },
+    get options() { return recordedOptions },
+    probeConnectivity: (
+      options?: Pick<DHTProbeReachabilityOptions, 'timeoutMs' | 'excludeHost' | 'fallbackTcpEndpoints'>,
+    ) => {
+      callCount += 1
+      recordedOptions.push(options)
+      return new Promise<ConnectivityProbeResult>((resolve) => {
+        resolveCurrent = resolve
+      })
+    },
+    async finish(result: ConnectivityProbeResult) {
+      assert.equal(typeof resolveCurrent, 'function', 'expected an in-flight connectivity probe to resolve')
+      const resolve = resolveCurrent!
+      resolveCurrent = null
+      resolve(result)
+      await new Promise((r) => setImmediate(r))
+    },
+  }
+}
+
 test('OS link down suppresses non-loopback transport failures at 0ms for both auto and pinned requests, while loopback stays exempt', async () => {
   const clock = makeTestClock()
   const remote = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
@@ -8099,14 +8129,10 @@ test('ISP drop probe offline rolls back 1-2 seller transport failures and suppre
   const a = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
   const b = makeConnectivityPeer('b', '203.0.113.11:6881', 90)
   const c = makeConnectivityPeer('c', '203.0.113.12:6881', 85)
-  let resolveProbe!: (result: 'online' | 'offline' | 'indeterminate') => void
-  let probeCalls = 0
+  const probe = makeControlledProbe()
   const proxy = makeConnectivityProxy([a, b, c], clock, {
     hasExternalNetworkInterface: () => true,
-    probeConnectivity: () => {
-      probeCalls += 1
-      return new Promise((resolve) => { resolveProbe = resolve })
-    },
+    probeConnectivity: probe.probeConnectivity,
   })
   // Prior corroboration 60s ago (within 10m window, outside 10s fresh proof-of-life).
   ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
@@ -8126,10 +8152,9 @@ test('ISP drop probe offline rolls back 1-2 seller transport failures and suppre
   ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': b.peerId } }))
-  assert.equal(probeCalls, 1, 'single-flight probe should fire once for both failures')
+  assert.equal(probe.calls, 1, 'single-flight probe should fire once for both failures')
 
-  resolveProbe('offline')
-  await new Promise((resolve) => setImmediate(resolve))
+  await probe.finish('offline')
 
   assert.equal(healthOf(proxy, a)?.failureStreak, 0, 'A transport failure should be rolled back')
   assert.equal(healthOf(proxy, a)?.cooldownUntil, 0)
@@ -8146,14 +8171,10 @@ test('ISP drop probe offline rolls back 1-2 seller transport failures and suppre
 test('idle buyer (>10 min) probes online, replays dead seller failure once, deduplicates concurrent failures, and skips replay if seller recovers', async () => {
   const clock = makeTestClock()
   const a = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
-  let resolveProbe!: (result: 'online' | 'offline' | 'indeterminate') => void
-  let probeCalls = 0
+  const probe = makeControlledProbe()
   const proxy = makeConnectivityProxy([a], clock, {
     hasExternalNetworkInterface: () => true,
-    probeConnectivity: () => {
-      probeCalls += 1
-      return new Promise((resolve) => { resolveProbe = resolve })
-    },
+    probeConnectivity: probe.probeConnectivity,
   })
   // Cold/idle buyer: no prior success within 10 min.
   ;(proxy as any)._node.sendRequest = async () => { throw new Error('Connection refused') }
@@ -8164,25 +8185,23 @@ test('idle buyer (>10 min) probes online, replays dead seller failure once, dedu
     invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } })),
     invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } })),
   ])
-  assert.equal(probeCalls, 1)
+  assert.equal(probe.calls, 1)
   assert.equal((proxy as any)._pendingProbeReplay.size, 1, 'concurrent failures on A should deduplicate to one replay entry')
   assert.equal(healthOf(proxy, a)?.failureStreak, 0)
 
-  resolveProbe('online')
-  await new Promise((resolve) => setImmediate(resolve))
+  await probe.finish('online')
   assert.equal(healthOf(proxy, a)?.failureStreak, 1, 'online probe replays once and escalates A to streak 1')
 
   // Now advance past 10 min idle again; if A recovers while probe is in flight, replay is skipped.
   clock.advance(11 * 60_000)
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
-  assert.equal(probeCalls, 2)
+  assert.equal(probe.calls, 2)
   ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
     jsonResponse(request.requestId, 200, answer())
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
   assert.equal(healthOf(proxy, a)?.failureStreak, 0)
 
-  resolveProbe('online')
-  await new Promise((resolve) => setImmediate(resolve))
+  await probe.finish('online')
   assert.equal(healthOf(proxy, a)?.failureStreak, 0, 'recovered seller must not be replayed')
 })
 
@@ -8190,10 +8209,10 @@ test('failover fast-path short-circuits probe online when another seller answers
   const clock = makeTestClock()
   const a = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
   const b = makeConnectivityPeer('b', '203.0.113.11:6881', 90)
-  let resolveProbe!: (result: 'online' | 'offline' | 'indeterminate') => void
+  const probe = makeControlledProbe()
   const proxy = makeConnectivityProxy([a, b], clock, {
     hasExternalNetworkInterface: () => true,
-    probeConnectivity: () => new Promise((resolve) => { resolveProbe = resolve }),
+    probeConnectivity: probe.probeConnectivity,
   })
   // Cold buyer: A throws transport error (starts probe), B answers 429 then 200.
   let bCalls = 0
@@ -8210,8 +8229,7 @@ test('failover fast-path short-circuits probe online when another seller answers
   assert.equal(res.statusCode, 200)
 
   // UDP probe later resolves 'offline', but B already answered so short-circuit wins -> A replays & escalates.
-  resolveProbe('offline')
-  await new Promise((resolve) => setImmediate(resolve))
+  await probe.finish('offline')
   assert.equal(healthOf(proxy, a)?.failureStreak, 1, 'failover answer short-circuits probe online and escalates A')
   assert.equal((proxy as any)._attribution.isBuyerHealthy(clock.now()), true)
 })
@@ -8260,14 +8278,10 @@ test('concurrent transport failure storm fires only one single-flight connectivi
   const clock = makeTestClock()
   const a = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
   const b = makeConnectivityPeer('b', '203.0.113.11:6881', 90)
-  let resolveProbe!: (result: 'online' | 'offline' | 'indeterminate') => void
-  let probeCalls = 0
+  const probe = makeControlledProbe()
   const proxy = makeConnectivityProxy([a, b], clock, {
     hasExternalNetworkInterface: () => true,
-    probeConnectivity: () => {
-      probeCalls += 1
-      return new Promise((resolve) => { resolveProbe = resolve })
-    },
+    probeConnectivity: probe.probeConnectivity,
   })
   ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
   clock.advance(60_000)
@@ -8280,18 +8294,17 @@ test('concurrent transport failure storm fires only one single-flight connectivi
     invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': b.peerId } })),
     invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } })),
   ])
-  assert.equal(probeCalls, 1)
-  resolveProbe('online')
-  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(probe.calls, 1)
+  await probe.finish('online')
 })
 
 test('idle online replay does not continue a stale failure streak older than the 5-minute window', async () => {
   const clock = makeTestClock()
   const a = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
-  let resolveProbe!: (result: 'online' | 'offline' | 'indeterminate') => void
+  const probe = makeControlledProbe()
   const proxy = makeConnectivityProxy([a], clock, {
     hasExternalNetworkInterface: () => true,
-    probeConnectivity: () => new Promise((resolve) => { resolveProbe = resolve }),
+    probeConnectivity: probe.probeConnectivity,
   })
   // Seed a prior streak of 2 on A, then go idle for 2 hours (> 5 min health window and > 10 min Gate 1a window).
   ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
@@ -8302,8 +8315,7 @@ test('idle online replay does not continue a stale failure streak older than the
 
   clock.advance(2 * 60 * 60_000)
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
-  resolveProbe('online')
-  await new Promise((resolve) => setImmediate(resolve))
+  await probe.finish('online')
 
   assert.equal(healthOf(proxy, a)?.failureStreak, 1, 'stale streak older than 5 min must reset to 1 on replay')
   assert.equal(healthOf(proxy, a)?.cooldownUntil, 0, 'a single failure after 2 hours idle must not cool seller A down')
@@ -8312,14 +8324,10 @@ test('idle online replay does not continue a stale failure streak older than the
 test('offline probe rollback after a pinned transport timeout preserves the same seller\'s 503 cooldown', async () => {
   const clock = makeTestClock()
   const a = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
-  let resolveProbe!: (result: 'online' | 'offline' | 'indeterminate') => void
-  let probeCalls = 0
+  const probe = makeControlledProbe()
   const proxy = makeConnectivityProxy([a], clock, {
     hasExternalNetworkInterface: () => true,
-    probeConnectivity: () => {
-      probeCalls += 1
-      return new Promise((resolve) => { resolveProbe = resolve })
-    },
+    probeConnectivity: probe.probeConnectivity,
   })
   ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
   clock.advance(60_000)
@@ -8338,12 +8346,11 @@ test('offline probe rollback after a pinned transport timeout preserves the same
   // Now buyer loses ISP connectivity and a pinned request to A times out.
   ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
-  assert.equal(probeCalls, 1)
+  assert.equal(probe.calls, 1)
   assert.equal(healthOf(proxy, a)?.failureStreak, 4)
 
   // Offline probe rolls back the timeout's extra step while preserving the verified 503 cooldown.
-  resolveProbe('offline')
-  await new Promise((resolve) => setImmediate(resolve))
+  await probe.finish('offline')
 
   assert.equal(healthOf(proxy, a)?.failureStreak, 3, 'verified 503 streak must be preserved')
   assert.equal(healthOf(proxy, a)?.cooldownUntil, verifiedCooldownUntil, 'verified 503 cooldown must be preserved')
@@ -8406,17 +8413,13 @@ test('offline probe rollback after restart preserves a persisted seller 503 cool
     await first.stop()
 
     // Second process (restart): hydrate saved cooldown, no corroborating success yet.
-    let resolveProbe!: (result: 'online' | 'offline' | 'indeterminate') => void
-    let probeCalls = 0
+    const probe = makeControlledProbe()
     const second = new BuyerProxy({
       adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
       port: 0,
       dataDir,
       hasExternalNetworkInterface: () => true,
-      probeConnectivity: () => {
-        probeCalls += 1
-        return new Promise((resolve) => { resolveProbe = resolve })
-      },
+      probeConnectivity: probe.probeConnectivity,
       node: { router: permissiveRouter() } as any,
       now: clock.now,
     })
@@ -8429,11 +8432,10 @@ test('offline probe rollback after restart preserves a persisted seller 503 cool
     // A pinned transport timeout is suppressed by Gate 1a and starts a connectivity probe.
     ;(second as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
     await invokeProxy(second, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
-    assert.equal(probeCalls, 1)
+    assert.equal(probe.calls, 1)
 
     // Offline probe must not wipe the hydrated 503 cooldown that the timeout did not change.
-    resolveProbe('offline')
-    await new Promise((resolve) => setImmediate(resolve))
+    await probe.finish('offline')
     assert.equal(healthOf(second, a)?.failureStreak, 3, 'persisted 503 streak must stay intact after suppressed timeout + offline probe')
     assert.equal(healthOf(second, a)?.cooldownUntil, savedCooldownUntil, 'persisted 503 cooldown deadline must be unchanged')
 
@@ -8442,10 +8444,9 @@ test('offline probe rollback after restart preserves a persisted seller 503 cool
     ;(second as any)._rememberSuccessfulPeer('f'.repeat(40))
     clock.advance(11_000)
     await invokeProxy(second, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
-    assert.equal(probeCalls, 2)
+    assert.equal(probe.calls, 2)
     assert.equal(healthOf(second, a)?.failureStreak, 4)
-    resolveProbe('offline')
-    await new Promise((resolve) => setImmediate(resolve))
+    await probe.finish('offline')
     assert.equal(healthOf(second, a)?.failureStreak, 3, 'escalated timeout rollback must restore persisted 503 streak')
     assert.equal(healthOf(second, a)?.cooldownUntil, savedCooldownUntil, 'escalated timeout rollback must restore persisted 503 cooldown')
     await second.stop()
@@ -8458,14 +8459,10 @@ test('external DHT offline probe does not start for, roll back, or suppress loop
   const clock = makeTestClock()
   const remote = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
   const local = makeConnectivityPeer('b', '127.0.0.1:6882', 90)
-  let resolveProbe!: (result: 'online' | 'offline' | 'indeterminate') => void
-  let probeCalls = 0
+  const probe = makeControlledProbe()
   const proxy = makeConnectivityProxy([remote, local], clock, {
     hasExternalNetworkInterface: () => true,
-    probeConnectivity: () => {
-      probeCalls += 1
-      return new Promise((resolve) => { resolveProbe = resolve })
-    },
+    probeConnectivity: probe.probeConnectivity,
   })
   // Corroboration >10s ago (inside 10m window, outside 10s fresh proof-of-life).
   ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
@@ -8474,17 +8471,15 @@ test('external DHT offline probe does not start for, roll back, or suppress loop
 
   // Failing loopback seller must NOT trigger an external DHT probe, and must escalate normally.
   await failRepeatedly(proxy, local, clock, 3)
-  assert.equal(probeCalls, 0, 'loopback failures must not trigger an external DHT probe')
+  assert.equal(probe.calls, 0, 'loopback failures must not trigger an external DHT probe')
   const localCooldownUntil = healthOf(proxy, local)?.cooldownUntil ?? 0
   assert.equal(healthOf(proxy, local)?.failureStreak, 3)
   assert.ok(localCooldownUntil > clock.now(), 'loopback seller should enter cooldown')
 
   // Now a remote seller fails and the external DHT probe returns offline.
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': remote.peerId } }))
-  assert.equal(probeCalls, 1)
-  assert.equal(typeof resolveProbe, 'function')
-  resolveProbe('offline')
-  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(probe.calls, 1)
+  await probe.finish('offline')
 
   assert.equal(healthOf(proxy, remote)?.failureStreak, 0, 'remote failure should be rolled back')
   assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, 'connectivity-probe-offline')
@@ -8495,5 +8490,67 @@ test('external DHT offline probe does not start for, roll back, or suppress loop
   clock.advance(5_000)
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': local.peerId } }))
   assert.equal(healthOf(proxy, local)?.failureStreak, 4, 'loopback failures must bypass connectivity-probe-offline suppression')
-  assert.equal(probeCalls, 1, 'subsequent loopback failure must not start another DHT probe')
+  assert.equal(probe.calls, 1, 'subsequent loopback failure must not start another DHT probe')
+})
+
+test('connectivity probe passes up to 2 other non-loopback peer TCP endpoints as fallback', async () => {
+  const clock = makeTestClock()
+  const failed = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const sameHost = makeConnectivityPeer('b', '203.0.113.10:6882', 90)
+  const local = makeConnectivityPeer('c', '127.0.0.1:6883', 90)
+  const other1 = makeConnectivityPeer('d', '198.51.100.20:7001', 85)
+  const other2 = makeConnectivityPeer('e', '198.51.100.21:7002', 80)
+  const other3 = makeConnectivityPeer('f', '198.51.100.22:7003', 75)
+  const probe = makeControlledProbe()
+  const proxy = makeConnectivityProxy([failed, sameHost, local, other1, other2, other3], clock, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: probe.probeConnectivity,
+  })
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Connection refused') }
+
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': failed.peerId } }))
+  await probe.finish('online')
+
+  const captured = probe.options[0]
+  assert.equal(captured?.excludeHost, '203.0.113.10')
+  assert.equal(Array.isArray(captured?.fallbackTcpEndpoints), true, 'expected fallbackTcpEndpoints array')
+  assert.equal(captured!.fallbackTcpEndpoints!.length, 2, 'should cap fallback TCP endpoints at 2')
+  for (const ep of captured!.fallbackTcpEndpoints!) {
+    assert.notEqual(ep.host, '203.0.113.10', 'must exclude failed peer host')
+    assert.notEqual(ep.host, '127.0.0.1', 'must exclude loopback peers')
+  }
+})
+
+test('loopback peer answer does not short-circuit an external probe online or clear external-outage suppression', async () => {
+  const clock = makeTestClock()
+  const remote = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const local = makeConnectivityPeer('b', '127.0.0.1:6882', 90)
+  const probe = makeControlledProbe()
+  const proxy = makeConnectivityProxy([remote, local], clock, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: probe.probeConnectivity,
+  })
+  // Cold buyer: remote fails and starts an external connectivity probe.
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === remote.peerId) throw new Error('Request timed out')
+    return jsonResponse(request.requestId, 200, answer())
+  }
+
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': remote.peerId } }))
+  // Loopback peer answers while the external probe is in flight.
+  const localRes = await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': local.peerId } }))
+  assert.equal(localRes.statusCode, 200)
+
+  // External probe resolves offline -> loopback answer must NOT have short-circuited it to online.
+  await probe.finish('offline')
+  assert.equal(healthOf(proxy, remote)?.failureStreak, 0, 'loopback reply must not flip external probe online')
+  assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, 'connectivity-probe-offline')
+
+  // Another loopback answer during external-outage suppression must NOT clear connectivity-probe-offline.
+  clock.advance(5_000)
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': local.peerId } }))
+  assert.ok(
+    (proxy as any)._attribution.snapshot(clock.now()).suppressedUntil > clock.now(),
+    'loopback reply must not clear external connectivity-probe-offline suppression',
+  )
 })

@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { createConnection as createTcpConnection, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { IDENTITY_HISTORY_TTL_MS, IdentityHistoryCollector } from './reputation/identity-history.js';
@@ -31,6 +32,7 @@ import {
   SUBNET_COUNT,
   type ConnectivityProbeResult,
   type DHTNodeConfig,
+  type DHTPeerEndpoint,
   type DHTProbeReachabilityOptions,
 } from "./discovery/dht-node.js";
 import { toBootstrapConfig, OFFICIAL_BOOTSTRAP_NODES, PUBLIC_FALLBACK_BOOTSTRAP_NODES, mergeBootstrapNodes } from "./discovery/bootstrap.js";
@@ -641,6 +643,8 @@ export class AntseedNode extends EventEmitter {
   private readonly _buyerReconcileRuns = new Set<Promise<void>>();
   /** Set while stop() runs, so no trigger starts a reconcile pass after the drain. */
   private _stopping = false;
+  /** Active TCP fallback connectivity probes cancelled if stop() runs mid-probe. */
+  private readonly _activeConnectivityProbes = new Set<() => void>();
   /** Block cursor for CloseRequested event polling. */
   private _closeRequestedFromBlock: number = 0;
   /** Seller session lifecycle tracking (metering, settlement). */
@@ -790,15 +794,100 @@ export class AntseedNode extends EventEmitter {
   }
 
   /**
-   * Probe UDP DHT reachability against already-known routing-table nodes.
-   * Returns `'online'` on the first pong, `'offline'` if all sampled nodes fail
-   * or time out, or `'indeterminate'` when DHT is unavailable or has no peers.
+   * Probe buyer reachability against already-known DHT routing-table nodes,
+   * falling back to direct TCP handshakes against optional other discovered
+   * peers when UDP DHT pings time out (distinguishing UDP-blocked networks
+   * from a full buyer outage without contacting any external URL).
    */
   async probeConnectivity(options?: DHTProbeReachabilityOptions): Promise<ConnectivityProbeResult> {
     if (this._stopping || !this._dht) {
       return "indeterminate";
     }
-    return this._dht.probeReachability(options);
+    const dhtResult = await this._dht.probeReachability(options);
+    if (this._stopping) {
+      return "indeterminate";
+    }
+    if (dhtResult !== "offline") {
+      return dhtResult;
+    }
+    const fallbackTcp = options?.fallbackTcpEndpoints;
+    if (!fallbackTcp || fallbackTcp.length === 0) {
+      return "offline";
+    }
+    const timeoutMs = typeof options?.timeoutMs === "number" && Number.isFinite(options.timeoutMs)
+      ? Math.max(1, options.timeoutMs)
+      : 2_000;
+    return this._probeTcpFallback(fallbackTcp, timeoutMs);
+  }
+
+  private _probeTcpFallback(
+    endpoints: readonly DHTPeerEndpoint[],
+    timeoutMs: number,
+  ): Promise<ConnectivityProbeResult> {
+    if (this._stopping) {
+      return Promise.resolve("indeterminate");
+    }
+
+    const unique = new Map<string, DHTPeerEndpoint>();
+    for (const ep of endpoints) {
+      const host = ep.host?.trim();
+      if (!host || !Number.isInteger(ep.port) || ep.port < 1 || ep.port > 65535) continue;
+      unique.set(`${host}:${ep.port}`, { host, port: ep.port });
+    }
+    const targets = [...unique.values()];
+    if (targets.length === 0) {
+      return Promise.resolve("offline");
+    }
+
+    return new Promise<ConnectivityProbeResult>((resolve) => {
+      let settled = false;
+      let remaining = targets.length;
+      const sockets = new Set<Socket>();
+
+      const finish = (result: ConnectivityProbeResult): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this._activeConnectivityProbes.delete(cancel);
+        for (const socket of sockets) {
+          socket.removeAllListeners("connect");
+          socket.removeAllListeners("error");
+          socket.on("error", () => {});
+          socket.destroy();
+        }
+        sockets.clear();
+        resolve(result);
+      };
+
+      const cancel = (): void => finish("indeterminate");
+      const timer = setTimeout(() => finish("offline"), timeoutMs);
+      timer.unref?.();
+      this._activeConnectivityProbes.add(cancel);
+
+      for (const target of targets) {
+        if (settled) break;
+        try {
+          const socket = createTcpConnection({ host: target.host, port: target.port });
+          socket.unref?.();
+          sockets.add(socket);
+          socket.once("connect", () => finish("online"));
+          socket.once("error", () => {
+            sockets.delete(socket);
+            socket.destroy();
+            if (settled) return;
+            remaining -= 1;
+            if (remaining <= 0) {
+              finish("offline");
+            }
+          });
+        } catch {
+          remaining -= 1;
+        }
+      }
+      if (!settled && remaining <= 0) {
+        finish("offline");
+      }
+    });
   }
 
   /** Actual signaling/connection port after binding (0 means not started). */
@@ -897,6 +986,10 @@ export class AntseedNode extends EventEmitter {
   }
 
   async stop(): Promise<void> {
+    for (const cancel of this._activeConnectivityProbes) {
+      cancel();
+    }
+    this._activeConnectivityProbes.clear();
     if (!this._started) {
       return;
     }
