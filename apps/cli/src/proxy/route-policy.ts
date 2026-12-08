@@ -99,12 +99,12 @@ export interface PolicyPeerFacts {
   cachedInputUsdPerMillion: number | null
   /** Highest per-image price the offer can charge (null for non-image offers). */
   imageUsdPerImage: number | null
-  /** Per-character price of a speech offer (undefined for non-speech offers; null when speech billing is unreadable). */
-  speechUsdPerCharacter?: number | null
-  /** True when a speech offer's resolved token pricing is missing or non-zero (mirrors buyer-core's isZeroTokenPricing). */
-  speechTokenPricingPaid?: boolean
-  /** True when any advertised unit billing model on this service charges more than $0. */
-  hasPaidUnitBilling?: boolean
+  /**
+   * Whether `buyer-core`'s billing predicate (`isRouteFreeByPrice`) classifies
+   * the resolved route as free (zero token pricing and absent/all-$0 unit model
+   * for the target protocol). Set only when evaluating a free-only policy.
+   */
+  freeBillingRoute?: boolean
   /** Null when the seller passes or can be verified; otherwise why it cannot. */
   unverifiedReason: string | null
   /** Whether the seller advertises the TEE verifier capability and has not failed its attestation. */
@@ -145,28 +145,27 @@ export function policyExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerF
   }
   const freeOnly = isFreeOnlyPolicy(policy)
   const isImageOffer = facts.imageUsdPerImage !== null
-  const isSpeechOffer = facts.speechUsdPerCharacter !== undefined
-  if (isImageOffer) {
-    reasons.push(...priceCapReasons('image', facts.imageUsdPerImage, policy.maxImageUsdPerImage, true))
-  } else if (isSpeechOffer && freeOnly) {
-    reasons.push(...priceCapReasons('speech', facts.speechUsdPerCharacter ?? null, 0, true))
-    if (facts.speechTokenPricingPaid) reasons.push('speech token pricing non-zero, free sellers only')
-  }
-  const allowUnknownTokens = isImageOffer || (isSpeechOffer && freeOnly)
-  if (!allowUnknownTokens || freeOnly) {
-    reasons.push(...priceCapReasons('input', facts.inputUsdPerMillion, policy.maxInputUsdPerMillion, !allowUnknownTokens))
-    reasons.push(...priceCapReasons('output', facts.outputUsdPerMillion, policy.maxOutputUsdPerMillion, !allowUnknownTokens))
-    // Cached input is input: without its own cap, the input cap bounds it. A
-    // seller without a cached-input price never charges a cached rate, so the
-    // cap only bites when one is advertised.
-    if (policy.maxCachedInputUsdPerMillion !== undefined) {
-      reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxCachedInputUsdPerMillion, false))
-    } else {
-      reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxInputUsdPerMillion, false, allowUnknownTokens ? 'cap' : 'input cap'))
+  if (!(freeOnly && facts.freeBillingRoute === true)) {
+    const priceReasonsBefore = reasons.length
+    if (isImageOffer) {
+      reasons.push(...priceCapReasons('image', facts.imageUsdPerImage, policy.maxImageUsdPerImage, true))
     }
-  }
-  if (freeOnly && facts.hasPaidUnitBilling) {
-    reasons.push('unit-priced service, free sellers only')
+    if (!isImageOffer || freeOnly) {
+      const requireKnownTokenPrices = !isImageOffer
+      reasons.push(...priceCapReasons('input', facts.inputUsdPerMillion, policy.maxInputUsdPerMillion, requireKnownTokenPrices))
+      reasons.push(...priceCapReasons('output', facts.outputUsdPerMillion, policy.maxOutputUsdPerMillion, requireKnownTokenPrices))
+      // Cached input is input: without its own cap, the input cap bounds it. A
+      // seller without a cached-input price never charges a cached rate, so the
+      // cap only bites when one is advertised.
+      if (policy.maxCachedInputUsdPerMillion !== undefined) {
+        reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxCachedInputUsdPerMillion, false))
+      } else {
+        reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxInputUsdPerMillion, false, requireKnownTokenPrices ? 'input cap' : 'cap'))
+      }
+    }
+    if (freeOnly && facts.freeBillingRoute === false && reasons.length === priceReasonsBefore) {
+      reasons.push('billing route is not free, free sellers only')
+    }
   }
   if (policy.requireVerified && facts.unverifiedReason) reasons.push(facts.unverifiedReason)
   if (policy.requireTee && !facts.teeCapable) reasons.push(facts.teeFailure ? `TEE attestation failed: ${facts.teeFailure}` : 'no TEE')

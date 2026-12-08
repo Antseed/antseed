@@ -1087,6 +1087,43 @@ function isBillingRouteFree(route: SelectedBillingRoute): boolean {
     && (!route.unitModel || isFreeUnitBillingModel(route.unitModel));
 }
 
+/**
+ * Free/paid gate for a known `(provider, service, protocol)` tuple on `peer`,
+ * matching `selectBillingRoute` + `isBillingRouteFree` in `BuyerRequestHandler.sendRequest`.
+ */
+export function isRouteFreeByPrice(
+  peer: BuyerPeerView,
+  provider: string,
+  service: string,
+  protocol: ServiceApiProtocol,
+): boolean {
+  const wanted = provider.toLowerCase();
+  const matchedProvider = (peer.providers ?? []).find((candidate) => candidate.toLowerCase() === wanted)
+    ?? Object.keys(peer.providerPricing ?? {}).find((candidate) => candidate.toLowerCase() === wanted)
+    ?? Object.keys(peer.providerServiceUnitBillingModels ?? {}).find((candidate) => candidate.toLowerCase() === wanted)
+    ?? provider;
+  const tokenPricing = selectTokenPricing(peer, matchedProvider, service);
+  if (!isZeroTokenPricing(tokenPricing)) return false;
+  const unitModel = peer.providerServiceUnitBillingModels?.[matchedProvider]?.services[service]?.[protocol];
+  return !unitModel || isFreeUnitBillingModel(unitModel);
+}
+
+/**
+ * Free/paid gate for a final serialized request to `peer`, mirroring the exact
+ * service extraction, billing-route resolution, and free predicate used in
+ * `BuyerRequestHandler.sendRequest`.
+ */
+export function isRequestFreeByPrice(
+  peer: BuyerPeerView,
+  request: SerializedHttpRequest,
+): boolean {
+  const requestedService = extractRequestedService(peer, request);
+  if (!requestedService) return false;
+  const billingRoute = selectBillingRoute(peer, request, requestedService);
+  if (nativeVideoRoute(request) && !billingRoute?.unitModel) return false;
+  return billingRoute ? isBillingRouteFree(billingRoute) : isPeerServiceFree(peer, requestedService);
+}
+
 /** Fallback gate when no billing route could be resolved for the service. */
 function isPeerServiceFree(peer: BuyerPeerView, service: string): boolean {
   // Unit-billed services (e.g. images) can have zero token pricing but still

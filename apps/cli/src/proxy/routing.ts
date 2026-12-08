@@ -186,6 +186,27 @@ export function findAdvertisedServiceOffer(
 }
 
 /**
+ * Look up the offer for one exact `(provider, serviceId)` already chosen by
+ * route planning, without expanding to other canonical aliases.
+ */
+export function findExactAdvertisedServiceOffer(
+  peer: PeerInfo,
+  provider: string,
+  serviceId: string,
+  includeFailing = false,
+): NetworkServiceOffer | null {
+  const wantedProvider = provider.toLowerCase()
+  const wantedService = serviceId.trim().toLowerCase()
+  if (!wantedService) return null
+  const offers = buildNetworkServiceOffers([peer], {
+    includeFailing,
+    only: (offerProvider, advertisedService) => offerProvider.toLowerCase() === wantedProvider
+      && advertisedService.trim().toLowerCase() === wantedService,
+  })
+  return offers[0] ?? null
+}
+
+/**
  * Every protocol any peer advertises the requested model under, regardless of
  * whether it fits the current request. Lets the proxy tell "nobody serves
  * this model" apart from "it is served, but not on this API".

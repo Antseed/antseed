@@ -866,7 +866,7 @@ test('gateway routing policy limits which sellers and models the router may reco
   const dispatch = (requestPolicy: unknown) => (proxy as any)._dispatchViaModelRouter(makeProxyResponse(), {
     request, requiredParameters: [], requestPolicy, signal: new AbortController().signal,
     conversationIdentity: null, storedConversation: null, routingConversationKey: null,
-  }, chatRouterSelection('a', 5))
+  }, chatRouterSelection('a', 5), peers)
   await dispatch(null)
   await dispatch({ allowedPeerIds: [peers[1]!.peerId], allowedModels: ['model-b'] })
   assert.equal(offered[0]!.length, 6)

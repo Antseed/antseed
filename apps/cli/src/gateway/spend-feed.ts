@@ -1,4 +1,4 @@
-import { FREE_ONLY_ROUTING_CAPABILITY, VIDEO_BUDGET_CAPABILITY, type AttributedSpendPage } from '../proxy/spend-attribution.js'
+import type { AttributedSpendPage } from '../proxy/spend-attribution.js'
 import { GATEWAY_CONTROL_HEADER } from '../routing-policy/policy.js'
 
 const DEFAULT_POLL_INTERVAL_MS = 2_000
@@ -35,8 +35,7 @@ export class SpendFeedPoller {
   private _bootId: string | null = null
   private _after = 0
   private _state: SpendFeedState = 'unreachable'
-  private _videoBudget = false
-  private _freeOnlyRouting = false
+  private _capabilities: string[] = []
   private _timer: ReturnType<typeof setInterval> | null = null
   private _polling: Promise<void> | null = null
 
@@ -46,14 +45,9 @@ export class SpendFeedPoller {
     return this._state
   }
 
-  /** Whether the buyer, as last read, refuses videos priced above a key's room (see VIDEO_BUDGET_CAPABILITY). */
-  get videoBudgetEnforced(): boolean {
-    return this._state === 'reporting' && this._videoBudget
-  }
-
-  /** Whether the buyer, as last read, enforces free-only routing across inference and routers (see FREE_ONLY_ROUTING_CAPABILITY). */
-  get freeOnlyRoutingEnforced(): boolean {
-    return this._state === 'reporting' && this._freeOnlyRouting
+  /** Whether the buyer, as last read, advertises `capability` on its spend feed. */
+  hasCapability(capability: string): boolean {
+    return this._state === 'reporting' && this._capabilities.includes(capability)
   }
 
   start(): void {
@@ -109,8 +103,7 @@ export class SpendFeedPoller {
         this._setState('unsupported')
         return
       }
-      this._videoBudget = Array.isArray(page.capabilities) && page.capabilities.includes(VIDEO_BUDGET_CAPABILITY)
-      this._freeOnlyRouting = Array.isArray(page.capabilities) && page.capabilities.includes(FREE_ONLY_ROUTING_CAPABILITY)
+      this._capabilities = Array.isArray(page.capabilities) ? page.capabilities.filter((entry): entry is string => typeof entry === 'string') : []
       this._setState('reporting')
       if (page.bootId !== this._bootId) {
         // A different feed (an in-memory one after a buyer restart, or a

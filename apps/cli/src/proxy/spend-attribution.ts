@@ -247,6 +247,11 @@ export class SpendAttributionFeed {
     )
   }
 
+  /** Buyer capabilities advertised on the spend feed and capability probes. */
+  capabilities(): readonly string[] {
+    return [VIDEO_BUDGET_CAPABILITY, FREE_ONLY_ROUTING_CAPABILITY]
+  }
+
   /**
    * Events after `after`. With `ack` (an authenticated gateway poll), `after`
    * also acknowledges every event up to it: the gateway only advances its
@@ -254,7 +259,7 @@ export class SpendAttributionFeed {
    */
   page(after: number, options: { ack?: boolean } = {}): AttributedSpendPage {
     const cursorIn = Number.isSafeInteger(after) ? Math.max(after, 0) : 0
-    const capabilities = [VIDEO_BUDGET_CAPABILITY, FREE_ONLY_ROUTING_CAPABILITY]
+    const capabilities = [...this.capabilities()]
     if (!this._db.open) return { bootId: this.bootId, oldestSeq: cursorIn + 1, cursor: cursorIn, events: [], capabilities }
     if (options.ack && cursorIn > 0) this._ack.run(cursorIn, cursorIn)
     const rows = this._select.all(cursorIn, MAX_EVENTS_PER_PAGE) as SpendEventRow[]

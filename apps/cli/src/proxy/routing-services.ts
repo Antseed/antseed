@@ -1,4 +1,4 @@
-import { buildNetworkServiceOffers, evaluateUnitBilling, routingProtocolOf, routingWireProtocol, validateUnitBillingModelForProtocolV1, type AntseedNode, type PeerInfo, type RoutingProtocol, type RoutingServiceTarget } from '@antseed/node'
+import { buildNetworkServiceOffers, evaluateUnitBilling, isRouteFreeByPrice, routingProtocolOf, routingWireProtocol, validateUnitBillingModelForProtocolV1, type AntseedNode, type PeerInfo, type RoutingProtocol, type RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, routerModelResolver, routingClientAdapter, type ModelRoutingClientApi } from '@antseed/router-core'
 import { RoutingModelsCache } from './router-execution.js'
 
@@ -44,20 +44,21 @@ function rankingPriceUsdc(peer: PeerInfo, { provider, serviceId, protocol }: Ret
 }
 
 /**
- * What one ranking from the peer's routing service `serviceId` costs, in USDC
- * base units: the highest price it announces under any provider. Null when the
- * peer announces no such routing service or one of its prices cannot be read.
+ * Whether one ranking from `(provider, serviceId)` on `peer` is free under both
+ * the routing service's unit-billing evaluation and `buyer-core`'s billing free
+ * predicate (`isRouteFreeByPrice`, which also verifies zero token pricing so a
+ * $0 ranking quote with paid or unknown token pricing cannot enter reserve negotiation).
  */
-export function routingServiceRankingPriceUsdc(peer: PeerInfo, serviceId: string): bigint | null {
-  const wanted = routingServiceIdKey(serviceId)
-  const entries = routingServicesOf(peer).filter(entry => routingServiceIdKey(entry.serviceId) === wanted)
-  let highest: bigint | null = null
-  for (const entry of entries) {
-    const price = rankingPriceUsdc(peer, entry)
-    if (price === null) return null
-    if (highest === null || price > highest) highest = price
-  }
-  return highest
+export function routingServiceFreeStatus(peer: PeerInfo, provider: string, serviceId: string): 'free' | 'paid' | 'unknown' {
+  const wantedService = routingServiceIdKey(serviceId)
+  const entry = routingServicesOf(peer).find(
+    (candidate) => candidate.provider.provider === provider && routingServiceIdKey(candidate.serviceId) === wantedService,
+  )
+  if (!entry) return 'unknown'
+  const price = rankingPriceUsdc(peer, entry)
+  if (price === null) return 'unknown'
+  if (price > 0n) return 'paid'
+  return isRouteFreeByPrice(peer, entry.provider.provider, entry.serviceId, entry.protocol) ? 'free' : 'paid'
 }
 
 export async function buildRoutingServices(peers: PeerInfo[], client: ModelRoutingClientApi, node: Pick<AntseedNode, 'sendRequest'>, modelsCache = new RoutingModelsCache()) {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BuyerRequestHandler, selectBillingRoute, stripPeerControlledResponseHeaders } from './buyer-request-handler.js';
+import { BuyerRequestHandler, isRequestFreeByPrice, isRouteFreeByPrice, selectBillingRoute, stripPeerControlledResponseHeaders } from './buyer-request-handler.js';
 import { ConnectionState, toPeerId } from '@antseed/protocol';
 import type { BuyerPeerView, ResponseAuthContext, StoredResponseAuth } from './interfaces.js';
 import { hashRequest } from './response-auth.js';
@@ -519,6 +519,81 @@ describe('selectBillingRoute', () => {
     expect(route?.unitModel).toEqual(VIDEO_MODEL);
   });
 
+});
+
+describe('isRouteFreeByPrice and isRequestFreeByPrice', () => {
+  it('checks token pricing and protocol-scoped unit models independent of protocol order', () => {
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('7'.repeat(40)),
+      providers: ['openai'],
+      providerPricing: {
+        openai: {
+          defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+          services: {
+            'img-paid': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+            'org/img-paid': { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+          },
+        },
+      },
+      providerServiceApiProtocols: {
+        openai: {
+          services: {
+            'multi-svc': ['openai-audio-speech', 'openai-chat-completions'],
+            'speech-no-unit': ['openai-audio-speech'],
+            'img-paid': ['openai-images'],
+            'org/img-paid': ['openai-images'],
+          },
+        },
+      },
+      providerServiceUnitBillingModels: {
+        openai: {
+          services: {
+            'multi-svc': { 'openai-audio-speech': { version: 1, components: [{ unit: 'input_characters', priceUsd: 0.00003 }] } },
+            'img-paid': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } },
+            'org/img-paid': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } },
+          },
+        },
+      },
+    };
+
+    expect(isRouteFreeByPrice(peer, 'openai', 'multi-svc', 'openai-chat-completions')).toBe(true);
+    expect(isRouteFreeByPrice(peer, 'openai', 'multi-svc', 'openai-audio-speech')).toBe(false);
+    expect(isRouteFreeByPrice(peer, 'openai', 'speech-no-unit', 'openai-audio-speech')).toBe(true);
+
+    // Multipart edit naming the paid alias stays classified as paid even if a free alias exists.
+    const boundary = '----antseed';
+    const multipartBody = Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nimg-paid\r\n--${boundary}--\r\n`,
+      'utf8',
+    );
+    expect(isRequestFreeByPrice(peer, {
+      requestId: 'mp-1',
+      method: 'POST',
+      path: '/v1/images/edits',
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, 'x-antseed-provider': 'openai' },
+      body: multipartBody,
+    })).toBe(false);
+
+    // Service-only JSON naming the paid alias stays classified as paid.
+    expect(isRequestFreeByPrice(peer, {
+      requestId: 'svc-1',
+      method: 'POST',
+      path: '/v1/images/generations',
+      headers: { 'content-type': 'application/json', 'x-antseed-provider': 'openai' },
+      body: Buffer.from(JSON.stringify({ service: 'img-paid', prompt: 'An ant' })),
+    })).toBe(false);
+
+    // Missing token pricing on an image route is NOT free (buyer-core enters paid negotiation).
+    const unknownTokenImagePeer: BuyerPeerView = {
+      peerId: toPeerId('8'.repeat(40)),
+      providers: ['openai'],
+      providerServiceApiProtocols: { openai: { services: { 'img-free': ['openai-images'] } } },
+      providerServiceUnitBillingModels: {
+        openai: { services: { 'img-free': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } } } },
+      },
+    };
+    expect(isRouteFreeByPrice(unknownTokenImagePeer, 'openai', 'img-free', 'openai-images')).toBe(false);
+  });
 });
 
 describe('BuyerRequestHandler seller timing', () => {

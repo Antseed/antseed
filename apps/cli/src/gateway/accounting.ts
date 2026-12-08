@@ -316,6 +316,12 @@ export class GatewayAccounting {
     return commitment && commitment.expiresAt > this._now() ? commitment.keyId : null
   }
 
+  /** Whether `job` is an active commitment owned by `keyId` (already covered, so polls/retrieves bypass current caps). */
+  hasCommittedVideo(keyId: string, job: string): boolean {
+    const commitment = this._videoCommitments.get(job)
+    return Boolean(commitment && commitment.keyId === keyId && commitment.expiresAt > this._now())
+  }
+
   /** What a video job still holds against the caps (0 once charged, or for an uncapped key). */
   videoJobHeldUsdc(job: string): number {
     return this._videoCommitments.get(job)?.amountUsdc ?? 0
