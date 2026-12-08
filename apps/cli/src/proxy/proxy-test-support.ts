@@ -109,15 +109,7 @@ export async function invokeProxy(proxy: BuyerProxy, req: Readable): Promise<Ret
   await (proxy as any)._handleRequest(req, res)
   return res
 }
-
 /** About 5 MiB of one SSE frame, repeated: longer than any body the proxy once read whole (4 MiB). */
 export function repeatSseFrameBeyondInspectionLimit(frame: string): string {
   return frame.repeat(Math.ceil((5 * 1024 * 1024) / frame.length))
-}
-
-/** A manually resolved promise pair for deterministic async coordination in tests. */
-export function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => void } {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>((r) => { resolve = r })
-  return { promise, resolve }
 }
