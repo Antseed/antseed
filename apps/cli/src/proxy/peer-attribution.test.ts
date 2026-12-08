@@ -4,8 +4,11 @@ import {
   PeerAttributionTracker,
   CORROBORATION_WINDOW_MS,
   CORRELATION_WINDOW_MS,
+  FRESH_PROOF_OF_LIFE_MS,
   HEARTBEAT_MS,
   SUSPEND_JUMP_MS,
+  hasExternalNetworkInterface,
+  isLoopbackHost,
 } from './peer-attribution.js'
 
 const A = 'a'.repeat(40)
@@ -175,4 +178,122 @@ test('a backwards clock jump does not strand failures in the correlation buffer'
     verdict.escalate === false ? verdict.suppressedBy : null,
     'correlated-failure',
   )
+})
+
+test('hasExternalNetworkInterface distinguishes loopback/link-local-only from external IPv4/IPv6', () => {
+  const mk = (address: string, internal: boolean, family: 'IPv4' | 'IPv6') => (
+    family === 'IPv4'
+      ? { address, netmask: '255.255.255.0', family: 'IPv4' as const, mac: '00:00:00:00:00:00', internal, cidr: null }
+      : { address, netmask: 'ffff:ffff:ffff:ffff::', family: 'IPv6' as const, mac: '00:00:00:00:00:00', internal, scopeid: 0, cidr: null }
+  )
+  assert.equal(hasExternalNetworkInterface({}), false)
+  assert.equal(hasExternalNetworkInterface({
+    lo0: [mk('127.0.0.1', true, 'IPv4'), mk('::1', true, 'IPv6')],
+    en0: [mk('169.254.12.34', false, 'IPv4'), mk('fe80::1', false, 'IPv6')],
+  }), false)
+  assert.equal(hasExternalNetworkInterface({
+    lo0: [mk('127.0.0.1', true, 'IPv4')],
+    en0: [mk('192.168.1.42', false, 'IPv4')],
+  }), true)
+  assert.equal(hasExternalNetworkInterface({
+    en0: [mk('2001:db8::1', false, 'IPv6')],
+  }), true)
+})
+
+test('isLoopbackHost recognizes IPv4, IPv6, bracketed IPv6, and localhost', () => {
+  assert.equal(isLoopbackHost('127.0.0.1'), true)
+  assert.equal(isLoopbackHost('127.0.1.1'), true)
+  assert.equal(isLoopbackHost('::1'), true)
+  assert.equal(isLoopbackHost('[::1]'), true)
+  assert.equal(isLoopbackHost('0:0:0:0:0:0:0:1'), true)
+  assert.equal(isLoopbackHost('::ffff:127.0.0.1'), true)
+  assert.equal(isLoopbackHost('localhost'), true)
+  assert.equal(isLoopbackHost('127.example.com'), false)
+  assert.equal(isLoopbackHost('::ffff:127.example.com'), false)
+  assert.equal(isLoopbackHost('203.0.113.10'), false)
+  assert.equal(isLoopbackHost(undefined), false)
+})
+
+test('networkOffline suppresses immediately with network-interface-down', () => {
+  const tracker = new PeerAttributionTracker()
+  tracker.recordSuccess(B, 1_000_000)
+  const { verdict, rollbackPeerIds } = tracker.classify({
+    peerId: A, reasonEscalates: true, fault: 'unknown', networkOffline: true, now: 1_001_000,
+  })
+  assert.deepEqual(verdict, { escalate: false, suppressedBy: 'network-interface-down' })
+  assert.deepEqual(rollbackPeerIds, [])
+})
+
+test('recordProbeSuccess vouches for Gate 1a after idle and clears connectivity-probe-offline suppression', () => {
+  const tracker = new PeerAttributionTracker()
+  assert.deepEqual(fail(tracker, A, 1_000_000).verdict, { escalate: false, suppressedBy: 'no-corroborating-success' })
+
+  tracker.recordConnectivityOutage(1_001_000, 'connectivity-probe-offline', 1_000_000)
+  assert.deepEqual(fail(tracker, A, 1_002_000).verdict, { escalate: false, suppressedBy: 'connectivity-probe-offline' })
+
+  tracker.recordProbeSuccess(1_003_000)
+  assert.equal(tracker.isBuyerHealthy(1_003_500), true)
+  assert.equal(tracker.hasFreshOtherPeerSuccess(A, 1_003_500), true)
+  assert.equal(tracker.hasFreshOtherPeerSuccess(A, 1_003_000 + FRESH_PROOF_OF_LIFE_MS + 1), false)
+  assert.deepEqual(fail(tracker, A, 1_004_000).verdict, { escalate: true })
+})
+
+test('recordConnectivityOutage rolls back recent transport failures while preserving fault:peer 5xx marks', () => {
+  const tracker = new PeerAttributionTracker()
+  tracker.recordSuccess(D, 1_000_000)
+
+  // Peer A answered HTTP 503 (fault: 'peer'), Peer B had a transport timeout (fault: 'unknown').
+  assert.deepEqual(
+    tracker.classify({ peerId: A, reasonEscalates: true, fault: 'peer', now: 1_001_000 }).verdict,
+    { escalate: true },
+  )
+  assert.deepEqual(
+    tracker.classify({ peerId: B, reasonEscalates: true, fault: 'unknown', now: 1_002_000 }).verdict,
+    { escalate: true },
+  )
+
+  const { rollbackPeerIds } = tracker.recordConnectivityOutage(1_003_000, 'connectivity-probe-offline', 1_002_000)
+  assert.deepEqual(rollbackPeerIds, [B])
+  assert.deepEqual(fail(tracker, C, 1_004_000).verdict, { escalate: false, suppressedBy: 'connectivity-probe-offline' })
+})
+
+test('recordSuccess from any peer immediately clears connectivity-probe-offline and network-interface-down suppression', () => {
+  for (const reason of ['connectivity-probe-offline', 'network-interface-down'] as const) {
+    const tracker = new PeerAttributionTracker()
+    tracker.recordConnectivityOutage(1_000_000, reason, 1_000_000)
+    assert.deepEqual(fail(tracker, A, 1_001_000).verdict, { escalate: false, suppressedBy: reason })
+
+    tracker.recordSuccess(B, 1_002_000)
+    assert.equal(tracker.isBuyerHealthy(1_002_500), true)
+    assert.deepEqual(fail(tracker, A, 1_003_000).verdict, { escalate: true })
+  }
+})
+
+test('Gate 1b counts only transport failures and excludes fault:peer 5xx/408 marks from rollback', () => {
+  // (a) Three distinct peers failing with fault:'peer' inside 60s all escalate without tripping Gate 1b.
+  const trackerA = new PeerAttributionTracker()
+  trackerA.recordSuccess(D, 1_000_000)
+  for (const [index, peerId] of [A, B, C].entries()) {
+    const res = trackerA.classify({
+      peerId, reasonEscalates: true, fault: 'peer', now: 1_001_000 + index * 100,
+    })
+    assert.deepEqual(res.verdict, { escalate: true })
+    assert.deepEqual(res.rollbackPeerIds, [])
+  }
+
+  // (b) With A failing as fault:'peer' and B, C, E failing as fault:'unknown', the third transport
+  // failure trips correlated-failure and rollbackPeerIds excludes A.
+  const trackerB = new PeerAttributionTracker()
+  const E = 'e'.repeat(40)
+  trackerB.recordSuccess(D, 1_000_000)
+  assert.deepEqual(
+    trackerB.classify({ peerId: A, reasonEscalates: true, fault: 'peer', now: 1_001_000 }).verdict,
+    { escalate: true },
+  )
+  assert.deepEqual(fail(trackerB, B, 1_001_100).verdict, { escalate: true })
+  assert.deepEqual(fail(trackerB, C, 1_001_200).verdict, { escalate: true })
+  const thirdTransport = fail(trackerB, E, 1_001_300)
+  assert.deepEqual(thirdTransport.verdict, { escalate: false, suppressedBy: 'correlated-failure' })
+  assert.deepEqual([...thirdTransport.rollbackPeerIds].sort(), [B, C, E].sort())
+  assert.equal(thirdTransport.rollbackPeerIds.includes(A), false)
 })

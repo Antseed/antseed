@@ -29,7 +29,9 @@ import {
   DHTNode,
   DEFAULT_DHT_CONFIG,
   SUBNET_COUNT,
+  type ConnectivityProbeResult,
   type DHTNodeConfig,
+  type DHTProbeReachabilityOptions,
 } from "./discovery/dht-node.js";
 import { toBootstrapConfig, OFFICIAL_BOOTSTRAP_NODES, PUBLIC_FALLBACK_BOOTSTRAP_NODES, mergeBootstrapNodes } from "./discovery/bootstrap.js";
 import {
@@ -785,6 +787,18 @@ export class AntseedNode extends EventEmitter {
   /** DHT routing-table size — stays 0 when UDP is blocked or there is no internet. */
   get dhtNodeCount(): number {
     return this._dht?.getNodeCount() ?? 0;
+  }
+
+  /**
+   * Probe UDP DHT reachability against already-known routing-table nodes.
+   * Returns `'online'` on the first pong, `'offline'` if all sampled nodes fail
+   * or time out, or `'indeterminate'` when DHT is unavailable or has no peers.
+   */
+  async probeConnectivity(options?: DHTProbeReachabilityOptions): Promise<ConnectivityProbeResult> {
+    if (this._stopping || !this._dht) {
+      return "indeterminate";
+    }
+    return this._dht.probeReachability(options);
   }
 
   /** Actual signaling/connection port after binding (0 means not started). */

@@ -52,6 +52,8 @@ import {
   type ServiceHealth,
   type ResponseAuthEvent,
   type AdaptiveRouteScore,
+  parsePublicAddress,
+  type ConnectivityProbeResult,
   type SellerSuccessSample,
   type RouteRequestShape,
   type PeerInfo,
@@ -170,7 +172,14 @@ import {
   type PeerFailureReason,
   type PeerHealthEntry,
 } from './peer-health.js'
-import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
+import {
+  PeerAttributionTracker,
+  HEARTBEAT_MS,
+  CONNECTIVITY_PROBE_MIN_INTERVAL_MS,
+  CONNECTIVITY_PROBE_TIMEOUT_MS,
+  hasExternalNetworkInterface,
+  isLoopbackHost,
+} from './peer-attribution.js'
 import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
 import type { CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
@@ -305,6 +314,10 @@ export interface BuyerProxyConfig {
   telemetry?: BuyerTelemetry
   /** `buyer.maxVideoDownloads`: finished videos streamed to clients at once. Default 6. */
   maxVideoDownloads?: number
+  /** OS external network interface check. Injectable for tests; defaults to `os.networkInterfaces()`. */
+  hasExternalNetworkInterface?: () => boolean
+  /** Active P2P/DHT reachability probe. Injectable for tests; defaults to `node.probeConnectivity()`. */
+  probeConnectivity?: (options?: { timeoutMs?: number; excludeHost?: string }) => Promise<ConnectivityProbeResult>
 }
 
 /** The DepositsClient reads `GET /_antseed/balances` needs. */
@@ -1601,6 +1614,16 @@ export class BuyerProxy {
   private readonly _adaptiveRouting: NonNullable<BuyerProxyConfig['adaptiveRouting']>
   private _heartbeatHandle: ReturnType<typeof setInterval> | null = null
   private readonly _now: () => number
+  private readonly _hasExternalNetworkInterface: () => boolean
+  private readonly _probeConnectivity: (options?: { timeoutMs?: number; excludeHost?: string }) => Promise<ConnectivityProbeResult>
+  private _connectivityProbeInFlight: Promise<void> | null = null
+  private _probeShortCircuitedOnline = false
+  private _lastConnectivityProbeStartedAt = 0
+  private readonly _pendingProbeReplay = new Map<
+    string,
+    { reason: PeerFailureReason; fault: FaultAttribution; peerHost?: string; at: number; priorLastFailureAt: number }
+  >()
+  private _stopped = false
   private readonly _referencePrices: ReferencePriceSource
   /** Latest relayer receipt per sweep authNonce, for CLI progress polling. */
   private readonly _sweepReceipts = new Map<string, AttributedSweepReceipt>()
@@ -1681,6 +1704,9 @@ export class BuyerProxy {
         }
       : null
     this._now = config.now ?? (() => Date.now())
+    this._hasExternalNetworkInterface = config.hasExternalNetworkInterface ?? hasExternalNetworkInterface
+    this._probeConnectivity = config.probeConnectivity
+      ?? ((opts) => this._node.probeConnectivity?.(opts) ?? Promise.resolve('indeterminate'))
     this._referencePrices = config.referencePrices ?? createReferencePriceSource()
     this._adaptiveRouting = { ...config.adaptiveRouting }
     this._server = createServer((req, res) => {
@@ -2612,6 +2638,7 @@ export class BuyerProxy {
   }
 
   async start(): Promise<void> {
+    this._stopped = false
     this._startedAtMs = Date.now()
     // A previous stop() closed state writes; this lifecycle saves its own.
     this._peerStatePersistClosed = false
@@ -2717,6 +2744,8 @@ export class BuyerProxy {
   }
 
   async stop(): Promise<void> {
+    this._stopped = true
+    this._pendingProbeReplay.clear()
     this._teeVerification.close()
     await this._teeControl.close()
     if (this._stateWatchDebounce) {
@@ -3134,6 +3163,91 @@ export class BuyerProxy {
     }
   }
 
+  private _peerHost(peerId: string): string | undefined {
+    const cached = this._cachedPeers.find((p) => p.peerId === peerId)
+    if (!cached?.publicAddress) return undefined
+    return parsePublicAddress(cached.publicAddress)?.host
+  }
+
+  private _triggerConnectivityProbe(
+    peerId: string,
+    excludeHost: string | undefined,
+    now: number,
+    replayEntry?: { reason: PeerFailureReason; fault: FaultAttribution; peerHost?: string; at: number; priorLastFailureAt: number },
+  ): void {
+    if (this._stopped) return
+    if (this._connectivityProbeInFlight) {
+      if (replayEntry) this._pendingProbeReplay.set(peerId, replayEntry)
+      return
+    }
+    if (
+      this._lastConnectivityProbeStartedAt > 0
+      && now >= this._lastConnectivityProbeStartedAt
+      && now - this._lastConnectivityProbeStartedAt < CONNECTIVITY_PROBE_MIN_INTERVAL_MS
+    ) {
+      return
+    }
+
+    if (replayEntry) this._pendingProbeReplay.set(peerId, replayEntry)
+    this._lastConnectivityProbeStartedAt = now
+    this._probeShortCircuitedOnline = false
+    const probeStartedAt = now
+
+    let rawProbe: Promise<ConnectivityProbeResult>
+    try {
+      rawProbe = this._probeConnectivity({
+        timeoutMs: CONNECTIVITY_PROBE_TIMEOUT_MS,
+        ...(excludeHost ? { excludeHost } : {}),
+      })
+    } catch {
+      rawProbe = Promise.resolve('indeterminate')
+    }
+
+    const probePromise = rawProbe
+      .catch((): ConnectivityProbeResult => 'indeterminate')
+      .then((result) => {
+        try {
+          if (this._connectivityProbeInFlight === probePromise) {
+            this._connectivityProbeInFlight = null
+          }
+          if (this._stopped) {
+            this._pendingProbeReplay.clear()
+            return
+          }
+
+          if (this._probeShortCircuitedOnline || result === 'online') {
+            this._attribution.recordProbeSuccess(this._now())
+            const toReplay = [...this._pendingProbeReplay.entries()]
+            this._pendingProbeReplay.clear()
+            for (const [pendingPeerId, info] of toReplay) {
+              const current = this._peerHealth.get(pendingPeerId)
+              if (current && current.lastFailureAt === info.at) {
+                this._peerHealth.set(pendingPeerId, { ...current, lastFailureAt: info.priorLastFailureAt })
+              }
+              this._recordPeerFailure(pendingPeerId, info.reason, info.fault, info.peerHost)
+            }
+            return
+          }
+
+          this._pendingProbeReplay.clear()
+          if (result === 'offline') {
+            const { rollbackPeerIds } = this._attribution.recordConnectivityOutage(
+              this._now(),
+              'connectivity-probe-offline',
+              probeStartedAt,
+            )
+            if (rollbackPeerIds.length > 0) {
+              this._rollbackPeerHealth(rollbackPeerIds, 'buyer connectivity probe failed')
+            }
+          }
+        } catch (err) {
+          log(`Connectivity probe settle failed: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      })
+
+    this._connectivityProbeInFlight = probePromise
+  }
+
   /**
    * Record a failed request against a peer.
    *
@@ -3146,20 +3260,35 @@ export class BuyerProxy {
     peerId: string,
     reason: PeerFailureReason,
     fault: FaultAttribution = 'unknown',
+    peerHost?: string,
   ): void {
     const now = this._now()
+    const isTransportFailure = fault !== 'peer' && reasonEscalates(reason)
+    const excludeHost = peerHost ?? this._peerHost(peerId)
+    const isLoopback = isLoopbackHost(excludeHost)
+    const networkOffline = isTransportFailure && !isLoopback && !this._hasExternalNetworkInterface()
+
     const { verdict, rollbackPeerIds } = this._attribution.classify({
       peerId,
       reasonEscalates: reasonEscalates(reason),
       fault,
+      networkOffline,
       now,
     })
 
     const previous = this._peerHealth.get(peerId)
     const entry = recordPeerFailureEntry(previous, reason, now, verdict.escalate)
     this._peerHealth.set(peerId, entry)
+    if (verdict.escalate) {
+      this._pendingProbeReplay.delete(peerId)
+    }
 
-    if (rollbackPeerIds.length > 0) {
+    if (networkOffline) {
+      const outage = this._attribution.recordConnectivityOutage(now, 'network-interface-down', now)
+      if (outage.rollbackPeerIds.length > 0) {
+        this._rollbackPeerHealth(outage.rollbackPeerIds, 'network interface down')
+      }
+    } else if (rollbackPeerIds.length > 0) {
       this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected')
     }
 
@@ -3178,6 +3307,29 @@ export class BuyerProxy {
     }
 
     this._schedulePeerStatePersist()
+
+    const alreadyOutageSuppressed = !verdict.escalate && (
+      verdict.suppressedBy === 'suspend-detected'
+      || verdict.suppressedBy === 'connectivity-probe-offline'
+      || verdict.suppressedBy === 'network-interface-down'
+    )
+    if (
+      isTransportFailure
+      && !networkOffline
+      && !alreadyOutageSuppressed
+      && !this._attribution.hasFreshOtherPeerSuccess(peerId, now)
+    ) {
+      const replayEntry = !verdict.escalate && verdict.suppressedBy === 'no-corroborating-success'
+        ? {
+            reason,
+            fault,
+            peerHost: excludeHost,
+            at: now,
+            priorLastFailureAt: this._pendingProbeReplay.get(peerId)?.priorLastFailureAt ?? previous?.lastFailureAt ?? 0,
+          }
+        : undefined
+      this._triggerConnectivityProbe(peerId, excludeHost, now, replayEntry)
+    }
   }
 
   /**
@@ -3273,6 +3425,7 @@ export class BuyerProxy {
    * not recovery (a 5xx or 408) goes to `_rememberReachedPeer` alone.
    */
   private _rememberSuccessfulPeer(peerId: string): void {
+    this._pendingProbeReplay.delete(peerId)
     const now = this._now()
     this._rememberReachedPeer(peerId, now)
 
@@ -3299,6 +3452,9 @@ export class BuyerProxy {
    */
   private _rememberReachedPeer(peerId: string, now: number): void {
     this._attribution.recordSuccess(peerId, now)
+    if (this._connectivityProbeInFlight) {
+      this._probeShortCircuitedOnline = true
+    }
 
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)
     if (cached) {
@@ -6383,6 +6539,7 @@ export class BuyerProxy {
         selectedPeer.peerId,
         fault === 'buyer' ? 'buyer-local' : 'request-failed',
         fault,
+        selectedPeer.publicAddress ? parsePublicAddress(selectedPeer.publicAddress)?.host : undefined,
       )
 
       if (res.headersSent) {

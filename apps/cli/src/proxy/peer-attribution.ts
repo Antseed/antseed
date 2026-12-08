@@ -1,3 +1,6 @@
+import { isIP } from 'node:net'
+import { networkInterfaces, type NetworkInterfaceInfo } from 'node:os'
+
 /**
  * Deciding whether a failed request is the *peer's* fault.
  *
@@ -35,10 +38,67 @@ export const SUSPEND_QUARANTINE_MS = 60_000
  */
 export const ROLLBACK_LOOKBACK_MS = 15_000
 
+/** Recent success or probe proof fresh enough to skip an active connectivity probe. */
+export const FRESH_PROOF_OF_LIFE_MS = 10_000
+/** Upper bound on a single DHT/P2P reachability probe. */
+export const CONNECTIVITY_PROBE_TIMEOUT_MS = 2_000
+/** Minimum interval between active connectivity probes. */
+export const CONNECTIVITY_PROBE_MIN_INTERVAL_MS = 5_000
+
+/**
+ * True when `host` refers to the local machine (`127.*`, `::1`, `localhost`).
+ * Loopback peers are exempt from the OS external-interface check so local tests
+ * and offline loopback setups keep normal attribution gates.
+ */
+export function isLoopbackHost(host?: string): boolean {
+  if (!host) return false
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, '')
+  if (normalized === 'localhost') return true
+  if (isIP(normalized) === 4) return normalized.startsWith('127.')
+  if (isIP(normalized) === 6) {
+    if (normalized === '::1') return true
+    if (/^(?:0{1,4}:){7}0{0,3}1$/.test(normalized)) return true
+    if (normalized.startsWith('::ffff:')) {
+      const mapped = normalized.slice('::ffff:'.length)
+      return isIP(mapped) === 4 && mapped.startsWith('127.')
+    }
+  }
+  return false
+}
+
+/**
+ * True when the OS reports at least one non-internal, non-link-local IP
+ * address. Zero-latency local signal that Wi-Fi or Ethernet is down.
+ */
+export function hasExternalNetworkInterface(
+  interfaces?: NodeJS.Dict<NetworkInterfaceInfo[]>,
+): boolean {
+  let table: NodeJS.Dict<NetworkInterfaceInfo[]>
+  try {
+    table = interfaces ?? networkInterfaces()
+  } catch {
+    return true
+  }
+  for (const entries of Object.values(table)) {
+    if (!entries) continue
+    for (const entry of entries) {
+      if (entry.internal) continue
+      const addr = entry.address?.trim().toLowerCase()
+      if (!addr) continue
+      if (addr === '0.0.0.0' || addr.startsWith('127.') || addr.startsWith('169.254.')) continue
+      if (addr === '::' || addr === '::1' || /^fe[89ab][0-9a-f]:/.test(addr)) continue
+      return true
+    }
+  }
+  return false
+}
+
 export type AttributionSuppressionReason =
   | 'no-corroborating-success'
   | 'correlated-failure'
   | 'suspend-detected'
+  | 'network-interface-down'
+  | 'connectivity-probe-offline'
   | 'buyer-fault'
   | 'non-escalating-reason'
 
@@ -52,10 +112,12 @@ export type AttributionInput = {
   reasonEscalates: boolean
   /** Fault attribution derived from the thrown error, when it is known. */
   fault?: 'buyer' | 'peer' | 'unknown'
+  /** True when the OS reports no external network interface. */
+  networkOffline?: boolean
   now: number
 }
 
-type FailureMark = { peerId: string; at: number }
+type FailureMark = { peerId: string; at: number; transport: boolean }
 
 export type AttributionSnapshot = {
   lastAnySuccessAt: number
@@ -75,6 +137,7 @@ const MAX_TRACKED_SUCCESS_PEERS = 512
  */
 export class PeerAttributionTracker {
   private _lastAnySuccessAt = 0
+  private _lastProbeSuccessAt = 0
   private readonly _lastSuccessByPeer = new Map<string, number>()
   private _recentFailures: FailureMark[] = []
   private _suppressedUntil = 0
@@ -95,6 +158,76 @@ export class PeerAttributionTracker {
       this._lastSuccessByPeer.delete(oldest.value)
     }
     if (now > this._lastAnySuccessAt) this._lastAnySuccessAt = now
+    if (
+      this._lastSuppressedBy === 'connectivity-probe-offline'
+      || this._lastSuppressedBy === 'network-interface-down'
+    ) {
+      this._suppressedUntil = 0
+    }
+  }
+
+  /**
+   * Record proof of buyer connectivity from an active P2P/DHT reachability probe.
+   * Vouches for Gate 1a and clears any prior connectivity-outage suppression.
+   */
+  recordProbeSuccess(now: number): void {
+    this._lastProbeSuccessAt = now
+    if (now > this._lastAnySuccessAt) this._lastAnySuccessAt = now
+    if (
+      this._lastSuppressedBy === 'connectivity-probe-offline'
+      || this._lastSuppressedBy === 'network-interface-down'
+    ) {
+      this._suppressedUntil = 0
+    }
+  }
+
+  /**
+   * Whether another peer (or an active reachability probe) proved the buyer is
+   * online recently enough to skip probing again.
+   */
+  hasFreshOtherPeerSuccess(failedPeerId: string, now: number): boolean {
+    if (
+      this._lastProbeSuccessAt > 0
+      && this._lastProbeSuccessAt <= now
+      && now - this._lastProbeSuccessAt <= FRESH_PROOF_OF_LIFE_MS
+    ) {
+      return true
+    }
+    for (const [peerId, at] of this._lastSuccessByPeer) {
+      if (peerId === failedPeerId) continue
+      if (at <= now && now - at <= FRESH_PROOF_OF_LIFE_MS) return true
+    }
+    return false
+  }
+
+  /**
+   * Suppress transport-failure escalation after an OS link-down or offline probe
+   * signal, and return peers with recent transport failures to roll back.
+   * Non-transport marks (e.g. HTTP 5xx where a seller answered) are preserved.
+   */
+  recordConnectivityOutage(
+    now: number,
+    reason: 'network-interface-down' | 'connectivity-probe-offline',
+    outageStartedAt = now,
+  ): { rollbackPeerIds: string[] } {
+    if (now < this._suppressedUntil && this._lastSuppressedBy === 'suspend-detected') {
+      return { rollbackPeerIds: [] }
+    }
+    this._suppressedUntil = now + CORRELATION_SUPPRESSION_MS
+    this._lastSuppressedBy = reason
+
+    const untrustedFrom = Math.min(outageStartedAt, now) - ROLLBACK_LOOKBACK_MS
+    const rollbackSet = new Set<string>()
+    const kept: FailureMark[] = []
+    for (const mark of this._recentFailures) {
+      if (mark.transport && mark.at >= untrustedFrom && mark.at <= now) {
+        rollbackSet.add(mark.peerId)
+      } else {
+        kept.push(mark)
+      }
+    }
+    this._recentFailures = kept
+    return { rollbackPeerIds: [...rollbackSet] }
   }
 
   /**
@@ -103,7 +236,7 @@ export class PeerAttributionTracker {
    * reveals a buyer-side outage.
    */
   classify(input: AttributionInput): { verdict: AttributionVerdict; rollbackPeerIds: string[] } {
-    const { peerId, reasonEscalates, fault, now } = input
+    const { peerId, reasonEscalates, fault, networkOffline = false, now } = input
 
     if (fault === 'buyer') {
       return { verdict: { escalate: false, suppressedBy: 'buyer-fault' }, rollbackPeerIds: [] }
@@ -111,9 +244,15 @@ export class PeerAttributionTracker {
     if (!reasonEscalates) {
       return { verdict: { escalate: false, suppressedBy: 'non-escalating-reason' }, rollbackPeerIds: [] }
     }
+    if (networkOffline) {
+      return {
+        verdict: { escalate: false, suppressedBy: 'network-interface-down' },
+        rollbackPeerIds: [],
+      }
+    }
 
     this._pruneFailures(now)
-    this._recentFailures.push({ peerId, at: now })
+    this._recentFailures.push({ peerId, at: now, transport: fault !== 'peer' })
 
     // Gate 1c: the machine slept. Nothing recorded around the wake-up is
     // trustworthy, including failures that landed just before we noticed.
@@ -125,14 +264,17 @@ export class PeerAttributionTracker {
     }
 
     // Gate 1b: several distinct peers failing at once means the common factor
-    // is us. Trip suppression and undo what this outage already recorded.
-    const distinctPeers = new Set(this._recentFailures.map((f) => f.peerId))
-    if (distinctPeers.size >= CORRELATED_DISTINCT_PEERS) {
+    // is us. Only transport failures count here — an HTTP 5xx/408 (`fault: 'peer'`)
+    // arrived over the network, so the buyer was reachable and must not be rolled back.
+    const distinctTransportPeers = new Set(
+      this._recentFailures.filter((f) => f.transport).map((f) => f.peerId),
+    )
+    if (fault !== 'peer' && distinctTransportPeers.size >= CORRELATED_DISTINCT_PEERS) {
       this._suppressedUntil = now + CORRELATION_SUPPRESSION_MS
       this._lastSuppressedBy = 'correlated-failure'
       return {
         verdict: { escalate: false, suppressedBy: 'correlated-failure' },
-        rollbackPeerIds: [...distinctPeers],
+        rollbackPeerIds: [...distinctTransportPeers],
       }
     }
     if (now < this._suppressedUntil) {
@@ -142,10 +284,9 @@ export class PeerAttributionTracker {
       }
     }
 
-    // Gate 1a: without a recent success on some *other* peer we have no proof
-    // the buyer is healthy, so we cannot fairly blame this one. A buyer that
-    // only ever talks to one peer never escalates it — correct, since there is
-    // nothing to fail over to anyway.
+    // Gate 1a: without a recent success on some *other* peer — or a fresh
+    // online reachability probe — we have no proof the buyer is healthy, so we
+    // cannot fairly blame this peer yet.
     if (!this._hasCorroboratingSuccess(peerId, now)) {
       return {
         verdict: { escalate: false, suppressedBy: 'no-corroborating-success' },
@@ -204,6 +345,13 @@ export class PeerAttributionTracker {
   }
 
   private _hasCorroboratingSuccess(failedPeerId: string, now: number): boolean {
+    if (
+      this._lastProbeSuccessAt > 0
+      && this._lastProbeSuccessAt <= now
+      && now - this._lastProbeSuccessAt <= CORROBORATION_WINDOW_MS
+    ) {
+      return true
+    }
     for (const [peerId, at] of this._lastSuccessByPeer) {
       if (peerId === failedPeerId) continue
       if (now - at <= CORROBORATION_WINDOW_MS && at <= now) return true

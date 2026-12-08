@@ -15,6 +15,17 @@ export interface DHTPeerEndpoint {
   port: number;
 }
 
+export type ConnectivityProbeResult = "online" | "offline" | "indeterminate";
+
+export interface DHTProbeReachabilityOptions {
+  /** Maximum time to wait for a pong before declaring offline (ms). Default: 2000. */
+  timeoutMs?: number;
+  /** Number of routing-table nodes to ping in parallel. Default: 4. */
+  sampleSize?: number;
+  /** Host IP to skip when sampling (e.g. the failed seller's own IP). */
+  excludeHost?: string;
+}
+
 export interface DHTNodeConfig {
   peerId: PeerId;
   port: number;
@@ -246,6 +257,8 @@ export class DHTNode {
   private knownNodesWrite: Promise<void> = Promise.resolve();
   private lastRejoinAt = 0;
   private rejoin: Promise<void> | null = null;
+  private stopping = false;
+  private readonly activeProbes = new Set<() => void>();
 
   constructor(config: DHTNodeConfig) {
     this.config = config;
@@ -364,6 +377,7 @@ export class DHTNode {
   }
 
   async start(): Promise<void> {
+    this.stopping = false;
     const configured = await this.resolveEndpoints(this.config.bootstrapNodes);
     if (configured.length === 0 && this.config.bootstrapNodes.length > 0) {
       debugWarn(`[DHTNode] No IPv4 bootstrap addresses resolved from ${this.config.bootstrapNodes.length} configured node(s)`);
@@ -418,6 +432,11 @@ export class DHTNode {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
+    for (const cancel of [...this.activeProbes]) {
+      cancel();
+    }
+    this.activeProbes.clear();
     await this.saveKnownNodes();
     return new Promise<void>((resolve) => {
       if (!this.dht) {
@@ -509,6 +528,113 @@ export class DHTNode {
           pending -= 1;
           if (pending === 0) finish();
         });
+      }
+    });
+  }
+
+  /**
+   * Actively probe UDP DHT reachability against nodes already in the live
+   * routing table (never unreached bootstrap nodes). Returns `'online'` on the
+   * first valid pong, `'offline'` when all sampled nodes fail or time out, or
+   * `'indeterminate'` when the DHT is stopped/empty or `stop()` interrupts the
+   * probe.
+   */
+  probeReachability(options: DHTProbeReachabilityOptions = {}): Promise<ConnectivityProbeResult> {
+    const dht = this.dht;
+    if (!dht || this.stopping || typeof dht._sendPing !== "function") {
+      return Promise.resolve("indeterminate");
+    }
+
+    const timeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs)
+      ? Math.max(1, options.timeoutMs)
+      : 2_000;
+    const sampleSize = typeof options.sampleSize === "number" && Number.isFinite(options.sampleSize)
+      ? Math.max(1, Math.trunc(options.sampleSize))
+      : 4;
+    const excluded = options.excludeHost?.trim().toLowerCase();
+
+    let rawNodes: unknown;
+    try {
+      rawNodes = dht.toJSON()?.nodes;
+    } catch {
+      return Promise.resolve("indeterminate");
+    }
+    if (!Array.isArray(rawNodes) || rawNodes.length === 0) {
+      return Promise.resolve("indeterminate");
+    }
+
+    const byEndpoint = new Map<string, DHTPeerEndpoint>();
+    for (const raw of rawNodes) {
+      const endpoint = parseEndpoint(raw);
+      if (!endpoint) continue;
+      if (excluded && endpoint.host.toLowerCase() === excluded) continue;
+      byEndpoint.set(endpointKey(endpoint), endpoint);
+    }
+
+    const allCandidates = [...byEndpoint.values()];
+    if (allCandidates.length === 0) {
+      return Promise.resolve("indeterminate");
+    }
+
+    // Fisher-Yates shuffle so repeated probes do not always hit the same corner of the table.
+    for (let i = allCandidates.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = allCandidates[i]!;
+      allCandidates[i] = allCandidates[j]!;
+      allCandidates[j] = tmp;
+    }
+
+    // Prefer distinct hosts so one dead multi-port host does not fill the whole sample;
+    // fall back to distinct host:port when all entries share a host (e.g. local 127.0.0.1 tests).
+    const distinctHosts: DHTPeerEndpoint[] = [];
+    const seenHosts = new Set<string>();
+    for (const candidate of allCandidates) {
+      const hostKey = candidate.host.toLowerCase();
+      if (seenHosts.has(hostKey)) continue;
+      seenHosts.add(hostKey);
+      distinctHosts.push(candidate);
+    }
+    const pool = distinctHosts.length <= 1 && allCandidates.length > 1 ? allCandidates : distinctHosts;
+    const targets = pool.slice(0, sampleSize);
+
+    return new Promise<ConnectivityProbeResult>((resolve) => {
+      let settled = false;
+      let remaining = targets.length;
+
+      const finish = (result: ConnectivityProbeResult): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.activeProbes.delete(cancel);
+        resolve(result);
+      };
+
+      const cancel = (): void => finish("indeterminate");
+      const timer = setTimeout(() => finish("offline"), timeoutMs);
+      timer.unref?.();
+      this.activeProbes.add(cancel);
+
+      let sent = 0;
+      for (const target of targets) {
+        try {
+          dht._sendPing!(target, (err, pong) => {
+            if (settled) return;
+            if (!err && pong) {
+              finish("online");
+              return;
+            }
+            remaining -= 1;
+            if (remaining <= 0) {
+              finish("offline");
+            }
+          });
+          sent += 1;
+        } catch {
+          remaining -= 1;
+        }
+      }
+      if (!settled && remaining <= 0) {
+        finish(sent === 0 ? "indeterminate" : "offline");
       }
     });
   }
