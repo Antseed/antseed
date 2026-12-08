@@ -16,6 +16,8 @@
 import { canonicalModelKey } from '@antseed/node/model-identity'
 
 export const ROUTING_POLICY_HEADER = 'x-antseed-routing-policy'
+/** Set by the gateway on `/v1/models` requests whose key has a $0 spend limit so video protocols/offers are excluded before grouping. */
+export const EXCLUDE_VIDEO_MODELS_HEADER = 'x-antseed-exclude-video-models'
 /** Shared secret proving the routing policy came from the local gateway. */
 export const GATEWAY_CONTROL_HEADER = 'x-antseed-gateway-auth'
 /** File, relative to the data dir, holding the gateway↔buyer control secret. */

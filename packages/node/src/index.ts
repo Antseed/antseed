@@ -237,6 +237,7 @@ export {
   withServiceCatalogMemo,
   inferServiceProtocol,
   resolveServiceProtocol,
+  serviceOfferType,
   type BuildNetworkServiceOffersOptions,
   type CatalogServiceCapabilities,
   type CatalogServiceProtocol,

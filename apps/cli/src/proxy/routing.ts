@@ -1,11 +1,11 @@
 import {
   buildNetworkServiceOffers,
-  isAudioSpeechProtocol,
   isRouteFreeByPrice,
   isServiceHealthFailing,
   providerServiceHealthFor,
   resolveServiceProtocol,
   selectLowestPricedNetworkServiceOffer,
+  serviceOfferType,
   speechVoiceProblem,
   type NetworkServiceOffer,
   type PeerInfo,
@@ -62,6 +62,7 @@ export function findMissingRequiredParameters(
   provider: string,
   requestedService: string | null,
   requiredParameters: readonly string[],
+  exactService = false,
 ): string[] {
   if (requiredParameters.length === 0) return []
   const service = requestedService?.trim()
@@ -70,8 +71,10 @@ export function findMissingRequiredParameters(
   const providerKey = Object.keys(peer.providerServiceCapabilities ?? {})
     .find((key) => key.toLowerCase() === provider.toLowerCase())
   const services = providerKey ? peer.providerServiceCapabilities?.[providerKey]?.services : undefined
+  const lowered = service.toLowerCase()
   const serviceKey = services
-    ? Object.keys(services).find((key) => isRequestedServiceMatch(key, service))
+    ? Object.keys(services).find((key) => key.trim().toLowerCase() === lowered)
+      ?? (exactService ? undefined : Object.keys(services).find((key) => isRequestedServiceMatch(key, service)))
     : undefined
   const announced = serviceKey ? services?.[serviceKey]?.supportedParameters : undefined
   if (!announced) return [...requiredParameters]
@@ -263,7 +266,10 @@ export function findMissingRouteParameters(
 ): string[] {
   if (requiredParameters.length === 0) return []
   if (plan.selection?.requiresTransform) return [...requiredParameters]
-  return findMissingRequiredParameters(peer, plan.provider, plan.serviceId ?? requestedService, requiredParameters)
+  if (plan.serviceId) {
+    return findMissingRequiredParameters(peer, plan.provider, plan.serviceId, requiredParameters, true)
+  }
+  return findMissingRequiredParameters(peer, plan.provider, requestedService, requiredParameters, false)
 }
 
 /**
@@ -335,6 +341,11 @@ function selectProviderByProtocol(
   return transformedFallback
 }
 
+function offerBillingProtocols(offer: NetworkServiceOffer): string[] {
+  if (offer.protocols.length > 0) return offer.protocols
+  return [offer.protocol ?? 'openai-chat-completions']
+}
+
 /**
  * Mirrors `buyer-core`'s `selectBillingRoute` + `isBillingRouteFree` for an
  * offer on `targetProtocol`. Without `targetProtocol`, non-text catalog entries
@@ -352,51 +363,44 @@ export function isOfferFreeByPrice(
   if (offer.type && offer.type !== 'text' && offer.protocol) {
     return isRouteFreeByPrice(peer, offer.provider, offer.serviceId, offer.protocol)
   }
-  const protocols = offer.protocols.length > 0
-    ? offer.protocols
-    : (offer.protocol ? [offer.protocol] : [])
-  if (protocols.length > 0) {
-    return protocols.some((protocol) => isRouteFreeByPrice(peer, offer.provider, offer.serviceId, protocol as ServiceApiProtocol))
-  }
-  return isRouteFreeByPrice(peer, offer.provider, offer.serviceId, 'openai-chat-completions')
+  return offerBillingProtocols(offer).some((protocol) =>
+    isRouteFreeByPrice(peer, offer.provider, offer.serviceId, protocol as ServiceApiProtocol),
+  )
 }
 
 /**
  * Retains only the protocols on `offer` that are free under `buyer-core`'s
- * billing predicate, updating `protocol`, `protocols`, and `type` to match.
- * Returns `null` when no protocol on `offer` is free.
+ * billing predicate, updating `protocol`, `protocols`, `type`, and unit/image
+ * pricing to match only the retained protocols. Returns `null` when none remain.
  */
 export function narrowOfferToFreeProtocols(
   peer: PeerInfo,
   offer: NetworkServiceOffer,
+  options: { excludeVideo?: boolean } = {},
 ): NetworkServiceOffer | null {
-  const candidateProtocols = offer.protocols.length > 0
-    ? offer.protocols
-    : (offer.protocol ? [offer.protocol] : [])
-  const freeProtocols = candidateProtocols.length > 0
-    ? candidateProtocols.filter((proto) => isRouteFreeByPrice(peer, offer.provider, offer.serviceId, proto as ServiceApiProtocol))
-    : (isRouteFreeByPrice(peer, offer.provider, offer.serviceId, 'openai-chat-completions') ? ['openai-chat-completions'] : [])
+  const freeProtocols = offerBillingProtocols(offer).filter((proto) =>
+    (!options.excludeVideo || !isNativeVideoProtocol(proto))
+    && isRouteFreeByPrice(peer, offer.provider, offer.serviceId, proto as ServiceApiProtocol),
+  )
   if (freeProtocols.length === 0) return null
   const protocol = resolveServiceProtocol(freeProtocols, offer.provider)
-  const type: NetworkServiceOffer['type'] = isNativeVideoProtocol(protocol)
-    ? 'video'
-    : isAudioSpeechProtocol(protocol)
-      ? 'speech'
-      : protocol === 'typesafe-systemone'
-        ? 'decision'
-        : protocol === 'openai-images' || offer.capabilities?.outputs?.includes('image')
-          ? 'image'
-          : 'text'
+  const type = serviceOfferType(protocol, offer.capabilities)
   const unitPriced = type === 'video' || type === 'speech'
   const {
-    minImageUsdPerImage,
-    maxImageUsdPerImage,
+    minImageUsdPerImage: _minImg,
+    maxImageUsdPerImage: _maxImg,
     unitBillingModels,
     inputUsdPerMillion,
     outputUsdPerMillion,
     cachedInputUsdPerMillion,
     ...rest
   } = offer
+  const billingByProtocol = peer.providerServiceUnitBillingModels?.[offer.provider]?.services?.[offer.serviceId]
+  const retainedImagePrices = freeProtocols.flatMap((proto) =>
+    (billingByProtocol?.[proto as ServiceApiProtocol]?.components ?? [])
+      .filter((component) => component.unit === 'output_images' && Number.isFinite(component.priceUsd) && component.priceUsd >= 0)
+      .map((component) => component.priceUsd),
+  )
   const filteredUnitModels = unitPriced && unitBillingModels
     ? Object.fromEntries(Object.entries(unitBillingModels).filter(([proto]) => freeProtocols.includes(proto)))
     : undefined
@@ -405,8 +409,10 @@ export function narrowOfferToFreeProtocols(
     protocol,
     protocols: freeProtocols,
     type,
-    ...(type === 'image' && minImageUsdPerImage !== undefined ? { minImageUsdPerImage } : {}),
-    ...(type === 'image' && maxImageUsdPerImage !== undefined ? { maxImageUsdPerImage } : {}),
+    ...(retainedImagePrices.length > 0 ? {
+      minImageUsdPerImage: Math.min(...retainedImagePrices),
+      maxImageUsdPerImage: Math.max(...retainedImagePrices),
+    } : {}),
     ...(!unitPriced ? {
       inputUsdPerMillion: inputUsdPerMillion ?? 0,
       outputUsdPerMillion: outputUsdPerMillion ?? 0,
@@ -526,28 +532,17 @@ export function resolvePeerRoutePlan(
           const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
           if (offers.length === 0) continue
           const capable = requiredParameters.length > 0
-            ? offers.filter((offer) => findMissingRequiredParameters(peer, provider, offer.serviceId, requiredParameters).length === 0)
+            ? offers.filter((offer) => findMissingRequiredParameters(peer, provider, offer.serviceId, requiredParameters, true).length === 0)
             : offers
           const activePool = capable.length > 0 ? capable : offers
           const isCapable = capable.length > 0
-          if (preferFreeRoutes) {
-            const bestFree = pickAdvertisedServiceOffer(
-              requestedService,
-              activePool.filter((offer) => isOfferFreeByPrice(peer, offer)),
-            )
-            if (bestFree) {
-              const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: bestFree.serviceId }
-              if (isCapable) return plan
-              if (!fallback) fallback = plan
-            }
-          }
-          const best = pickAdvertisedServiceOffer(requestedService, activePool)
-          if (best) {
-            const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: best.serviceId }
-            if (isCapable && !capableFallback) capableFallback = plan
-            if (!fallback) fallback = plan
-          }
-          if (!preferFreeRoutes && capableFallback) return capableFallback
+          const freeOffers = preferFreeRoutes ? activePool.filter((offer) => isOfferFreeByPrice(peer, offer)) : []
+          const chosen = pickAdvertisedServiceOffer(requestedService, freeOffers.length > 0 ? freeOffers : activePool)
+          if (!chosen) continue
+          const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: chosen.serviceId }
+          if (isCapable && (!preferFreeRoutes || freeOffers.length > 0)) return plan
+          if (isCapable && !capableFallback) capableFallback = plan
+          if (!fallback) fallback = plan
         }
         if (capableFallback) return capableFallback
         if (fallback) return fallback

@@ -61,8 +61,13 @@ export function routingServiceFreeStatus(peer: PeerInfo, provider: string, servi
   return isRouteFreeByPrice(peer, entry.provider.provider, entry.serviceId, entry.protocol) ? 'free' : 'paid'
 }
 
-export async function buildRoutingServices(peers: PeerInfo[], client: ModelRoutingClientApi, node: Pick<AntseedNode, 'sendRequest'>, modelsCache = new RoutingModelsCache()) {
-  const offers = buildNetworkServiceOffers(peers)
+export async function buildRoutingServices(
+  peers: PeerInfo[],
+  client: ModelRoutingClientApi,
+  node: Pick<AntseedNode, 'sendRequest'>,
+  modelsCache = new RoutingModelsCache(),
+  offers = buildNetworkServiceOffers(peers),
+) {
   const services = peers.flatMap(peer => routingServicesOf(peer).flatMap((entry) => {
     const price = rankingPriceUsdc(peer, entry)
     if (price === null) return []

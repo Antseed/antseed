@@ -27,7 +27,7 @@ import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
-import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
+import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   detectRequestServiceApiProtocol,
   extractRequestBodyFields,
@@ -1103,6 +1103,14 @@ function isResolvedServiceFree(
   return billingRoute ? isBillingRouteFree(billingRoute) : isPeerServiceFree(peer, service);
 }
 
+function providerAdvertisesService(peer: BuyerPeerView, candidate: string, service: string): boolean {
+  return Boolean(
+    peer.providerServiceApiProtocols?.[candidate]?.services?.[service]
+    || peer.providerServiceUnitBillingModels?.[candidate]?.services?.[service]
+    || peer.providerPricing?.[candidate]?.services?.[service],
+  );
+}
+
 /**
  * Free/paid gate for a known `(provider, service, protocol)` tuple on `peer`,
  * matching `selectBillingRoute` + `isBillingRouteFree` in `BuyerRequestHandler.sendRequest`.
@@ -1113,12 +1121,20 @@ export function isRouteFreeByPrice(
   service: string,
   protocol: ServiceApiProtocol,
 ): boolean {
+  const candidates = [...new Set([
+    ...(peer.providers ?? []),
+    ...Object.keys(peer.providerPricing ?? {}),
+    ...Object.keys(peer.providerServiceApiProtocols ?? {}),
+    ...Object.keys(peer.providerServiceUnitBillingModels ?? {}),
+  ])];
   const wanted = provider.toLowerCase();
-  const matchedProvider = (peer.providers ?? []).find((candidate) => candidate.toLowerCase() === wanted)
-    ?? Object.keys(peer.providerPricing ?? {}).find((candidate) => candidate.toLowerCase() === wanted)
-    ?? Object.keys(peer.providerServiceUnitBillingModels ?? {}).find((candidate) => candidate.toLowerCase() === wanted)
+  const matchedProvider = (candidates.includes(provider) ? provider : undefined)
+    ?? candidates.find((candidate) => candidate.toLowerCase() === wanted && providerAdvertisesService(peer, candidate, service))
+    ?? candidates.find((candidate) => candidate.toLowerCase() === wanted)
     ?? provider;
-  return isBillingRouteFree(resolveRoutePricing(peer, matchedProvider, service, protocol));
+  const pricing = resolveRoutePricing(peer, matchedProvider, service, protocol);
+  if (isNativeVideoProtocol(protocol) && !pricing.unitModel) return false;
+  return isBillingRouteFree(pricing);
 }
 
 function resolveRequestBilling(

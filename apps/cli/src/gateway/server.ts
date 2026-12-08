@@ -7,7 +7,7 @@ import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CA
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type ServedSelection } from '../proxy/route-selection.js'
 import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUTER_SERVICE_HEADER } from '../proxy/telemetry.js'
 import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-utils.js'
-import { FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
+import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
 import { probeBuyerCapability } from './buyer-capability-probe.js'
 import { withDeadlineFallback } from './deadline.js'
@@ -538,8 +538,7 @@ export class GatewayServer {
       if (needsFreeOnlyBuyer && !buyerAgent) {
         // A $0 spend limit was raised while probing an unverified buyer; refuse rather than
         // forwarding stale free-only headers to a buyer that has not proven it enforces them.
-        this._options.accounting.videoNotAccepted(admission.tag)
-        this._options.accounting.release(admission.tag)
+        this._options.accounting.cancelAdmission(admission.tag)
         this._sendFreeOnlyUpgradeRequired(res)
         return
       }
@@ -581,8 +580,7 @@ export class GatewayServer {
         this._options.store.touchKey(key.id)
       } catch (error) {
         // Nothing was sent; the hold (and a create's reservation) must not keep counting against the caps.
-        this._options.accounting.videoNotAccepted(tag)
-        this._options.accounting.release(tag)
+        this._options.accounting.cancelAdmission(tag)
         throw error
       }
       handedOff = true
@@ -707,7 +705,17 @@ export class GatewayServer {
       return { allowed: false }
     }
     if (!controlSecret) return { allowed: true, headers: {}, policy, explicitFreeOnly, hasZeroBudget }
-    return { allowed: true, headers: { [ROUTING_POLICY_HEADER]: encodePolicyHeader(routed), [GATEWAY_CONTROL_HEADER]: controlSecret }, policy, explicitFreeOnly, hasZeroBudget }
+    return {
+      allowed: true,
+      headers: {
+        [ROUTING_POLICY_HEADER]: encodePolicyHeader(routed),
+        [GATEWAY_CONTROL_HEADER]: controlSecret,
+        ...(route.prefix === MODELS_PATH && hasZeroBudget ? { [EXCLUDE_VIDEO_MODELS_HEADER]: '1' } : {}),
+      },
+      policy,
+      explicitFreeOnly,
+      hasZeroBudget,
+    }
   }
 
   /** The request's tag; a request needing budget admission runs preflight and checks its caps first (402 answered here when one is spent). */
@@ -1720,6 +1728,7 @@ const STRIPPED_HEADERS = new Set([
   BUYER_IDENTITY_HEADER,
   MAX_VIDEO_COST_HEADER,
   ROUTING_POLICY_HEADER,
+  EXCLUDE_VIDEO_MODELS_HEADER,
   GATEWAY_CONTROL_HEADER,
   GATEWAY_INTERNAL_KEY_HEADER,
   END_USER_HEADER,

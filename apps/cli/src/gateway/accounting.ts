@@ -310,6 +310,12 @@ export class GatewayAccounting {
     this._storeVideo(videoReservationKey(tag), null)
   }
 
+  /** Abandon an admission before forwarding: clears any video reservation before releasing the hold. */
+  cancelAdmission(tag: string): void {
+    this.videoNotAccepted(tag)
+    this.release(tag)
+  }
+
   /** The key that created a video job through this gateway, if it is still remembered. */
   videoJobOwner(job: string): string | null {
     const commitment = this._videoCommitments.get(job)

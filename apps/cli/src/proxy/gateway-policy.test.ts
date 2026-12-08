@@ -13,6 +13,7 @@ import { resolvePeerRoutePlan } from './routing.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
 import { decodeServedSelection, ROUTE_SELECTION_HEADER, type RouteSelection } from './route-selection.js'
 import {
+  EXCLUDE_VIDEO_MODELS_HEADER,
   FREE_ONLY_PRICE_CAPS,
   GATEWAY_CONTROL_HEADER,
   GATEWAY_CONTROL_SECRET_FILE,
@@ -1409,7 +1410,7 @@ test('under free-only price caps paid sellers are refused on every path and free
   assert.deepEqual(images.dispatched.map((entry) => entry.peerId), [freeImage.peerId, freeImage.peerId])
 
   // Multi-protocol service at $0 chat tokens with a paid speech unit model:
-  // paid speech is refused while free chat succeeds in BOTH protocol announcement orders.
+  // paid speech is refused while free chat (direct AND router discovery + ranking) succeeds in BOTH protocol announcement orders.
   for (const protocols of [
     ['openai-chat-completions', 'openai-audio-speech'] as const,
     ['openai-audio-speech', 'openai-chat-completions'] as const,
@@ -1426,7 +1427,23 @@ test('under free-only price caps paid sellers are refused on every path and free
         'openai-audio-speech': { version: 1, components: [{ unit: 'input_characters', priceUsd: 0.00003 }] },
       } } } },
     }
-    const multi = await startHarness(t, [multiProtoPaid])
+    const freeRouter = makeRoutingPeer('c', 0)
+    const rankedCandidates: string[][] = []
+    const multi = await startHarness(t, [multiProtoPaid, freeRouter], {
+      modelRoutingClient: {
+        listModels: async () => [{ id: 'tts-model' }],
+        async selectRoute(_request: SerializedHttpRequest, _peers: PeerInfo[], context: any) {
+          rankedCandidates.push(context.candidates.map((candidate: { serviceId: string }) => candidate.serviceId))
+          await context.sendRequest(
+            freeRouter,
+            { requestId: `rank-multi-${rankedCandidates.length}`, method: 'POST', path: '/v1/routing/rank', headers: {}, body: new Uint8Array() },
+          )
+          const routes = [{ serviceId: 'tts-model', peerId: multiProtoPaid.peerId, provider: 'openai' }]
+          assert.equal(context.acceptRecommendations(routes), true)
+          return routes
+        },
+      } as any,
+    })
     assert.equal((await speak(multi, { ...policy, 'x-antseed-pin-peer': multiProtoPaid.peerId })).status, 403, protocols.join(','))
     assert.equal((await speak(multi, policy)).status, 502, protocols.join(','))
     assert.equal((await chat(multi, { ...policy, 'x-antseed-pin-peer': multiProtoPaid.peerId }, 'tts-model')).status, 200, protocols.join(','))
@@ -1444,6 +1461,14 @@ test('under free-only price caps paid sellers are refused on every path and free
     assert.equal(listedModels[0]!.id, 'tts-model', protocols.join(','))
     assert.equal(listedModels[0]!.type, 'text', protocols.join(','))
     assert.deepEqual(listedModels[0]!.supported_protocols, ['openai-chat-completions'], protocols.join(','))
+    // Router discovery AND ranking agree in BOTH protocol orders.
+    const routerCatalog = await fetch(`${multi.url}/v1/models?type=router`, { headers: policy })
+    assert.equal(routerCatalog.status, 200)
+    const routerPeers = ((await routerCatalog.json()) as { data: Array<{ peers: Array<{ models: string[] | null }> }> }).data[0]!.peers
+    assert.deepEqual(routerPeers[0]!.models, ['tts-model'], protocols.join(','))
+    const routedChat = await chat(multi, policy, `${freeRouter.peerId}@alpha-route`)
+    assert.equal(routedChat.status, 200, `${protocols.join(',')}: ${await routedChat.text()}`)
+    assert.deepEqual(rankedCandidates, [['tts-model']], protocols.join(','))
   }
 
   // Speech: verified zero-cost speech (with $0 unit model OR omitted unit model + $0 tokens) serves;
@@ -1654,6 +1679,109 @@ test('under free-only price caps required parameters are checked before choosing
   })
   assert.equal(res.status, 200, await res.text())
   assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['beta-edit'])
+
+  // Same provider announcing two free aliases with different supportedParameters:
+  // the exact alias capabilities must be checked so a generation-only alias cannot hide an edit-capable alias.
+  for (const [firstAlias, secondAlias, editAlias] of [
+    ['a/img-model', 'b/img-model', 'b/img-model'] as const,
+    ['a/img-model', 'b/img-model', 'a/img-model'] as const,
+  ]) {
+    const dualAliasPeer: PeerInfo = {
+      peerId: '7'.repeat(40) as PeerInfo['peerId'],
+      lastSeen: Date.now(),
+      providers: ['openai'],
+      onChainReputationScore: 90,
+      providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      providerServiceApiProtocols: {
+        openai: { services: { [firstAlias]: ['openai-images'], [secondAlias]: ['openai-images'] } },
+      },
+      providerServiceCapabilities: {
+        openai: {
+          services: {
+            [firstAlias]: { supportedParameters: firstAlias === editAlias ? ['image', 'size'] : ['size'] },
+            [secondAlias]: { supportedParameters: secondAlias === editAlias ? ['image', 'size'] : ['size'] },
+          },
+        },
+      },
+      providerServiceUnitBillingModels: {
+        openai: {
+          services: {
+            [firstAlias]: { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } },
+            [secondAlias]: { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } },
+          },
+        },
+      },
+    }
+    const hAliases = await startHarness(t, [dualAliasPeer])
+    const editRes = await fetch(`${hAliases.url}/v1/images/edits`, {
+      method: 'POST',
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, ...policy },
+      body,
+    })
+    assert.equal(editRes.status, 200, `${editAlias}: ${await editRes.text()}`)
+    assert.deepEqual(hAliases.dispatched.map((entry) => entry.headers['x-antseed-service']), [editAlias])
+  }
+})
+
+test('free-only discovery removes excluded video peers before grouping and drops paid image quotes for excluded protocols', async (t) => {
+  const policy = withPolicy(FREE_ONLY_PRICE_CAPS)
+  // Shared canonical model served as free text by one seller and free video by another:
+  // under x-antseed-exclude-video-models=1 the video seller and protocol are stripped before grouping.
+  const freeTextPeer: PeerInfo = {
+    ...makePeer('e', { input: 0, output: 0, trust: 80 }),
+    providerServiceApiProtocols: { openai: { services: { 'shared-model': ['openai-chat-completions'] } } },
+  }
+  const freeVideoPeer: PeerInfo = {
+    peerId: '6'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['venice'],
+    onChainReputationScore: 90,
+    providerPricing: { venice: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+    providerServiceApiProtocols: { venice: { services: { 'shared-model': ['venice-video'] } } },
+    providerServiceUnitBillingModels: {
+      venice: { services: { 'shared-model': { 'venice-video': { version: 1, components: [{ unit: 'video_generations', priceUsd: 0 }] } } } },
+    },
+  }
+  // Mixed service with free chat, paid openai-images, and image output capability:
+  // narrowing drops openai-images and must NOT carry the excluded paid per-image quote into /v1/models.
+  const chatWithImageCapPeer: PeerInfo = {
+    peerId: '5'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['openai'],
+    onChainReputationScore: 85,
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+    providerServiceApiProtocols: { openai: { services: { 'multimodal-chat': ['openai-chat-completions', 'openai-images'] } } },
+    providerServiceCapabilities: { openai: { services: { 'multimodal-chat': { outputs: ['text', 'image'] } } } },
+    providerServiceUnitBillingModels: {
+      openai: { services: { 'multimodal-chat': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0.04 }] } } } },
+    },
+  }
+  const h = await startHarness(t, [freeTextPeer, freeVideoPeer, chatWithImageCapPeer])
+  const res = await fetch(`${h.url}/v1/models`, {
+    headers: { ...policy, [EXCLUDE_VIDEO_MODELS_HEADER]: '1' },
+  })
+  assert.equal(res.status, 200)
+  const listed = ((await res.json()) as {
+    data: Array<{
+      id: string
+      type: string
+      supported_protocols: string[]
+      peers: Array<{ peerId: string }>
+      pricing?: { image?: unknown; min_image_usd?: unknown; max_image_usd?: unknown }
+    }>
+  }).data
+  const shared = listed.find((entry) => entry.id === 'shared-model')
+  assert.ok(shared)
+  assert.equal(shared.type, 'text')
+  assert.deepEqual(shared.supported_protocols, ['openai-chat-completions'])
+  assert.deepEqual(shared.peers.map((peer) => peer.peerId), [freeTextPeer.peerId])
+
+  const multimodal = listed.find((entry) => entry.id === 'multimodal-chat')
+  assert.ok(multimodal)
+  assert.deepEqual(multimodal.supported_protocols, ['openai-chat-completions'])
+  assert.equal(multimodal.pricing?.image, undefined)
+  assert.equal(multimodal.pricing?.min_image_usd, undefined)
+  assert.equal(multimodal.pricing?.max_image_usd, undefined)
 })
 
 test('under free-only price caps a paid provider on the same seller cannot hide a free provider', async (t) => {

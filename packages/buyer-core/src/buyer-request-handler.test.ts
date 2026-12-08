@@ -607,6 +607,44 @@ describe('isRouteFreeByPrice and isRequestFreeByPrice', () => {
     };
     expect(isRouteFreeByPrice(unknownTokenImagePeer, 'openai', 'img-free', 'openai-images')).toBe(false);
   });
+
+  it('prefers the exact advertised provider key and resolves case-insensitive lookups against providers advertising the service', () => {
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('9'.repeat(40)),
+      providers: ['OpenAI', 'openai'],
+      providerPricing: {
+        OpenAI: { defaults: { inputUsdPerMillion: 5, outputUsdPerMillion: 5 } },
+        openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      },
+      providerServiceApiProtocols: {
+        OpenAI: { services: { 'paid-model': ['openai-chat-completions'] } },
+        openai: { services: { 'free-model': ['openai-chat-completions'] } },
+      },
+    };
+    expect(isRouteFreeByPrice(peer, 'openai', 'free-model', 'openai-chat-completions')).toBe(true);
+    expect(isRouteFreeByPrice(peer, 'OPENAI', 'free-model', 'openai-chat-completions')).toBe(true);
+    expect(isRouteFreeByPrice(peer, 'OpenAI', 'paid-model', 'openai-chat-completions')).toBe(false);
+  });
+
+  it('requires an advertised unit billing model for free native-video routes', () => {
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('a'.repeat(40)),
+      providers: ['venice'],
+      providerPricing: { venice: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
+      providerServiceApiProtocols: {
+        venice: { services: { 'video-no-unit': ['venice-video'], 'video-free': ['venice-video'] } },
+      },
+      providerServiceUnitBillingModels: {
+        venice: {
+          services: {
+            'video-free': { 'venice-video': { version: 1, components: [{ unit: 'video_generations', priceUsd: 0 }] } },
+          },
+        },
+      },
+    };
+    expect(isRouteFreeByPrice(peer, 'venice', 'video-no-unit', 'venice-video')).toBe(false);
+    expect(isRouteFreeByPrice(peer, 'venice', 'video-free', 'venice-video')).toBe(true);
+  });
 });
 
 describe('BuyerRequestHandler seller timing', () => {

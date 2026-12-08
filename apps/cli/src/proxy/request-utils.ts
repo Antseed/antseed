@@ -1,5 +1,5 @@
 import { isRouterOptions, shouldEmitDebugLine, type PeerInfo, type RouterOptions, type SerializedHttpRequest, type SerializedHttpResponse } from '@antseed/node'
-import { extractRequestBodyFields, isMultipartFormData, nativeVideoRoute, parseFormDataDisposition, parseJsonObject, requestService } from '@antseed/api-adapter'
+import { extractRequestBodyFields, forEachMultipartPart, headerValue, isMultipartFormData, nativeVideoRoute, parseJsonObject, requestService } from '@antseed/api-adapter'
 
 function isTruthyDebugValue(value: string | undefined): boolean {
   return ['1', 'true', 'yes', 'on'].includes((value ?? '').trim().toLowerCase())
@@ -326,12 +326,14 @@ export const BUYER_IDENTITY_HEADER = 'x-antseed-buyer-identity'
     limit. Local to the buyer — stripped before dispatch. */
 export const MAX_VIDEO_COST_HEADER = 'x-antseed-max-video-usdc'
 
-function getHeaderCaseInsensitive(headers: Record<string, string>, name: string): string {
-  const lower = name.toLowerCase()
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() === lower) return value
+/** Stamps `x-antseed-provider` case-insensitively so buyer-core bills and routes under the chosen provider. */
+export function withProviderHeader(request: SerializedHttpRequest, provider: string): SerializedHttpRequest {
+  const headers: Record<string, string> = {}
+  for (const [key, value] of Object.entries(request.headers)) {
+    if (key.toLowerCase() !== 'x-antseed-provider') headers[key] = value
   }
-  return ''
+  headers['x-antseed-provider'] = provider
+  return { ...request, headers }
 }
 
 function rewriteMultipartServiceField(
@@ -339,43 +341,17 @@ function rewriteMultipartServiceField(
   contentType: string,
   serviceId: string,
 ): Uint8Array | null {
-  const boundaryMatch = /^multipart\/form-data\s*;.*?boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType.trim())
-  const boundary = (boundaryMatch?.[1] ?? boundaryMatch?.[2] ?? '').trim()
-  if (!boundary) return null
-
-  const text = new TextDecoder('latin1').decode(body)
-  const delimiter = `--${boundary}`
   const utf8 = new TextDecoder()
   const targets: Array<{ start: number; end: number }> = []
-
-  let index = text.indexOf(delimiter)
-  while (index !== -1) {
-    index += delimiter.length
-    if (text.startsWith('--', index)) break
-    const headerEnd = text.indexOf('\r\n\r\n', index)
-    if (headerEnd === -1) break
-    const next = text.indexOf(`\r\n${delimiter}`, headerEnd + 4)
-    if (next === -1) break
-    const disposition = text.slice(index, headerEnd).split('\r\n')
-      .map((line) => /^content-disposition:(.*)$/i.exec(line)?.[1]?.trim())
-      .find((value) => value !== undefined)
-    const params = disposition === undefined ? undefined : parseFormDataDisposition(disposition)
-    const name = params?.get('name')
-    const isFile = params !== undefined && (params.has('filename') || params.has('filename*'))
-    if (!isFile && (name === 'service' || name === 'model')) {
-      const start = headerEnd + 4
-      const end = next
-      if (end - start <= 64 * 1024) {
-        const value = utf8.decode(body.subarray(start, end)).trim()
-        if (value.length > 0 && value !== serviceId) {
-          targets.push({ start, end })
-        }
-      }
+  const parsed = forEachMultipartPart(body, contentType, (part) => {
+    if (part.isFile || (part.name !== 'service' && part.name !== 'model')) return
+    if (part.end - part.start > 64 * 1024) return
+    const value = utf8.decode(body.subarray(part.start, part.end)).trim()
+    if (value.length > 0 && value !== serviceId) {
+      targets.push({ start: part.start, end: part.end })
     }
-    index = next + 2
-  }
-
-  if (targets.length === 0) return null
+  })
+  if (!parsed || targets.length === 0) return null
 
   targets.sort((a, b) => a.start - b.start)
   const replacement = new TextEncoder().encode(serviceId)
@@ -399,7 +375,7 @@ export function rewriteRoutedServiceInBody(
   serviceId: string,
 ): { body: Uint8Array; headers: Record<string, string>; overridden: boolean } {
   if (body.length === 0) return { body, headers, overridden: false }
-  const contentType = getHeaderCaseInsensitive(headers, 'content-type')
+  const contentType = headerValue(headers, 'content-type')
   if (contentType && isMultipartFormData(contentType)) {
     const rewritten = rewriteMultipartServiceField(body, contentType, serviceId)
     if (!rewritten) return { body, headers, overridden: false }

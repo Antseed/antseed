@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { CAPABILITIES_ONLY_PARAM, SpendAttributionFeed, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
 import { BUYER_IDENTITY_HEADER } from '../proxy/request-utils.js'
-import { FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
+import { EXCLUDE_VIDEO_MODELS_HEADER, FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, decodePolicyHeader } from '../routing-policy/policy.js'
 import { GatewayAccounting } from './accounting.js'
 import { OBSERVABILITY_SETTING } from './observability.js'
 import { GATEWAY_ROUTING_SETTING } from './policy-resolver.js'
@@ -48,13 +48,15 @@ function sendToGateway(
   })
 }
 
-async function fakeBuyer(options: {
+interface FakeBuyerOptions {
   costUsdc?: number
   capabilities?: string[]
   closeOnSpendFeed?: boolean
   spendFeedHandler?: (req: http.IncomingMessage, res: http.ServerResponse) => void
   models?: Array<{ id: string; aliases: string[]; type?: string }>
-} = {}) {
+}
+
+async function fakeBuyer(options: FakeBuyerOptions = {}) {
   const feed = new SpendAttributionFeed()
   const captured: Captured[] = []
   let counter = 0
@@ -124,25 +126,14 @@ async function fakeBuyer(options: {
   }
 }
 
-async function setup(options: {
-  costUsdc?: number
-  capabilities?: string[]
-  closeOnSpendFeed?: boolean
-  spendFeedHandler?: (req: http.IncomingMessage, res: http.ServerResponse) => void
-  models?: Array<{ id: string; aliases: string[]; type?: string }>
+async function setup(options: FakeBuyerOptions & {
   controlSecret?: string | null
   buyerPolicyUnsupported?: () => boolean
   console?: { handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean> }
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'antseed-gw-policy-'))
   const store = new GatewayStore(dir)
-  const buyer = await fakeBuyer({
-    costUsdc: options.costUsdc,
-    capabilities: options.capabilities,
-    closeOnSpendFeed: options.closeOnSpendFeed,
-    spendFeedHandler: options.spendFeedHandler,
-    models: options.models,
-  })
+  const buyer = await fakeBuyer(options)
   const accounting = new GatewayAccounting(store, { holdUsdc: 100_000, settleGraceMs: 20 })
   const feed = new SpendFeedPoller({ buyerPort: buyer.port, onPage: (page) => { accounting.ingest(page.bootId, page.events) }, intervalMs: 60_000 })
   const server = new GatewayServer({
@@ -821,6 +812,7 @@ test('a $0 spend limit hides video offers from model discovery, while an explici
     const zeroList = await fetch(`http://127.0.0.1:${ctx.port}/v1/models`, { headers: { authorization: `Bearer ${zeroKey.secret}` } })
     assert.equal(zeroList.status, 200)
     assert.deepEqual(((await zeroList.json()) as { data: Array<{ id: string }> }).data.map((m) => m.id), ['free-chat'])
+    assert.equal(ctx.buyer.captured.at(-1)!.headers[EXCLUDE_VIDEO_MODELS_HEADER], '1')
 
     const zeroVideoDetail = await fetch(`http://127.0.0.1:${ctx.port}/v1/models/free-video`, { headers: { authorization: `Bearer ${zeroKey.secret}` } })
     assert.equal(zeroVideoDetail.status, 404)
@@ -828,6 +820,7 @@ test('a $0 spend limit hides video offers from model discovery, while an explici
     const explicitList = await fetch(`http://127.0.0.1:${ctx.port}/v1/models`, { headers: { authorization: `Bearer ${explicitFreeKey.secret}` } })
     assert.equal(explicitList.status, 200)
     assert.deepEqual(((await explicitList.json()) as { data: Array<{ id: string }> }).data.map((m) => m.id), ['free-chat', 'free-video'])
+    assert.equal(ctx.buyer.captured.at(-1)!.headers[EXCLUDE_VIDEO_MODELS_HEADER], undefined)
 
     const explicitVideoDetail = await fetch(`http://127.0.0.1:${ctx.port}/v1/models/free-video`, { headers: { authorization: `Bearer ${explicitFreeKey.secret}` } })
     assert.equal(explicitVideoDetail.status, 200)

@@ -1,22 +1,12 @@
 import { QueryClient } from '@tanstack/query-core'
 import { buildNetworkServiceOffers, effectiveModelReputationScore, hasLiveDiffVerdict, isModelRouteEligible, isRequestFreeByPrice, normalizedModelReputationScore, type AntseedNode, type RouterModelEntry, type ModelRoutingPreferences, type PeerInfo, type RouteCandidate, type RouteRecommendation, type SerializedHttpRequest } from '@antseed/node'
 import { detectRequestServiceApiProtocol } from './service-api-adapter.js'
-import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, resolvePeerRoutePlan } from './routing.js'
-import { overrideRoutedModelInBody } from './request-utils.js'
+import { findExactAdvertisedServiceOffer, findMissingRouteParameters, getExplicitProviderOverride, narrowOfferToFreeProtocols, resolvePeerRoutePlan } from './routing.js'
+import { overrideRoutedModelInBody, withProviderHeader } from './request-utils.js'
 import type { RoutingSelection, RoutingServiceTarget } from '@antseed/node'
 import { candidatePricing, InvalidRouterOptionsError, RouterCannotRankError, routerModelResolver, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
 
 const MODELS_TIMEOUT_MS = 5_000
-
-/** Stamps `x-antseed-provider` case-insensitively so buyer-core bills and routes under the chosen provider. */
-function withProviderHeader(request: SerializedHttpRequest, provider: string): SerializedHttpRequest {
-  const headers: Record<string, string> = {}
-  for (const [key, value] of Object.entries(request.headers)) {
-    if (key.toLowerCase() !== 'x-antseed-provider') headers[key] = value
-  }
-  headers['x-antseed-provider'] = provider
-  return { ...request, headers }
-}
 
 /**
  * Router model catalogs (free, per routing protocol) in a TanStack Query Core cache: reused for
@@ -84,24 +74,35 @@ export function eligibleRouterCandidates(
   // that all resolve to the same service. Keep one destination per seller, provider and service:
   // routing protocols require unique candidate IDs. The cheapest advertised offer wins.
   const candidatesByKey = new Map<string, ExecutionCandidate>()
-  const offers = buildNetworkServiceOffers(peers)
+  const peerById = new Map<string, PeerInfo>(peers.map((peer) => [peer.peerId, peer]))
+  const rawOffers = buildNetworkServiceOffers(peers)
+  const offers = preferFreeRoutes
+    ? rawOffers.flatMap((offer) => {
+      const peer = peerById.get(offer.peerId)
+      const narrowed = peer ? narrowOfferToFreeProtocols(peer, offer) : null
+      return narrowed ? [narrowed] : []
+    })
+    : rawOffers
   // As in automatic routing, a missing cached-input price lowers a seller's effective reputation
   // only when some seller of the same request does advertise one.
   const preferCachedPricing = offers.some(offer => offer.type === 'text' && offer.cachedInputUsdPerMillion !== undefined)
   for (const offer of offers) {
     // Keep only available, priced text services compatible with the request and required parameters.
-    const peer = peers.find(candidate => candidate.peerId === offer.peerId)
+    const peer = peerById.get(offer.peerId)
     if (!peer || offer.type !== 'text' || (explicitProvider && offer.provider !== explicitProvider)) continue
     if (offer.inputUsdPerMillion === undefined || offer.outputUsdPerMillion === undefined) continue
-    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes })
+    const plan = resolvePeerRoutePlan(peer, protocol, offer.serviceId, offer.provider, { preferFreeRoutes, requiredParameters })
     if (!plan?.serviceId || findMissingRouteParameters(peer, plan, plan.serviceId, requiredParameters).length) continue
-    const selectedOffer = plan.serviceId === offer.serviceId
+    const selectedRaw = plan.serviceId === offer.serviceId
       ? offer
       : findExactAdvertisedServiceOffer(peer, offer.provider, plan.serviceId)
+    const selectedOffer = selectedRaw && preferFreeRoutes && plan.serviceId !== offer.serviceId
+      ? narrowOfferToFreeProtocols(peer, selectedRaw)
+      : selectedRaw
     if (!selectedOffer || selectedOffer.inputUsdPerMillion === undefined || selectedOffer.outputUsdPerMillion === undefined) continue
     const rewritten = overrideRoutedModelInBody(request.body, request.headers, plan.serviceId)
     // Check peer policy against the model/provider we would actually send, not the automatic alias.
-    const policyRequest = { ...request, body: rewritten.body, headers: { ...rewritten.headers, 'x-antseed-provider': offer.provider } }
+    const policyRequest = withProviderHeader({ ...request, body: rewritten.body, headers: rewritten.headers }, offer.provider)
     if (!allowsPeer(policyRequest, peer)) continue
     const candidate = {
       peer, peerId: peer.peerId, provider: offer.provider, serviceId: plan.serviceId,
