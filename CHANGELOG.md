@@ -8,7 +8,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Added
 
-- Stake-backed usage policy (contracts): `AntseedStakeBackedUsagePolicy` is an opt-in points modifier that limits the usage each seller pool is rewarded for, based on its committed stake and the network's rewarded usage per committed ANTS in the previous epoch, with a configurable minimum. The other points modifiers keep their effect at the limit, and USDC settlement and reward weighting do not change. An optional buyer rule limits a buyer's rewarded usage with one pool to a multiple of its rewarded usage with other pools, plus a free allowance. This change does not deploy or enable the policy.
+- Stake-backed usage policy (contracts): `AntseedStakeBackedUsagePolicy` is an opt-in points modifier that limits the usage each seller pool is rewarded for, based on its committed stake and the network's rewarded usage per committed ANTS in the previous epoch, with a configurable minimum. The other points modifiers keep their effect at the limit, and USDC settlement and reward weighting do not change. This change does not deploy or enable the policy.
 
 ### Fixed
 

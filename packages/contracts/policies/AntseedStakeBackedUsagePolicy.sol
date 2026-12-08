@@ -22,37 +22,26 @@ interface IStakeBackedPolicyRegistry {
 }
 
 /// @title AntseedStakeBackedUsagePolicy
-/// @notice Limits the usage a seller pool is rewarded for to what its committed stake can back,
-///         and optionally to buyers that also use other sellers.
+/// @notice Limits the usage a seller pool is rewarded for to what its committed stake can back.
 ///
 ///         A pool's reward weight is `usage x pool power`, and pool power is staked ANTS x lock
 ///         epochs remaining. This policy leaves that weight as it is. Without a limit the two
-///         factors substitute for each other: a lot of usage makes up for little stake. With it:
-///
-///         1. A pool is rewarded for at most `capacity x committed stake` points per epoch. Usage
-///            above that still settles in USDC; it earns no points.
-///            - `capacity` is `capacityMultiple x` the network's rewarded points per committed
-///              ANTS in the previous epoch, and never below `minCapacityPointsPerAnts`. It uses no
-///              price: it follows what the network actually did.
-///            - Committed stake is the smallest of three pool totals: the stake active now, the
-///              stake active `commitmentEpochs` from now, and the lock time behind the stake
-///              active now (its power above one epoch per ANTS, divided by `commitmentEpochs`).
-///              A pool whose every position is active and locked that far gets exactly its
-///              stake. The third total keeps stake that has not activated yet from being counted
-///              next to short stake that is about to expire. Adding stake to a pool can never
-///              lower the figure.
-///            - The other points modifiers (verification, wash trading) keep their effect at
-///              the limit: the limit is scaled by the multiplier they apply to the seller, so a
-///              bonus raises it, a penalty lowers it and a zero stays zero.
-///
-///         2. Optional, off while `otherSellersMultipleBps` is 0: a buyer's rewarded points with
-///            one pool may not exceed `otherSellersMultiple x` its rewarded points with all other
-///            pools, plus `buyerFreePoints`. Both figures are lifetime totals from the accounting
-///            contract, which counts rewarded points only. A buyer that uses a single seller
-///            then earns the free allowance and no more; what it is rewarded for with one
-///            seller grows with what it is rewarded for with the others. The free allowance
-///            must be positive while the rule is on: it is what lets a new buyer earn its
-///            first points.
+///         factors substitute for each other: a lot of usage makes up for little stake. With it,
+///         a pool is rewarded for at most `capacity x committed stake` points per epoch. Usage
+///         above that still settles in USDC; it earns no points.
+///         - `capacity` is `capacityMultiple x` the network's rewarded points per committed
+///           ANTS in the previous epoch, and never below `minCapacityPointsPerAnts`. It uses no
+///           price: it follows what the network actually did.
+///         - Committed stake is the smallest of three pool totals: the stake active now, the
+///           stake active `commitmentEpochs` from now, and the lock time behind the stake
+///           active now (its power above one epoch per ANTS, divided by `commitmentEpochs`).
+///           A pool whose every position is active and locked that far gets exactly its
+///           stake. The third total keeps stake that has not activated yet from being counted
+///           next to short stake that is about to expire. Adding stake to a pool can never
+///           lower the figure.
+///         - The other points modifiers (verification, wash trading) keep their effect at
+///           the limit: the limit is scaled by the multiplier they apply to the seller, so a
+///           bonus raises it, a penalty lowers it and a zero stays zero.
 ///
 ///         Capacity is linear in stake, so splitting a stake across pools gains nothing. The
 ///         limit is an absolute number of points set from the previous epoch. While the
@@ -88,19 +77,14 @@ interface IStakeBackedPolicyRegistry {
 ///        pools can fill that figure in more than one pool in the same epoch. In every case a
 ///        pool's figure is at most its stake active now and at most the lock time of that
 ///        stake, so what this buys is a shorter lock on stake that is still staked and active.
-///      - The pool limit is measured on seller points and the buyer rule on buyer points; one
-///        settlement is cut to the smaller room on its larger side. Every current modifier
-///        scales buyer and seller points together.
+///      - The limit is measured on seller points, and a settlement is cut on its larger side.
+///        Every current modifier scales buyer and seller points together.
 ///      - The other modifiers' multiplier is read at each settlement, by sending a fixed number
 ///        of points through them, and applied to the whole epoch's limit. A multiplier that
 ///        changes mid-epoch therefore applies to usage already booked, and a modifier that is
 ///        not a plain multiplier is only approximated. Capacity follows the network's points
 ///        after those modifiers, and a seller whose multiplier is above the network's average
 ///        gets that much more than the estimate above.
-///      - The buyer rule counts wallets and pools, not owners. Buyers that alternate between
-///        two pools satisfy it, and the free allowance is per wallet per pool. It is a
-///        balancing rule, not a proof that usage is independent, and it holds back rewards for
-///        a buyer who uses a single seller.
 contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     uint256 public constant BPS = 10_000;
     /// @notice The capacity multiple is bounded to [1x, 100x].
@@ -108,8 +92,8 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     uint256 public constant MAX_MULTIPLE_BPS = 1_000_000;
     /// @notice `AntseedSellerPools.MAX_STAKE_EPOCHS`: no lock runs this far past the current epoch.
     uint256 public constant MAX_STAKE_EPOCHS = 104;
-    /// @notice Upper bound for `minCapacityPointsPerAnts` and `buyerFreePoints`, which keeps the
-    ///         limit arithmetic and the checkpoint encoding from overflowing.
+    /// @notice Upper bound for `minCapacityPointsPerAnts`, which keeps the limit arithmetic and
+    ///         the checkpoint encoding from overflowing.
     uint256 public constant MAX_POINTS = type(uint128).max;
     uint256 internal constant ONE_ANTS = 1e18;
     /// @dev Points sent through the other modifiers to measure the multiplier they apply.
@@ -121,17 +105,10 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         uint32 capacityMultipleBps;
         /// @dev Stake counts only if it stays locked at least this many epochs from now.
         uint16 commitmentEpochs;
-        /// @dev A buyer's rewarded points with one pool may not exceed this multiple (in bps,
-        ///      at most 100x) of its rewarded points with all other pools. 0 turns the rule off.
-        uint32 otherSellersMultipleBps;
         /// @dev Lowest capacity, in points per whole committed ANTS per epoch (1 point = 1
         ///      micro-USDC settled). Bootstraps an empty network and keeps a large idle stake from
         ///      diluting the network ratio.
         uint256 minCapacityPointsPerAnts;
-        /// @dev Points a buyer can be rewarded for with one pool before the other-sellers rule
-        ///      applies, over the buyer's lifetime with that pool. Must be positive while the
-        ///      rule is on.
-        uint256 buyerFreePoints;
     }
 
     IStakeBackedAccounting public immutable usageAccounting;
@@ -144,12 +121,7 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     mapping(uint256 epoch => uint256 capacityPlusOne) public capacityCheckpoint;
 
     event ConfigSet(
-        bool enabled,
-        uint32 capacityMultipleBps,
-        uint16 commitmentEpochs,
-        uint32 otherSellersMultipleBps,
-        uint256 minCapacityPointsPerAnts,
-        uint256 buyerFreePoints
+        bool enabled, uint32 capacityMultipleBps, uint16 commitmentEpochs, uint256 minCapacityPointsPerAnts
     );
     event CapacityCheckpointed(uint256 indexed epoch, uint256 capacityPointsPerAnts);
 
@@ -172,27 +144,16 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     function setConfig(Config calldata c) external onlyOwner {
         if (c.capacityMultipleBps < MIN_MULTIPLE_BPS || c.capacityMultipleBps > MAX_MULTIPLE_BPS) revert InvalidValue();
         if (c.commitmentEpochs >= MAX_STAKE_EPOCHS) revert InvalidValue();
-        if (c.otherSellersMultipleBps > MAX_MULTIPLE_BPS) revert InvalidValue();
-        if (c.minCapacityPointsPerAnts > MAX_POINTS || c.buyerFreePoints > MAX_POINTS) revert InvalidValue();
+        if (c.minCapacityPointsPerAnts > MAX_POINTS) revert InvalidValue();
         // With no minimum, an empty network would have zero capacity and never leave it.
         if (c.enabled && c.minCapacityPointsPerAnts == 0) revert InvalidValue();
-        // Only rewarded points count as usage with other sellers, so with no free allowance a
-        // new buyer could never earn its first point anywhere.
-        if (c.otherSellersMultipleBps != 0 && c.buyerFreePoints == 0) revert InvalidValue();
         if (c.enabled && !isLastPointsModifier()) revert NotLastPointsModifier();
         // Two enabled instances would each send points through the other to measure it.
         if (c.enabled && _anotherInstanceEnabled()) revert AnotherInstanceEnabled();
         _config = c;
         // A capacity stored for this epoch was computed with the old parameters.
         delete capacityCheckpoint[_epoch(usageAccounting)];
-        emit ConfigSet(
-            c.enabled,
-            c.capacityMultipleBps,
-            c.commitmentEpochs,
-            c.otherSellersMultipleBps,
-            c.minCapacityPointsPerAnts,
-            c.buyerFreePoints
-        );
+        emit ConfigSet(c.enabled, c.capacityMultipleBps, c.commitmentEpochs, c.minCapacityPointsPerAnts);
     }
 
     function config() external view returns (Config memory) {
@@ -241,8 +202,8 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     }
 
     /// @notice Points this settlement can still be rewarded for, measured where this contract
-    ///         sits in the registry: the smaller of what is left of the pool's limit and what is
-    ///         left for this buyer with this pool. `type(uint256).max` while the policy is off.
+    ///         sits in the registry: what is left of the pool's limit. `type(uint256).max` while
+    ///         the policy is off.
     ///         Reverts if an underlying read reverts; `points` treats that as "no limit".
     function rewardRoom(bytes32 channelId, address buyer, address seller) external view returns (uint256 room) {
         Config storage c = _config;
@@ -253,9 +214,8 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         uint256 agentId = pools.agentIdForSeller(seller);
         (uint256 limit, uint256 used) = _usageLimit(accounting, pools, agentId);
 
-        // `used` and the buyer's totals are points as finally booked, after every modifier. The
-        // limit has to be on that scale too, or a pool at its limit would lose a bonus and
-        // shrug off a penalty.
+        // `used` is points as finally booked, after every modifier. The limit has to be on that
+        // scale too, or a pool at its limit would lose a bonus and shrug off a penalty.
         uint256 before = PROBE_POINTS;
         uint256 all = PROBE_POINTS;
         try this.otherModifiersMultipliers(channelId, buyer, seller) returns (uint256 before_, uint256 all_) {
@@ -268,10 +228,9 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         if (all == 0) return type(uint256).max;
 
         room = Math.saturatingSub(Math.mulDiv(limit, all, PROBE_POINTS), used);
-        if (room != 0) room = Math.min(room, _buyerRoom(accounting, buyer, agentId));
         // Back from booked points to the points this contract is handed, which the modifiers
         // after it still scale by `all / before`.
-        if (all != before && room != type(uint256).max) room = Math.mulDiv(room, before, all);
+        if (all != before) room = Math.mulDiv(room, before, all);
     }
 
     /// @notice A seller pool's rewarded-points limit for the current epoch, before the other
@@ -282,14 +241,6 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         IStakeBackedAccounting accounting = usageAccounting;
         IAntseedSellerPools pools = accounting.sellerPools();
         return _usageLimit(accounting, pools, pools.agentIdForSeller(seller));
-    }
-
-    /// @notice Points `buyer` can still be rewarded for with `seller`'s pool under the
-    ///         other-sellers rule. `type(uint256).max` while the policy or the rule is off.
-    function buyerRoom(address buyer, address seller) external view returns (uint256) {
-        if (!_config.enabled) return type(uint256).max;
-        IStakeBackedAccounting accounting = usageAccounting;
-        return _buyerRoom(accounting, buyer, accounting.sellerPools().agentIdForSeller(seller));
     }
 
     /// @notice The multipliers the other registered points modifiers apply to `seller` on this
@@ -372,25 +323,6 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
             _capacity(accounting, pools, epoch),
             ONE_ANTS
         );
-    }
-
-    /// @dev otherSellersMultiple x (the buyer's lifetime points with other pools) + the free
-    ///      allowance, less its lifetime points with this pool. The accounting contract counts
-    ///      rewarded points only, so usage this rule turned away does not count on either side.
-    function _buyerRoom(IStakeBackedAccounting accounting, address buyer, uint256 agentId)
-        private
-        view
-        returns (uint256)
-    {
-        Config storage c = _config;
-        uint256 multiple = c.otherSellersMultipleBps;
-        if (multiple == 0) return type(uint256).max;
-
-        uint256 withPool = accounting.buyerAgentUsageTotal(buyer, agentId).points;
-        uint256 withOthers = Math.saturatingSub(accounting.buyerUsageTotal(buyer).points, withPool);
-        (bool fits, uint256 allowed) = Math.tryAdd(Math.mulDiv(withOthers, multiple, BPS), c.buyerFreePoints);
-        if (!fits) return type(uint256).max;
-        return Math.saturatingSub(allowed, withPool);
     }
 
     /// @dev Whether another modifier in the registry is an enabled instance of this contract.

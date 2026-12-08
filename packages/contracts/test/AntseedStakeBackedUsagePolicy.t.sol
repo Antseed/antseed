@@ -84,23 +84,7 @@ contract StakeBackedAccountingMock {
     uint256 public firstRewardedEpoch;
     mapping(uint256 => mapping(uint256 => uint256)) internal _usage;
     mapping(uint256 => uint256) public totalSellerPointsByEpoch;
-    mapping(address => uint256) internal _buyerTotal;
-    mapping(address => mapping(uint256 => uint256)) internal _buyerWithPool;
     bool public broken;
-
-    /// A buyer's lifetime rewarded points with one pool and with all other pools.
-    function setBuyer(address buyer, uint256 agentId, uint256 withPool, uint256 withOthers) external {
-        _buyerWithPool[buyer][agentId] = withPool;
-        _buyerTotal[buyer] = withPool + withOthers;
-    }
-
-    function buyerUsageTotal(address buyer) external view returns (IAntseedUsageAccounting.BuyerUsage memory) {
-        return IAntseedUsageAccounting.BuyerUsage(_buyerTotal[buyer], 0);
-    }
-
-    function buyerAgentUsageTotal(address buyer, uint256 agentId) external view returns (IAntseedUsageAccounting.BuyerUsage memory) {
-        return IAntseedUsageAccounting.BuyerUsage(_buyerWithPool[buyer][agentId], 0);
-    }
 
     constructor(StakeBackedPoolsMock pools) {
         sellerPools = pools;
@@ -196,9 +180,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
             enabled: true,
             capacityMultipleBps: 20_000,
             commitmentEpochs: 26,
-            otherSellersMultipleBps: 0,
-            minCapacityPointsPerAnts: 1,
-            buyerFreePoints: 0
+            minCapacityPointsPerAnts: 1
         });
     }
 
@@ -511,101 +493,6 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         assertEq(s, 9_000 * USD);
         (uint256 limit,) = policy.usageLimit(seller);
         assertEq(limit, type(uint256).max);
-        assertEq(policy.buyerRoom(buyer, seller), type(uint256).max);
-    }
-
-    // ─── buyers that use other sellers ───────────────────────────────
-
-    /// Turn the buyer rule on (a buyer's points with one pool at most `multipleBps` of its points
-    /// with other pools, plus `free`) and give the pool a $2,000 limit.
-    function _enableBuyerRule(uint32 multipleBps, uint256 free) internal {
-        AntseedStakeBackedUsagePolicy.Config memory c = _config();
-        c.otherSellersMultipleBps = multipleBps;
-        c.buyerFreePoints = free;
-        _apply(c);
-        pools.setPool(AGENT, EPOCH, 100_000 * ANTS, 104);
-    }
-
-    function test_buyerRule_offByDefault() public {
-        _enable();
-        pools.setPool(AGENT, EPOCH, 100_000 * ANTS, 104);
-        assertEq(policy.buyerRoom(buyer, seller), type(uint256).max);
-        (uint256 s,) = _points(1_000 * USD, 1_000 * USD);
-        assertEq(s, 1_000 * USD);
-    }
-
-    function test_buyerRule_aBuyerThatUsesNobodyElseEarnsOnlyTheFreeAllowance() public {
-        _enableBuyerRule(30_000, 20 * USD);
-        (uint256 s, uint256 b) = _points(1_000 * USD, 1_000 * USD);
-        assertEq(s, 20 * USD);
-        assertEq(b, 20 * USD);
-        // Once that is used, nothing more, however much it goes on using this pool.
-        accounting.setBuyer(buyer, AGENT, 20 * USD, 0);
-        (s, b) = _points(1_000 * USD, 1_000 * USD);
-        assertEq(s, 0);
-        assertEq(b, 0);
-    }
-
-    function test_buyerRule_countsUpToAMultipleOfUsageWithOtherSellers() public {
-        _enableBuyerRule(30_000, 20 * USD);
-        // $100 with other sellers allows $300 with this pool, on top of the free $20.
-        accounting.setBuyer(buyer, AGENT, 0, 100 * USD);
-        assertEq(policy.buyerRoom(buyer, seller), 320 * USD);
-        (uint256 s, uint256 b) = _points(1_000 * USD, 1_000 * USD);
-        assertEq(s, 320 * USD);
-        assertEq(b, 320 * USD);
-        // $250 of it is used: $70 is left.
-        accounting.setBuyer(buyer, AGENT, 250 * USD, 100 * USD);
-        (s,) = _points(1_000 * USD, 1_000 * USD);
-        assertEq(s, 70 * USD);
-        // More usage with other sellers makes room again.
-        accounting.setBuyer(buyer, AGENT, 250 * USD, 500 * USD);
-        (s,) = _points(1_000 * USD, 1_000 * USD);
-        assertEq(s, 1_000 * USD);
-    }
-
-    function test_buyerRule_needsAFreeAllowance() public {
-        AntseedStakeBackedUsagePolicy.Config memory c = _config();
-        c.otherSellersMultipleBps = 30_000;
-        // Only rewarded points count as usage elsewhere: with no allowance no new buyer could start.
-        vm.prank(owner);
-        vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidValue.selector);
-        policy.setConfig(c);
-    }
-
-    function test_buyerRule_thePoolLimitStillApplies() public {
-        _enableBuyerRule(30_000, 20 * USD);
-        // The buyer has room for $30,020; the pool's limit is $2,000 and $1,500 of it is used.
-        accounting.setBuyer(buyer, AGENT, 0, 10_000 * USD);
-        accounting.setUsage(EPOCH, AGENT, 1_500 * USD);
-        (uint256 s,) = _points(9_000 * USD, 9_000 * USD);
-        assertEq(s, 500 * USD);
-        assertEq(policy.rewardRoom(bytes32(0), buyer, seller), 500 * USD);
-    }
-
-    function test_buyerRule_isPerPool() public {
-        _enableBuyerRule(10_000, 20 * USD);
-        address other = address(0x101);
-        pools.setAgent(other, AGENT + 1);
-        pools.setPool(AGENT + 1, EPOCH, 100_000 * ANTS, 104);
-        // $600 with the first pool is $600 of usage with other sellers as seen from the second.
-        accounting.setBuyer(buyer, AGENT, 600 * USD, 0);
-        assertEq(policy.buyerRoom(buyer, seller), 0);
-        assertEq(policy.buyerRoom(buyer, other), 620 * USD);
-    }
-
-    function testFuzz_buyerRule_neverExceedsTheAllowance(uint64 withPool, uint64 withOthers, uint32 multipleBps, uint64 free)
-        public
-    {
-        multipleBps = uint32(bound(multipleBps, 1, 1_000_000));
-        free = uint64(bound(free, 1, type(uint64).max));
-        _enableBuyerRule(multipleBps, free);
-        pools.setPool(AGENT, EPOCH, type(uint96).max, 104);
-        accounting.setBuyer(buyer, AGENT, withPool, withOthers);
-        (uint256 s, uint256 b) = _points(type(uint64).max, type(uint64).max);
-        uint256 allowed = uint256(withOthers) * multipleBps / 10_000 + free;
-        assertLe(uint256(withPool) + b, allowed > withPool ? allowed : withPool);
-        assertEq(s, b);
     }
 
     // ─── install guard ───────────────────────────────────────────────
@@ -817,24 +704,15 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
 
     // ─── largest accepted settings ───────────────────────────────────
 
-    function test_largestMinimumCapacity_doesNotBypassTheBuyerRule() public {
+    function test_largestMinimumCapacity_limitDoesNotOverflow() public {
         AntseedStakeBackedUsagePolicy.Config memory c = _config();
         c.minCapacityPointsPerAnts = policy.MAX_POINTS();
-        c.otherSellersMultipleBps = 30_000;
-        c.buyerFreePoints = 20 * USD;
         _apply(c);
         pools.setPool(AGENT, EPOCH, 100_000_000 * ANTS, 104);
         assertEq(policy.checkpointCapacity(), policy.MAX_POINTS());
-        // A buyer that uses nobody else still earns the free allowance and no more.
+        assertEq(_limit(), 100_000_000 * policy.MAX_POINTS());
         (uint256 s,) = _points(5_000 * USD, 5_000 * USD);
-        assertEq(s, 20 * USD);
-    }
-
-    function test_largestFreeAllowance_usageWithOthersNeverLowersTheRoom() public {
-        _enableBuyerRule(1_000_000, policy.MAX_POINTS());
-        uint256 alone = policy.buyerRoom(buyer, seller);
-        accounting.setBuyer(buyer, AGENT, 0, type(uint256).max / 100);
-        assertGe(policy.buyerRoom(buyer, seller), alone);
+        assertEq(s, 5_000 * USD);
     }
 
     // ─── failure handling, fuzz ──────────────────────────────────────
@@ -888,16 +766,7 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidValue.selector);
         policy.setConfig(c);
         c = _config();
-        c.otherSellersMultipleBps = 1_000_001; // above 100x
-        vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidValue.selector);
-        policy.setConfig(c);
-        c = _config();
         c.minCapacityPointsPerAnts = uint256(type(uint128).max) + 1; // above the supported range
-        vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidValue.selector);
-        policy.setConfig(c);
-        c = _config();
-        c.otherSellersMultipleBps = 30_000;
-        c.buyerFreePoints = uint256(type(uint128).max) + 1; // above the supported range
         vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidValue.selector);
         policy.setConfig(c);
         c = _config();

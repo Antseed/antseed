@@ -95,18 +95,12 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
 
     // ─── helpers ─────────────────────────────────────────────────────
     function _setConfig(uint256 minCapacity) internal {
-        _setConfig(minCapacity, 0, 0);
-    }
-
-    function _setConfig(uint256 minCapacity, uint32 otherSellersMultipleBps, uint256 buyerFreePoints) internal {
         policy.setConfig(
             AntseedStakeBackedUsagePolicy.Config({
                 enabled: true,
                 capacityMultipleBps: 20_000,
                 commitmentEpochs: COMMITMENT,
-                otherSellersMultipleBps: otherSellersMultipleBps,
-                minCapacityPointsPerAnts: minCapacity,
-                buyerFreePoints: buyerFreePoints
+                minCapacityPointsPerAnts: minCapacity
             })
         );
     }
@@ -145,8 +139,8 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         return _usePointsAs(buyer, seller, agentId, usd);
     }
 
-    /// Returns the seller points booked and checks that the buyer's totals, which the
-    /// other-sellers rule reads, moved by the same amount.
+    /// Returns the seller points booked and checks that the buyer's totals moved by the same
+    /// amount.
     function _usePointsAs(address from, address seller, uint256 agentId, uint256 usd)
         internal
         returns (uint256 booked)
@@ -530,58 +524,5 @@ contract AntseedStakeBackedUsageScenariosTest is Test {
         counts.set(agentB, 0, 5);
         assertGt(_limit(steadyB), 0);
         assertEq(_usePoints(steadyB, agentB, 100_000), 0);
-    }
-
-    // ═════════════════════════════════════════════════════════════════
-    // 11. Buyers that use a single seller
-    // ═════════════════════════════════════════════════════════════════
-    function _singleSellerPool() internal returns (address seller, uint256 agentId) {
-        (seller, agentId) = _seller("pool");
-        _stake(makeAddr("poolStaker"), agentId, 1_000_000, 104);
-        _steadyEpochAndAdvance();
-        // A buyer's points with one pool: at most 3x its points with other pools, plus $10.
-        _setConfig(20_000, 30_000, 10 * USD);
-    }
-
-    function test_s11_buyersThatUseNobodyElseEarnOnlyTheFreeAllowance() public {
-        (address first, uint256 agentX) = _singleSellerPool();
-        assertGe(_limit(first), 20_000);
-
-        // Ten wallets that use nobody else pay $10,000 each: every wallet earns the free $10 and no more.
-        uint256 rewarded;
-        for (uint256 i = 0; i < 10; ++i) {
-            rewarded += _usePointsAs(makeAddr(string.concat("buyer", vm.toString(i))), first, agentX, 10_000);
-        }
-        assertEq(rewarded, 100 * USD);
-
-        // A buyer with usage elsewhere is rewarded in full with the same seller.
-        assertEq(_usePoints(first, agentX, 5_000), 5_000 * USD);
-    }
-
-    function test_s11_usageWithOtherSellersOpensRoomWithTheFirst() public {
-        (address first, uint256 agentX) = _singleSellerPool();
-        address loneBuyer = makeAddr("loneBuyer");
-        assertEq(_usePointsAs(loneBuyer, first, agentX, 10_000), 10 * USD);
-        // $1,000 of usage with another seller: $40 of that is rewarded there (3 x the $10 it
-        // has elsewhere, plus the free $10).
-        assertEq(_usePointsAs(loneBuyer, steadyB, agentB, 1_000), 40 * USD);
-        // Back at the first pool that opens $120 of rewarded usage, not $10,000.
-        assertEq(_usePointsAs(loneBuyer, first, agentX, 10_000), 120 * USD);
-    }
-
-    /// Known limit: the rule counts pools, not owners.
-    function test_s11_alternatingBetweenTwoPoolsSatisfiesTheBuyerRule() public {
-        (address first, uint256 agentX) = _singleSellerPool();
-        (address second, uint256 agentY) = _seller("secondPool");
-        _stake(makeAddr("secondPoolStaker"), agentY, 1_000_000, 104);
-        _next();
-
-        address loneBuyer = makeAddr("loneBuyer");
-        uint256 last;
-        for (uint256 i = 0; i < 6; ++i) {
-            last = i % 2 == 0 ? _useAs(loneBuyer, first, agentX, 10_000) : _useAs(loneBuyer, second, agentY, 10_000);
-        }
-        // Alternating between the two pools roughly triples what counts on each hop.
-        assertGt(last, 1_000);
     }
 }
