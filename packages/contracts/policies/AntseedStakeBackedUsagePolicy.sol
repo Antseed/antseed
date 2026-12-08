@@ -49,7 +49,10 @@ interface IStakeBackedPolicyRegistry {
 ///         pool holding a fraction `f` of the network's committed stake can have at most about
 ///         `capacityMultiple x f` of the network's usage rewarded, whatever its usage; in an
 ///         epoch where the rest of the network's usage falls, the same points are a larger
-///         share. The estimate stops holding once `capacityMultiple x f` reaches 1. It
+///         share. The estimate stops holding once `capacityMultiple x f`, times the multiplier
+///         the other modifiers give that pool, reaches 1: from there the pool's rewarded usage
+///         and the next epoch's capacity raise each other. `maxCapacityPointsPerAnts` and
+///         `maxCapacityChangeBps` bound capacity whatever that product is. The estimate
 ///         is a bound on rewarded usage: reward share is still that usage x pool power, so a
 ///         pool with more stake or a longer lock earns more per rewarded point, as it does
 ///         without this policy.
@@ -109,6 +112,13 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         ///      micro-USDC settled). Bootstraps an empty network and keeps a large idle stake from
         ///      diluting the network ratio.
         uint256 minCapacityPointsPerAnts;
+        /// @dev Highest capacity, in the same unit. 0 = no ceiling.
+        uint256 maxCapacityPointsPerAnts;
+        /// @dev Furthest capacity may move from the previous epoch's figure, up or down, in bps
+        ///      of that figure. 0 = no bound. The previous figure is the one stored by
+        ///      `checkpointCapacity`; for an epoch nobody stored it is recomputed without this
+        ///      bound, so the bound holds from epoch to epoch only while every epoch is stored.
+        uint16 maxCapacityChangeBps;
     }
 
     IStakeBackedAccounting public immutable usageAccounting;
@@ -121,7 +131,12 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
     mapping(uint256 epoch => uint256 capacityPlusOne) public capacityCheckpoint;
 
     event ConfigSet(
-        bool enabled, uint32 capacityMultipleBps, uint16 commitmentEpochs, uint256 minCapacityPointsPerAnts
+        bool enabled,
+        uint32 capacityMultipleBps,
+        uint16 commitmentEpochs,
+        uint256 minCapacityPointsPerAnts,
+        uint256 maxCapacityPointsPerAnts,
+        uint16 maxCapacityChangeBps
     );
     event CapacityCheckpointed(uint256 indexed epoch, uint256 capacityPointsPerAnts);
 
@@ -145,6 +160,12 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         if (c.capacityMultipleBps < MIN_MULTIPLE_BPS || c.capacityMultipleBps > MAX_MULTIPLE_BPS) revert InvalidValue();
         if (c.commitmentEpochs >= MAX_STAKE_EPOCHS) revert InvalidValue();
         if (c.minCapacityPointsPerAnts > MAX_POINTS) revert InvalidValue();
+        if (c.maxCapacityPointsPerAnts > MAX_POINTS) revert InvalidValue();
+        if (c.maxCapacityPointsPerAnts != 0 && c.maxCapacityPointsPerAnts < c.minCapacityPointsPerAnts) {
+            revert InvalidValue();
+        }
+        // A larger value would let capacity fall to zero in one epoch.
+        if (c.maxCapacityChangeBps > BPS) revert InvalidValue();
         // With no minimum, an empty network would have zero capacity and never leave it.
         if (c.enabled && c.minCapacityPointsPerAnts == 0) revert InvalidValue();
         if (c.enabled && !isLastPointsModifier()) revert NotLastPointsModifier();
@@ -153,7 +174,14 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         _config = c;
         // A capacity stored for this epoch was computed with the old parameters.
         delete capacityCheckpoint[_epoch(usageAccounting)];
-        emit ConfigSet(c.enabled, c.capacityMultipleBps, c.commitmentEpochs, c.minCapacityPointsPerAnts);
+        emit ConfigSet(
+            c.enabled,
+            c.capacityMultipleBps,
+            c.commitmentEpochs,
+            c.minCapacityPointsPerAnts,
+            c.maxCapacityPointsPerAnts,
+            c.maxCapacityChangeBps
+        );
     }
 
     function config() external view returns (Config memory) {
@@ -348,14 +376,40 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         return _computeCapacity(accounting, pools, epoch);
     }
 
+    /// @dev The network figure for `epoch`, kept within `maxCapacityChangeBps` of the previous
+    ///      epoch's capacity and then within the configured minimum and ceiling. The previous
+    ///      capacity is the stored one, or the network figure for that epoch when none is stored.
+    function _computeCapacity(IStakeBackedAccounting accounting, IAntseedSellerPools pools, uint256 epoch)
+        private
+        view
+        returns (uint256 capacity)
+    {
+        capacity = _networkCapacity(accounting, pools, epoch);
+        uint256 change = _config.maxCapacityChangeBps;
+        if (change == 0 || epoch == 0) return capacity;
+
+        uint256 previous = capacityCheckpoint[epoch - 1];
+        previous = previous != 0 ? previous - 1 : _networkCapacity(accounting, pools, epoch - 1);
+        capacity = Math.min(capacity, Math.mulDiv(previous, BPS + change, BPS));
+        capacity = Math.max(capacity, Math.mulDiv(previous, BPS - change, BPS));
+        return _withinBounds(capacity);
+    }
+
+    function _withinBounds(uint256 capacity) private view returns (uint256) {
+        Config storage c = _config;
+        uint256 maxCapacity = c.maxCapacityPointsPerAnts;
+        if (maxCapacity != 0 && capacity > maxCapacity) capacity = maxCapacity;
+        return Math.max(capacity, c.minCapacityPointsPerAnts);
+    }
+
     /// @dev capacityMultiple x (network points last epoch / network committed stake last epoch),
-    ///      floored at the configured minimum.
+    ///      within the configured minimum and ceiling.
     ///
     ///      Network committed stake is the same three-total figure as a pool's, read from the
     ///      network totals for last epoch. The stake active `commitmentEpochs` later moves during
     ///      the epoch as stake is added or withdrawn, which is why `checkpointCapacity` stores
     ///      the result once.
-    function _computeCapacity(IStakeBackedAccounting accounting, IAntseedSellerPools pools, uint256 epoch)
+    function _networkCapacity(IAntseedUsageAccounting accounting, IAntseedSellerPools pools, uint256 epoch)
         private
         view
         returns (uint256)
@@ -380,7 +434,7 @@ contract AntseedStakeBackedUsagePolicy is IAntseedPointsModifier, Ownable2Step {
         // The multiple is applied before the division, so a ratio below one point per ANTS is
         // not rounded away first.
         uint256 scaledPoints = accounting.totalSellerPointsByEpoch(previousEpoch) * c.capacityMultipleBps;
-        return Math.max(Math.mulDiv(scaledPoints, ONE_ANTS, networkStake * BPS), minCapacity);
+        return _withinBounds(Math.mulDiv(scaledPoints, ONE_ANTS, networkStake * BPS));
     }
 
     function _committedStake(IAntseedSellerPools pools, uint256 agentId, uint256 epoch, uint256 commitmentEpochs)

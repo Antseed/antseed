@@ -180,7 +180,9 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
             enabled: true,
             capacityMultipleBps: 20_000,
             commitmentEpochs: 26,
-            minCapacityPointsPerAnts: 1
+            minCapacityPointsPerAnts: 1,
+            maxCapacityPointsPerAnts: 0,
+            maxCapacityChangeBps: 0
         });
     }
 
@@ -471,6 +473,127 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         accounting.setEpoch(EPOCH + 1);
         accounting.setTotal(EPOCH, NET_USAGE);
         assertEq(policy.checkpointCapacity(), 40_000);
+    }
+
+    // ─── capacity bounds ─────────────────────────────────────────────
+
+    function _bounded(uint256 maxCapacity, uint16 changeBps) internal {
+        AntseedStakeBackedUsagePolicy.Config memory c = _config();
+        c.maxCapacityPointsPerAnts = maxCapacity;
+        c.maxCapacityChangeBps = changeBps;
+        _apply(c);
+        _steadyHistory();
+    }
+
+    /// The epoch before last looked like the last one, so the previous capacity is 20,000 too.
+    function _steadyHistory() internal {
+        accounting.setTotal(EPOCH - 2, NET_USAGE);
+        pools.setNetwork(EPOCH - 2, NET_STAKE, 80);
+    }
+
+    function test_ceiling_capsCapacity() public {
+        _bounded(15_000, 0);
+        assertEq(policy.capacityPointsPerAnts(EPOCH), 15_000); // the network figure is 20,000
+        pools.setPool(AGENT, EPOCH, 100_000 * ANTS, 52);
+        assertEq(_limit(), 1_500 * USD);
+    }
+
+    function test_ceiling_aboveTheNetworkFigureChangesNothing() public {
+        _bounded(50_000, 0);
+        assertEq(policy.capacityPointsPerAnts(EPOCH), 20_000);
+    }
+
+    function test_changeBound_limitsARise() public {
+        _bounded(0, 2_500);
+        assertEq(policy.checkpointCapacity(), 20_000);
+        accounting.setEpoch(EPOCH + 1);
+        accounting.setTotal(EPOCH, 4 * NET_USAGE); // the network figure would be 80,000
+        assertEq(policy.capacityPointsPerAnts(EPOCH + 1), 25_000);
+        assertEq(policy.checkpointCapacity(), 25_000);
+    }
+
+    function test_changeBound_limitsAFall() public {
+        _bounded(0, 2_500);
+        policy.checkpointCapacity();
+        accounting.setEpoch(EPOCH + 1);
+        accounting.setTotal(EPOCH, NET_USAGE / 10); // the network figure would be 2,000
+        assertEq(policy.capacityPointsPerAnts(EPOCH + 1), 15_000);
+    }
+
+    function test_changeBound_aSmallerMoveIsNotTouched() public {
+        _bounded(0, 2_500);
+        policy.checkpointCapacity();
+        accounting.setEpoch(EPOCH + 1);
+        accounting.setTotal(EPOCH, NET_USAGE * 11 / 10);
+        assertEq(policy.capacityPointsPerAnts(EPOCH + 1), 22_000);
+    }
+
+    function test_changeBound_withoutAStoredFigureUsesTheNetworkFigureOfThePreviousEpoch() public {
+        _bounded(0, 2_500);
+        accounting.setEpoch(EPOCH + 1); // nobody stored EPOCH
+        accounting.setTotal(EPOCH, 4 * NET_USAGE);
+        assertEq(policy.capacityPointsPerAnts(EPOCH + 1), 25_000);
+    }
+
+    function test_changeBound_firstEpochStartsFromThePreviousEpochsNetworkFigure() public {
+        // No usage two epochs back: the previous capacity is the minimum, and the bound holds
+        // this epoch near it although the network figure is 20,000.
+        AntseedStakeBackedUsagePolicy.Config memory c = _config();
+        c.minCapacityPointsPerAnts = 10_000;
+        c.maxCapacityChangeBps = 2_500;
+        _apply(c);
+        assertEq(policy.capacityPointsPerAnts(EPOCH), 12_500);
+    }
+
+    function test_changeBound_staysWithinTheMinimumAndTheCeiling() public {
+        AntseedStakeBackedUsagePolicy.Config memory c = _config();
+        c.minCapacityPointsPerAnts = 18_000;
+        c.maxCapacityPointsPerAnts = 22_000;
+        c.maxCapacityChangeBps = 2_500;
+        _apply(c);
+        _steadyHistory();
+        assertEq(policy.checkpointCapacity(), 20_000);
+        accounting.setEpoch(EPOCH + 1);
+        accounting.setTotal(EPOCH, 4 * NET_USAGE);
+        assertEq(policy.capacityPointsPerAnts(EPOCH + 1), 22_000);
+        accounting.setTotal(EPOCH, 0);
+        assertEq(policy.capacityPointsPerAnts(EPOCH + 1), 18_000);
+    }
+
+    /// Every pool fills its limit every epoch, so each epoch's rewarded usage is the last
+    /// capacity on the whole network stake and the network figure doubles at a 2x multiple.
+    function _epochAtTheLimit(uint256 epoch) internal returns (uint256 capacity) {
+        accounting.setEpoch(epoch);
+        capacity = policy.checkpointCapacity();
+        accounting.setTotal(epoch, capacity * NET_STAKE / ANTS);
+    }
+
+    function test_bounds_unboundedCapacityDoublesWhenEveryPoolFillsItsLimit() public {
+        _enable();
+        uint256 capacity;
+        for (uint256 i = 0; i < 10; ++i) {
+            capacity = _epochAtTheLimit(EPOCH + i);
+        }
+        assertEq(capacity, 20_000 << 9);
+    }
+
+    function test_bounds_ceilingStopsTheRise() public {
+        _bounded(50_000, 0);
+        uint256 capacity;
+        for (uint256 i = 0; i < 10; ++i) {
+            capacity = _epochAtTheLimit(EPOCH + i);
+        }
+        assertEq(capacity, 50_000);
+    }
+
+    function test_bounds_changeBoundSlowsTheRise() public {
+        _bounded(0, 2_500);
+        uint256 previous = _epochAtTheLimit(EPOCH);
+        for (uint256 i = 1; i < 10; ++i) {
+            uint256 capacity = _epochAtTheLimit(EPOCH + i);
+            assertEq(capacity, previous * 12_500 / 10_000);
+            previous = capacity;
+        }
     }
 
     // ─── turning on and off ──────────────────────────────────────────
@@ -767,6 +890,19 @@ contract AntseedStakeBackedUsagePolicyTest is Test {
         policy.setConfig(c);
         c = _config();
         c.minCapacityPointsPerAnts = uint256(type(uint128).max) + 1; // above the supported range
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidValue.selector);
+        policy.setConfig(c);
+        c = _config();
+        c.maxCapacityPointsPerAnts = uint256(type(uint128).max) + 1; // above the supported range
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidValue.selector);
+        policy.setConfig(c);
+        c = _config();
+        c.minCapacityPointsPerAnts = 10;
+        c.maxCapacityPointsPerAnts = 9; // a ceiling below the minimum
+        vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidValue.selector);
+        policy.setConfig(c);
+        c = _config();
+        c.maxCapacityChangeBps = 10_001; // more than the whole figure
         vm.expectRevert(AntseedStakeBackedUsagePolicy.InvalidValue.selector);
         policy.setConfig(c);
         c = _config();
