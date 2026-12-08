@@ -10,6 +10,24 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Gateway console, CLI: the Rewards page no longer keeps showing "Ready to claim" after a claim went through. The gateway keeps a rewards read for up to 10 minutes and did not drop it when a claim finished, so the page refetched the old amount. The console now asks for a fresh read after a claim (`GET /workspaces/:id/rewards?fresh=1`), which the gateway answers from the chain.
 
+## 2026-12-08 — CLI 0.1.276, Desktop 0.2.108
+
+### Packages
+
+- `@antseed/cli@0.1.276`
+
+### Desktop
+
+- `@antseed/desktop@0.2.108`
+
+### Changed
+
+- CLI seller: `antseed config seller remove-service` now refuses a provider's last service whatever its plugin and the shell's environment, since `seller start` stops on a provider with no services; remove the provider or turn the service off instead. It used to refuse only for plugins that need their services listed, and only when the shell didn't set `ANTSEED_ALLOWED_SERVICES`, and otherwise removed the service with a warning that the seller would start the provider from its environment or its plugin's defaults. The `--skip-prereq-check` help and the prerequisites error now say it skips the on-chain readiness checks only (gas balance, registration, and stake), and that service checks still apply. `scripts/deploy-provider.sh`, which deployed a seller configured only through `ANTSEED_ALLOWED_SERVICES`, is removed. A seller it set up starts again only once its provider and services are in the CLI config: as the user its `antseed-provider` systemd unit runs as, add them with `antseed config seller add-provider <name> --plugin <plugin>` and `antseed config seller add-service <name> <serviceId> --input <usd> --output <usd>` (or its unit prices), and you can then drop the unit's `ANTSEED_ALLOWED_SERVICES` line. After that, update the CLI the way its `--update-only` mode did: run `antseed update` on the server, or install `@antseed/cli@latest` the way it was installed, and restart the seller's service ([Updating](apps/website/docs/reference/commands.md#updating)).
+
+### Fixed
+
+- CLI seller: `antseed seller start --min-settle-delta` now parses its USDC amount exactly, the same way as `buyer deposit` and `buyer withdraw`. It went through a float, so `0.0000004` became 0 base units (a settle for every delta), `5abc` became 5 USDC, `1e3` became 1000 USDC and a seventh decimal was rounded; `0`, `abc` and `0,5` fell back to the default without a word. A value that is not a positive amount with at most 6 decimals now stops the start with an error.
+
 ## 2026-12-08 — CLI 0.1.275, Node 0.2.202
 
 ### Packages
@@ -40,13 +58,10 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ### Changed
 
-- CLI seller: `antseed config seller remove-service` now refuses a provider's last service whatever its plugin and the shell's environment, since `seller start` stops on a provider with no services; remove the provider or turn the service off instead. It used to refuse only for plugins that need their services listed, and only when the shell didn't set `ANTSEED_ALLOWED_SERVICES`, and otherwise removed the service with a warning that the seller would start the provider from its environment or its plugin's defaults. The `--skip-prereq-check` help and the prerequisites error now say it skips the on-chain readiness checks only (gas balance, registration, and stake), and that service checks still apply. `scripts/deploy-provider.sh`, which deployed a seller configured only through `ANTSEED_ALLOWED_SERVICES`, is removed. A seller it set up starts again only once its provider and services are in the CLI config: as the user its `antseed-provider` systemd unit runs as, add them with `antseed config seller add-provider <name> --plugin <plugin>` and `antseed config seller add-service <name> <serviceId> --input <usd> --output <usd>` (or its unit prices), and you can then drop the unit's `ANTSEED_ALLOWED_SERVICES` line. After that, update the CLI the way its `--update-only` mode did: run `antseed update` on the server, or install `@antseed/cli@latest` the way it was installed, and restart the seller's service ([Updating](apps/website/docs/reference/commands.md#updating)).
-
 - CLI: a seller whose streamed answer ends without its protocol's end signal (no finish reason or end marker, and no error event) is no longer counted as having answered. The buyer proxy counts it against the seller like a broken stream: automatic routing moves away from a seller that cuts answers off, an automatically routed chat no longer takes that seller as its route, and telemetry and the buyer's router plugin see the request as failed.
 
 ### Fixed
 
-- CLI seller: `antseed seller start --min-settle-delta` now parses its USDC amount exactly, the same way as `buyer deposit` and `buyer withdraw`. It went through a float, so `0.0000004` became 0 base units (a settle for every delta), `5abc` became 5 USDC, `1e3` became 1000 USDC and a seventh decimal was rounded; `0`, `abc` and `0,5` fell back to the default without a word. A value that is not a positive amount with at most 6 decimals now stops the start with an error.
 - CLI buyer (`@antseed/cli`, and the gateway through it): a video job submitted under a service name the seller does not use itself (a pinned `peer@alias`, or a catalog id that merges sellers' differently named services, such as `video-model-text-to-video` for a seller's `vendor/video-model/text-to-video`) is now retrieved from the service the seller actually accepted it under. The buyer saved the job's route under the requested name, so every later retrieve failed at once with 502 `seller_unreachable` (`video_download_failed`) without reaching the seller, and the job was never delivered. A job already saved under the alias still fails until it is repaired.
 - Provider plugins (`@antseed/provider-core`): a seller no longer forwards the buyer's `User-Agent` to its upstream. Unless the plugin supplies its own `User-Agent` via `extraHeadersProvider`, `extraHeaders`, or `defaultHeaders`, `HttpRelay` names none, so the upstream sees Node's default (`node`) and nothing about the buyer's client or Antseed. The testing-only `claude-code` and `openai-responses` plugins still send a Claude Code (`claude-cli/...`) or Codex (`codex...`) buyer's own `User-Agent`, since those logins belong to that app and Anthropic rejects newer models by the Claude Code version in it; any other buyer `User-Agent` is dropped there too. An upstream behind Cloudflare bot protection could refuse a buyer's script client (such as `Python-urllib`) with HTTP 403 while other clients succeeded. This reaches sellers once their provider plugins are republished with the new `@antseed/provider-core`.
 - Node (`@antseed/node`): when an upstream 403 is a Cloudflare block (`error code: 1xxx`, Cloudflare's error or challenge page, or its JSON error with `cloudflare_error`), the seller log names Cloudflare's refusal with reason `blocked` instead of `account`; the buyer still receives the same 503 `upstream_unavailable` response. This reaches sellers with the next `@antseed/node` release.
