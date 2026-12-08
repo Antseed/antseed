@@ -91,6 +91,8 @@ export interface RoutePlanOptions {
   voice?: unknown
   /** Prefer a free offer within the current compatible pool; retain the ordinary fallback so downstream policy can explain the rejection. */
   preferFreeRoutes?: boolean
+  /** Required request parameters (e.g. `image` for edits): offers supporting all of them are preferred before free/price tie-breaking. */
+  requiredParameters?: readonly string[]
 }
 
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
@@ -426,6 +428,7 @@ function selectAdvertisedServiceByProtocol(
   includeFailing: boolean,
   voice: unknown,
   preferFreeRoutes: boolean,
+  requiredParameters: readonly string[],
 ): PeerProtocolRoutePlan | null {
   const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
@@ -460,6 +463,14 @@ function selectAdvertisedServiceByProtocol(
     ? compatible
     : compatible.filter((candidate) => !speechVoiceProblem(candidate.offer.capabilities?.speech, voice))
   let pool = voiced.length > 0 ? voiced : compatible
+  if (requiredParameters.length > 0) {
+    // Check required parameters before narrowing to a single free/cheapest offer
+    // so an incapable free offer cannot hide a capable free offer on the same peer.
+    const capable = pool.filter(
+      (candidate) => findMissingRouteParameters(peer, candidate.plan, candidate.offer.serviceId, requiredParameters).length === 0,
+    )
+    if (capable.length > 0) pool = capable
+  }
   if (preferFreeRoutes) {
     // Filter out paid offers before ranking so a paid provider or alias on the
     // same seller cannot tie-break ahead of a free one and drop the peer.
@@ -482,7 +493,7 @@ export function resolvePeerRoutePlan(
   explicitProvider: string | null,
   options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
-  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false } = options
+  const { serviceFilterMode = 'strict', voice, preferFreeRoutes = false, requiredParameters = [] } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -510,22 +521,35 @@ export function resolvePeerRoutePlan(
     if (requestedService) {
       for (const includeFailing of healthPasses) {
         let fallback: PeerProtocolRoutePlan | null = null
+        let capableFallback: PeerProtocolRoutePlan | null = null
         for (const provider of candidates) {
           const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
           if (offers.length === 0) continue
+          const capable = requiredParameters.length > 0
+            ? offers.filter((offer) => findMissingRequiredParameters(peer, provider, offer.serviceId, requiredParameters).length === 0)
+            : offers
+          const activePool = capable.length > 0 ? capable : offers
+          const isCapable = capable.length > 0
           if (preferFreeRoutes) {
             const bestFree = pickAdvertisedServiceOffer(
               requestedService,
-              offers.filter((offer) => isOfferFreeByPrice(peer, offer)),
+              activePool.filter((offer) => isOfferFreeByPrice(peer, offer)),
             )
-            if (bestFree) return { provider, selection: null, serviceId: bestFree.serviceId }
+            if (bestFree) {
+              const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: bestFree.serviceId }
+              if (isCapable) return plan
+              if (!fallback) fallback = plan
+            }
           }
-          if (!fallback) {
-            const best = pickAdvertisedServiceOffer(requestedService, offers)
-            if (best) fallback = { provider, selection: null, serviceId: best.serviceId }
+          const best = pickAdvertisedServiceOffer(requestedService, activePool)
+          if (best) {
+            const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: best.serviceId }
+            if (isCapable && !capableFallback) capableFallback = plan
+            if (!fallback) fallback = plan
           }
-          if (!preferFreeRoutes && fallback) return fallback
+          if (!preferFreeRoutes && capableFallback) return capableFallback
         }
+        if (capableFallback) return capableFallback
         if (fallback) return fallback
       }
       if (serviceFilterMode === 'strict' || !candidates[0]) return null
@@ -537,7 +561,16 @@ export function resolvePeerRoutePlan(
 
   if (requestedService?.trim()) {
     for (const includeFailing of healthPasses) {
-      const exactPlan = selectAdvertisedServiceByProtocol(peer, candidates, requestProtocol, requestedService, includeFailing, voice, preferFreeRoutes)
+      const exactPlan = selectAdvertisedServiceByProtocol(
+        peer,
+        candidates,
+        requestProtocol,
+        requestedService,
+        includeFailing,
+        voice,
+        preferFreeRoutes,
+        requiredParameters,
+      )
       if (exactPlan) return exactPlan
     }
     if (isNativeVideoProtocol(requestProtocol)) return null

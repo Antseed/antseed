@@ -98,6 +98,7 @@ import {
   rewritePeerPinnedServiceInBody,
   substituteRoutedModelAlias,
   overrideRoutedModelInBody,
+  rewriteRoutedServiceInBody,
   ROUTED_MODEL_ALIAS,
   SYSTEM_PROXY_SOURCE_HEADER,
   SYSTEM_ROUTED_MODEL_HEADER,
@@ -653,9 +654,9 @@ function sameRoutingServiceTarget(a: RoutingServiceTarget | undefined, b: Routin
     && a.provider === b.provider && a.serviceId === b.serviceId
 }
 
-/** Returns `request` with its body's model field rewritten to `serviceId`, or unchanged if nothing rewrote. */
+/** Returns `request` with its effective service/model field rewritten to `serviceId`, or unchanged if nothing rewrote. */
 function withRoutedModel(request: SerializedHttpRequest, serviceId: string): SerializedHttpRequest {
-  const rewritten = overrideRoutedModelInBody(request.body, request.headers, serviceId)
+  const rewritten = rewriteRoutedServiceInBody(request.body, request.headers, serviceId)
   return rewritten.overridden
     ? { ...request, body: rewritten.body, headers: rewritten.headers }
     : request
@@ -2083,7 +2084,7 @@ export class BuyerProxy {
     const freeOnlyPlan = isFreeOnlyPolicy(effectivePolicy)
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan })
+        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, preferFreeRoutes: freeOnlyPlan, requiredParameters })
       if (!plan?.serviceId) continue
       const offer = findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
       if (!offer) continue
@@ -4847,11 +4848,11 @@ export class BuyerProxy {
         routerBinding = outcome.boundTo
       }
       // The router may only recommend destinations the buyer's own policies allow.
-      const candidates = eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
+      const candidates = withServiceCatalogMemo(() => eligibleRouterCandidates(request, peers, requiredParameters, this._routingPreferences,
         (policyRequest, peer) => peerAllowedByPolicy(this._node.router as BuyerPolicyRouter | null, policyRequest, peer)
           && this._routerCandidateAllowedByRequestPolicy(requestPolicy, policyRequest, peer)
           && !isCoolingDown(this._peerHealth.get(peer.peerId), this._now()),
-        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) })
+        { preferFreeRoutes: isFreeOnlyPolicy(requestPolicy) }))
       recommendations = await executeRouterSelection({
         node: this._node, client, request, peers, candidates,
         conversationKey: routingConversationKey, selection, modelsCache: this._routingModels,
@@ -5251,7 +5252,11 @@ export class BuyerProxy {
       }
       const freeOnly = isFreeOnlyPolicy(requestPolicy)
       const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
-        selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, { voice: requestedVoice, preferFreeRoutes: freeOnly })
+        selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, {
+          voice: requestedVoice,
+          preferFreeRoutes: freeOnly,
+          requiredParameters: routeRequiredParameters,
+        })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
       const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
@@ -5315,7 +5320,10 @@ export class BuyerProxy {
         // could and policy ruled it out, the policy answer below is the true one.
         const healthyRouteExists = modelPeers.some((peer) => {
           const plan = modelPlans.get(peer.peerId)
-            ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { preferFreeRoutes: freeOnly })
+            ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, {
+              preferFreeRoutes: freeOnly,
+              requiredParameters: routeRequiredParameters,
+            })
           return plan?.serviceId != null
             && findMissingRouteParameters(peer, plan, requestedService, routeRequiredParameters).length === 0
         })
@@ -5571,7 +5579,7 @@ export class BuyerProxy {
       requestProtocol,
       requestedService,
       explicitProvider,
-      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly },
+      { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly, requiredParameters },
     )
 
     let hasForcedRefresh = false
@@ -5667,7 +5675,12 @@ export class BuyerProxy {
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
     const selectedPlan = routingPlans.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient', voice: requestedVoice, preferFreeRoutes: pinnedFreeOnly })
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, {
+        serviceFilterMode: 'lenient',
+        voice: requestedVoice,
+        preferFreeRoutes: pinnedFreeOnly,
+        requiredParameters,
+      })
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
@@ -5986,15 +5999,15 @@ export class BuyerProxy {
       'x-antseed-capture-response-auth-preimages': captureResponseAuthPreimages,
       ...headersForPeer
     } = serializedReq.headers
+    const latencyServiceId = selectedRoutePlan.serviceId ?? requestedService
     let requestForPeer: SerializedHttpRequest = {
       ...serializedReq,
       headers: {
         ...headersForPeer,
         'x-antseed-provider': selectedRoutePlan.provider,
-        ...(requestedService ? { 'x-antseed-service': requestedService } : {}),
+        ...(latencyServiceId ? { 'x-antseed-service': latencyServiceId } : {}),
       },
     }
-    const latencyServiceId = selectedRoutePlan.serviceId ?? requestedService
     if (selectedRoutePlan.serviceId) {
       requestForPeer = withRoutedModel(requestForPeer, selectedRoutePlan.serviceId)
     }

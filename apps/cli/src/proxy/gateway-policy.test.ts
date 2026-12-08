@@ -42,7 +42,7 @@ function makePeer(seed: string, opts: { input: number; output: number; trust: nu
 interface Harness {
   proxy: BuyerProxy
   url: string
-  dispatched: Array<{ peerId: string; headers: Record<string, string>; buyerIdentity?: string; channelBinding?: string }>
+  dispatched: Array<{ peerId: string; headers: Record<string, string>; body?: Uint8Array; buyerIdentity?: string; channelBinding?: string }>
   /** The session hash the buyer's node reports for its connection to any seller. */
   binding: { current: string | null }
 }
@@ -61,7 +61,7 @@ async function startHarness(t: TestContext, peers: PeerInfo[], extra: Partial<Bu
     router: { allowsPeerForPolicy: () => true, onResult: () => {} },
     buyerIdentities: () => [{ name: 'default', address: '0x' + '1'.repeat(40) }],
     sendRequest: async (peer: PeerInfo, request: SerializedHttpRequest, options?: { buyerIdentity?: string; channelBinding?: string }) => {
-      dispatched.push({ peerId: peer.peerId, headers: request.headers, buyerIdentity: options?.buyerIdentity, ...(options?.channelBinding ? { channelBinding: options.channelBinding } : {}) })
+      dispatched.push({ peerId: peer.peerId, headers: request.headers, body: request.body, buyerIdentity: options?.buyerIdentity, ...(options?.channelBinding ? { channelBinding: options.channelBinding } : {}) })
       return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }
     },
   }
@@ -1500,7 +1500,9 @@ test('under free-only price caps a paid alias cannot slip through via a failing 
   assert.equal(((await pinnedRefused.json()) as any).error.code, 'peer_not_allowed')
   assert.equal(hPinned.dispatched.length, 0)
 
-  // Multipart image edit & service-only JSON naming a paid alias while a free canonical alias exists on the same provider.
+  // Multipart image edit & service-only JSON naming a paid alias while a free canonical alias exists on the same provider:
+  // the selected free alias must be serialized into both body formats (preserving binary files byte-for-byte),
+  // while a seller with only a paid alias is still refused without dispatching.
   const aliasImagePeer: PeerInfo = {
     peerId: '5'.repeat(40) as PeerInfo['peerId'],
     lastSeen: Date.now(),
@@ -1509,6 +1511,14 @@ test('under free-only price caps a paid alias cannot slip through via a failing 
     providerPricing: { openai: { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } } },
     providerServiceApiProtocols: {
       openai: { services: { 'img-model': ['openai-images'], 'openai/img-model': ['openai-images'] } },
+    },
+    providerServiceCapabilities: {
+      openai: {
+        services: {
+          'img-model': { supportedParameters: ['image'] },
+          'openai/img-model': { supportedParameters: ['image'] },
+        },
+      },
     },
     providerServiceUnitBillingModels: {
       openai: {
@@ -1521,7 +1531,111 @@ test('under free-only price caps a paid alias cannot slip through via a failing 
   }
   const hAlias = await startHarness(t, [aliasImagePeer])
   const boundary = '----antseed-edit'
-  const multipartBody = [
+  const binaryPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00, 0xfe])
+  const multipartBody = Buffer.concat([
+    Buffer.from(
+      `--${boundary}\r\n`
+      + 'Content-Disposition: form-data; name="model"\r\n\r\n'
+      + 'img-model\r\n'
+      + `--${boundary}\r\n`
+      + 'Content-Disposition: form-data; name="image"; filename="ant.png"\r\n'
+      + 'Content-Type: image/png\r\n\r\n',
+      'utf8',
+    ),
+    binaryPng,
+    Buffer.from(
+      `\r\n--${boundary}\r\n`
+      + 'Content-Disposition: form-data; name="prompt"\r\n\r\n'
+      + `An ant\r\n--${boundary}--\r\n`,
+      'utf8',
+    ),
+  ])
+  const editAuto = await fetch(`${hAlias.url}/v1/images/edits`, {
+    method: 'POST',
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, ...policy },
+    body: multipartBody,
+  })
+  assert.equal(editAuto.status, 200, await editAuto.text())
+  const editPinned = await fetch(`${hAlias.url}/v1/images/edits`, {
+    method: 'POST',
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, ...policy, 'x-antseed-pin-peer': aliasImagePeer.peerId },
+    body: multipartBody,
+  })
+  assert.equal(editPinned.status, 200, await editPinned.text())
+
+  const serviceOnlyAuto = await fetch(`${hAlias.url}/v1/images/generations`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...policy },
+    body: JSON.stringify({ service: 'img-model', prompt: 'An ant' }),
+  })
+  assert.equal(serviceOnlyAuto.status, 200, await serviceOnlyAuto.text())
+  const serviceOnlyPinned = await fetch(`${hAlias.url}/v1/images/generations`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...policy, 'x-antseed-pin-peer': aliasImagePeer.peerId },
+    body: JSON.stringify({ service: 'img-model', prompt: 'An ant' }),
+  })
+  assert.equal(serviceOnlyPinned.status, 200, await serviceOnlyPinned.text())
+  assert.equal(hAlias.dispatched.length, 4)
+  for (const entry of hAlias.dispatched) {
+    assert.equal(entry.headers['x-antseed-service'], 'openai/img-model')
+  }
+  for (const multipartDispatch of hAlias.dispatched.slice(0, 2)) {
+    const buf = Buffer.from(multipartDispatch.body!)
+    assert.ok(buf.includes(Buffer.from('openai/img-model', 'utf8')), 'free alias must be serialized into multipart body')
+    assert.ok(buf.includes(binaryPng), 'binary file part must remain intact byte-for-byte')
+  }
+  for (const jsonDispatch of hAlias.dispatched.slice(2)) {
+    assert.deepEqual(JSON.parse(Buffer.from(jsonDispatch.body!).toString('utf8')), { service: 'openai/img-model', prompt: 'An ant' })
+  }
+
+  // When no free alias exists on the peer, multipart edit and service-only JSON are still refused with 0 dispatches.
+  const paidOnlyImagePeer: PeerInfo = {
+    ...makeImagePeer('9', 0.04, 0),
+    providerServiceCapabilities: { openai: { services: { 'img-model': { supportedParameters: ['image'] } } } },
+  }
+  const hPaidOnly = await startHarness(t, [paidOnlyImagePeer])
+  assert.equal((await fetch(`${hPaidOnly.url}/v1/images/edits`, {
+    method: 'POST',
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, ...policy, 'x-antseed-pin-peer': paidOnlyImagePeer.peerId },
+    body: multipartBody,
+  })).status, 403)
+  assert.equal((await fetch(`${hPaidOnly.url}/v1/images/generations`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...policy, 'x-antseed-pin-peer': paidOnlyImagePeer.peerId },
+    body: JSON.stringify({ service: 'img-model', prompt: 'An ant' }),
+  })).status, 403)
+  assert.equal(hPaidOnly.dispatched.length, 0)
+})
+
+test('under free-only price caps required parameters are checked before choosing a seller\'s free provider', async (t) => {
+  const policy = withPolicy(FREE_ONLY_PRICE_CAPS)
+  // Both providers on the only free seller offer img-model at $0, but only the
+  // second supports image edits (`image` required parameter).
+  const dualFreeImagePeer: PeerInfo = {
+    peerId: '8'.repeat(40) as PeerInfo['peerId'],
+    lastSeen: Date.now(),
+    providers: ['alpha-gen', 'beta-edit'],
+    onChainReputationScore: 90,
+    providerPricing: {
+      'alpha-gen': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+      'beta-edit': { defaults: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } },
+    },
+    providerServiceApiProtocols: {
+      'alpha-gen': { services: { 'img-model': ['openai-images'] } },
+      'beta-edit': { services: { 'img-model': ['openai-images'] } },
+    },
+    providerServiceCapabilities: {
+      'alpha-gen': { services: { 'img-model': { supportedParameters: ['size'] } } },
+      'beta-edit': { services: { 'img-model': { supportedParameters: ['image', 'size'] } } },
+    },
+    providerServiceUnitBillingModels: {
+      'alpha-gen': { services: { 'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } } } },
+      'beta-edit': { services: { 'img-model': { 'openai-images': { version: 1, components: [{ unit: 'output_images', priceUsd: 0 }] } } } },
+    },
+  }
+  const h = await startHarness(t, [dualFreeImagePeer])
+  const boundary = '----antseed-edit-cap'
+  const body = [
     `--${boundary}`,
     'Content-Disposition: form-data; name="model"',
     '',
@@ -1529,36 +1643,17 @@ test('under free-only price caps a paid alias cannot slip through via a failing 
     `--${boundary}`,
     'Content-Disposition: form-data; name="prompt"',
     '',
-    'An ant',
+    'Edit this',
     `--${boundary}--`,
     '',
   ].join('\r\n')
-  const editAuto = await fetch(`${hAlias.url}/v1/images/edits`, {
+  const res = await fetch(`${h.url}/v1/images/edits`, {
     method: 'POST',
     headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, ...policy },
-    body: multipartBody,
+    body,
   })
-  assert.ok([403, 422, 502].includes(editAuto.status), `expected refusal, got ${editAuto.status}`)
-  const editPinned = await fetch(`${hAlias.url}/v1/images/edits`, {
-    method: 'POST',
-    headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, ...policy, 'x-antseed-pin-peer': aliasImagePeer.peerId },
-    body: multipartBody,
-  })
-  assert.equal(editPinned.status, 403)
-
-  const serviceOnlyAuto = await fetch(`${hAlias.url}/v1/images/generations`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', ...policy },
-    body: JSON.stringify({ service: 'img-model', prompt: 'An ant' }),
-  })
-  assert.ok([403, 422, 502].includes(serviceOnlyAuto.status), `expected refusal, got ${serviceOnlyAuto.status}`)
-  const serviceOnlyPinned = await fetch(`${hAlias.url}/v1/images/generations`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', ...policy, 'x-antseed-pin-peer': aliasImagePeer.peerId },
-    body: JSON.stringify({ service: 'img-model', prompt: 'An ant' }),
-  })
-  assert.equal(serviceOnlyPinned.status, 403)
-  assert.equal(hAlias.dispatched.length, 0)
+  assert.equal(res.status, 200, await res.text())
+  assert.deepEqual(h.dispatched.map((entry) => entry.headers['x-antseed-provider']), ['beta-edit'])
 })
 
 test('under free-only price caps a paid provider on the same seller cannot hide a free provider', async (t) => {

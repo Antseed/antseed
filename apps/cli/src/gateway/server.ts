@@ -171,6 +171,8 @@ interface ForwardedRequest {
    * buyer never sees it.
    */
   modelListPolicy: RoutingPolicy | null
+  /** True for `GET /v1/models` under an effective `$0` spend limit, which refuses video creates. */
+  hideVideoModels: boolean
   /** A native video create or retrieve: only the retrieve that delivers the file is charged. */
   video: NativeVideoRoute | null
   /** Room left under the key's caps at admission (a video create's reserved allowance); null when nothing is capped. */
@@ -531,23 +533,7 @@ export class GatewayServer {
     try {
       const skipBudgetAdmission = route.paid && !video && buyerAgent !== null
       const needsBudgetAdmission = route.paid && !skipBudgetAdmission
-      const capped = needsBudgetAdmission && this._options.accounting.hasBudgets(key, context)
-      // Caps are only as good as the spend that reaches the ledger, so a key
-      // with caps fails closed while its buyer is not reporting spend.
-      if (capped) {
-        if (!await this._spendFeedReporting(res)) return
-        // Caps count accepted video jobs; refuse rather than admit against commitments that could be lost.
-        if (!this._options.accounting.videoCommitmentsReady()) {
-          sendError(res, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
-          return
-        }
-      }
-      // Read from the buyer now, not from the last poll: a buyer just replaced by an older one must not start the job.
-      if (video?.action === 'create' && capped && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
-        sendError(res, 503, 'api_error', 'buyer_upgrade_required', 'Videos cannot be started on a key with spend limits until the Antseed buyer is updated: this buyer cannot check a video\'s price against the limit before it starts.')
-        return
-      }
-      const admission = this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
+      const admission = await this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
       if (!admission) return
       if (needsFreeOnlyBuyer && !buyerAgent) {
         // A $0 spend limit was raised while probing an unverified buyer; refuse rather than
@@ -572,6 +558,7 @@ export class GatewayServer {
         body,
         policyHeaders: policy.headers,
         modelListPolicy: route.prefix === MODELS_PATH && policy.policy.allowedModels ? policy.policy : null,
+        hideVideoModels: route.prefix === MODELS_PATH && policy.hasZeroBudget,
         video,
         remainingUsdc: admission.remainingUsdc,
         ...(buyerAgent ? { buyerAgent } : {}),
@@ -685,18 +672,19 @@ export class GatewayServer {
     model: string | null,
     requested: RoutingPolicy | null = null,
     committedVideoRetrieve = false,
-  ): { allowed: false } | { allowed: true; headers: Record<string, string>; policy: RoutingPolicy; explicitFreeOnly: boolean } {
+  ): { allowed: false } | { allowed: true; headers: Record<string, string>; policy: RoutingPolicy; explicitFreeOnly: boolean; hasZeroBudget: boolean } {
     const resolved = resolvePolicy(this._options.store, { key, preset, member: context.member, workspace: context.workspace }).policy
     // The request's own requirements only narrow its key's.
     let policy = requested ? narrowPolicy(resolved, requested) : resolved
     const explicitFreeOnly = !committedVideoRetrieve && isFreeOnlyPolicy(policy)
+    const hasZeroBudget = !committedVideoRetrieve && (route.paid || route.prefix === MODELS_PATH) && this._options.accounting.hasZeroBudget(key, context)
     if (committedVideoRetrieve) {
       // An already-committed video job's price was accepted when it was queued:
       // suppress inferred $0 spend-limit caps, and grandfather an explicit switch
       // to free-only routing while preserving ordinary non-zero configured price caps
       // and all seller/access rules.
       if (isFreeOnlyPolicy(policy)) policy = withoutPriceCaps(policy)
-    } else if ((route.paid || route.prefix === MODELS_PATH) && this._options.accounting.hasZeroBudget(key, context)) {
+    } else if (hasZeroBudget) {
       // A $0 spend limit can never pay a seller: such a key may only discover and use free ones.
       policy = narrowPolicy(policy, FREE_ONLY_PRICE_CAPS)
     }
@@ -707,7 +695,7 @@ export class GatewayServer {
       return { allowed: false }
     }
     const routed = meaningfulPolicy(policy)
-    if (isEmptyPolicy(routed)) return { allowed: true, headers: {}, policy, explicitFreeOnly }
+    if (isEmptyPolicy(routed)) return { allowed: true, headers: {}, policy, explicitFreeOnly, hasZeroBudget }
     const controlSecret = this._options.controlSecret ?? null
     const sellersRestricted = restrictsSellers(routed)
     if (!controlSecret && sellersRestricted) {
@@ -718,13 +706,29 @@ export class GatewayServer {
       sendError(res, 503, 'api_error', 'buyer_policy_unsupported', "The buyer does not apply this API key's routing policy; upgrade it or check the gateway control secret")
       return { allowed: false }
     }
-    if (!controlSecret) return { allowed: true, headers: {}, policy, explicitFreeOnly }
-    return { allowed: true, headers: { [ROUTING_POLICY_HEADER]: encodePolicyHeader(routed), [GATEWAY_CONTROL_HEADER]: controlSecret }, policy, explicitFreeOnly }
+    if (!controlSecret) return { allowed: true, headers: {}, policy, explicitFreeOnly, hasZeroBudget }
+    return { allowed: true, headers: { [ROUTING_POLICY_HEADER]: encodePolicyHeader(routed), [GATEWAY_CONTROL_HEADER]: controlSecret }, policy, explicitFreeOnly, hasZeroBudget }
   }
 
-  /** The request's tag; a request needing budget admission checks its caps first (402 answered here when one is spent). */
-  private _admit(res: http.ServerResponse, needsBudgetAdmission: boolean, key: ApiKeyRecord, context: KeyContext, video: AdmitOptions): { tag: string; remainingUsdc: number | null } | null {
+  /** The request's tag; a request needing budget admission runs preflight and checks its caps first (402 answered here when one is spent). */
+  private async _admit(res: http.ServerResponse, needsBudgetAdmission: boolean, key: ApiKeyRecord, context: KeyContext, video: AdmitOptions): Promise<{ tag: string; remainingUsdc: number | null } | null> {
     if (!needsBudgetAdmission) return { tag: newRequestTag(), remainingUsdc: null }
+    const capped = this._options.accounting.hasBudgets(key, context)
+    // Caps are only as good as the spend that reaches the ledger, so a key
+    // with caps fails closed while its buyer is not reporting spend.
+    if (capped) {
+      if (!await this._spendFeedReporting(res)) return null
+      // Caps count accepted video jobs; refuse rather than admit against commitments that could be lost.
+      if (!this._options.accounting.videoCommitmentsReady()) {
+        sendError(res, 503, 'api_error', 'spend_tracking_unavailable', 'Spend limits cannot be applied right now: video jobs could not be stored. Try again shortly.')
+        return null
+      }
+      // Read from the buyer now, not from the last poll: a buyer just replaced by an older one must not start the job.
+      if (video.videoCreate && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
+        sendError(res, 503, 'api_error', 'buyer_upgrade_required', 'Videos cannot be started on a key with spend limits until the Antseed buyer is updated: this buyer cannot check a video\'s price against the limit before it starts.')
+        return null
+      }
+    }
     const admission = this._options.accounting.admit(key, context, video)
     if (admission.ok) return { tag: admission.tag, remainingUsdc: admission.remainingUsdc }
     if (admission.breach === null) {
@@ -1072,11 +1076,11 @@ export class GatewayServer {
           // A client that dropped while its answer is kept is not finished yet: the answer is still being generated.
           res.once('close', () => { if (!resumable?.waitingForRetry) finish!(status, buyerRequestId) })
           const modelListPolicy = request.modelListPolicy
-          if (modelListPolicy && status === 200) {
+          if ((modelListPolicy || request.hideVideoModels) && status === 200) {
             const chunks: Buffer[] = []
             upstreamRes.on('data', (chunk: Buffer) => chunks.push(chunk))
             upstreamRes.once('end', () => {
-              const answer = filterModelAnswer(Buffer.concat(chunks), modelListPolicy)
+              const answer = filterModelAnswer(Buffer.concat(chunks), modelListPolicy, request.hideVideoModels)
               res.writeHead(answer.status, { ...responseHeaders, 'content-length': String(answer.body.length) })
               res.end(answer.body)
               finish!(answer.status, buyerRequestId)
@@ -1797,27 +1801,33 @@ function normalizeSource(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64)
 }
 
-function modelEntryAllowed(entry: { id?: unknown; aliases?: unknown } | null | undefined, policy: RoutingPolicy): boolean {
+function modelEntryAllowed(
+  entry: { id?: unknown; aliases?: unknown; type?: unknown } | null | undefined,
+  policy: RoutingPolicy | null,
+  hideVideoModels = false,
+): boolean {
+  if (hideVideoModels && entry?.type === 'video') return false
+  if (!policy) return true
   const names = [entry?.id, ...(Array.isArray(entry?.aliases) ? entry.aliases : [])]
   return names.some((name) => typeof name === 'string' && policyAllowsModel(policy, name))
 }
 
 /**
- * A `/v1/models` listing without the models the policy does not allow (matched
- * by id or alias), or for `/v1/models/<id>` a 404 when that model is not allowed.
+ * A `/v1/models` listing without the models the policy or `$0` video budget
+ * restriction does not allow, or for `/v1/models/<id>` a 404 when not allowed.
  */
-function filterModelAnswer(body: Buffer, policy: RoutingPolicy): { status: number; body: Buffer } {
-  let answer: { data?: unknown; id?: unknown; aliases?: unknown }
+function filterModelAnswer(body: Buffer, policy: RoutingPolicy | null, hideVideoModels = false): { status: number; body: Buffer } {
+  let answer: { data?: unknown; id?: unknown; aliases?: unknown; type?: unknown }
   try {
     answer = JSON.parse(body.toString('utf8')) as typeof answer
   } catch {
     return { status: 200, body }
   }
   if (answer && Array.isArray(answer.data)) {
-    answer.data = answer.data.filter((entry: { id?: unknown; aliases?: unknown }) => modelEntryAllowed(entry, policy))
+    answer.data = answer.data.filter((entry: { id?: unknown; aliases?: unknown; type?: unknown }) => modelEntryAllowed(entry, policy, hideVideoModels))
     return { status: 200, body: Buffer.from(JSON.stringify(answer), 'utf8') }
   }
-  if (answer && typeof answer.id === 'string' && !modelEntryAllowed(answer, policy)) {
+  if (answer && typeof answer.id === 'string' && !modelEntryAllowed(answer, policy, hideVideoModels)) {
     // The same answer the buyer gives for a model it does not know, so the key learns nothing about it.
     return {
       status: 404,

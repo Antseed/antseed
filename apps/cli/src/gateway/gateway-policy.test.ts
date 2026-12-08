@@ -18,11 +18,42 @@ const NO_LIMITS = { daily: null, weekly: null, monthly: null, total: null }
 
 type Captured = { url: string; headers: http.IncomingHttpHeaders; body: string }
 
+function sendToGateway(
+  port: number,
+  secret: string,
+  path: string,
+  body: unknown,
+  headers: http.OutgoingHttpHeaders = {},
+): Promise<{ status: number; body: any }> {
+  return new Promise<{ status: number; body: any }>((resolve, reject) => {
+    const payload = typeof body === 'string' ? body : JSON.stringify(body)
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path,
+      method: 'POST',
+      headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', ...headers },
+    }, (res) => {
+      const chunks: Buffer[] = []
+      res.on('data', (chunk: Buffer) => chunks.push(chunk))
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        let parsed: unknown = text
+        try { parsed = JSON.parse(text) } catch { /* not json */ }
+        resolve({ status: res.statusCode ?? 0, body: parsed })
+      })
+    })
+    req.on('error', reject)
+    req.end(payload)
+  })
+}
+
 async function fakeBuyer(options: {
   costUsdc?: number
   capabilities?: string[]
   closeOnSpendFeed?: boolean
   spendFeedHandler?: (req: http.IncomingMessage, res: http.ServerResponse) => void
+  models?: Array<{ id: string; aliases: string[]; type?: string }>
 } = {}) {
   const feed = new SpendAttributionFeed()
   const captured: Captured[] = []
@@ -44,8 +75,8 @@ async function fakeBuyer(options: {
     req.on('end', () => {
       captured.push({ url: req.url ?? '', headers: req.headers, body: Buffer.concat(chunks).toString('utf8') })
       const requestId = `req-${++counter}`
-      const models = [{ id: 'good-model', aliases: [] }, { id: 'other', aliases: ['other-model'] }, { id: 'GOOD', aliases: ['good-model-v2'] }, { id: 'vendor/Image-Model', aliases: [] }]
-      if (req.url === '/v1/models') {
+      const models = options.models ?? [{ id: 'good-model', aliases: [] }, { id: 'other', aliases: ['other-model'] }, { id: 'GOOD', aliases: ['good-model-v2'] }, { id: 'vendor/Image-Model', aliases: [] }]
+      if (req.url?.split('?')[0] === '/v1/models') {
         res.writeHead(200, { 'content-type': 'application/json', 'x-antseed-request-id': requestId })
         res.end(JSON.stringify({ object: 'list', data: models }))
         return
@@ -98,6 +129,7 @@ async function setup(options: {
   capabilities?: string[]
   closeOnSpendFeed?: boolean
   spendFeedHandler?: (req: http.IncomingMessage, res: http.ServerResponse) => void
+  models?: Array<{ id: string; aliases: string[]; type?: string }>
   controlSecret?: string | null
   buyerPolicyUnsupported?: () => boolean
   console?: { handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<boolean> }
@@ -109,6 +141,7 @@ async function setup(options: {
     capabilities: options.capabilities,
     closeOnSpendFeed: options.closeOnSpendFeed,
     spendFeedHandler: options.spendFeedHandler,
+    models: options.models,
   })
   const accounting = new GatewayAccounting(store, { holdUsdc: 100_000, settleGraceMs: 20 })
   const feed = new SpendFeedPoller({ buyerPort: buyer.port, onPage: (page) => { accounting.ingest(page.bootId, page.events) }, intervalMs: 60_000 })
@@ -126,21 +159,7 @@ async function setup(options: {
   })
   const port = await server.start()
   const send = (secret: string, path: string, body: unknown, headers: http.OutgoingHttpHeaders = {}) =>
-    new Promise<{ status: number; body: any }>((resolve, reject) => {
-      const payload = typeof body === 'string' ? body : JSON.stringify(body)
-      const req = http.request({ hostname: '127.0.0.1', port, path, method: 'POST', headers: { authorization: `Bearer ${secret}`, 'content-type': 'application/json', ...headers } }, (res) => {
-        const chunks: Buffer[] = []
-        res.on('data', (chunk: Buffer) => chunks.push(chunk))
-        res.on('end', () => {
-          const text = Buffer.concat(chunks).toString('utf8')
-          let parsed: unknown = text
-          try { parsed = JSON.parse(text) } catch { /* not json */ }
-          resolve({ status: res.statusCode ?? 0, body: parsed })
-        })
-      })
-      req.on('error', reject)
-      req.end(payload)
-    })
+    sendToGateway(port, secret, path, body, headers)
   return {
     store, buyer, feed, port, send, accounting, server,
     close: async () => {
@@ -774,21 +793,7 @@ test('a $0 spend limit still enforces normal budget admission on video creates, 
       const restartedPort = await restartedServer.start()
       assert.equal(restartedAccounting.videoCommitmentsReady(), false)
       failReads = false
-      const retried = await new Promise<{ status: number; body: any }>((resolve, reject) => {
-        const req = http.request({
-          hostname: '127.0.0.1',
-          port: restartedPort,
-          path: '/api/v1/video/retrieve',
-          method: 'POST',
-          headers: { authorization: `Bearer ${owner.secret}`, 'content-type': 'application/json' },
-        }, (res) => {
-          const chunks: Buffer[] = []
-          res.on('data', (chunk: Buffer) => chunks.push(chunk))
-          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }))
-        })
-        req.on('error', reject)
-        req.end(JSON.stringify({ model: 'seedance', queue_id: 'job-1' }))
-      })
+      const retried = await sendToGateway(restartedPort, owner.secret, '/api/v1/video/retrieve', { model: 'seedance', queue_id: 'job-1' })
       assert.equal(retried.status, 200, JSON.stringify(retried.body))
       assert.equal(ctx.buyer.captured.at(-1)!.headers[ROUTING_POLICY_HEADER], undefined, 'retried load sees commitment before policy resolution')
     } finally {
@@ -796,6 +801,36 @@ test('a $0 spend limit still enforces normal budget admission on video creates, 
       await restartedServer.stop()
       restartedAccounting.dispose()
     }
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('a $0 spend limit hides video offers from model discovery, while an explicit free-only policy with budget keeps them', async () => {
+  const ctx = await setup({
+    capabilities: ['free-only-routing'],
+    models: [
+      { id: 'free-chat', aliases: [], type: 'text' },
+      { id: 'free-video', aliases: [], type: 'video' },
+    ],
+  })
+  try {
+    const zeroKey = ctx.store.createKey({ label: 'zero-models', limits: { ...NO_LIMITS, daily: 0 }, expiresAt: null })
+    const explicitFreeKey = ctx.store.createKey({ label: 'explicit-free-models', limits: NO_LIMITS, expiresAt: null, routingPolicy: FREE_ONLY_PRICE_CAPS })
+
+    const zeroList = await fetch(`http://127.0.0.1:${ctx.port}/v1/models`, { headers: { authorization: `Bearer ${zeroKey.secret}` } })
+    assert.equal(zeroList.status, 200)
+    assert.deepEqual(((await zeroList.json()) as { data: Array<{ id: string }> }).data.map((m) => m.id), ['free-chat'])
+
+    const zeroVideoDetail = await fetch(`http://127.0.0.1:${ctx.port}/v1/models/free-video`, { headers: { authorization: `Bearer ${zeroKey.secret}` } })
+    assert.equal(zeroVideoDetail.status, 404)
+
+    const explicitList = await fetch(`http://127.0.0.1:${ctx.port}/v1/models`, { headers: { authorization: `Bearer ${explicitFreeKey.secret}` } })
+    assert.equal(explicitList.status, 200)
+    assert.deepEqual(((await explicitList.json()) as { data: Array<{ id: string }> }).data.map((m) => m.id), ['free-chat', 'free-video'])
+
+    const explicitVideoDetail = await fetch(`http://127.0.0.1:${ctx.port}/v1/models/free-video`, { headers: { authorization: `Bearer ${explicitFreeKey.secret}` } })
+    assert.equal(explicitVideoDetail.status, 200)
   } finally {
     await ctx.close()
   }
