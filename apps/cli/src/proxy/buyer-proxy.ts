@@ -21,7 +21,6 @@ import {
   parseProviderServicePerformanceMatrix,
   SELF_HEALTH_ERROR_STATUS,
   SELLER_SELF_HEALTH_FAILING_CODE,
-  BUYER_USAGE_LIMITED_CODE,
   isFreeTierExhaustedResponse,
   computeTrustScore,
   decodeSweepRequest,
@@ -618,8 +617,6 @@ const MODEL_RATE_LIMIT_LAST_SELLER_MAX_RETRY_AFTER_MS = 10_000
 const RATE_LIMITED_SELLER_MAX_MEMORY_MS = 60 * 60_000
 /** Bound on remembered (buyer identity, seller, provider, service) "retry later" marks. */
 const MAX_RATE_LIMITED_SELLERS = 1_024
-/** The service part of a mark that covers every service of the seller's provider. */
-const ALL_PROVIDER_SERVICES = '\u0001'
 
 /**
  * A 429's `retry-after` in milliseconds from `now`, given in seconds or as an
@@ -638,21 +635,6 @@ function retryAfterMs(headers: Record<string, string>, now: number): number | nu
 function rateLimitRetryDelayMs(askedMs: number | null, retryIndex: number): number {
   if (askedMs !== null) return Math.min(MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS, askedMs)
   return MODEL_RATE_LIMIT_RETRY_DELAYS_MS[retryIndex] ?? MODEL_RATE_LIMIT_RETRY_DELAYS_MS.at(-1)!
-}
-
-/**
- * Whether the seller's own 429, before any adapting for the client, is its
- * usage limit for this buyer, which it keeps per provider for all of that
- * provider's services; other 429s are taken to concern only the service asked
- * for.
- */
-function isBuyerUsageLimit(response: { statusCode: number; body: Uint8Array }): boolean {
-  if (response.statusCode !== 429 || response.body.length > 64 * 1024) return false
-  try {
-    return (JSON.parse(Buffer.from(response.body).toString('utf8')) as { error?: { code?: unknown } } | null)?.error?.code === BUYER_USAGE_LIMITED_CODE
-  } catch {
-    return false
-  }
 }
 
 function rateLimitedSellerKey(buyerIdentity: string | undefined, peerId: string, provider: string, serviceKey: string | null): string {
@@ -905,8 +887,6 @@ type PeerDispatchResult =
     emptyAnswer?: boolean
     /** Given up on after the per-attempt timeout: slow, not necessarily broken. */
     timedOut?: boolean
-    /** The seller's 429 was its usage limit for this buyer, read before the body was adapted for the client. */
-    buyerUsageLimited?: boolean
   }
 
 export type DispatchFailure = Extract<PeerDispatchResult, { done: false }>
@@ -2389,33 +2369,27 @@ export class BuyerProxy {
 
   /**
    * Whether `peerId` asked this buyer identity to retry later, through
-   * `provider`, for this service or for all of the provider's services, and
-   * that time has not come.
+   * `provider`, for this service, and that time has not come.
    */
   private _isRateLimited(buyerIdentity: string | undefined, peerId: string, provider: string, serviceKey: string | null, now: number): boolean {
     if (this._rateLimitedUntil.size === 0) return false
-    return [serviceKey, ALL_PROVIDER_SERVICES].some((service) => {
-      const key = rateLimitedSellerKey(buyerIdentity, peerId, provider, service)
-      const until = this._rateLimitedUntil.get(key)
-      if (until === undefined) return false
-      if (until > now) return true
-      this._rateLimitedUntil.delete(key)
-      return false
-    })
+    const key = rateLimitedSellerKey(buyerIdentity, peerId, provider, serviceKey)
+    const until = this._rateLimitedUntil.get(key)
+    if (until === undefined) return false
+    if (until > now) return true
+    this._rateLimitedUntil.delete(key)
+    return false
   }
 
-  /** An answer through `provider` for this service ends its marks for this buyer identity. */
+  /** An answer through `provider` for this service ends its mark for this buyer identity. */
   private _clearRateLimited(buyerIdentity: string | undefined, peerId: string, provider: string, serviceKey: string | null): void {
     if (this._rateLimitedUntil.size === 0) return
-    for (const service of [serviceKey, ALL_PROVIDER_SERVICES]) {
-      this._rateLimitedUntil.delete(rateLimitedSellerKey(buyerIdentity, peerId, provider, service))
-    }
+    this._rateLimitedUntil.delete(rateLimitedSellerKey(buyerIdentity, peerId, provider, serviceKey))
   }
 
   /**
    * Remember a seller's "retry after" for this buyer identity, through
-   * `provider`, for one service, or for all of the provider's services when
-   * `serviceKey` is ALL_PROVIDER_SERVICES, for automatic routing.
+   * `provider`, for one service, for automatic routing.
    */
   private _rememberRateLimited(buyerIdentity: string | undefined, peerId: string, provider: string, serviceKey: string | null, waitMs: number): void {
     const now = this._now()
@@ -5422,6 +5396,12 @@ export class BuyerProxy {
       const servesUnfunded = (candidate: (typeof candidates)[number]): boolean =>
         modelRouteTotalPrice(candidate) === 0
         || parseServiceFreeTierProgram(candidate.peer.capabilities, candidate.serviceId) !== null
+      const servesUnfundedAfter = (index: number): boolean => {
+        for (let i = index + 1; i < candidates.length; i += 1) {
+          if (servesUnfunded(candidates[i]!)) return true
+        }
+        return false
+      }
       if (trace) {
         trace.freeSellersKnown = candidates.filter((candidate) => modelRouteTotalPrice(candidate) === 0).length
         trace.previousSkipped = this._previousSellerSkipped(trace.previousSeller, candidates, verdicts)
@@ -5480,6 +5460,8 @@ export class BuyerProxy {
           if (waitMs > 0 && !await waitForRetry(waitMs, signal)) return { done: true }
         }
         for (let peerAttempt = firstAttempt; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
+          // Another seller is still to be asked: a later one, or one kept back for a short wait.
+          const fallbackLeft = moreAfter || deferred.length > 0
           log(
             `Auto-selected peer ${selected.peer.peerId.slice(0, 12)}... for model="${requestedService}" `
             + `service="${selected.serviceId}" reputation=${selected.reputation} `
@@ -5505,14 +5487,13 @@ export class BuyerProxy {
             {
               gatewayRouted: requestPolicy !== null,
               routingConversationKey,
-              // A seller kept back for a short wait is still to be asked again.
-              extraAttempt: !comparisonUsed && (moreAfter || deferred.length > 0),
+              extraAttempt: !comparisonUsed && fallbackLeft,
               // With another seller to fall back on, don't wait far longer than
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
               // seller it stands in for would.
-              attemptTimeoutMs: moreAfter && !nativeVideo
-                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, selected.request)
+              attemptTimeoutMs: fallbackLeft && !nativeVideo
+                ? this._attemptTimeoutMs((selected === explored ? candidates[index + 1] : undefined) ?? selected, selected.request)
                 : null,
               teeBinding,
             },
@@ -5556,7 +5537,7 @@ export class BuyerProxy {
             }
           }
           if (isBuyerFault(result)) {
-            const freeLeft = candidates.slice(index + 1).some(servesUnfunded)
+            const freeLeft = servesUnfundedAfter(index)
               || deferred.some((entry) => servesUnfunded(candidates[entry.index]!))
             if (result.statusCode === 402 && freeLeft) {
               unfunded = true
@@ -5576,9 +5557,9 @@ export class BuyerProxy {
           if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
             this._rememberRateLimited(
               selected.request.headers[BUYER_IDENTITY_HEADER], selected.peer.peerId, selected.provider,
-              result.buyerUsageLimited ? ALL_PROVIDER_SERVICES : this._healthServiceKey(selected.serviceId), askedMs)
+              this._healthServiceKey(selected.serviceId), askedMs)
             // Last of the sellers this request will still try: without funds, only free ones.
-            const lastSeller = !moreAfter || !candidates.slice(index + 1).some((candidate) => !unfunded || servesUnfunded(candidate))
+            const lastSeller = !moreAfter || (unfunded && !servesUnfundedAfter(index))
             const shortEnough = askedMs <= MODEL_RATE_LIMIT_LAST_SELLER_MAX_RETRY_AFTER_MS
             asksTooLong = !lastSeller || !shortEnough
             if (!lastSeller && shortEnough && peerAttempt + 1 < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER) {
@@ -6057,7 +6038,7 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, buyerUsageLimited }: {
+      { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo }: {
         telemetry: ResponseTelemetry
         latencyMs: number
         /** latencyMs from the answered attempt's send (payment negotiation left out); null when not timed. */
@@ -6065,7 +6046,6 @@ export class BuyerProxy {
         modelNotFound: boolean
         responseFault: ReturnType<typeof responseFaultAttribution>
         isVideo: boolean
-        buyerUsageLimited: boolean
       },
     ): PeerDispatchResult => {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
@@ -6081,12 +6061,7 @@ export class BuyerProxy {
         extraAttempt: extraAttempt && responseFault !== 'buyer',
         buyerFault: responseFault === 'buyer',
       })) {
-        return {
-          ...dispatchFailure(response.statusCode, responseHeaders, response.body),
-          modelNotFound,
-          emptyAnswer: retryEmptyAnswer,
-          ...(buyerUsageLimited ? { buyerUsageLimited } : {}),
-        }
+        return { ...dispatchFailure(response.statusCode, responseHeaders, response.body), modelNotFound, emptyAnswer: retryEmptyAnswer }
       }
       if (response.statusCode < 300 && !emptyAutoRoutedAnswer && !isVideo && !isControlPlaneServicesPath(requestForPeer.path)) {
         this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, { firstTokenMs: sellerMs, outputTokens: telemetry.usage.outputTokens, streamed: false })
@@ -6423,7 +6398,6 @@ export class BuyerProxy {
         // Non-streamed response — check if retryable
         return finishBufferedResponse(responseForClient, {
           telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false,
-          buyerUsageLimited: isBuyerUsageLimit(response),
         })
       } else {
         const maxVideoCostUsdc = videoRoute?.action === 'create' ? parseUsdcBaseUnits(maxVideoCostHeader) : null
@@ -6510,7 +6484,6 @@ export class BuyerProxy {
 
         return finishBufferedResponse(response, {
           telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute),
-          buyerUsageLimited: isBuyerUsageLimit(upstreamResponse),
         })
       }
     } catch (err) {
