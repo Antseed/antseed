@@ -1965,7 +1965,7 @@ function makeBuyerProxyWithPeers(
   now?: () => number,
   routingPreferences?: ModelRoutingPreferences,
   modelRoutingClient?: ModelRoutingClientApi,
-  options: Pick<BuyerProxyConfig, 'referencePrices'> = {},
+  options: Pick<BuyerProxyConfig, 'referencePrices' | 'hasExternalNetworkInterface' | 'probeConnectivity'> = {},
 ): BuyerProxy {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
@@ -8044,17 +8044,8 @@ function makeConnectivityProxy(
   clock: ReturnType<typeof makeTestClock>,
   hooks: Pick<BuyerProxyConfig, 'hasExternalNetworkInterface' | 'probeConnectivity'> = {},
 ): BuyerProxy {
-  const proxy = new BuyerProxy({
-    adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
-    port: 0,
-    dataDir: '/tmp/antseed-test',
-    node: { router: permissiveRouter() } as any,
-    now: clock.now,
-    ...hooks,
-  })
-  ;(proxy as any)._getPeers = async () => peers
+  const proxy = makeBuyerProxyWithPeers(peers, peers, permissiveRouter(), clock.now, undefined, undefined, hooks)
   ;(proxy as any)._cachedPeers = peers
-  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
   return proxy
 }
 
@@ -8384,4 +8375,125 @@ test('remote interface-down suppression does not block or roll back loopback pee
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': remote.peerId } }))
   assert.equal(healthOf(proxy, local)?.failureStreak, 3, 'remote interface-down rollback must skip loopback peers')
   assert.ok(healthOf(proxy, local)?.cooldownUntil > clock.now())
+})
+
+test('offline probe rollback after restart preserves a persisted seller 503 cooldown', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'antseed-probe-restart-'))
+  try {
+    const clock = makeTestClock()
+    const a = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+
+    // First process: seller A enters cooldown from 3 HTTP 503s and persists peerHealth to disk.
+    const first = new BuyerProxy({
+      adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+      port: 0,
+      dataDir,
+      hasExternalNetworkInterface: () => true,
+      probeConnectivity: async () => 'indeterminate',
+      node: { router: permissiveRouter() } as any,
+      now: clock.now,
+    })
+    ;(first as any)._getPeers = async () => [a]
+    ;(first as any)._cachedPeers = [a]
+    ;(first as any)._cacheLastUpdatedAtMs = Date.now()
+    ;(first as any)._rememberSuccessfulPeer('f'.repeat(40))
+    ;(first as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
+      jsonResponse(request.requestId, 503, { error: { message: 'upstream broken' } })
+    await failRepeatedly(first, a, clock, 3)
+    const savedCooldownUntil = healthOf(first, a)?.cooldownUntil ?? 0
+    assert.equal(healthOf(first, a)?.failureStreak, 3)
+    assert.ok(savedCooldownUntil > clock.now(), 'A should be cooling down from 503s before restart')
+    await first.stop()
+
+    // Second process (restart): hydrate saved cooldown, no corroborating success yet.
+    let resolveProbe!: (result: 'online' | 'offline' | 'indeterminate') => void
+    let probeCalls = 0
+    const second = new BuyerProxy({
+      adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+      port: 0,
+      dataDir,
+      hasExternalNetworkInterface: () => true,
+      probeConnectivity: () => {
+        probeCalls += 1
+        return new Promise((resolve) => { resolveProbe = resolve })
+      },
+      node: { router: permissiveRouter() } as any,
+      now: clock.now,
+    })
+    await (second as any)._hydratePeersFromStateFile()
+    ;(second as any)._getPeers = async () => [a]
+    ;(second as any)._cachedPeers = [a]
+    ;(second as any)._cacheLastUpdatedAtMs = Date.now()
+    assert.equal(healthOf(second, a)?.cooldownUntil, savedCooldownUntil, 'cooldown should hydrate after restart')
+
+    // A pinned transport timeout is suppressed by Gate 1a and starts a connectivity probe.
+    ;(second as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+    await invokeProxy(second, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
+    assert.equal(probeCalls, 1)
+
+    // Offline probe must not wipe the hydrated 503 cooldown that the timeout did not change.
+    resolveProbe('offline')
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(healthOf(second, a)?.failureStreak, 3, 'persisted 503 streak must stay intact after suppressed timeout + offline probe')
+    assert.equal(healthOf(second, a)?.cooldownUntil, savedCooldownUntil, 'persisted 503 cooldown deadline must be unchanged')
+
+    // Even if another peer later corroborates and a pinned timeout escalates A to streak 4,
+    // an offline probe rolls back only the timeout escalation and preserves the persisted 503 cooldown.
+    ;(second as any)._rememberSuccessfulPeer('f'.repeat(40))
+    clock.advance(11_000)
+    await invokeProxy(second, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
+    assert.equal(probeCalls, 2)
+    assert.equal(healthOf(second, a)?.failureStreak, 4)
+    resolveProbe('offline')
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(healthOf(second, a)?.failureStreak, 3, 'escalated timeout rollback must restore persisted 503 streak')
+    assert.equal(healthOf(second, a)?.cooldownUntil, savedCooldownUntil, 'escalated timeout rollback must restore persisted 503 cooldown')
+    await second.stop()
+  } finally {
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('external DHT offline probe does not start for, roll back, or suppress loopback peer failures', async () => {
+  const clock = makeTestClock()
+  const remote = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const local = makeConnectivityPeer('b', '127.0.0.1:6882', 90)
+  let resolveProbe!: (result: 'online' | 'offline' | 'indeterminate') => void
+  let probeCalls = 0
+  const proxy = makeConnectivityProxy([remote, local], clock, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: () => {
+      probeCalls += 1
+      return new Promise((resolve) => { resolveProbe = resolve })
+    },
+  })
+  // Corroboration >10s ago (inside 10m window, outside 10s fresh proof-of-life).
+  ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
+  clock.advance(60_000)
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Connection refused') }
+
+  // Failing loopback seller must NOT trigger an external DHT probe, and must escalate normally.
+  await failRepeatedly(proxy, local, clock, 3)
+  assert.equal(probeCalls, 0, 'loopback failures must not trigger an external DHT probe')
+  const localCooldownUntil = healthOf(proxy, local)?.cooldownUntil ?? 0
+  assert.equal(healthOf(proxy, local)?.failureStreak, 3)
+  assert.ok(localCooldownUntil > clock.now(), 'loopback seller should enter cooldown')
+
+  // Now a remote seller fails and the external DHT probe returns offline.
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': remote.peerId } }))
+  assert.equal(probeCalls, 1)
+  assert.equal(typeof resolveProbe, 'function')
+  resolveProbe('offline')
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.equal(healthOf(proxy, remote)?.failureStreak, 0, 'remote failure should be rolled back')
+  assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, 'connectivity-probe-offline')
+  assert.equal(healthOf(proxy, local)?.failureStreak, 3, 'offline DHT probe must not roll back loopback cooldown')
+  assert.equal(healthOf(proxy, local)?.cooldownUntil, localCooldownUntil)
+
+  // Subsequent loopback failures during connectivity-probe-offline suppression must still escalate.
+  clock.advance(5_000)
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': local.peerId } }))
+  assert.equal(healthOf(proxy, local)?.failureStreak, 4, 'loopback failures must bypass connectivity-probe-offline suppression')
+  assert.equal(probeCalls, 1, 'subsequent loopback failure must not start another DHT probe')
 })

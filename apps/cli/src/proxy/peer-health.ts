@@ -112,7 +112,7 @@ export function recordPeerFailureEntry(
     || now < prev.lastFailureAt
     // A cooldown can outlast the window. A failure while it is live continues
     // the streak, so a peer that is still failing is not released early.
-    || (now - prev.lastFailureAt > PEER_HEALTH_WINDOW_MS && !isCoolingDown(prev, now))
+    || (!isWithinPeerFailureWindow(prev.lastFailureAt, now) && !isCoolingDown(prev, now))
 
   const failureStreak = windowLapsed ? 1 : prev.failureStreak + 1
   const cooldownMs = computeCooldownMs(failureStreak)
@@ -157,6 +157,11 @@ export function resetPeerFailureStreak(entry: PeerHealthEntry): PeerHealthEntry 
     episodeStartedAt: 0,
     cooldownUntil: 0,
   }
+}
+
+/** Whether `at` falls within the active failure-streak window relative to `now`. */
+export function isWithinPeerFailureWindow(at: number, now: number): boolean {
+  return at > 0 && at <= now && now - at <= PEER_HEALTH_WINDOW_MS
 }
 
 export function isCoolingDown(entry: PeerHealthEntry | undefined, now: number): boolean {

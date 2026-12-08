@@ -162,11 +162,11 @@ import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSwe
 import { DepositLog, type DepositLogEntry } from './deposit-log.js'
 import {
   PEER_HEALTH_MAX_ENTRIES,
-  PEER_HEALTH_WINDOW_MS,
   recordPeerFailureEntry,
   clearPeerHealthEntry,
   markPeerAnswered,
   resetPeerFailureStreak,
+  isWithinPeerFailureWindow,
   isCoolingDown,
   parsePersistedPeerHealth,
   prunePeerHealth,
@@ -177,7 +177,9 @@ import {
 } from './peer-health.js'
 import {
   PeerAttributionTracker,
+  CORRELATION_WINDOW_MS,
   HEARTBEAT_MS,
+  ROLLBACK_LOOKBACK_MS,
   CONNECTIVITY_PROBE_MIN_INTERVAL_MS,
   CONNECTIVITY_PROBE_TIMEOUT_MS,
   hasExternalNetworkInterface,
@@ -857,6 +859,12 @@ type PendingProbeReplay = {
   peerHost?: string
   at: number
   priorLastFailureAt: number
+}
+
+type TransportEscalationRecord = {
+  at: number
+  /** Peer health before this transport escalation, or null when the peer had no active streak/cooldown. */
+  before: PeerHealthEntry | null
 }
 
 /** Request-local inputs shared by direct inference and recommendation-based dispatch. */
@@ -1627,12 +1635,11 @@ export class BuyerProxy {
   private readonly _now: () => number
   private readonly _hasExternalNetworkInterface: () => boolean
   private readonly _probeConnectivity: NonNullable<BuyerProxyConfig['probeConnectivity']>
-  private _connectivityProbeInFlight: Promise<void> | null = null
-  private _probeShortCircuitedOnline = false
+  private _activeConnectivityProbe: { startedAt: number; reachedPeer: boolean } | null = null
   private _lastConnectivityProbeStartedAt = 0
   private readonly _pendingProbeReplay = new Map<string, PendingProbeReplay>()
-  /** Most recent health entry from a seller-proven failure (`fault: 'peer'`), preserved across transport-outage rollbacks. */
-  private readonly _lastVerifiedSellerHealth = new Map<string, PeerHealthEntry>()
+  /** Pre-episode health snapshots for transport failures that actually escalated, used by transport-outage rollbacks. */
+  private readonly _transportEscalations = new Map<string, TransportEscalationRecord[]>()
   private _stopped = false
   private readonly _referencePrices: ReferencePriceSource
   /** Latest relayer receipt per sweep authNonce, for CLI progress polling. */
@@ -2755,8 +2762,9 @@ export class BuyerProxy {
 
   async stop(): Promise<void> {
     this._stopped = true
+    this._activeConnectivityProbe = null
     this._pendingProbeReplay.clear()
-    this._lastVerifiedSellerHealth.clear()
+    this._transportEscalations.clear()
     this._teeVerification.close()
     await this._teeControl.close()
     if (this._stateWatchDebounce) {
@@ -3180,13 +3188,26 @@ export class BuyerProxy {
     return parsePublicAddress(cached.publicAddress)?.host
   }
 
-  private _rememberVerifiedSellerHealth(peerId: string, entry: PeerHealthEntry): void {
-    this._lastVerifiedSellerHealth.delete(peerId)
-    this._lastVerifiedSellerHealth.set(peerId, { ...entry })
-    while (this._lastVerifiedSellerHealth.size > PEER_HEALTH_MAX_ENTRIES) {
-      const oldest = this._lastVerifiedSellerHealth.keys().next()
+  private _recordTransportEscalation(
+    peerId: string,
+    previous: PeerHealthEntry | undefined,
+    now: number,
+  ): void {
+    const retentionMs = CORRELATION_WINDOW_MS + ROLLBACK_LOOKBACK_MS
+    const existing = this._transportEscalations.get(peerId)
+    const retained = existing
+      ? existing.filter((item) => item.at <= now && now - item.at <= retentionMs)
+      : []
+    const before = previous && (previous.failureStreak > 0 || previous.cooldownUntil > 0)
+      ? { ...previous }
+      : null
+    retained.push({ at: now, before })
+    this._transportEscalations.delete(peerId)
+    this._transportEscalations.set(peerId, retained)
+    while (this._transportEscalations.size > PEER_HEALTH_MAX_ENTRIES) {
+      const oldest = this._transportEscalations.keys().next()
       if (oldest.done) break
-      this._lastVerifiedSellerHealth.delete(oldest.value)
+      this._transportEscalations.delete(oldest.value)
     }
   }
 
@@ -3197,7 +3218,7 @@ export class BuyerProxy {
     replayEntry?: PendingProbeReplay,
   ): void {
     if (this._stopped) return
-    if (this._connectivityProbeInFlight) {
+    if (this._activeConnectivityProbe) {
       if (replayEntry) this._pendingProbeReplay.set(peerId, replayEntry)
       return
     }
@@ -3211,8 +3232,6 @@ export class BuyerProxy {
 
     if (replayEntry) this._pendingProbeReplay.set(peerId, replayEntry)
     this._lastConnectivityProbeStartedAt = now
-    this._probeShortCircuitedOnline = false
-    const probeStartedAt = now
 
     let rawProbe: Promise<ConnectivityProbeResult>
     try {
@@ -3224,20 +3243,19 @@ export class BuyerProxy {
       rawProbe = Promise.resolve('indeterminate')
     }
 
-    const probePromise = rawProbe
+    const probe = { startedAt: now, reachedPeer: false }
+    this._activeConnectivityProbe = probe
+    void rawProbe
       .catch((): ConnectivityProbeResult => 'indeterminate')
       .then((result) => {
         try {
-          if (this._connectivityProbeInFlight === probePromise) {
-            this._connectivityProbeInFlight = null
-          }
-          this._settleConnectivityProbe(result, probeStartedAt)
+          if (this._activeConnectivityProbe !== probe) return
+          this._activeConnectivityProbe = null
+          this._settleConnectivityProbe(probe.reachedPeer ? 'online' : result, probe.startedAt)
         } catch (err) {
           log(`Connectivity probe settle failed: ${err instanceof Error ? err.message : String(err)}`)
         }
       })
-
-    this._connectivityProbeInFlight = probePromise
   }
 
   private _settleConnectivityProbe(result: ConnectivityProbeResult, probeStartedAt: number): void {
@@ -3246,8 +3264,9 @@ export class BuyerProxy {
       return
     }
 
-    if (this._probeShortCircuitedOnline || result === 'online') {
-      this._attribution.recordProbeSuccess(this._now())
+    const now = this._now()
+    if (result === 'online') {
+      this._attribution.recordProbeSuccess(now)
       this._replayProbeFailures()
       return
     }
@@ -3255,12 +3274,14 @@ export class BuyerProxy {
     this._pendingProbeReplay.clear()
     if (result === 'offline') {
       const { rollbackPeerIds } = this._attribution.recordConnectivityOutage(
-        this._now(),
+        now,
         'connectivity-probe-offline',
         probeStartedAt,
       )
       if (rollbackPeerIds.length > 0) {
-        this._rollbackPeerHealth(rollbackPeerIds, 'buyer connectivity probe failed', { preserveVerifiedSellerHealth: true })
+        this._rollbackPeerHealth(rollbackPeerIds, 'buyer connectivity probe failed', {
+          rollbackFrom: Math.min(probeStartedAt, now) - ROLLBACK_LOOKBACK_MS,
+        })
       }
     }
   }
@@ -3316,17 +3337,28 @@ export class BuyerProxy {
     if (verdict.escalate) {
       this._pendingProbeReplay.delete(peerId)
       if (fault === 'peer') {
-        this._rememberVerifiedSellerHealth(peerId, entry)
+        this._transportEscalations.delete(peerId)
+      } else if (
+        previous === undefined
+        || entry.failureStreak !== previous.failureStreak
+        || entry.cooldownUntil !== previous.cooldownUntil
+        || entry.episodeStartedAt !== previous.episodeStartedAt
+      ) {
+        this._recordTransportEscalation(peerId, previous, now)
       }
     }
 
     if (networkOffline) {
       const outage = this._attribution.recordConnectivityOutage(now, 'network-interface-down', now)
       if (outage.rollbackPeerIds.length > 0) {
-        this._rollbackPeerHealth(outage.rollbackPeerIds, 'network interface down', { preserveVerifiedSellerHealth: true })
+        this._rollbackPeerHealth(outage.rollbackPeerIds, 'network interface down', {
+          rollbackFrom: now - ROLLBACK_LOOKBACK_MS,
+        })
       }
     } else if (rollbackPeerIds.length > 0) {
-      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', { preserveVerifiedSellerHealth: true })
+      this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', {
+        rollbackFrom: now - CORRELATION_WINDOW_MS,
+      })
     }
 
     if (verdict.escalate && isCoolingDown(entry, now)) {
@@ -3352,9 +3384,10 @@ export class BuyerProxy {
     )
     if (
       isTransportFailure
+      && !isLoopback
       && !networkOffline
       && !alreadyOutageSuppressed
-      && !this._attribution.hasFreshOtherPeerSuccess(peerId, now)
+      && !this._attribution.hasFreshConnectivityProof(peerId, now)
     ) {
       const replayEntry: PendingProbeReplay | undefined = !verdict.escalate && verdict.suppressedBy === 'no-corroborating-success'
         ? {
@@ -3419,39 +3452,52 @@ export class BuyerProxy {
   private _rollbackPeerHealth(
     peerIds: readonly string[],
     why: string,
-    { preserveVerifiedSellerHealth = false }: { preserveVerifiedSellerHealth?: boolean } = {},
+    { rollbackFrom }: { rollbackFrom?: number } = {},
   ): void {
     const now = this._now()
     let changed = false
     for (const peerId of peerIds) {
       const entry = this._peerHealth.get(peerId)
-      if (!preserveVerifiedSellerHealth) {
-        this._lastVerifiedSellerHealth.delete(peerId)
+      if (rollbackFrom === undefined) {
+        this._transportEscalations.delete(peerId)
+        if (!entry || (entry.failureStreak === 0 && entry.cooldownUntil === 0)) continue
+        this._peerHealth.set(peerId, resetPeerFailureStreak(entry))
+        changed = true
+        continue
       }
+
+      const history = this._transportEscalations.get(peerId)
+      if (!history || history.length === 0) continue
+      const firstIdx = history.findIndex((item) => item.at >= rollbackFrom && item.at <= now)
+      if (firstIdx === -1) continue
+
+      const preEpisode = history[firstIdx]!.before
+      const kept = history.slice(0, firstIdx)
+      if (kept.length > 0) {
+        this._transportEscalations.set(peerId, kept)
+      } else {
+        this._transportEscalations.delete(peerId)
+      }
+
       if (!entry || (entry.failureStreak === 0 && entry.cooldownUntil === 0)) continue
 
-      if (preserveVerifiedSellerHealth) {
-        const verified = this._lastVerifiedSellerHealth.get(peerId)
-        const verifiedActive = verified !== undefined
-          && (isCoolingDown(verified, now)
-            || (verified.lastFailureAt > 0 && verified.lastFailureAt <= now && now - verified.lastFailureAt <= PEER_HEALTH_WINDOW_MS))
-        if (verifiedActive) {
-          const restored: PeerHealthEntry = {
-            ...verified,
-            lastSuccessAt: Math.max(verified.lastSuccessAt, entry.lastSuccessAt),
-          }
-          if (
-            restored.failureStreak !== entry.failureStreak
-            || restored.cooldownUntil !== entry.cooldownUntil
-            || restored.episodeStartedAt !== entry.episodeStartedAt
-            || restored.lastReason !== entry.lastReason
-          ) {
-            this._peerHealth.set(peerId, restored)
-            changed = true
-          }
-          continue
+      const preEpisodeActive = preEpisode !== null
+        && (isCoolingDown(preEpisode, now) || isWithinPeerFailureWindow(preEpisode.lastFailureAt, now))
+      if (preEpisodeActive) {
+        const restored: PeerHealthEntry = {
+          ...preEpisode,
+          lastSuccessAt: Math.max(preEpisode.lastSuccessAt, entry.lastSuccessAt),
         }
-        this._lastVerifiedSellerHealth.delete(peerId)
+        if (
+          restored.failureStreak !== entry.failureStreak
+          || restored.cooldownUntil !== entry.cooldownUntil
+          || restored.episodeStartedAt !== entry.episodeStartedAt
+          || restored.lastReason !== entry.lastReason
+        ) {
+          this._peerHealth.set(peerId, restored)
+          changed = true
+        }
+        continue
       }
 
       this._peerHealth.set(peerId, resetPeerFailureStreak(entry))
@@ -3496,7 +3542,7 @@ export class BuyerProxy {
    */
   private _rememberSuccessfulPeer(peerId: string): void {
     this._pendingProbeReplay.delete(peerId)
-    this._lastVerifiedSellerHealth.delete(peerId)
+    this._transportEscalations.delete(peerId)
     const now = this._now()
     this._rememberReachedPeer(peerId, now)
 
@@ -3523,8 +3569,8 @@ export class BuyerProxy {
    */
   private _rememberReachedPeer(peerId: string, now: number): void {
     this._attribution.recordSuccess(peerId, now)
-    if (this._connectivityProbeInFlight) {
-      this._probeShortCircuitedOnline = true
+    if (this._activeConnectivityProbe) {
+      this._activeConnectivityProbe.reachedPeer = true
     }
 
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)

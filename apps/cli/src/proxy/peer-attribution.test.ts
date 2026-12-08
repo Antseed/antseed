@@ -233,8 +233,8 @@ test('recordProbeSuccess vouches for Gate 1a after idle and clears connectivity-
 
   tracker.recordProbeSuccess(1_003_000)
   assert.equal(tracker.isBuyerHealthy(1_003_500), true)
-  assert.equal(tracker.hasFreshOtherPeerSuccess(A, 1_003_500), true)
-  assert.equal(tracker.hasFreshOtherPeerSuccess(A, 1_003_000 + FRESH_PROOF_OF_LIFE_MS + 1), false)
+  assert.equal(tracker.hasFreshConnectivityProof(A, 1_003_500), true)
+  assert.equal(tracker.hasFreshConnectivityProof(A, 1_003_000 + FRESH_PROOF_OF_LIFE_MS + 1), false)
   assert.deepEqual(fail(tracker, A, 1_004_000).verdict, { escalate: true })
 })
 
@@ -298,35 +298,37 @@ test('Gate 1b counts only transport failures and excludes fault:peer 5xx/408 mar
   assert.equal(thirdTransport.rollbackPeerIds.includes(A), false)
 })
 
-test('loopback routes bypass network-interface-down suppression and rollback while keeping Gates 1b and 1c', () => {
-  const tracker = new PeerAttributionTracker()
-  tracker.recordSuccess(D, 1_000_000)
+test('loopback routes bypass external connectivity outage suppression and rollback while keeping Gates 1b and 1c', () => {
+  for (const reason of ['network-interface-down', 'connectivity-probe-offline'] as const) {
+    const tracker = new PeerAttributionTracker()
+    tracker.recordSuccess(D, 1_000_000)
 
-  // Loopback peer fails first; then remote interface-down outage must not roll it back.
-  assert.deepEqual(
-    tracker.classify({ peerId: A, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_001_000 }).verdict,
-    { escalate: true },
-  )
-  const outage = tracker.recordConnectivityOutage(1_002_000, 'network-interface-down', 1_002_000)
-  assert.deepEqual(outage.rollbackPeerIds, [])
+    // Loopback peer fails first; then remote connectivity outage must not roll it back.
+    assert.deepEqual(
+      tracker.classify({ peerId: A, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_001_000 }).verdict,
+      { escalate: true },
+    )
+    const outage = tracker.recordConnectivityOutage(1_002_000, reason, 1_002_000)
+    assert.deepEqual(outage.rollbackPeerIds, [])
 
-  // During network-interface-down suppression, remote fails are suppressed while loopback still escalates.
-  assert.deepEqual(
-    tracker.classify({ peerId: B, reasonEscalates: true, fault: 'unknown', loopback: false, now: 1_003_000 }).verdict,
-    { escalate: false, suppressedBy: 'network-interface-down' },
-  )
-  assert.deepEqual(
-    tracker.classify({ peerId: A, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_003_100 }).verdict,
-    { escalate: true },
-  )
+    // During external outage suppression, remote fails are suppressed while loopback still escalates.
+    assert.deepEqual(
+      tracker.classify({ peerId: B, reasonEscalates: true, fault: 'unknown', loopback: false, now: 1_003_000 }).verdict,
+      { escalate: false, suppressedBy: reason },
+    )
+    assert.deepEqual(
+      tracker.classify({ peerId: A, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_003_100 }).verdict,
+      { escalate: true },
+    )
 
-  // Gate 1c (suspend) still suppresses loopback peers.
-  assert.equal(tracker.onHeartbeat(1_003_200), null)
-  const wake = 1_003_200 + HEARTBEAT_MS + SUSPEND_JUMP_MS + 1_000
-  const wakeResult = tracker.onHeartbeat(wake)
-  assert.ok(wakeResult)
-  assert.deepEqual(
-    tracker.classify({ peerId: A, reasonEscalates: true, fault: 'unknown', loopback: true, now: wake + 100 }).verdict,
-    { escalate: false, suppressedBy: 'suspend-detected' },
-  )
+    // Gate 1c (suspend) still suppresses loopback peers.
+    assert.equal(tracker.onHeartbeat(1_003_200), null)
+    const wake = 1_003_200 + HEARTBEAT_MS + SUSPEND_JUMP_MS + 1_000
+    const wakeResult = tracker.onHeartbeat(wake)
+    assert.ok(wakeResult)
+    assert.deepEqual(
+      tracker.classify({ peerId: A, reasonEscalates: true, fault: 'unknown', loopback: true, now: wake + 100 }).verdict,
+      { escalate: false, suppressedBy: 'suspend-detected' },
+    )
+  }
 })

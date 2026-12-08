@@ -123,6 +123,21 @@ function parseEndpoint(value: unknown): DHTPeerEndpoint | null {
   return { host, port };
 }
 
+function collectUniqueEndpoints(
+  nodes: readonly unknown[],
+  accept: (node: DHTPeerEndpoint, key: string) => boolean = () => true,
+): DHTPeerEndpoint[] {
+  const unique = new Map<string, DHTPeerEndpoint>();
+  for (const value of nodes) {
+    const node = parseEndpoint(value);
+    if (!node) continue;
+    const key = endpointKey(node);
+    if (!accept(node, key)) continue;
+    unique.set(key, node);
+  }
+  return [...unique.values()];
+}
+
 /**
  * Picks up to `max` valid IPv4 nodes, spread evenly over the list. A routing
  * table lists its nodes bucket by bucket, so the pick spans the ID space
@@ -133,16 +148,10 @@ export function pickKnownNodes(
   options: { exclude?: ReadonlySet<string>; allowPrivateIPs?: boolean; max?: number } = {},
 ): DHTPeerEndpoint[] {
   const max = options.max ?? MAX_KNOWN_NODES;
-  const unique = new Map<string, DHTPeerEndpoint>();
-  for (const value of nodes) {
-    const node = parseEndpoint(value);
-    if (!node) continue;
-    const key = endpointKey(node);
-    if (options.exclude?.has(key)) continue;
-    if (!options.allowPrivateIPs && !isPublicIP(node.host)) continue;
-    unique.set(key, node);
-  }
-  const candidates = [...unique.values()];
+  const candidates = collectUniqueEndpoints(
+    nodes,
+    (node, key) => !options.exclude?.has(key) && (options.allowPrivateIPs || isPublicIP(node.host)),
+  );
   if (candidates.length <= max) return candidates;
   const step = candidates.length / max;
   return Array.from({ length: max }, (_, i) => candidates[Math.floor(i * step)]!);
@@ -552,7 +561,7 @@ export class DHTNode {
     const sampleSize = typeof options.sampleSize === "number" && Number.isFinite(options.sampleSize)
       ? Math.max(1, Math.trunc(options.sampleSize))
       : 4;
-    const excluded = options.excludeHost?.trim().toLowerCase();
+    const excluded = options.excludeHost?.trim();
 
     let rawNodes: unknown;
     try {
@@ -564,15 +573,9 @@ export class DHTNode {
       return Promise.resolve("indeterminate");
     }
 
-    const byEndpoint = new Map<string, DHTPeerEndpoint>();
-    for (const raw of rawNodes) {
-      const endpoint = parseEndpoint(raw);
-      if (!endpoint) continue;
-      if (excluded && endpoint.host.toLowerCase() === excluded) continue;
-      byEndpoint.set(endpointKey(endpoint), endpoint);
-    }
-
-    const allCandidates = shuffle([...byEndpoint.values()]);
+    const allCandidates = shuffle(
+      collectUniqueEndpoints(rawNodes, (node) => !excluded || node.host !== excluded),
+    );
     if (allCandidates.length === 0) {
       return Promise.resolve("indeterminate");
     }
@@ -582,9 +585,8 @@ export class DHTNode {
     const distinctHosts: DHTPeerEndpoint[] = [];
     const seenHosts = new Set<string>();
     for (const candidate of allCandidates) {
-      const hostKey = candidate.host.toLowerCase();
-      if (seenHosts.has(hostKey)) continue;
-      seenHosts.add(hostKey);
+      if (seenHosts.has(candidate.host)) continue;
+      seenHosts.add(candidate.host);
       distinctHosts.push(candidate);
     }
     const pool = distinctHosts.length <= 1 && allCandidates.length > 1 ? allCandidates : distinctHosts;

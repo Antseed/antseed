@@ -114,7 +114,7 @@ export type AttributionInput = {
   fault?: 'buyer' | 'peer' | 'unknown'
   /** True when the OS reports no external network interface. */
   networkOffline?: boolean
-  /** True when the peer is on a loopback host (exempt from external interface-down suppression and rollback). */
+  /** True when the peer is on a loopback host (exempt from external connectivity outage suppression and rollback). */
   loopback?: boolean
   now: number
 }
@@ -172,18 +172,18 @@ export class PeerAttributionTracker {
   }
 
   /**
-   * Whether another peer (or an active reachability probe) proved the buyer is
+   * Whether another peer or an active reachability probe proved the buyer is
    * online recently enough to skip probing again.
    */
-  hasFreshOtherPeerSuccess(failedPeerId: string, now: number): boolean {
+  hasFreshConnectivityProof(failedPeerId: string, now: number): boolean {
     return this._hasConnectivityProof(failedPeerId, now, FRESH_PROOF_OF_LIFE_MS)
   }
 
   /**
    * Suppress transport-failure escalation after an OS link-down or offline probe
    * signal, and return peers with recent transport failures to roll back.
-   * Non-transport marks (e.g. HTTP 5xx where a seller answered) are preserved,
-   * and loopback marks are excluded from external interface-down rollbacks.
+   * Non-transport marks (e.g. HTTP 5xx where a seller answered) and loopback
+   * marks are preserved across external connectivity outages.
    */
   recordConnectivityOutage(
     now: number,
@@ -200,8 +200,7 @@ export class PeerAttributionTracker {
     const rollbackSet = new Set<string>()
     const kept: FailureMark[] = []
     for (const mark of this._recentFailures) {
-      const skipLoopback = reason === 'network-interface-down' && mark.loopback
-      if (mark.transport && !skipLoopback && mark.at >= untrustedFrom && mark.at <= now) {
+      if (mark.transport && !mark.loopback && mark.at >= untrustedFrom && mark.at <= now) {
         rollbackSet.add(mark.peerId)
       } else {
         kept.push(mark)
@@ -263,7 +262,9 @@ export class PeerAttributionTracker {
       }
     }
     if (now < this._suppressedUntil) {
-      if (!(loopback && this._lastSuppressedBy === 'network-interface-down')) {
+      const externalOutageOnly = this._lastSuppressedBy === 'network-interface-down'
+        || this._lastSuppressedBy === 'connectivity-probe-offline'
+      if (!(loopback && externalOutageOnly)) {
         return {
           verdict: { escalate: false, suppressedBy: this._lastSuppressedBy ?? 'correlated-failure' },
           rollbackPeerIds: [],
