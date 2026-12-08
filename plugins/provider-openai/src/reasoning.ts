@@ -2,9 +2,12 @@ import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import {
   asJsonObject,
   fetchUpstreamJson,
+  fillQuantizationCapability,
   fillReasoningCapabilities,
   namesReasoningLevel,
+  normalizeQuantizationLabel,
   OPENAI_LISTING_PROTOCOLS,
+  servicesAwaitingQuantization,
   servicesAwaitingReasoning,
   type UpstreamReasoning,
   warnUnreadListing,
@@ -33,6 +36,18 @@ export function modelEntryReasoning(entry: unknown): UpstreamReasoning | null {
     return { efforts: spec.reasoningEffortOptions, reasons: spec.supportsReasoning === true };
   }
   return null;
+}
+
+/**
+ * Quantization label of one model entry from an OpenAI-compatible `/models`
+ * listing: top-level `quantization` or Venice's `model_spec.capabilities.quantization`.
+ * Null when absent, a placeholder like `"unknown"` / `"not-available"`, or invalid.
+ */
+export function modelEntryQuantization(entry: unknown): string | null {
+  const model = asJsonObject(entry);
+  if (!model) return null;
+  return normalizeQuantizationLabel(model.quantization)
+    ?? normalizeQuantizationLabel(asJsonObject(asJsonObject(model.model_spec)?.capabilities)?.quantization);
 }
 
 /**
@@ -82,6 +97,13 @@ function injectsThinkingOff(bodyInject: Record<string, unknown>): boolean {
     || kwargs?.thinking === false;
 }
 
+export function responsesNextToListing(listing: string, pathRewrite: Record<string, string> | undefined): boolean {
+  const rewrittenResponses: unknown = pathRewrite?.['/v1/responses'];
+  const responses = typeof rewrittenResponses === 'string' ? rewrittenResponses : '/v1/responses';
+  return listing.endsWith('/models')
+    && responses === `${listing.slice(0, -'/models'.length)}/responses`;
+}
+
 /**
  * The formats the listing describes as the relay serves them. None when there is
  * no listing to read ({@link modelsListingPath}), or when the body injection sets
@@ -96,27 +118,31 @@ function injectsThinkingOff(bodyInject: Record<string, unknown>): boolean {
 export function describedProtocols(pathRewrite: Record<string, string> | undefined, bodyInject: Record<string, unknown>): ServiceApiProtocol[] {
   const listing = modelsListingPath(pathRewrite);
   if (listing === null || Object.hasOwn(bodyInject, 'model') || injectsThinkingOff(bodyInject)) return [];
-  const rewrittenResponses: unknown = pathRewrite?.['/v1/responses'];
-  const responses = typeof rewrittenResponses === 'string' ? rewrittenResponses : '/v1/responses';
   const reasoning = asJsonObject(bodyInject.reasoning);
   const injectsResponsesEffort = Object.hasOwn(bodyInject, 'reasoning') && (!reasoning || Object.hasOwn(reasoning, 'effort'));
   const disablesVeniceThinking = asJsonObject(bodyInject.venice_parameters)?.disable_thinking === true;
-  const responsesNextToListing = listing.endsWith('/models')
-    && responses === `${listing.slice(0, -'/models'.length)}/responses`;
+  const responsesSameDeployment = responsesNextToListing(listing, pathRewrite);
   return OPENAI_LISTING_PROTOCOLS.filter((protocol) => (protocol === 'openai-responses'
-    ? responsesNextToListing && !injectsResponsesEffort
+    ? responsesSameDeployment && !injectsResponsesEffort
     : !Object.hasOwn(bodyInject, 'reasoning_effort') && !disablesVeniceThinking));
 }
 
 /** The fixed label the log names for the listing, whatever path it was read from. */
 const LISTING_LABEL = 'the model listing';
 
+export interface AnnounceUpstreamCapabilitiesOptions {
+  /** Services eligible for quantization fill; defaults to `services`. */
+  quantizationServices?: string[];
+  fetchImpl?: typeof fetch;
+}
+
 /**
- * Announce the reasoning efforts of chat services that the seller did not list
- * itself, from the upstream's own model listing, read once at start with the
- * relay's base URL, key and extra headers. Leaves capabilities unchanged when
- * the listing can't be read (and logs one line) or names no reasoning levels,
- * and makes no request when the listing's path would leave the base URL's origin.
+ * Announce the reasoning efforts and quantization of chat services that the
+ * seller did not set itself, from the upstream's own model listing, read once
+ * at start with the relay's base URL, key and extra headers. Leaves capabilities
+ * unchanged when the listing can't be read (and logs one line) or names no
+ * values, and makes no request when the listing's path would leave the base
+ * URL's origin.
  */
 export async function announceUpstreamReasoning(
   baseUrl: string,
@@ -126,21 +152,24 @@ export async function announceUpstreamReasoning(
   serviceApiProtocols: Record<string, ServiceApiProtocol[]> | undefined,
   serviceCapabilities: Record<string, ServiceCapabilities>,
   upstreamModelOf: (service: string) => string,
-  fetchImpl: typeof fetch = fetch,
+  options: AnnounceUpstreamCapabilitiesOptions = {},
 ): Promise<void> {
-  const pending = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
-  if (pending.length === 0) return;
+  const { quantizationServices = services, fetchImpl = fetch } = options;
+  const pendingReasoning = servicesAwaitingReasoning(services, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
+  const pendingQuantization = servicesAwaitingQuantization(quantizationServices, serviceApiProtocols, serviceCapabilities, OPENAI_LISTING_PROTOCOLS);
+  if (pendingReasoning.length === 0 && pendingQuantization.length === 0) return;
+  const warnSubject = pendingReasoning.length > 0 ? 'reasoning efforts' : 'quantization';
   // Without a listing `describedProtocols` describes nothing, so the plugin sets no fill.
   const path = modelsListingPath(pathRewrite);
   if (path === null) return;
   const url = modelsListingUrl(baseUrl, path);
   if (url === null) {
-    warnUnreadListing(baseUrl, `${LISTING_LABEL} (its path rewrite is not a path on the base URL)`);
+    warnUnreadListing(baseUrl, `${LISTING_LABEL} (its path rewrite is not a path on the base URL)`, warnSubject);
     return;
   }
   const listing = await fetchUpstreamJson(url, { headers }, fetchImpl);
   if (listing === undefined) {
-    warnUnreadListing(baseUrl, LISTING_LABEL);
+    warnUnreadListing(baseUrl, LISTING_LABEL, warnSubject);
     return;
   }
   const entries = asJsonObject(listing)?.data;
@@ -151,7 +180,10 @@ export async function announceUpstreamReasoning(
     const id = asJsonObject(entry)?.id;
     if (typeof id === 'string' && !byId.has(id)) byId.set(id, entry);
   }
-  for (const service of pending) {
+  for (const service of pendingReasoning) {
     fillReasoningCapabilities(serviceCapabilities, service, modelEntryReasoning(byId.get(upstreamModelOf(service))));
+  }
+  for (const service of pendingQuantization) {
+    fillQuantizationCapability(serviceCapabilities, service, modelEntryQuantization(byId.get(upstreamModelOf(service))));
   }
 }

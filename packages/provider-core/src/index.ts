@@ -53,3 +53,8 @@ export {
   warnUnreadListing,
   type UpstreamReasoning,
 } from './upstream-reasoning.js';
+export {
+  fillQuantizationCapability,
+  normalizeQuantizationLabel,
+  servicesAwaitingQuantization,
+} from './upstream-quantization.js';

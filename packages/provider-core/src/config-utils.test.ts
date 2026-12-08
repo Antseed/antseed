@@ -133,6 +133,13 @@ describe('parseServiceCapabilitiesJson', () => {
       expect(() => parseServiceCapabilitiesJson(JSON.stringify({ model: caps }))).toThrow('reasoningEfforts');
     }
   });
+  it('preserves and validates maxPromptTokens and quantization', () => {
+    const capabilities = { model: { contextWindow: 131072, maxPromptTokens: 4000, quantization: 'q4_k_m' } };
+    expect(parseServiceCapabilitiesJson(JSON.stringify(capabilities))).toEqual(capabilities);
+    expect(() => parseServiceCapabilitiesJson(JSON.stringify({ model: { maxPromptTokens: 0 } }))).toThrow('maxPromptTokens');
+    expect(() => parseServiceCapabilitiesJson(JSON.stringify({ model: { quantization: 'FP8' } }))).toThrow('quantization');
+    expect(() => parseServiceCapabilitiesJson(JSON.stringify({ model: { quantization: 'fp 8' } }))).toThrow('quantization');
+  });
   it('returns undefined for empty input', () => {
     expect(parseServiceCapabilitiesJson(undefined)).toBeUndefined();
     expect(parseServiceCapabilitiesJson('{}')).toBeUndefined();

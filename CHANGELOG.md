@@ -6,6 +6,9 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+- Peer metadata v20 carries per-service `capabilities.maxPromptTokens` and `capabilities.quantization` (`@antseed/protocol`, `@antseed/node`, `@antseed/provider-core`, `@antseed/provider-local-llm`, `@antseed/provider-openai`, CLI). `maxPromptTokens` announces the largest prompt a seller accepts for a service — a seller policy distinct from `contextWindow` (the model's capability) and usually smaller on a free or size-limited tier — as an advisory hint buyers may pre-validate against while the seller or upstream remains the authority. `quantization` announces an opaque lowercase weight precision or quantization label for the served model (for example `bf16`, `fp8`, `int4`, `q4_k_m`, `f16`). On the wire, `maxPromptTokens` uses value bit 6 plus a trailing `uint32`, and value bit 7 introduces an extensible capability flags byte whose bit 0 carries `quantization`, leaving v10–v19 signed bytes unchanged and serving older documents with these fields dropped and the service kept. Sellers can set both in the service capabilities config (`ANTSEED_SERVICE_CAPABILITIES_JSON` / `capabilities`) and the `antseed seller setup` wizard, and `provider-local-llm` (Ollama `/api/show`) and `provider-openai` (`/v1/models` and Venice `model_spec.capabilities.quantization`) auto-fill `quantization` at seller start when unset. Same-name provider capability reconciliation now restores only disagreeing fields so an agreed fill (such as `reasoningEfforts`) is kept when another field (such as `quantization`) differs. `@antseed/node` exports `PROMPT_LIMIT_METADATA_VERSION` and `QUANTIZATION_METADATA_VERSION`, and `METADATA_VERSION` is now 20. Docs: protocol spec **Discovery**.
+
 ## 2026-12-08 — CLI 0.1.277, Desktop 0.2.109
 
 ### Packages

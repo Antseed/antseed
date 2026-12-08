@@ -15,6 +15,7 @@ import {
   parseServiceAliasMap,
   parseServicePricingJson,
   OPENAI_LISTING_PROTOCOLS,
+  servicesAwaitingQuantization,
   servicesAwaitingReasoning,
   stripRelayRequestHeaders,
   upstreamModelOf,
@@ -22,7 +23,7 @@ import {
 import type { ServiceApiProtocol, ServiceCapabilities } from '@antseed/node';
 import { VeniceImageEditProvider } from './venice-image-edit.js';
 import { announceVeniceSpeechVoices, withSpeechServiceCapabilityDefaults } from './speech.js';
-import { announceUpstreamReasoning, describedProtocols } from './reasoning.js';
+import { announceUpstreamReasoning, describedProtocols, modelsListingPath, responsesNextToListing } from './reasoning.js';
 
 const SPECIAL_OPENAI_COMPAT_PROVIDERS = ['openrouter', 'venice'] as const;
 type OpenAiCompatFlavor = 'generic' | (typeof SPECIAL_OPENAI_COMPAT_PROVIDERS)[number];
@@ -236,7 +237,7 @@ const plugin: AntseedProviderPlugin = {
     { key: 'ANTSEED_CACHED_INPUT_USD_PER_MILLION', label: 'Cached Input Price', type: 'number', required: false, description: 'Cached input price in USD per 1M tokens (defaults to input price)' },
     { key: 'ANTSEED_SERVICE_PRICING_JSON', label: 'Service Pricing JSON', type: 'string', required: false, description: 'Per-service pricing JSON' },
     { key: 'ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON', label: 'Service Unit Billing Models JSON', type: 'string', required: false, description: 'Per-service/protocol unit billing model JSON' },
-    { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Service Capabilities JSON', type: 'string', required: false, description: 'Per-service model capability JSON (contextWindow, maxOutputTokens, inputs, outputs, reasoning, toolUse, structuredOutput, supportedParameters)' },
+    { key: 'ANTSEED_SERVICE_CAPABILITIES_JSON', label: 'Service Capabilities JSON', type: 'string', required: false, description: 'Per-service model capability JSON (contextWindow, maxPromptTokens, maxOutputTokens, quantization, inputs, outputs, reasoning, reasoningEfforts, toolUse, structuredOutput, supportedParameters)' },
     { key: 'ANTSEED_SERVICE_EXTRA_PROTOCOLS_JSON', label: 'Service Extra Protocols JSON', type: 'string', required: false, description: 'Per-text-service extra protocols: openai-responses and anthropic-messages (in addition to openai-chat-completions)' },
     { key: 'ANTSEED_MAX_CONCURRENCY', label: 'Max Concurrency', type: 'number', required: false, default: 10, description: 'Max concurrent requests' },
     { key: 'ANTSEED_ALLOWED_SERVICES', label: 'Allowed Services', type: 'string[]', required: false, description: 'Service allow-list' },
@@ -312,18 +313,28 @@ const plugin: AntseedProviderPlugin = {
     // Venice publishes its levels for `reasoning_effort`, so on Venice they describe Chat Completions only.
     const described = describedProtocols(pathRewrite, bodyInject)
       .filter((protocol) => flavor !== 'venice' || protocol === 'openai-chat-completions');
-    const reasoningServices = allowedServices.filter((service) => (serviceApiProtocols?.[service] ?? []).every((protocol) => described.includes(protocol))
-      && !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
-    // Venice lists them in `model_spec.capabilities`. OpenRouter lists levels per model but not per host,
+    const primaryOnlyServices = allowedServices.filter((service) => !fallbackUpstreams?.some((fallback) => fallbackServesService(fallback, service)));
+    const reasoningServices = primaryOnlyServices.filter((service) => (serviceApiProtocols?.[service] ?? []).every((protocol) => described.includes(protocol)));
+    const listingPath = Object.hasOwn(bodyInject, 'model') ? null : modelsListingPath(pathRewrite);
+    const quantizationServices = listingPath === null
+      ? []
+      : primaryOnlyServices.filter((service) => {
+          const protocols = serviceApiProtocols?.[service] ?? [];
+          return !protocols.includes('openai-responses') || responsesNextToListing(listingPath, pathRewrite);
+        });
+    // Venice lists reasoning and quantization in `model_spec`. OpenRouter lists per model but not per host,
     // so its catalogue is not read.
-    const fillsReasoning = (flavor === 'generic' || flavor === 'venice')
-      && servicesAwaitingReasoning(reasoningServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0;
+    const readsListing = flavor === 'generic' || flavor === 'venice';
+    const fillsCapabilities = readsListing && (
+      servicesAwaitingReasoning(reasoningServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0
+      || servicesAwaitingQuantization(quantizationServices, serviceApiProtocols, configuredCapabilities, OPENAI_LISTING_PROTOCOLS).length > 0
+    );
     // Filled in place by `fillCapabilities`, so the provider holds the object even when the seller configured none.
-    const serviceCapabilities = configuredCapabilities ?? (fillsReasoning ? {} : undefined);
+    const serviceCapabilities = configuredCapabilities ?? (fillsCapabilities ? {} : undefined);
 
     const modelOf = upstreamModelOf(serviceRewriteMap);
-    // Upstreams that list each model's reasoning levels (by response shape) fill the lists the seller left unset.
-    const fillReasoning = fillsReasoning && serviceCapabilities
+    // Upstreams that list each model's reasoning levels or quantization (by response shape) fill what the seller left unset.
+    const fillCapabilities = fillsCapabilities && serviceCapabilities
       ? () => announceUpstreamReasoning(
           baseUrl,
           pathRewrite,
@@ -333,6 +344,7 @@ const plugin: AntseedProviderPlugin = {
           serviceApiProtocols,
           serviceCapabilities,
           modelOf,
+          { quantizationServices },
         )
       : undefined;
 
@@ -344,7 +356,7 @@ const plugin: AntseedProviderPlugin = {
       ...(serviceUnitBillingModels ? { serviceUnitBillingModels } : {}),
       ...(serviceCapabilities ? { serviceCapabilities } : {}),
       // The host calls it after `init()`, when it can reconcile same-name providers (`Provider.fillCapabilities`).
-      fillCapabilities: fillReasoning,
+      fillCapabilities,
       relay: {
         baseUrl,
         authHeaderName: 'authorization',

@@ -146,4 +146,52 @@ describe('same-name providers whose upstreams fill capabilities differently', ()
     assert.deepEqual(plain.serviceCapabilities, configured)
     assert.throws(() => assertSameNameUpstreamsAgree([frozen, plain]), /sharing the name "openai" offer "m"/)
   })
+
+  it('keeps agreed reasoning efforts while dropping only a disagreeing quantization fill', async () => {
+    const configured = { m: { contextWindow: 64000 } }
+    const a = makeProvider('openai', structuredClone(configured), (caps) => {
+      caps.m = { ...caps.m, reasoning: true, reasoningEfforts: ['low', 'high'], quantization: 'fp8' }
+    })
+    const b = makeProvider('openai', structuredClone(configured), (caps) => {
+      caps.m = { ...caps.m, reasoning: true, reasoningEfforts: ['high', 'low'], quantization: 'bf16' }
+    })
+    const { warnings } = await startProviders([a, b])
+    assert.equal(warnings.length, 1)
+    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([a, b]))
+    assert.deepEqual(a.serviceCapabilities?.m, { contextWindow: 64000, reasoning: true, reasoningEfforts: ['low', 'high'] })
+    assert.deepEqual(b.serviceCapabilities?.m, { contextWindow: 64000, reasoning: true, reasoningEfforts: ['high', 'low'] })
+  })
+
+  it('keeps agreed quantization fills and drops quantization when only one upstream reports it', async () => {
+    const agreedA = makeProvider('openai', undefined, (caps) => { caps.m = { quantization: 'fp8' } })
+    const agreedB = makeProvider('openai', undefined, (caps) => { caps.m = { quantization: 'fp8' } })
+    assert.deepEqual((await startProviders([agreedA, agreedB])).warnings, [])
+    assert.deepEqual(agreedA.serviceCapabilities?.m, { quantization: 'fp8' })
+    assert.deepEqual(agreedB.serviceCapabilities?.m, { quantization: 'fp8' })
+
+    const oneA = makeProvider('openai', undefined, (caps) => { caps.m = { ...filled, quantization: 'fp8' } })
+    const oneB = makeProvider('openai', undefined, (caps) => { caps.m = { ...filled } })
+    const { warnings } = await startProviders([oneA, oneB])
+    assert.equal(warnings.length, 1)
+    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([oneA, oneB]))
+    assert.deepEqual(oneA.serviceCapabilities?.m, filled)
+    assert.deepEqual(oneB.serviceCapabilities?.m, filled)
+  })
+
+  it('preserves an explicit empty prior entry and falls back when a fill leaves explicit undefined keys', async () => {
+    const emptyA = makeProvider('openai', { m: {} }, (caps) => { caps.m = { quantization: 'fp8' } })
+    const emptyB = makeProvider('openai', { m: {} }, () => {})
+    assert.equal((await startProviders([emptyA, emptyB])).warnings.length, 1)
+    assert.deepEqual(emptyA.serviceCapabilities?.m, {})
+    assert.deepEqual(emptyB.serviceCapabilities?.m, {})
+    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([emptyA, emptyB]))
+
+    const undefA = makeProvider('openai', { m: { contextWindow: 64000 } }, (caps) => {
+      caps.m = { contextWindow: 64000, quantization: undefined }
+    })
+    const undefB = makeProvider('openai', { m: { contextWindow: 64000 } }, () => {})
+    assert.equal((await startProviders([undefA, undefB])).warnings.length, 1)
+    assert.deepEqual(undefA.serviceCapabilities?.m, { contextWindow: 64000 })
+    assert.doesNotThrow(() => assertSameNameUpstreamsAgree([undefA, undefB]))
+  })
 })
