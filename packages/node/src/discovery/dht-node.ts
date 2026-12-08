@@ -9,6 +9,7 @@ import { isIP } from "node:net";
 import { debugWarn } from "../utils/debug.js";
 import type { PeerId } from "../types/peer.js";
 import { OFFICIAL_BOOTSTRAP_NODES, toBootstrapConfig } from "./bootstrap.js";
+import { shuffle } from "./shuffle.js";
 
 export interface DHTPeerEndpoint {
   host: string;
@@ -571,17 +572,9 @@ export class DHTNode {
       byEndpoint.set(endpointKey(endpoint), endpoint);
     }
 
-    const allCandidates = [...byEndpoint.values()];
+    const allCandidates = shuffle([...byEndpoint.values()]);
     if (allCandidates.length === 0) {
       return Promise.resolve("indeterminate");
-    }
-
-    // Fisher-Yates shuffle so repeated probes do not always hit the same corner of the table.
-    for (let i = allCandidates.length - 1; i > 0; i -= 1) {
-      const j = Math.floor(Math.random() * (i + 1));
-      const tmp = allCandidates[i]!;
-      allCandidates[i] = allCandidates[j]!;
-      allCandidates[j] = tmp;
     }
 
     // Prefer distinct hosts so one dead multi-port host does not fill the whole sample;

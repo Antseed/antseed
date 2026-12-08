@@ -8042,10 +8042,7 @@ function makeConnectivityPeer(seed: string, publicAddress: string, reputation = 
 function makeConnectivityProxy(
   peers: PeerInfo[],
   clock: ReturnType<typeof makeTestClock>,
-  hooks: {
-    hasExternalNetworkInterface?: () => boolean
-    probeConnectivity?: (options?: { timeoutMs?: number; excludeHost?: string }) => Promise<'online' | 'offline' | 'indeterminate'>
-  } = {},
+  hooks: Pick<BuyerProxyConfig, 'hasExternalNetworkInterface' | 'probeConnectivity'> = {},
 ): BuyerProxy {
   const proxy = new BuyerProxy({
     adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
@@ -8319,4 +8316,72 @@ test('idle online replay does not continue a stale failure streak older than the
 
   assert.equal(healthOf(proxy, a)?.failureStreak, 1, 'stale streak older than 5 min must reset to 1 on replay')
   assert.equal(healthOf(proxy, a)?.cooldownUntil, 0, 'a single failure after 2 hours idle must not cool seller A down')
+})
+
+test('offline probe rollback after a pinned transport timeout preserves the same seller\'s 503 cooldown', async () => {
+  const clock = makeTestClock()
+  const a = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  let resolveProbe!: (result: 'online' | 'offline' | 'indeterminate') => void
+  let probeCalls = 0
+  const proxy = makeConnectivityProxy([a], clock, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: () => {
+      probeCalls += 1
+      return new Promise((resolve) => { resolveProbe = resolve })
+    },
+  })
+  ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
+  clock.advance(60_000)
+
+  // Seller A enters cooldown from 3 HTTP 503 responses.
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
+    jsonResponse(request.requestId, 503, { error: { message: 'upstream broken' } })
+  await failRepeatedly(proxy, a, clock, 3)
+  const verifiedCooldownUntil = healthOf(proxy, a)?.cooldownUntil ?? 0
+  assert.equal(healthOf(proxy, a)?.failureStreak, 3)
+  assert.ok(verifiedCooldownUntil > clock.now(), 'A should be cooling down from 503s')
+
+  // Advance past 10s fresh proof-of-life (11s after 3rd 503) while staying inside 30s cooldown.
+  clock.advance(6_000)
+
+  // Now buyer loses ISP connectivity and a pinned request to A times out.
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
+  assert.equal(probeCalls, 1)
+  assert.equal(healthOf(proxy, a)?.failureStreak, 4)
+
+  // Offline probe rolls back the timeout's extra step while preserving the verified 503 cooldown.
+  resolveProbe('offline')
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.equal(healthOf(proxy, a)?.failureStreak, 3, 'verified 503 streak must be preserved')
+  assert.equal(healthOf(proxy, a)?.cooldownUntil, verifiedCooldownUntil, 'verified 503 cooldown must be preserved')
+  assert.equal(healthOf(proxy, a)?.lastReason, 'seller-5xx')
+})
+
+test('remote interface-down suppression does not block or roll back loopback peer failures on the same proxy', async () => {
+  const clock = makeTestClock()
+  const remote = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const local = makeConnectivityPeer('b', '127.0.0.1:6882', 90)
+  const proxy = makeConnectivityProxy([remote, local], clock, {
+    hasExternalNetworkInterface: () => false,
+    probeConnectivity: async () => 'indeterminate',
+  })
+  ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Connection refused') }
+
+  // Remote failure triggers shared network-interface-down suppression.
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': remote.peerId } }))
+  assert.equal(healthOf(proxy, remote)?.failureStreak ?? 0, 0)
+  assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, 'network-interface-down')
+
+  // Within the suppression window, loopback failures on the same proxy still escalate and cool down.
+  await failRepeatedly(proxy, local, clock, 3)
+  assert.equal(healthOf(proxy, local)?.failureStreak, 3, 'loopback failures must bypass network-interface-down suppression')
+  assert.ok(healthOf(proxy, local)?.cooldownUntil > clock.now(), 'loopback peer should cool down')
+
+  // Another remote interface-down failure must not roll back the loopback peer's cooldown.
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': remote.peerId } }))
+  assert.equal(healthOf(proxy, local)?.failureStreak, 3, 'remote interface-down rollback must skip loopback peers')
+  assert.ok(healthOf(proxy, local)?.cooldownUntil > clock.now())
 })
