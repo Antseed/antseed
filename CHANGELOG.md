@@ -6,6 +6,34 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+## 2026-12-08 — CLI 0.1.275, Node 0.2.202
+
+### Packages
+
+- `@antseed/cli@0.1.275`
+- `@antseed/node@0.2.202`
+- `@antseed/ants@0.1.88`
+- `@antseed/api-adapter@0.1.73`
+- `@antseed/buyer-core@0.1.63`
+- `@antseed/connected-apps@0.1.17`
+- `@antseed/payments@0.1.129`
+- `@antseed/protocol@0.1.23`
+- `@antseed/provider-alibaba-video@0.1.22`
+- `@antseed/provider-anthropic@0.1.68`
+- `@antseed/provider-claude-code@0.1.68`
+- `@antseed/provider-claude-oauth@0.1.74`
+- `@antseed/provider-core@0.2.74`
+- `@antseed/provider-fal-image@0.1.18`
+- `@antseed/provider-fal-video@0.1.34`
+- `@antseed/provider-local-llm@0.1.68`
+- `@antseed/provider-openai@0.2.67`
+- `@antseed/provider-openai-responses@0.1.63`
+- `@antseed/provider-runware-image@0.1.4`
+- `@antseed/provider-runware-video@0.1.3`
+- `@antseed/provider-typesafe@0.1.20`
+- `@antseed/provider-venice-video@0.1.35`
+- `@antseed/web-sdk@0.1.57`
+
 ### Changed
 
 - CLI: a seller whose streamed answer ends without its protocol's end signal (no finish reason or end marker, and no error event) is no longer counted as having answered. The buyer proxy counts it against the seller like a broken stream: automatic routing moves away from a seller that cuts answers off, an automatically routed chat no longer takes that seller as its route, and telemetry and the buyer's router plugin see the request as failed.
