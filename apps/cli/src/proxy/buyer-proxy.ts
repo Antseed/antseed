@@ -1616,11 +1616,10 @@ export class BuyerProxy {
    * 429 whose retry-after is longer than the buyer waits), keyed by identity,
    * seller, provider and advertised service: a seller's limits are per service
    * or provider. Automatic routing tries such a seller after the others until
-   * then. Each mark has its own number, so an answer clears only a mark that
+   * then. Each mark is a new entry, so an answer clears only the entry that
    * was already there when its request went out.
    */
-  private readonly _rateLimitedUntil = new Map<string, { until: number; mark: number }>()
-  private _rateLimitMarks = 0
+  private readonly _rateLimitedUntil = new Map<string, { until: number }>()
   private _peerStatePersistTimer: ReturnType<typeof setTimeout> | null = null
   /** performance.now() when the last peer state write was queued, so a wall-clock jump can't stretch the interval. */
   private _lastPeerStateQueuedAt: number | null = null
@@ -2379,13 +2378,8 @@ export class BuyerProxy {
     return this._rateLimitEntry(rateLimitedSellerKey(buyerIdentity, peerId, provider, serviceId), now) !== undefined
   }
 
-  /** The number of the mark this seller has for this identity, provider and service now, if any. */
-  private _rateLimitMark(buyerIdentity: string | undefined, peerId: string, provider: string, serviceId: string | null): number | null {
-    return this._rateLimitEntry(rateLimitedSellerKey(buyerIdentity, peerId, provider, serviceId), this._now())?.mark ?? null
-  }
-
   /** The mark under `key` that has not run out yet; one that has is dropped. */
-  private _rateLimitEntry(key: string, now: number): { until: number; mark: number } | undefined {
+  private _rateLimitEntry(key: string, now: number): { until: number } | undefined {
     if (this._rateLimitedUntil.size === 0) return undefined
     const entry = this._rateLimitedUntil.get(key)
     if (entry === undefined || entry.until > now) return entry
@@ -2394,27 +2388,14 @@ export class BuyerProxy {
   }
 
   /**
-   * An answer through `provider` for this service ends the mark that was
-   * there when its request went out. A newer one, set by a request refused
-   * while this one was under way, stays.
+   * Remember a seller's "retry after" under `key` (buyer identity, seller,
+   * provider and advertised service), for automatic routing.
    */
-  private _clearRateLimited(buyerIdentity: string | undefined, peerId: string, provider: string, serviceId: string | null, markAtDispatch: number | null): void {
-    if (markAtDispatch === null) return
-    const key = rateLimitedSellerKey(buyerIdentity, peerId, provider, serviceId)
-    if (this._rateLimitEntry(key, this._now())?.mark === markAtDispatch) this._rateLimitedUntil.delete(key)
-  }
-
-  /**
-   * Remember a seller's "retry after" for this buyer identity, through
-   * `provider`, for one advertised service, for automatic routing.
-   */
-  private _rememberRateLimited(buyerIdentity: string | undefined, peerId: string, provider: string, serviceId: string | null, waitMs: number): void {
+  private _rememberRateLimited(key: string, waitMs: number): void {
     const now = this._now()
-    const key = rateLimitedSellerKey(buyerIdentity, peerId, provider, serviceId)
     // Set again at the end, so the bound below drops the marks set longest ago.
     this._rateLimitedUntil.delete(key)
-    this._rateLimitMarks += 1
-    this._rateLimitedUntil.set(key, { until: now + Math.min(waitMs, RATE_LIMITED_SELLER_MAX_MEMORY_MS), mark: this._rateLimitMarks })
+    this._rateLimitedUntil.set(key, { until: now + Math.min(waitMs, RATE_LIMITED_SELLER_MAX_MEMORY_MS) })
     if (this._rateLimitedUntil.size <= MAX_RATE_LIMITED_SELLERS) return
     for (const [other, entry] of this._rateLimitedUntil) {
       if (entry.until <= now) this._rateLimitedUntil.delete(other)
@@ -5424,10 +5405,10 @@ export class BuyerProxy {
           if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
           continue
         }
+        const buyerIdentity = selected.request.headers[BUYER_IDENTITY_HEADER]
         // A passing TEE check on a required route pins the request to the attested connection.
         let teeBinding: string | null = null
         if (this._verifier || requireTee) {
-          const buyerIdentity = selected.request.headers[BUYER_IDENTITY_HEADER]
           const outcome = await this._verifyPeer(selected.peer, signal, { requireVerified, requireTee, buyerIdentity })
           teeBinding = outcome.boundTo ?? null
           if (!outcome.ok) {
@@ -5449,10 +5430,14 @@ export class BuyerProxy {
             pick: index === 0 ? firstPick : failedSellers.size > 0 || lastRetry !== null ? 'failover' : 'order',
           }))
         }
+        const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
+        // Sellers that asked this buyer to retry later are ordered last and
+        // are no fallback to time this one against: it keeps the full timeout.
+        const unmarkedAfter = candidates.slice(index + 1).some((candidate) =>
+          !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, this._now()))
         for (let peerAttempt = 0; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
           // A long retry-after from an earlier attempt marks this seller; its answer ends that mark.
-          const markAtDispatch = this._rateLimitMark(
-            selected.request.headers[BUYER_IDENTITY_HEADER], selected.peer.peerId, selected.offer.provider, selected.serviceId)
+          const markAtDispatch = this._rateLimitEntry(rateLimitKey, this._now())
           log(
             `Auto-selected peer ${selected.peer.peerId.slice(0, 12)}... for model="${requestedService}" `
             + `service="${selected.serviceId}" reputation=${selected.reputation} `
@@ -5483,7 +5468,7 @@ export class BuyerProxy {
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
               // seller it stands in for would.
-              attemptTimeoutMs: index + 1 < candidates.length && !nativeVideo
+              attemptTimeoutMs: unmarkedAfter && !nativeVideo
                 ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, selected.request)
                 : null,
               teeBinding,
@@ -5502,9 +5487,10 @@ export class BuyerProxy {
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
-            if (answered) {
-              this._clearRateLimited(
-                selected.request.headers[BUYER_IDENTITY_HEADER], selected.peer.peerId, selected.offer.provider, selected.serviceId, markAtDispatch)
+            // It ends the mark that was there when it went out; a newer one,
+            // set by a request refused while this one was under way, stays.
+            if (answered && markAtDispatch && this._rateLimitEntry(rateLimitKey, this._now()) === markAtDispatch) {
+              this._rateLimitedUntil.delete(rateLimitKey)
             }
             countFailures(answered ? selected.peer.peerId : null)
             // Only a seller that answered becomes the chat's route: an error
@@ -5544,8 +5530,7 @@ export class BuyerProxy {
           if (result.statusCode !== 429) break
           const askedMs = retryAfterMs(result.responseHeaders, this._now())
           if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
-            this._rememberRateLimited(
-              selected.request.headers[BUYER_IDENTITY_HEADER], selected.peer.peerId, selected.offer.provider, selected.serviceId, askedMs)
+            this._rememberRateLimited(rateLimitKey, askedMs)
             const tooLong = askedMs > MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS
             log(
               `Peer ${selected.peer.peerId.slice(0, 12)}... asked to retry in ${Math.ceil(askedMs / 1000)}s; `

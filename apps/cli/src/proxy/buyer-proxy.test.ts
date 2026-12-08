@@ -7697,7 +7697,8 @@ const tooManyRequests = (requestId: string, retryAfter: string, code = 'buyer_us
   return { ...response, headers: { ...response.headers, 'retry-after': retryAfter } }
 }
 
-test('a seller\'s 429 with a retry-after of more than 10 seconds is not retried while another seller is left', async () => {
+test('a seller\'s 429 with a retry-after of more than 10 seconds is not retried while another seller is left', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
@@ -7708,7 +7709,7 @@ test('a seller\'s 429 with a retry-after of more than 10 seconds is not retried 
     return jsonResponse(request.requestId, 200, answer())
   }
   const startedAt = Date.now()
-  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  assert.equal((await invokeOnSellerDeadlineClock(t, proxy)).statusCode, 200)
   assert.deepEqual({ attempts, slowerThan3s: Date.now() - startedAt > 3_000 }, { attempts: ['cheap', 'pricier'], slowerThan3s: false })
 })
 
@@ -7746,35 +7747,37 @@ test('a seller\'s long retry-after is remembered per buyer identity, until it pa
   })
 })
 
-// A long retry-after moves the seller back only for the model asked for, also
-// when it is the seller's usage limit for this buyer: that limit also refuses
-// a request too large for what is left, while a smaller one would still fit.
+// A long retry-after moves the seller back only for the service asked for:
+// not for its other models, also when it is the seller's usage limit for this
+// buyer (that limit also refuses a request too large for what is left, while a
+// smaller one would still fit), and not for its unrestricted offer of a model
+// when it was its coding-only offer that asked.
 for (const scope of [
-  { name: 'a seller\'s long retry-after for one model does not move it back for its other models', code: 'rate_limited' },
-  { name: 'a seller\'s usage limit for this buyer for one model does not move it back for its other models', code: 'buyer_usage_limited' },
+  { name: 'a seller\'s long retry-after for one model does not move it back for its other models', code: 'rate_limited', limitedService: 'gpt-5', otherService: 'gpt-5-mini' },
+  { name: 'a seller\'s usage limit for this buyer for one model does not move it back for its other models', code: 'buyer_usage_limited', limitedService: 'gpt-5', otherService: 'gpt-5-mini' },
+  { name: 'a seller\'s long retry-after for a coding-only offer does not move back its unrestricted offer of the model', code: 'rate_limited', limitedService: 'opus-5-coding-only', otherService: 'opus-5' },
 ]) {
   test(scope.name, async () => {
     const clock = makeTestClock()
     const { cheap, extra } = makeModelSellers()
     for (const peer of [cheap, extra]) {
       const prices = peer.providerPricing!.openai!.services!['gpt-5']!
-      peer.providerPricing!.openai!.services!['gpt-5-mini'] = prices
-      peer.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-chat-completions'], 'gpt-5-mini': ['openai-chat-completions'] } } }
+      peer.providerPricing!.openai!.services = { [scope.limitedService]: prices, [scope.otherService]: prices }
+      peer.providerServiceApiProtocols = { openai: { services: { [scope.limitedService]: ['openai-chat-completions'], [scope.otherService]: ['openai-chat-completions'] } } }
     }
     const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
     const attempts: string[] = []
-    const send = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
       const model = JSON.parse(Buffer.from(request.body).toString('utf8')).model as string
       attempts.push(`${model}:${peer.peerId === cheap.peerId ? 'cheap' : 'extra'}`)
-      if (peer.peerId === cheap.peerId && model === 'gpt-5') return tooManyRequests(request.requestId, '900', scope.code)
+      if (peer.peerId === cheap.peerId && model === scope.limitedService) return tooManyRequests(request.requestId, '900', scope.code)
       return jsonResponse(request.requestId, 200, answer())
     }
-    ;(proxy as any)._node.sendRequest = send
     const ask = (model: string) => invokeProxy(proxy, makeProxyRequest({ body: { model, messages: [] } }))
-    assert.equal((await ask('gpt-5')).statusCode, 200)
+    assert.equal((await ask(scope.limitedService)).statusCode, 200)
     clock.advance(60_000)
-    assert.equal((await ask('gpt-5-mini')).statusCode, 200)
-    assert.deepEqual(attempts, ['gpt-5:cheap', 'gpt-5:extra', 'gpt-5-mini:cheap'])
+    assert.equal((await ask(scope.otherService)).statusCode, 200)
+    assert.deepEqual(attempts, [`${scope.limitedService}:cheap`, `${scope.limitedService}:extra`, `${scope.otherService}:cheap`])
   })
 }
 
@@ -7801,7 +7804,8 @@ test('a seller\'s long retry-after through one provider does not move it back th
   assert.deepEqual(attempts, ['openai:cheap', 'openai:extra', 'other:cheap'])
 })
 
-test('a seller\'s retry-after given as an HTTP date is followed like one in seconds', async () => {
+test('a seller\'s retry-after given as an HTTP date is followed like one in seconds', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
   const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
@@ -7813,12 +7817,12 @@ test('a seller\'s retry-after given as an HTTP date is followed like one in seco
     return jsonResponse(request.requestId, 200, answer())
   }
   const startedAt = Date.now()
-  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  assert.equal((await invokeOnSellerDeadlineClock(t, proxy)).statusCode, 200)
   const slowerThan3s = Date.now() - startedAt > 3_000
   clock.advance(60_000)
-  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  assert.equal((await invokeOnSellerDeadlineClock(t, proxy)).statusCode, 200)
   clock.advance(900_000)
-  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  assert.equal((await invokeOnSellerDeadlineClock(t, proxy)).statusCode, 200)
   assert.deepEqual({ attempts, slowerThan3s }, { attempts: ['cheap', 'extra', 'extra', 'cheap'], slowerThan3s: false })
 })
 
@@ -7893,29 +7897,6 @@ test('an answer to a request sent before a seller asked to retry later leaves th
   assert.deepEqual(attempts, ['extra'])
 })
 
-test('a seller\'s long retry-after for a coding-only offer does not move back its unrestricted offer of the model', async () => {
-  const clock = makeTestClock()
-  const { cheap, extra } = makeModelSellers()
-  for (const peer of [cheap, extra]) {
-    const prices = peer.providerPricing!.openai!.services!['gpt-5']!
-    peer.providerPricing!.openai!.services = { 'opus-5': prices, 'opus-5-coding-only': prices }
-    peer.providerServiceApiProtocols = { openai: { services: { 'opus-5': ['openai-chat-completions'], 'opus-5-coding-only': ['openai-chat-completions'] } } }
-  }
-  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
-  const attempts: string[] = []
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    const model = JSON.parse(Buffer.from(request.body).toString('utf8')).model as string
-    attempts.push(`${model}:${peer.peerId === cheap.peerId ? 'cheap' : 'extra'}`)
-    if (peer.peerId === cheap.peerId && model === 'opus-5-coding-only') return tooManyRequests(request.requestId, '900', 'rate_limited')
-    return jsonResponse(request.requestId, 200, answer())
-  }
-  const ask = (model: string) => invokeProxy(proxy, makeProxyRequest({ body: { model, messages: [] } }))
-  assert.equal((await ask('opus-5-coding-only')).statusCode, 200)
-  clock.advance(60_000)
-  assert.equal((await ask('opus-5')).statusCode, 200)
-  assert.deepEqual(attempts, ['opus-5-coding-only:cheap', 'opus-5-coding-only:extra', 'opus-5:cheap'])
-})
-
 test('a seller tried last for its retry-after still serves when the others fail, and is first again once it answers', async () => {
   const clock = makeTestClock()
   const { cheap, extra } = makeModelSellers()
@@ -7956,6 +7937,32 @@ test('a seller asking to retry in 10 seconds or less is asked again as before wh
   assert.deepEqual(
     { status: res.statusCode, next: next.statusCode, attempts },
     { status: 200, next: 200, attempts: ['cheap', 'cheap', 'cheap'] },
+  )
+})
+
+test('the last seller not asked to retry later keeps the full timeout when only such a seller follows it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  // The seller tried instead usually starts in a second: its own deadline is 30 s.
+  for (let i = 0; i < 3; i += 1) {
+    (proxy as any)._recordSellerSuccess(extra.peerId, 'gpt-5', { firstTokenMs: 1_000, streamMs: 1_000, outputTokens: 1_000_000, streamed: true })
+  }
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+    options.onSellerStart?.(Date.now())
+    if (peer.peerId === cheap.peerId) return tooManyRequests(request.requestId, '900', 'rate_limited')
+    // On the second request, past its own 30 s deadline, within the full timeout.
+    if (attempts.length > 2) await abortableSleep(35_000, options.signal)
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const first = await invokeOnSellerDeadlineClock(t, proxy)
+  const second = await invokeOnSellerDeadlineClock(t, proxy)
+  assert.deepEqual(
+    { first: first.statusCode, second: second.statusCode, attempts },
+    { first: 200, second: 200, attempts: ['cheap', 'extra', 'extra'] },
   )
 })
 
