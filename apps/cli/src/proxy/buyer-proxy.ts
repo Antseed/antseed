@@ -41,6 +41,7 @@ import {
   rotateEqualReputationHead,
   SellerHealthBook,
   observedFirstTokenMs,
+  observedTokensPerSecond,
   orderAdaptiveRoutes,
   reportedSuccessPrior,
   adaptiveFirstTokenTimeoutMs,
@@ -1983,10 +1984,12 @@ export class BuyerProxy {
     }
   }
 
-  private _attemptTimeoutMs(timedLike: { peerId: string; serviceId: string }, request: SerializedHttpRequest): number | null {
+  private _attemptTimeoutMs(
+    timedLike: { peerId: string; serviceId: string },
+    shape: Pick<ReturnType<typeof requestShape>, 'outputTokens' | 'streamed'>,
+  ): number | null {
     const stats = this._sellerHealth.stats(timedLike.peerId, this._healthServiceKey(timedLike.serviceId), this._now())
-    const { outputTokens, streamed } = requestShape(request)
-    return adaptiveFirstTokenTimeoutMs(stats, outputTokens, streamed)
+    return adaptiveFirstTokenTimeoutMs(stats, shape.outputTokens, shape.streamed)
   }
 
   /** A seller answered: count the success and how fast the answer came. */
@@ -2256,7 +2259,7 @@ export class BuyerProxy {
       verdict.reasons.push(`success ~${Math.round(health.successProbability * 100)}%${basis}`)
       const latency = latencyOf(candidate)
       if (latency !== null) verdict.reasons.push(`first token ~${Math.round(latency)}ms`)
-      const throughput = health.stats?.tokensPerSecond ?? null
+      const throughput = observedTokensPerSecond(health.stats, shape.streamed)
       if (throughput !== null) verdict.reasons.push(`~${Math.round(throughput)} tok/s`)
       const healthKey = this._healthServiceKey(candidate.serviceId)
       const stats = health.stats
@@ -2305,7 +2308,7 @@ export class BuyerProxy {
       else if (conversationFirst || (input.affinityKey && pool.length > 1 && pool.includes(first) && first === adaptive.ordered[0])) firstPick = 'conversation'
       else if (first === adaptive.ordered[0] && pool.includes(first)) firstPick = pool.length > 1 ? 'spread' : 'best'
     }
-    return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick }
+    return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick, shape }
   }
 
   /**
@@ -5191,7 +5194,7 @@ export class BuyerProxy {
         plan = planRoutes(selection)
       }
       const { candidatePeers: modelPeers, routePlanByPeerId: modelPlans } = selection
-      const { candidates, verdicts, effectivePolicy, explored, selections, firstPick } = plan
+      const { candidates, verdicts, effectivePolicy, explored, selections, firstPick, shape } = plan
       const requireVerified = effectivePolicy?.requireVerified === true
       const requireTee = effectivePolicy?.requireTee === true
       if (candidates.length === 0) {
@@ -5382,7 +5385,7 @@ export class BuyerProxy {
               // probe of a seller with no recent data waits no longer than the
               // seller it stands in for would.
               attemptTimeoutMs: index + 1 < candidates.length && !nativeVideo
-                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, selected.request)
+                ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, shape)
                 : null,
               teeBinding,
             },

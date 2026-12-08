@@ -467,6 +467,7 @@ export {
 export {
   SellerHealthBook,
   observedFirstTokenMs,
+  observedTokensPerSecond,
   orderAdaptiveRoutes,
   scoreAdaptiveRoute,
   successProbability,

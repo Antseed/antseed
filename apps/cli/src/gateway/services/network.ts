@@ -83,10 +83,16 @@ export async function previewRoute(
   buyer: BuyerClient,
   requested: string,
   target: PreviewTarget,
-  resolve: typeof resolvePolicy = resolvePolicy,
-  /** Config file the buyer's max pricing is read from; null leaves it out. */
-  configPath: string | null = null,
-  streamed = false,
+  {
+    resolve = resolvePolicy,
+    configPath = null,
+    streamed = false,
+  }: {
+    resolve?: typeof resolvePolicy
+    /** Config file the buyer's max pricing is read from; null leaves it out. */
+    configPath?: string | null
+    streamed?: boolean
+  } = {},
 ): Promise<RoutePreview> {
   const model = PINNED_MODEL_RE.exec(requested)?.[1] ?? requested
   const { policy, sources } = resolve(store, target)

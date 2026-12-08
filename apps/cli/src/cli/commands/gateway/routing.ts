@@ -83,7 +83,7 @@ export function registerGatewayRoutingCommands(gateway: Command): void {
     .option('--all', 'also list ineligible sellers', false)
     .option('--json', 'print machine-readable JSON', false)
     .action((options: TargetOptions & { model: string; all: boolean; json: boolean }, cmd: Command) => withGateway(cmd, async ({ store, buyer, configPath, dataDir }) => {
-      const preview = await previewRoute(store, await buyer(), options.model.trim(), previewTarget(store, options), undefined, configPath)
+      const preview = await previewRoute(store, await buyer(), options.model.trim(), previewTarget(store, options), { configPath })
       if (options.json) {
         printJson(preview)
         return

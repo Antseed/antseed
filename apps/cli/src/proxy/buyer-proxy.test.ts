@@ -7196,8 +7196,12 @@ test('latency policy sorting and route explanations use measured streaming start
   const streamedPreview = await proxy['_routePreview']('gpt-5', { sort: 'latency' }, true)
   assert.deepEqual(streamedPreview.map((c) => c.peerId), planned.candidates.map((c) => c.peerId))
   assert.equal(streamedPreview[0]?.selection?.firstTokenMs, 500)
+  assert.equal(streamedPreview[0]?.selection?.tokensPerSecond, 50)
   const bufferedPreview = await proxy['_routePreview']('gpt-5', { sort: 'latency' })
   assert.equal(bufferedPreview[0]?.peerId, slowStreamer.peerId)
+  // Buffered preview shows the proven throughput actually used to score fastStreamer (above its 50 tok/s stream rate).
+  const fastBuffered = bufferedPreview.find((c) => c.peerId === fastStreamer.peerId)
+  assert.ok((fastBuffered?.selection?.tokensPerSecond ?? 0) > 50)
 })
 
 test('a stream that breaks after its headers does not prove an earlier rejection, and counts against the broken seller', async () => {
