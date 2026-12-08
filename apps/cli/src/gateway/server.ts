@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'node:crypto'
 import * as http from 'node:http'
-import type { AddressInfo, Socket } from 'node:net'
+import type { AddressInfo } from 'node:net'
 import { nativeVideoAcceptance, nativeVideoRoute, type NativeVideoRoute } from '@antseed/api-adapter'
 import { ANTSEED_BUYER_FAULT_ERROR_CODE, ANTSEED_REQUIRE_TEE_HEADER, DEFAULT_BUYER_IDENTITY, VIDEO_JOB_HOLD_CODES, VIDEO_JOB_RETIRED_HEADER, VIDEO_PRICE_HEADER } from '@antseed/node'
 import { FREE_ONLY_ROUTING_CAPABILITY, SPEND_ATTRIBUTION_HEADER, VIDEO_BUDGET_CAPABILITY } from '../proxy/spend-attribution.js'
@@ -9,6 +9,7 @@ import { coveredByFreeAllowance, ROUTER_PEER_ID_HEADER, ROUTER_RANK_HEADER, ROUT
 import { BUYER_IDENTITY_HEADER, MAX_VIDEO_COST_HEADER } from '../proxy/request-utils.js'
 import { FREE_ONLY_PRICE_CAPS, GATEWAY_CONTROL_HEADER, ROUTING_POLICY_HEADER, encodePolicyHeader, isFreeOnlyPolicy, meaningfulPolicy, narrowPolicy, policyAllowsModel, withoutPriceCaps, type RoutingPolicy } from '../routing-policy/policy.js'
 import { effectiveKeyLimits, newRequestTag, videoJobKey, type AdmitOptions, type GatewayAccounting, type KeyContext } from './accounting.js'
+import { probeBuyerCapability } from './buyer-capability-probe.js'
 import { withDeadlineFallback } from './deadline.js'
 import { errorMessage } from './errors.js'
 import { isClientCredentialHeader } from '../proxy/credential-headers.js'
@@ -493,6 +494,18 @@ export class GatewayServer {
       sendError(res, 404, 'invalid_request_error', 'video_route_not_found', 'Unknown video job')
       return
     }
+    // A client that lost its connection mid-stream sends the same request again: replay the
+    // retained answer before probing the buyer or running admission, since replay starts no new work.
+    const streamResume = this._options.streamResume ?? null
+    const resumeKey = streamResume && route.paid && !video && method === 'POST'
+      ? streamFingerprint(key.id, method, route.path, generationRequirements(req.headers, policy.headers), body)
+      : null
+    const resumed = resumeKey ? streamResume!.claim(resumeKey) : null
+    if (resumed) {
+      this._log(`gateway resumed a dropped stream for its retry: key=${key.id} tag=${resumed.tag}`)
+      resumed.resume(res)
+      return
+    }
     // A request the buyer holds to free sellers (every price cap $0, sent with the control secret,
     // and bound to the same live TCP connection to a buyer announcing `free-only-routing`) spends
     // nothing, so no cap needs room for it. Video stays accounted: a retrieve can deliver, and so
@@ -540,19 +553,6 @@ export class GatewayServer {
     // Read from the buyer now, not from the last poll: a buyer just replaced by an older one must not start the job.
     if (video?.action === 'create' && capped && !await this._buyerSupports(VIDEO_BUDGET_CAPABILITY)) {
       sendError(res, 503, 'api_error', 'buyer_upgrade_required', 'Videos cannot be started on a key with spend limits until the Antseed buyer is updated: this buyer cannot check a video\'s price against the limit before it starts.')
-      return
-    }
-    // A client that lost its connection mid-stream sends the same request again: it gets the answer
-    // already being generated, from the start, instead of a new (and newly paid) generation.
-    const streamResume = this._options.streamResume ?? null
-    const resumeKey = streamResume && route.paid && !video && method === 'POST'
-      ? streamFingerprint(key.id, method, route.path, generationRequirements(req.headers, policy.headers), body)
-      : null
-    const resumed = resumeKey ? streamResume!.claim(resumeKey) : null
-    if (resumed) {
-      buyerAgent?.destroy()
-      this._log(`gateway resumed a dropped stream for its retry: key=${key.id} tag=${resumed.tag}`)
-      resumed.resume(res)
       return
     }
     const admission = this._admit(res, needsBudgetAdmission, key, context, { videoCreate: video?.action === 'create', ...(videoJob ? { videoJob } : {}) })
@@ -700,8 +700,10 @@ export class GatewayServer {
     const explicitFreeOnly = !committedVideoRetrieve && isFreeOnlyPolicy(policy)
     if (committedVideoRetrieve) {
       // An already-committed video job's price was accepted when it was queued:
-      // deliver it without price caps while retaining seller and access rules.
-      policy = withoutPriceCaps(policy)
+      // suppress inferred $0 spend-limit caps, and grandfather an explicit switch
+      // to free-only routing while preserving ordinary non-zero configured price caps
+      // and all seller/access rules.
+      if (isFreeOnlyPolicy(policy)) policy = withoutPriceCaps(policy)
     } else if ((route.paid || route.prefix === MODELS_PATH) && this._options.accounting.hasZeroBudget(key, context)) {
       // A $0 spend limit can never pay a seller: such a key may only discover and use free ones.
       policy = narrowPolicy(policy, FREE_ONLY_PRICE_CAPS)
@@ -759,100 +761,15 @@ export class GatewayServer {
     return this._options.buyerHasCapability(capability)
   }
 
-  /**
-   * Opens one keep-alive TCP connection to the buyer, checks `/_antseed/attributed-spend`
-   * on that socket for `capability`, and returns a single-use `http.Agent` locked to that
-   * live socket so the forwarded request can only reach the exact buyer process that answered.
-   */
-  private async _bindCapableBuyer(capability: string, signal?: AbortSignal): Promise<http.Agent | null> {
-    if (!this._options.buyerHasCapability || signal?.aborted) return null
-    const PROBE_DEADLINE_MS = 3_000
-    const MAX_PROBE_BODY_BYTES = 64 * 1024
-    let connected = false
-    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
-    const baseCreate = agent.createConnection.bind(agent)
-    agent.createConnection = ((options, callback) => {
-      if (connected) {
-        const err = new Error('Bound buyer connection closed before forwarding')
-        if (typeof callback === 'function') {
-          queueMicrotask(() => callback(err, undefined as unknown as Socket))
-          return undefined as unknown as Socket
-        }
-        throw err
-      }
-      connected = true
-      return baseCreate(options, callback)
-    }) as typeof agent.createConnection
-    try {
-      const socket = await new Promise<Socket | null>((resolve) => {
-        let settled = false
-        let probe: http.ClientRequest | null = null
-        let probeResRef: http.IncomingMessage | null = null
-        const settle = (value: Socket | null): void => {
-          if (settled) return
-          settled = true
-          clearTimeout(deadline)
-          signal?.removeEventListener('abort', onAbort)
-          if (!value) {
-            probeResRef?.destroy()
-            probe?.destroy()
-          }
-          resolve(value)
-        }
-        const onAbort = (): void => settle(null)
-        const deadline = setTimeout(() => settle(null), PROBE_DEADLINE_MS)
-        deadline.unref?.()
-        signal?.addEventListener('abort', onAbort, { once: true })
-        probe = http.request({
-          hostname: '127.0.0.1',
-          port: this._options.buyerPort,
-          method: 'GET',
-          path: '/_antseed/attributed-spend?capabilitiesOnly=1',
-          agent,
-          headers: {
-            connection: 'keep-alive',
-            ...(this._options.controlSecret ? { [GATEWAY_CONTROL_HEADER]: this._options.controlSecret } : {}),
-          },
-          timeout: PROBE_DEADLINE_MS,
-        }, (probeRes) => {
-          probeResRef = probeRes
-          const responseSocket = probeRes.socket
-          const chunks: Buffer[] = []
-          let totalBytes = 0
-          probeRes.on('data', (chunk: Buffer) => {
-            totalBytes += chunk.length
-            if (totalBytes > MAX_PROBE_BODY_BYTES) {
-              settle(null)
-              return
-            }
-            chunks.push(chunk)
-          })
-          probeRes.on('end', () => {
-            if (settled) return
-            if (probeRes.statusCode !== 200) { settle(null); return }
-            try {
-              const page = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { capabilities?: unknown }
-              const supported = Array.isArray(page.capabilities) && page.capabilities.includes(capability)
-              settle(supported ? responseSocket : null)
-            } catch {
-              settle(null)
-            }
-          })
-          probeRes.on('error', () => settle(null))
-        })
-        probe.on('timeout', () => settle(null))
-        probe.on('error', () => settle(null))
-        probe.end()
-      })
-      if (signal?.aborted || !socket || socket.destroyed || !socket.writable) {
-        agent.destroy()
-        return null
-      }
-      return agent
-    } catch {
-      agent.destroy()
-      return null
-    }
+  /** Binds one live keep-alive connection to a buyer advertising `capability`. */
+  private _bindCapableBuyer(capability: string, signal?: AbortSignal): Promise<http.Agent | null> {
+    if (!this._options.buyerHasCapability) return Promise.resolve(null)
+    return probeBuyerCapability({
+      port: this._options.buyerPort,
+      controlSecret: this._options.controlSecret,
+      capability,
+      ...(signal ? { signal } : {}),
+    })
   }
 
   /** Whether `key` created the video job, as remembered by its commitment or, for older jobs, the request log. */

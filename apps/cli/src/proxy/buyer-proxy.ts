@@ -23,7 +23,6 @@ import {
   SELLER_SELF_HEALTH_FAILING_CODE,
   isFreeTierExhaustedResponse,
   isRequestFreeByPrice,
-  isRouteFreeByPrice,
   computeTrustScore,
   decodeSweepRequest,
   faultAttributionOf,
@@ -124,6 +123,7 @@ import {
   findFailingServiceOffers,
   getExplicitProviderOverride,
   getExplicitPeerIdOverride,
+  isOfferFreeByPrice,
   parseRequiredParametersHeader,
   REQUIRED_PARAMETERS_HEADER,
   resolvePeerRoutePlan,
@@ -1924,7 +1924,7 @@ export class BuyerProxy {
     const imageOfferForRequest = offer !== null
       && (options.targetProtocol ? options.targetProtocol === 'openai-images' : offer.type === 'image')
     const freeBillingRoute = includeFreeOnly
-      ? this._isOfferFreeBillingRoute(peer, offer, options.targetProtocol)
+      ? isOfferFreeByPrice(peer, offer, options.targetProtocol)
       : undefined
     return {
       peerId: peer.peerId,
@@ -1939,24 +1939,6 @@ export class BuyerProxy {
       unverifiedReason: this._unverifiedReason(peer),
       ...this._teeFacts(peer),
     }
-  }
-
-  /**
-   * Mirrors `buyer-core`'s `selectBillingRoute` + `isBillingRouteFree` for an
-   * offer on the resolved `targetProtocol` (or any advertised protocol when
-   * listing models without a request protocol). Independent of protocol order.
-   */
-  private _isOfferFreeBillingRoute(peer: PeerInfo, offer: NetworkServiceOffer, targetProtocol?: ServiceApiProtocol | null): boolean {
-    if (targetProtocol) {
-      return isRouteFreeByPrice(peer, offer.provider, offer.serviceId, targetProtocol)
-    }
-    const protocols = offer.protocols.length > 0
-      ? offer.protocols
-      : (offer.protocol ? [offer.protocol] : [])
-    if (protocols.length > 0) {
-      return protocols.some((protocol) => isRouteFreeByPrice(peer, offer.provider, offer.serviceId, protocol as ServiceApiProtocol))
-    }
-    return isRouteFreeByPrice(peer, offer.provider, offer.serviceId, 'openai-chat-completions')
   }
 
   /**
@@ -2090,7 +2072,7 @@ export class BuyerProxy {
     const freeOnlyPlan = isFreeOnlyPolicy(effectivePolicy)
     for (const peer of modelPeers) {
       const plan = modelPlans.get(peer.peerId)
-        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, 'strict', voice, freeOnlyPlan)
+        ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { voice, freeOnly: freeOnlyPlan })
       if (!plan?.serviceId) continue
       const offer = findExactAdvertisedServiceOffer(peer, plan.provider, plan.serviceId)
       if (!offer) continue
@@ -4385,8 +4367,8 @@ export class BuyerProxy {
       headers: { 'content-type': 'application/json' },
       body: new TextEncoder().encode(JSON.stringify({ model })),
     }
-    const freeOnly = isFreeOnlyPolicy(this._effectivePolicy(requestPolicy))
-    const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, 'strict', undefined, freeOnly)
+    const freeOnly = isFreeOnlyPolicy(requestPolicy)
+    const { candidatePeers, routePlanByPeerId } = selectCandidatePeersForRouting(peers, requestProtocol, model, null, { freeOnly })
     return this._planModelRoutes({
       modelPeers: candidatePeers,
       modelPlans: routePlanByPeerId,
@@ -4941,12 +4923,12 @@ export class BuyerProxy {
     if (!requestPolicy) return true
     const provider = getExplicitProviderOverride(request)
     const serviceId = extractRequestedService(request)
-    const offer = provider && serviceId ? findExactAdvertisedServiceOffer(peer, provider, serviceId) : null
+    if (!provider || !serviceId) return false
+    const offer = findExactAdvertisedServiceOffer(peer, provider, serviceId)
     if (!offer) return false
     const requestProtocol = detectRequestServiceApiProtocol(request)
-    const targetProtocol = resolvePeerRoutePlan(peer, requestProtocol, serviceId!, provider, 'strict')?.selection?.targetProtocol ?? requestProtocol
+    const targetProtocol = resolvePeerRoutePlan(peer, requestProtocol, serviceId, provider)?.selection?.targetProtocol ?? requestProtocol
     return this._policyAllowsOffer(requestPolicy, peer, offer, targetProtocol)
-      && policyExclusionReasons(this._buyerHardPolicy(), this._policyFacts(peer, offer)).length === 0
   }
 
   /** Track a router-served chat before buying its recommendation, so routing costs are attributed. */
@@ -5211,9 +5193,9 @@ export class BuyerProxy {
             && !routeRequiredParameters.includes(field)) routeRequiredParameters.push(field)
         }
       }
-      const freeOnly = isFreeOnlyPolicy(this._effectivePolicy(requestPolicy))
+      const freeOnly = isFreeOnlyPolicy(requestPolicy)
       const selectModelPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection =>
-        selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, 'strict', requestedVoice, freeOnly)
+        selectCandidatePeersForRouting(candidateSources, requestProtocol, requestedService, explicitProvider, { voice: requestedVoice, freeOnly })
       let discoveredPeers = peers
       let selection = selectModelPeers(discoveredPeers)
       const cacheAgeMs = Date.now() - this._cacheLastUpdatedAtMs
@@ -5277,7 +5259,7 @@ export class BuyerProxy {
         // could and policy ruled it out, the policy answer below is the true one.
         const healthyRouteExists = modelPeers.some((peer) => {
           const plan = modelPlans.get(peer.peerId)
-            ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, 'strict', undefined, freeOnly)
+            ?? resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, { freeOnly })
           return plan?.serviceId != null
             && findMissingRouteParameters(peer, plan, requestedService, routeRequiredParameters).length === 0
         })
@@ -5434,7 +5416,7 @@ export class BuyerProxy {
             signal,
             {
               gatewayRouted: requestPolicy !== null,
-              freeOnly: isFreeOnlyPolicy(this._effectivePolicy(requestPolicy)),
+              freeOnly,
               routingConversationKey,
               extraAttempt: !comparisonUsed && index + 1 < candidates.length,
               // With another seller to fall back on, don't wait far longer than
@@ -5527,15 +5509,13 @@ export class BuyerProxy {
       return match ? [match] : sources
     }
 
-    const pinnedFreeOnly = isFreeOnlyPolicy(this._effectivePolicy(requestPolicy))
+    const pinnedFreeOnly = isFreeOnlyPolicy(requestPolicy)
     const selectPeers = (candidateSources: PeerInfo[]): CandidatePeerRouteSelection => selectCandidatePeersForRouting(
       narrowToPinned(candidateSources),
       requestProtocol,
       requestedService,
       explicitProvider,
-      'lenient',
-      requestedVoice,
-      pinnedFreeOnly,
+      { serviceFilterMode: 'lenient', voice: requestedVoice, freeOnly: pinnedFreeOnly },
     )
 
     let hasForcedRefresh = false
@@ -5631,7 +5611,7 @@ export class BuyerProxy {
     }
     const policyRouter = router as BuyerPolicyRouter | null | undefined
     const selectedPlan = routingPlans.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, 'lenient', requestedVoice, pinnedFreeOnly)
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient', voice: requestedVoice, freeOnly: pinnedFreeOnly })
     const pinnedServiceId = selectedPlan?.serviceId ?? requestedService
     const missingRequired = selectedPlan
       ? findMissingRouteParameters(selectedPeer, selectedPlan, pinnedServiceId, requiredParameters)
@@ -5915,7 +5895,7 @@ export class BuyerProxy {
     traceFor(res)?.noteAttempt(selectedPeer.peerId, Date.now())
     const gatewayAutoRoute = gatewayRouted && !pinned
     const selectedRoutePlan = routePlanByPeerId.get(selectedPeer.peerId)
-      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, 'lenient')
+      ?? resolvePeerRoutePlan(selectedPeer, requestProtocol, requestedService, explicitProvider, { serviceFilterMode: 'lenient' })
 
     if (!selectedRoutePlan) {
       return { done: false, statusCode: 502, responseBody: Buffer.from('No compatible provider route'), responseHeaders: { 'content-type': 'text/plain' }, errorMessage: null }

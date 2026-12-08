@@ -1431,6 +1431,10 @@ test('under free-only price caps paid sellers are refused on every path and free
     assert.equal((await chat(multi, { ...policy, 'x-antseed-pin-peer': multiProtoPaid.peerId }, 'tts-model')).status, 200, protocols.join(','))
     assert.equal((await chat(multi, policy, 'tts-model')).status, 200, protocols.join(','))
     assert.deepEqual(multi.dispatched.map((entry) => entry.peerId), [multiProtoPaid.peerId, multiProtoPaid.peerId])
+    // A service with free chat and paid speech must never appear in the free-only speech catalog.
+    const speechCatalog = await fetch(`${multi.url}/v1/models?type=speech`, { headers: policy })
+    assert.equal(speechCatalog.status, 200)
+    assert.deepEqual(((await speechCatalog.json()) as { data: unknown[] }).data, [], protocols.join(','))
   }
 
   // Speech: verified zero-cost speech (with $0 unit model OR omitted unit model + $0 tokens) serves;

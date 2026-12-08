@@ -679,12 +679,22 @@ test('a $0 spend limit still enforces normal budget admission on video creates, 
     assert.equal(refused.body.error.code, 'spend_limit_reached')
     assert.equal(ctx.buyer.captured.length, 0)
 
-    // Queue a paid video under a positive limit, then lower the limit to $0 and apply an explicit
-    // free-only policy with a blocked seller: committed retrieve drops price caps but keeps blockedPeerIds.
-    const blockedPeer = 'aa'.repeat(20)
+    // Ordinary non-zero configured price caps stay in place on committed retrieves when spend limits remain positive.
     const owner = ctx.store.createKey({ label: 'video-owner', limits: { ...NO_LIMITS, daily: 1_000_000 }, expiresAt: null })
     const queued = await ctx.send(owner.secret, '/api/v1/video/queue', { model: 'seedance', prompt: 'An ant' })
     assert.equal(queued.status, 200, JSON.stringify(queued.body))
+    ctx.store.updateKey(owner.key.id, { routingPolicy: { maxInputUsdPerMillion: 5 } })
+    const withNonZeroCap = await ctx.send(owner.secret, '/api/v1/video/retrieve', { model: 'seedance', queue_id: 'job-1' })
+    assert.equal(withNonZeroCap.status, 200, JSON.stringify(withNonZeroCap.body))
+    assert.deepEqual(
+      decodePolicyHeader(ctx.buyer.captured.at(-1)!.headers[ROUTING_POLICY_HEADER] as string),
+      { maxInputUsdPerMillion: 5 },
+      'ordinary configured price caps are preserved on committed video retrieves',
+    )
+
+    // Lowering the spend limit to $0 and explicitly switching to free-only with a blocked seller
+    // grandfathers the already-committed retrieve without its $0 price caps while keeping blockedPeerIds.
+    const blockedPeer = 'aa'.repeat(20)
     ctx.store.updateKey(owner.key.id, {
       limits: { daily: 0 },
       routingPolicy: { ...FREE_ONLY_PRICE_CAPS, blockedPeerIds: [blockedPeer] },

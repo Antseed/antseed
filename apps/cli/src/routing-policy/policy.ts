@@ -97,8 +97,9 @@ export const FREE_ONLY_PRICE_CAPS: Readonly<Pick<RoutingPolicy, 'maxInputUsdPerM
 
 /**
  * Whether the policy lets only free sellers serve: every price cap is $0 (an
- * unset cached-input cap is bounded by the input cap). A request under it
- * spends nothing, so it needs no room under a spend limit.
+ * unset cached-input cap is bounded by the input cap). This checks policy caps
+ * only. Budget admission depends on the request type and whether the buyer has
+ * been verified to enforce the policy.
  */
 export function isFreeOnlyPolicy(policy: RoutingPolicy | null | undefined): boolean {
   return policy?.maxInputUsdPerMillion === 0

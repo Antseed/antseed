@@ -83,6 +83,14 @@ export function findMissingRequiredParameters(
 // and surfaces the seller's real upstream error.
 export type ServiceFilterMode = 'strict' | 'lenient'
 
+export interface RoutePlanOptions {
+  serviceFilterMode?: ServiceFilterMode
+  /** A speech request's `voice`: providers that list it are preferred. */
+  voice?: unknown
+  /** Under a free-only policy, filter to free provider/service routes before ranking. */
+  freeOnly?: boolean
+}
+
 export function getExplicitProviderOverride(request: SerializedHttpRequest): string | null {
   const provider = request.headers['x-antseed-provider']?.trim().toLowerCase()
   return provider && provider.length > 0 ? provider : null
@@ -264,7 +272,7 @@ export function findFailingServiceRoutes(
     // parameters must not hide a capable one that is failing.
     const providers = explicitProvider ? [explicitProvider] : [...new Set(peer.providers.map((provider) => provider.trim().toLowerCase()))]
     for (const provider of providers) {
-      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, 'lenient')
+      const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, provider, { serviceFilterMode: 'lenient' })
       if (!plan?.serviceId) continue
       const health = providerServiceHealthFor(peer.providerServiceHealth, plan.provider, plan.serviceId)
       if (!isServiceHealthFailing(health)) continue
@@ -316,7 +324,23 @@ function selectProviderByProtocol(
   return transformedFallback
 }
 
-function isAnyOfferProtocolFree(peer: PeerInfo, offer: NetworkServiceOffer): boolean {
+/**
+ * Mirrors `buyer-core`'s `selectBillingRoute` + `isBillingRouteFree` for an
+ * offer on `targetProtocol`. Without `targetProtocol`, non-text catalog entries
+ * (speech, image, video, decision) are judged on the media protocol they are
+ * listed under so a free chat protocol cannot list a paid speech route.
+ */
+export function isOfferFreeByPrice(
+  peer: PeerInfo,
+  offer: NetworkServiceOffer,
+  targetProtocol?: ServiceApiProtocol | null,
+): boolean {
+  if (targetProtocol) {
+    return isRouteFreeByPrice(peer, offer.provider, offer.serviceId, targetProtocol)
+  }
+  if (offer.type && offer.type !== 'text' && offer.protocol) {
+    return isRouteFreeByPrice(peer, offer.provider, offer.serviceId, offer.protocol)
+  }
   const protocols = offer.protocols.length > 0
     ? offer.protocols
     : (offer.protocol ? [offer.protocol] : [])
@@ -324,6 +348,10 @@ function isAnyOfferProtocolFree(peer: PeerInfo, offer: NetworkServiceOffer): boo
     return protocols.some((protocol) => isRouteFreeByPrice(peer, offer.provider, offer.serviceId, protocol as ServiceApiProtocol))
   }
   return isRouteFreeByPrice(peer, offer.provider, offer.serviceId, 'openai-chat-completions')
+}
+
+type CompatiblePlan = PeerProtocolRoutePlan & {
+  selection: NonNullable<PeerProtocolRoutePlan['selection']>
 }
 
 function selectAdvertisedServiceByProtocol(
@@ -335,7 +363,7 @@ function selectAdvertisedServiceByProtocol(
   voice: unknown,
   freeOnly: boolean,
 ): PeerProtocolRoutePlan | null {
-  const compatible: Array<{ offer: NetworkServiceOffer; plan: PeerProtocolRoutePlan }> = []
+  const compatible: Array<{ offer: NetworkServiceOffer; plan: CompatiblePlan }> = []
   for (const provider of candidates) {
     const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
     for (const offer of offers) {
@@ -375,7 +403,7 @@ function selectAdvertisedServiceByProtocol(
       peer,
       candidate.plan.provider,
       candidate.offer.serviceId,
-      candidate.plan.selection!.targetProtocol,
+      candidate.plan.selection.targetProtocol,
     ))
     if (free.length > 0) pool = free
   }
@@ -388,12 +416,9 @@ export function resolvePeerRoutePlan(
   requestProtocol: ServiceApiProtocol | null,
   requestedService: string | null,
   explicitProvider: string | null,
-  serviceFilterMode: ServiceFilterMode = 'strict',
-  /** A speech request's `voice`: providers that list it are preferred. */
-  voice?: unknown,
-  /** Under a free-only policy, filter to free provider/service routes before ranking. */
-  freeOnly = false,
+  options: RoutePlanOptions = {},
 ): PeerProtocolRoutePlan | null {
+  const { serviceFilterMode = 'strict', voice, freeOnly = false } = options
   const providers = peer.providers
     .map((provider) => provider.trim().toLowerCase())
     .filter((provider) => provider.length > 0)
@@ -425,7 +450,7 @@ export function resolvePeerRoutePlan(
           const offers = findAdvertisedServiceOffers(peer, provider, requestedService, includeFailing)
           for (const offer of offers) {
             const plan: PeerProtocolRoutePlan = { provider, selection: null, serviceId: offer.serviceId }
-            if (!freeOnly || isAnyOfferProtocolFree(peer, offer)) return plan
+            if (!freeOnly || isOfferFreeByPrice(peer, offer)) return plan
             if (!fallback) fallback = plan
           }
         }
@@ -464,11 +489,7 @@ export function selectCandidatePeersForRouting(
   requestProtocol: ServiceApiProtocol | null,
   requestedService: string | null,
   explicitProvider: string | null,
-  serviceFilterMode: ServiceFilterMode = 'strict',
-  /** A speech request's `voice`; see resolvePeerRoutePlan. */
-  voice?: unknown,
-  /** Under a free-only policy, filter to free provider/service routes before ranking. */
-  freeOnly = false,
+  options: RoutePlanOptions = {},
 ): CandidatePeerRouteSelection {
   const routePlanByPeerId = new Map<string, PeerProtocolRoutePlan>()
   if (!requestProtocol && !explicitProvider) {
@@ -479,7 +500,7 @@ export function selectCandidatePeersForRouting(
   }
 
   const candidatePeers = peers.filter((peer) => {
-    const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, serviceFilterMode, voice, freeOnly)
+    const plan = resolvePeerRoutePlan(peer, requestProtocol, requestedService, explicitProvider, options)
     if (!plan) return false
     routePlanByPeerId.set(peer.peerId, plan)
     return true
