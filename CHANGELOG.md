@@ -6,12 +6,16 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
-## 2026-12-08 — CLI 0.1.277
+## 2026-12-08 — CLI 0.1.277, Desktop 0.2.109
 
 ### Packages
 
 - `@antseed/cli@0.1.277`
 - `@antseed/gateway-console@0.1.41`
+
+### Desktop
+
+- `@antseed/desktop@0.2.109`
 
 ### Fixed
 
