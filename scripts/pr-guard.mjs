@@ -337,6 +337,13 @@ export function suspiciousLines(file) {
 // A file that isn't there: no documents, nothing in it to read differently.
 const NO_FILE = () => ({ documents: [], problems: [], absent: true });
 
+/** A finding when a parsed YAML file uses features pnpm could read differently, or null. */
+function yamlInterpretationFinding(path, { problems }, extraProblem) {
+  const reasons = extraProblem ? [...problems, extraProblem] : problems;
+  if (!reasons.length) return null;
+  return { path, message: `uses ${reasons.join(', ')}, which pnpm could read differently from this check` };
+}
+
 /** Findings for a change to the root workspace file: settings outside packages and catalogs that change, YAML pnpm
  * could read differently, or a file that can't be read. `before` and `after` are readYamlChange()'s. */
 function workspaceFindings({ before, after }) {
@@ -350,8 +357,8 @@ function workspaceFindings({ before, after }) {
   const beforeSettings = settings(before);
   const afterSettings = settings(after);
   if (!beforeSettings || !afterSettings) return [{ path: WORKSPACE, message: "can't be read, so its install settings can't be checked" }];
-  const problems = [...after.problems, ...(after.documents.length > 1 ? ['more than one YAML document'] : [])];
-  if (problems.length) return [{ path: WORKSPACE, message: `uses ${problems.join(', ')}, which pnpm could read differently from this check` }];
+  const ambiguous = yamlInterpretationFinding(WORKSPACE, after, after.documents.length > 1 ? 'more than one YAML document' : undefined);
+  if (ambiguous) return [ambiguous];
   const changed = workspaceSettingChanges(beforeSettings, afterSettings);
   return changed.length ? [{ path: WORKSPACE, message: `changes workspace settings other than packages and catalogs: ${changed.join(', ')}` }] : [];
 }
@@ -365,8 +372,8 @@ function lockfileFindings({ before, after }) {
     || (!parsed.absent && (!parsed.documents.length || parsed.documents.some((doc) => !(doc instanceof Map))));
   if (unusable(after)) return { failures: [{ path: LOCKFILE, message: "can't be read, so where its packages come from can't be checked" }], install: [] };
   const failures = [];
-  const problems = [...after.problems, ...(after.documents.length > 2 ? ['more than two YAML documents'] : [])];
-  if (problems.length) failures.push({ path: LOCKFILE, message: `uses ${problems.join(', ')}, which pnpm could read differently from this check` });
+  const ambiguous = yamlInterpretationFinding(LOCKFILE, after, after.documents.length > 2 ? 'more than two YAML documents' : undefined);
+  if (ambiguous) failures.push(ambiguous);
   failures.push(...lockfileEntries(LOCKFILE, after.documents));
   // Every document but the last pins the pnpm version and config dependencies; the last is the dependency tree.
   const pinned = (parsed) => parsed.documents.slice(0, -1);
