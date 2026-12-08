@@ -494,16 +494,16 @@ test('resolveMinSettleDelta parses --min-settle-delta exactly and rejects amount
   // Without the flag the config's base-unit string applies, then the node default.
   assert.equal(resolveMinSettleDelta(undefined, '7000'), '7000');
   assert.equal(resolveMinSettleDelta(undefined, undefined), DEFAULT_MIN_SETTLE_DELTA_STR);
-  // Below one base unit: rounded to 0, it would settle every delta.
-  assert.throws(() => resolveMinSettleDelta('0.0000004', undefined), /at most 6 decimals/);
-  // Trailing text and a decimal comma were read as the number before them.
-  assert.throws(() => resolveMinSettleDelta('5abc', undefined), /at most 6 decimals/);
-  assert.throws(() => resolveMinSettleDelta('0,5', undefined), /at most 6 decimals/);
-  assert.throws(() => resolveMinSettleDelta('1e3', undefined), /at most 6 decimals/);
-  // More than 6 decimals was rounded silently.
-  assert.throws(() => resolveMinSettleDelta('0.0025005', undefined), /at most 6 decimals/);
-  // A value that is not a positive amount fell back to the default without a word.
-  assert.throws(() => resolveMinSettleDelta('abc', undefined), /at most 6 decimals/);
+  // Excess precision is rejected rather than rounded, even below one base unit (rounded to 0, it
+  // would settle every delta); trailing text, a decimal comma and exponent notation were read as
+  // the number before them; a value that is not an amount fell back to the default without a word.
+  for (const amount of ['0.0000004', '0.0025005', '5abc', '0,5', '1e3', 'abc']) {
+    assert.throws(
+      () => resolveMinSettleDelta(amount, undefined),
+      /at most 6 decimals/,
+      `should reject ${JSON.stringify(amount)}`,
+    );
+  }
   assert.throws(() => resolveMinSettleDelta('0', undefined), /^Error: Amount must be a positive number\.$/);
 });
 
