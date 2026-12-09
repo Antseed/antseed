@@ -30,7 +30,6 @@ import {
   type RequestStreamCallbacks,
   type NodeRequestOptions,
   type SellerSuccessSample,
-  type ConnectivityProbeOptions,
   type ConnectivityProbeResult,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
@@ -8609,7 +8608,7 @@ test('a cooling seller whose stream is cut off or carries an error was reached, 
     assert.equal(entry.failureStreak, 3, `${label}: the streak stays`)
     assert.equal(entry.lastSuccessAt, clock.now(), `${label}: its answer is stamped`)
     assert.equal((proxy as any)._cachedPeers[0].lastReachedAt, clock.now(), `${label}: it was reached`)
-    assert.equal((proxy as any)._attribution._lastSuccessByPeer.get(cheap.peerId), clock.now(), `${label}: proof the buyer's own side works`)
+    assert.equal((proxy as any)._attribution._lastSuccessByPeer.get(cheap.peerId)?.at, clock.now(), `${label}: proof the buyer's own side works`)
   }
   assert.equal((await send(COMPLETE_FRAMES)).statusCode, 200)
   assert.equal(isCoolingDown(healthOf(proxy, cheap), clock.now()), false, 'a whole answer releases the cooldown')
@@ -8658,26 +8657,22 @@ function makeConnectivityProxy(
 }
 
 function makeControlledProbe() {
+  type Probe = NonNullable<BuyerProxyConfig['probeConnectivity']>
   let resolveCurrent: ((result: ConnectivityProbeResult) => void) | null = null
-  let callCount = 0
-  const recordedOptions: Array<
-    Pick<ConnectivityProbeOptions, 'timeoutMs' | 'excludeHost' | 'fallbackTcpEndpoints'> | undefined
-  > = []
+  const recordedOptions: Array<Parameters<Probe>[0]> = []
+  const probeConnectivity: Probe = (options) => {
+    recordedOptions.push(options)
+    return new Promise<ConnectivityProbeResult>((resolve) => {
+      resolveCurrent = resolve
+    })
+  }
   return {
-    get calls() { return callCount },
+    get calls() { return recordedOptions.length },
     get options() { return recordedOptions },
-    probeConnectivity: (
-      options?: Pick<ConnectivityProbeOptions, 'timeoutMs' | 'excludeHost' | 'fallbackTcpEndpoints'>,
-    ) => {
-      callCount += 1
-      recordedOptions.push(options)
-      return new Promise<ConnectivityProbeResult>((resolve) => {
-        resolveCurrent = resolve
-      })
-    },
+    probeConnectivity,
     async finish(result: ConnectivityProbeResult) {
-      assert.equal(typeof resolveCurrent, 'function', 'expected an in-flight connectivity probe to resolve')
-      const resolve = resolveCurrent!
+      assert.ok(resolveCurrent, 'expected an in-flight connectivity probe to resolve')
+      const resolve = resolveCurrent
       resolveCurrent = null
       resolve(result)
       await new Promise((r) => setImmediate(r))
@@ -9099,32 +9094,49 @@ test('external DHT offline probe does not start for, roll back, or suppress loop
   assert.equal(probe.calls, 1, 'subsequent loopback failure must not start another DHT probe')
 })
 
-test('connectivity probe passes up to 2 other non-loopback peer TCP endpoints as fallback', async () => {
+test('connectivity probe passes publicOnly and up to 2 verified public peer TCP endpoints (excluding unreached, private, hostname, and loopback peers)', async () => {
   const clock = makeTestClock()
   const failed = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
   const sameHost = makeConnectivityPeer('b', '203.0.113.10:6882', 90)
   const local = makeConnectivityPeer('c', '127.0.0.1:6883', 90)
+  const privateLan = makeConnectivityPeer('1', '10.0.0.5:7004', 90)
+  const hostnamePeer = makeConnectivityPeer('2', 'seller.example.com:7005', 90)
+  const unreachedPublic = makeConnectivityPeer('3', '198.51.100.99:7099', 90)
   const other1 = makeConnectivityPeer('d', '198.51.100.20:7001', 85)
   const other2 = makeConnectivityPeer('e', '198.51.100.21:7002', 80)
   const other3 = makeConnectivityPeer('f', '198.51.100.22:7003', 75)
   const probe = makeControlledProbe()
-  const proxy = makeConnectivityProxy([failed, sameHost, local, other1, other2, other3], clock, {
+  const allPeers = [failed, sameHost, local, privateLan, hostnamePeer, unreachedPublic, other1, other2, other3]
+  const proxy = makeConnectivityProxy(allPeers, clock, {
     hasExternalNetworkInterface: () => true,
     probeConnectivity: probe.probeConnectivity,
   })
-  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Connection refused') }
 
+  // Actually reach sameHost, local, privateLan, hostnamePeer, and other1/2/3 — leave unreachedPublic unreached.
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
+    jsonResponse(request.requestId, 200, answer())
+  for (const peer of [sameHost, local, privateLan, hostnamePeer, other1, other2, other3]) {
+    clock.advance(1_000)
+    await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': peer.peerId } }))
+  }
+
+  // Advance past the 10s fresh proof-of-life window so failing `failed` starts a connectivity probe.
+  clock.advance(15_000)
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Connection refused') }
   await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': failed.peerId } }))
   await probe.finish('online')
 
   const captured = probe.options[0]
+  assert.equal(captured?.publicOnly, true, 'buyer proxy must probe public/external destinations only')
   assert.equal(captured?.excludeHost, '203.0.113.10')
-  assert.equal(Array.isArray(captured?.fallbackTcpEndpoints), true, 'expected fallbackTcpEndpoints array')
-  assert.equal(captured!.fallbackTcpEndpoints!.length, 2, 'should cap fallback TCP endpoints at 2')
-  for (const ep of captured!.fallbackTcpEndpoints!) {
-    assert.notEqual(ep.host, '203.0.113.10', 'must exclude failed peer host')
-    assert.notEqual(ep.host, '127.0.0.1', 'must exclude loopback peers')
-  }
+  assert.deepEqual(
+    captured?.fallbackTcpEndpoints,
+    [
+      { host: '198.51.100.22', port: 7003 },
+      { host: '198.51.100.21', port: 7002 },
+    ],
+    'must include only the 2 most recently reached verified public IPv4 peers',
+  )
 })
 
 test('loopback peer answer does not short-circuit an external probe online or clear external-outage suppression', async () => {
@@ -9323,6 +9335,73 @@ test('sparse peer cache without TCP fallback endpoints treats UDP-only DHT offli
   assert.equal(dhtCalls, 1, 'DHT probe should run for the remote transport failure')
   assert.equal(healthOf(proxy, onlyRemote)?.failureStreak, 1, 'UDP-only offline without TCP fallback must not roll back valid penalty')
   assert.equal((proxy as any)._attribution.snapshot(clock.now()).suppressedUntil, 0, 'UDP-only offline without TCP fallback must not activate remote-outage suppression')
+})
+
+test('link-down diagnostic failure just before the 5-minute boundary does not make the first post-recovery failure strike 3', async () => {
+  const clock = makeTestClock()
+  const a = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const b = makeConnectivityPeer('b', '203.0.113.11:6881', 90)
+  let linkUp = true
+  const proxy = makeConnectivityProxy([a, b], clock, {
+    hasExternalNetworkInterface: () => linkUp,
+    probeConnectivity: async () => 'indeterminate',
+  })
+  ;(proxy as any)._rememberSuccessfulPeer(b.peerId, '203.0.113.11')
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Connection refused') }
+
+  await failRepeatedly(proxy, a, clock, 2)
+  assert.equal(healthOf(proxy, a)?.failureStreak, 2)
+  const secondFailureAt = healthOf(proxy, a)!.episodeStartedAt
+
+  // Just before 5 minutes elapse, OS link drops and a diagnostic-only failure lands on A.
+  clock.advance(5 * 60_000 - (clock.now() - secondFailureAt) - 2_000)
+  linkUp = false
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
+  assert.equal(healthOf(proxy, a)?.failureStreak, 2)
+
+  // Past the original 5-minute boundary, link recovers and B answers, then A fails once more.
+  clock.advance(4_000)
+  linkUp = true
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === b.peerId) return jsonResponse(request.requestId, 200, answer())
+    throw new Error('Connection refused')
+  }
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': b.peerId } }))
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
+
+  assert.equal(healthOf(proxy, a)?.failureStreak, 1, 'post-recovery failure past original 5-minute window must reset to strike 1')
+  assert.equal(healthOf(proxy, a)?.cooldownUntil, 0, 'A must not cool down from an expired streak extended by link-down')
+})
+
+test('external outage does not stop unfinished loopback streams from counting against the loopback seller', async () => {
+  const clock = makeTestClock()
+  const remote = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const local = makeConnectivityPeer('b', '127.0.0.1:6882', 90)
+  const proxy = makeConnectivityProxy([remote, local], clock, {
+    hasExternalNetworkInterface: () => false,
+    probeConnectivity: async () => 'indeterminate',
+  })
+  // Trigger external network-interface-down suppression via remote peer.
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('ENETUNREACH') }
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': remote.peerId } }))
+  assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, 'network-interface-down')
+
+  // Local seller streams an unfinished reply (cut off without finish reason / [DONE]).
+  ;(proxy as any)._node.sendRequestStream = streamingSeller(UNFINISHED_FRAMES)
+  await invokeProxy(proxy, makeProxyRequest({
+    headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': local.peerId },
+    body: { model: 'gpt-5', messages: [], stream: true },
+  }))
+
+  assert.equal(sellerHealthOf(proxy, local, clock.now()).failures, 1, 'unfinished loopback stream must count against loopback seller during external outage')
+
+  // Auto-routed 503 from the loopback seller during the same external outage must also count in sellerHealth.
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === local.peerId) return jsonResponse(request.requestId, 503, { error: { message: 'local error' } })
+    throw new Error('ENETUNREACH')
+  }
+  await invokeProxy(proxy, modelRequest())
+  assert.ok(sellerHealthOf(proxy, local, clock.now()).failures >= 2, 'auto-routed loopback 503 must count against loopback seller during external outage')
 })
 
 test('a translated Responses stream longer than 4 MiB whose last event is named only by its event line is a whole answer', async (t) => {

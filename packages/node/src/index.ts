@@ -144,6 +144,7 @@ export {
 export {
   DHTNode,
   DEFAULT_DHT_CONFIG,
+  isPublicIP,
   type ConnectivityProbeResult,
   type DHTProbeReachabilityOptions,
 } from './discovery/dht-node.js';

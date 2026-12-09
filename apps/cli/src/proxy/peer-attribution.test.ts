@@ -519,3 +519,37 @@ test('outage longer than CORRELATION_SUPPRESSION_MS re-trips from trailing quara
   assert.ok(trackerB.snapshot(2_003_100).suppressedUntil > 2_003_100)
   assert.deepEqual(fail(trackerB, R4, 2_003_200).verdict, { escalate: true })
 })
+
+test('isBuyerHealthy scopes suppression and corroboration by network domain while keeping suspend global', () => {
+  const L1 = '1'.repeat(40)
+  const L2 = '2'.repeat(40)
+  const L3 = '3'.repeat(40)
+  const tracker = new PeerAttributionTracker()
+
+  // Loopback-only success proves loopback health but not remote health.
+  tracker.recordSuccess(L1, 1_000_000, { loopback: true })
+  assert.equal(tracker.isBuyerHealthy(1_000_100, { loopback: true }), true)
+  assert.equal(tracker.isBuyerHealthy(1_000_100, { loopback: false }), false)
+
+  // Remote external outage suppresses remote health and combined diagnostic view, but not loopback health.
+  tracker.recordConnectivityOutage(1_000_200, 'network-interface-down', 1_000_200)
+  assert.equal(tracker.isBuyerHealthy(1_000_300), false)
+  assert.equal(tracker.isBuyerHealthy(1_000_300, { loopback: false }), false)
+  assert.equal(tracker.isBuyerHealthy(1_000_300, { loopback: true }), true)
+
+  // Remote recovery + loopback correlation suppresses loopback health while leaving remote health true.
+  tracker.recordSuccess(D, 1_000_400, { loopback: false })
+  tracker.classify({ peerId: L1, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_000_500 })
+  tracker.classify({ peerId: L2, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_000_600 })
+  tracker.classify({ peerId: L3, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_000_700 })
+  assert.equal(tracker.isBuyerHealthy(1_000_800), false)
+  assert.equal(tracker.isBuyerHealthy(1_000_800, { loopback: true }), false)
+  assert.equal(tracker.isBuyerHealthy(1_000_800, { loopback: false }), true)
+
+  // Suspend quarantine overrides both domains globally.
+  assert.equal(tracker.onHeartbeat(1_001_000), null)
+  const wake = 1_001_000 + HEARTBEAT_MS + SUSPEND_JUMP_MS + 1_000
+  assert.ok(tracker.onHeartbeat(wake))
+  assert.equal(tracker.isBuyerHealthy(wake + 100, { loopback: true }), false)
+  assert.equal(tracker.isBuyerHealthy(wake + 100, { loopback: false }), false)
+})

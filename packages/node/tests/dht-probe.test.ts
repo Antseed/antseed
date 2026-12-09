@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { createServer, type AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -94,17 +95,82 @@ describe('DHTNode.probeReachability', () => {
     expect((buyer as any).activeProbes.size).toBe(0);
   }, 10_000);
 
+  it('ignores local/private DHT nodes when publicOnly is true', async () => {
+    const bootstrap = await startNode('a');
+    const buyer = await startNode('b', { bootstrapNodes: [local(bootstrap)] });
+    await vi.waitFor(() => expect(buyer.getNodeCount()).toBeGreaterThanOrEqual(1), { timeout: 3_000 });
+
+    // Local loopback DHT node answers by default, but is ignored in external-only mode.
+    expect(await buyer.probeReachability({ timeoutMs: 250 })).toBe('online');
+    expect(await buyer.probeReachability({ timeoutMs: 250, publicOnly: true })).toBe('indeterminate');
+  }, 10_000);
+
   it('AntseedNode.probeConnectivity returns indeterminate when DHT is absent and delegates when present', async () => {
     const node = new AntseedNode({ role: 'buyer' });
     expect(await node.probeConnectivity()).toBe('indeterminate');
 
     const probeReachability = vi.fn(async () => 'online' as const);
     (node as any)._dht = { probeReachability };
-    expect(await node.probeConnectivity({ timeoutMs: 500, excludeHost: '203.0.113.5' })).toBe('online');
-    expect(probeReachability).toHaveBeenCalledWith({ timeoutMs: 500, excludeHost: '203.0.113.5' });
+    expect(await node.probeConnectivity({ timeoutMs: 500, excludeHost: '203.0.113.5', publicOnly: true })).toBe('online');
+    expect(probeReachability).toHaveBeenCalledWith({ timeoutMs: 500, excludeHost: '203.0.113.5', publicOnly: true });
   });
 
-  it('AntseedNode.probeConnectivity falls back to TCP peers when UDP DHT is offline', async () => {
+  it('AntseedNode.probeConnectivity falls back to TCP peers when UDP DHT is offline or indeterminate, treating ECONNREFUSED as indeterminate', async () => {
+    const liveServer = createServer();
+    const closedServer = createServer();
+    await new Promise<void>((resolve) => liveServer.listen(0, '127.0.0.1', () => resolve()));
+    await new Promise<void>((resolve) => closedServer.listen(0, '127.0.0.1', () => resolve()));
+    const livePort = (liveServer.address() as AddressInfo).port;
+    const closedPort = (closedServer.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => closedServer.close(() => resolve()));
+
+    try {
+      const node = new AntseedNode({ role: 'buyer' });
+      const probeReachability = vi.fn(async () => 'offline' as const);
+      (node as any)._dht = { probeReachability };
+
+      // Reachable TCP fallback peer proves buyer connectivity even when UDP DHT timed out (with allowPrivateIPs for loopback).
+      const online = await node.probeConnectivity({
+        timeoutMs: 500,
+        excludeHost: '203.0.113.10',
+        allowPrivateIPs: true,
+        fallbackTcpEndpoints: [{ host: '127.0.0.1', port: livePort }],
+      });
+      expect(online).toBe('online');
+      expect(probeReachability).toHaveBeenCalledWith({ timeoutMs: 500, excludeHost: '203.0.113.10' });
+
+      // A refused port alongside a live port keeps waiting for the live port and resolves online.
+      expect(await node.probeConnectivity({
+        timeoutMs: 500,
+        allowPrivateIPs: true,
+        fallbackTcpEndpoints: [
+          { host: '127.0.0.1', port: closedPort },
+          { host: '127.0.0.1', port: livePort },
+        ],
+      })).toBe('online');
+
+      // A closed listener alone (ECONNREFUSED) is inconclusive, never a buyer outage.
+      expect(await node.probeConnectivity({
+        timeoutMs: 500,
+        allowPrivateIPs: true,
+        fallbackTcpEndpoints: [{ host: '127.0.0.1', port: closedPort }],
+      })).toBe('indeterminate');
+
+      // When DHT is empty/indeterminate, TCP fallback still runs and proves online on connect.
+      probeReachability.mockResolvedValueOnce('indeterminate');
+      expect(await node.probeConnectivity({
+        timeoutMs: 500,
+        allowPrivateIPs: true,
+        fallbackTcpEndpoints: [{ host: '127.0.0.1', port: livePort }],
+      })).toBe('online');
+    } finally {
+      if (liveServer.listening) {
+        await new Promise<void>((resolve) => liveServer.close(() => resolve()));
+      }
+    }
+  });
+
+  it('AntseedNode.probeConnectivity rejects private/hostname TCP targets by default and distinguishes timeout/unreachable from refusal', async () => {
     const server = createServer();
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
     const { port } = server.address() as AddressInfo;
@@ -114,22 +180,46 @@ describe('DHTNode.probeReachability', () => {
       const probeReachability = vi.fn(async () => 'offline' as const);
       (node as any)._dht = { probeReachability };
 
-      // Reachable TCP fallback peer proves buyer TCP connectivity is up even when UDP DHT timed out.
-      const online = await node.probeConnectivity({
-        timeoutMs: 500,
-        excludeHost: '203.0.113.10',
+      // Private, loopback, and hostname endpoints are rejected by default (and when publicOnly is true).
+      expect(await node.probeConnectivity({
+        timeoutMs: 250,
+        fallbackTcpEndpoints: [
+          { host: '127.0.0.1', port },
+          { host: '10.0.0.5', port },
+          { host: '192.168.1.5', port },
+          { host: 'localhost', port },
+        ],
+      })).toBe('indeterminate');
+      expect(await node.probeConnectivity({
+        timeoutMs: 250,
+        publicOnly: true,
+        allowPrivateIPs: true,
         fallbackTcpEndpoints: [{ host: '127.0.0.1', port }],
-      });
-      expect(online).toBe('online');
-      expect(probeReachability).toHaveBeenCalledWith({ timeoutMs: 500, excludeHost: '203.0.113.10' });
+      })).toBe('indeterminate');
 
-      // Once all TCP fallback peers are closed/unreachable, returns offline.
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      const offline = await node.probeConnectivity({
-        timeoutMs: 500,
-        fallbackTcpEndpoints: [{ host: '127.0.0.1', port }],
-      });
-      expect(offline).toBe('offline');
+      // Genuine TCP timeout (or ENETUNREACH) after UDP offline confirms offline,
+      // while UDP indeterminate + TCP timeout stays indeterminate.
+      const makeHangingSocket = () => {
+        const sock = Object.assign(new EventEmitter(), {
+          unref: () => sock,
+          destroy: () => sock,
+        });
+        return sock;
+      };
+      (node as any)._connectTcp = vi.fn(() => makeHangingSocket());
+
+      expect(await node.probeConnectivity({
+        timeoutMs: 40,
+        publicOnly: true,
+        fallbackTcpEndpoints: [{ host: '198.51.100.20', port: 7001 }],
+      })).toBe('offline');
+
+      probeReachability.mockResolvedValueOnce('indeterminate');
+      expect(await node.probeConnectivity({
+        timeoutMs: 40,
+        publicOnly: true,
+        fallbackTcpEndpoints: [{ host: '198.51.100.20', port: 7001 }],
+      })).toBe('indeterminate');
     } finally {
       if (server.listening) {
         await new Promise<void>((resolve) => server.close(() => resolve()));

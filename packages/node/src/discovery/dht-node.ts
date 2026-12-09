@@ -25,6 +25,8 @@ export interface DHTProbeReachabilityOptions {
   sampleSize?: number;
   /** Host IP to skip when sampling (e.g. the failed seller's own IP). */
   excludeHost?: string;
+  /** When true, ignore loopback, link-local, and private/non-public routing-table hosts. Default: false. */
+  publicOnly?: boolean;
 }
 
 export function normalizeProbeTimeoutMs(
@@ -34,6 +36,38 @@ export function normalizeProbeTimeoutMs(
   return typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
     ? Math.max(1, timeoutMs)
     : defaultMs;
+}
+
+export function beginProbe(
+  activeProbes: Set<() => void>,
+  timeoutMs: number,
+  onTimeout: () => ConnectivityProbeResult,
+  cleanup?: () => void,
+): {
+  promise: Promise<ConnectivityProbeResult>;
+  finish: (result: ConnectivityProbeResult) => void;
+  isSettled: () => boolean;
+} {
+  let settled = false;
+  let resolvePromise!: (result: ConnectivityProbeResult) => void;
+  const promise = new Promise<ConnectivityProbeResult>((resolve) => {
+    resolvePromise = resolve;
+  });
+
+  const finish = (result: ConnectivityProbeResult): void => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    activeProbes.delete(cancel);
+    cleanup?.();
+    resolvePromise(result);
+  };
+  const cancel = (): void => finish("indeterminate");
+  const timer = setTimeout(() => finish(onTimeout()), timeoutMs);
+  timer.unref?.();
+  activeProbes.add(cancel);
+
+  return { promise, finish, isSettled: () => settled };
 }
 
 export interface DHTNodeConfig {
@@ -106,17 +140,17 @@ export const DEFAULT_DHT_CONFIG: Omit<DHTNodeConfig, "peerId"> = {
   operationTimeoutMs: 25_000,
 };
 
-function isPublicIP(host: string): boolean {
-  if (host === "localhost" || host === "::1") return false;
-  const parts = host.split(".");
-  if (parts.length !== 4) return false;
-  const [a, b] = parts.map(Number);
-  if (a === 127) return false; // loopback
-  if (a === 10) return false; // 10.0.0.0/8
-  if (a === 172 && b !== undefined && b >= 16 && b <= 31) return false; // 172.16.0.0/12
-  if (a === 192 && b === 168) return false; // 192.168.0.0/16
+export function isPublicIP(host: string): boolean {
+  if (isIP(host) !== 4) return false;
+  const [a, b] = host.split(".").map(Number);
+  if (a === undefined || b === undefined) return false;
+  if (a === 0 || a === 10 || a === 127) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT 100.64.0.0/10
   if (a === 169 && b === 254) return false; // link-local
-  if (a === 0) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false; // 172.16.0.0/12
+  if (a === 192 && b === 168) return false; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return false; // benchmark 198.18.0.0/15
+  if (a >= 224) return false; // multicast and reserved
   return true;
 }
 
@@ -170,9 +204,13 @@ function pickProbeTargets(
   rawNodes: readonly unknown[],
   excludedHost: string | undefined,
   sampleSize: number,
+  publicOnly: boolean,
 ): DHTPeerEndpoint[] {
   const allCandidates = shuffle(
-    collectUniqueEndpoints(rawNodes, (node) => !excludedHost || node.host !== excludedHost),
+    collectUniqueEndpoints(
+      rawNodes,
+      (node) => (!excludedHost || node.host !== excludedHost) && (!publicOnly || isPublicIP(node.host)),
+    ),
   );
   if (allCandidates.length === 0) return [];
 
@@ -603,51 +641,36 @@ export class DHTNode {
       return Promise.resolve("indeterminate");
     }
 
-    const targets = pickProbeTargets(rawNodes, excluded, sampleSize);
+    const targets = pickProbeTargets(rawNodes, excluded, sampleSize, options.publicOnly === true);
     if (targets.length === 0) {
       return Promise.resolve("indeterminate");
     }
 
-    return new Promise<ConnectivityProbeResult>((resolve) => {
-      let settled = false;
-      let remaining = targets.length;
-
-      const finish = (result: ConnectivityProbeResult): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.activeProbes.delete(cancel);
-        resolve(result);
-      };
-
-      const cancel = (): void => finish("indeterminate");
-      const timer = setTimeout(() => finish("offline"), timeoutMs);
-      timer.unref?.();
-      this.activeProbes.add(cancel);
-
-      let sent = 0;
-      for (const target of targets) {
-        try {
-          dht._sendPing!(target, (err, pong) => {
-            if (settled) return;
-            if (!err && pong) {
-              finish("online");
-              return;
-            }
-            remaining -= 1;
-            if (remaining <= 0) {
-              finish("offline");
-            }
-          });
-          sent += 1;
-        } catch {
+    const { promise, finish, isSettled } = beginProbe(this.activeProbes, timeoutMs, () => "offline");
+    let remaining = targets.length;
+    let sent = 0;
+    for (const target of targets) {
+      try {
+        dht._sendPing!(target, (err, pong) => {
+          if (isSettled()) return;
+          if (!err && pong) {
+            finish("online");
+            return;
+          }
           remaining -= 1;
-        }
+          if (remaining <= 0) {
+            finish("offline");
+          }
+        });
+        sent += 1;
+      } catch {
+        remaining -= 1;
       }
-      if (!settled && remaining <= 0) {
-        finish(sent === 0 ? "indeterminate" : "offline");
-      }
-    });
+    }
+    if (!isSettled() && remaining <= 0) {
+      finish(sent === 0 ? "indeterminate" : "offline");
+    }
+    return promise;
   }
 
   getNodeCount(): number {

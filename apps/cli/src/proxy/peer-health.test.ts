@@ -295,3 +295,27 @@ test('didFailureEpisodeChange tracks streak, cooldown, and episode-start changes
   const nextEpisode = recordPeerFailureEntry(first, 'request-failed', NOW + 2_000, true)
   assert.equal(didFailureEpisodeChange(first, nextEpisode), true)
 })
+
+test('diagnostic-only failures do not extend a failure streak past its original 5-minute window', () => {
+  const after2 = escalatingFailures(2, NOW, 2_000)
+  assert.equal(after2.failureStreak, 2)
+
+  // Just before the 5-minute window lapses, a suppressed link-down failure is recorded diagnostically.
+  const diagnostic = recordPeerFailureEntry(
+    after2,
+    'request-failed',
+    after2.episodeStartedAt + PEER_HEALTH_WINDOW_MS - 1_000,
+    false,
+  )
+  assert.equal(diagnostic.failureStreak, 2)
+
+  // Past the original 5-minute window from the last counted failure, the next real failure must start at strike 1.
+  const afterRecovery = recordPeerFailureEntry(
+    diagnostic,
+    'request-failed',
+    after2.episodeStartedAt + PEER_HEALTH_WINDOW_MS + 1_000,
+    true,
+  )
+  assert.equal(afterRecovery.failureStreak, 1)
+  assert.equal(afterRecovery.cooldownUntil, 0)
+})

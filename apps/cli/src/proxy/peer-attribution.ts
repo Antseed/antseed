@@ -165,10 +165,11 @@ export class PeerAttributionTracker {
   private _lastHeartbeatAt: number | null = null
 
   /**
-   * Record proof of life. Any HTTP response from a peer counts, including error
-   * statuses — the peer answered, so our network, DHT, RPC and wallet are fine.
-   * Loopback responses vouch for other loopback peers without clearing
-   * external-outage suppression or proving external connectivity.
+   * Record proof of reachability. Any peer response establishes that the buyer
+   * can reach that peer over P2P. A non-loopback response also supplies
+   * external connectivity evidence; it does not independently establish DHT,
+   * RPC, or wallet health. Loopback responses vouch for other loopback peers
+   * without clearing external-outage suppression or proving external connectivity.
    */
   recordSuccess(peerId: string, now: number, { loopback = false }: { loopback?: boolean } = {}): void {
     // Re-insert so map order stays least-recently-successful first.
@@ -368,11 +369,26 @@ export class PeerAttributionTracker {
     }
   }
 
-  /** Whether the buyer currently has evidence it is healthy at all. */
-  isBuyerHealthy(now: number): boolean {
-    return this._activeSuppression(now) === null
-      && this._lastAnySuccessAt > 0
-      && now - this._lastAnySuccessAt <= CORROBORATION_WINDOW_MS
+  /**
+   * Whether the buyer currently has evidence it is healthy.
+   * When `loopback` is supplied, checks global suspend plus that network domain's
+   * suppression and connectivity evidence; when omitted (diagnostics), requires
+   * no suppression active in either domain.
+   */
+  isBuyerHealthy(now: number, options?: { loopback?: boolean }): boolean {
+    if (options?.loopback === undefined) {
+      return this._activeSuppression(now) === null
+        && this._lastAnySuccessAt > 0
+        && now - this._lastAnySuccessAt <= CORROBORATION_WINDOW_MS
+    }
+    if (this._suspendSuppression && now < this._suspendSuppression.until) {
+      return false
+    }
+    const domainSuppression = options.loopback ? this._loopbackSuppression : this._remoteSuppression
+    if (domainSuppression && now < domainSuppression.until) {
+      return false
+    }
+    return this._hasConnectivityProof(null, now, CORROBORATION_WINDOW_MS, options.loopback)
   }
 
   private _activeSuppression(now: number): SuppressionRecord<AttributionSuppressionReason> | null {
@@ -398,7 +414,7 @@ export class PeerAttributionTracker {
   }
 
   private _hasConnectivityProof(
-    failedPeerId: string,
+    failedPeerId: string | null,
     now: number,
     maxAgeMs: number,
     forLoopback: boolean,
@@ -411,7 +427,7 @@ export class PeerAttributionTracker {
       return true
     }
     for (const [peerId, mark] of this._lastSuccessByPeer) {
-      if (peerId === failedPeerId) continue
+      if (failedPeerId !== null && peerId === failedPeerId) continue
       if (!forLoopback && mark.loopback) continue
       if (mark.at <= now && now - mark.at <= maxAgeMs) return true
     }
