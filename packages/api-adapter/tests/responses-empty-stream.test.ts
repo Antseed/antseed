@@ -483,4 +483,38 @@ describe('a whole chat answer streamed to a Responses client', () => {
     expect(noAddStarts[0]).toMatchObject({ type: 'tool_use', id: 'call_1', name: 'lookup' });
     expect(noAddOut).toContain('\\"q\\":\\"a\\"');
   });
+
+  it('does not duplicate a tool call when call_id is omitted on one event and matched via item id or stream output_index', () => {
+    const idOnlyAtAdded = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_id1', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc_1', name: 'lookup', arguments: '' } })}\n\n`
+      + `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ type: 'response.function_call_arguments.delta', output_index: 0, delta: '{"q":"a"}' })}\n\n`
+      + `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_abc', name: 'lookup', arguments: '{"q":"a"}' } })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_id1', model: 'example-model', status: 'completed', output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_abc', name: 'lookup', arguments: '{"q":"a"}' }], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+
+    const idOnlyAtTerminal = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_id2', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', id: 'fc_1', call_id: 'call_abc', name: 'lookup', arguments: '' } })}\n\n`
+      + `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"q":"a"}' })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_id2', model: 'example-model', status: 'completed', output: [{ type: 'function_call', id: 'fc_1', name: 'lookup', arguments: '{"q":"a"}' }], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+
+    for (const stream of [idOnlyAtAdded, idOnlyAtTerminal]) {
+      const msgAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+      const msgOut = [
+        ...msgAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(stream), done: false }),
+        ...msgAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+      ].map((c) => decoder.decode(c.data)).join('');
+      expect(parseSseBuffer(msgOut).events.filter((e) => e.event === 'content_block_start')).toHaveLength(1);
+
+      const chatAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'openai-chat-completions', fallbackModel: 'example-model' })!;
+      const chatOut = [
+        ...chatAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(stream), done: false }),
+        ...chatAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+      ].map((c) => decoder.decode(c.data)).join('');
+      const chatToolStarts = parseSseBuffer(chatOut).events
+        .filter((e) => e.data !== '[DONE]')
+        .map((e) => JSON.parse(e.data))
+        .flatMap((chunk) => chunk.choices?.[0]?.delta?.tool_calls ?? [])
+        .filter((tc: { id?: string }) => tc.id);
+      expect(chatToolStarts).toHaveLength(1);
+    }
+  });
 });
