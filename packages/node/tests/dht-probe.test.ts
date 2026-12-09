@@ -164,6 +164,15 @@ describe('DHTNode.probeReachability', () => {
         allowPrivateIPs: true,
         fallbackTcpEndpoints: [{ host: '127.0.0.1', port: livePort }],
       })).toBe('online');
+
+      // excludeHost also filters TCP fallback endpoints for direct probeConnectivity callers.
+      probeReachability.mockResolvedValueOnce('offline');
+      expect(await node.probeConnectivity({
+        timeoutMs: 500,
+        excludeHost: '127.0.0.1',
+        allowPrivateIPs: true,
+        fallbackTcpEndpoints: [{ host: '127.0.0.1', port: livePort }],
+      })).toBe('indeterminate');
     } finally {
       if (liveServer.listening) {
         await new Promise<void>((resolve) => liveServer.close(() => resolve()));

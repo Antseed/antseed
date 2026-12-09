@@ -843,6 +843,7 @@ export class AntseedNode extends EventEmitter {
       fallbackTcpEndpoints,
       normalizeProbeTimeoutMs(dhtOptions.timeoutMs),
       allowPrivate,
+      dhtOptions.excludeHost,
     );
     if (tcpResult === "online") {
       return "online";
@@ -854,15 +855,18 @@ export class AntseedNode extends EventEmitter {
     endpoints: readonly DHTPeerEndpoint[],
     timeoutMs: number,
     allowPrivateIPs: boolean,
+    excludeHost?: string,
   ): Promise<ConnectivityProbeResult> {
     if (this._stopping) {
       return Promise.resolve("indeterminate");
     }
 
+    const excluded = excludeHost?.trim().replace(/^\[|\]$/g, "").toLowerCase();
     const unique = new Map<string, DHTPeerEndpoint>();
     for (const ep of endpoints) {
       const host = ep.host?.trim().replace(/^\[|\]$/g, "");
       if (!host || !Number.isInteger(ep.port) || ep.port < 1 || ep.port > 65535) continue;
+      if (excluded && host.toLowerCase() === excluded) continue;
       const allowed = allowPrivateIPs ? isIP(host) !== 0 : isPublicIP(host);
       if (!allowed) continue;
       unique.set(`${host}:${ep.port}`, { host, port: ep.port });

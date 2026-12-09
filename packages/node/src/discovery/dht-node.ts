@@ -649,6 +649,7 @@ export class DHTNode {
     let remaining = targets.length;
     let sent = 0;
     for (const target of targets) {
+      if (isSettled()) break;
       try {
         dht._sendPing!(target, (err, pong) => {
           if (isSettled()) return;

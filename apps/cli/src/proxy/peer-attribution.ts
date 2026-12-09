@@ -174,7 +174,7 @@ export class PeerAttributionTracker {
   recordSuccess(
     peerId: string,
     now: number,
-    { loopback = false, external = !loopback }: { loopback?: boolean; external?: boolean } = {},
+    { external = true }: { external?: boolean } = {},
   ): void {
     // Re-insert so map order stays least-recently-successful first.
     this._lastSuccessByPeer.delete(peerId)

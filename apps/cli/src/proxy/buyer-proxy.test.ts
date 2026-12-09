@@ -9436,6 +9436,89 @@ test('private LAN peer answer does not short-circuit an external probe online or
   )
 })
 
+test('link-down mid-probe invalidates stale probe so reachedPeer cannot clear network-interface-down, and reachedPeer does not fabricate fresh proof-of-life', async () => {
+  const clock = makeTestClock()
+  const a = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const b = makeConnectivityPeer('b', '203.0.113.11:6881', 90)
+  const c = makeConnectivityPeer('c', '203.0.113.12:6881', 85)
+  let linkUp = true
+  const probe = makeControlledProbe()
+  const proxy = makeConnectivityProxy([a, b, c], clock, {
+    hasExternalNetworkInterface: () => linkUp,
+    probeConnectivity: probe.probeConnectivity,
+  })
+  // Cold buyer: A fails (starts probe), B answers 200 (sets reachedPeer = true at t=100ms).
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === b.peerId) return jsonResponse(request.requestId, 200, answer())
+    throw new Error('Request timed out')
+  }
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
+  clock.advance(100)
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': b.peerId } }))
+
+  // Wi-Fi drops at t=1s before the probe settles -> network-interface-down must invalidate the in-flight probe.
+  clock.advance(900)
+  linkUp = false
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': c.peerId } }))
+  assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, 'network-interface-down')
+
+  // Stale pre-outage probe settles offline with reachedPeer=true -> must NOT clear network-interface-down!
+  clock.advance(1_000)
+  await probe.finish('offline')
+  assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, 'network-interface-down')
+  assert.ok((proxy as any)._attribution.snapshot(clock.now()).suppressedUntil > clock.now())
+  assert.equal((proxy as any)._attribution.isBuyerHealthy(clock.now(), { loopback: false }), false)
+
+  // Separate proxy: verify reachedPeer settling offline replays without advancing fresh proof-of-life past B's real timestamp.
+  const clock2 = makeTestClock()
+  const probe2 = makeControlledProbe()
+  const proxy2 = makeConnectivityProxy([a, b, c], clock2, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: probe2.probeConnectivity,
+  })
+  ;(proxy2 as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === b.peerId) return jsonResponse(request.requestId, 200, answer())
+    throw new Error('Request timed out')
+  }
+  await invokeProxy(proxy2, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
+  clock2.advance(50)
+  await invokeProxy(proxy2, makeProxyRequest({ headers: { 'x-antseed-pin-peer': b.peerId } }))
+  // Probe settles offline 4s later -> A replays using B's real timestamp, without stamping _lastProbeSuccessAt=4s.
+  clock2.advance(3_950)
+  await probe2.finish('offline')
+  assert.equal(healthOf(proxy2, a)?.failureStreak, 1)
+  // 7s after settlement (11s after B's real answer -> >10s fresh proof-of-life), a failure on C MUST start a new probe.
+  clock2.advance(7_000)
+  await invokeProxy(proxy2, makeProxyRequest({ headers: { 'x-antseed-pin-peer': c.peerId } }))
+  assert.equal(probe2.calls, 2, 'reachedPeer must not stretch FRESH_PROOF_OF_LIFE_MS to probe settlement time')
+})
+
+test('auto-routing failover to a loopback peer during an external outage does not penalize the remote seller in sellerHealth, and non-public IPv6 replies stay non-external', async () => {
+  const clock = makeTestClock()
+  const remote = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const local = makeConnectivityPeer('b', '127.0.0.1:6882', 90)
+  const linkLocalIpv6 = makeConnectivityPeer('c', '[fe80::1]:6883', 85)
+  const proxy = makeConnectivityProxy([remote, local, linkLocalIpv6], clock, {
+    hasExternalNetworkInterface: () => false,
+    probeConnectivity: async () => 'indeterminate',
+  })
+  // Remote fails (OS link down), auto-routing fails over to loopback peer which answers 200.
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === remote.peerId) throw new Error('ENETUNREACH')
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const res = await invokeProxy(proxy, modelRequest())
+  assert.equal(res.statusCode, 200)
+  assert.equal(sellerHealthOf(proxy, remote, clock.now())?.failures ?? 0, 0, 'loopback failover during external outage must not penalize remote seller in sellerHealth')
+
+  // A link-local IPv6 peer reply must NOT clear network-interface-down suppression.
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': linkLocalIpv6.peerId } }))
+  assert.ok(
+    (proxy as any)._attribution.snapshot(clock.now()).suppressedUntil > clock.now(),
+    'non-public IPv6 reply must not clear external-outage suppression',
+  )
+})
+
 test('a translated Responses stream longer than 4 MiB whose last event is named only by its event line is a whole answer', async (t) => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = { 'openai-responses': { services: { 'example-model': ['openai-responses'] } } }

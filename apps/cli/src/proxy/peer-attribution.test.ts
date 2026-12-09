@@ -527,7 +527,7 @@ test('isBuyerHealthy scopes suppression and corroboration by network domain whil
   const tracker = new PeerAttributionTracker()
 
   // Loopback-only success proves loopback health but not remote health.
-  tracker.recordSuccess(L1, 1_000_000, { loopback: true })
+  tracker.recordSuccess(L1, 1_000_000, { external: false })
   assert.equal(tracker.isBuyerHealthy(1_000_100, { loopback: true }), true)
   assert.equal(tracker.isBuyerHealthy(1_000_100, { loopback: false }), false)
 
@@ -538,7 +538,7 @@ test('isBuyerHealthy scopes suppression and corroboration by network domain whil
   assert.equal(tracker.isBuyerHealthy(1_000_300, { loopback: true }), true)
 
   // Remote recovery + loopback correlation suppresses loopback health while leaving remote health true.
-  tracker.recordSuccess(D, 1_000_400, { loopback: false })
+  tracker.recordSuccess(D, 1_000_400, { external: true })
   tracker.classify({ peerId: L1, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_000_500 })
   tracker.classify({ peerId: L2, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_000_600 })
   tracker.classify({ peerId: L3, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_000_700 })
