@@ -169,7 +169,7 @@ import {
 } from './conversation-store.js'
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
-import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag } from './spend-attribution.js'
+import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
 import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher } from './deposit-watcher.js'
 import { DepositLog, type DepositLogEntry } from './deposit-log.js'
 import {
@@ -788,11 +788,19 @@ const PEER_CATALOG_FIELDS = [
   'providerServicePerformance',
 ] as const satisfies readonly (keyof PeerInfo)[]
 /**
- * Requests kept in the spend-attribution map. Entries outlive their request on
- * purpose (a seller-initiated auth can land after the response), so this is
- * sized for in-flight plus recently-finished traffic, not for concurrency.
+ * How long a request stays in the spend-attribution map after it ended. Spend
+ * can be signed after the response (a seller-initiated auth), so an entry
+ * outlives its request. A request still running is kept whatever its age: a
+ * cap on the count alone would drop the spend of requests still running
+ * whenever traffic outgrows it.
  */
-const MAX_TRACKED_REQUEST_CONVERSATIONS = 512
+const REQUEST_CONVERSATION_RETENTION_MS = 60 * 60_000
+/**
+ * Entries the map holds before ended ones go early, oldest-ended first, so a
+ * flood of requests (even ones no seller is asked for) cannot grow it without
+ * end. Running entries are never dropped.
+ */
+const MAX_REQUEST_CONVERSATIONS = 100_000
 /** Why a speech seller is not a route: it does not list the voice the request asks for. */
 const UNSUPPORTED_VOICE_REASON = 'does not offer the requested voice'
 
@@ -868,6 +876,8 @@ type BuyerDispatchContext = {
   isTitleTurn: boolean
   /** Opaque turn token issued by `ConversationStore.beginTurn()` when the request arrived, before any wait. */
   conversationTurn: ConversationTurn | null
+  /** Request IDs tracked for chat spend while this client request runs; ended when it is done. */
+  trackedRequestIds: string[]
 }
 
 type PeerDispatchResult =
@@ -1554,13 +1564,14 @@ type TrackedTurn = {
 
 type RequestConversation = {
   turn: ConversationTurn
-  counted: boolean
-  purpose?: 'routing'
+  purpose?: SpendPurpose
+  /** Shared across attempts of the same routed turn so retries count as one request. */
+  counter: { counted: boolean }
 }
 
 type TrackRequestOptions = {
   parentRequestId?: string
-  purpose?: 'routing'
+  purpose?: SpendPurpose
 }
 
 export class BuyerProxy {
@@ -1673,10 +1684,16 @@ export class BuyerProxy {
    * spend events can be attributed to a chat. Only the proxy knows this
    * mapping; the payment layer sees a seller and a request id.
    *
-   * `counted` guards requestCount: one request can produce several spend
-   * deltas (buyer- and seller-initiated auth both advance the cumulative).
+   * `counter.counted` guards requestCount: one request can produce several spend
+   * deltas (buyer- and seller-initiated auth both advance the cumulative), and
+   * a router's attempts share their counter.
    */
   private readonly _requestConversations = new Map<string, RequestConversation>()
+  /**
+   * When each ended request of _requestConversations ended, in the order they
+   * ended. A request still running is not here, so pruning never visits it.
+   */
+  private readonly _endedRequestConversations = new Map<string, number>()
   /** Signed spend for requests a local gateway tagged, polled over the control plane. */
   private readonly _spendAttribution: SpendAttributionFeed
 
@@ -1811,9 +1828,9 @@ export class BuyerProxy {
         cachedInputTokens: event.cachedInputTokens,
         outputTokens: event.outputTokens,
       },
-      !routing && !entry.counted,
+      !routing && !entry.counter.counted,
     )
-    if (!routing) entry.counted = true
+    if (!routing) entry.counter.counted = true
   }
 
   /**
@@ -2650,28 +2667,55 @@ export class BuyerProxy {
   }
 
   /**
-   * Remember which chat a request belongs to for the life of the request plus
-   * a grace window — the seller-initiated auth path can land just after the
-   * response is returned. Bounded so a leaked id can't grow the map forever.
+   * Remember which chat a request belongs to while the client request runs and
+   * for REQUEST_CONVERSATION_RETENTION_MS after it ends — the seller-initiated
+   * auth path can land after the response is returned. `trackedIds` collects
+   * the IDs so the dispatch can end them (_endRequestConversations): an ID
+   * never ended never expires, so every caller passes its request's list.
    */
   private _trackRequestConversation(
     requestId: string,
     turn: ConversationTurn,
-    { parentRequestId, purpose }: TrackRequestOptions = {},
+    trackedIds: string[],
+    options: TrackRequestOptions = {},
   ): void {
+    const { parentRequestId, purpose } = options
+    // Expired entries go first, so an expired ID can be used again; room is
+    // made only once this one is in, so a refused ID drops nothing.
+    this._pruneRequestConversations(Number.POSITIVE_INFINITY)
     if (this._requestConversations.has(requestId)) throw new Error('Request ID already tracked')
     // Inference retries share one turn counter; recommendation purchases have their own cost entry.
     const parent = !purpose && parentRequestId ? this._requestConversations.get(parentRequestId) : undefined
-    this._requestConversations.set(
-      requestId,
-      parent && parent.turn === turn
-        ? parent
-        : { turn, counted: false, purpose },
-    )
-    while (this._requestConversations.size > MAX_TRACKED_REQUEST_CONVERSATIONS) {
-      const oldest = this._requestConversations.keys().next().value
-      if (oldest === undefined) break
-      this._requestConversations.delete(oldest)
+    const counter = parent && parent.turn === turn ? parent.counter : { counted: false }
+    this._requestConversations.set(requestId, { turn, purpose, counter })
+    trackedIds.push(requestId)
+    this._pruneRequestConversations(MAX_REQUEST_CONVERSATIONS)
+  }
+
+  /** The client request is done: its entries now expire, counted from now. */
+  private _endRequestConversations(requestIds: readonly string[]): void {
+    const endedAt = this._now()
+    for (const requestId of requestIds) {
+      if (!this._requestConversations.has(requestId)) continue
+      // Moved to the end, so ended entries stay in the order they ended.
+      this._endedRequestConversations.delete(requestId)
+      this._endedRequestConversations.set(requestId, endedAt)
+    }
+  }
+
+  /**
+   * Drop entries that ended more than REQUEST_CONVERSATION_RETENTION_MS ago,
+   * then the oldest-ended while the map holds more than `maxSize`; running
+   * ones stay.
+   */
+  private _pruneRequestConversations(maxSize: number): void {
+    const now = this._now()
+    let excess = this._requestConversations.size - maxSize
+    for (const [requestId, endedAt] of this._endedRequestConversations) {
+      if (excess <= 0 && now - endedAt < REQUEST_CONVERSATION_RETENTION_MS) break
+      this._endedRequestConversations.delete(requestId)
+      this._requestConversations.delete(requestId)
+      excess -= 1
     }
   }
 
@@ -4799,26 +4843,32 @@ export class BuyerProxy {
       isTitleTurn: titleKind === 'envelope'
         || (titleKind === 'heuristic' && !hasEarlierTurns(conversationBody) && (systemRoutedModel || requestedPeerModel === null)),
       conversationTurn,
+      trackedRequestIds: [],
     }
 
     const trace = traceFor(res)
     if (trace && activeSelection && useModelRouter) trace.routeMode = 'router'
     // Both paths return an inference answer; only the router path buys a recommendation first.
+    // Set only when the request goes through the router and passed its checks.
+    let routerPeers: PeerInfo[] | null = null
     if (activeSelection && useModelRouter) {
       if (invalidRouting) {
         sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_routing', message: invalidRouting, param: 'routing' } })
         return
       }
-      const routerPeers = await this._getPeers()
+      routerPeers = await this._getPeers()
       const refusal = this._routerRefusal(activeSelection, requestPolicy, routerPeers)
       if (refusal) {
         log(`Routing service refused before ranking: ${refusal.error.message}`)
         sendJson(res, 403, refusal)
         return
       }
-      await this._dispatchViaModelRouter(res, context, activeSelection, routerPeers)
-    } else {
-      await this._dispatchDirectModelRequest(res, context)
+    }
+    try {
+      if (activeSelection && routerPeers) await this._dispatchViaModelRouter(res, context, activeSelection, routerPeers)
+      else await this._dispatchDirectModelRequest(res, context)
+    } finally {
+      this._endRequestConversations(context.trackedRequestIds)
     }
   }
 
@@ -4871,7 +4921,7 @@ export class BuyerProxy {
         signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
         onRoutingRequest: requestId => {
           if (spendAttributionTag) this._spendAttribution.track(requestId, spendAttributionTag, 'routing')
-          if (chat) this._trackRequestConversation(requestId, chat, { purpose: 'routing' })
+          if (chat) this._trackRequestConversation(requestId, chat, context.trackedRequestIds, { purpose: 'routing' })
         },
       })
     } catch (error) {
@@ -4899,7 +4949,7 @@ export class BuyerProxy {
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
-      if (chat) this._trackRequestConversation(attempt.requestId, chat, { parentRequestId: request.requestId })
+      if (chat) this._trackRequestConversation(attempt.requestId, chat, context.trackedRequestIds, { parentRequestId: request.requestId })
       const result = await this._dispatchInference(res, context, attempt, chat, 'recommendation')
       if (result.done) return
       lastFailure = result
@@ -5080,7 +5130,7 @@ export class BuyerProxy {
     })
     if (!touched) return null
     // Inference attempts link to this ID so fallbacks count as one chat turn.
-    this._trackRequestConversation(request.requestId, conversationTurn)
+    this._trackRequestConversation(request.requestId, conversationTurn, context.trackedRequestIds)
     return conversationTurn
   }
 
@@ -5124,7 +5174,7 @@ export class BuyerProxy {
     }
     // Bind the request to the chat so its cost can be attributed when the
     // payment layer signs for it (see _attributeSpend).
-    this._trackRequestConversation(requestId, conversationTurn)
+    this._trackRequestConversation(requestId, conversationTurn, context.trackedRequestIds)
     return conversationTurn
   }
 

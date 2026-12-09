@@ -6,9 +6,15 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Source builds: building from source needs pnpm 12 (`packageManager` pins 12.26.0; pnpm 9 no longer gets fixes). The settings that were in `package.json#pnpm` and `.npmrc` now live in `pnpm-workspace.yaml`, and the dependencies allowed to run install scripts are the ones set to `true` under its `allowBuilds`. The Nix flake builds the same pnpm release.
+- PR guard: the `PR guard` check now also fails, for authors outside the team, on a change to a workspace setting other than `packages`, `catalog` and `catalogs`, on a pnpm settings file, lockfile, `.npmrc`, pnpmfile or `binding.gyp` anywhere but the root workspace file and lockfile, on a change to the pnpm version or a runtime in a `package.json` or in the lockfile, on an added or changed install script pnpm 12 runs, and on YAML in the workspace file that pnpm could read differently. For every author, it fails on a package in `pnpm-lock.yaml`, or in the npm lockfiles of the guard and the TEE seller image, that does not come from the npm registry under its own name and version.
+
 ### Fixed
 
 - Verifier (`@antseed/antseed-verifier`): raise the minimum `@phala/dcap-qvl` version to `0.5.4` to fix [GHSA-hm75-537v-xx2c](https://github.com/Phala-Network/dcap-qvl/security/advisories/GHSA-hm75-537v-xx2c) in TDX quote verification.
+- CLI (and the desktop and gateway through it): on a busy buyer, a chat's spend, token and request totals (`/_antseed/conversations`) could miss the cost of a long request, once 512 newer requests had been tracked while it ran. The buyer now keeps each request's chat while the request runs and for up to an hour after it ends.
 - CLI buyer (`@antseed/cli`, and the desktop and gateway through it): a chat keeps its seller affinity, user pin and router choice even when more than 50 chats are active. The conversation store used to evict everything past the latest 50 chats, so with more chats running at once a chat's route could be dropped between turns and the next turn could land on a different seller, losing the seller's prompt cache. The store now still lists at most 50 chats, while retaining up to 10,000 chats in memory (up to 7 days idle) and preferring the seller that last finished a complete answer. Changing, clearing or deleting a chat's route invalidates any older in-flight turns so they cannot write their old route back.
 
 ## 2026-12-08 — CLI 0.1.278, Node 0.2.203, Desktop 0.2.110
