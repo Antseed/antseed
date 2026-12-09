@@ -3,6 +3,7 @@ import type { SerializedHttpRequest, SerializedHttpResponse, SerializedHttpRespo
 import { ANTSEED_STREAMING_RESPONSE_HEADER } from '@antseed/node';
 import { swapAuthHeader, validateRequestService } from './auth-swap.js';
 import Bottleneck from 'bottleneck';
+import { EnvHttpProxyAgent, type Dispatcher } from 'undici';
 import { stripRelayRequestHeaders, stripRelayResponseHeaders } from './http-headers.js';
 import { pinnedUpstreamModel } from './pinned-upstream-model.js';
 import { serviceAliasKey } from './service-alias.js';
@@ -10,6 +11,16 @@ import { serviceAliasKey } from './service-alias.js';
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
 /** Idle timeout between SSE chunks once an upstream stream has started, aligned with buyer stream keep-alive. */
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 20 * 60_000;
+
+/**
+ * Shared upstream dispatcher with Undici's built-in 5-minute `bodyTimeout` and `headersTimeout` disabled so
+ * `HttpRelay`'s own `AbortController` enforces both the 5-minute header/body deadline and the 20-minute SSE
+ * stream idle deadline. Uses `EnvHttpProxyAgent` so `HTTP_PROXY`/`HTTPS_PROXY` env vars still work when set.
+ */
+let upstreamDispatcher: Dispatcher | undefined;
+function getUpstreamDispatcher(): Dispatcher {
+  return (upstreamDispatcher ??= new EnvHttpProxyAgent({ bodyTimeout: 0, headersTimeout: 0 }));
+}
 
 /** OpenAI Chat Completions or legacy Completions, at whatever prefix an upstream serves them. */
 const COMPLETIONS_PATH = /^[^?]*\/(?:chat\/)?completions\/?(?:\?|$)/i;
@@ -641,6 +652,8 @@ export class HttpRelay {
             ? Buffer.from(swappedRequest.body.buffer, swappedRequest.body.byteOffset, swappedRequest.body.byteLength)
             : undefined,
           signal: controller.signal,
+          // `undici`'s Dispatcher type and `@types/node`'s bundled `undici-types` differ slightly in TS.
+          dispatcher: getUpstreamDispatcher() as unknown as RequestInit['dispatcher'],
         });
         refreshTimeout();
         return {

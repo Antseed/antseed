@@ -744,7 +744,7 @@ export function finishReasonWithCutToolCall(
   outputTokens: number,
   maxOutputTokens: number | null | undefined,
 ): string | null {
-  if (finishReason !== 'tool_calls' && finishReason !== 'stop') return finishReason;
+  if (finishReason !== 'tool_calls' && finishReason !== 'stop' && finishReason !== null) return finishReason;
   if (typeof maxOutputTokens !== 'number' || maxOutputTokens <= 0 || outputTokens < maxOutputTokens) return finishReason;
   if (typeof lastToolArguments !== 'string' || toolArgumentsWhole(lastToolArguments)) return finishReason;
   return 'length';

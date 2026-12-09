@@ -391,6 +391,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   let responseModel = options.fallbackModel ?? 'unknown';
   let usage: ReportedUsage = ZERO_USAGE;
   let responseStarted = false;
+  let responseDone = false;
   const toolOutputIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
 
@@ -467,18 +468,22 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           continue;
         }
 
-        if (type === 'response.completed') {
+        if ((type === 'response.completed' || type === 'response.incomplete') && !responseDone) {
+          responseDone = true;
           const response = objectValue(data.response);
           if (typeof response.id === 'string') responseId = response.id;
           if (typeof response.model === 'string') responseModel = response.model;
           usage = mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses'));
           emitCompletedResponseOutput(response.output, toolCalls, toolOutputIndexes);
           emitStart(emitted);
+          const terminalResponse = type === 'response.incomplete' && typeof response.status !== 'string'
+            ? { ...response, status: 'incomplete' }
+            : response;
           emitted.push({
             type: 'response_done',
             id: responseId,
             model: responseModel,
-            finishReason: openAIResponsesStreamFinishReason(response, toolCalls),
+            finishReason: openAIResponsesStreamFinishReason(terminalResponse, toolCalls),
             usage,
             toolCalls: sortedToolCalls(toolCalls),
           });

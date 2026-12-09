@@ -29,7 +29,6 @@ const cutStream = (finish: string, cut: 'text' | 'reasoning' | 'tool'): string[]
   `data: ${JSON.stringify({ id: 'chatcmpl-c', model: 'example-model', choices: [], usage: USAGE })}\n\n`,
 ];
 
-
 const chatBody = (finish: string, cut: 'text' | 'reasoning' | 'tool'): Json => ({
   id: 'chatcmpl-c',
   object: 'chat.completion',
@@ -46,7 +45,6 @@ const chatBody = (finish: string, cut: 'text' | 'reasoning' | 'tool'): Json => (
   }],
   usage: USAGE,
 });
-
 
 const buffered = (to: ServiceApiProtocol, body: Json, includeReasoning = true): Json =>
   JSON.parse(decoder.decode(translateChatBody(to, body, false, includeReasoning))) as Json;
@@ -204,6 +202,14 @@ describe('a tool call the cap cut, which the seller calls finished', () => {
     expect(Object.fromEntries(final.output.map((item: Json) => [item.call_id, item.status]))).toEqual({ call_1: 'incomplete', call_2: 'completed' });
   });
 
+  it('is reported as cut by the cap when finish_reason is omitted (null) at the cap with cut arguments', () => {
+    const nullFinishFrames = [
+      frame({ role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'write', arguments: '{"path":' } }] }),
+      `data: ${JSON.stringify({ id: 'chatcmpl-c', model: 'example-model', choices: [], usage: { prompt_tokens: 9, completion_tokens: 600 } })}\n\n`,
+    ];
+    expect(streamedWithCap(nullFinishFrames, 600)).toMatchObject({ event: 'response.incomplete', status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, end_turn: false });
+  });
+
   it('stays finished when its arguments are whole, when it stayed under the cap, or when no cap was set', () => {
     expect(bufferedWithCap(answer('{"path":"a"}', 600), 600)).toMatchObject({ status: 'completed' });
     expect(bufferedWithCap(answer('{"path":', 200), 600)).toMatchObject({ status: 'completed' });
@@ -270,5 +276,39 @@ describe('a Messages seller answer stopped by refusal, for a Responses client', 
       { from: MESSAGES, to: RESPONSES, fallbackModel: 'example-model' },
     )!;
     expect(JSON.parse(decoder.decode(bufferedRes.body))).toMatchObject({ status: 'incomplete', incomplete_details: { reason: 'content_filter' } });
+  });
+});
+
+describe('a Responses seller answer ending with response.incomplete', () => {
+  it.each([
+    { reason: 'max_output_tokens', chatFinish: 'length', messagesStop: 'max_tokens' },
+    { reason: 'content_filter', chatFinish: 'content_filter', messagesStop: 'refusal' },
+  ])('completes Chat and Messages streams with the mapped finish reason for $reason', ({ reason, chatFinish, messagesStop }) => {
+    const responsesSse = [
+      `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_inc', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`,
+      `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'Partial' })}\n\n`,
+      `event: response.incomplete\ndata: ${JSON.stringify({
+        type: 'response.incomplete',
+        response: {
+          id: 'resp_inc', model: 'example-model', status: 'incomplete',
+          incomplete_details: { reason },
+          output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'incomplete', content: [{ type: 'output_text', text: 'Partial' }] }],
+          usage: { input_tokens: 6, output_tokens: 4 },
+        },
+      })}\n\n`,
+    ].join('');
+
+    const toChat = createStreamingAdapter({ from: RESPONSES, to: 'openai-chat-completions', fallbackModel: 'example-model' })!;
+    const chatSse = toChat.adaptChunk({ requestId: 'r', data: encoder.encode(responsesSse), done: true }).map((c) => decoder.decode(c.data)).join('');
+    const chatEvents = parseSseBuffer(chatSse).events;
+    expect(chatEvents.at(-1)?.data).toBe('[DONE]');
+    const chatPayloads = chatEvents.filter((e) => e.data !== '[DONE]').map((e) => JSON.parse(e.data) as Json);
+    expect(chatPayloads.some((p) => p.choices?.[0]?.finish_reason === chatFinish)).toBe(true);
+
+    const toMessages = createStreamingAdapter({ from: RESPONSES, to: MESSAGES, fallbackModel: 'example-model' })!;
+    const messagesSse = toMessages.adaptChunk({ requestId: 'r', data: encoder.encode(responsesSse), done: true }).map((c) => decoder.decode(c.data)).join('');
+    const msgEvents = sseEvents(messagesSse);
+    expect(msgEvents.find((e) => e.event === 'message_delta')?.data.delta.stop_reason).toBe(messagesStop);
+    expect(msgEvents.at(-1)?.event).toBe('message_stop');
   });
 });

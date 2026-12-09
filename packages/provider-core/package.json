@@ -23,6 +23,7 @@
     "vitest": "^2.0.0"
   },
   "dependencies": {
-    "bottleneck": "^2.19.5"
+    "bottleneck": "^2.19.5",
+    "undici": "^7.29.0"
   }
 }

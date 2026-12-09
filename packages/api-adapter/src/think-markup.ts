@@ -94,35 +94,31 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
   };
 
   const atStart = (pieces: ThinkMarkupPiece[]): void => {
-    const start = held.slice(leadingWs);
-    for (const tag of THINK_TAGS) {
-      if (start.startsWith(`</${tag}>`)) {
-        held = '';
-        searched = 0;
-        leadingWs = 0;
-        afterTag(start.slice(tag.length + 3), pieces);
-        return;
+    if (leadingWs <= MAX_LEADING_WHITESPACE_CHARS) {
+      const start = held.slice(leadingWs);
+      for (const tag of THINK_TAGS) {
+        if (start.startsWith(`</${tag}>`)) {
+          held = '';
+          leadingWs = 0;
+          afterTag(start.slice(tag.length + 3), pieces);
+          return;
+        }
+        if (start.startsWith(`<${tag}>`)) {
+          state = 'block';
+          closeTag = `</${tag}>`;
+          blockOpening = held.slice(0, leadingWs + tag.length + 2);
+          held = start.slice(tag.length + 2);
+          searched = 0;
+          leadingWs = 0;
+          inBlock(pieces);
+          return;
+        }
       }
-      if (start.startsWith(`<${tag}>`)) {
-        state = 'block';
-        closeTag = `</${tag}>`;
-        blockOpening = held.slice(0, leadingWs + tag.length + 2);
-        held = start.slice(tag.length + 2);
-        searched = 0;
-        leadingWs = 0;
-        inBlock(pieces);
-        return;
-      }
-    }
-    if (start.length === 0) {
-      if (held.length <= MAX_LEADING_WHITESPACE_CHARS) return;
-    } else if (THINK_TAGS.some((tag) => `<${tag}>`.startsWith(start) || `</${tag}>`.startsWith(start))) {
-      return;
+      if (start.length === 0 || THINK_TAGS.some((tag) => `<${tag}>`.startsWith(start) || `</${tag}>`.startsWith(start))) return;
     }
     state = 'text';
     pieces.push({ kind: 'text', text: held });
     held = '';
-    searched = 0;
     leadingWs = 0;
   };
 
@@ -144,18 +140,20 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       return pieces;
     },
     release() {
-      if (state === 'block') {
+      if (state === 'block' || state === 'thinking') {
         state = 'thinking';
         blockOpening = '';
-        const pieces: ThinkMarkupPiece[] = [];
-        inBlock(pieces);
-        return pieces;
+        const text = held;
+        held = '';
+        searched = 0;
+        return text.length > 0 ? [{ kind: 'reasoning', text }] : [];
       }
       if (state !== 'start' || held.length === 0) return [];
-      // The start stays undecided: a lone closing tag right after the call is still the seller's markup.
+      // Only pure whitespace leaves the start undecided (a lone closing tag after the call is still markup);
+      // non-whitespace text has already opened the answer's text.
+      if (leadingWs < held.length) state = 'text';
       const text = held;
       held = '';
-      searched = 0;
       leadingWs = 0;
       return [{ kind: 'text', text }];
     },
@@ -164,7 +162,6 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       const asText = state === 'block' && turnEnded;
       const rest = asText ? blockOpening + held : held;
       held = '';
-      searched = 0;
       leadingWs = 0;
       blockOpening = '';
       if (rest.length === 0) return [];

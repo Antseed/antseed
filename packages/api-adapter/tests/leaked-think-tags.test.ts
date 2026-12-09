@@ -2,12 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { transformResponse } from '../src/response-transform.js';
 import { createStreamingAdapter } from '../src/stream-transform.js';
 import type { ServiceApiProtocol } from '../src/types.js';
-import { parseSseBuffer } from '../src/utils.js';
 import { createLeadingThinkMarkupFilter, MAX_LEADING_WHITESPACE_CHARS } from '../src/think-markup.js';
 import { translateChatBody, translateChatStream } from './chat-stream-support.js';
 
-// Some chat sellers leak the model's think markup into `content`: a lone closing tag (`</mm:think>`, as one
-// MiniMax-M3 seller sends it, alone or before the answer's text) or a whole `<think>…</think>` block.
+// Some chat sellers leak the model's think markup into `content`: a lone closing tag (`</mm:think>`, as some
+// chat sellers send it, alone or before the answer's text) or a whole `<think>…</think>` block.
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -130,7 +129,7 @@ describe('think markup leaked at the start of a chat answer', () => {
     });
   });
 
-  it('is stripped when the text starts after a tool call, as it did in the captured streams', () => {
+  it('is stripped when the text starts after a tool call', () => {
     const seen = responsesStream(contentFrames(['</mm:think>'], true));
     expect(seen.text).toBe('');
     expect(seen.items).toEqual(['function_call']);
@@ -330,7 +329,7 @@ describe('a long think block that does not close', () => {
     expect(pieces.filter((p) => p.kind === 'text').map((p) => p.text).join('')).toBe('Done.');
   });
 
-  it('bounds leading whitespace and flushes once the bound is exceeded', () => {
+  it('bounds leading whitespace and flushes once the bound is exceeded, matching single-chunk and split delivery', () => {
     const filter = createLeadingThinkMarkupFilter();
     for (let i = 0; i < MAX_LEADING_WHITESPACE_CHARS; i++) {
       expect(filter.push(' ')).toEqual([]);
@@ -339,6 +338,35 @@ describe('a long think block that does not close', () => {
     expect(flushed).toEqual([{ kind: 'text', text: ' '.repeat(MAX_LEADING_WHITESPACE_CHARS + 1) }]);
     expect(filter.push('Hello')).toEqual([{ kind: 'text', text: 'Hello' }]);
     expect(filter.end(true)).toEqual([]);
+
+    // Single-chunk input past the leading-whitespace bound also stays plain text (parity with split chunks).
+    const over = ' '.repeat(MAX_LEADING_WHITESPACE_CHARS + 1);
+    const single = createLeadingThinkMarkupFilter();
+    expect(single.push(`${over}<think>x</think>Hi`)).toEqual([{ kind: 'text', text: `${over}<think>x</think>Hi` }]);
+    const partial = createLeadingThinkMarkupFilter();
+    expect(partial.push(`${over}<th`)).toEqual([{ kind: 'text', text: `${over}<th` }]);
+  });
+
+  it('preserves trailing partial close-tag characters in an open think block across release() before a tool call', () => {
+    const seen = responsesStream(contentThenToolFrames(['<think>check if n <']));
+    expect(seen.reasoning).toBe('check if n <');
+    expect(seen.text).toBe('');
+
+    const answer = buffered('openai-responses', chatBody('<think>check if n <', undefined, true));
+    const reasoning = answer.output.find((item: Json) => item.type === 'reasoning');
+    expect(reasoning?.content?.[0]?.text).toBe('check if n <');
+  });
+
+  it('switches to plain text when release() flushes non-whitespace partial-tag text before a tool call', () => {
+    const seen = responsesStream([
+      frame({ role: 'assistant' }),
+      frame({ content: '<thi' }),
+      TOOL_CALL,
+      frame({ content: '<think>literal</think>after' }),
+      frame({}, 'tool_calls'),
+    ]);
+    expect(seen.reasoning).toBe('');
+    expect(seen.text).toBe('<thi<think>literal</think>after');
   });
 
 });

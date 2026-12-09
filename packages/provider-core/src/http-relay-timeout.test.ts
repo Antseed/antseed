@@ -374,6 +374,18 @@ describe('HttpRelay response-body deadlines', () => {
     expect(responses[0]?.statusCode).toBe(502);
     expect(new TextDecoder().decode(responses[0]?.body)).toContain('timed out after 300000ms');
   });
+
+  it('passes an Undici dispatcher with bodyTimeout and headersTimeout disabled so Node transport timers do not cut silent SSE streams at 5 minutes', async () => {
+    let seenDispatcher: unknown;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit & { dispatcher?: unknown }) => {
+      seenDispatcher = init?.dispatcher;
+      return new Response('{"ok":true}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+    const relay = new HttpRelay(defaultRelayConfig, { onResponse: () => undefined });
+    await relay.handleRequest(request('dispatcher-check'));
+    expect(seenDispatcher).toBeDefined();
+    expect(seenDispatcher?.constructor?.name).toBe('EnvHttpProxyAgent');
+  });
 });
 
 describe('HttpRelay redirects', () => {

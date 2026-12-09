@@ -94,11 +94,10 @@ export function transformResponse(
 }
 
 /**
- * The answer without think markup a seller leaked at the start of its text (see `think-markup.ts`), read the way
- * a stream reads it: one filter over the answer's items in order, so markup split across text blocks (as a
- * Messages answer can have it) is found too, and held text settles before a tool call. A leading block's text
- * joins the reasoning; text left empty is dropped. A block that never closed is thinking only when the answer
- * was cut off or went on to call a tool: when the turn ended there, it is the answer.
+ * The answer without think markup a Chat Completions seller leaked at the start of its text (see `think-markup.ts`),
+ * read the way a stream reads it: one filter over the answer's items in order, so held text settles before a tool
+ * call. A leading block's text joins the reasoning; text left empty is dropped. A block that never closed is
+ * thinking only when the answer was cut off or went on to call a tool: when the turn ended there, it is the answer.
  */
 function withoutLeadingThinkMarkup(response: CanonicalLlmResponse, requestedModel: string | null): CanonicalLlmResponse {
   type OutputItem = CanonicalLlmResponse['output'][number];
@@ -127,8 +126,10 @@ function withoutLeadingThinkMarkup(response: CanonicalLlmResponse, requestedMode
 
   const unchanged = thoughts.length === 0
     && output.length === response.output.length
-    && output.every((item, index) => item === response.output[index]
-      || (item.type === 'text' && (response.output[index] as TextItem).text === item.text));
+    && output.every((item, index) => {
+      const original = response.output[index];
+      return item === original || (item.type === 'text' && original?.type === 'text' && original.text === item.text);
+    });
   if (unchanged) return response;
   const reasoning = (response.reasoning ?? '') + thoughts;
   return {

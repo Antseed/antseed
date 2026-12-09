@@ -1348,9 +1348,9 @@ function normalizeResponsesTools(tools: unknown[], reservedPlainNames: ReadonlyS
       const inner = functionTool(raw as Record<string, unknown>);
       if (!inner) continue;
       const origin = { namespace: tool.name, name: inner.name };
-      let name = taken.has(inner.name) ? prefixedToolName(tool.name, inner.name) : inner.name;
-      for (let n = 2; taken.has(name); n++) name = prefixedToolName(tool.name, inner.name, `_${n}`);
-      taken.add(name);
+      const name = taken.has(inner.name)
+        ? uniquePrefixedToolName(tool.name, inner.name, taken)
+        : (taken.add(inner.name), inner.name);
       out.push({ ...inner, name, origin });
     }
   }
@@ -1367,18 +1367,20 @@ type FlatToolNamer = (namespace: string, name: string) => string;
  */
 function flatToolNamer(tools: CanonicalFunctionTool[] | undefined, reservedPlainNames: ReadonlySet<string>): FlatToolNamer {
   const taken = new Set<string>(reservedPlainNames);
-  for (const tool of tools ?? []) taken.add(tool.name);
-  const retired = new Map<string, string>();
+  const byOrigin = new Map<string, string>();
+  for (const tool of tools ?? []) {
+    taken.add(tool.name);
+    if (tool.origin) {
+      const key = `${tool.origin.namespace}\u0000${tool.origin.name}`;
+      if (!byOrigin.has(key)) byOrigin.set(key, tool.name);
+    }
+  }
   return (namespace, name) => {
-    const tool = tools?.find((candidate) => candidate.origin?.namespace === namespace && candidate.origin.name === name);
-    if (tool) return tool.name;
     const key = `${namespace}\u0000${name}`;
-    const known = retired.get(key);
+    const known = byOrigin.get(key);
     if (known !== undefined) return known;
-    let flat = prefixedToolName(namespace, name);
-    for (let n = 2; taken.has(flat); n++) flat = prefixedToolName(namespace, name, `_${n}`);
-    taken.add(flat);
-    retired.set(key, flat);
+    const flat = uniquePrefixedToolName(namespace, name, taken);
+    byOrigin.set(key, flat);
     return flat;
   };
 }
@@ -1389,6 +1391,14 @@ const MAX_FUNCTION_NAME_LENGTH = 64;
 /** `<namespace>__<name><suffix>`, with the front cut off when it is longer than a function name may be. */
 function prefixedToolName(namespace: string, name: string, suffix = ''): string {
   return `${namespace}__${name}`.slice(-(MAX_FUNCTION_NAME_LENGTH - suffix.length)) + suffix;
+}
+
+/** Claims the first free prefixed name (`<namespace>__<name>`, then `_2`, `_3`, …) in `taken`. */
+function uniquePrefixedToolName(namespace: string, name: string, taken: Set<string>): string {
+  let flat = prefixedToolName(namespace, name);
+  for (let n = 2; taken.has(flat); n++) flat = prefixedToolName(namespace, name, `_${n}`);
+  taken.add(flat);
+  return flat;
 }
 
 function renderCanonicalToolsToAnthropic(
