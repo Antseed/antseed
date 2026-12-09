@@ -3276,6 +3276,8 @@ export class SellerPaymentManager {
 
   /**
    * Build the PaymentRequired payload for a buyer that doesn't have a session.
+   * It carries the base token prices only: a cache-write price and context
+   * tiers reach buyers through signed metadata (v20), never a 402.
    */
   getPaymentRequirements(
     requestId: string,

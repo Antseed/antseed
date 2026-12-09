@@ -67,8 +67,9 @@ Custom bootstrap nodes can be supplied and are merged (deduplicated by `host:por
 **Source:** `packages/protocol/src/peer-metadata.ts`
 
 ```
-METADATA_VERSION = 19
+METADATA_VERSION = 20
 REASONING_EFFORTS_METADATA_VERSION = 19
+EXTENDED_TOKEN_PRICING_METADATA_VERSION = 20
 MIN_SUPPORTED_METADATA_VERSION = 10
 LEGACY_METADATA_VERSION = 12   // served to buyers that do not ask for a version
 METADATA_VERSION_HEADER = "x-antseed-metadata-version"
@@ -103,7 +104,7 @@ METADATA_VERSION_HEADER = "x-antseed-metadata-version"
 | provider         | string   | Provider name (e.g. "anthropic")                            |
 | services         | string[] | List of service identifiers                                  |
 | defaultPricing   | object   | Default `{ inputUsdPerMillion, cachedInputUsdPerMillion?, outputUsdPerMillion }` |
-| servicePricing     | object   | Optional per-service map `{ [service]: { inputUsdPerMillion, cachedInputUsdPerMillion?, outputUsdPerMillion } }` |
+| servicePricing     | object   | Optional per-service map `{ [service]: { inputUsdPerMillion, cachedInputUsdPerMillion?, outputUsdPerMillion, cacheWriteUsdPerMillion?, contextTiers? } }`. `cacheWriteUsdPerMillion` and `contextTiers` are v20+ (see [Token pricing extensions](#token-pricing-extensions-v20)) |
 | serviceCategories  | object   | Optional per-service map `{ [service]: string[] }` with lowercase tags |
 | serviceApiProtocols| object   | Optional per-service map `{ [service]: string[] }` of supported service API protocols |
 | serviceUnitBillingModels | object | v11+. Optional map `{ [service]: { [protocol]: UnitBillingModelV1 } }` for non-token usage such as `output_images` |
@@ -119,6 +120,38 @@ For a service using the `openai-images` API protocol, modality capabilities are 
 - `{ inputs: ["text", "image"], outputs: ["image"] }` means image generation and image editing.
 
 A seller MUST advertise `image` input only when the exact announced service can accept an image-bearing edit request through its configured provider adapter and upstream route. Support elsewhere in the upstream vendor's API, or through a different upstream model, does not make the announced service edit-capable. Buyers MUST NOT route `/v1/images/edits` to a service that omits `image` from its inputs.
+
+#### Token pricing extensions (v20+)
+
+**Source:** `packages/protocol/src/token-pricing.ts`
+
+From v20, a service's own pricing may carry a cache-write price and long-context price tiers. `defaultPricing` never carries them.
+
+| Field | Type | Description |
+|---|---|---|
+| cacheWriteUsdPerMillion | number | Optional price of input tokens written to the prompt cache. Omitted: the input price. May exceed the input price |
+| contextTiers | ContextPricingTier[] | Optional, 1 to `MAX_CONTEXT_PRICING_TIERS` (4) levels, strictly ascending by `aboveInputTokens` |
+
+ContextPricingTier:
+
+| Field | Type | Description |
+|---|---|---|
+| aboveInputTokens | number | Integer from 1 to `MAX_CONTEXT_TIER_THRESHOLD` (10 000 000) |
+| inputUsdPerMillion | number | Input price at this level |
+| outputUsdPerMillion | number | Output price at this level |
+| cachedInputUsdPerMillion | number | Optional cache-read price. Omitted: this tier's input price. At most this tier's input price |
+| cacheWriteUsdPerMillion | number | Optional cache-write price. Omitted: this tier's input price |
+
+Tiers are flat. A request's total input is `T = fresh + cached + cacheWrite`. The highest tier whose `aboveInputTokens` is strictly below `T` prices every token of the request; when none is, the base level does. With `aboveInputTokens: 200000`, a request of 200 000 input tokens is priced at the base level and one of 200 001 at the tier. A missing cached or cache-write price falls back to the input price of the same level, never to another level. Cache-write and tier prices are at most `MAX_TOKEN_USD_PER_MILLION` (1 000 000). The cost formula is in [03-metering.md](./03-metering.md#cost-calculation).
+
+A service with either extension:
+
+- must be listed in the provider's `services`, and `services` must not be empty;
+- must have a paid base level: its base input and output prices are not both 0.
+
+A seller announces a cache-write price only when it differs from its level's input price once both are float32. One that equals it is dropped before signing.
+
+Documents before v20 leave out every service whose pricing has an extension, and a provider left with no services. Buyers that announce the `payments.token-pricing-ext.v1` connection capability understand these fields; a seller refuses such a service to a buyer that does not (see [04-payments.md](./04-payments.md#11-p2p-messages)).
 
 #### ServiceHealth (v13+)
 
@@ -243,6 +276,18 @@ Per provider (repeated providerCount times):
     [service][requests:4][successRateBps:2][presenceBits:1][firstTokenMsP50:4?][firstTokenMsP90:4?][tokensPerSecondP50:2?]
     successRateBps is successRate × 10000, at most 10000.
     Presence bits: firstTokenMsP50(0), firstTokenMsP90(1), tokensPerSecondP50(2).
+  [serviceTokenPricingExtCount : 2 bytes uint16 ]    // v20+
+  Per token pricing extension entry (code-unit sorted by service; only services whose pricing has an extension):
+    [serviceLen:1][service:N][presenceBits:1]
+    [cacheWriteUsdPerMillion:f32?]                   // presence bit 0
+    [tierCount:1?]                                   // presence bit 1; 1..4
+    Per tier (repeated tierCount times, strictly ascending by aboveInputTokens):
+      [aboveInputTokens:4 uint32][tierPresenceBits:1][inputUsdPerMillion:f32][outputUsdPerMillion:f32]
+      [cachedInputUsdPerMillion:f32?]                // tier presence bit 0
+      [cacheWriteUsdPerMillion:f32?]                 // tier presence bit 1
+    Presence bits: cacheWrite(0), tiers(1); other bits 0, and at least one bit set.
+    Tier presence bits: cached(0), cacheWrite(1); other bits 0.
+    The block adds its fields to the entry of the same service in servicePricing above.
   [maxConcurrency: 2 bytes  uint16  big-endian ]
   [currentLoad   : 2 bytes  uint16  big-endian ]
 
@@ -287,7 +332,7 @@ Metadata validation is intentionally bounded: buyers accept versions from `MIN_S
 
 The decoder cannot safely ignore unknown newer versions because provider extensions are embedded in the signed binary layout. Metadata v12 widens service and service-map counts from `uint8` to `uint16`; removing optional fields from config does not make a v12 seller emit an older version.
 
-From v13, sellers negotiate the version. A seller signs one document per version it serves (`SERVED_METADATA_VERSIONS`, currently 12 to `METADATA_VERSION`) on every refresh. A buyer sends `x-antseed-metadata-version: <newest version it understands>` on `GET /metadata`; the seller answers with the newest version it signs that is not newer. A buyer that sends no header gets `LEGACY_METADATA_VERSION` (12), so buyers released before negotiation keep working. The v12 document has no health block, so it leaves out services announced as failing (and a provider whose services are all failing), which is how sellers withdrew them before v13.
+From v13, sellers negotiate the version. A seller signs one document per version it serves (`SERVED_METADATA_VERSIONS`, currently 12 to `METADATA_VERSION`) on every refresh. A buyer sends `x-antseed-metadata-version: <newest version it understands>` on `GET /metadata`; the seller answers with the newest version it signs that is not newer. A buyer that sends no header gets `LEGACY_METADATA_VERSION` (12), so buyers released before negotiation keep working. The v12 document has no health block, so it leaves out services announced as failing (and a provider whose services are all failing), which is how sellers withdrew them before v13. In the same way, documents before v20 leave out every service whose pricing has a cache-write price or context tiers.
 
 The body (everything except the trailing 65-byte signature) is the data that is signed. `encodeMetadataForSigning()` produces this body without the signature for signing and verification purposes.
 
@@ -321,6 +366,10 @@ Additional validation rules enforced by `validateMetadata()`:
 - `serviceHealth` requires v13; each entry must reference an announced service and use known status, source and reason codes.
 - `serviceCapabilities.<service>.reasoningEfforts` requires v19: at most 32 unique labels of 1 to 64 visible ASCII characters (`!` to `~`), and empty when the service announces `reasoning: false`.
 - `servicePerformance` requires v14; each entry must reference an announced service, with `requests` and `successRate` in range and integer optional figures within their wire sizes.
+- `cacheWriteUsdPerMillion` and `contextTiers` exist only in `servicePricing` (v20). `defaultPricing` must not carry them.
+- A `servicePricing` entry with a cache-write price or tiers must belong to a service listed in a non-empty `providers[].services`, and its base input and output prices must not both be 0.
+- A cache-write price and every tier price must be finite, non-negative and at most 1 000 000. `contextTiers` has 1 to 4 tiers whose `aboveInputTokens` are integers from 1 to 10 000 000, strictly ascending.
+- Every `servicePricing` price must be 0 or at least 0.0000005 USD per million tokens (it would bill as free below that), and small enough to price exactly in integer µUSD.
 - `peerId` must be exactly 40 lowercase hex characters.
 - `region` must not be empty.
 - `displayName` is optional, but when present it must be non-empty and <= 64 chars.
@@ -335,7 +384,7 @@ Additional validation rules enforced by `validateMetadata()`:
 - `defaultPricing.inputUsdPerMillion` and `defaultPricing.outputUsdPerMillion` must be non-negative.
 - `defaultPricing.cachedInputUsdPerMillion` (if present) must be non-negative. Defaults to `inputUsdPerMillion` when omitted.
 - Each `servicePricing[service].inputUsdPerMillion` and `servicePricing[service].outputUsdPerMillion` (if present) must be non-negative.
-- Each `servicePricing[service].cachedInputUsdPerMillion` (if present) must be non-negative. Defaults to the service's `inputUsdPerMillion` when omitted.
+- Each `servicePricing[service].cachedInputUsdPerMillion` (if present) must be non-negative. Defaults to the service's `inputUsdPerMillion` when omitted. A base cached price above the base input price is accepted; buyers skip that offer.
 - `serviceCategories` (if present) must reference services listed in `providers[].services`.
 - Each category must be lowercase alphanumeric or hyphen: `^[a-z0-9][a-z0-9-]*$`.
 - Categories must be non-empty, unique per service, and within per-service/per-tag limits above.
@@ -346,6 +395,18 @@ Additional validation rules enforced by `validateMetadata()`:
 - `currentLoad` must be non-negative and must not exceed `maxConcurrency`.
 - `signature` must be exactly 130 lowercase hex characters (65 bytes).
 - The full encoded payload must not exceed `MAX_METADATA_SIZE`.
+
+Decoding a v20 document rejects the whole document when its token pricing extension block has:
+
+- a presence of 0, or an unknown presence or tier presence bit;
+- a tier count of 0 or above 4;
+- a threshold of 0, above 10 000 000, or not strictly above the tier before it;
+- a negative or non-finite price;
+- service names not in strictly ascending code-unit order, or a name longer than 64 bytes;
+- an entry for a service without a `servicePricing` entry, or not listed in a non-empty `services`;
+- an entry for a service whose base input and output prices are both 0;
+- a cache-write price equal to its level's input price (as float32);
+- a tier whose cached price exceeds its input price.
 
 ---
 

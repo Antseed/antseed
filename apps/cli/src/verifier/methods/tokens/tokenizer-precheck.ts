@@ -1,6 +1,6 @@
 import { randomInt } from 'node:crypto'
 import { canonicalJsonStringify } from '@antseed/fingerprints'
-import { encodeHttpResponse } from '@antseed/node'
+import { encodeHttpResponse, selectPricingLevel, type TokenPricingUsdPerMillion } from '@antseed/node'
 import { PROBE_GUARD_RANGES, isSafeProbe, signedResponseInputUsage } from '@antseed/node/payments'
 import type { AuditTaskLimiter } from '../../audit-concurrency.js'
 import {
@@ -973,9 +973,47 @@ export function describeTokenizerCounts(summary: { sellerTokens?: readonly numbe
 
 /**
  * One line for the verdict reason and the run log: what the seller signed in each round next to what the model counts.
- * A round whose asks signed different counts is off by `belowEveryAsk`, and the line names each of its counts.
+ * A round whose asks signed different counts is off by `belowEveryAsk`, and the line names each of its counts. With
+ * the audited offer's pricing, a context tier the inflated count reaches and the honest count does not is named too.
  */
-export function describeTokenizerMismatch(record: TokenizerPrecheckV1): string {
+export function describeTokenizerMismatch(record: TokenizerPrecheckV1, pricing?: TokenPricingUsdPerMillion | null): string {
+  const tiers = pricing ? describeTokenizerTierCrossing(record, pricing) : null
+  return tiers ? `${describeOffRounds(record)}; ${tiers}` : describeOffRounds(record)
+}
+
+/** Where a level starts, in words: the base price, or the tier above its threshold. */
+function levelName(aboveInputTokens: number | null): string {
+  return aboveInputTokens === null ? 'the base price' : `the tier above ${aboveInputTokens} input tokens`
+}
+
+/**
+ * The context tier the seller's inflated count reaches that the honest count does not, in words; null when the
+ * offer has no context tiers, or no round's honest count selects a lower level than the count the seller signed.
+ * Spec AF-6: one inflated token at a threshold reprices a whole request, so a DIFF names the crossing. The honest
+ * count of a request is what the seller signed for A + B less the excess this check measured on B (the seller's
+ * difference minus the model's): the inflation the evidence proves, nothing more.
+ */
+export function describeTokenizerTierCrossing(record: TokenizerPrecheckV1, pricing: TokenPricingUsdPerMillion): string | null {
+  if (!Array.isArray(pricing.contextTiers) || pricing.contextTiers.length === 0) return null
+  for (const [index, round] of record.rounds.entries()) {
+    const referenceDelta = round.reference.delta
+    if (referenceDelta === null) continue
+    for (const ask of round.seller) {
+      const signed = ask.probed?.signedInputTokens
+      if (ask.delta === null || signed == null || ask.delta <= referenceDelta) continue
+      const honest = signed - (ask.delta - referenceDelta)
+      const signedLevel = selectPricingLevel(pricing, signed)
+      const honestLevel = selectPricingLevel(pricing, honest)
+      if (signedLevel.aboveInputTokens === honestLevel.aboveInputTokens) continue
+      return `tier crossed: in round ${index + 1} the seller signed ${signed} input tokens, which selects ${levelName(signedLevel.aboveInputTokens)}, `
+        + `where the model's count (${honest}) selects ${levelName(honestLevel.aboveInputTokens)}, so every token of such a request is overcharged`
+    }
+  }
+  return null
+}
+
+/** What the seller signed in each round next to what the model counts (`describeTokenizerMismatch`). */
+function describeOffRounds(record: TokenizerPrecheckV1): string {
   const crowd = record.crowd ? `, while ${record.crowd.agree} of the model's other sellers signed the model's count` : ''
   const asks = (round: TokenizerPrecheckRoundV1): Array<number | '?'> => round.seller.map((ask) => ask.delta ?? '?')
   const moved = (round: TokenizerPrecheckRoundV1): boolean => new Set(asks(round)).size > 1

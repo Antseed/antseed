@@ -1,4 +1,5 @@
 import { extractUsage, type TokenUsage } from '@antseed/api-adapter';
+import { foldUsageReport } from '@antseed/buyer-core';
 
 /**
  * A response body's cost is the seller's own: whatever an upstream API says
@@ -10,8 +11,12 @@ import { extractUsage, type TokenUsage } from '@antseed/api-adapter';
  */
 const UPSTREAM_USAGE_FIELDS = ['estimated_cost', 'cost', 'cost_details', 'is_byok', 'upstream_inference_cost'];
 
-/** What the seller charges for a request's tokens, in USD; absent when the price is not per token. */
-export type SellerCost = (usage: TokenUsage) => number;
+/**
+ * What the seller charges for a request's tokens, in USD; absent when the price
+ * is not per token. Returns undefined when the tokens can't be priced, and the
+ * body then carries no `estimated_cost`.
+ */
+export type SellerCost = (usage: TokenUsage) => number | undefined;
 
 const encoder = new TextEncoder();
 
@@ -45,8 +50,11 @@ function rewrite(value: unknown, cost: SellerCost | undefined, usage?: TokenUsag
       }
     }
     if (cost) {
-      target['estimated_cost'] = roundUsd(cost(usage ?? extractUsage(record)));
-      changed = true;
+      const usd = cost(usage ?? extractUsage(record));
+      if (usd !== undefined) {
+        target['estimated_cost'] = roundUsd(usd);
+        changed = true;
+      }
     }
   }
   if (typeof record['provider'] === 'string' && 'choices' in record) {
@@ -98,7 +106,7 @@ export class ExposedSseStream {
   // Each stream decodes on its own, since a character split across chunks
   // leaves partial bytes in the decoder until the next chunk.
   private readonly _decoder = new TextDecoder();
-  private readonly _totals: TokenUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+  private _totals: TokenUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0 };
 
   constructor(private readonly _cost?: SellerCost) {}
 
@@ -171,10 +179,9 @@ export class ExposedSseStream {
 
   private _rewrite(parsed: unknown): boolean {
     if (parsed && typeof parsed === 'object' && usageObjects(parsed as Record<string, unknown>).length > 0) {
-      const usage = extractUsage(parsed as Record<string, unknown>);
-      for (const key of Object.keys(this._totals) as (keyof TokenUsage)[]) {
-        this._totals[key] = Math.max(this._totals[key], usage[key]);
-      }
+      // The input split comes whole from one report, as billing reads it
+      // (`streamUsage`), never a maximum per count across reports.
+      this._totals = foldUsageReport(this._totals, extractUsage(parsed as Record<string, unknown>));
     }
     return rewrite(parsed, this._cost, { ...this._totals });
   }

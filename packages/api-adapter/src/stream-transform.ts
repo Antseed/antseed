@@ -65,7 +65,7 @@ interface ProtocolStreamRenderer {
   render(events: CanonicalStreamEvent[], chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
 }
 
-const ZERO_USAGE: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+const ZERO_USAGE: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0 };
 
 const STREAM_NORMALIZERS: Partial<Record<ServiceApiProtocol, CanonicalStreamNormalizer>> = {
   'anthropic-messages': createAnthropicStreamNormalizer,
@@ -730,10 +730,15 @@ function createAnthropicStreamRenderer(options: StreamTransformInternals): Proto
               // Cumulative usage, as Anthropic's message_delta allows. Input
               // counts are left out when the upstream reported none, so a
               // client keeps the message_start value instead of a made-up zero.
-              // When they are reported, cache reads are written even at 0, so
-              // a cache count message_start showed can't outlive the final split.
+              // When they are reported, cache reads and writes are written even
+              // at 0, so a cache count message_start showed can't outlive the
+              // final split.
               usage: reportsInput(event.usage)
-                ? { ...anthropicUsage(event.usage), cache_read_input_tokens: event.usage.cachedInputTokens }
+                ? {
+                  ...anthropicUsage(event.usage),
+                  cache_read_input_tokens: event.usage.cachedInputTokens,
+                  cache_creation_input_tokens: event.usage.cacheWriteInputTokens,
+                }
                 : { output_tokens: event.usage.outputTokens, ...reasoningUsageFields(event.usage, 'anthropic-messages') },
             },
           });
@@ -1108,6 +1113,7 @@ function mergeUsage(previous: ReportedUsage, next: ReportedUsage): ReportedUsage
     outputTokens: output.outputTokens,
     freshInputTokens: input.freshInputTokens,
     cachedInputTokens: input.cachedInputTokens,
+    cacheWriteInputTokens: input.cacheWriteInputTokens,
     ...(output.reasoningTokens !== undefined ? { reasoningTokens: output.reasoningTokens } : {}),
   };
 }
@@ -1141,6 +1147,7 @@ function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
     input_tokens: usage.freshInputTokens,
     output_tokens: usage.outputTokens,
     ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
+    ...(usage.cacheWriteInputTokens > 0 ? { cache_creation_input_tokens: usage.cacheWriteInputTokens } : {}),
     ...reasoningUsageFields(usage, 'anthropic-messages'),
   };
 }

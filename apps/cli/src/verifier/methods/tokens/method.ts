@@ -37,7 +37,7 @@ export const TOKENS_CHECK: RecordCheck<'tokenizerPrecheck'> = {
       .map((request) => stored({ peerId: backer.peerId, service: backer.service }, request))),
   ],
   paid: tokenizerPrecheckPaidRequests,
-  describeFlag: describeTokenizerMismatch,
+  describeFlag: (record, context) => describeTokenizerMismatch(record, context?.pricing),
   inReport: (_finding, summary) => `tokenizer pre-check (${summary.rule}): ${describeTokenizerCounts(summary)}`,
   inRunLine: (summary) => (summary.outcome === 'mismatch' ? `tokenizer pre-check: ${describeTokenizerCounts(summary)}` : null),
   texts: {

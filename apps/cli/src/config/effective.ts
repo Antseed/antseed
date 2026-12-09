@@ -1,5 +1,6 @@
 import type { BuyerCLIConfig, AntseedConfig, SellerCLIConfig, SellerFreeTierCLIConfig } from './types.js';
-import { MIN_BUYER_MAX_STREAM_DURATION_MS, MIN_BUYER_METADATA_FETCH_TIMEOUT_MS } from './validation.js';
+import { normalizeTokenPricing } from '@antseed/node';
+import { MIN_BUYER_MAX_STREAM_DURATION_MS, MIN_BUYER_METADATA_FETCH_TIMEOUT_MS, sellerTokenPricingErrors } from './validation.js';
 
 export interface SellerRuntimeOverrides {
   reserveFloor?: number;
@@ -116,7 +117,26 @@ export function resolveEffectiveSellerConfig(input: ResolveEffectiveConfigInput)
     applyProviderPricingOverride(seller, 'outputUsdPerMillion', overrides.outputUsdPerMillion);
   }
 
+  // Overrides change base prices after the file was validated (a zeroed base
+  // under context tiers, an unpriceable price), so the prices that will be
+  // announced are checked again here, then normalised.
+  const pricingErrors = sellerTokenPricingErrors('seller.providers', seller.providers);
+  if (pricingErrors.length > 0) {
+    throw new Error(`Invalid effective seller pricing:\n- ${pricingErrors.join('\n- ')}`);
+  }
+  normalizeSellerPricing(seller);
+
   return seller;
+}
+
+/** `normalizeTokenPricing` on every provider default and service price, in place. */
+function normalizeSellerPricing(seller: SellerCLIConfig): void {
+  for (const providerCfg of Object.values(seller.providers)) {
+    if (providerCfg.defaults) providerCfg.defaults = normalizeTokenPricing(providerCfg.defaults);
+    for (const serviceCfg of Object.values(providerCfg.services ?? {})) {
+      if (serviceCfg.pricing) serviceCfg.pricing = normalizeTokenPricing(serviceCfg.pricing);
+    }
+  }
 }
 
 /**

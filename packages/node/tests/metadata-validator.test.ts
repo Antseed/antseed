@@ -287,6 +287,50 @@ describe('validateMetadata', () => {
     expect(errors.some((e) => e.field.includes('servicePricing.m.outputUsdPerMillion'))).toBe(true);
   });
 
+  function pricedService(serviceName: string, pricing: Record<string, unknown>): PeerMetadata {
+    return validMetadata({
+      providers: [
+        {
+          provider: 'test',
+          services: [serviceName],
+          defaultPricing: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+          servicePricing: { [serviceName]: pricing as any },
+          maxConcurrency: 1,
+          currentLoad: 0,
+        },
+      ],
+    });
+  }
+
+  it('accepts a base cached price above input, as documents always have, but rejects one in a tier', () => {
+    expect(validateMetadata(pricedService('m', { inputUsdPerMillion: 2, outputUsdPerMillion: 4, cachedInputUsdPerMillion: 3 }))).toEqual([]);
+    const errors = validateMetadata(pricedService('m', {
+      inputUsdPerMillion: 2,
+      outputUsdPerMillion: 4,
+      contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 4, outputUsdPerMillion: 8, cachedInputUsdPerMillion: 5 }],
+    }));
+    expect(errors.map((e) => e.message)).toContain(
+      'providers[0].servicePricing.m.contextTiers[0].cachedInputUsdPerMillion must not exceed providers[0].servicePricing.m.contextTiers[0].inputUsdPerMillion',
+    );
+  });
+
+  it('still rejects bad prices on a service whose name reads like the cached-price problem', () => {
+    const name = 'x.cachedInputUsdPerMillion must not exceed y';
+    const errors = validateMetadata(pricedService(name, {
+      inputUsdPerMillion: 2,
+      outputUsdPerMillion: 4,
+      cacheWriteUsdPerMillion: 2_000_000,
+      contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 4, outputUsdPerMillion: 8, cachedInputUsdPerMillion: 5 }],
+    }));
+    const messages = errors.map((e) => e.message);
+    expect(messages).toContain(`providers[0].servicePricing.${name}.cacheWriteUsdPerMillion must be at most 1000000`);
+    expect(messages).toContain(
+      `providers[0].servicePricing.${name}.contextTiers[0].cachedInputUsdPerMillion must not exceed providers[0].servicePricing.${name}.contextTiers[0].inputUsdPerMillion`,
+    );
+    // A base price that doesn't quantise is rejected too.
+    expect(validateMetadata(pricedService(name, { inputUsdPerMillion: 1e-9, outputUsdPerMillion: 4 })).length).toBeGreaterThan(0);
+  });
+
   it('allows services to combine token pricing with image unit billing', () => {
     const tokenOnlyErrors = validateMetadata(validMetadata({
       providers: [

@@ -1987,7 +1987,7 @@ function makeBuyerProxyWithPeers(
   now?: () => number,
   routingPreferences?: ModelRoutingPreferences,
   modelRoutingClient?: ModelRoutingClientApi,
-  options: Pick<BuyerProxyConfig, 'referencePrices'> = {},
+  options: Pick<BuyerProxyConfig, 'referencePrices' | 'maxPricing'> = {},
 ): BuyerProxy {
   const proxy = new BuyerProxy({ adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
     port: 0,
@@ -3252,6 +3252,90 @@ test('model-only routing skips higher-reputation peers rejected by buyer policy'
 
   assert.equal(res.statusCode, 200)
   assert.equal(selectedPeerId, allowed.peerId)
+})
+
+test('the proxy enforces buyer.maxPricing on every level itself, even under a router that checks base prices only', async () => {
+  // Same base prices; one hides a context tier, one a cache-write price, above the caps.
+  const offers = {
+    tier: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, contextTiers: [{ aboveInputTokens: 10_000_000, inputUsdPerMillion: 900, outputUsdPerMillion: 900 }] },
+    write: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cacheWriteUsdPerMillion: 25 },
+    within: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cacheWriteUsdPerMillion: 8, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 4, outputUsdPerMillion: 20 }] },
+    // Announced as `OpenAI`: flat peer defaults within the caps, a tier above them.
+    upper: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, contextTiers: [{ aboveInputTokens: 10_000_000, inputUsdPerMillion: 900, outputUsdPerMillion: 900 }] },
+  } as const
+  const peers = (Object.keys(offers) as Array<keyof typeof offers>).map((name, index) => {
+    const provider = name === 'upper' ? 'OpenAI' : 'openai'
+    const peer = makePeer(String.fromCharCode(97 + index), [provider])
+    peer.reputationScore = 90
+    peer.defaultInputUsdPerMillion = 1
+    peer.defaultOutputUsdPerMillion = 2
+    peer.providerPricing = { [provider]: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: { 'kimi-k3': offers[name] } } }
+    peer.providerServiceApiProtocols = { [provider]: { services: { 'kimi-k3': ['openai-chat-completions'] } } }
+    return { name, peer }
+  })
+  const peerName = (peerId: string) => peers.find(({ peer }) => peer.peerId === peerId)?.name
+  // An older or third-party router: compares the base prices only.
+  const judged: string[] = []
+  const baseOnlyRouter = {
+    allowsPeerForPricing: (_request: unknown, peer: PeerInfo) => {
+      judged.push(peerName(peer.peerId) ?? '?')
+      const entry = Object.entries(peer.providerPricing ?? {}).find(([provider]) => provider.toLowerCase() === 'openai')?.[1]
+      const pricing = entry?.services?.['kimi-k3']
+      return Boolean(pricing && pricing.inputUsdPerMillion <= 5 && pricing.outputUsdPerMillion <= 20)
+    },
+    onResult: () => {},
+  }
+  const all = peers.map(({ peer }) => peer)
+  const send = (proxy: BuyerProxy) => {
+    const reached: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+      reached.push(peerName(peer.peerId) ?? '?')
+      return { requestId: request.requestId, statusCode: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ ok: true })) }
+    }
+    return reached
+  }
+
+  const capped = makeBuyerProxyWithPeers(all, all, baseOnlyRouter, undefined, undefined, undefined, { maxPricing: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 } })
+  const reached = send(capped)
+  for (let i = 0; i < 4; i += 1) {
+    const res = await invokeProxy(capped, makeProxyRequest({ body: { model: 'kimi-k3', messages: [] } }))
+    assert.equal(res.statusCode, 200)
+  }
+  assert.deepEqual([...new Set(reached)], ['within'])
+  // The proxy refused the three before the router saw them.
+  assert.deepEqual([...new Set(judged)], ['within'])
+
+  // Pinned to a seller whose tier is above the caps: refused too, whatever
+  // case its provider name has.
+  for (const name of ['tier', 'upper'] as const) {
+    const peerId = peers.find((entry) => entry.name === name)!.peer.peerId
+    const pinned = await invokeProxy(capped, makeProxyRequest({ body: { model: 'kimi-k3', messages: [] }, headers: { 'x-antseed-pin-peer': peerId } }))
+    assert.equal(pinned.statusCode, 502)
+    assert.match(pinned.body, /outside your buyer routing policy/)
+    assert.equal(reached.includes(name), false)
+  }
+
+  // Without caps the base-only router lets all four through.
+  const uncapped = makeBuyerProxyWithPeers(all, all, baseOnlyRouter)
+  const reachedUncapped = send(uncapped)
+  for (let i = 0; i < 8; i += 1) {
+    await invokeProxy(uncapped, makeProxyRequest({ body: { model: 'kimi-k3', messages: [] }, headers: { 'x-antseed-pin-peer': peers[i % 4]!.peer.peerId } }))
+  }
+  assert.deepEqual([...new Set(reachedUncapped)].sort(), ['tier', 'upper', 'within', 'write'])
+
+  // Automatic routing reaches the `OpenAI` seller on its own without caps, and
+  // never with them: its flat peer defaults are within the caps, its tier is not.
+  const upperPeer = peers.find((entry) => entry.name === 'upper')!.peer
+  const upperUncapped = makeBuyerProxyWithPeers([upperPeer], [upperPeer], baseOnlyRouter)
+  const reachedUpperUncapped = send(upperUncapped)
+  const upperOpen = await invokeProxy(upperUncapped, makeProxyRequest({ body: { model: 'kimi-k3', messages: [] } }))
+  assert.equal(upperOpen.statusCode, 200)
+  assert.deepEqual(reachedUpperUncapped, ['upper'])
+  const upperCapped = makeBuyerProxyWithPeers([upperPeer], [upperPeer], baseOnlyRouter, undefined, undefined, undefined, { maxPricing: { inputUsdPerMillion: 5, outputUsdPerMillion: 20 } })
+  const reachedUpperCapped = send(upperCapped)
+  const upperRefused = await invokeProxy(upperCapped, makeProxyRequest({ body: { model: 'kimi-k3', messages: [] } }))
+  assert.notEqual(upperRefused.statusCode, 200)
+  assert.deepEqual(reachedUpperCapped, [])
 })
 
 test('/models order and model-only dispatch use the same Price + Trust ranking', async () => {

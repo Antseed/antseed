@@ -5,6 +5,8 @@ import { capabilityTopic, sellerTopics, topicToInfoHash } from "./dht-node.js";
 import type { PeerOffering } from "../types/capability.js";
 import type { DomainVerificationClaim, DomainVerificationMethod, GithubVerificationClaim, PeerMetadata, PeerVerifications, ProviderAnnouncement, ServiceCapabilities, ServiceHealth, ServicePerformance } from "./peer-metadata.js";
 import type { ProviderPricingMatrixEntry } from "@antseed/protocol/peer-pricing";
+import type { TokenPricingUsdPerMillion } from "@antseed/protocol/peer-metadata";
+import { hasTokenPricingExtension, normalizeTokenPricing, validateTokenPricing } from "@antseed/protocol/token-pricing";
 import { METADATA_VERSION } from "./peer-metadata.js";
 import {
   MAX_DOMAIN_LENGTH,
@@ -282,9 +284,20 @@ export class PeerAnnouncer {
   }
 
   private async _buildSignedMetadata(includeOnChainReputation = true): Promise<Map<number, PeerMetadata>> {
-    const providers: ProviderAnnouncement[] = this.config.providers
-      .filter((provider) => provider.isAvailable?.() !== false)
-      .map((p) => {
+    const available = this.config.providers.filter((provider) => provider.isAvailable?.() !== false);
+    // Extended token pricing is checked once, before any version is signed: a
+    // seller with bad cache-write or tier prices fails as a whole instead of
+    // quietly serving only the versions that leave those services out.
+    const servicePricingByProvider = available.map((p) => {
+      const pricing = p.pricing ?? this.config.pricing.get(p.provider);
+      try {
+        return pricing ? normalizedServicePricing(p.provider, p.services, pricing) : undefined;
+      } catch (err) {
+        throw new Error(`Invalid metadata snapshot: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
+    const providers: ProviderAnnouncement[] = available
+      .map((p, index) => {
         const pricing = p.pricing ?? this.config.pricing.get(p.provider) ?? {
           defaults: {
             inputUsdPerMillion: 0,
@@ -298,8 +311,9 @@ export class PeerAnnouncer {
           maxConcurrency: p.maxConcurrency,
           currentLoad: this.loadMap.get(p.provider) ?? 0,
         };
-        if (pricing.services) {
-          providerAnnouncement.servicePricing = pricing.services;
+        const servicePricing = servicePricingByProvider[index];
+        if (servicePricing) {
+          providerAnnouncement.servicePricing = servicePricing;
         }
         const normalizedServiceCategories = this._normalizeServiceCategories(p.serviceCategories, p.services);
         if (normalizedServiceCategories) {
@@ -595,4 +609,40 @@ export class PeerAnnouncer {
 
     return Object.keys(normalized).length > 0 ? normalized : undefined;
   }
+}
+
+/**
+ * A provider's service prices with `normalizeTokenPricing` applied to each, so
+ * a cache-write price equal to its input price is left out and such a service
+ * stays visible to buyers older than v20. Throws when the provider defaults
+ * carry a cache-write price or tiers (they are service-level only), or when an
+ * extended service is not listed in a non-empty `services`, has a free base
+ * price or fails `validateTokenPricing`.
+ */
+export function normalizedServicePricing(
+  provider: string,
+  services: readonly string[],
+  pricing: ProviderPricingMatrixEntry,
+): Record<string, TokenPricingUsdPerMillion> | undefined {
+  if (hasTokenPricingExtension(pricing.defaults)) {
+    throw new Error(`Provider "${provider}" has a cache-write price or context tiers in its defaults; set them on each service instead`);
+  }
+  if (!pricing.services) return undefined;
+  const normalized: Array<[string, TokenPricingUsdPerMillion]> = [];
+  for (const [service, entry] of Object.entries(pricing.services)) {
+    const next = entry && typeof entry === "object" ? normalizeTokenPricing(entry) : entry;
+    if (hasTokenPricingExtension(next)) {
+      if (services.length === 0 || !services.includes(service)) {
+        throw new Error(`Provider "${provider}" prices "${service}" with a cache-write price or context tiers, but does not list it in its services`);
+      }
+      if (next.inputUsdPerMillion === 0 && next.outputUsdPerMillion === 0) {
+        throw new Error(`Provider "${provider}" has a cache-write price or context tiers on "${service}", whose base price is free`);
+      }
+      const problems = validateTokenPricing(next, `${provider}.services.${service}`);
+      if (problems.length > 0) throw new Error(problems.join("; "));
+    }
+    normalized.push([service, next]);
+  }
+  // fromEntries defines every key as an own property, "__proto__" included.
+  return Object.fromEntries(normalized);
 }

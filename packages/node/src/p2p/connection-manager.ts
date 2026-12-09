@@ -15,6 +15,7 @@ import {
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   CONNECTION_CAPABILITY_TCP_ENC_V1,
+  CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1,
   CONNECTION_CAPABILITY_WEBRTC_V1,
 } from "../types/protocol.js";
 import { type IceConfig, getDefaultIceConfig } from "./ice-config.js";
@@ -191,6 +192,8 @@ const LOCAL_CONNECTION_CAPABILITIES = [
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_SIGNED_SDP_V1,
   CONNECTION_CAPABILITY_TCP_ENC_V1,
+  // This peer, as a buyer, prices cache writes and long-context tiers.
+  CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1,
 ] as const;
 
 /** Represents a single P2P connection. */

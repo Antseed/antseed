@@ -1,4 +1,4 @@
-import type { TokenPricingUsdPerMillion } from '@antseed/node'
+import { DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE, maxLevelPrices, type TokenPricingUsdPerMillion } from '@antseed/node'
 import type { VerifierCLIConfig, VerifierModelPricingConfig } from '../config/types.js'
 import { findVerifierModel, withAntseedUpstreamRoute } from './model-config.js'
 import type { VerifierModelCatalog } from './openrouter-catalog.js'
@@ -48,17 +48,29 @@ export function resolveAuditPriceCap(
   )
 }
 
-/** Why a seller's advertised price is above the audit cap, or null when it may be audited. */
+/**
+ * Why a seller's advertised price is above the audit cap, or null when it may be audited. The cap
+ * judges the most the offer can charge: input and output at its most expensive level (a long-context
+ * tier above the cap is as unaffordable as a base price above it), the cached price of the levels that
+ * advertise one against the input cap, and an advertised cache-write price against
+ * `DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE` times the input cap.
+ */
 export function auditPriceRejection(offer: TokenPricingUsdPerMillion, cap: AuditPriceCap): string | null {
   const maxInput = cap.reference.inputUsdPerMillion * cap.ratio
   const maxOutput = cap.reference.outputUsdPerMillion * cap.ratio
   const reference = `the ${cap.model} reference ${formatUsd(cap.reference.inputUsdPerMillion)}/${formatUsd(cap.reference.outputUsdPerMillion)}`
     + (cap.ratio === 1 ? '' : ` × ${cap.ratio}`)
-  if (offer.inputUsdPerMillion > maxInput || offer.outputUsdPerMillion > maxOutput) {
-    return `priced ${formatUsd(offer.inputUsdPerMillion)}/${formatUsd(offer.outputUsdPerMillion)} per 1M, above ${reference} · not audited`
+  const worst = maxLevelPrices(offer)
+  const tiered = (offer.contextTiers?.length ?? 0) > 0
+  if (worst.input > maxInput || worst.output > maxOutput) {
+    return `priced ${formatUsd(worst.input)}/${formatUsd(worst.output)} per 1M${tiered ? ' at its most expensive context tier' : ''}, above ${reference} · not audited`
   }
-  if (offer.cachedInputUsdPerMillion != null && offer.cachedInputUsdPerMillion > maxInput) {
-    return `cached input priced ${formatUsd(offer.cachedInputUsdPerMillion)} per 1M, above ${reference} input price · not audited`
+  if (worst.cached !== undefined && worst.cached > maxInput) {
+    return `cached input priced ${formatUsd(worst.cached)} per 1M, above ${reference} input price · not audited`
+  }
+  const maxCacheWrite = DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE * maxInput
+  if (worst.cacheWrite !== undefined && worst.cacheWrite > maxCacheWrite) {
+    return `cache writes priced ${formatUsd(worst.cacheWrite)} per 1M, above ${DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE}× ${reference} input price · not audited`
   }
   return null
 }

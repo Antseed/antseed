@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { buildConnectionAuthEnvelope } from '../src/p2p/connection-auth.js';
 import { ConnectionManager, type PeerConnection } from '../src/p2p/connection-manager.js';
 import { identityFromPrivateKeyHex } from '../src/p2p/identity.js';
-import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1 } from '../src/types/protocol.js';
+import { CONNECTION_CAPABILITY_RESPONSE_AUTH_V1, CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1 } from '../src/types/protocol.js';
 
 const sellerIdentity = identityFromPrivateKeyHex('11'.repeat(32));
 const buyerIdentity = identityFromPrivateKeyHex('22'.repeat(32));
@@ -74,5 +74,7 @@ describe('connection capabilities', () => {
     const conn = await inbound;
     expect(conn.remotePeerId).toBe(buyerIdentity.peerId);
     expect(conn.hasRemoteCapability(CONNECTION_CAPABILITY_RESPONSE_AUTH_V1)).toBe(true);
+    // Node buyers price cache writes and long-context tiers.
+    expect(conn.hasRemoteCapability(CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1)).toBe(true);
   });
 });

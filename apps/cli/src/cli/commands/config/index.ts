@@ -11,7 +11,7 @@ import type {
   SellerServiceConfig,
   TokenPricingUsdPerMillion,
 } from '../../../config/types.js';
-import { assertNoNewSellerServiceProblems, assertValidConfig } from '../../../config/validation.js';
+import { assertNoNewSellerServiceProblems, assertValidConfig, inheritedExtendedPricingRefusal } from '../../../config/validation.js';
 import {
   parseServiceCapabilitiesInput,
   parseServiceUnitBillingModelsInput,
@@ -118,17 +118,11 @@ export function registerConfigCommand(program: Command): void {
           if (options.veniceEditModel) {
             service.imageEditModel = options.veniceEditModel as string;
           }
-          const hasInput = typeof options.input === 'number';
-          const hasOutput = typeof options.output === 'number';
-          const hasCached = typeof options.cached === 'number';
-          if (hasInput || hasOutput || hasCached) {
-            const existing = service.pricing ?? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
-            service.pricing = {
-              inputUsdPerMillion: hasInput ? (options.input as number) : existing.inputUsdPerMillion,
-              outputUsdPerMillion: hasOutput ? (options.output as number) : existing.outputUsdPerMillion,
-              ...(hasCached ? { cachedInputUsdPerMillion: options.cached as number } : (existing.cachedInputUsdPerMillion != null ? { cachedInputUsdPerMillion: existing.cachedInputUsdPerMillion } : {})),
-            };
-          }
+          applyServicePriceEdit(providerName, serviceId, providerCfg, service, {
+            input: options.input as number | undefined,
+            output: options.output as number | undefined,
+            cached: options.cached as number | undefined,
+          });
           if (typeof options.categories === 'string' && options.categories.trim().length > 0) {
             service.categories = options.categories
               .split(',')
@@ -334,6 +328,35 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/**
+ * Applies `add-service --input/--output/--cached` to a service, in place. The
+ * service's own cache-write price and context tiers survive the edit. A
+ * service without prices of its own that inherits a cache-write price or
+ * context tiers from its provider defaults is refused: flat prices of its own
+ * would silently drop them.
+ */
+export function applyServicePriceEdit(
+  providerName: string,
+  serviceId: string,
+  providerCfg: Pick<SellerProviderConfig, 'defaults'>,
+  service: SellerServiceConfig,
+  prices: { input?: number; output?: number; cached?: number },
+): void {
+  const hasInput = typeof prices.input === 'number';
+  const hasOutput = typeof prices.output === 'number';
+  const hasCached = typeof prices.cached === 'number';
+  if (!hasInput && !hasOutput && !hasCached) return;
+  const inheritedRefusal = inheritedExtendedPricingRefusal(service.pricing, providerCfg.defaults);
+  if (inheritedRefusal) throw new Error(`${providerName}/${serviceId}: ${inheritedRefusal}`);
+  const existing = service.pricing ?? { inputUsdPerMillion: 0, outputUsdPerMillion: 0 };
+  service.pricing = {
+    ...existing,
+    inputUsdPerMillion: hasInput ? prices.input! : existing.inputUsdPerMillion,
+    outputUsdPerMillion: hasOutput ? prices.output! : existing.outputUsdPerMillion,
+    ...(hasCached ? { cachedInputUsdPerMillion: prices.cached! } : {}),
+  };
+}
+
 /** Settable fields under a provider or service. `true`: a leaf. `'any'`: free-form below. */
 type KeyShape = true | 'any' | { [field: string]: KeyShape };
 
@@ -347,6 +370,8 @@ const PRICING_SHAPE = {
   inputUsdPerMillion: true,
   outputUsdPerMillion: true,
   cachedInputUsdPerMillion: true,
+  cacheWriteUsdPerMillion: true,
+  contextTiers: 'any',
 } satisfies FieldShapes<TokenPricingUsdPerMillion>;
 
 const SERVICE_SHAPE = {

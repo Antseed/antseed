@@ -82,19 +82,24 @@ The contract verifies the buyer's signature over all three fields, so the usage 
 
 There are no separate usage receipts. Billing is the seller's report of each request plus the buyer's signed running total.
 
-1. **The seller reports usage.** After a request, the seller sends a NeedAuth message with the request's cost and the usage the upstream provider reported: input, cached input, fresh input, and output tokens, the service name, and, for image and video services, the delivered units.
+1. **The seller reports usage.** After a request, the seller sends a NeedAuth message with the request's cost and the usage the upstream provider reported: input, cached input, fresh input (cache writes included, as older buyers expect), and output tokens, how many of the fresh input tokens were written to the prompt cache (`cacheWriteInputTokens`, sent only when above 0), the service name, and, for image and video services, the delivered units.
 2. **The buyer verifies.** The buyer parses the usage from the response it received and recomputes the cost from the seller's published prices. It signs only when the seller's claim is within its tolerance of that estimate, and refuses to sign a positive unit count that matches no published price.
 3. **The buyer signs.** The new SpendingAuth covers the cumulative amount and the cumulative usage metadata.
 
-Token cost uses the seller's per-service prices in USD per million tokens:
+Token cost uses the seller's per-service prices in USD per million tokens. Fresh input (without cache writes), cached input (cache reads), cache writes and output are separate counts, and the first three add up to the request's total input. The prices come from the level that total selects: the highest of the service's `contextTiers` whose `aboveInputTokens` is strictly below it, or the base prices when no tier applies. That level prices every token of the request.
 
 ```text title="token cost"
 costUSD = (freshInputTokens × inputUsdPerMillion
          + cachedInputTokens × cachedInputUsdPerMillion
+         + cacheWriteInputTokens × cacheWriteUsdPerMillion
          + outputTokens × outputUsdPerMillion) / 1,000,000
 ```
 
-`cachedInputUsdPerMillion` defaults to `inputUsdPerMillion` when the seller does not set it. Image, video and speech services add a per-unit charge (`output_images`, `video_generations`, `video_seconds`, or `input_characters`) from the billing model in their metadata; see [Media billing](/docs/provide/media). Each paid video gets its own one-off channel bound to that request.
+Both sides compute it exactly in USDC base units: each price is taken as the float32 it travels as in metadata and rounded to whole millionths of a USD per million tokens, the four products are summed, and the sum is rounded once, half up, to a base unit. A buyer and a seller with the same counts and prices get the same amount. There is no minimum charge.
+
+`cachedInputUsdPerMillion` and `cacheWriteUsdPerMillion` default to the input price of the same level when the seller does not set them. A buyer rejects a claim whose cache writes exceed the fresh input it reports. Image, video and speech services add a per-unit charge (`output_images`, `video_generations`, `video_seconds`, or `input_characters`) from the billing model in their metadata; see [Media billing](/docs/provide/media). Each paid video gets its own one-off channel bound to that request.
+
+A buyer announces that it understands cache-write prices and tiers with the `payments.token-pricing-ext.v1` connection capability; a seller answers a request for a service priced with them from a buyer without it with `400` and `error.code: "pricing_upgrade_required"`, before any payment step.
 
 ### SpendingAuth metadata
 
@@ -111,6 +116,8 @@ The signed metadata is `abi.encode` of these fields (metadata version 5):
 | `cumulativeVideoSeconds` | Video seconds delivered |
 | `cumulativeInputCharacters` | Characters of speech `input` whose audio was delivered |
 | `services[]` | Per service (keyed by `keccak256` of the service name): amount, input, cached input, output tokens, requests, images, video generations and seconds, and speech characters |
+
+Cache writes have no field of their own: they count in the input tokens, and cached input counts cache reads only.
 
 Each version only appends fields, so the leading words never move. Version 4 is the same without `cumulativeInputCharacters` (top level and per service); sellers accept SpendingAuths from buyers that still sign version 4, and `AntseedStats` reads only the first four words, which every version keeps.
 

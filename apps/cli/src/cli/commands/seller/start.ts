@@ -25,7 +25,9 @@ import {
   DEFAULT_MIN_GAS_BALANCE_WEI,
   SellerFreeTierLimiter,
   formatEther,
+  hasTokenPricingExtension,
   isPricedProviderService,
+  normalizeTokenPricing,
   type Provider,
   type Prover,
   type ConfigField,
@@ -61,6 +63,7 @@ import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antsee
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
 import { fillProviders, initializeProvider } from './provider-init.js'
+import { applyServicePricingExtensions, extendedMetadataSizeProblem } from './service-pricing-ext.js'
 import { restoreDivergedCapabilities } from './same-name-capabilities.js'
 import { redact, redactUrlsIn, sharedChainProvider } from '../../../proxy/chain-rpc.js'
 import { rpcUsage, withRpcSource } from '../../../proxy/rpc-sources.js'
@@ -459,7 +462,12 @@ export function buildSellerPluginRuntimeEnv(
   const serviceUnitBillingModels = inlineUnitPricing(providerCfg.services)
   const serviceExtraProtocols: Record<string, unknown> = {}
   for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services)) {
-    if (serviceCfg.pricing) {
+    const effectivePricing = serviceCfg.pricing ?? providerCfg.defaults
+    if (effectivePricing && hasTokenPricingExtension(effectivePricing)) {
+      // Cache-write prices and context tiers are service-level only on the wire,
+      // so a service inheriting them from the provider defaults gets its own entry.
+      servicePricing[serviceId] = normalizeTokenPricing(effectivePricing)
+    } else if (serviceCfg.pricing) {
       servicePricing[serviceId] = serviceCfg.pricing
     }
     if (serviceCfg.imageEditModel) {
@@ -749,6 +757,20 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       // Same-name providers whose upstreams filled a shared service differently announce what the config sets.
       for (const warning of restoreDivergedCapabilities(filled)) console.log(chalk.yellow(`  ${warning}`))
       const providers = filled.map(({ provider }) => provider)
+      // D10: installed plugins may pin a provider-core whose parser drops cache-write
+      // prices and context tiers, so the CLI writes them from the effective config and
+      // reads them back, before anything prices, announces or compares the providers.
+      const pricingExtensionProblems = started.flatMap(({ name }, index) =>
+        applyServicePricingExtensions(name, effectiveSellerConfig.providers[name]!, providers[index]!))
+      if (pricingExtensionProblems.length > 0) {
+        for (const problem of pricingExtensionProblems) console.error(chalk.red(`Error: ${problem}`))
+        process.exit(1)
+      }
+      const metadataSizeProblem = extendedMetadataSizeProblem(providers)
+      if (metadataSizeProblem) {
+        console.error(chalk.red(`Error: ${metadataSizeProblem}`))
+        process.exit(1)
+      }
 
       const bootstrapNodes = config.network.bootstrapNodes.length > 0
         ? toBootstrapConfig(parseBootstrapList(config.network.bootstrapNodes))

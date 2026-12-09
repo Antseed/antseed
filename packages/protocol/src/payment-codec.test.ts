@@ -52,6 +52,38 @@ describe('payment payload codec', () => {
     expect(decodeNeedAuth(encodeNeedAuth(payload))).toEqual(payload);
   });
 
+  it('round-trips the NeedAuth cache-write count', () => {
+    const payload = {
+      channelId: '0x' + 'aa'.repeat(32),
+      requiredCumulativeAmount: '1200',
+      currentAcceptedCumulative: '0',
+      deposit: '500000',
+      inputTokens: '300000',
+      cachedInputTokens: '50000',
+      freshInputTokens: '250000',
+      cacheWriteInputTokens: '40000',
+      outputTokens: '20000',
+    };
+    expect(decodeNeedAuth(encodeNeedAuth(payload))).toEqual(payload);
+  });
+
+  it('drops a NeedAuth cache-write count that is not a string', () => {
+    const base = {
+      channelId: '0x' + 'aa'.repeat(32),
+      requiredCumulativeAmount: '1200',
+      currentAcceptedCumulative: '0',
+      deposit: '500000',
+    };
+    for (const value of [40000, null, { n: 1 }, ['1'], true]) {
+      const decoded = decodeNeedAuth(new TextEncoder().encode(JSON.stringify({ ...base, cacheWriteInputTokens: value })));
+      expect(decoded).toEqual(base);
+      expect('cacheWriteInputTokens' in decoded).toBe(false);
+      // The encoder drops it too, so a seller never sends a value old or new buyers would misread.
+      const encoded = JSON.parse(new TextDecoder().decode(encodeNeedAuth({ ...base, cacheWriteInputTokens: value as unknown as string }))) as Record<string, unknown>;
+      expect('cacheWriteInputTokens' in encoded).toBe(false);
+    }
+  });
+
   it('round-trips PaymentRequired and AuthAck', () => {
     const required = {
       minBudgetPerRequest: '1000',

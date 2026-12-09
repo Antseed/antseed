@@ -269,6 +269,29 @@ describe('upstreams sharing a provider name', () => {
     expect(() => assertSameNameUpstreamsAgree([cheap, { ...images, name: 'fal-video' }])).not.toThrow();
   });
 
+  it('compares extended prices normalised, and context tiers in order', () => {
+    const tier = (aboveInputTokens: number, inputUsdPerMillion: number) => ({ aboveInputTokens, inputUsdPerMillion, outputUsdPerMillion: 8 });
+    const priced = (pricing: Provider['pricing']['defaults']) =>
+      ({ ...makeProvider('openai', 200), pricing: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 }, services: { 'test-model': pricing } } });
+    // A cache-write price equal to the input price is the same terms as none.
+    expect(() => assertSameNameUpstreamsAgree([
+      priced({ inputUsdPerMillion: 3, outputUsdPerMillion: 4, cacheWriteUsdPerMillion: 3, contextTiers: [tier(1000, 6)] }),
+      priced({ inputUsdPerMillion: 3, outputUsdPerMillion: 4, contextTiers: [tier(1000, 6)] }),
+    ])).not.toThrow();
+    expect(() => assertSameNameUpstreamsAgree([
+      priced({ inputUsdPerMillion: 3, outputUsdPerMillion: 4, contextTiers: [tier(1000, 6)] }),
+      priced({ inputUsdPerMillion: 3, outputUsdPerMillion: 4, contextTiers: [tier(1000, 7)] }),
+    ])).toThrow(/different pricing/);
+    expect(() => assertSameNameUpstreamsAgree([
+      priced({ inputUsdPerMillion: 3, outputUsdPerMillion: 4, cacheWriteUsdPerMillion: 3.75 }),
+      priced({ inputUsdPerMillion: 3, outputUsdPerMillion: 4 }),
+    ])).toThrow(/different pricing/);
+    expect(() => assertSameNameUpstreamsAgree([
+      priced({ inputUsdPerMillion: 3, outputUsdPerMillion: 4, contextTiers: [tier(1000, 6), tier(2000, 7)] }),
+      priced({ inputUsdPerMillion: 3, outputUsdPerMillion: 4, contextTiers: [tier(2000, 7), tier(1000, 6)] }),
+    ])).toThrow(/different pricing/);
+  });
+
   it('compares reasoning efforts as a set, and every other list in order', () => {
     const withCaps = (capabilities: NonNullable<Provider['serviceCapabilities']>[string] | undefined) =>
       ({ ...makeProvider('openai', 200), ...(capabilities ? { serviceCapabilities: { 'test-model': capabilities } } : {}) });

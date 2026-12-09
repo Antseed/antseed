@@ -31,6 +31,7 @@ import {
   decodeHttpRequest,
   decodeHttpResponse,
   trustScore,
+  validateTokenPricing,
   type PeerInfo,
   type StoredResponseAuth,
   type TokenPricingUsdPerMillion,
@@ -365,6 +366,12 @@ export interface ModelVerificationTargetResult extends Partial<CheckSummaries> {
    * submitted (see `CONFIRMATION_ATTEMPTS`). Local only; not part of the submitted evidence.
    */
   confirmsDiff?: boolean
+  /**
+   * The audited offer's token pricing, as the buyer's router read it when the audit ran. Local only; not part of the
+   * submitted evidence. A DIFF reason reads it to name a context tier an inflated input count reaches that the
+   * honest count does not (`describeTokenizerTierCrossing`). Absent on results from before it was kept.
+   */
+  offerPricing?: TokenPricingUsdPerMillion
   auditId: string
   parsedProbeCount: number
   probeCount: number
@@ -677,16 +684,17 @@ function offerProblem(offer: TokenPricingUsdPerMillion): string {
   ) {
     return `cached input $${cached} per 1M is above input $${offer.inputUsdPerMillion}`
   }
-  return 'a price is missing, negative or not a number'
+  const problems = validateTokenPricing(offer, 'price')
+  return problems.length > 0 ? problems.join('; ') : 'a price is missing, negative or not a number'
 }
 
+/**
+ * Whether the buyer's router accepts the offer: every price at every level (the base and each
+ * context tier) is a usable number, and cached input costs at most input at each level. The
+ * buyer skips anything else, so it is not audited either.
+ */
 function isValidOffer(offer: TokenPricingUsdPerMillion | undefined): offer is TokenPricingUsdPerMillion {
-  return !!offer
-    && isFiniteNonNegative(offer.inputUsdPerMillion)
-    && isFiniteNonNegative(offer.outputUsdPerMillion)
-    && (offer.cachedInputUsdPerMillion === undefined || isFiniteNonNegative(offer.cachedInputUsdPerMillion))
-    // The buyer's router refuses an offer whose cached input costs more than input, so it is not audited either.
-    && (offer.cachedInputUsdPerMillion === undefined || offer.cachedInputUsdPerMillion <= offer.inputUsdPerMillion)
+  return !!offer && validateTokenPricing(offer, 'price').length === 0
 }
 
 /** Every name the audited model currently goes by (empty for a model that is not audited). */
@@ -1163,7 +1171,10 @@ export async function verifyModelTarget(input: {
     evidenceHash,
   })
   const written = await writeProxyAuditEvidence(input.context.evidenceDir, resolvedAuditId, evidence)
+  // The offer this audit judged, for its DIFF reason (`offerPricing`).
+  const advertised = resolveAdvertisedOffer(input.target, input.service.trim().toLowerCase())
   return settleAuditVerdict({
+    ...(advertised?.kind === 'valid' ? { offerPricing: advertised.offer } : {}),
     peerId: input.target.peerId,
     displayName: input.target.displayName ?? null,
     agentId: input.target.onChainAgentId ? String(input.target.onChainAgentId) : null,

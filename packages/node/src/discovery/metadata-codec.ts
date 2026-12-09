@@ -8,6 +8,7 @@ export {
   metadataVersionIntroducing,
   negotiateMetadataVersion,
   SERVED_METADATA_VERSIONS,
+  withoutExtendedTokenPricing,
   type MetadataVersionCodec,
   type MetadataVocabulary,
   type MetadataVocabularyNameKind,

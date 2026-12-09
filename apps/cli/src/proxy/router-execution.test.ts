@@ -95,8 +95,9 @@ test('a * entry with maxPricing sends only candidates within the limit', async (
     },
   }
   const base = candidates()[0]!
-  const free = { ...base, serviceId: 'free-model', inputUsdPerMillion: 0, outputUsdPerMillion: 0 }
-  const paidCache = { ...free, serviceId: 'paid-cache', cachedInputUsdPerMillion: 0.1 }
+  // The router's limit judges each offer's worst-case pricing, which a real candidate carries beside its prices.
+  const free = { ...base, serviceId: 'free-model', inputUsdPerMillion: 0, outputUsdPerMillion: 0, routerPricing: { inputUsdPerMillion: 0, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 0 } }
+  const paidCache = { ...free, serviceId: 'paid-cache', cachedInputUsdPerMillion: 0.1, routerPricing: { ...free.routerPricing, cachedInputUsdPerMillion: 0.1 } }
   const args = { node: unusedNode, client, request, peers: [peer], conversationKey: null, signal: new AbortController().signal, selection: routerSelection }
   await executeRouterSelection({ ...args, candidates: [base, free, paidCache] })
   assert.deepEqual(sent, ['free-model'])
@@ -346,4 +347,29 @@ test('one seller advertising a model under several names is sent to the router o
     assert.deepEqual(sent, [{ serviceId: 'glm-5-3', peerId: aliased.peerId }, { serviceId: 'glm-5-3', peerId: other.peerId }])
     assert.deepEqual(routes, [{ serviceId: 'glm-5-3', peerId: aliased.peerId, provider: 'openai' }])
   }
+})
+
+test('a router\'s price limit judges a candidate\'s worst context tier, while the candidate it is sent carries the request\'s level', async () => {
+  const sent: Array<Record<string, unknown>> = []
+  const client: ModelRoutingClientApi = {
+    listModels: async () => [{ id: '*', maxPricing: { inputUsdPerMillion: 5, cachedInputUsdPerMillion: 5, outputUsdPerMillion: 20 } }],
+    async selectRoute(_request, _peers, context) {
+      sent.push(...context.candidates.map(candidate => ({ ...candidate })))
+      return [{ serviceId: context.candidates[0]!.serviceId }]
+    },
+  }
+  const tieredPeer = {
+    ...peer,
+    providerPricing: { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2 }, services: {
+      'flat-model': { inputUsdPerMillion: 3, outputUsdPerMillion: 15 },
+      'tiered-model': { inputUsdPerMillion: 3, outputUsdPerMillion: 15, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }] },
+    } } },
+    providerServiceApiProtocols: { openai: { services: { 'flat-model': ['openai-chat-completions'], 'tiered-model': ['openai-chat-completions'] } } },
+  } as unknown as PeerInfo
+  const available = eligibleRouterCandidates(request, [tieredPeer], [], null, () => true)
+  // A short request is priced at the base level, and nothing buyer-side reaches the router.
+  assert.deepEqual(available.find(candidate => candidate.serviceId === 'tiered-model')?.inputUsdPerMillion, 3)
+  await executeRouterSelection({ node: unusedNode, client, request, peers: [tieredPeer], candidates: available, conversationKey: null, signal: new AbortController().signal, selection: routerSelection })
+  assert.deepEqual(sent.map(candidate => candidate['serviceId']), ['flat-model'])
+  assert.equal(sent.some(candidate => 'routerPricing' in candidate || 'peer' in candidate), false)
 })

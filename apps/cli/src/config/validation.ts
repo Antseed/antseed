@@ -8,7 +8,7 @@ import type {
   SellerProviderConfig,
   TokenPricingUsdPerMillion,
 } from './types.js';
-import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, validateFreeTierStakeTiers } from '@antseed/node';
+import { FREE_TIER_MOVED_CONVERSATIONS_MODES, MAX_FREE_TIER_DELEGATIONS, SellerFreeTierLimiter, DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE, hasTokenPricingExtension, validateFreeTierStakeTiers, validateTokenPricing } from '@antseed/node';
 import { validateServiceMetadata } from './service-metadata.js';
 import { parseHostPort } from './public-address.js';
 import { appendVerifierConfigErrors } from '../verifier/config-schema.js';
@@ -35,7 +35,25 @@ export const MIN_BUYER_METADATA_FETCH_TIMEOUT_MS = 100;
 export const MIN_BUYER_MAX_STREAM_DURATION_MS = 1;
 const PEER_ID_PATTERN = /^(?:0x)?[0-9a-f]{40}$/i;
 
-function validatePricingLeaf(
+/**
+ * A seller price: the same rules the node announces with (`validateTokenPricing`):
+ * finite, >= 0 and quantisable prices, tier bounds and order, cached <= input at
+ * every tier, and a cache-write price or tiers only on a paid base level. A
+ * base cached price above input stays a warning on flat pricing, as before
+ * (`cachedPriceProblem`); on extended pricing the announcer refuses it, so it
+ * is an error.
+ */
+function validateSellerPricingLeaf(
+  path: string,
+  value: TokenPricingUsdPerMillion,
+  errors: string[]
+): void {
+  const extended = hasTokenPricingExtension(value);
+  errors.push(...validateTokenPricing(value, path, { allowBaseCachedAboveInput: !extended }));
+}
+
+/** A buyer cap: flat prices only. */
+function validateBuyerPricingLeaf(
   path: string,
   value: TokenPricingUsdPerMillion,
   errors: string[]
@@ -49,20 +67,81 @@ function validatePricingLeaf(
   if (value.cachedInputUsdPerMillion != null && (!Number.isFinite(value.cachedInputUsdPerMillion) || value.cachedInputUsdPerMillion < 0)) {
     errors.push(`${path}.cachedInputUsdPerMillion must be a non-negative finite number`);
   }
+  for (const key of ['cacheWriteUsdPerMillion', 'contextTiers'] as const) {
+    if (value[key] !== undefined) {
+      errors.push(`${path}.${key} is not supported: buyer price caps are flat (the cache-write cap is ${DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE}x the input cap)`);
+    }
+  }
+}
+
+/**
+ * Every problem with the token prices of a seller's providers, including the
+ * rules for cache-write prices and context tiers: a provider whose defaults
+ * carry them must list its services (they apply only to listed services).
+ * Runs on the file (`validateConfig`) and again on the effective config
+ * (`resolveEffectiveSellerConfig`), since overrides change base prices.
+ */
+export function sellerTokenPricingErrors(path: string, providers: Record<string, SellerProviderConfig>): string[] {
+  const errors: string[] = [];
+  for (const [providerName, providerCfg] of Object.entries(providers)) {
+    const providerPath = `${path}.${providerName}`;
+    if (providerCfg.defaults) {
+      validateSellerPricingLeaf(`${providerPath}.defaults`, providerCfg.defaults, errors);
+      if (hasTokenPricingExtension(providerCfg.defaults) && Object.keys(providerCfg.services ?? {}).length === 0) {
+        errors.push(`${providerPath}.defaults has a cache-write price or context tiers, but the provider lists no services; they apply only to listed services`);
+      }
+    }
+    for (const [serviceId, serviceCfg] of Object.entries(providerCfg.services ?? {})) {
+      if (serviceCfg.pricing) {
+        validateSellerPricingLeaf(`${providerPath}.services.${serviceId}.pricing`, serviceCfg.pricing, errors);
+      }
+    }
+  }
+  return errors;
+}
+
+/**
+ * Why a price edit of a service must be refused, or null: a service without
+ * prices of its own that inherits a cache-write price or context tiers from
+ * its provider defaults. An edit would give it flat prices of its own and
+ * silently drop the inherited ones.
+ */
+export function inheritedExtendedPricingRefusal(
+  own: TokenPricingUsdPerMillion | undefined,
+  defaults: TokenPricingUsdPerMillion | undefined,
+): string | null {
+  if (own || !defaults || !hasTokenPricingExtension(defaults)) return null;
+  return 'this service inherits cache-write or tier pricing from the provider defaults; edit config.json to give it its own pricing';
+}
+
+function formatUsd(value: number): string {
+  return `$${value}`;
 }
 
 /**
  * Why buyers would skip this seller price, or null. A cached-input price above
- * the input price makes the whole offer invalid to a buyer (router-local), so
- * the model gets no requests.
+ * the input price of its level (the base or a context tier) makes the whole
+ * offer invalid to a buyer (router-local), so the model gets no requests.
  */
 export function cachedPriceProblem(label: string, pricing: Partial<TokenPricingUsdPerMillion> | undefined): string | null {
   const cached = pricing?.cachedInputUsdPerMillion;
   const input = pricing?.inputUsdPerMillion;
-  if (typeof cached !== 'number' || typeof input !== 'number' || !(cached > input)) return null;
-  return `${label}: cached-input price $${cached} per 1M tokens is above the input price $${input}. `
-    + 'Buyers skip an offer priced like this, so it gets no requests. '
-    + 'Set the cached-input price at or below the input price, or leave it out to bill cached input at the input price.';
+  if (typeof cached === 'number' && typeof input === 'number' && cached > input) {
+    return `${label}: cached-input price ${formatUsd(cached)} per 1M tokens is above the input price ${formatUsd(input)}. `
+      + 'Buyers skip an offer priced like this, so it gets no requests. '
+      + 'Set the cached-input price at or below the input price, or leave it out to bill cached input at the input price.';
+  }
+  const tiers = Array.isArray(pricing?.contextTiers) ? pricing.contextTiers : [];
+  for (const tier of tiers) {
+    if (!tier || typeof tier !== 'object') continue;
+    const tierCached = tier.cachedInputUsdPerMillion;
+    const tierInput = tier.inputUsdPerMillion;
+    if (typeof tierCached !== 'number' || typeof tierInput !== 'number' || !(tierCached > tierInput)) continue;
+    return `${label}: above ${tier.aboveInputTokens} input tokens, the cached-input price ${formatUsd(tierCached)} per 1M tokens is above that tier's input price ${formatUsd(tierInput)}. `
+      + 'Buyers skip an offer priced like this, so it gets no requests. '
+      + "Set it at or below the tier's input price, or leave it out to bill cached input at the tier's input price.";
+  }
+  return null;
 }
 
 /** Every seller price buyers would skip, one line each (see `cachedPriceProblem`). */
@@ -138,7 +217,7 @@ function validateHierarchicalPricing(
   pricing: HierarchicalPricingConfig,
   errors: string[]
 ): void {
-  validatePricingLeaf(`${path}.defaults`, pricing.defaults, errors);
+  validateBuyerPricingLeaf(`${path}.defaults`, pricing.defaults, errors);
 }
 
 function validateCategoryList(
@@ -226,9 +305,6 @@ function validateSellerProviders(
     if (typeof providerCfg.plugin !== 'string' || providerCfg.plugin.trim().length === 0) {
       errors.push(`${providerPath}.plugin must be a non-empty string`);
     }
-    if (providerCfg.defaults) {
-      validatePricingLeaf(`${providerPath}.defaults`, providerCfg.defaults, errors);
-    }
     if (providerCfg.baseUrl !== undefined) {
       try {
         // eslint-disable-next-line no-new
@@ -250,9 +326,6 @@ function validateSellerProviders(
       }
       if (serviceCfg.extraProtocols !== undefined && !OPENAI_PLUGINS.has(providerCfg.plugin?.trim())) {
         errors.push(`${servicePath}.extraProtocols requires the openai plugin`);
-      }
-      if (serviceCfg.pricing) {
-        validatePricingLeaf(`${servicePath}.pricing`, serviceCfg.pricing, errors);
       }
       validateCategoryList(`${servicePath}.categories`, serviceCfg.categories, errors);
       errors.push(...validateServiceMetadata(servicePath, serviceCfg));
@@ -451,6 +524,7 @@ export function validateConfig(config: AntseedConfig): string[] {
   const errors: string[] = [];
 
   validateSellerProviders('seller.providers', config.seller.providers, errors);
+  errors.push(...sellerTokenPricingErrors('seller.providers', config.seller.providers));
   validateHierarchicalPricing('buyer.maxPricing', config.buyer.maxPricing, errors);
 
   if (!Number.isFinite(config.buyer.minPeerReputation) || config.buyer.minPeerReputation < 0 || config.buyer.minPeerReputation > 100) {

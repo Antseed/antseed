@@ -320,12 +320,43 @@ payloads are untrusted peer input.
 | 0x54 | `FreeUsageAck` | Seller → Buyer | Zero-price open/record accepted |
 | 0x55 | `NeedFreeUsageAuth` | Seller → Buyer | Request a zero-price usage signature |
 | 0x56 | `PaymentRequired` | Seller → Buyer | Payment terms accompanying an HTTP 402 |
-| 0x58 | `NeedAuth` | Seller → Buyer | Per-request cost report + required cumulative |
+| 0x58 | `NeedAuth` | Seller → Buyer | Per-request cost report + required cumulative; optional `cacheWriteInputTokens` (see below) |
 | 0x59 | `CloseChannelRequest` | Buyer → Seller | Ask the seller to close the channel now (§1) |
 | 0x5A | `CloseChannelResult` | Seller → Buyer | Close verdict: `closed` + txHash, or `rejected` + code |
 
 `CloseChannelResult` rejection codes: `busy`, `pending_auth`, `no_channel`,
 `invalid_auth`, `close_failed`, `unsupported`.
+
+### NeedAuth usage fields
+
+`NeedAuth` reports the last request's usage as optional decimal strings:
+`inputTokens` (the total), `cachedInputTokens` (cache reads),
+`freshInputTokens` (all input except cache reads, cache writes included) and
+`outputTokens`, with `service` and, for unit-billed services, `billingUsage`.
+
+`cacheWriteInputTokens` (optional) is the part of `freshInputTokens` that was
+written to the prompt cache. Absent means 0, as older sellers never send it.
+Sellers send it only when it is above 0. `freshInputTokens` keeps its meaning,
+so a buyer that ignores the field prices writes at the input price, which is
+what a service without a cache-write price charges. A buyer recomputes the
+cost with fresh input `freshInputTokens - cacheWriteInputTokens` priced at input
+and the writes at the cache-write price (see
+[03-metering.md](./03-metering.md#cost-calculation)). It rejects the claim when
+`cacheWriteInputTokens` is not a token count or exceeds `freshInputTokens`, and
+when a price it needs can't be priced exactly.
+
+### Token pricing extension capability
+
+A buyer announces the connection capability `payments.token-pricing-ext.v1`
+(`CONNECTION_CAPABILITY_TOKEN_PRICING_EXT_V1`) in its connection handshake when
+it understands cache-write prices, long-context price tiers (metadata v20, see
+[01-discovery.md](./01-discovery.md#token-pricing-extensions-v20)) and the
+`cacheWriteInputTokens` field. A seller checks it on the buyer's inbound
+connection before any billing, admission or payment step. A request for a
+service priced with a cache-write price or tiers from a buyer that does not
+announce it gets HTTP `400` with `error.code: "pricing_upgrade_required"`. This
+also covers an older buyer that pins the service (`<peerId>@<model>`) without
+having seen it in metadata.
 
 ## 12. Session Persistence
 

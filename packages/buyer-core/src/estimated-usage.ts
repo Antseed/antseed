@@ -168,6 +168,7 @@ export function estimateChatAnswerUsage(requestBody: Uint8Array, responseBody: U
     inputTokens,
     freshInputTokens: inputTokens,
     cachedInputTokens: 0,
+    cacheWriteInputTokens: 0,
     outputTokens: maxOutputTokens > 0 ? Math.min(outputTokens, maxOutputTokens) : outputTokens,
   };
 }

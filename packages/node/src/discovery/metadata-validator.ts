@@ -3,6 +3,7 @@ import { isServiceHealthTime, MAX_SERVICE_HEALTH_TIME_MS, METADATA_VERSION, MIN_
 import { encodeMetadata, getMetadataCodec, metadataVersionIntroducing, type MetadataVocabulary, type MetadataVocabularyNameKind } from "./metadata-codec.js";
 import { MAX_PUBLIC_ADDRESS_LENGTH, parsePublicAddress } from "./public-address.js";
 import { isUnitBilledProtocol, validateUnitBillingModelForProtocolV1, validateUnitBillingModelV1 } from "../billing/unit.js";
+import { hasTokenPricingExtension, validateTokenPricing } from "@antseed/protocol/token-pricing";
 
 // Metadata is fetched from an untrusted HTTP endpoint. Keep the signed binary
 // snapshot bounded while allowing large aggregator catalogs.
@@ -39,6 +40,16 @@ const SERVICE_HEALTH_STATUS_SET = new Set<string>(SERVICE_HEALTH_STATUSES);
 const SERVICE_HEALTH_REASON_SET = new Set<string>(SERVICE_HEALTH_REASONS);
 const SERVICE_HEALTH_SOURCE_SET = new Set<string>(SERVICE_HEALTH_SOURCES);
 const MAX_HEALTH_CONSECUTIVE_FAILURES = 0xffff;
+
+/**
+ * `validateTokenPricing` problems with one service's pricing, except a cached
+ * price above the input price at the base level: documents have always been
+ * accepted with one, and buyers skip such an offer instead. A tier's cached
+ * price above its input price is a problem.
+ */
+function tokenPricingProblems(pricing: Parameters<typeof validateTokenPricing>[0], path: string): string[] {
+  return validateTokenPricing(pricing, path, { allowBaseCachedAboveInput: true });
+}
 
 function validateServiceHealthFields(health: ServiceHealth): string[] {
   const errors: string[] = [];
@@ -443,7 +454,24 @@ export function validateMetadata(metadata: PeerMetadata): ValidationError[] {
             message: "Service output price must be a non-negative finite number",
           });
         }
+        if (servicePricing) {
+          for (const problem of tokenPricingProblems(servicePricing, `providers[${i}].servicePricing.${serviceName}`)) {
+            errors.push({ field: `providers[${i}].servicePricing.${serviceName}`, message: problem });
+          }
+          if (hasTokenPricingExtension(servicePricing) && (hasWildcardServices || !p.services.includes(serviceName))) {
+            errors.push({
+              field: `providers[${i}].servicePricing.${serviceName}`,
+              message: "A cache-write price or context tiers must belong to a service listed in providers[].services",
+            });
+          }
+        }
       }
+    }
+    if (p.defaultPricing && hasTokenPricingExtension(p.defaultPricing)) {
+      errors.push({
+        field: `providers[${i}].defaultPricing`,
+        message: "Default pricing must not carry a cache-write price or context tiers; they are set per service",
+      });
     }
 
     if (p.serviceCategories !== undefined) {

@@ -857,7 +857,7 @@ export async function prepareModelAudits(input: {
         serviceHash: serviceHash(result.service),
         verdict: result.status,
         // The audit's reason: what each test that flagged found, or the questions' own reason.
-        verdictReason: auditVerdictReason(evidence, audit, evidence.result.verdictReason),
+        verdictReason: auditVerdictReason(evidence, audit, evidence.result.verdictReason, { pricing: result.offerPricing ?? null }),
         outcomeReason: evidence.result.outcomeReason ?? result.outcomeReason ?? null,
         referenceId: evidence.reference.referenceId,
         stats: evidence.result.stats,

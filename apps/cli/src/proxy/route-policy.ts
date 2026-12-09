@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { ModelRoutingPreferences } from '@antseed/node'
+import { DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE } from '@antseed/node'
 import {
   findModelRoute,
   isFreeOnlyPolicy,
@@ -97,7 +98,10 @@ export interface PolicyPeerFacts {
   reputation: number | null
   inputUsdPerMillion: number | null
   outputUsdPerMillion: number | null
+  /** Highest cached-input price any of its price levels advertises (null when none does). */
   cachedInputUsdPerMillion: number | null
+  /** Highest cache-write price any of its price levels advertises (null when none does). */
+  cacheWriteUsdPerMillion: number | null
   /** Highest per-image price the offer can charge (null for non-image offers). */
   imageUsdPerImage: number | null
   /**
@@ -169,6 +173,18 @@ function pricingExclusionReasons(policy: RoutingPolicy, facts: PolicyPeerFacts):
       reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxCachedInputUsdPerMillion, false))
     } else {
       reasons.push(...priceCapReasons('cached input', facts.cachedInputUsdPerMillion, policy.maxInputUsdPerMillion, false, requireKnownTokenPrices ? 'input cap' : 'cap'))
+    }
+    // A cache write costs more than input upstream, so it is capped at a multiple
+    // of the input cap. Only an advertised cache-write price is checked: without
+    // one, writes bill at input, which the input cap already bounds.
+    if (policy.maxInputUsdPerMillion !== undefined) {
+      reasons.push(...priceCapReasons(
+        'cache write',
+        facts.cacheWriteUsdPerMillion,
+        DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE * policy.maxInputUsdPerMillion,
+        false,
+        `${DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE}× input cap`,
+      ))
     }
   }
   if (freeOnly && facts.freeBillingRoute === false && reasons.length === 0) {

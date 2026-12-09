@@ -48,6 +48,7 @@ const ZERO_TOKEN_USAGE: TokenUsage = {
   outputTokens: 0,
   freshInputTokens: 0,
   cachedInputTokens: 0,
+  cacheWriteInputTokens: 0,
 };
 
 /** What a unit-billed request asked for, tagged by the kind of output it bills. */

@@ -239,6 +239,9 @@ export type { SellerPaymentConfig, ReserveFailure } from './seller-payment-manag
 // Pricing utilities
 export {
   computeCostUsdc,
+  computeTokenCostUsdc,
+  estimateMaxTokenCostUsdc,
+  tryComputeTokenCostUsdc,
   estimateCostFromBytes,
   estimateTokensFromBytes,
   estimateTokensFromBytesSampled,

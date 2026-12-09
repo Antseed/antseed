@@ -13,7 +13,7 @@ import { LEGACY_METADATA_VERSION, METADATA_VERSION } from "../peer-metadata.js";
 import type { MetadataEncodeOptions } from "./define-version.js";
 import { hexToBytes } from "../../utils/hex.js";
 import type { MetadataVersionCodec } from "./define-version.js";
-import type { MetadataVocabularyNameKind } from "./vocabulary.js";
+import { withinVocabulary, type MetadataVocabularyNameKind } from "./vocabulary.js";
 import { metadataV10 } from "./versions/v10.js";
 import { metadataV11 } from "./versions/v11.js";
 import { metadataV12 } from "./versions/v12.js";
@@ -24,12 +24,13 @@ import { metadataV16 } from "./versions/v16.js";
 import { metadataV17 } from "./versions/v17.js";
 import { metadataV18 } from "./versions/v18.js";
 import { metadataV19 } from "./versions/v19.js";
+import { metadataV20 } from "./versions/v20.js";
 
 export type { MetadataEncodeOptions, MetadataVersionCodec } from "./define-version.js";
 export type { MetadataVocabulary, MetadataVocabularyNameKind } from "./vocabulary.js";
 
 const CODECS = new Map<number, MetadataVersionCodec>(
-  [metadataV10, metadataV11, metadataV12, metadataV13, metadataV14, metadataV15, metadataV16, metadataV17, metadataV18, metadataV19].map((codec) => [codec.version, codec]),
+  [metadataV10, metadataV11, metadataV12, metadataV13, metadataV14, metadataV15, metadataV16, metadataV17, metadataV18, metadataV19, metadataV20].map((codec) => [codec.version, codec]),
 );
 
 if (!CODECS.has(METADATA_VERSION)) {
@@ -71,6 +72,17 @@ export function negotiateMetadataVersion(requested: number | undefined): number 
     if (version <= ceiling) chosen = version;
   }
   return chosen;
+}
+
+/**
+ * `metadata` without the services that need extended token pricing (a
+ * cache-write price or long-context tiers): what a buyer older than v20 may
+ * see. A provider whose listed services are all left out is dropped. The
+ * result is no longer covered by the signature; it is for clients that do not
+ * verify it, such as the relay's `/sellers` list.
+ */
+export function withoutExtendedTokenPricing(metadata: PeerMetadata): PeerMetadata {
+  return withinVocabulary(metadata, { ...getMetadataCodec(METADATA_VERSION).vocabulary, extendedTokenPricing: false });
 }
 
 /** Signed bytes for `metadata`, laid out by its own `version`. */

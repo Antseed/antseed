@@ -174,3 +174,19 @@ test('the cap is the highest provider price, unless the reference route or confi
   })
   assert.equal(fallback.caps.get('claude-fable-5.2')?.source, 'catalog')
 })
+
+test('a seller whose context tier or cache-write price is above the audit cap is not audited', () => {
+  const cap = { model: 'kimi-k2.6', reference: { inputUsdPerMillion: 4, outputUsdPerMillion: 20 }, source: 'configured' as const, ratio: 1 }
+  const base = { inputUsdPerMillion: 3, outputUsdPerMillion: 15 }
+  assert.equal(auditPriceRejection(base, cap), null)
+  assert.match(
+    auditPriceRejection({ ...base, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 18 }] }, cap) ?? '',
+    /priced \$6\/\$18 per 1M at its most expensive context tier, above the kimi-k2\.6 reference \$4\/\$20 · not audited/,
+  )
+  assert.match(
+    auditPriceRejection({ ...base, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 4, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 5 }] }, cap) ?? '',
+    /cached input priced \$5 per 1M, above .* input price · not audited/,
+  )
+  assert.match(auditPriceRejection({ ...base, cacheWriteUsdPerMillion: 10 }, cap) ?? '', /cache writes priced \$10 per 1M, above 2× .* · not audited/)
+  assert.equal(auditPriceRejection({ ...base, cacheWriteUsdPerMillion: 5 }, cap), null)
+})

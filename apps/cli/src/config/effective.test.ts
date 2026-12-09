@@ -227,3 +227,27 @@ test('a free-tier program written only on a model turned off still applies where
   dropDisabledServices(seller, ['a', 'b'])
   assert.deepEqual(seller.providers['b']!.services['glm']!.freeTier, program)
 })
+
+test('effective seller pricing is validated and normalised after overrides', () => {
+  const config = createDefaultConfig();
+  config.seller.providers['open'] = {
+    plugin: 'openai',
+    defaults: { inputUsdPerMillion: 3, outputUsdPerMillion: 15, contextTiers: [{ aboveInputTokens: 200_000, inputUsdPerMillion: 6, outputUsdPerMillion: 22.5 }] },
+    services: {
+      'qwen3-coder': {},
+      'glm-5': { pricing: { inputUsdPerMillion: 2, outputUsdPerMillion: 8, cacheWriteUsdPerMillion: 2 } },
+    },
+  };
+  // A cache-write price equal to input is dropped, so the service stays visible to older buyers.
+  const seller = resolveEffectiveSellerConfig({ config, env: {} });
+  assert.deepEqual(seller.providers['open']!.services['glm-5']!.pricing, { inputUsdPerMillion: 2, outputUsdPerMillion: 8 });
+  // Zeroing the base under context tiers is refused: tiers need a paid base level.
+  assert.throws(
+    () => resolveEffectiveSellerConfig({ config, env: {}, sellerOverrides: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 } }),
+    /Invalid effective seller pricing[\s\S]*free base price/,
+  );
+  assert.throws(
+    () => resolveEffectiveSellerConfig({ config, env: { ANTSEED_SELLER_INPUT_USD_PER_MILLION: '0.0000001' } }),
+    /inputUsdPerMillion must be 0 or at least 0.0000005/,
+  );
+});

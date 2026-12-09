@@ -1,4 +1,5 @@
 import type {
+  ContextPricingTier,
   FreeTierDelegation,
   SellerBuyerLimitsConfig,
   SellerFreeTierProgramConfig,
@@ -22,12 +23,18 @@ export type {
 } from '../verifier/config-schema.js';
 
 /**
- * Dual token pricing in USD per 1M tokens.
+ * Dual token pricing in USD per 1M tokens. A seller service may add a
+ * cache-write price and long-context tiers (see `@antseed/protocol/token-pricing`);
+ * buyer caps (`buyer.maxPricing`) are flat and refuse both.
  */
 export interface TokenPricingUsdPerMillion {
   inputUsdPerMillion: number;
   outputUsdPerMillion: number;
   cachedInputUsdPerMillion?: number;
+  /** Price of input tokens written to the upstream's prompt cache. Omitted: the input price. */
+  cacheWriteUsdPerMillion?: number;
+  /** Long-context price levels, strictly ascending by `aboveInputTokens`. */
+  contextTiers?: readonly ContextPricingTier[];
 }
 
 /**

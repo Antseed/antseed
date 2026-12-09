@@ -84,6 +84,10 @@ export function encodePaymentRequired(payload: PaymentRequiredPayload): Uint8Arr
 }
 
 export function encodeNeedAuth(payload: NeedAuthPayload): Uint8Array {
+  if (payload.cacheWriteInputTokens !== undefined && typeof payload.cacheWriteInputTokens !== 'string') {
+    const { cacheWriteInputTokens: _dropped, ...rest } = payload;
+    return encodePaymentJson(rest);
+  }
   return encodePaymentJson(payload);
 }
 
@@ -226,6 +230,7 @@ export function decodeNeedAuth(data: Uint8Array): NeedAuthPayload {
   if (typeof obj.outputTokens === 'string') result.outputTokens = obj.outputTokens;
   if (typeof obj.cachedInputTokens === 'string') result.cachedInputTokens = obj.cachedInputTokens;
   if (typeof obj.freshInputTokens === 'string') result.freshInputTokens = obj.freshInputTokens;
+  if (typeof obj.cacheWriteInputTokens === 'string') result.cacheWriteInputTokens = obj.cacheWriteInputTokens;
   if (typeof obj.service === 'string') result.service = obj.service;
   if (obj.billingUsage !== undefined) {
     if (!obj.billingUsage || typeof obj.billingUsage !== 'object' || Array.isArray(obj.billingUsage)) {

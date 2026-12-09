@@ -56,7 +56,7 @@ Everything a seller announces lives under `seller.providers`. Each key is a labe
 | `apiKeyEnv` | Name of the environment variable that holds this provider's API key, so two providers on one seller can use different keys. Applies to the `anthropic` plugin and to the same plugins as `baseUrl`, except `openai-responses`, which signs in with the Codex auth file. |
 | `pathRewrite` | Exact request paths to rewrite before forwarding upstream, for example `{ "/v1/chat/completions": "/v4/chat/completions" }`. `openai` plugin only. |
 | `fallbackUpstreams` | Backup upstreams for the same models, tried in order when the main upstream fails. `openai` plugin only. See [Backup upstreams](#backup-upstreams). |
-| `defaults` | Fallback token pricing for services that don't set their own `pricing`. |
+| `defaults` | Fallback token pricing for services that don't set their own `pricing`: `inputUsdPerMillion`, `outputUsdPerMillion` and optional `cachedInputUsdPerMillion`. It may also set `cacheWriteUsdPerMillion` and `contextTiers`, which then apply to each listed service without its own `pricing`; see [Cache-write and long-context pricing](#cache-write-and-long-context-pricing). |
 | `services` | The services this provider announces. |
 
 Providers of the same plugin announce under one provider name (two `openai` providers both announce as `openai`). A model that two of them list must have the same terms in both: price, API protocols, unit billing and capabilities. Buyers see one entry per provider name, so the seller refuses to start otherwise; list the model under one of them only, or give it the same terms. A video model can be listed by only one of them, because a video job stays with the upstream account that accepted it.
@@ -115,7 +115,7 @@ After an upstream fails for a service, the seller tries it last for that service
 | `upstreamModel` | Model ID sent upstream. Defaults to the service ID. |
 | `imageEditModel` | Venice image services only: the native edit model that serves `/v1/images/edits` for this service. See [Venice image edits](/docs/provide/media#venice-image-edits). |
 | `extraProtocols` | `openai` text services only: add `openai-responses` and/or `anthropic-messages` alongside Chat Completions. The upstream and fallbacks must already support those APIs; no protocol translation is performed. |
-| `pricing` | `inputUsdPerMillion`, `outputUsdPerMillion` and optional `cachedInputUsdPerMillion`, in USD per million tokens. Overrides the provider's `defaults`. |
+| `pricing` | `inputUsdPerMillion`, `outputUsdPerMillion` and optional `cachedInputUsdPerMillion`, in USD per million tokens. Overrides the provider's `defaults`. May also set `cacheWriteUsdPerMillion` and `contextTiers`; see [Cache-write and long-context pricing](#cache-write-and-long-context-pricing). |
 | `categories` | Tags announced in discovery. Lowercase letters, digits and hyphens. Buyers can filter on any tag; `privacy`, `legal`, `uncensored`, `coding`, `finance` and `tee` are the well-known ones shown in `antseed network browse --tag`. |
 | `capabilities` | Hints about the model. See below. |
 | `unitBillingModels` | Per-image, per-video, per-character (speech) or per-routing-request pricing. See [Unit-billed services](/docs/provide/media). |
@@ -123,6 +123,53 @@ After an upstream fails for a service, the seller tries it last for that service
 Set `cachedInputUsdPerMillion` when your upstream charges less for cache hits. When any seller of a model advertises a cached-input price, buyers count offers of that model that omit it at half their trust score, which can drop them below the buyer's minimum. Free offers are exempt.
 
 The cached-input price must be at most the input price. Buyers skip an offer whose cached input costs more than its input, so the model would get no requests. `antseed seller setup`, the `antseed config seller` commands, `antseed seller settings` and the Gateway Console refuse such a price, and `antseed seller start` warns about one already in the config. Leave `cachedInputUsdPerMillion` out to bill cached input at the input price. A service with its own `pricing` doesn't take the provider's default cached-input price: set it on the service too.
+
+### Cache-write and long-context pricing
+
+A service's own `pricing` can charge a different price for input written to the prompt cache, and higher prices for long requests:
+
+```json
+"kimi-k2.6": {
+  "pricing": {
+    "inputUsdPerMillion": 0.6,
+    "cachedInputUsdPerMillion": 0.06,
+    "cacheWriteUsdPerMillion": 0.75,
+    "outputUsdPerMillion": 2.5,
+    "contextTiers": [
+      {
+        "aboveInputTokens": 128000,
+        "inputUsdPerMillion": 1.2,
+        "cachedInputUsdPerMillion": 0.12,
+        "cacheWriteUsdPerMillion": 1.5,
+        "outputUsdPerMillion": 5
+      }
+    ]
+  }
+}
+```
+
+| Field | Description |
+|---|---|
+| `cacheWriteUsdPerMillion` | Price of input tokens written to the prompt cache, in USD per million tokens. Omitted: the input price. It may be higher than the input price. |
+| `contextTiers` | Up to 4 price levels for long requests, in ascending order of `aboveInputTokens`. |
+| `contextTiers[].aboveInputTokens` | The tier applies when a request's total input is more than this many tokens. A whole number from 1 to 10,000,000, higher than the tier before it. |
+| `contextTiers[].inputUsdPerMillion` | Input price at this tier. Required. |
+| `contextTiers[].outputUsdPerMillion` | Output price at this tier. Required. |
+| `contextTiers[].cachedInputUsdPerMillion` | Cached-input price at this tier. Omitted: this tier's input price. |
+| `contextTiers[].cacheWriteUsdPerMillion` | Cache-write price at this tier. Omitted: this tier's input price. |
+
+A request's total input counts fresh input, cached input and cache writes. Tiers are flat: the highest tier whose `aboveInputTokens` is strictly below that total prices every token of the request, output included. In the example, a request of 128,000 input tokens pays the base prices, and one of 128,001 pays the tier's prices for all its tokens. A request no tier applies to pays the base prices.
+
+The rules:
+
+- They apply only to services listed under the provider's `services`. Set in `defaults`, they apply to each listed service without its own `pricing`, and the provider must list its services.
+- To change the prices of a service that takes them from `defaults`, give it its own `pricing` in `config.json`: `antseed config seller add-service` and `antseed seller settings` refuse a price edit that would drop them.
+- The service must not be free: its base input and output prices can't both be 0.
+- At each level, the cached-input price is at most the input price. A cache-write price may be higher.
+- A missing cached-input or cache-write price falls back to the input price of the same level, never to the base level's.
+- Cache-write and tier prices are at most 1,000,000 USD per million tokens. Every price is 0 or at least 0.0000005 USD per million tokens.
+
+Buyers on releases that predate these prices (metadata before v20) don't see the service, and a buyer that pins it anyway gets `400` with `error.code: "pricing_upgrade_required"`. A buyer's input price cap also caps the cache-write price, at twice the input cap. Its caps apply to the highest price of any level, so a high tier can take the service out of that buyer's routing.
 
 ### Capabilities
 

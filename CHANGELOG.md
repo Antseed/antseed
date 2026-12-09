@@ -6,6 +6,16 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Added
+
+- Protocol, Node, buyer-core, provider-core, CLI, router-local, web SDK, relay: sellers can price cache writes and long requests. A service's own pricing may set `cacheWriteUsdPerMillion` (the price of input written to the prompt cache, which may exceed the input price) and up to 4 `contextTiers`: above `aboveInputTokens` of total input (fresh, cache reads and cache writes), the highest such tier prices every token of the request. Metadata version 20 carries them; older versions leave the service out. NeedAuth gains an optional `cacheWriteInputTokens`, and both sides compute token costs exactly in integer USDC base units. Buyers announce the connection capability `payments.token-pricing-ext.v1`, and a seller answers `400` `pricing_upgrade_required` to a buyer without it for a service priced this way. A buyer's input price cap also caps the cache-write price at twice its value. The relay's `/sellers` hides these services unless the client asks with `?tokenPricingExt=1`.
+
+### Changed
+
+- CLI: the buyer proxy enforces `buyer.maxPricing` itself before any router plugin judges a seller, against the highest price of every pricing level (long-context tiers included, and the cache-write price at twice the input cap), on automatic and pinned requests. An older or third-party router that compares base prices only can no longer let a seller above the caps through.
+- CLI: a configured `buyer.maxPricing.defaults.cachedInputUsdPerMillion` cap is now enforced: a seller advertising a cached input price above it is skipped.
+- Protocol, Node, buyer-core, provider-core, CLI: a positive token price below 0.0000005 USD per million, or too large to quantise as integer USDC base units, is now rejected in a seller's config and skipped in a seller's offer by buyers.
+
 ### Fixed
 
 - Gateway, CLI buyer: an API key with a $0 spend limit (on the key, its member or its workspace) can use free sellers again. Every request was refused with `402 spend_limit_reached` before it reached the buyer, free models included. The gateway now holds such a key to free sellers only (every price cap at $0) and, on a verified connection to a buyer advertising `free-only-routing`, admits its non-video requests without holding room under the limit; a key whose routing policy already caps every price at $0 is admitted the same way, even once its budget is spent. If the buyer cannot apply routing policies or predates free-only enforcement, these requests fail closed instead of routing unrestricted. Video creates keep normal spend-limit checks and already-committed video jobs remain retrievable after a limit is lowered to $0. Under free-only price caps the buyer also allows verified zero-cost speech offers, and refuses paid or unknown routing services, image sellers with token charges, and paid unit billing on the protocol a request uses.

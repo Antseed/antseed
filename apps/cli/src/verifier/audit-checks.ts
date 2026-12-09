@@ -2,7 +2,7 @@ import { canonicalJsonStringify } from '@antseed/fingerprints'
 import { auditedServiceNames } from './audited-models.js'
 import type {
   AuditCheckId, CheckFinding, CheckOutcome, CheckRecords, CheckSlot, CheckSubject, CheckSummaries, CheckSummaryOutcomes, ConfirmationOnly,
-  ConfirmationOnlyCheckId, InactiveCause, ReadingRules, RecordCheck, StoredAuditContext, StoredCheckRecords, StoredRequest,
+  ConfirmationOnlyCheckId, FlagContext, InactiveCause, ReadingRules, RecordCheck, StoredAuditContext, StoredCheckRecords, StoredRequest,
 } from './audit-method.js'
 import type { TestThinking } from './audit-thinking.js'
 import { METHODS } from './methods/index.js'
@@ -819,9 +819,15 @@ export function verdictOf(
 
 /**
  * The audit's verdict reason: what each test that flagged found (the questions with their own reason), the tests an
- * undecided confirmation repeats, or the questions' own reason when nothing flagged.
+ * undecided confirmation repeats, or the questions' own reason when nothing flagged. `context` is what a test's flag
+ * may name beside its record (the audited offer's pricing, `FlagContext`).
  */
-export function auditVerdictReason(records: StoredCheckRecords, audit: AuditVerdict, questionsReason: string | null): string | null {
+export function auditVerdictReason(
+  records: StoredCheckRecords,
+  audit: AuditVerdict,
+  questionsReason: string | null,
+  context: FlagContext = {},
+): string | null {
   if (audit.undecidedConfirmation) return `the test this confirmation must repeat (${audit.undecidedConfirmation.join(', ')}) did not decide`
   if (audit.openTests && audit.openTests.length > 0) return openTestsReason(records, audit.openTests)
   // A confirmation's SAME beside another test's flag (`verdictOf`, step 2): the flag is asked again at the next audit.
@@ -832,7 +838,7 @@ export function auditVerdictReason(records: StoredCheckRecords, audit: AuditVerd
   if (audit.verdict !== 'DIFF') return questionsReason
   const reasons: string[] = []
   for (const { check, record } of recordsOf(records)) {
-    if (record != null && check.findings.some((finding) => audit.flaggedBy.includes(finding.id))) reasons.push(check.describeFlag(record))
+    if (record != null && check.findings.some((finding) => audit.flaggedBy.includes(finding.id))) reasons.push(check.describeFlag(record, context))
   }
   if (audit.flaggedBy.includes('kbf') && questionsReason) reasons.push(questionsReason)
   return reasons.length > 0 ? reasons.join('; ') : questionsReason

@@ -253,6 +253,76 @@ describe('PeerAnnouncer metadata versions', () => {
   });
 });
 
+describe('PeerAnnouncer extended token pricing', () => {
+  const tiers = [{ aboveInputTokens: 200_000, inputUsdPerMillion: 2, outputUsdPerMillion: 4 }];
+
+  function configWith(pricing: AnnouncerConfig['pricing'] extends Map<string, infer T> ? T : never, services = ['gpt-4.1']): AnnouncerConfig {
+    const config = makeBaseConfig();
+    config.providers[0]!.services = services;
+    config.pricing = new Map([['openai', pricing]]);
+    return config;
+  }
+
+  async function failsBeforeAnyVersion(config: AnnouncerConfig, message: RegExp): Promise<void> {
+    const announcer = new PeerAnnouncer(config);
+    const error = await announcer.refreshMetadata().then(() => null, (err: unknown) => err as Error);
+    expect(error?.message).toMatch(/^Invalid metadata snapshot: /);
+    expect(error?.message).toMatch(message);
+    // Thrown before the version loop: not a per-version failure ("v20: ...").
+    expect(error?.message).not.toMatch(/\bv\d+: /);
+    expect(announcer.getMetadataForVersion(undefined)).toBeNull();
+  }
+
+  it('throws on a cache-write price in the provider defaults before signing any version', async () => {
+    await failsBeforeAnyVersion(configWith({ defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1, cacheWriteUsdPerMillion: 1.25 } }), /defaults/);
+  });
+
+  it('throws on context tiers in the provider defaults before signing any version', async () => {
+    await failsBeforeAnyVersion(configWith({ defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1, contextTiers: tiers } }), /defaults/);
+  });
+
+  it('throws on extended pricing of a service the provider does not list (D11)', async () => {
+    await failsBeforeAnyVersion(configWith({
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+      services: { other: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, contextTiers: tiers } },
+    }), /does not list/);
+  });
+
+  it('throws on extended pricing under a wildcard provider (D11)', async () => {
+    await failsBeforeAnyVersion(configWith({
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+      services: { 'gpt-4.1': { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cacheWriteUsdPerMillion: 1.25 } },
+    }, []), /does not list/);
+  });
+
+  it('throws on extended pricing on a free base price (D12)', async () => {
+    await failsBeforeAnyVersion(configWith({
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+      services: { 'gpt-4.1': { inputUsdPerMillion: 0, outputUsdPerMillion: 0, contextTiers: tiers } },
+    }), /free/);
+  });
+
+  it('throws on tiers that fail validation', async () => {
+    await failsBeforeAnyVersion(configWith({
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+      services: { 'gpt-4.1': { inputUsdPerMillion: 1, outputUsdPerMillion: 2, contextTiers: [tiers[0]!, tiers[0]!] } },
+    }), /ascending|greater/);
+  });
+
+  it('announces a normalised cache-write price equal to the input price as flat pricing in every version', async () => {
+    const announcer = new PeerAnnouncer(configWith({
+      defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 1 },
+      services: { 'gpt-4.1': { inputUsdPerMillion: 2, outputUsdPerMillion: 4, cacheWriteUsdPerMillion: 2 } },
+    }));
+    await announcer.refreshMetadata();
+    for (const version of [undefined, 19, METADATA_VERSION]) {
+      const document = announcer.getMetadataForVersion(version)!;
+      expect(document.providers[0]!.servicePricing).toEqual({ 'gpt-4.1': { inputUsdPerMillion: 2, outputUsdPerMillion: 4 } });
+      expect(await verifiesAsBuyer(document)).toBe(true);
+    }
+  });
+});
+
 describe('PeerAnnouncer metadata limits', () => {
   it('accepts the maximum service catalog size', async () => {
     const config = makeBaseConfig();

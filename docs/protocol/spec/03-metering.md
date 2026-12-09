@@ -136,14 +136,40 @@ All numeric fields are converted to strings via `.toString()`. The resulting str
 
 ### Cost Calculation
 
-```typescript
-// Seller offer pricing is configured in USD per 1M tokens.
-// cachedInputUsdPerMillion defaults to inputUsdPerMillion when not set.
-const effectiveCachedPrice = cachedInputUsdPerMillion ?? inputUsdPerMillion;
-const estimatedCostUsd =
-  (freshInputTokens * inputUsdPerMillion + cachedInputTokens * effectiveCachedPrice + outputTokens * outputUsdPerMillion) / 1_000_000;
+**Source:** `packages/protocol/src/token-pricing.ts` (`computeTokenCostUsdc`)
 
-// Receipts normalize this to cents per 1,000 tokens for compact transport/storage.
+The cost of a request is computed in USDC base units (1e-6 USD) with integer math. Buyers and sellers run the same code on the same counts and prices, so they get the same result. This is the amount the seller claims in NeedAuth and the buyer signs.
+
+The four token counts never overlap: fresh input, cache reads (`cachedInputTokens`), cache writes (`cacheWriteInputTokens`) and output. The request's total input is `T = fresh + cached + cacheWrite`.
+
+Cache writes come from the upstream's usage report: Anthropic's `cache_creation_input_tokens` (or, when only that is reported, the sum of its `cache_creation.ephemeral_*_input_tokens`), and, in OpenAI-style reports whose total already includes cached tokens, `prompt_tokens_details.cache_write_tokens` (or `input_tokens_details.cache_write_tokens`), capped so the parts never exceed the reported total.
+
+1. **Select the level.** The highest entry of `contextTiers` whose `aboveInputTokens` is strictly below `T` prices every token of the request. When none is, the base level does. With `aboveInputTokens: 200000`, `T = 200000` is priced at the base level and `T = 200001` at the tier.
+2. **Fill the level's prices.** `cached = level.cachedInputUsdPerMillion ?? level.inputUsdPerMillion` and `cacheWrite = level.cacheWriteUsdPerMillion ?? level.inputUsdPerMillion`. A missing price falls back inside the same level only.
+3. **Quantise each price.** `Pµ(p) = round(fround(p) × 1e6)`: the float32 the price travels as in metadata, in whole µUSD per million tokens. A price that is not finite, is negative, is not a safe integer once quantised, or is positive but quantises to 0 (below 0.0000005 USD per million) can't be priced.
+4. **Sum and round once, half up.**
+
+```typescript
+const sum =
+    BigInt(fresh) * Pµ(level.input)
+  + BigInt(cached) * Pµ(level.cached)
+  + BigInt(cacheWrite) * Pµ(level.cacheWrite)
+  + BigInt(output) * Pµ(level.output);
+const costUsdc = (sum + 500_000n) / 1_000_000n;
+```
+
+There is no minimum charge: a request whose sum is below half a base unit costs 0. Token counts must be non-negative safe integers. When a price of the selected level can't be priced, the seller bills the request at 0 and logs it, and the buyer refuses to sign the claim.
+
+When only a request's total input and output are known before its answer (a seller's pre-check, a buyer's pre-checks and limits, an attempt cut off before it answered), both sides use an upper bound instead (`estimateMaxTokenCostUsdc`): every input token at the higher of the input and cache-write price of the most expensive level, every output token at the highest output price. For flat pricing without a cache-write price, this is the exact cost with every input token priced at input. For an attempt cut off before it answered, the buyer bounds the levels to those its prompt can reach: the base level and every tier whose `aboveInputTokens` is below twice the buyer's estimated prompt tokens (`maxReachableInputTokens`), so a small prompt is never recorded at a distant tier. An answer that reports no usage is not priced at this bound: both sides estimate its counts from the bytes and price those exactly, with the formula above, at the level they select.
+
+### Receipt cost
+
+Receipts carry the same cost in USD cents, normalized to a price per 1,000 tokens for compact transport and storage:
+
+```typescript
+// costUsdc from computeTokenCostUsdc above; 0 when a price can't be priced.
+// Without reported usage, cached and cacheWrite are 0 and fresh is the estimated input.
+const estimatedCostUsd = Number(costUsdc) / 1_000_000;
 const unitPriceCentsPerThousandTokens =
   totalTokens > 0 ? (estimatedCostUsd / totalTokens) * 1000 * 100 : 0;
 
@@ -152,7 +178,7 @@ const costCents = raw > 0 ? Math.max(1, Math.round(raw)) : 0;
 ```
 
 - Cost is in USD cents
-- Non-zero usage always costs at least 1 cent (`Math.max(1, ...)`)
+- Non-zero usage always costs at least 1 cent (`Math.max(1, ...)`). This minimum applies to receipts only, never to the USDC amount a buyer signs
 - Zero tokens result in zero cost
 - Rounding uses `Math.round` (not `Math.ceil`)
 
@@ -172,7 +198,7 @@ interface Signer {
 The `generate()` method:
 1. Creates a UUIDv4 `receiptId`
 2. Records `timestamp` as `Date.now()`
-3. Calculates `costCents` using the cost formula above
+3. Calculates `costCents` using the receipt cost formula above
 4. Builds the signature payload from all receipt fields
 5. Signs the payload with the seller's secp256k1 private key
 6. Returns the complete `UsageReceipt` with signature

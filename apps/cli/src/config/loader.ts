@@ -38,11 +38,24 @@ function toFiniteOrNaN(value: unknown): number {
   return typeof value === 'number' ? value : Number.NaN;
 }
 
+/** The cache-write price and context tiers as written, for validation to judge; never silently dropped. */
+function pricingExtensionFields(value: Record<string, unknown>): Partial<TokenPricingUsdPerMillion> {
+  return {
+    ...(value['cacheWriteUsdPerMillion'] !== undefined
+      ? { cacheWriteUsdPerMillion: toFiniteOrNaN(value['cacheWriteUsdPerMillion']) }
+      : {}),
+    ...(value['contextTiers'] !== undefined
+      ? { contextTiers: structuredClone(value['contextTiers']) as TokenPricingUsdPerMillion['contextTiers'] }
+      : {}),
+  };
+}
+
 function clonePricing(pricing: TokenPricingUsdPerMillion): TokenPricingUsdPerMillion {
   return {
     inputUsdPerMillion: pricing.inputUsdPerMillion,
     outputUsdPerMillion: pricing.outputUsdPerMillion,
     ...(pricing.cachedInputUsdPerMillion != null ? { cachedInputUsdPerMillion: pricing.cachedInputUsdPerMillion } : {}),
+    ...pricingExtensionFields(pricing as unknown as Record<string, unknown>),
   };
 }
 
@@ -52,6 +65,7 @@ function normalizeTokenPricing(value: unknown): TokenPricingUsdPerMillion | null
     inputUsdPerMillion: toFiniteOrNaN(value['inputUsdPerMillion']),
     outputUsdPerMillion: toFiniteOrNaN(value['outputUsdPerMillion']),
     ...(value['cachedInputUsdPerMillion'] != null ? { cachedInputUsdPerMillion: toFiniteOrNaN(value['cachedInputUsdPerMillion']) } : {}),
+    ...pricingExtensionFields(value),
   };
 }
 
@@ -74,6 +88,8 @@ function mergeTokenPricing(
       : defaults.cachedInputUsdPerMillion != null
         ? { cachedInputUsdPerMillion: defaults.cachedInputUsdPerMillion }
         : {}),
+    // Carried so validation can refuse them where they don't belong (buyer caps are flat).
+    ...pricingExtensionFields(value),
   };
 }
 

@@ -949,6 +949,7 @@ function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
     input_tokens: usage.freshInputTokens,
     output_tokens: usage.outputTokens,
     ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
+    ...(usage.cacheWriteInputTokens > 0 ? { cache_creation_input_tokens: usage.cacheWriteInputTokens } : {}),
     ...reasoningUsageFields(usage, 'anthropic-messages'),
   };
 }

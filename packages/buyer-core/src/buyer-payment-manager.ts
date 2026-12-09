@@ -36,7 +36,7 @@ import {
 } from './channel-usage-accounting.js';
 import {
   estimateCostFromBytes,
-  computeCostUsdc,
+  tryComputeTokenCostUsdc,
   type ServicePricing,
 } from './pricing.js';
 import type { UnitBillingContext, UnitBillingModelV1, UnitBillingUnitV1, UnitBillingUsage } from '@antseed/protocol/billing';
@@ -44,6 +44,49 @@ import type { BillingRequestFacts } from './unit-billing.js';
 import { evaluateUnitBilling, unitUsageFromReport, validateUnitBillingUsage } from '@antseed/protocol/billing';
 import { isUnitBilledProtocol, nativeVideoUnitUsage } from './unit-billing.js';
 import { buyerFault, faultCodeOf } from './errors.js';
+
+/**
+ * The exact cost of reported token counts: `input` is the total (fresh + cache
+ * reads + cache writes), so fresh is what is left of it. Null when a count is
+ * not a safe integer or the pricing can't be priced exactly.
+ */
+function reportedTokenCost(
+  input: bigint,
+  cached: bigint,
+  cacheWrite: bigint,
+  output: bigint,
+  pricing: ServicePricing,
+): bigint | null {
+  const fresh = input - cached - cacheWrite;
+  return tryComputeTokenCostUsdc({
+    freshInputTokens: Number(fresh > 0n ? fresh : 0n),
+    cachedInputTokens: Number(cached),
+    cacheWriteInputTokens: Number(cacheWrite),
+    outputTokens: Number(output),
+  }, pricing);
+}
+
+/**
+ * A NeedAuth's fresh input and cache writes. The wire `freshInputTokens` keeps
+ * its legacy meaning (all input but cache reads, writes included), and
+ * `cacheWriteInputTokens` is a part of it (absent: 0). Null when the write
+ * count is not a token count or exceeds that fresh count.
+ */
+function needAuthInputSplit(
+  payload: NeedAuthPayload,
+  input: bigint,
+  cached: bigint,
+): { fresh: bigint; cacheWrite: bigint } | null {
+  const isCount = (value: string) => /^\d+$/.test(value);
+  if (payload.freshInputTokens != null && !isCount(payload.freshInputTokens)) return null;
+  if (payload.cacheWriteInputTokens != null && !isCount(payload.cacheWriteInputTokens)) return null;
+  const legacyFresh = payload.freshInputTokens != null
+    ? BigInt(payload.freshInputTokens)
+    : (input - cached > 0n ? input - cached : 0n);
+  const cacheWrite = payload.cacheWriteInputTokens != null ? BigInt(payload.cacheWriteInputTokens) : 0n;
+  if (cacheWrite > legacyFresh) return null;
+  return { fresh: legacyFresh - cacheWrite, cacheWrite };
+}
 
 /** Default tolerance: accept seller claims up to 1.4x buyer's estimate. */
 const DEFAULT_COST_TOLERANCE = 1.4;
@@ -152,6 +195,8 @@ export type PerRequestResponseStats = {
   reportedInputTokens?: bigint;
   reportedOutputTokens?: bigint;
   reportedCachedInputTokens?: bigint;
+  /** Cache writes, a part of `reportedInputTokens` apart from the cache reads. */
+  reportedCacheWriteInputTokens?: bigint;
   unitUsage?: UnitBillingUsage;
   service?: string;
   requestId?: string;
@@ -173,7 +218,14 @@ export interface DeliveredResponse {
   costCounted?: boolean;
   /** A received response's service and usage, attributed to it if the buyer's signing before a close pays it. */
   service?: string;
-  usage?: { inputTokens: bigint; cachedInputTokens: bigint; outputTokens: bigint; unitUsage?: UnitBillingUsage };
+  usage?: {
+    inputTokens: bigint;
+    cachedInputTokens: bigint;
+    /** Cache writes, a part of `inputTokens` apart from the cache reads. Absent: 0. */
+    cacheWriteInputTokens?: bigint;
+    outputTokens: bigint;
+    unitUsage?: UnitBillingUsage;
+  };
 }
 
 /** Result of signPerRequestAuth — includes the payload and whether a reserve top-up is needed. */
@@ -1485,7 +1537,25 @@ export class BuyerPaymentManager {
   ): { cost: bigint; inputTokens: number; outputTokens: number } | null {
     const pricing = this.getSessionPricing(sellerPeerId, service);
     if (!pricing) return null;
-    return estimateCostFromBytes(inputBytes, outputBytes, pricing);
+    // An upper bound (the worst price level), as only the byte totals are known.
+    const estimate = estimateCostFromBytes(inputBytes, outputBytes, pricing);
+    if (estimate.cost === null) {
+      debugWarn(`[BuyerPayment] Session pricing for ${sellerPeerId.slice(0, 12)}... can't be priced exactly; no byte estimate`);
+      return null;
+    }
+    return { cost: estimate.cost, inputTokens: estimate.inputTokens, outputTokens: estimate.outputTokens };
+  }
+
+  /**
+   * The token pricing a request is checked against, the same on every path:
+   * the pricing recorded for the request, else the session's pricing.
+   */
+  private _resolveRequestTokenPricing(
+    requestBilling: BuyerRequestBillingEntry | undefined,
+    sellerPeerId: string,
+    service: string | undefined,
+  ): ServicePricing | null {
+    return requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, service);
   }
 
   /**
@@ -1713,12 +1783,10 @@ export class BuyerPaymentManager {
       estimatedInputTokens = responseStats.reportedInputTokens ?? 0n;
       estimatedCachedInputTokens = responseStats.reportedCachedInputTokens ?? 0n;
       estimatedOutputTokens = responseStats.reportedOutputTokens ?? 0n;
-      const freshInputTokens = estimatedCachedInputTokens > 0n
-        ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(estimatedCachedInputTokens)))
-        : estimatedInputTokens;
-      const pricing = requestBilling.tokenPricing ?? this.getSessionPricing(sellerPeerId, responseStats.service);
+      const pricing = this._resolveRequestTokenPricing(requestBilling, sellerPeerId, responseStats.service);
+      // Unpriceable pricing counts 0: the token part of the claim can't be verified.
       const tokenCost = pricing
-        ? computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(estimatedCachedInputTokens))
+        ? reportedTokenCost(estimatedInputTokens, estimatedCachedInputTokens, responseStats.reportedCacheWriteInputTokens ?? 0n, estimatedOutputTokens, pricing) ?? 0n
         : 0n;
       const unitCost = validateUnitNormalizedCost(unitBillingModel, requestBilling.context, responseStats.unitUsage);
       buyerEstimatedRequestCost = tokenCost + unitCost;
@@ -1730,16 +1798,18 @@ export class BuyerPaymentManager {
       estimatedOutputTokens = responseStats.reportedOutputTokens ?? 0n;
       const cachedInputTokens = responseStats.reportedCachedInputTokens ?? 0n;
       estimatedCachedInputTokens = cachedInputTokens;
-      // For cost estimation, reportedInputTokens is normalized to total logical
-      // input tokens (fresh + cached), so split fresh by subtracting cached.
-      const freshInputTokens = cachedInputTokens > 0n
-        ? BigInt(Math.max(0, Number(estimatedInputTokens) - Number(cachedInputTokens)))
-        : estimatedInputTokens;
-      // Compute cost from reported tokens using service-specific pricing
-      const pricing = this.getSessionPricing(sellerPeerId, responseStats.service);
+      // reportedInputTokens is the total logical input (fresh + cache reads +
+      // cache writes); the cost splits fresh off by subtracting both cache counts.
+      const pricing = this._resolveRequestTokenPricing(requestBilling, sellerPeerId, responseStats.service);
       if (pricing) {
-        const cost = computeCostUsdc(Number(freshInputTokens), Number(estimatedOutputTokens), pricing, Number(cachedInputTokens));
-        buyerEstimatedRequestCost = cost;
+        // Unpriceable pricing records 0: the claim can't be verified.
+        buyerEstimatedRequestCost = reportedTokenCost(
+          estimatedInputTokens,
+          cachedInputTokens,
+          responseStats.reportedCacheWriteInputTokens ?? 0n,
+          estimatedOutputTokens,
+          pricing,
+        ) ?? 0n;
       } else if (responseStats.sellerClaimedCost != null && responseStats.sellerClaimedCost > 0n) {
         // No local pricing available (e.g. after buyer restart before session pricing is restored).
         // Use seller's claimed cost for verifiedCost accumulation so _maxSignable can grow.
@@ -2078,16 +2148,20 @@ export class BuyerPaymentManager {
       // recomputed from the token fields and service pricing below.
       try {
         const sellerTotalCost = BigInt(payload.lastRequestCost ?? '0');
-        const sellerFreshExplicit = payload.freshInputTokens != null
-          ? BigInt(payload.freshInputTokens)
-          : null;
-        const freshIn = sellerFreshExplicit ?? (reportedCachedInputTokens > 0n
-          ? BigInt(Math.max(0, Number(reportedInputTokens) - Number(reportedCachedInputTokens)))
-          : reportedInputTokens);
-        const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
-        const tokenEstimate = pricing
-          ? computeCostUsdc(Number(freshIn), Number(reportedOutputTokens), pricing, Number(reportedCachedInputTokens))
-          : 0n;
+        const split = needAuthInputSplit(payload, reportedInputTokens, reportedCachedInputTokens);
+        if (!split) throw new Error('cache writes exceed fresh input or are not a token count');
+        const pricing = this._resolveRequestTokenPricing(requestBilling, sellerPeerId, buyerService);
+        let tokenEstimate = 0n;
+        if (pricing) {
+          const exact = tryComputeTokenCostUsdc({
+            freshInputTokens: Number(split.fresh),
+            cachedInputTokens: Number(reportedCachedInputTokens),
+            cacheWriteInputTokens: Number(split.cacheWrite),
+            outputTokens: Number(reportedOutputTokens),
+          }, pricing);
+          if (exact === null) throw new Error('the token pricing or counts cannot be priced exactly');
+          tokenEstimate = exact;
+        }
         let acceptedUnitCost = 0n;
         if (!requestBilling || !unitBillingModel) {
           if (sellerTotalCost > 0n) {
@@ -2154,19 +2228,30 @@ export class BuyerPaymentManager {
       // Prefer seller-supplied freshInputTokens to avoid OpenAI-vs-Anthropic
       // cached-semantics ambiguity (OpenAI: prompt_tokens includes cached;
       // Anthropic: input_tokens excludes cached). Fall back to OpenAI-style
-      // subtraction for older sellers that don't emit the field.
-      const sellerFreshExplicit = payload.freshInputTokens != null
-        ? BigInt(payload.freshInputTokens)
-        : null;
+      // subtraction for older sellers that don't emit the field. The cache
+      // writes the seller reports are a part of that fresh count.
+      const split = needAuthInputSplit(payload, sellerIn, sellerCached);
+      if (!split) {
+        debugWarn(
+          `[BuyerPayment] NeedAuth rejected: cache writes ${payload.cacheWriteInputTokens} exceed fresh input or are not a token count`,
+        );
+        return false;
+      }
 
       // Use the buyer's own knowledge of which service it requested, not the seller's claim.
       // A malicious seller could set service to a more expensive model to inflate the ceiling.
-      const pricing = requestBilling?.tokenPricing ?? this.getSessionPricing(sellerPeerId, buyerService);
+      const pricing = this._resolveRequestTokenPricing(requestBilling, sellerPeerId, buyerService);
       if (pricing && sellerCost > 0n) {
-        const freshIn = sellerFreshExplicit ?? (sellerCached > 0n
-          ? BigInt(Math.max(0, Number(sellerIn) - Number(sellerCached)))
-          : sellerIn);
-        const buyerEstimate = computeCostUsdc(Number(freshIn), Number(sellerOut), pricing, Number(sellerCached));
+        const buyerEstimate = tryComputeTokenCostUsdc({
+          freshInputTokens: Number(split.fresh),
+          cachedInputTokens: Number(sellerCached),
+          cacheWriteInputTokens: Number(split.cacheWrite),
+          outputTokens: Number(sellerOut),
+        }, pricing);
+        if (buyerEstimate === null) {
+          debugWarn(`[BuyerPayment] NeedAuth rejected: the token pricing or counts cannot be priced exactly`);
+          return false;
+        }
         const maxAcceptable = BigInt(Math.ceil(Number(buyerEstimate) * this._costTolerance));
         if (buyerEstimate <= 0n && sellerCost > 0n && isUnitBilledProtocol(buyerBillingContext?.serviceApiProtocol)) {
           debugWarn(
@@ -2181,7 +2266,7 @@ export class BuyerPaymentManager {
           return false;
         }
         debugLog(
-          `[BuyerPayment] NeedAuth: seller cost=${sellerCost} buyer estimate=${buyerEstimate} (in=${sellerIn} cached=${sellerCached} out=${sellerOut}) — validated`,
+          `[BuyerPayment] NeedAuth: seller cost=${sellerCost} buyer estimate=${buyerEstimate} (in=${sellerIn} cached=${sellerCached} cacheWrite=${split.cacheWrite} out=${sellerOut}) — validated`,
         );
       } else {
         debugLog(

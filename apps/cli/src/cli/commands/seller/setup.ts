@@ -8,6 +8,7 @@ import { getGlobalOptions } from '../types.js';
 import { loadConfig, saveConfig } from '../../../config/loader.js';
 import { ensureDerivedIdentityDisplayName } from '../../../config/identity-display-name.js';
 import { assertValidConfig } from '../../../config/validation.js';
+import { extendedPricingLines } from '../../../config/pricing-display.js';
 import { inlineServiceAliases, sellerStartProblems, sellerUnitPricingProblems, videoOfferedBy } from '../../../config/seller-start.js';
 import { TRUSTED_PLUGINS, knownUpstreamModels, requiredUnitBillingProtocol, requiresHttpsBaseUrl, upstreamModelFormat, videoProviderName } from '../../../plugins/registry.js';
 import { installPlugin } from '../../../plugins/manager.js';
@@ -40,6 +41,25 @@ export function buildSellerSetupProviderEntry(input: {
         }
       : {}),
   };
+}
+
+/**
+ * The cache-write prices and context tiers of a provider that setup is about
+ * to replace, one line each. Setup asks only for flat prices, so these are
+ * shown before they are lost; they can be set again in config.json.
+ */
+export function setupReplacedExtendedPricing(provider: SellerProviderConfig): string[] {
+  const entries: Array<[string, SellerProviderConfig['defaults']]> = [
+    ['defaults', provider.defaults],
+    ...Object.entries(provider.services ?? {}).map(([id, service]): [string, SellerProviderConfig['defaults']] => [id, service.pricing]),
+  ];
+  const lines = entries.flatMap(([name, pricing]) => {
+    const extended = extendedPricingLines(pricing);
+    return extended.length > 0 ? [`${name}: ${extended.join('; ')}`] : [];
+  });
+  return lines.length > 0
+    ? ['Its cache-write and context-tier prices are replaced by this setup (set them again in config.json to keep them):', ...lines]
+    : [];
 }
 
 /** A typed price: blank is undefined, a non-negative number is itself, anything else is null (ask again). */
@@ -428,6 +448,7 @@ export function registerSellerSetupCommand(sellerCmd: Command): void {
         const providerName = nameInput.trim() || defaultName;
         if (config.seller.providers[providerName]) {
           console.log(chalk.yellow(`\nProvider "${providerName}" already exists. Updating it.`));
+          for (const line of setupReplacedExtendedPricing(config.seller.providers[providerName]!)) console.log(chalk.yellow(`  ${line}`));
         }
 
         const baseUrl = await askUntil(rl, 'Base URL (leave empty for default): ', (answer) =>

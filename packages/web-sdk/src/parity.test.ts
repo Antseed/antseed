@@ -12,7 +12,14 @@ import {
   FrameDecoder as NodeFrameDecoder,
   decodeSpendingAuth as nodeDecodeSpendingAuth,
 } from '@antseed/node/p2p';
-import { toPeerId, MessageType as NodeMessageType } from '@antseed/node';
+import {
+  toPeerId,
+  MessageType as NodeMessageType,
+  computeTokenCostUsdc as nodeComputeTokenCostUsdc,
+  estimateMaxTokenCostUsdc as nodeEstimateMaxTokenCostUsdc,
+  maxLevelPrices as nodeMaxLevelPrices,
+  validateTokenPricing as nodeValidateTokenPricing,
+} from '@antseed/node';
 import {
   computeChannelId as nodeComputeChannelId,
   computeMetadataHash as nodeComputeMetadataHash,
@@ -29,6 +36,10 @@ import {
   signSpendingAuth,
   ZERO_METADATA_HASH,
   buildConnectionAuthPayload,
+  computeTokenCostUsdc,
+  estimateMaxTokenCostUsdc,
+  maxLevelPrices,
+  validateTokenPricing,
 } from '@antseed/protocol';
 import { buildHelloEnvelope } from './identity.js';
 
@@ -44,6 +55,10 @@ describe('shared protocol wiring', () => {
     expect(nodeComputeMetadataHash).toBe(computeMetadataHash);
     expect(nodeSignSpendingAuth).toBe(signSpendingAuth);
     expect(NODE_ZERO_METADATA_HASH).toBe(ZERO_METADATA_HASH);
+    expect(nodeComputeTokenCostUsdc).toBe(computeTokenCostUsdc);
+    expect(nodeEstimateMaxTokenCostUsdc).toBe(estimateMaxTokenCostUsdc);
+    expect(nodeMaxLevelPrices).toBe(maxLevelPrices);
+    expect(nodeValidateTokenPricing).toBe(validateTokenPricing);
   });
 });
 

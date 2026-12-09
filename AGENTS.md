@@ -105,6 +105,7 @@ Some values live in more than one file and no compiler links them. Change every 
 | Unit-pricing protocol of media plugins | `unitBillingProtocol` in `apps/cli/src/plugins/registry.ts`; the `PROTOCOL` each plugin passes to `parseRequiredUnitPricing`; `apps/cli/src/plugins/registry.test.ts` checks they match |
 | The video download busy code | `VIDEO_DOWNLOAD_BUSY_CODE` in `packages/node/src/health/self-health-error.ts` and `packages/provider-core/src/video-download.ts`; `packages/provider-core/src/video-download.test.ts` checks they match |
 | Telemetry rules | `packages/telemetry` (CLI and gateway); the desktop's own copy in `apps/desktop/src/main/telemetry/`, including the host env names and `TELEMETRY_SCHEMA_VERSION`; `docs/telemetry.md` |
+| Token pricing limits and validator (tier count and threshold limits, price bounds, the cache-write cap multiple) | `packages/protocol/src/token-pricing.ts`; the local copy in `packages/provider-core/src/config-utils.ts`; the local copy (`maxLevelPricesLocal`, `DEFAULT_CACHE_WRITE_CAP_INPUT_MULTIPLE`) in `plugins/router-local/src/router.ts`. The parity tests in `packages/provider-core/src/config-utils.test.ts` and `plugins/router-local/src/router.test.ts` check them against the protocol's |
 
 ## Map
 
