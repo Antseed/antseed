@@ -305,81 +305,6 @@ export class ConversationStore {
     return state.generation === entry.generation && state.controlGeneration === entry.controlGeneration
   }
 
-  private _touchEntry(id: string, input: TouchInput, turnState?: TurnState): StoredEntry | null {
-    this._prune()
-    const existing = this._entries.get(id)
-    const currentGen = existing ? existing.generation : this._unknownGeneration(id)
-    let modelInput = input.lastModel
-    if (turnState) {
-      if (!existing) {
-        // For an unseen ID, `turnState.generation` is the arrival deletion watermark; reject only if
-        // this ID was deleted (or tombstone history rolled past that watermark) after arrival.
-        if (currentGen > turnState.generation) return null
-      } else if (turnState.entryCreation !== null) {
-        if (existing.createdGeneration !== turnState.entryCreation) return null
-        if (!this._routeGenerationsMatch(existing, turnState)) {
-          modelInput = null // Same chat lifetime: refresh activity, but do not update the model.
-        }
-      } else {
-        // Unseen at arrival, now created by a sibling turn: reject if it was deleted/recreated after arrival.
-        if (existing.createdGeneration > turnState.generation) return null
-        if (existing.generation > turnState.generation || existing.controlGeneration > turnState.controlGeneration) {
-          modelInput = null
-        }
-      }
-    }
-    const now = this._now()
-    const model = boundedRoute(modelInput)
-    let entry: StoredEntry
-    if (existing) {
-      const record: StoredConversation = {
-        ...existing.record,
-        lastActiveAt: now,
-        lastModel: model ?? existing.record.lastModel,
-        pinnedModel: existing.record.pinnedModel ?? model ?? null,
-      }
-      entry = { ...existing, record }
-    } else {
-      const record: StoredConversation = {
-        id,
-        tool: input.tool,
-        sessionKey: input.sessionKey,
-        label: null,
-        pinnedModel: model,
-        peerSource: 'auto',
-        routingSelection: null,
-        lastModel: model,
-        lastRouter: null,
-        spentUsdc: '0',
-        inputTokens: '0',
-        cachedInputTokens: '0',
-        outputTokens: '0',
-        requestCount: 0,
-        createdAt: now,
-        lastActiveAt: now,
-      }
-      entry = {
-        record,
-        lastAnsweredBy: null,
-        generation: currentGen,
-        controlGeneration: currentGen,
-        lastPinTurnSequence: 0,
-        createdGeneration: currentGen,
-      }
-    }
-    if (id.length <= MAX_CONVERSATION_KEY_LENGTH) {
-      this._deletedGenerations.delete(id)
-      this._touchOrder(id, entry)
-      if (turnState && turnState.entryCreation === null) {
-        turnState.entryCreation = entry.createdGeneration
-        // Bind the unseen turn to the created/joined entry's generations unless a route edit already occurred after arrival.
-        if (entry.generation <= turnState.generation) turnState.generation = entry.generation
-        if (entry.controlGeneration <= turnState.controlGeneration) turnState.controlGeneration = entry.controlGeneration
-      }
-    }
-    return entry
-  }
-
   private _applySpend(id: string, entry: StoredEntry, delta: SpendDelta, countRequest: boolean): void {
     const existing = entry.record
     let amount: bigint
@@ -451,7 +376,72 @@ export class ConversationStore {
     if (!state) return null
     const id = conversationId(input.tool, input.sessionKey)
     if (id !== state.id || id.length > MAX_CONVERSATION_KEY_LENGTH) return null
-    return this._touchEntry(state.id, input, state)?.record ?? null
+    this._prune()
+    const existing = this._entries.get(id)
+    const currentGen = existing ? existing.generation : this._unknownGeneration(id)
+    let modelInput = input.lastModel
+    if (!existing) {
+      // For an unseen ID, `state.generation` is the arrival deletion watermark; reject only if
+      // this ID was deleted (or tombstone history rolled past that watermark) after arrival.
+      if (currentGen > state.generation) return null
+    } else if (state.entryCreation !== null) {
+      if (existing.createdGeneration !== state.entryCreation) return null
+      if (!this._routeGenerationsMatch(existing, state)) {
+        modelInput = null // Same chat lifetime: refresh activity, but do not update the model.
+      }
+    } else {
+      // Unseen at arrival, now created by a sibling turn: reject if it was deleted/recreated after arrival.
+      if (existing.createdGeneration > state.generation) return null
+      if (existing.generation > state.generation || existing.controlGeneration > state.controlGeneration) {
+        modelInput = null
+      }
+    }
+    const now = this._now()
+    const model = boundedRoute(modelInput)
+    const entry: StoredEntry = existing
+      ? {
+        ...existing,
+        record: {
+          ...existing.record,
+          lastActiveAt: now,
+          lastModel: model ?? existing.record.lastModel,
+          pinnedModel: existing.record.pinnedModel ?? model ?? null,
+        },
+      }
+      : {
+        record: {
+          id,
+          tool: input.tool,
+          sessionKey: input.sessionKey,
+          label: null,
+          pinnedModel: model,
+          peerSource: 'auto',
+          routingSelection: null,
+          lastModel: model,
+          lastRouter: null,
+          spentUsdc: '0',
+          inputTokens: '0',
+          cachedInputTokens: '0',
+          outputTokens: '0',
+          requestCount: 0,
+          createdAt: now,
+          lastActiveAt: now,
+        },
+        lastAnsweredBy: null,
+        generation: currentGen,
+        controlGeneration: currentGen,
+        lastPinTurnSequence: 0,
+        createdGeneration: currentGen,
+      }
+    this._deletedGenerations.delete(id)
+    this._touchOrder(id, entry)
+    if (state.entryCreation === null) {
+      state.entryCreation = entry.createdGeneration
+      // Bind the unseen turn to the created/joined entry's generations unless a route edit already occurred after arrival.
+      if (entry.generation <= state.generation) state.generation = entry.generation
+      if (entry.controlGeneration <= state.controlGeneration) state.controlGeneration = entry.controlGeneration
+    }
+    return entry.record
   }
 
   /**
@@ -547,17 +537,6 @@ export class ConversationStore {
     const resolved = this._resolveTurnEntry(turn)
     if (!resolved) return
     this._applySpend(resolved.state.id, resolved.entry, delta, countRequest)
-  }
-
-  /**
-   * Record activity for a conversation, creating it on first sight.
-   *
-   * The first model that actually serves the chat becomes its pin: the
-   * session default only steers chats that haven't resolved a request yet,
-   * so changing the default never re-routes an existing conversation.
-   */
-  touch(input: TouchInput): StoredConversation {
-    return this._touchEntry(conversationId(input.tool, input.sessionKey), input)!.record
   }
 
   /** Up to `MAX_LISTED_CONVERSATIONS` chats, newest-activity first (stable sort over reversed

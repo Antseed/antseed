@@ -1,4 +1,5 @@
 import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
+import { jsonObject } from '@antseed/provider-core'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -4981,7 +4982,7 @@ export class BuyerProxy {
     peers: PeerInfo[],
   ): Promise<void> {
     const { request, requiredParameters, requestPolicy, signal, routingConversationKey, spendAttributionTag } = context
-    const chat = this._trackRouterConversation(context)
+    const chat = this._trackConversation(context, request.requestId)
     if (chat && selection.service && !context.isTitleTurn) {
       this._conversations.setTurnLastRouter(chat, `${selection.service.peerId}@${selection.service.serviceId}`)
     }
@@ -5152,14 +5153,8 @@ export class BuyerProxy {
       sendJson(res, 413, { ok: false, error: 'Request body too large' })
       return
     }
-    let parsed: Record<string, unknown>
-    try {
-      parsed = JSON.parse(rawBody.toString()) as Record<string, unknown>
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid conversation update')
-    } catch {
-      sendJson(res, 400, { ok: false, error: 'Invalid JSON body' })
-      return
-    }
+    const parsed = jsonObject(rawBody)
+    if (!parsed) return sendJson(res, 400, { ok: false, error: 'Invalid JSON body' })
     const id = typeof parsed.id === 'string' ? parsed.id : ''
     if (!id) {
       sendJson(res, 400, { ok: false, error: 'id is required' })
@@ -5213,65 +5208,44 @@ export class BuyerProxy {
     sendJson(res, 200, { ok: true, conversation })
   }
 
-  /** Track a router-served chat before buying its recommendation, so routing costs are attributed. */
-  private _trackRouterConversation(context: BuyerDispatchContext): ConversationTurn | null {
-    const { request, conversationIdentity, isTitleTurn, conversationTurn } = context
-    if (!conversationIdentity?.isUserThread) return conversationTurn?.record ? conversationTurn : null
-    if (!conversationTurn) return null
-    if (isTitleTurn && !this._conversations.get(conversationTurn.id)) {
-      return null
-    }
-    const touched = this._conversations.touchTurn(conversationTurn, {
-      tool: conversationIdentity.tool,
-      sessionKey: trackedSessionKey(conversationIdentity),
-      lastModel: null,
-    })
-    if (!touched) return null
-    // Inference attempts link to this ID so fallbacks count as one chat turn.
-    this._trackRequestConversation(request.requestId, conversationTurn, context.trackedRequestIds)
-    return conversationTurn
-  }
-
   /**
-   * Track a direct-routed conversation (subagent traffic rolls up into the parent chat).
-   * Only its identity, route and counters are kept, never its content.
+   * Track a conversation turn (subagent traffic rolls up into the parent chat) and
+   * bind `requestId` so signed spend attributes to it. Only identity, route, and
+   * counters are kept, never content.
    */
-  private _trackDirectConversation(
+  private _trackConversation(
     context: BuyerDispatchContext,
     requestId: string,
-    rewrite: { source: 'alias' | 'chat-pin'; model: string | null } | null,
+    direct?: { rewrite: { source: 'alias' | 'chat-pin'; model: string | null } | null },
   ): ConversationTurn | null {
     const { chatPinnedModel, systemRoutedModel,
       conversationIdentity, requestedPeerModel, isTitleTurn, conversationTurn } = context
     if (!conversationIdentity?.isUserThread || !conversationTurn) {
       return conversationTurn?.record ? conversationTurn : null
     }
-    const resolvedModel = rewrite ? rewrite.model : requestedPeerModel
-    // Some tools (T3/Claude) fire title-only requests when a new chat opens.
-    // Route them normally, but do not create a blank Antseed conversation row
-    // until the first genuine user turn arrives.
-    if (isTitleTurn && !this._conversations.get(conversationTurn.id)) {
-      return null
-    }
+    // Some tools (T3/Claude/OpenCode) fire title-only requests when a new chat opens.
+    // Route them normally, but do not create a blank row until the first genuine turn arrives.
+    if (isTitleTurn && !this._conversations.get(conversationTurn.id)) return null
+    const resolvedModel = direct ? (direct.rewrite ? direct.rewrite.model : requestedPeerModel) : null
     const touched = this._conversations.touchTurn(conversationTurn, {
       tool: conversationIdentity.tool,
       sessionKey: trackedSessionKey(conversationIdentity),
       lastModel: isTitleTurn ? null : resolvedModel,
     })
     if (!touched) return null
-    // An explicit peer pin participates in turn-sequence switch ordering; an alias or system-routed
-    // turn initializing a pinless chat from a peer-pinned default writes a user pin without
-    // advancing pin ordering, so an earlier explicit seller choice waiting in preflight still wins.
-    const explicitPeerPin = !systemRoutedModel && requestedPeerModel !== null
-    const inheritedPeerPin = !explicitPeerPin && !chatPinnedModel
-      && (rewrite?.source === 'alias' || systemRoutedModel)
-      && resolvedModel !== null
-      && parsePeerPinnedService(resolvedModel) !== null
-    if (!isTitleTurn && (explicitPeerPin || inheritedPeerPin) && resolvedModel !== null) {
-      this._conversations.setTurnPinnedModel(conversationTurn, resolvedModel, { explicit: explicitPeerPin })
+    if (direct && !isTitleTurn && resolvedModel !== null) {
+      // An explicit peer pin participates in turn-sequence switch ordering; an alias or system-routed
+      // turn initializing a pinless chat from a peer-pinned default writes a user pin without
+      // advancing pin ordering, so an earlier explicit seller choice waiting in preflight still wins.
+      const explicitPeerPin = !systemRoutedModel && requestedPeerModel !== null
+      const inheritedPeerPin = !explicitPeerPin && !chatPinnedModel
+        && (direct.rewrite?.source === 'alias' || systemRoutedModel)
+        && parsePeerPinnedService(resolvedModel) !== null
+      if (explicitPeerPin || inheritedPeerPin) {
+        this._conversations.setTurnPinnedModel(conversationTurn, resolvedModel, { explicit: explicitPeerPin })
+      }
     }
-    // Bind the request to the chat so its cost can be attributed when the
-    // payment layer signs for it (see _attributeSpend).
+    // Bind the request to the chat so signed spend attributes to it (inference retries share one turn).
     this._trackRequestConversation(requestId, conversationTurn, context.trackedRequestIds)
     return conversationTurn
   }
@@ -5324,15 +5298,17 @@ export class BuyerProxy {
       }
     }
 
-    const trackedChat = this._trackDirectConversation(context, serializedReq.requestId, rewrite)
+    const trackedChat = this._trackConversation(context, serializedReq.requestId, { rewrite })
     return { request: serializedReq, chat: trackedChat }
   }
 
   /**
    * Records the chat's route, and makes it the chat's last answer when the
    * dispatch was a complete answer, once Node has finished writing the reply:
-   * one cut off on its way is not an answer. Both writes are guarded by the
-   * turn token so a user route change or delete made meanwhile is preserved.
+   * one cut off on its way is not an answer. A replaced chat rejects both
+   * writes. On the same chat, a stale turn may still update lastModel and
+   * activity, but it cannot replace the current pin or become the last
+   * answered route.
    */
   private _recordConversationRoute(
     res: ServerResponse,

@@ -34,7 +34,14 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
-import { ConversationStore, MAX_CONVERSATION_KEY_LENGTH, MAX_IDLE_MS, MAX_LISTED_CONVERSATIONS } from './conversation-store.js'
+import {
+  ConversationStore,
+  MAX_CONVERSATION_KEY_LENGTH,
+  MAX_IDLE_MS,
+  MAX_LISTED_CONVERSATIONS,
+  conversationId,
+  type StoredConversation,
+} from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
@@ -64,6 +71,16 @@ import {
 /** The proxy's conversation store, typed, without widening the proxy's API. */
 function conversationStoreForTest(proxy: BuyerProxy): ConversationStore {
   return proxy['_conversations']
+}
+
+function seedConversation(
+  store: ConversationStore,
+  input: { tool: string; sessionKey: string; lastModel?: string | null },
+): StoredConversation {
+  const turn = store.beginTurn(conversationId(input.tool, input.sessionKey))
+  const record = store.touchTurn(turn, input)
+  assert.ok(record, `expected conversation ${turn.id} to be seeded`)
+  return record
 }
 
 /** Peer ids in the discovered peer list a buyer saved to `dir`. */
@@ -258,7 +275,7 @@ test('the buyer and chat router selections pass their cost/quality tradeoff to t
   assert.equal(contexts[0]!.options?.cost_quality_tradeoff, 0)
   assert.deepEqual(contexts[0]!.routingService, target)
   assert.equal((await invokeProxy(proxy, makeProxyRequest({ path: '/_antseed/route', body: routeBody({ kind: 'router', service: target }) }))).statusCode, 200)
-  store.touch({ tool: 'vpr', sessionKey: 'client-chat' })
+  seedConversation(store, { tool: 'vpr', sessionKey: 'client-chat' })
   const selectChat = (costQualityTradeoff: number) => invokeProxy(proxy, makeProxyRequest({
     path: '/_antseed/conversations/update', body: { id: 'vpr:client-chat', routingSelection: { kind: 'router', service: target, options: { cost_quality_tradeoff: costQualityTradeoff } } },
   }))
@@ -404,7 +421,7 @@ function makeConversationRoutingFixture() {
   const captured: RouteSelectionContext[] = []
   const select = client.selectRoute!
   client.selectRoute = (request, peers, routing) => { captured.push(routing); return select(request, peers, routing) }
-  for (const sessionKey of ['chat-a', 'chat-b', 'chat-c']) store.touch({ tool: 'vpr', sessionKey })
+  for (const sessionKey of ['chat-a', 'chat-b', 'chat-c']) seedConversation(store, { tool: 'vpr', sessionKey })
   const update = (session: string, routingSelection: unknown) => invokeProxy(fixture.proxy, makeProxyRequest({
     path: '/_antseed/conversations/update', body: { id: `vpr:${session}`, routingSelection },
   }))
@@ -635,7 +652,7 @@ test('a chat pinned to a router is ranked on every turn, through the alias and t
   const store = conversationStoreForTest(proxy)
   ;(proxy as any)._mergeStateFile = async () => {}
   setDefaultModel(proxy, 'model-b')
-  store.touch({ tool: 'vpr', sessionKey: 'chat-r' })
+  seedConversation(store, { tool: 'vpr', sessionKey: 'chat-r' })
   const pin = await invokeProxy(proxy, makeProxyRequest({ path: '/_antseed/conversations/update',
     body: { id: 'vpr:chat-r', pinnedModel: model, peerSource: 'user' } }))
   assert.equal(pin.statusCode, 200, pin.body)
@@ -660,7 +677,7 @@ test('a chat\'s own router wins over a router pinned as the default route', asyn
   const store = conversationStoreForTest(proxy)
   ;(proxy as any)._mergeStateFile = async () => {}
   setDefaultModel(proxy, model)
-  store.touch({ tool: 'vpr', sessionKey: 'chat-b' })
+  seedConversation(store, { tool: 'vpr', sessionKey: 'chat-b' })
   const chatSelection = chatRouterSelection('e', 9)
   const update = await invokeProxy(proxy, makeProxyRequest({ path: '/_antseed/conversations/update',
     body: { id: 'vpr:chat-b', routingSelection: chatSelection } }))
@@ -3242,7 +3259,7 @@ test('a stale direct-path turn held in preflight does not write back a cleared r
       }))
       assert.equal(deleted.statusCode, 200, deleted.body)
       // A newer turn recreates the chat with a null pin (not pinned).
-      conversationStoreForTest(proxy).touch({ tool: 'vpr', sessionKey: session })
+      seedConversation(conversationStoreForTest(proxy), { tool: 'vpr', sessionKey: session })
     }
 
     preflight.release()
@@ -3438,9 +3455,9 @@ test('a genuine title-like prompt carrying an explicit seller switch saves the n
       ? {
         model: `${other.peerId}@kimi-k3`,
         messages: [
-          { role: 'user', content: 'Draft a post' },
-          { role: 'assistant', content: 'Here is a draft.' },
           { role: 'user', content: 'Write a short title for this post' },
+          { role: 'assistant', content: 'Here is a draft title.' },
+          { role: 'user', content: 'Make it punchier' },
         ],
       }
       : {
@@ -3588,6 +3605,7 @@ test('oversized conversation ids still forward inference and gateway spend witho
     },
   }))
   assert.equal(routedRes.statusCode, 200, routedRes.body)
+  assert.equal(routed.calls.requests.length, 1)
   assert.equal(conversationStoreForTest(routed.proxy).get(`codex-exec:${oversizedKey}`), null)
   assert.equal((routed.proxy as any)._requestConversations.size, 0)
 })
@@ -6908,7 +6926,7 @@ test('per-chat pin overrides the default routed model for the antseed alias', as
     const pinnedRoute = `${'bb'.repeat(20)}@pinned-model`
     ;(proxy as any)._defaultRoutedModel = defaultRoute
     const store = (proxy as any)._conversations
-    store.touch({ tool: 'codex-exec', sessionKey: 'sess-1' })
+    seedConversation(store, { tool: 'codex-exec', sessionKey: 'sess-1' })
     store.setPinnedModel('codex-exec:sess-1', pinnedRoute, 'user')
 
     await invokeProxy(proxy, makeProxyRequest({
@@ -7127,7 +7145,7 @@ test('conversation control endpoints list, rename, pin, reject bad pins, delete'
   const { proxy, dir } = await makeConversationProxy()
   try {
     const store = (proxy as any)._conversations
-    store.touch({ tool: 'opencode', sessionKey: 'ses_x' })
+    seedConversation(store, { tool: 'opencode', sessionKey: 'ses_x' })
 
     const list = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/conversations' }))
     assert.equal(list.statusCode, 200)
@@ -9554,7 +9572,7 @@ test('a request still in flight keeps its chat spend past 512 newer requests', a
     // A busy buyer starts 512 other requests in ten other chats (fewer than
     // the chats the buyer keeps, so this one stays).
     for (let i = 0; i < 512; i += 1) {
-      const other = proxy._conversations.touch({ tool: 'vpr', sessionKey: `other-${i % 10}`, lastModel: null })
+      const other = seedConversation(proxy._conversations, { tool: 'vpr', sessionKey: `other-${i % 10}`, lastModel: null })
       proxy._trackRequestConversation(randomUUID(), proxy._conversations.beginTurn(other.id), [])
     }
   })

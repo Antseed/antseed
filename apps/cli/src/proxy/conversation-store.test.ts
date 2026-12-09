@@ -11,12 +11,23 @@ import {
   MAX_LISTED_CONVERSATIONS,
   conversationId,
   removeLegacyConversationFiles,
+  type StoredConversation,
 } from './conversation-store.js'
+
+function seedConversation(
+  store: ConversationStore,
+  input: { tool: string; sessionKey: string; lastModel?: string | null },
+): StoredConversation {
+  const turn = store.beginTurn(conversationId(input.tool, input.sessionKey))
+  const record = store.touchTurn(turn, input)
+  assert.ok(record, `expected conversation ${turn.id} to be seeded`)
+  return record
+}
 
 test('conversation router settings are kept per chat, clone inputs and clear back to inheritance', () => {
   const store = new ConversationStore()
-  const first = store.touch({ tool: 'vpr', sessionKey: 'first' })
-  const second = store.touch({ tool: 'vpr', sessionKey: 'second' })
+  const first = seedConversation(store, { tool: 'vpr', sessionKey: 'first' })
+  const second = seedConversation(store, { tool: 'vpr', sessionKey: 'second' })
   const selection = { kind: 'router' as const, service: { peerId: 'a'.repeat(40), provider: 'alpha', serviceId: 'alpha-route' }, options: { cost_quality_tradeoff: 9 } }
   store.setPinnedModel(first.id, 'old-model', 'user')
   store.setRoutingSelection(first.id, selection)
@@ -26,7 +37,7 @@ test('conversation router settings are kept per chat, clone inputs and clear bac
   assert.equal(store.get(first.id)?.pinnedModel, null)
   assert.equal(store.get(first.id)?.peerSource, 'auto')
   assert.equal(store.get(second.id)?.routingSelection, null)
-  store.touch({ tool: 'vpr', sessionKey: 'first', lastModel: 'actual-model' })
+  seedConversation(store, { tool: 'vpr', sessionKey: 'first', lastModel: 'actual-model' })
   store.recordTurnRoutedModel(store.beginTurn(first.id), 'a'.repeat(40) + '@actual-model')
   assert.equal(store.get(first.id)?.routingSelection?.service.serviceId, 'alpha-route')
   store.setRoutingSelection(first.id, null)
@@ -37,7 +48,7 @@ test('conversation router settings are kept per chat, clone inputs and clear bac
 
 test('explicit model pins replace router overrides but automatic affinity does not', () => {
   const store = new ConversationStore()
-  const chat = store.touch({ tool: 'vpr', sessionKey: 'first' })
+  const chat = seedConversation(store, { tool: 'vpr', sessionKey: 'first' })
   const selection = { kind: 'router' as const, service: { peerId: 'a'.repeat(40), provider: 'alpha', serviceId: 'alpha-route' } }
   store.setRoutingSelection(chat.id, selection)
   store.setPinnedModel(chat.id, 'automatic-model', 'auto')
@@ -49,11 +60,11 @@ test('explicit model pins replace router overrides but automatic affinity does n
 
 test('touch creates a conversation and updates it on later turns', () => {
   const store = new ConversationStore()
-  const created = store.touch({ tool: 'codex', sessionKey: 's1' })
+  const created = seedConversation(store, { tool: 'codex', sessionKey: 's1' })
   assert.equal(created.id, 'codex:s1')
   assert.equal(created.pinnedModel, null)
 
-  const touched = store.touch({ tool: 'codex', sessionKey: 's1', lastModel: 'a'.repeat(40) + '@gpt-5.4' })
+  const touched = seedConversation(store, { tool: 'codex', sessionKey: 's1', lastModel: 'a'.repeat(40) + '@gpt-5.4' })
   assert.equal(touched.createdAt, created.createdAt)
   assert.equal(touched.lastModel, 'a'.repeat(40) + '@gpt-5.4')
   assert.ok(touched.lastActiveAt >= created.lastActiveAt)
@@ -65,27 +76,27 @@ test('first resolved model becomes the pin and later touches never replace it', 
   const laterModel = 'b'.repeat(40) + '@glm-5'
 
   // Created without a resolved model (e.g. a title request): no pin yet.
-  const created = store.touch({ tool: 'codex', sessionKey: 's1' })
+  const created = seedConversation(store, { tool: 'codex', sessionKey: 's1' })
   assert.equal(created.pinnedModel, null)
 
   // The first request that resolves a model pins the chat to it.
-  const pinned = store.touch({ tool: 'codex', sessionKey: 's1', lastModel: firstModel })
+  const pinned = seedConversation(store, { tool: 'codex', sessionKey: 's1', lastModel: firstModel })
   assert.equal(pinned.pinnedModel, firstModel)
 
   // A later request served by a different route (default changed) keeps
   // the original pin — the default only steers chats that haven't started.
-  const touched = store.touch({ tool: 'codex', sessionKey: 's1', lastModel: laterModel })
+  const touched = seedConversation(store, { tool: 'codex', sessionKey: 's1', lastModel: laterModel })
   assert.equal(touched.pinnedModel, firstModel)
   assert.equal(touched.lastModel, laterModel)
 
   // A brand-new chat pins to its first model immediately.
-  const fresh = store.touch({ tool: 'codex', sessionKey: 's2', lastModel: laterModel })
+  const fresh = seedConversation(store, { tool: 'codex', sessionKey: 's2', lastModel: laterModel })
   assert.equal(fresh.pinnedModel, laterModel)
 })
 
 test('a label is cleaned up, and a label and a pin can be cleared', () => {
   const store = new ConversationStore()
-  store.touch({ tool: 'claude-code', sessionKey: 'k1' })
+  seedConversation(store, { tool: 'claude-code', sessionKey: 'k1' })
   const id = conversationId('claude-code', 'k1')
   assert.equal(store.setLabel(id, '  My   renamed chat  ')?.label, 'My renamed chat')
   store.setPinnedModel(id, 'c'.repeat(40) + '@claude-opus-4-8')
@@ -100,7 +111,7 @@ test('peerSource marks user-chosen pins and resets on clear', () => {
   const id = conversationId('codex', 's1')
 
   // Auto-pinned on first request: source is 'auto'.
-  const pinned = store.touch({ tool: 'codex', sessionKey: 's1', lastModel: 'a'.repeat(40) + '@gpt-5.4' })
+  const pinned = seedConversation(store, { tool: 'codex', sessionKey: 's1', lastModel: 'a'.repeat(40) + '@gpt-5.4' })
   assert.equal(pinned.peerSource, 'auto')
 
   // Default: a re-pin without an explicit source stays 'auto'.
@@ -110,7 +121,7 @@ test('peerSource marks user-chosen pins and resets on clear', () => {
   assert.equal(store.setPinnedModel(id, 'c'.repeat(40) + '@gpt-5.4', 'user')?.peerSource, 'user')
 
   // Later activity keeps the user's choice.
-  assert.equal(store.touch({ tool: 'codex', sessionKey: 's1', lastModel: 'd'.repeat(40) + '@gpt-5.4' }).peerSource, 'user')
+  assert.equal(seedConversation(store, { tool: 'codex', sessionKey: 's1', lastModel: 'd'.repeat(40) + '@gpt-5.4' }).peerSource, 'user')
 
   // Clearing the pin has no peer left to attribute — source resets.
   assert.equal(store.setPinnedModel(id, null, 'user')?.peerSource, 'auto')
@@ -118,12 +129,12 @@ test('peerSource marks user-chosen pins and resets on clear', () => {
 
 test('remove deletes the record; a later touch recreates it fresh', () => {
   const store = new ConversationStore()
-  store.touch({ tool: 'codex', sessionKey: 's1', lastModel: 'a'.repeat(40) + '@gpt-5.4' })
+  seedConversation(store, { tool: 'codex', sessionKey: 's1', lastModel: 'a'.repeat(40) + '@gpt-5.4' })
   assert.equal(store.remove('codex:s1'), true)
   assert.equal(store.remove('codex:s1'), false)
   assert.equal(store.get('codex:s1'), null)
 
-  const recreated = store.touch({ tool: 'codex', sessionKey: 's1' })
+  const recreated = seedConversation(store, { tool: 'codex', sessionKey: 's1' })
   assert.equal(recreated.pinnedModel, null)
 })
 
@@ -131,7 +142,7 @@ test('lists at most 50 chats, retains up to 10,000 until idle expiry, and skips 
   let now = 1_000
   const store = new ConversationStore(() => now)
   for (let i = 0; i < 60; i += 1) {
-    store.touch({ tool: 'codex', sessionKey: `s${i}` })
+    seedConversation(store, { tool: 'codex', sessionKey: `s${i}` })
   }
   const listed = store.list()
   assert.equal(listed.length, MAX_LISTED_CONVERSATIONS)
@@ -144,7 +155,7 @@ test('lists at most 50 chats, retains up to 10,000 until idle expiry, and skips 
 
   // Idle chats expire after MAX_IDLE_MS while recently active chats stay alive.
   now += MAX_IDLE_MS - 1_000
-  store.touch({ tool: 'codex', sessionKey: 's59' })
+  seedConversation(store, { tool: 'codex', sessionKey: 's59' })
   now += 1_000
   assert.equal(store.get('codex:s0'), null)
   assert.notEqual(store.get('codex:s59'), null)
@@ -152,7 +163,7 @@ test('lists at most 50 chats, retains up to 10,000 until idle expiry, and skips 
 
   // The hard cap bounds total retained chats.
   for (let i = 0; i <= MAX_CONVERSATIONS; i += 1) {
-    store.touch({ tool: 'codex', sessionKey: `burst-${i}` })
+    seedConversation(store, { tool: 'codex', sessionKey: `burst-${i}` })
   }
   assert.equal(store.size, MAX_CONVERSATIONS)
   assert.equal(store.get('codex:burst-0'), null)
@@ -160,8 +171,6 @@ test('lists at most 50 chats, retains up to 10,000 until idle expiry, and skips 
 
   // Oversized keys are not stored, and touchTurn returns null so turns are never tracked.
   const oversized = 'x'.repeat(MAX_CONVERSATION_KEY_LENGTH)
-  store.touch({ tool: 'codex', sessionKey: oversized })
-  assert.equal(store.get(`codex:${oversized}`), null)
   const oversizedTurn = store.beginTurn(`codex:${oversized}`)
   assert.equal(store.touchTurn(oversizedTurn, { tool: 'codex', sessionKey: oversized }), null)
   assert.equal(store.get(`codex:${oversized}`), null)
@@ -169,7 +178,7 @@ test('lists at most 50 chats, retains up to 10,000 until idle expiry, and skips 
 
 test('turn tokens reject stale route, router, and answer writes across route changes, clears and deletes', () => {
   const store = new ConversationStore()
-  const { id } = store.touch({ tool: 'codex', sessionKey: 'gen' })
+  const { id } = seedConversation(store, { tool: 'codex', sessionKey: 'gen' })
   const turn0 = store.beginTurn(id)
   store.recordTurnAnswer(turn0, `${'a'.repeat(40)}@gpt-5`)
   assert.equal(store.lastAnsweredBy(id), `${'a'.repeat(40)}@gpt-5`)
@@ -203,9 +212,9 @@ test('turn tokens reject stale route, router, and answer writes across route cha
 test('route edits keep lastActiveAt and unchanged routes do not wipe lastAnsweredBy', () => {
   let now = 1_000
   const store = new ConversationStore(() => now)
-  const first = store.touch({ tool: 'codex', sessionKey: 'first' })
+  const first = seedConversation(store, { tool: 'codex', sessionKey: 'first' })
   now = 2_000
-  store.touch({ tool: 'codex', sessionKey: 'second' })
+  seedConversation(store, { tool: 'codex', sessionKey: 'second' })
   const route = `${'a'.repeat(40)}@gpt-5`
   store.setPinnedModel(first.id, route, 'user')
   store.recordTurnAnswer(store.beginTurn(first.id), route)
@@ -227,16 +236,16 @@ test('route edits keep lastActiveAt and unchanged routes do not wipe lastAnswere
 test('tombstone rollover preserves live and newly arrived turns', () => {
   const store = new ConversationStore()
   const route = `${'a'.repeat(40)}@gpt-5`
-  store.touch({ tool: 'codex', sessionKey: 'second' })
+  seedConversation(store, { tool: 'codex', sessionKey: 'second' })
 
   // Deleting > MAX_CONVERSATIONS other chats does not invalidate a live chat's turn token,
   // and the tombstone watermark still blocks a pre-churn turn from recreating a deleted chat.
   const preChurnTurn = store.beginTurn('codex:never-existed-before')
   store.remove('codex:second')
-  const recreated = store.touch({ tool: 'codex', sessionKey: 'second' })
+  const recreated = seedConversation(store, { tool: 'codex', sessionKey: 'second' })
   const liveTurn = store.beginTurn(recreated.id)
   for (let i = 0; i <= MAX_CONVERSATIONS; i += 1) {
-    const tmp = store.touch({ tool: 'codex', sessionKey: `churn-${i}` })
+    const tmp = seedConversation(store, { tool: 'codex', sessionKey: `churn-${i}` })
     store.remove(tmp.id)
   }
   assert.notEqual(store.recordTurnRoutedModel(liveTurn, route, null), null)
@@ -244,7 +253,7 @@ test('tombstone rollover preserves live and newly arrived turns', () => {
 
   // Once tombstone history is full, an unrelated old tombstone rolling off after arrival does not invalidate a new chat's turn.
   const freshTurn = store.beginTurn('codex:after-full-tombstones')
-  const unrelated = store.touch({ tool: 'codex', sessionKey: 'unrelated-evict' })
+  const unrelated = seedConversation(store, { tool: 'codex', sessionKey: 'unrelated-evict' })
   store.remove(unrelated.id)
   const created = store.touchTurn(freshTurn, { tool: 'codex', sessionKey: 'after-full-tombstones', lastModel: route })
   assert.notEqual(created, null)
@@ -255,10 +264,10 @@ test('tombstone rollover preserves live and newly arrived turns', () => {
 test('expired chats behind a newer timestamp are still pruned after a backward clock step', () => {
   let now = 100_000_000
   const store = new ConversationStore(() => now)
-  store.touch({ tool: 'vpr', sessionKey: 'before-rollback' })
+  seedConversation(store, { tool: 'vpr', sessionKey: 'before-rollback' })
   // Wall clock steps backward by 1 hour before the next chat is created.
   now -= 3_600_000
-  store.touch({ tool: 'vpr', sessionKey: 'after-rollback' })
+  seedConversation(store, { tool: 'vpr', sessionKey: 'after-rollback' })
   // Advance past MAX_IDLE_MS for `after-rollback`, while `before-rollback` (at the front) is still 1 hour shy of expiry.
   now += MAX_IDLE_MS
   assert.equal(store.get('vpr:after-rollback'), null)
@@ -269,7 +278,7 @@ test('deleting, recreating, evicting, and recreating a chat rejects answers, rou
   const store = new ConversationStore()
   const oldRoute = `${'a'.repeat(40)}@gpt-5`
   const newRoute = `${'b'.repeat(40)}@gpt-5`
-  const { id } = store.touch({ tool: 'vpr', sessionKey: 'reincarnated' })
+  const { id } = seedConversation(store, { tool: 'vpr', sessionKey: 'reincarnated' })
   const origTurn = store.beginTurn(id)
 
   // Changing the route on the same lifetime still attributes spend to it.
@@ -279,12 +288,12 @@ test('deleting, recreating, evicting, and recreating a chat rejects answers, rou
 
   // Delete, recreate (consuming the delete tombstone), evict at the hard cap, and recreate again.
   assert.equal(store.remove(id), true)
-  store.touch({ tool: 'vpr', sessionKey: 'reincarnated' })
+  seedConversation(store, { tool: 'vpr', sessionKey: 'reincarnated' })
   for (let i = 0; i <= MAX_CONVERSATIONS; i += 1) {
-    store.touch({ tool: 'vpr', sessionKey: `evict-${i}` })
+    seedConversation(store, { tool: 'vpr', sessionKey: `evict-${i}` })
   }
   assert.equal(store.get(id), null)
-  store.touch({ tool: 'vpr', sessionKey: 'reincarnated' })
+  seedConversation(store, { tool: 'vpr', sessionKey: 'reincarnated' })
 
   // Even after eviction, the original turn cannot write its route, pin, router, answer, or late spend onto the new lifetime.
   assert.equal(store.touchTurn(origTurn, { tool: 'vpr', sessionKey: 'reincarnated', lastModel: oldRoute }), null)
@@ -306,16 +315,16 @@ test('deleting, recreating, evicting, and recreating a chat rejects answers, rou
 test('list returns newest activity first', (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000 })
   const store = new ConversationStore()
-  store.touch({ tool: 'codex', sessionKey: 'older' })
+  seedConversation(store, { tool: 'codex', sessionKey: 'older' })
   t.mock.timers.setTime(2_000)
-  store.touch({ tool: 'codex', sessionKey: 'newer' })
+  seedConversation(store, { tool: 'codex', sessionKey: 'newer' })
   const [first] = store.list()
   assert.equal(first?.sessionKey, 'newer')
 })
 
 test('addTurnSpend accumulates cost and counts requests only when told to', () => {
   const store = new ConversationStore()
-  const created = store.touch({ tool: 'codex', sessionKey: 's1' })
+  const created = seedConversation(store, { tool: 'codex', sessionKey: 's1' })
   assert.equal(created.spentUsdc, '0')
   assert.equal(created.requestCount, 0)
 
@@ -335,7 +344,7 @@ test('addTurnSpend accumulates cost and counts requests only when told to', () =
 
 test('addTurnSpend ignores unknown ids, empty deltas and malformed amounts', () => {
   const store = new ConversationStore()
-  const created = store.touch({ tool: 'codex', sessionKey: 's1' })
+  const created = seedConversation(store, { tool: 'codex', sessionKey: 's1' })
 
   // A chat pruned mid-request must not come back as a spend-only row.
   store.addTurnSpend(store.beginTurn('codex:gone'), { amountUsdc: '5000', inputTokens: '0', cachedInputTokens: '0', outputTokens: '0' })
@@ -351,7 +360,7 @@ test('addTurnSpend ignores unknown ids, empty deltas and malformed amounts', () 
 
 test('cached input is clamped to the input it is a subset of', () => {
   const store = new ConversationStore()
-  const created = store.touch({ tool: 'codex', sessionKey: 's1' })
+  const created = seedConversation(store, { tool: 'codex', sessionKey: 's1' })
   const turn = store.beginTurn(created.id)
 
   // A seller reporting more cached than total input is malformed — the
@@ -370,7 +379,7 @@ test('cached input is clamped to the input it is a subset of', () => {
 test('a route change made while a request is in flight survives that request completing', () => {
   const store = new ConversationStore()
   const oldRoute = 'a'.repeat(40) + '@gpt-5'
-  const id = store.touch({ tool: 'codex', sessionKey: 's1', lastModel: oldRoute }).id
+  const id = seedConversation(store, { tool: 'codex', sessionKey: 's1', lastModel: oldRoute }).id
   assert.equal(store.get(id)?.peerSource, 'auto')
 
   // Request starts: the proxy captures the chat's pin.
@@ -397,7 +406,7 @@ test('reaffirming an automatic pin fences stale recordTurnRoutedModel writes', (
   const store = new ConversationStore()
   const routeA = 'a'.repeat(40) + '@gpt-5'
   const routeB = 'b'.repeat(40) + '@other-model'
-  const id = store.touch({ tool: 'codex', sessionKey: 'reaffirm-auto', lastModel: routeA }).id
+  const id = seedConversation(store, { tool: 'codex', sessionKey: 'reaffirm-auto', lastModel: routeA }).id
   store.recordTurnAnswer(store.beginTurn(id), routeA)
 
   const turn = store.beginTurn(id)
@@ -416,7 +425,7 @@ test('reaffirming an automatic pin fences stale recordTurnRoutedModel writes', (
 test('reaffirming a router selection fences stale touchTurn pin fills, and foreign tokens no-op', () => {
   const store = new ConversationStore()
   const selection = { kind: 'router' as const, service: { peerId: 'a'.repeat(40), provider: 'alpha', serviceId: 'alpha-route' } }
-  const { id } = store.touch({ tool: 'vpr', sessionKey: 'router-reaffirm' })
+  const { id } = seedConversation(store, { tool: 'vpr', sessionKey: 'router-reaffirm' })
   store.setRoutingSelection(id, selection)
 
   const staleTurn = store.beginTurn(id)
@@ -440,7 +449,7 @@ test('reaffirming a router selection fences stale touchTurn pin fills, and forei
 
 test('records which router chose the latest turn, and clears it for a direct turn', () => {
   const store = new ConversationStore()
-  const { id } = store.touch({ tool: 'vpr', sessionKey: 'routed' })
+  const { id } = seedConversation(store, { tool: 'vpr', sessionKey: 'routed' })
   assert.equal(store.get(id)?.lastRouter, null)
   store.setTurnLastRouter(store.beginTurn(id), `${'d'.repeat(40)}@route`)
   assert.equal(store.get(id)?.lastRouter, `${'d'.repeat(40)}@route`)
@@ -450,7 +459,7 @@ test('records which router chose the latest turn, and clears it for a direct tur
 
 test('only a recorded answer makes a route the one that answered last, and a removed chat forgets it', () => {
   const store = new ConversationStore()
-  const { id } = store.touch({ tool: 'codex', sessionKey: 's1' })
+  const { id } = seedConversation(store, { tool: 'codex', sessionKey: 's1' })
   const answered = 'a'.repeat(40) + '@gpt-5'
   const unanswered = 'b'.repeat(40) + '@gpt-5'
   store.recordTurnRoutedModel(store.beginTurn(id), answered)
@@ -462,7 +471,7 @@ test('only a recorded answer makes a route the one that answered last, and a rem
   store.recordTurnAnswer(store.beginTurn('codex:unknown'), answered)
   assert.equal(store.lastAnsweredBy('codex:unknown'), null)
   store.remove(id)
-  store.touch({ tool: 'codex', sessionKey: 's1' })
+  seedConversation(store, { tool: 'codex', sessionKey: 's1' })
   assert.equal(store.lastAnsweredBy(id), null)
 })
 

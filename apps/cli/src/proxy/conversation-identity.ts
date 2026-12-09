@@ -358,28 +358,14 @@ function textFromContent(content: unknown): string[] {
   return texts
 }
 
-function userTextsFromMessageList(list: unknown): string[] {
-  if (!Array.isArray(list)) return []
-  const texts: string[] = []
+function* messageTexts(list: unknown, roleMatches: (role: unknown) => boolean): Generator<string> {
+  if (!Array.isArray(list)) return
   for (const item of list) {
     if (!item || typeof item !== 'object') continue
     const record = item as Record<string, unknown>
-    if (record['role'] !== 'user') continue
-    texts.push(...textFromContent(record['content']))
+    if (!roleMatches(record['role'])) continue
+    yield* textFromContent(record['content'])
   }
-  return texts
-}
-
-function instructionTextsFromMessageList(list: unknown): string[] {
-  if (!Array.isArray(list)) return []
-  const texts: string[] = []
-  for (const item of list) {
-    if (!item || typeof item !== 'object') continue
-    const record = item as Record<string, unknown>
-    if (record['role'] !== 'system' && record['role'] !== 'developer') continue
-    texts.push(...textFromContent(record['content']))
-  }
-  return texts
 }
 
 /** How strongly a request matches a tool's title/summary housekeeping turn. */
@@ -410,28 +396,27 @@ export function classifyTitleGenerationRequest(
 ): TitleGenerationRequestKind | null {
   if (!parsedBody) return null
   const instructions = parsedBody['instructions']
-  const instructionCandidates: string[] = typeof instructions === 'string'
-    ? [instructions]
-    : []
-  instructionCandidates.push(...instructionTextsFromMessageList(parsedBody['messages']))
-  instructionCandidates.push(...instructionTextsFromMessageList(parsedBody['input']))
-  if (instructionCandidates.some(containsKnownTitleInstructionMarker)) return 'envelope'
+  if (typeof instructions === 'string' && containsKnownTitleInstructionMarker(instructions)) return 'envelope'
+  const isInstructionRole = (role: unknown): boolean => role === 'system' || role === 'developer'
+  for (const text of messageTexts(parsedBody['messages'], isInstructionRole)) {
+    if (containsKnownTitleInstructionMarker(text)) return 'envelope'
+  }
+  for (const text of messageTexts(parsedBody['input'], isInstructionRole)) {
+    if (containsKnownTitleInstructionMarker(text)) return 'envelope'
+  }
 
-  const candidates: string[] = []
-  candidates.push(...userTextsFromMessageList(parsedBody['messages']))
+  const isUserRole = (role: unknown): boolean => role === 'user'
+  for (const text of messageTexts(parsedBody['messages'], isUserRole)) {
+    if (text.trim().length > 0) return classifyTitlePrefix(text)
+  }
   const input = parsedBody['input']
-  if (typeof input === 'string') candidates.push(input)
-  else candidates.push(...userTextsFromMessageList(input))
-
-  const first = candidates.find((text) => text.trim().length > 0)
-  return first !== undefined ? classifyTitlePrefix(first) : null
-}
-
-/** True when the request is a tool's title/summary housekeeping turn rather than a chat turn. */
-export function isTitleGenerationRequest(
-  parsedBody: Record<string, unknown> | null,
-): boolean {
-  return classifyTitleGenerationRequest(parsedBody) !== null
+  if (typeof input === 'string') {
+    return input.trim().length > 0 ? classifyTitlePrefix(input) : null
+  }
+  for (const text of messageTexts(input, isUserRole)) {
+    if (text.trim().length > 0) return classifyTitlePrefix(text)
+  }
+  return null
 }
 
 /** The session a request's chat is tracked under: a subagent's requests roll up into the parent chat. */
