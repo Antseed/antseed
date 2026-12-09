@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { deferred, invokeProxy, makeProxyRequest, makeProxyResponse, streamingSellerStub } from './proxy-test-support.js'
+import { deferred, invokeProxy, makeProxyRequest, makeProxyResponse, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
 import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
@@ -35,6 +35,8 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
 import { ConversationStore, MAX_CONVERSATION_KEY_LENGTH, MAX_IDLE_MS, MAX_LISTED_CONVERSATIONS } from './conversation-store.js'
+import { isCoolingDown } from './peer-health.js'
+import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
 import {
@@ -2062,6 +2064,18 @@ async function failRepeatedly(
 
 function healthOf(proxy: BuyerProxy, peer: PeerInfo) {
   return (proxy as any)._peerHealth.get(peer.peerId)
+}
+
+/** What each dispatch to a peer returns, in order, for the rest of the test. */
+function spyOnDispatch(t: TestContext, proxy: BuyerProxy): unknown[] {
+  const results: unknown[] = []
+  const dispatch = (proxy as any)._dispatchToPeer.bind(proxy)
+  t.mock.method(proxy as any, '_dispatchToPeer', async (...args: unknown[]) => {
+    const result = await dispatch(...args)
+    results.push(result)
+    return result
+  })
+  return results
 }
 
 test('BuyerProxy defaults to the configured 5 min background refresh interval', () => {
@@ -8004,6 +8018,142 @@ test('a seller that rejects a request another seller serves loses its place to a
   assert.match(entry?.lastFailureReason ?? '', /HTTP 422/)
 })
 
+test('peer health lists the speed a seller proved beside the one measured on its streams', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  // 60 tokens in 600 ms without a stream: at least 100 tokens a second, and no speed measured on a stream.
+  proxy['_recordSellerSuccess'](cheap.peerId, 'gpt-5', { firstTokenMs: 600, outputTokens: 60, streamed: false })
+
+  const health = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/peer-health' }))
+  const entry = JSON.parse(health.body).sellerHealth.find((row: { peerId: string }) => row.peerId === cheap.peerId)
+  assert.equal(entry?.provenTokensPerSecond, 100)
+  assert.equal(entry?.tokensPerSecond, null)
+  assert.equal(entry?.streamFirstTokenMs, null)
+
+  proxy['_recordSellerSuccess'](cheap.peerId, 'gpt-5', { firstTokenMs: 500, streamMs: 1_000, outputTokens: 50, streamed: true })
+  const afterStream = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/peer-health' }))
+  const updated = JSON.parse(afterStream.body).sellerHealth.find((row: { peerId: string }) => row.peerId === cheap.peerId)
+  assert.equal(updated?.streamFirstTokenMs, 500)
+})
+
+/** The route plan for a `gpt-5` chat request, streamed or not, as dispatch makes it (without spreading or probing). */
+function planGpt5Routes(proxy: BuyerProxy, modelPeers: PeerInfo[], stream: boolean, requestPolicy: { sort: 'latency' } | null) {
+  const request: SerializedHttpRequest = {
+    requestId: stream ? 'req-streamed' : 'req-buffered',
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5', stream, messages: [{ role: 'user', content: 'hi' }] })),
+  }
+  return proxy['_planModelRoutes']({
+    modelPeers,
+    modelPlans: new Map(),
+    request,
+    shape: { inputTokens: Math.round(request.body.length / 4), outputTokens: 400, streamed: stream },
+    requestProtocol: 'openai-chat-completions',
+    requestedService: 'gpt-5',
+    explicitProvider: null,
+    requiredParameters: [],
+    requestPolicy,
+    preferredPeerId: null,
+    deterministic: true,
+  })
+}
+
+test('latency policy sorting and route explanations use measured streaming start time for streaming requests', async () => {
+  const clock = makeTestClock()
+  const { cheap: fastStreamer, pricier: slowStreamer } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([fastStreamer, slowStreamer], [fastStreamer, slowStreamer], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  // fastStreamer starts streams in 0.5 s, then serves five long buffered replies (6,000 tokens in 60 s each),
+  // each counted as starting after 1 s: its blended firstTokenMs rises to 0.92 s. slowStreamer starts streams in 0.7 s.
+  proxy['_recordSellerSuccess'](fastStreamer.peerId, 'gpt-5', { firstTokenMs: 500, streamMs: 1_000, outputTokens: 50, streamed: true })
+  for (let i = 0; i < 5; i += 1) {
+    proxy['_recordSellerSuccess'](fastStreamer.peerId, 'gpt-5', { firstTokenMs: 60_000, outputTokens: 6_000, streamed: false })
+  }
+  for (let i = 0; i < 6; i += 1) {
+    proxy['_recordSellerSuccess'](slowStreamer.peerId, 'gpt-5', { firstTokenMs: 700, streamMs: 1_000, outputTokens: 50, streamed: true })
+  }
+
+  const planned = planGpt5Routes(proxy, [fastStreamer, slowStreamer], true, { sort: 'latency' })
+  assert.equal(planned.candidates[0]?.peerId, fastStreamer.peerId)
+  const fastVerdict = planned.verdicts.find((v) => v.peer.peerId === fastStreamer.peerId)
+  assert.equal(fastVerdict?.selection?.firstTokenMs, 500)
+  assert.ok(fastVerdict?.reasons.includes('first token ~500ms'))
+
+  // Route preview always plans in streaming mode and matches deterministic streaming dispatch.
+  const preview = await proxy['_routePreview']('gpt-5', { sort: 'latency' })
+  assert.deepEqual(preview.map((c) => c.peerId), planned.candidates.map((c) => c.peerId))
+  assert.equal(preview[0]?.selection?.firstTokenMs, 500)
+  assert.equal(preview[0]?.selection?.tokensPerSecond, 50)
+
+  // A buffered request still uses and displays the higher proven throughput for fastStreamer.
+  const plannedBuffered = planGpt5Routes(proxy, [fastStreamer, slowStreamer], false, { sort: 'latency' })
+  assert.equal(plannedBuffered.candidates[0]?.peerId, slowStreamer.peerId)
+  const fastBuffered = plannedBuffered.verdicts.find((v) => v.peer.peerId === fastStreamer.peerId)
+  assert.ok((fastBuffered?.selection?.tokensPerSecond ?? 0) > 50)
+})
+
+test('a route explanation gives a speed of the buyer\'s own only where routing counted it', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  // pricier streams at 80 tokens a second: the typical speed among measured sellers, counted for one with none.
+  // cheap never streams, and 60 tokens in 1 s prove 60: less than the 80 routing counts for it.
+  for (let i = 0; i < 3; i += 1) {
+    proxy['_recordSellerSuccess'](pricier.peerId, 'gpt-5', { firstTokenMs: 500, streamMs: 1_000, outputTokens: 80, streamed: true })
+    proxy['_recordSellerSuccess'](cheap.peerId, 'gpt-5', { firstTokenMs: 1_000, outputTokens: 60, streamed: false })
+  }
+  const verdictOf = (peer: PeerInfo) => planGpt5Routes(proxy, [cheap, pricier], false, null).verdicts.find((v) => v.peer.peerId === peer.peerId)
+  assert.equal(verdictOf(cheap)?.selection?.tokensPerSecond, null)
+  assert.ok(!verdictOf(cheap)?.reasons.some((reason) => reason.includes('tok/s')), 'no speed of its own to give')
+  assert.equal(verdictOf(pricier)?.selection?.tokensPerSecond, 80)
+
+  // 60 tokens in 300 ms prove 200, up to twice the speed counted before each answer: now above the 80.
+  for (let i = 0; i < 30; i += 1) {
+    proxy['_recordSellerSuccess'](cheap.peerId, 'gpt-5', { firstTokenMs: 300, outputTokens: 60, streamed: false })
+  }
+  assert.equal(Math.round(verdictOf(cheap)?.selection?.tokensPerSecond ?? 0), 200)
+  assert.ok(verdictOf(cheap)?.reasons.includes('~200 tok/s'))
+})
+
+test('a request is planned and timed with its own output limit and delivery mode', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => jsonResponse(request.requestId, 200, answer())
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: SerializedHttpRequest,
+    callbacks: { onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void },
+  ) => {
+    const response = jsonResponse(request.requestId, 200, answer())
+    callbacks.onResponseStart(response, { streaming: false })
+    return response
+  }
+  const planned: Array<{ outputTokens: number; streamed?: boolean }> = []
+  const timed: unknown[] = []
+  const plan = (proxy as any)._planModelRoutes.bind(proxy)
+  ;(proxy as any)._planModelRoutes = (input: { shape: { outputTokens: number; streamed?: boolean } }) => {
+    planned.push(input.shape)
+    return plan(input)
+  }
+  const timeout = (proxy as any)._attemptTimeoutMs.bind(proxy)
+  ;(proxy as any)._attemptTimeoutMs = (timedLike: unknown, shape: unknown) => {
+    timed.push(shape)
+    return timeout(timedLike, shape)
+  }
+
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], max_tokens: 64 } }))).statusCode, 200)
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], max_tokens: 96, stream: true } }))).statusCode, 200)
+  assert.deepEqual(planned.map(({ outputTokens, streamed }) => ({ outputTokens, streamed })), [
+    { outputTokens: 64, streamed: false },
+    { outputTokens: 96, streamed: true },
+  ])
+  // The seller tried first, with another one left to try, is timed for the request that was planned.
+  assert.deepEqual(timed, planned)
+})
+
 test('a stream that breaks after its headers does not prove an earlier rejection, and counts against the broken seller', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
@@ -8439,7 +8589,7 @@ test('seller health survives a restart', async () => {
     await (first as any).stop()
     const second = new BuyerProxy({ port: 0, dataDir, node: { router: null } as any, now: clock.now })
     await (second as any)._hydratePeersFromStateFile()
-    assert.equal((second as any)._peerLatency('a'.repeat(40), 'gpt-5'), null)
+    assert.equal((second as any)._sellerHealth.stats('a'.repeat(40), (second as any)._healthServiceKey('gpt-5'), clock.now())?.firstTokenMs ?? null, null)
     assert.equal((second as any)._sellerHealth.stats('a'.repeat(40), (second as any)._healthServiceKey('gpt-5'), clock.now()).failures, 1)
   } finally {
     await rm(dataDir, { recursive: true, force: true })
@@ -9073,6 +9223,12 @@ const FINISH_FRAME = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\
 /** An answer cut off after its first text; the same answer, ended with its finish reason and `[DONE]`. */
 const UNFINISHED_FRAMES = [ROLE_FRAME, TEXT_FRAME]
 const COMPLETE_FRAMES = [...UNFINISHED_FRAMES, FINISH_FRAME, 'data: [DONE]\n\n']
+/** About 5 MiB of `frame`, repeated: longer than any stream the buyer once read whole. */
+const LONG_TEXT_FRAMES = repeatSseFrameBeyondInspectionLimit(`data: ${JSON.stringify({ choices: [{ delta: { content: 'x'.repeat(1000) } }] })}\n\n`)
+const ANTHROPIC_START_FRAME = `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { type: 'message', content: [] } })}\n\n`
+const LONG_ANTHROPIC_TEXT_FRAMES = repeatSseFrameBeyondInspectionLimit(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x'.repeat(1000) } })}\n\n`)
+const RESPONSES_CREATED_FRAME = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { status: 'in_progress', output: [] } })}\n\n`
+const LONG_RESPONSES_TEXT_FRAMES = repeatSseFrameBeyondInspectionLimit(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'x'.repeat(1000) })}\n\n`)
 
 test('a stream that ends without its end signal counts against its seller, not as an answer', async () => {
   const clock = makeTestClock()
@@ -9090,6 +9246,39 @@ test('a stream that ends without its end signal counts against its seller, not a
   await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream' }, body: { model: 'gpt-5', messages: [], stream: true } }))
   const served = [cheap, pricier].map((peer) => sellerHealthOf(proxy, peer, clock.now())?.successes ?? 0)
   assert.equal(served[0]! + served[1]!, 1)
+})
+
+/** A whole Chat Completions answer as one JSON body: what an upstream sends when it does not stream. */
+const jsonAnswer = (content: string) => JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }] })
+const EMPTY_JSON_ANSWER = jsonAnswer('')
+const TEXT_JSON_ANSWER = jsonAnswer('a whole answer')
+/** One JSON object per `data:` line, with no blank line between them. */
+const EMPTY_LINE_DELIMITED_STREAM = 'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\ndata: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\ndata: [DONE]\n\n'
+
+test('an empty answer that is no SSE stream, sent over the streaming transport, counts against an automatically chosen seller', async (t) => {
+  for (const [label, body, headers] of [
+    ['JSON with no content type', EMPTY_JSON_ANSWER, {}],
+    ['JSON', EMPTY_JSON_ANSWER, { 'content-type': 'application/json' }],
+    ['a line-delimited stream', EMPTY_LINE_DELIMITED_STREAM, undefined],
+  ] as const) {
+    for (const pinned of [false, true]) {
+      const clock = makeTestClock()
+      const { cheap, pricier } = makeModelSellers()
+      const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+      ;(proxy as any)._node.sendRequestStream = streamingSeller([body], headers)
+      const results = spyOnDispatch(t, proxy)
+      const res = await invokeProxy(proxy, makeProxyRequest({
+        headers: { accept: 'text/event-stream', ...(pinned ? { 'x-antseed-pin-peer': cheap.peerId } : {}) },
+        body: { model: 'gpt-5', messages: [], stream: true },
+      }))
+      assert.equal(res.statusCode, 200, label)
+      // Empty by its shape: no answer of the seller's, so it does not become a chat's route.
+      assert.deepEqual(results, [{ done: true, outcome: 'empty' }], `${label}, ${pinned ? 'pinned' : 'chosen'}`)
+      // Only an automatically chosen seller has it counted against it: a pinned one has no other seller to compare with.
+      const failures = [cheap, pricier].reduce((sum, peer) => sum + (sellerHealthOf(proxy, peer, clock.now())?.failures ?? 0), 0)
+      assert.equal(failures, pinned ? 0 : 1, `${label}, ${pinned ? 'pinned' : 'chosen'}`)
+    }
+  }
 })
 
 const choiceFrame = (index: number, delta: object, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index, delta, finish_reason: finish }] })}\n\n`
@@ -9139,6 +9328,42 @@ const pinnedStreamCases: Array<{ name: string; frames: string[]; headers?: Recor
     routerSuccess: false,
   },
   { name: 'a stream sent without a content type and cut off also counts against its seller', frames: UNFINISHED_FRAMES, headers: {}, failures: 1, successes: 0 },
+  { name: 'a JSON answer with text sent over the streaming transport is its seller\'s answer', frames: [TEXT_JSON_ANSWER], headers: {}, failures: 0, successes: 1 },
+  {
+    name: 'a pinned seller whose chat stream ends unfinished after more than 4 MiB has it counted against it, and the router is told it failed',
+    frames: [ROLE_FRAME, LONG_TEXT_FRAMES],
+    failures: 1,
+    successes: 0,
+    routerSuccess: false,
+  },
+  {
+    name: 'a pinned seller whose Anthropic stream ends unfinished after more than 4 MiB has it counted against it',
+    frames: [ANTHROPIC_START_FRAME, LONG_ANTHROPIC_TEXT_FRAMES],
+    failures: 1,
+    successes: 0,
+    routerSuccess: false,
+  },
+  {
+    name: 'a pinned seller whose Responses stream ends unfinished after more than 4 MiB has it counted against it',
+    frames: [RESPONSES_CREATED_FRAME, LONG_RESPONSES_TEXT_FRAMES],
+    failures: 1,
+    successes: 0,
+    routerSuccess: false,
+  },
+  {
+    name: 'a chat stream longer than 4 MiB with its finish reason and [DONE] is an answer',
+    frames: [ROLE_FRAME, LONG_TEXT_FRAMES, FINISH_FRAME, 'data: [DONE]\n\n'],
+    failures: 0,
+    successes: 1,
+    routerSuccess: true,
+  },
+  {
+    name: 'a pinned seller whose stream carries an error event has it counted against it, and the router is told it failed',
+    frames: [ROLE_FRAME, TEXT_FRAME, 'event: error\ndata: upstream failed\n\n'],
+    failures: 1,
+    successes: 0,
+    routerSuccess: false,
+  },
   {
     name: 'a stream that stops at the output cap, with its finish reason, is an answer',
     frames: [ROLE_FRAME, TEXT_FRAME, 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'],
@@ -9168,6 +9393,66 @@ for (const { name, frames, headers, failures, successes, routerSuccess } of pinn
   })
 }
 
+/** Seeds `peer` in `proxy`'s peer-health map as actively cooling down after three failures. */
+function seedCoolingPeer(proxy: BuyerProxy, peer: PeerInfo, now: number): void {
+  ;(proxy as any)._peerHealth.set(peer.peerId, {
+    failureStreak: 3,
+    windowStartedAt: now,
+    episodeStartedAt: now,
+    cooldownUntil: now + 60_000,
+    lastFailureAt: now,
+    lastSuccessAt: 0,
+    lastReason: 'request-failed',
+  })
+}
+
+test('a line-delimited stream with an error and no blank line before it fails, and keeps a cooling seller cooling', async (t) => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const routerResults: boolean[] = []
+  const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { routerResults.push(result.success) } }
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], router, clock.now, priceAndTrustPreferences)
+  seedCoolingPeer(proxy, cheap, clock.now())
+  const results = spyOnDispatch(t, proxy)
+  ;(proxy as any)._node.sendRequestStream = streamingSeller([
+    ROLE_FRAME,
+    'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\ndata: {"error":{"message":"upstream failed"}}\n\n',
+  ])
+  const res = await invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': cheap.peerId }, body: { model: 'gpt-5', messages: [], stream: true } }))
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(results, [{ done: true, outcome: 'seller-interrupted', reason: 'stream-error' }])
+  assert.deepEqual(routerResults, [false])
+  const entry = healthOf(proxy, cheap)
+  assert.equal(isCoolingDown(entry, clock.now()), true, 'still cooling')
+  assert.equal(entry.failureStreak, 3, 'the streak stays')
+})
+
+test('a cooling seller whose stream is cut off or carries an error was reached, but stays cooling until it answers whole', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._cachedPeers = [cheap, pricier]
+  seedCoolingPeer(proxy, cheap, clock.now())
+  const send = (frames: string[]) => {
+    clock.advance(1_000)
+    ;(proxy as any)._node.sendRequestStream = streamingSeller(frames)
+    return invokeProxy(proxy, makeProxyRequest({ headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': cheap.peerId }, body: { model: 'gpt-5', messages: [], stream: true } }))
+  }
+  const errorFrames = [ROLE_FRAME, TEXT_FRAME, 'event: error\ndata: upstream failed\n\n']
+  for (const [label, frames] of [['cut off', UNFINISHED_FRAMES], ['an error event', errorFrames]] as const) {
+    assert.equal((await send([...frames])).statusCode, 200)
+    const entry = healthOf(proxy, cheap)
+    assert.equal(isCoolingDown(entry, clock.now()), true, `${label}: still cooling`)
+    assert.equal(entry.failureStreak, 3, `${label}: the streak stays`)
+    assert.equal(entry.lastSuccessAt, clock.now(), `${label}: its answer is stamped`)
+    assert.equal((proxy as any)._cachedPeers[0].lastReachedAt, clock.now(), `${label}: it was reached`)
+    assert.equal((proxy as any)._attribution._lastSuccessByPeer.get(cheap.peerId), clock.now(), `${label}: proof the buyer's own side works`)
+  }
+  assert.equal((await send(COMPLETE_FRAMES)).statusCode, 200)
+  assert.equal(isCoolingDown(healthOf(proxy, cheap), clock.now()), false, 'a whole answer releases the cooldown')
+  assert.equal(healthOf(proxy, cheap).failureStreak, 0)
+})
+
 test('a seller a routing service named, whose stream ends unfinished, does not become the chat\'s route', async () => {
   const { proxy, peers, store } = makeConversationRoutingFixture()
   const priorRoute = `${peers[1]!.peerId}@model-b`
@@ -9183,6 +9468,65 @@ test('a seller a routing service named, whose stream ends unfinished, does not b
   assert.equal(store.get('vpr:chat-a')?.pinnedModel, priorRoute, 'the chat keeps its route')
   assert.equal((await turn(COMPLETE_FRAMES)).statusCode, 200)
   assert.equal(store.get('vpr:chat-a')?.pinnedModel, `${peers[0]!.peerId}@model-a`, 'a whole answer from it does make it the route')
+})
+
+test('a translated Responses stream longer than 4 MiB whose last event is named only by its event line is a whole answer', async (t) => {
+  const peer = makePeer('a', ['openai-responses'])
+  peer.providerServiceApiProtocols = { 'openai-responses': { services: { 'example-model': ['openai-responses'] } } }
+  const routerResults: boolean[] = []
+  const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { routerResults.push(result.success) } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], router)
+  const frame = (type: string, event: object) => `event: ${type}\ndata: ${JSON.stringify({ type, ...event })}\n\n`
+  const body = frame('response.created', { response: { id: 'resp_1', status: 'in_progress', output: [] } })
+    + repeatSseFrameBeyondInspectionLimit(frame('response.output_text.delta', { delta: 'x'.repeat(1000) }))
+    // The data leaves out its type: only the event line names it.
+    + 'event: response.completed\ndata: {"response":{"id":"resp_1","status":"completed","output":[]}}\n\n'
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub([body, ''])
+  const results = spyOnDispatch(t, proxy)
+  const res = await invokeProxy(proxy, makeProxyRequest({
+    headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': peer.peerId },
+    body: { model: 'example-model', messages: [{ role: 'user', content: 'hello' }], stream: true },
+  }))
+  assert.equal(res.statusCode, 200)
+  assert.deepEqual(results, [{ done: true, outcome: 'completed' }])
+  assert.deepEqual(routerResults, [true])
+  assert.match(res.body.slice(-200), /data: \[DONE\]/)
+})
+
+/** A Messages stream request through the buyer proxy to a Chat Completions seller streaming `body`; with what each dispatch returned, and every stream summary read. */
+async function adaptedLongStream(t: TestContext, body: string) {
+  const peer = makePeer('a', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'example-model': ['openai-chat-completions'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer])
+  ;(proxy as any)._node.sendRequestStream = streamingSellerStub([body, ''])
+  const results = spyOnDispatch(t, proxy)
+  const finish = t.mock.method(SseStreamTracker.prototype, 'finish')
+  try {
+    const res = await invokeProxy(proxy, makeProxyRequest({
+      path: '/v1/messages',
+      headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': peer.peerId },
+      body: { model: 'example-model', max_tokens: 4096, messages: [{ role: 'user', content: 'hello' }] },
+    }))
+    return { res, results, summaries: finish.mock.calls.map((call) => call.result as SseStreamSummary) }
+  } finally {
+    finish.mock.restore()
+  }
+}
+
+test('an adapted stream longer than 4 MiB is read whole on both sides', async (t) => {
+  const text = repeatSseFrameBeyondInspectionLimit(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'x'.repeat(1000) }, finish_reason: null }] })}\n\n`)
+  const whole = await adaptedLongStream(t, ROLE_FRAME + text + FINISH_FRAME + 'data: [DONE]\n\n')
+  assert.equal(whole.res.statusCode, 200)
+  assert.ok(whole.res.body.length > 4 * 1024 * 1024, 'the client got all of it, rewritten')
+  assert.match(whole.res.body.slice(-200), /event: message_stop/)
+  assert.deepEqual(whole.results, [{ done: true, outcome: 'completed' }])
+  // The seller's stream, then what the client got: each read to its end.
+  assert.equal(whole.summaries.length, 2)
+  assert.deepEqual(whole.summaries.map((summary) => [summary.streamState, summary.finishReason]), [['answered', 'stop'], ['answered', 'stop']])
+
+  const cut = await adaptedLongStream(t, ROLE_FRAME + text)
+  assert.deepEqual(cut.results, [{ done: true, outcome: 'seller-interrupted', reason: 'missing-end-signal' }])
+  assert.equal(cut.summaries[0]!.streamState, 'unfinished')
 })
 
 /**
