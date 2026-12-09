@@ -260,7 +260,7 @@ describe('DHTNode.probeReachability', () => {
       expect(isPublicIP(host), host).toBe(false);
     }
     for (const host of [
-      '1.1.1.1', '100.63.255.255', '100.128.0.1',
+      '192.0.2.1', '100.63.255.255', '100.128.0.1',
       '172.15.255.255', '172.32.0.1', '198.51.100.20', '203.0.113.10',
     ]) {
       expect(isPublicIP(host), host).toBe(true);

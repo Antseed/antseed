@@ -125,6 +125,8 @@ export type AttributionInput = {
   networkOffline?: boolean
   /** True when the peer is on a loopback host (exempt from external connectivity outage suppression and rollback). */
   loopback?: boolean
+  /** True when the peer's host is externally routable (public IP or hostname). Defaults to `!loopback`. */
+  external?: boolean
   now: number
 }
 
@@ -166,10 +168,11 @@ export class PeerAttributionTracker {
 
   /**
    * Record proof of reachability. Any peer response establishes that the buyer
-   * can reach that peer over P2P. A non-loopback response also supplies
-   * external connectivity evidence; it does not independently establish DHT,
-   * RPC, or wallet health. Loopback responses vouch for other loopback peers
-   * without clearing external-outage suppression or proving external connectivity.
+   * can reach that peer over P2P. A public response (`external: true`) also
+   * supplies external connectivity evidence; it does not independently
+   * establish DHT, RPC, or wallet health. Non-external responses vouch for
+   * other non-external peers without clearing external-outage suppression or
+   * proving external connectivity.
    */
   recordSuccess(
     peerId: string,
@@ -246,7 +249,15 @@ export class PeerAttributionTracker {
     rollbackPeerIds: string[]
     rollbackFrom?: number
   } {
-    const { peerId, reasonEscalates, fault, networkOffline = false, loopback = false, now } = input
+    const {
+      peerId,
+      reasonEscalates,
+      fault,
+      networkOffline = false,
+      loopback = false,
+      external = !loopback,
+      now,
+    } = input
 
     if (fault === 'buyer') {
       return { verdict: { escalate: false, suppressedBy: 'buyer-fault' }, rollbackPeerIds: [] }
@@ -318,7 +329,7 @@ export class PeerAttributionTracker {
     // Gate 1a: without a recent success on some *other* peer — or a fresh
     // online reachability probe — we have no proof the buyer is healthy, so we
     // cannot fairly blame this peer yet.
-    if (!this._hasConnectivityProof(peerId, now, CORROBORATION_WINDOW_MS, loopback)) {
+    if (!this._hasConnectivityProof(peerId, now, CORROBORATION_WINDOW_MS, loopback || !external)) {
       return {
         verdict: { escalate: false, suppressedBy: 'no-corroborating-success' },
         rollbackPeerIds: [],
@@ -371,12 +382,12 @@ export class PeerAttributionTracker {
 
   /**
    * Whether the buyer currently has evidence it is healthy.
-   * When `loopback` is supplied, checks global suspend plus that network domain's
+   * When domain options are supplied, checks global suspend plus that domain's
    * suppression and connectivity evidence; when omitted (diagnostics), requires
    * no suppression active in either domain.
    */
-  isBuyerHealthy(now: number, options?: { loopback?: boolean }): boolean {
-    if (options?.loopback === undefined) {
+  isBuyerHealthy(now: number, options?: { loopback?: boolean; external?: boolean }): boolean {
+    if (options?.loopback === undefined && options?.external === undefined) {
       return this._activeSuppression(now) === null
         && this._lastAnySuccessAt > 0
         && now - this._lastAnySuccessAt <= CORROBORATION_WINDOW_MS
@@ -384,11 +395,13 @@ export class PeerAttributionTracker {
     if (this._suspendSuppression && now < this._suspendSuppression.until) {
       return false
     }
-    const domainSuppression = options.loopback ? this._loopbackSuppression : this._remoteSuppression
+    const loopback = options.loopback ?? false
+    const external = options.external ?? !loopback
+    const domainSuppression = loopback ? this._loopbackSuppression : this._remoteSuppression
     if (domainSuppression && now < domainSuppression.until) {
       return false
     }
-    return this._hasConnectivityProof(null, now, CORROBORATION_WINDOW_MS, options.loopback)
+    return this._hasConnectivityProof(null, now, CORROBORATION_WINDOW_MS, loopback || !external)
   }
 
   private _activeSuppression(now: number): SuppressionRecord<AttributionSuppressionReason> | null {
@@ -417,7 +430,7 @@ export class PeerAttributionTracker {
     failedPeerId: string | null,
     now: number,
     maxAgeMs: number,
-    forLoopback: boolean,
+    allowNonExternal: boolean,
   ): boolean {
     if (
       this._lastProbeSuccessAt > 0
@@ -428,7 +441,7 @@ export class PeerAttributionTracker {
     }
     for (const [peerId, mark] of this._lastSuccessByPeer) {
       if (failedPeerId !== null && peerId === failedPeerId) continue
-      if (!forLoopback && !mark.external) continue
+      if (!allowNonExternal && !mark.external) continue
       if (mark.at <= now && now - mark.at <= maxAgeMs) return true
     }
     return false

@@ -9519,6 +9519,28 @@ test('auto-routing failover to a loopback peer during an external outage does no
   )
 })
 
+test('private LAN sellers still vouch for each other so HTTP 503s cool down in an all-private pool', async () => {
+  const clock = makeTestClock()
+  const lanA = makeConnectivityPeer('a', '192.168.1.10:6881', 95)
+  const lanB = makeConnectivityPeer('b', '192.168.1.11:6882', 90)
+  const proxy = makeConnectivityProxy([lanA, lanB], clock, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: async () => 'indeterminate',
+  })
+
+  // LAN seller B answers 200 -> corroborates non-external peers without requiring public external proof.
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === lanB.peerId) return jsonResponse(request.requestId, 200, answer())
+    return jsonResponse(request.requestId, 503, { error: { message: 'lan seller error' } })
+  }
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': lanB.peerId } }))).statusCode, 200)
+
+  // LAN seller A returns HTTP 503 three times -> must accumulate streak 3 and cool down.
+  await failRepeatedly(proxy, lanA, clock, 3)
+  assert.equal(healthOf(proxy, lanA)?.failureStreak, 3, 'private LAN peer must vouch for another private LAN peer')
+  assert.ok((healthOf(proxy, lanA)?.cooldownUntil ?? 0) > clock.now(), 'failing private LAN seller must enter cooldown')
+})
+
 test('a translated Responses stream longer than 4 MiB whose last event is named only by its event line is a whole answer', async (t) => {
   const peer = makePeer('a', ['openai-responses'])
   peer.providerServiceApiProtocols = { 'openai-responses': { services: { 'example-model': ['openai-responses'] } } }

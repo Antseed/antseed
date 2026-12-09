@@ -3392,8 +3392,9 @@ export class BuyerProxy {
     return peerPublicHost(this._cachedPeers.find((p) => p.peerId === peerId))
   }
 
-  private _isLoopbackPeer(peer: PeerInfo): boolean {
-    return isLoopbackHost(peerPublicHost(peer) ?? this._peerHost(peer.peerId))
+  private _peerDomain(peer: PeerInfo): { loopback: boolean; external: boolean } {
+    const host = peerPublicHost(peer) ?? this._peerHost(peer.peerId)
+    return { loopback: isLoopbackHost(host), external: isExternalHost(host) }
   }
 
   private _recordTransportEscalation(
@@ -3566,6 +3567,7 @@ export class BuyerProxy {
     const isTransportFailure = fault !== 'peer' && canEscalate
     const resolvedHost = peerHost ?? this._peerHost(peerId)
     const isLoopback = isLoopbackHost(resolvedHost)
+    const isExternal = isExternalHost(resolvedHost)
     const excludeHost = isTransportFailure ? resolvedHost : undefined
     const networkOffline = isTransportFailure && !isLoopback && !this._hasExternalNetworkInterface()
 
@@ -3575,6 +3577,7 @@ export class BuyerProxy {
       fault,
       networkOffline,
       loopback: isLoopback,
+      external: isExternal,
       now,
     })
 
@@ -3828,7 +3831,7 @@ export class BuyerProxy {
    * A peer response establishes that the buyer can reach that peer over P2P.
    * A public response also supplies external connectivity evidence; it does
    * not independently establish DHT, RPC, or wallet health. Loopback and
-   * non-public IPv4 replies are excluded from external connectivity probe
+   * non-public IP replies are excluded from external connectivity probe
    * short-circuiting and external outage clearing.
    *
    * The caller owns the peer-health update and schedules the state write.
@@ -5944,15 +5947,15 @@ export class BuyerProxy {
       // against its seller's health. If none does, the request itself may be
       // at fault: only failures that can only be the seller's count, and only
       // while the buyer itself is known to be healthy.
-      const failedSellers = new Map<string, { serviceId: string; failure: FailedAttempt; loopback: boolean }>()
-      const countFailures = (servedBy: { peerId: string; loopback: boolean } | null): void => {
+      const failedSellers = new Map<string, { serviceId: string; failure: FailedAttempt; loopback: boolean; external: boolean }>()
+      const countFailures = (servedBy: { peerId: string; external: boolean } | null): void => {
         const now = this._now()
-        for (const [peerId, { serviceId, failure, loopback }] of failedSellers) {
+        for (const [peerId, { serviceId, failure, loopback, external }] of failedSellers) {
           // A seller that recovered on its own retry (a 429, then an answer)
           // proved nothing against itself.
           if (servedBy && peerId === servedBy.peerId) continue
-          const corroborated = servedBy !== null && (loopback || !servedBy.loopback)
-          if (!corroborated && (!failure.sellerOnly || !this._attribution.isBuyerHealthy(now, { loopback }))) continue
+          const corroborated = servedBy !== null && (!external || servedBy.external)
+          if (!corroborated && (!failure.sellerOnly || !this._attribution.isBuyerHealthy(now, { loopback, external }))) continue
           const detail = corroborated ? `${failure.description} (peer ${servedBy.peerId.slice(0, 12)}... served it)` : failure.description
           this._recordSellerFailure(peerId, serviceId, detail, failure.weight)
           log(`Peer ${peerId.slice(0, 12)}... ${detail}; counted against its ${serviceId} health.`)
@@ -6058,7 +6061,7 @@ export class BuyerProxy {
               failedSellers.set(selected.peer.peerId, {
                 serviceId: selected.serviceId,
                 failure: { description: streamFailureDescription(result.reason), sellerOnly: true, weight: 1 },
-                loopback: this._isLoopbackPeer(selected.peer),
+                ...this._peerDomain(selected.peer),
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
@@ -6067,7 +6070,7 @@ export class BuyerProxy {
             if (answered && markAtDispatch && this._rateLimitEntry(rateLimitKey, this._now()) === markAtDispatch) {
               this._rateLimitedUntil.delete(rateLimitKey)
             }
-            countFailures(answered ? { peerId: selected.peer.peerId, loopback: this._isLoopbackPeer(selected.peer) } : null)
+            countFailures(answered ? { peerId: selected.peer.peerId, external: this._peerDomain(selected.peer).external } : null)
             // Only a seller that answered becomes the chat's route: an error
             // must not pin later turns to it.
             if (trackedConversationId && answered) {
@@ -6084,7 +6087,7 @@ export class BuyerProxy {
             failedSellers.set(selected.peer.peerId, {
               serviceId: selected.serviceId,
               failure,
-              loopback: this._isLoopbackPeer(selected.peer),
+              ...this._peerDomain(selected.peer),
             })
             if (!failure.sellerOnly && result.statusCode !== 429) {
               comparisonUsed = true
@@ -6376,7 +6379,7 @@ export class BuyerProxy {
     if (
       !result.done
       && !isBuyerFault(result)
-      && this._attribution.isBuyerHealthy(this._now(), { loopback: this._isLoopbackPeer(selectedPeer) })
+      && this._attribution.isBuyerHealthy(this._now(), this._peerDomain(selectedPeer))
     ) {
       const failure = classifyFailedAttempt(result)
       if (failure.sellerOnly) this._recordSellerFailure(selectedPeer.peerId, pinnedServiceId ?? requestedService, failure.description, failure.weight)
@@ -6972,7 +6975,7 @@ export class BuyerProxy {
             // request has no other attempts, so count it here.
             if (
               pinned
-              && this._attribution.isBuyerHealthy(this._now(), { loopback: this._isLoopbackPeer(selectedPeer) })
+              && this._attribution.isBuyerHealthy(this._now(), this._peerDomain(selectedPeer))
             ) {
               this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, streamFailureDescription(interruptionReason))
             }
