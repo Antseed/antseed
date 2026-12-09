@@ -27,7 +27,7 @@ import { isFreeUnitBillingModel } from '@antseed/protocol/billing';
 import { isServiceHealthFailing, providerServiceHealthFor } from '@antseed/protocol/peer-metadata';
 import { findRoutingService, routingProtocolForPath, routingWireProtocol } from '@antseed/protocol/routing';
 import { isUnitBilledProtocol } from './unit-billing.js';
-import type { ServiceApiProtocol } from '@antseed/protocol/service-api';
+import { isNativeVideoProtocol, type ServiceApiProtocol } from '@antseed/protocol/service-api';
 import {
   detectRequestServiceApiProtocol,
   extractRequestBodyFields,
@@ -216,8 +216,8 @@ export class BuyerRequestHandler {
     };
 
     // Track which service the buyer requested so auth validation uses buyer's own pricing.
-    const requestedService = options?.controlPlane ? undefined : extractRequestedService(peer, req);
     const requestProtocol = options?.controlPlane ? null : detectRequestServiceApiProtocol(req);
+    const { requestedService, billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, req, options?.controlPlane === true);
     // Set when a video create is priced; reported on its accepted response so the caller can reserve it until delivery.
     let videoPriceUsdc: bigint | undefined;
     const adaptPeerResponse = (response: SerializedHttpResponse): SerializedHttpResponse => {
@@ -226,7 +226,6 @@ export class BuyerRequestHandler {
       const headers = Object.fromEntries(Object.entries(adapted.headers).filter(([name]) => name.toLowerCase() !== VIDEO_PRICE_HEADER));
       return { ...adapted, headers: { ...headers, [VIDEO_PRICE_HEADER]: videoPriceUsdc.toString() } };
     };
-    const billingRoute = requestedService ? selectBillingRoute(peer, req, requestedService) : null;
     // Name the provider the request is billed under, so the seller serves it
     // through the same upstream instead of choosing one by itself. This also
     // replaces a provider the peer does not announce (see selectProviderForService).
@@ -236,12 +235,9 @@ export class BuyerRequestHandler {
     }
     // Decide free vs paid from the resolved route (provider + protocol), mirroring
     // the seller's per-request gate so both sides classify the request the same way.
-    const videoRoute = nativeVideoRoute(req);
     if (videoRoute && !billingRoute?.unitModel) throw new Error('Video requests require advertised unit pricing');
     // Free by its announced price. A video retrieve is also free to send, but its job is paid.
-    const isFreeByPrice = requestedService
-      ? (billingRoute ? isBillingRouteFree(billingRoute) : isPeerServiceFree(peer, requestedService))
-      : false;
+    const isFreeByPrice = freeByPrice;
     const isFreeService = videoRoute?.action === 'retrieve' || isFreeByPrice;
     // A free video costs nothing: say so, so a caller does not hold its whole budget for it.
     if (videoRoute?.action === 'create' && isFreeService) videoPriceUsdc = 0n;
@@ -825,16 +821,28 @@ export function selectBillingRoute(
   const provider = selectProviderForService(peer, service, extractRequestedProvider(request), request);
   if (!provider) return null;
   const serviceApiProtocol = selectProtocolForService(peer, provider, service, request);
-  const unitModel = peer.providerServiceUnitBillingModels?.[provider]?.services[service]?.[serviceApiProtocol];
-  const tokenPricing = selectTokenPricing(peer, provider, service);
+  const pricing = resolveRoutePricing(peer, provider, service, serviceApiProtocol);
   const videoOptions = peer.providerServiceCapabilities?.[provider]?.services[service]?.video;
   return {
     sellerPeerId: peer.peerId,
     provider,
     service,
     serviceApiProtocol,
-    ...(unitModel ? { unitModel } : {}),
+    ...pricing,
     ...(videoOptions ? { videoOptions } : {}),
+  };
+}
+
+function resolveRoutePricing(
+  peer: BuyerPeerView,
+  provider: string,
+  service: string,
+  protocol: ServiceApiProtocol,
+): Pick<SelectedBillingRoute, 'tokenPricing' | 'unitModel'> {
+  const unitModel = peer.providerServiceUnitBillingModels?.[provider]?.services[service]?.[protocol];
+  const tokenPricing = selectTokenPricing(peer, provider, service);
+  return {
+    ...(unitModel ? { unitModel } : {}),
     ...(tokenPricing ? { tokenPricing } : {}),
   };
 }
@@ -1082,9 +1090,85 @@ function shouldExpectResponseAuth(
  * resolved token pricing is zero AND the unit model resolved for the selected
  * protocol is absent or free.
  */
-function isBillingRouteFree(route: SelectedBillingRoute): boolean {
+function isBillingRouteFree(route: Pick<SelectedBillingRoute, 'tokenPricing' | 'unitModel'>): boolean {
   return isZeroTokenPricing(route.tokenPricing)
     && (!route.unitModel || isFreeUnitBillingModel(route.unitModel));
+}
+
+function isResolvedServiceFree(
+  peer: BuyerPeerView,
+  service: string,
+  billingRoute: SelectedBillingRoute | null,
+): boolean {
+  return billingRoute ? isBillingRouteFree(billingRoute) : isPeerServiceFree(peer, service);
+}
+
+function providerAdvertisesService(peer: BuyerPeerView, candidate: string, service: string): boolean {
+  return Boolean(
+    peer.providerServiceApiProtocols?.[candidate]?.services?.[service]
+    || peer.providerServiceUnitBillingModels?.[candidate]?.services?.[service]
+    || peer.providerPricing?.[candidate]?.services?.[service],
+  );
+}
+
+/**
+ * Free/paid gate for a known `(provider, service, protocol)` tuple on `peer`,
+ * matching `selectBillingRoute` + `isBillingRouteFree` in `BuyerRequestHandler.sendRequest`.
+ */
+export function isRouteFreeByPrice(
+  peer: BuyerPeerView,
+  provider: string,
+  service: string,
+  protocol: ServiceApiProtocol,
+): boolean {
+  const candidates = [...new Set([
+    ...(peer.providers ?? []),
+    ...Object.keys(peer.providerPricing ?? {}),
+    ...Object.keys(peer.providerServiceApiProtocols ?? {}),
+    ...Object.keys(peer.providerServiceUnitBillingModels ?? {}),
+  ])];
+  const wanted = provider.toLowerCase();
+  const matchedProvider = (candidates.includes(provider) ? provider : undefined)
+    ?? candidates.find((candidate) => candidate.toLowerCase() === wanted && providerAdvertisesService(peer, candidate, service))
+    ?? candidates.find((candidate) => candidate.toLowerCase() === wanted)
+    ?? provider;
+  const pricing = resolveRoutePricing(peer, matchedProvider, service, protocol);
+  if (isNativeVideoProtocol(protocol) && !pricing.unitModel) return false;
+  return isBillingRouteFree(pricing);
+}
+
+function resolveRequestBilling(
+  peer: BuyerPeerView,
+  request: SerializedHttpRequest,
+  controlPlane = false,
+): {
+  requestedService: string | undefined;
+  billingRoute: SelectedBillingRoute | null;
+  videoRoute: ReturnType<typeof nativeVideoRoute>;
+  freeByPrice: boolean;
+} {
+  const requestedService = controlPlane ? undefined : extractRequestedService(peer, request);
+  const billingRoute = requestedService ? selectBillingRoute(peer, request, requestedService) : null;
+  const videoRoute = nativeVideoRoute(request);
+  const freeByPrice = requestedService ? isResolvedServiceFree(peer, requestedService, billingRoute) : false;
+  return { requestedService, billingRoute, videoRoute, freeByPrice };
+}
+
+/**
+ * Free/paid gate for a final serialized request to `peer`, mirroring the exact
+ * service extraction, billing-route resolution, and free predicate used in
+ * `BuyerRequestHandler.sendRequest`.
+ */
+export function isRequestFreeByPrice(
+  peer: BuyerPeerView,
+  request: SerializedHttpRequest,
+): boolean {
+  if (Object.keys(request.headers).some((name) => name.toLowerCase() === ANTSEED_SPENDING_AUTH_HEADER)) {
+    return false;
+  }
+  const { billingRoute, videoRoute, freeByPrice } = resolveRequestBilling(peer, request);
+  if (videoRoute && !billingRoute?.unitModel) return false;
+  return freeByPrice;
 }
 
 /** Fallback gate when no billing route could be resolved for the service. */

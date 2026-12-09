@@ -51,6 +51,8 @@ export {
   isMultipartFormData,
   parseMultipartForm,
   parseFormDataDisposition,
+  forEachMultipartPart,
+  type MultipartPart,
   IMAGE_EDIT_FILE_FIELDS,
   headerValue,
   IMAGE_PRICE_ATTRIBUTES,
