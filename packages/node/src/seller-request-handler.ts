@@ -81,7 +81,7 @@ import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/resp
 import { usageForBilling } from '@antseed/buyer-core';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
-import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy } from './health/self-health-error.js';
+import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
 import { StreamOutcome } from './health/stream-outcome.js';
 import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
@@ -109,6 +109,11 @@ export function assertSingleRoutingService(providers: readonly Provider[]): void
   }
 }
 
+/** The key under which the same-name check groups one provider's service: the name, case-insensitive, and the service. */
+export function sameNameServiceKey(providerName: string, service: string): string {
+  return `${providerName.toLowerCase()}\u0000${service}`;
+}
+
 /**
  * Upstreams sharing a provider name must announce a service they both list
  * with the same terms: price, API protocols, unit billing models and
@@ -128,7 +133,7 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
         unitBilling: provider.serviceUnitBillingModels?.[service] ?? null,
         capabilities: comparableCapabilities(provider.serviceCapabilities?.[service]),
       });
-      const key = `${provider.name.toLowerCase()}\u0000${service}`;
+      const key = sameNameServiceKey(provider.name, service);
       const first = terms.get(key);
       if (!first) {
         terms.set(key, { provider, terms: announced });
@@ -1178,11 +1183,12 @@ export class SellerRequestHandler {
           const upstreamError = statusCode >= 400 ? new TextDecoder().decode(upstreamBody.slice(0, 2_000)) : '';
           this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
           const upstreamStatusCode = statusCode;
-          let maskedAs: 'account' | 'self-health' | null = null;
+          let maskedAs: 'account' | 'blocked' | 'self-health' | null = null;
           if (!streamedResponseStarted && isUpstreamAccountError(statusCode, upstreamError)) {
+            // A Cloudflare block is masked too: it refused the seller's request, and its page names the upstream.
+            maskedAs = upstreamBotBlock(statusCode, upstreamError) ? 'blocked' : 'account';
             response = buildUpstreamUnavailableResponse(request.requestId, requestedModel);
             statusCode = response.statusCode;
-            maskedAs = 'account';
           } else if (!streamedResponseStarted && statusCode === 429 && !isVideoDownloadBusy(statusCode, upstreamError)) {
             response = buildUpstreamRateLimitedResponse(request.requestId, requestedModel, takeHeader({ ...response.headers }, 'retry-after'));
           }

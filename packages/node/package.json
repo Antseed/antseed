@@ -1,7 +1,7 @@
 {
   "name": "@antseed/node",
-  "version": "0.2.201",
-  "description": "Antseed Network protocol SDK — P2P inference marketplace",
+  "version": "0.2.203",
+  "description": "Protocol SDK for Antseed, the open intelligence network",
   "type": "module",
   "files": [
     "dist",

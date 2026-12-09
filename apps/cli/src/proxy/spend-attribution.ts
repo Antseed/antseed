@@ -11,6 +11,12 @@ import Database from 'better-sqlite3'
  */
 export const SPEND_ATTRIBUTION_HEADER = 'x-antseed-attribution-tag'
 
+/** Local buyer endpoint serving attributed spend events and capability probes. */
+export const ATTRIBUTED_SPEND_PATH = '/_antseed/attributed-spend'
+
+/** Query parameter requesting buyer capability flags without reading spend events. */
+export const CAPABILITIES_ONLY_PARAM = 'capabilitiesOnly'
+
 /** The feed's database file in the buyer's data dir. */
 export const SPEND_ATTRIBUTION_DB_FILE = 'attributed-spend.db'
 
@@ -55,6 +61,14 @@ export type SpendPurpose = 'routing'
  * key's caps to video creates only through a buyer that says so.
  */
 export const VIDEO_BUDGET_CAPABILITY = 'video-budget'
+
+/**
+ * The buyer enforces free-only price caps on every path — paid inference
+ * sellers, token-billed or unit-billed services, and paid routing services.
+ * A gateway skips spend-limit admission for free-only requests only through
+ * a buyer that announces this capability.
+ */
+export const FREE_ONLY_ROUTING_CAPABILITY = 'free-only-routing'
 
 export interface AttributedSpendPage {
   /**
@@ -239,6 +253,11 @@ export class SpendAttributionFeed {
     )
   }
 
+  /** Buyer capabilities advertised on the spend feed and capability probes. */
+  capabilities(): readonly string[] {
+    return [VIDEO_BUDGET_CAPABILITY, FREE_ONLY_ROUTING_CAPABILITY]
+  }
+
   /**
    * Events after `after`. With `ack` (an authenticated gateway poll), `after`
    * also acknowledges every event up to it: the gateway only advances its
@@ -246,7 +265,7 @@ export class SpendAttributionFeed {
    */
   page(after: number, options: { ack?: boolean } = {}): AttributedSpendPage {
     const cursorIn = Number.isSafeInteger(after) ? Math.max(after, 0) : 0
-    const capabilities = [VIDEO_BUDGET_CAPABILITY]
+    const capabilities = [...this.capabilities()]
     if (!this._db.open) return { bootId: this.bootId, oldestSeq: cursorIn + 1, cursor: cursorIn, events: [], capabilities }
     if (options.ack && cursorIn > 0) this._ack.run(cursorIn, cursorIn)
     const rows = this._select.all(cursorIn, MAX_EVENTS_PER_PAGE) as SpendEventRow[]
