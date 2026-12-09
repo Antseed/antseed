@@ -63,7 +63,7 @@ class AnswerContent {
   }
 
   stopReason(reason: unknown): void {
-    if (reason === 'max_tokens' || reason === 'length' || reason === 'max_output_tokens') this.truncated = true
+    if (reason === 'max_tokens' || reason === 'model_context_window_exceeded' || reason === 'length' || reason === 'max_output_tokens') this.truncated = true
     // A refusal is the model's answer, even when it carries no text.
     if (reason === 'refusal') this.answered = true
   }
@@ -211,12 +211,13 @@ export function streamAnswerState(contentType: string | undefined, body: Uint8Ar
 }
 
 /**
- * True when a 2xx inference response carried no text, no refusal and no tool call. A
- * response cut off at the output cap is not judged: the request's own
- * max_tokens may have caused it.
+ * Classifies a 2xx inference response body for empty-answer checks: `'empty'` when it is a
+ * recognised shape with no text, refusal or tool call and not cut at the output cap, `'answered'`
+ * when it positively carries an answer or a legitimate output-cap/refusal stop, or `'unrecognised'`
+ * when the shape is unknown (e.g. `{ choices: [] }`) or exceeds the inspection cap.
  */
-export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array): boolean {
-  if (body.length > MAX_INSPECTED_ANSWER_BYTES) return false
+export function inspectAnswerContent(contentType: string | undefined, body: Uint8Array): 'answered' | 'empty' | 'unrecognised' {
+  if (body.length > MAX_INSPECTED_ANSWER_BYTES) return 'unrecognised'
   const content = new AnswerContent()
   const text = Buffer.from(body).toString('utf8')
   if ((contentType ?? '').toLowerCase().includes('text/event-stream')) {
@@ -237,10 +238,20 @@ export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array)
       const parsed = asObject(JSON.parse(text))
       if (parsed) content.feed(parsed)
     } catch {
-      return false
+      return 'unrecognised'
     }
   }
-  return content.recognised && !content.answered && !content.truncated
+  if (!content.recognised) return 'unrecognised'
+  return content.answered || content.truncated ? 'answered' : 'empty'
+}
+
+/**
+ * True when a 2xx inference response carried no text, no refusal and no tool call. A
+ * response cut off at the output cap is not judged: the request's own
+ * max_tokens may have caused it.
+ */
+export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array): boolean {
+  return inspectAnswerContent(contentType, body) === 'empty'
 }
 
 const STREAM_ERROR_TAIL_BYTES = 256 * 1024

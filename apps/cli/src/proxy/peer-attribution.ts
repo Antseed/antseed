@@ -102,7 +102,7 @@ export class PeerAttributionTracker {
    * detection. Returns the peers to roll back when this failure is the one that
    * reveals a buyer-side outage.
    */
-  classify(input: AttributionInput): { verdict: AttributionVerdict; rollbackPeerIds: string[] } {
+  classify(input: AttributionInput): { verdict: AttributionVerdict; rollbackPeerIds: string[]; untrustedFrom?: number } {
     const { peerId, reasonEscalates, fault, now } = input
 
     if (fault === 'buyer') {
@@ -133,6 +133,7 @@ export class PeerAttributionTracker {
       return {
         verdict: { escalate: false, suppressedBy: 'correlated-failure' },
         rollbackPeerIds: [...distinctPeers],
+        untrustedFrom: now - CORRELATION_WINDOW_MS,
       }
     }
     if (now < this._suppressedUntil) {

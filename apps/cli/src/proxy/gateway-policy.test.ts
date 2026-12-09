@@ -245,7 +245,7 @@ test('strict and non-strict model routes on the automatic path', async (t) => {
 
 test('a seller that just answered the conversation empty keeps its place in an explicit model route', async (t) => {
   const h = await startHarness(t, [cheap, pricey])
-  ;(h.proxy as any)._avoidedSellers = () => new Set([cheap.peerId.toLowerCase()])
+  ;(h.proxy as any)._emptyAnswerSellers.activeSellers = () => new Set([cheap.peerId.toLowerCase()])
   const send = (policy: Parameters<typeof withPolicy>[0]) => fetch(`${h.url}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...withPolicy(policy) },
