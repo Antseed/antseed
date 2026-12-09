@@ -196,21 +196,6 @@ describe('a whole chat answer streamed to a Responses client', () => {
     expect(outcome({ error: { message: 'boom' } }, { statusCode: 500 }).noAnswer).toBeUndefined();
   });
 
-  it('reports finished() only when the stream ended completed or incomplete, not failed or cut off', () => {
-    const finishedOf = (to: 'openai-responses' | 'anthropic-messages', stream: string): boolean => {
-      const adapter = createStreamingAdapter({ from: 'openai-chat-completions', to, fallbackModel: 'example-model' })!;
-      adapter.adaptChunk({ requestId: 'r', data: encoder.encode(stream), done: false });
-      adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true });
-      return adapter.finished!();
-    };
-    expect(finishedOf('openai-responses', chunk({ role: 'assistant', content: 'Hi.' }) + chunk({}, 'stop') + 'data: [DONE]\n\n')).toBe(true);
-    expect(finishedOf('openai-responses', chunk({ role: 'assistant' }) + chunk({}, 'length') + 'data: [DONE]\n\n')).toBe(true);
-    expect(finishedOf('openai-responses', chunk({ role: 'assistant' }) + chunk({}, 'stop') + 'data: [DONE]\n\n')).toBe(false);
-    expect(finishedOf('openai-responses', chunk({ role: 'assistant', content: 'Half' }))).toBe(false);
-    expect(finishedOf('anthropic-messages', chunk({ role: 'assistant', content: 'Hi.' }) + chunk({}, 'stop'))).toBe(true);
-    expect(finishedOf('anthropic-messages', chunk({ role: 'assistant', content: 'Half' }))).toBe(false);
-  });
-
   it('reports structured outcome() for every terminal state across target protocols', () => {
     const outcomeOf = (
       from: 'openai-chat-completions' | 'anthropic-messages' | 'openai-responses',

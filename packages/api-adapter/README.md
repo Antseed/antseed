@@ -146,9 +146,8 @@ silently. This holds for a stream and for a whole answer rendered as one
 limit (`length` / `max_tokens` / `model_context_window_exceeded`) or by a
 content filter stays `incomplete`, an explicit `stop_sequence` or `pause_turn`
 retains its own outcome, and a refusal stays an answer. The Responses stream
-adapter's `noAnswer()` says whether its stream ended with no answer,
-`finished()` says whether the stream finished in the client's protocol (not
-failed or cut off), and `outcome()` reports the canonical terminal verdict
+adapter's `noAnswer()` says whether its stream ended with no answer, and
+`outcome()` reports the canonical terminal verdict
 (`'completed'`, `'incomplete'`, `'no_answer'`, `'error'`, `'cut_off'`, or
 `null` until the stream ends — for a Responses client `'no_answer'` ends the
 stream as `response.failed`, while Messages and Chat Completions clients still
@@ -234,7 +233,6 @@ interface StreamingResponseAdapter {
   adaptStart(response: SerializedHttpResponse): SerializedHttpResponse;
   adaptChunk(chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
   noAnswer?(): boolean;
-  finished?(): boolean;
   outcome?(): StreamingResponseOutcome | null;
 }
 ```

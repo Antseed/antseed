@@ -22,11 +22,6 @@ export interface StreamingResponseAdapter {
    */
   noAnswer?(): boolean;
   /**
-   * True once the adapter has ended the stream as finished (completed or incomplete, not failed
-   * or cut off). A transport fault after this did not interrupt the answer the client received.
-   */
-  finished?(): boolean;
-  /**
    * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
    * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and
    * Chat Completions clients still receive their normal closing frames.
@@ -1140,7 +1135,7 @@ export const NO_ANSWER_ERROR = { code: 'server_error', message: 'The upstream se
  * text but whitespace: nothing an agent can act on, though reasoning may have come before it. Any
  * other stop (the output limit, a refusal, a content filter, a pause) is the model's own outcome.
  */
-export function endedWithoutAnswer(text: string, toolCalls: number, finishReason: string | null): boolean {
-  return text.trim().length === 0 && toolCalls === 0
+export function endedWithoutAnswer(hasText: boolean, hasToolCalls: boolean, finishReason: string | null): boolean {
+  return !hasText && !hasToolCalls
     && (finishReason === null || finishReason === 'stop' || finishReason === 'tool_calls');
 }

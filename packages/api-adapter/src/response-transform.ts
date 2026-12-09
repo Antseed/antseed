@@ -113,9 +113,9 @@ export function transformResponseWithOutcome(
 }
 
 function canonicalEndedWithoutAnswer(canonical: CanonicalLlmResponse): boolean {
-  const text = canonical.output.map((item) => (item.type === 'text' ? item.text : '')).join('');
-  const toolCalls = canonical.output.filter((item) => item.type === 'function_call').length;
-  return endedWithoutAnswer(text, toolCalls, canonical.stopReason);
+  const hasText = canonical.output.some((item) => item.type === 'text' && item.text.trim().length > 0);
+  const hasToolCalls = canonical.output.some((item) => item.type === 'function_call');
+  return endedWithoutAnswer(hasText, hasToolCalls, canonical.stopReason);
 }
 
 function transformErrorResponse(

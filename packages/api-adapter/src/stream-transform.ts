@@ -138,7 +138,7 @@ export function createStreamingAdapter(
       } else if (event.type === 'tool_call_start' || event.type === 'tool_call_delta') {
         sawToolCall = true;
       } else if (event.type === 'response_done') {
-        if (endedWithoutAnswer(sawText ? 'x' : '', sawToolCall || event.toolCalls.length > 0 ? 1 : 0, event.finishReason)) {
+        if (endedWithoutAnswer(sawText, sawToolCall || event.toolCalls.length > 0, event.finishReason)) {
           ending = 'no_answer';
         } else if (openAIResponsesEnding(event.finishReason).status === 'incomplete') {
           ending = 'incomplete';
@@ -167,7 +167,6 @@ export function createStreamingAdapter(
       return { ...start, body };
     },
     adaptChunk,
-    finished: () => ending === 'completed' || ending === 'incomplete' || (ending === 'no_answer' && !renderer.noAnswer?.()),
     outcome: () => ending,
     ...(renderer.noAnswer ? { noAnswer: () => renderer.noAnswer!() } : {}),
   };
@@ -1148,7 +1147,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           // No answer at all: a `completed` with nothing in it ends an agent's turn as if the model were
           // done, while `failed` lets the client retry, as it does any upstream failure. Items already
           // streamed are left unfinished, as for any failure: the client retries the response whole.
-          if (endedWithoutAnswer(textBuffer, toolCalls.size, event.finishReason)) {
+          if (endedWithoutAnswer(textBuffer.trim().length > 0, toolCalls.size > 0, event.finishReason)) {
             noAnswer = true;
             pushFailed(emitted, NO_ANSWER_ERROR, openAIResponsesUsage(event.usage));
             continue;
