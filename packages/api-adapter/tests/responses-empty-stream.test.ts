@@ -175,8 +175,8 @@ describe('a whole chat answer streamed to a Responses client', () => {
     expect(JSON.stringify(refusal[0]!.response!.output)).toContain('I can not help with that.');
   });
 
-  it('reports its noAnswer verdict for buffered Responses replies', () => {
-    const outcome = (body: Record<string, unknown>, options: { from?: 'openai-chat-completions' | 'anthropic-messages'; to?: 'openai-responses' | 'anthropic-messages'; streamRequested?: boolean; statusCode?: number } = {}) =>
+  it('reports its noAnswer verdict for buffered replies across targets', () => {
+    const outcome = (body: Record<string, unknown>, options: { from?: 'openai-chat-completions' | 'anthropic-messages' | 'openai-responses'; to?: 'openai-responses' | 'anthropic-messages' | 'openai-chat-completions'; streamRequested?: boolean; statusCode?: number } = {}) =>
       transformResponseWithOutcome(
         { requestId: 'r', statusCode: options.statusCode ?? 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(body)) },
         { from: options.from ?? 'openai-chat-completions', to: options.to ?? 'openai-responses', streamRequested: options.streamRequested ?? true, fallbackModel: 'example-model' },
@@ -190,7 +190,9 @@ describe('a whole chat answer streamed to a Responses client', () => {
     expect(outcome({ id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [], stop_reason: 'pause_turn' }, { from: 'anthropic-messages' }).noAnswer).toBe(false);
     expect(outcome({ id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [], stop_reason: 'end_turn' }, { from: 'anthropic-messages' }).noAnswer).toBe(true);
     expect(outcome({ id: 'chatcmpl-x', object: 'chat.completion', model: 'example-model', choices: [] }, { streamRequested: false }).noAnswer).toBe(true);
-    expect(outcome({ id: 'chatcmpl-x', object: 'chat.completion', model: 'example-model', choices: [] }, { to: 'anthropic-messages' }).noAnswer).toBeUndefined();
+    expect(outcome({ id: 'chatcmpl-x', object: 'chat.completion', model: 'example-model', choices: [] }, { to: 'anthropic-messages' }).noAnswer).toBe(true);
+    expect(outcome({ id: 'chatcmpl-x', object: 'chat.completion', model: 'example-model', choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'content_filter' }] }, { to: 'anthropic-messages', streamRequested: false }).noAnswer).toBe(false);
+    expect(outcome({ id: 'msg_1', type: 'message', role: 'assistant', model: 'example-model', content: [], stop_reason: 'stop_sequence' }, { from: 'anthropic-messages', to: 'openai-chat-completions', streamRequested: false }).noAnswer).toBe(false);
     expect(outcome({ error: { message: 'boom' } }, { statusCode: 500 }).noAnswer).toBeUndefined();
   });
 
@@ -254,5 +256,51 @@ describe('a whole chat answer streamed to a Responses client', () => {
       + `event: response.failed\ndata: ${JSON.stringify({ type: 'response.failed', response: { id: 'resp_1', status: 'failed', error: { code: 'server_error', message: 'stray' } } })}\n\n`;
     expect(outcomeOf('openai-responses', 'anthropic-messages', completedThenStrayError))
       .toEqual({ beforeDone: 'completed', afterDone: 'completed' });
+  });
+
+  it('carries a streamed Responses refusal and terminal-only message text as completed answers', () => {
+    const refusalStream = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_ref', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.refusal.delta\ndata: ${JSON.stringify({ type: 'response.refusal.delta', delta: 'I cannot help with that.' })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_ref', model: 'example-model', status: 'completed', output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'refusal', refusal: 'I cannot help with that.' }] }], usage: { input_tokens: 5, output_tokens: 5 } } })}\n\n`;
+
+    for (const to of ['anthropic-messages', 'openai-chat-completions'] as const) {
+      const adapter = createStreamingAdapter({ from: 'openai-responses', to, fallbackModel: 'example-model' })!;
+      const out = [
+        ...adapter.adaptChunk({ requestId: 'r', data: encoder.encode(refusalStream), done: false }),
+        ...adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+      ].map((c) => decoder.decode(c.data)).join('');
+      expect(adapter.outcome!()).toBe('completed');
+      expect(out).toContain('I cannot help with that.');
+    }
+
+    const terminalOnlyStream = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_term', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_term', model: 'example-model', status: 'completed', output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Final only.' }] }], usage: { input_tokens: 5, output_tokens: 2 } } })}\n\n`;
+
+    for (const to of ['anthropic-messages', 'openai-chat-completions'] as const) {
+      const adapter = createStreamingAdapter({ from: 'openai-responses', to, fallbackModel: 'example-model' })!;
+      const out = [
+        ...adapter.adaptChunk({ requestId: 'r', data: encoder.encode(terminalOnlyStream), done: false }),
+        ...adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+      ].map((c) => decoder.decode(c.data)).join('');
+      expect(adapter.outcome!()).toBe('completed');
+      expect(out).toContain('Final only.');
+    }
+
+    const bufferedRefusal = {
+      id: 'resp_ref',
+      object: 'response',
+      model: 'example-model',
+      status: 'completed',
+      output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'refusal', refusal: 'I cannot help with that.' }] }],
+      usage: { input_tokens: 5, output_tokens: 5 },
+    };
+    for (const to of ['anthropic-messages', 'openai-chat-completions'] as const) {
+      const result = transformResponseWithOutcome(
+        { requestId: 'r', statusCode: 200, headers: { 'content-type': 'application/json' }, body: encoder.encode(JSON.stringify(bufferedRefusal)) },
+        { from: 'openai-responses', to, fallbackModel: 'example-model' },
+      )!;
+      expect(result.noAnswer).toBe(false);
+      expect(decoder.decode(result.response.body)).toContain('I cannot help with that.');
+    }
   });
 });

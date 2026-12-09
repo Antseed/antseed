@@ -16,8 +16,9 @@ export class EmptyAnswerMemory {
     return this._entries.size
   }
 
-  values(): IterableIterator<Map<string, number>> {
-    return this._entries.values()
+  /** Returns a read-only copy of remembered seller ids per conversation (for diagnostics/tests). */
+  snapshot(): string[][] {
+    return [...this._entries.values()].map((sellers) => [...sellers.keys()])
   }
 
   private _activeEntry(key: string, now: number): Map<string, number> | null {

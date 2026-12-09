@@ -17,6 +17,7 @@ import {
   reasoningUsageFields,
   responsesEndTurn,
   responsesReasoningTextFor,
+  textFromResponsesContent,
   toStringContent,
   type ReportedUsage,
 } from './utils.js';
@@ -1098,16 +1099,6 @@ function textFromContent(value: unknown): string {
     if (typeof part.refusal === 'string') return part.refusal;
   }
   return String(value);
-}
-
-function textFromResponsesContent(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (!Array.isArray(value)) return '';
-  return value
-    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
-    .map((part) => typeof part.text === 'string' ? part.text : '')
-    .filter((text) => text.length > 0)
-    .join('\n');
 }
 
 /** True when any block in this value carries a `cache_control` marker. */

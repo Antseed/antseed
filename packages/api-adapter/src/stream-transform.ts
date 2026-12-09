@@ -25,6 +25,7 @@ import {
   NO_ANSWER_ERROR,
   reasoningUsageFields,
   responsesEndTurn,
+  textFromResponsesContent,
   type ReportedUsage,
 } from './utils.js';
 
@@ -406,6 +407,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
   let responseModel = options.fallbackModel ?? 'unknown';
   let usage: ReportedUsage = ZERO_USAGE;
   let responseStarted = false;
+  let streamedText = false;
   const toolOutputIndexes = new Map<number, number>();
   const toolCalls = new Map<number, CanonicalStreamToolCall>();
 
@@ -455,9 +457,12 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           continue;
         }
 
-        if (type === 'response.output_text.delta') {
+        if (type === 'response.output_text.delta' || type === 'response.refusal.delta') {
           emitStart(emitted);
-          if (typeof data.delta === 'string') emitted.push({ type: 'text_delta', delta: data.delta });
+          if (typeof data.delta === 'string') {
+            if (data.delta.length > 0) streamedText = true;
+            emitted.push({ type: 'text_delta', delta: data.delta });
+          }
           continue;
         }
 
@@ -502,6 +507,13 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           usage = mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses'));
           emitCompletedResponseOutput(response.output, toolCalls, toolOutputIndexes);
           emitStart(emitted);
+          if (!streamedText) {
+            const terminalText = extractCompletedResponseText(response);
+            if (terminalText.length > 0) {
+              streamedText = true;
+              emitted.push({ type: 'text_delta', delta: terminalText });
+            }
+          }
           emitted.push({
             type: 'response_done',
             id: responseId,
@@ -1217,6 +1229,20 @@ function responseError(failure: unknown): CanonicalStreamEvent {
   const error = objectValue(body.error);
   const code = [error.code, error.type, body.code].find((value) => typeof value === 'string');
   return { type: 'response_error', message: extractErrorMessage(body), code: typeof code === 'string' ? code : null };
+}
+
+function extractCompletedResponseText(response: Record<string, unknown>): string {
+  const items = Array.isArray(response.output) ? response.output : [];
+  const parts: string[] = [];
+  for (const rawItem of items) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as Record<string, unknown>;
+    if (item.type !== 'message') continue;
+    const text = textFromResponsesContent(item.content);
+    if (text.length > 0) parts.push(text);
+  }
+  if (parts.length > 0) return parts.join('\n');
+  return typeof response.output_text === 'string' ? response.output_text : '';
 }
 
 function emitCompletedResponseOutput(

@@ -31,8 +31,8 @@ export interface ServiceApiResponseTransformOptions {
 export interface ServiceApiResponseTransformResult {
   response: SerializedHttpResponse;
   /**
-   * Present when the adapter judged a translated Responses answer: true when the
-   * model stopped normally with no text and no tool call (`endedWithoutAnswer`).
+   * Present for any translated 2xx JSON answer: true when the model stopped with no text
+   * and no tool call under a normal finish reason (`endedWithoutAnswer`).
    */
   noAnswer?: boolean;
 }
@@ -87,7 +87,7 @@ export function transformResponseWithOutcome(
   const { reasoning: _reasoning, reasoningModel: _reasoningModel, ...withoutReasoning } = normalized;
   const canonical: CanonicalLlmResponse = options.includeReasoning === true ? normalized : withoutReasoning;
   const body = render(canonical);
-  const noAnswer = options.to === 'openai-responses' && response.statusCode < 300
+  const noAnswer = response.statusCode < 300
     ? canonicalEndedWithoutAnswer(canonical)
     : undefined;
 
@@ -96,7 +96,7 @@ export function transformResponseWithOutcome(
       response: {
         ...response,
         headers: streamHeaders(response.headers),
-        body: renderCanonicalResponseStream(options.to, body, canonical, noAnswer === true),
+        body: renderCanonicalResponseStream(options.to, body, canonical, options.to === 'openai-responses' && noAnswer === true),
       },
       ...(noAnswer !== undefined ? { noAnswer } : {}),
     };

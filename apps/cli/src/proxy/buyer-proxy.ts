@@ -179,7 +179,7 @@ import {
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
 import { EmptyAnswerMemory } from './empty-answer-memory.js'
-import { classifySellerStream, inspectAnswerContent, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
 import type { CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
@@ -6106,7 +6106,6 @@ export class BuyerProxy {
     // another seller, the seller's health, and the reply itself.
     const finishBufferedResponse = (
       response: SerializedHttpResponse,
-      upstream: SerializedHttpResponse,
       { telemetry, latencyMs, sellerMs, modelNotFound, responseFault, isVideo, adaptedNoAnswer }: {
         telemetry: ResponseTelemetry
         latencyMs: number
@@ -6119,15 +6118,13 @@ export class BuyerProxy {
       },
     ): PeerDispatchResult => {
       const responseHeaders = attachAntseedTelemetryHeaders(response.headers, selectedPeer, telemetry, requestForPeer.requestId, latencyMs)
-      // A translated Responses reply follows the adapter's canonical no-answer verdict
-      // (`endedWithoutAnswer`); native and other replies use the raw emptiness check, vetoed
-      // only when the upstream body positively identifies an answer or legitimate stop (so an
-      // unrecognised upstream shape like `{ choices: [] }` cannot suppress a known empty reply).
+      // Translated 2xx JSON replies follow the adapter's canonical no-answer verdict
+      // (`endedWithoutAnswer`), matching streamed translations; native and non-JSON replies
+      // keep the raw emptiness check.
       const recognizedEmptyAnswer = response.statusCode < 300 && !isVideo && (
         adaptedNoAnswer !== undefined
           ? adaptedNoAnswer
           : isEmptyAnswer(response.headers['content-type'], response.body)
-            && (upstream === response || inspectAnswerContent(upstream.headers['content-type'], upstream.body) !== 'answered')
       )
       // Remember the seller whenever it answered empty, whether held back for retry or sent to the client.
       if (recognizedEmptyAnswer) onNoAnswer()
@@ -6152,32 +6149,6 @@ export class BuyerProxy {
       // neither retried nor counted against the seller, as before.
       const bodiless = !isVideo && isBodilessCompletion(response.statusCode, response.body, requestForPeer.path)
       return { done: true, emptyAnswer: recognizedEmptyAnswer, ...(bodiless ? { clientAnswer: 'empty' as const } : {}) }
-    }
-    // Prepares a seller's response for the client across both the buffered and streamed-fallback paths.
-    const prepareClientResponse = (
-      upstream: SerializedHttpResponse,
-      allowTranslation: boolean,
-    ): { response: SerializedHttpResponse; freeTierRefusal: SerializedHttpResponse | null; adaptedNoAnswer: boolean | undefined } => {
-      let prepared = adaptBuyerFaultErrorResponse(upstream, requestProtocol)
-      const freeTierRefusal = adaptFreeTierRefusal(prepared)
-      prepared = freeTierRefusal ?? adaptPeerResponse(prepared)
-      let adaptedNoAnswer: boolean | undefined
-      if (
-        allowTranslation
-        && !freeTierRefusal
-        && adaptResponse
-        && prepared.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() !== 'buyer'
-      ) {
-        const adapted = adaptResponse(prepared)
-        prepared = adapted.response
-        adaptedNoAnswer = adapted.noAnswer
-      }
-      prepared = adaptOpenAICompatibleErrorResponse(prepared, requestProtocol)
-      prepared = this._withFriendlyUploadLimitError(prepared, requestForPeer.body.length, requestedService)
-      if (prepared.statusCode === 402) {
-        prepared = inject402PeerId(prepared, selectedPeer.peerId)
-      }
-      return { response: prepared, freeTierRefusal, adaptedNoAnswer }
     }
 
     if (selectedRoutePlan.selection?.requiresTransform) {
@@ -6296,6 +6267,32 @@ export class BuyerProxy {
       isFreeTierExhaustedResponse(response)
         ? adaptPeerFaultErrorResponse(response, requestProtocol, { pinned, peerId: selectedPeer.peerId })
         : null
+    // Prepares a seller's response for the client across both the buffered and streamed-fallback paths.
+    const prepareClientResponse = (
+      upstream: SerializedHttpResponse,
+      allowTranslation: boolean,
+    ): { response: SerializedHttpResponse; freeTierRefusal: SerializedHttpResponse | null; adaptedNoAnswer: boolean | undefined } => {
+      let prepared = adaptBuyerFaultErrorResponse(upstream, requestProtocol)
+      const freeTierRefusal = adaptFreeTierRefusal(prepared)
+      prepared = freeTierRefusal ?? adaptPeerResponse(prepared)
+      let adaptedNoAnswer: boolean | undefined
+      if (
+        allowTranslation
+        && !freeTierRefusal
+        && adaptResponse
+        && prepared.headers[ANTSEED_FAULT_ATTRIBUTION_HEADER]?.toLowerCase() !== 'buyer'
+      ) {
+        const adapted = adaptResponse(prepared)
+        prepared = adapted.response
+        adaptedNoAnswer = adapted.noAnswer
+      }
+      prepared = adaptOpenAICompatibleErrorResponse(prepared, requestProtocol)
+      prepared = this._withFriendlyUploadLimitError(prepared, requestForPeer.body.length, requestedService)
+      if (prepared.statusCode === 402) {
+        prepared = inject402PeerId(prepared, selectedPeer.peerId)
+      }
+      return { response: prepared, freeTierRefusal, adaptedNoAnswer }
+    }
     const startTime = Date.now()
     const sellerClock = createSellerAttemptClock(startTime, requestSignal, attemptTimeoutMs)
     const nodeRequestOptions = {
@@ -6526,7 +6523,7 @@ export class BuyerProxy {
         }
 
         // Non-streamed response — check if retryable
-        return finishBufferedResponse(responseForClient, response, {
+        return finishBufferedResponse(responseForClient, {
           telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(finishedAt), modelNotFound, responseFault, isVideo: false, adaptedNoAnswer,
         })
       } else {
@@ -6600,7 +6597,7 @@ export class BuyerProxy {
           this._recordPeerResponseHealth(selectedPeer.peerId, healthStatusFor(response), requestForPeer.path)
         }
 
-        return finishBufferedResponse(response, upstreamResponse, {
+        return finishBufferedResponse(response, {
           telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute), adaptedNoAnswer,
         })
       }

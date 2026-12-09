@@ -211,13 +211,12 @@ export function streamAnswerState(contentType: string | undefined, body: Uint8Ar
 }
 
 /**
- * Classifies a 2xx inference response body for empty-answer checks: `'empty'` when it is a
- * recognised shape with no text, refusal or tool call and not cut at the output cap, `'answered'`
- * when it positively carries an answer or a legitimate output-cap/refusal stop, or `'unrecognised'`
- * when the shape is unknown (e.g. `{ choices: [] }`) or exceeds the inspection cap.
+ * True when a 2xx inference response carried no text, no refusal and no tool call. A
+ * response cut off at the output cap is not judged: the request's own
+ * max_tokens may have caused it.
  */
-export function inspectAnswerContent(contentType: string | undefined, body: Uint8Array): 'answered' | 'empty' | 'unrecognised' {
-  if (body.length > MAX_INSPECTED_ANSWER_BYTES) return 'unrecognised'
+export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array): boolean {
+  if (body.length > MAX_INSPECTED_ANSWER_BYTES) return false
   const content = new AnswerContent()
   const text = Buffer.from(body).toString('utf8')
   if ((contentType ?? '').toLowerCase().includes('text/event-stream')) {
@@ -238,20 +237,10 @@ export function inspectAnswerContent(contentType: string | undefined, body: Uint
       const parsed = asObject(JSON.parse(text))
       if (parsed) content.feed(parsed)
     } catch {
-      return 'unrecognised'
+      return false
     }
   }
-  if (!content.recognised) return 'unrecognised'
-  return content.answered || content.truncated ? 'answered' : 'empty'
-}
-
-/**
- * True when a 2xx inference response carried no text, no refusal and no tool call. A
- * response cut off at the output cap is not judged: the request's own
- * max_tokens may have caused it.
- */
-export function isEmptyAnswer(contentType: string | undefined, body: Uint8Array): boolean {
-  return inspectAnswerContent(contentType, body) === 'empty'
+  return content.recognised && !content.answered && !content.truncated
 }
 
 const STREAM_ERROR_TAIL_BYTES = 256 * 1024

@@ -27,8 +27,9 @@ export interface StreamingResponseAdapter {
    */
   finished?(): boolean;
   /**
-   * Structured terminal outcome of the translated stream in the client's protocol, or `null`
-   * until the stream has ended.
+   * Canonical terminal verdict of the translated stream, or `null` until the stream has ended.
+   * For a Responses client `'no_answer'` ends the stream as `response.failed`; Messages and
+   * Chat Completions clients still receive their normal closing frames.
    */
   outcome?(): StreamingResponseOutcome | null;
 }
@@ -746,6 +747,23 @@ export function openAIResponsesUsage(usage: ReportedUsage): Record<string, unkno
       : {}),
     ...reasoningUsageFields(usage, 'openai-responses'),
   };
+}
+
+/** Extracts visible text and refusal text from a Responses message `content` array or string. */
+export function textFromResponsesContent(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value)) return '';
+  return value
+    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
+    .map((part) => (
+      typeof part.text === 'string'
+        ? part.text
+        : typeof part.refusal === 'string'
+          ? part.refusal
+          : ''
+    ))
+    .filter((text) => text.length > 0)
+    .join('\n');
 }
 
 export function mapFinishReasonToAnthropicStopReason(value: unknown): string | null {
