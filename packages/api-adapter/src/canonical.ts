@@ -986,17 +986,15 @@ interface InstructionMessage {
 }
 
 /**
- * Both OpenAI protocols can send instructions as messages, anywhere in the
- * conversation. For every target the hub keeps them in one string, in the order
- * sent, at the head of the request: the only place all three protocols can hold
- * them, since Anthropic's `system` has no position among the turns. An
- * instruction added mid-session changes that head, which costs one
- * prompt-cache miss.
+ * Both OpenAI protocols can send instructions as messages, anywhere among the
+ * turns. The hub joins them, in the order sent, at the head of the request: the
+ * one place every target can hold them, since Anthropic's `system` has no
+ * position among the turns. One added mid-session changes that head, which
+ * costs one prompt-cache miss.
  *
  * Instructions that end the request after an assistant turn, or make up all of
- * it, are what the model has to answer. Moved to the head, they would leave no
- * turn to answer, so they stay at the end as user turns. A message that carries
- * nothing, such as an empty user message, is no turn to answer.
+ * it, are what the model answers, so they stay at the end as user turns. An
+ * empty message is no turn to answer.
  */
 function placeInstructionMessages(request: CanonicalLlmRequest, messages: InstructionMessage[]): void {
   let end = request.input.length;

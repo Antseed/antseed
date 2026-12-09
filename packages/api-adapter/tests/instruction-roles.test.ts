@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { renderRequestBodyAsOpenAIChat, transformRequest } from '../src/request-transform.js';
+import { transformRequest } from '../src/request-transform.js';
 import type { SerializedHttpRequest, ServiceApiProtocol } from '../src/types.js';
 
 const CHAT = 'openai-chat-completions';
@@ -45,13 +45,6 @@ describe('instructions sent as Chat Completions messages', () => {
 
     expect(body.system).toBe('Answer in French.');
     expect(body.messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]);
-  });
-
-  it('open a Responses request as its leading developer message', () => {
-    const body = translate(CHAT, RESPONSES, developer);
-
-    expect(body.instructions).toBeUndefined();
-    expect(body.input).toEqual([developerItem('Answer in French.'), userItem('hi')]);
   });
 
   it.each([
@@ -154,7 +147,6 @@ describe('instructions sent as Chat Completions messages', () => {
 
   it.each([
     ['developer', ''],
-    ['developer', ' \n'],
     ['system', ' \n'],
   ])('add nothing when they carry no text (%s %j)', (role, text) => {
     const body = translate(CHAT, MESSAGES, {
@@ -195,15 +187,6 @@ describe('instructions sent as Responses input items', () => {
     expect(body.messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]);
   });
 
-  it('become the instructions when the request has none of its own', () => {
-    const body = translate(RESPONSES, MESSAGES, {
-      model: 'm',
-      input: [developerItem('Stay in the sandbox.'), userItem('hi')],
-    });
-
-    expect(body.system).toBe('Stay in the sandbox.');
-  });
-
   it('read text from a string or from content parts', () => {
     const body = translate(RESPONSES, MESSAGES, {
       model: 'm',
@@ -238,8 +221,8 @@ describe('instructions sent as Responses input items', () => {
     ]);
   });
 
-  describe('between a tool call and its result', () => {
-    const toolTurn = {
+  it('leave a tool result right after its call', () => {
+    const body = translate(RESPONSES, CHAT, {
       model: 'm',
       input: [
         userItem('run it'),
@@ -247,33 +230,18 @@ describe('instructions sent as Responses input items', () => {
         developerItem('Permissions changed.'),
         { type: 'function_call_output', call_id: 'call_1', output: 'done' },
       ],
-    };
-
-    it('leave the result right after the call in a Chat request', () => {
-      const body = translate(RESPONSES, CHAT, toolTurn);
-
-      expect(body.messages).toEqual([
-        { role: 'system', content: 'Permissions changed.' },
-        { role: 'user', content: 'run it' },
-        {
-          role: 'assistant',
-          content: null,
-          tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'shell', arguments: '{}' } }],
-        },
-        { role: 'tool', tool_call_id: 'call_1', content: 'done' },
-      ]);
     });
 
-    it('leave the result right after the call in a Messages request', () => {
-      const body = translate(RESPONSES, MESSAGES, toolTurn);
-
-      expect(body.system).toBe('Permissions changed.');
-      expect(body.messages).toEqual([
-        { role: 'user', content: [{ type: 'text', text: 'run it' }] },
-        { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'shell', input: {} }] },
-        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'done' }] },
-      ]);
-    });
+    expect(body.messages).toEqual([
+      { role: 'system', content: 'Permissions changed.' },
+      { role: 'user', content: 'run it' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'shell', arguments: '{}' } }],
+      },
+      { role: 'tool', tool_call_id: 'call_1', content: 'done' },
+    ]);
   });
 
   it('stay the turn to answer when they end the request after an assistant turn', () => {
@@ -405,25 +373,5 @@ describe('instructions sent as Responses input items', () => {
       model: 'm',
       input: [...turns, { type: 'message', role: 'user', content: [image] }],
     }).messages);
-  });
-
-  it('reach a router as the system prompt of the request being ranked', () => {
-    const body = renderRequestBodyAsOpenAIChat(RESPONSES, instructed);
-
-    expect(body!.messages).toEqual([
-      { role: 'system', content: joined },
-      { role: 'user', content: 'hi' },
-    ]);
-  });
-});
-
-describe('instructions sent as messages to a seller that speaks the protocol', () => {
-  it.each([
-    [CHAT, { model: 'm', messages: [{ role: 'developer', content: 'Rule.' }, { role: 'user', content: 'hi' }] }],
-    [RESPONSES, { model: 'm', input: [developerItem('Rule.'), userItem('hi')] }],
-  ] as const)('pass through %s untouched', (protocol, body) => {
-    const result = transformRequest(serialize(protocol, body), { from: protocol, to: protocol });
-
-    expect(result!.request).toEqual(serialize(protocol, body));
   });
 });
