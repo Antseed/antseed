@@ -5,13 +5,17 @@
  * the client, this writes the adapter's keep-alive event, an event the client's protocol defines that
  * changes nothing in the answer.
  *
- * It only writes to the client: the seller's stream, and the node's own stall detection on it, are
- * untouched. After `maxSilenceMs` without a seller byte it stops, so a seller that died mid-answer is left
- * to the client's own idle timeout, as before; the next seller byte starts it again.
+ * Seller activity and client writes are tracked separately: seller frames that translate to no client
+ * output still reset the `maxSilenceMs` seller-silence ceiling (matching the buyer/relay stream idle
+ * timeout) without delaying the next client keep-alive. After `maxSilenceMs` without a seller byte it
+ * stops, so a seller that died mid-answer is left to the client's own idle timeout; the next seller
+ * byte starts it again.
  */
 export interface StreamKeepAlive {
-  /** Something was just written to the client: the silence starts again. */
-  touch(): void
+  /** Bytes arrived from the seller: reset the silence ceiling without delaying the next client keep-alive. */
+  sellerActivity(): void
+  /** Bytes were written to the client: the next keep-alive waits a full interval. */
+  clientWrite(): void
   /** The stream ended: nothing more is written. */
   stop(): void
 }
@@ -42,7 +46,10 @@ export function startStreamKeepAlive(
       if (stopped) return
       if (Date.now() - silentSince >= maxSilenceMs) return
       const bytes = keepAlive()
-      if (bytes && bytes.length > 0 && !write(bytes)) return
+      if (bytes && bytes.length > 0 && !write(bytes)) {
+        stopped = true
+        return
+      }
       arm()
     }, intervalMs)
     timer.unref?.()
@@ -50,8 +57,11 @@ export function startStreamKeepAlive(
 
   arm()
   return {
-    touch() {
+    sellerActivity() {
       silentSince = Date.now()
+      if (!timer) arm()
+    },
+    clientWrite() {
       arm()
     },
     stop() {

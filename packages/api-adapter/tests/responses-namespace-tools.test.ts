@@ -309,4 +309,21 @@ describe('parallel_tool_calls and a Messages seller or client', () => {
     expect(chat.parallel_tool_calls).toBe(false);
     expect(chat.tool_choice).toBe('auto');
   });
+
+  it('reserves retired plain function names from replayed history so a new namespaced tool does not collide with them', () => {
+    const { chat, namespacedTools } = translate(request(
+      [{ type: 'namespace', name: 'web', tools: [fn('search')] }],
+      {
+        input: [
+          { type: 'message', role: 'user', content: 'Look it up.' },
+          { type: 'function_call', call_id: 'call_old', name: 'search', arguments: '{"q":"old"}' },
+          { type: 'function_call_output', call_id: 'call_old', output: 'old result' },
+        ],
+      },
+    ));
+    expect(toolNames(chat)).toEqual(['web__search']);
+    expect(namespacedTools).toEqual({ web__search: { namespace: 'web', name: 'search' } });
+    const historyCall = chat.messages.find((m: Json) => m.role === 'assistant')?.tool_calls?.[0];
+    expect(historyCall?.function.name).toBe('search');
+  });
 });

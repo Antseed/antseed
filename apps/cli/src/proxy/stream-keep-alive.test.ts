@@ -18,10 +18,27 @@ test('keep-alives stop once the seller has been silent past the ceiling, and sta
   const lastWrite = writes.at(-1)!
   assert.ok(Date.now() - lastWrite >= 200, 'no keep-alive in the last 200 ms of the silence')
 
-  keepAlive.touch()
+  keepAlive.sellerActivity()
   await sleep(100)
   assert.ok(writes.length > duringSilence, 'a seller byte starts the keep-alives again')
   keepAlive.stop()
+})
+
+test('seller activity resets the silence ceiling without delaying client keep-alives', async () => {
+  const writes: number[] = []
+  const keepAlive = startStreamKeepAlive(() => new Uint8Array([1]), () => {
+    writes.push(Date.now())
+    return true
+  }, 40, 100)
+
+  // Seller sends frames every 20 ms (translating to no client bytes) for 260 ms — well past the 100 ms silence ceiling.
+  for (let i = 0; i < 13; i++) {
+    await sleep(20)
+    keepAlive.sellerActivity()
+  }
+  keepAlive.stop()
+  // Client still received keep-alives throughout, past the 100 ms ceiling.
+  assert.ok(writes.length >= 4, `expected at least 4 keep-alives across 260 ms of active seller frames, got ${writes.length}`)
 })
 
 test('keep-alives go on through a silence shorter than the ceiling', async () => {

@@ -96,8 +96,9 @@ describe('a keep-alive in a translated Messages stream', () => {
 });
 
 describe('a keep-alive in a translated Chat Completions stream', () => {
-  it('is never sent: Chat Completions defines no keep-alive event', () => {
+  it('is never exposed: Chat Completions defines no keep-alive event', () => {
     const adapter = createStreamingAdapter({ from: 'anthropic-messages', to: 'openai-chat-completions' })!;
+    expect(adapter.keepAlive).toBeUndefined();
     feed(adapter, `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', model: 'm', usage: { input_tokens: 1, output_tokens: 0 } } })}\n\n`);
     expect(keepAlive(adapter)).toBeNull();
   });
@@ -110,6 +111,21 @@ describe('a chat seller that opens with only the assistant role, then pauses', (
       const opened = feed(adapter, frame({ role: 'assistant', content: '' }));
       expect(events(opened).map((e) => e.event)[0]).toBe(to === 'openai-responses' ? 'response.created' : 'message_start');
       expect(keepAlive(adapter)).not.toBeNull();
+    });
+
+    it(`preserves real id and model for ${to} when the opening role-only frame lacks metadata`, () => {
+      const adapter = adapterFor(to);
+      const opening = feed(adapter, `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`);
+      expect(opening).toBe('');
+      const content = feed(adapter, `data: ${JSON.stringify({ id: 'chatcmpl-real', model: 'real-model', choices: [{ index: 0, delta: { content: 'Hi' }, finish_reason: null }] })}\n\n`);
+      const first = events(content)[0]!;
+      if (to === 'openai-responses') {
+        expect(first.event).toBe('response.created');
+        expect(first.data.response).toMatchObject({ id: 'chatcmpl-real', model: 'real-model' });
+      } else {
+        expect(first.event).toBe('message_start');
+        expect(first.data.message).toMatchObject({ id: 'chatcmpl-real', model: 'real-model' });
+      }
     });
   }
 });

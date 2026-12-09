@@ -115,6 +115,7 @@ export function createStreamingAdapter(
   // Only a Chat Completions server leaks think markup into the answer; other sellers' text is the answer.
   const thinkMarkup = options.from === 'openai-chat-completions' ? createLeadingThinkMarkupFilter() : null;
 
+  const renderKeepAlive = renderer.keepAlive;
   return {
     adaptStart: makeStreamingStartResponse,
     adaptChunk(chunk) {
@@ -122,7 +123,7 @@ export function createStreamingAdapter(
       const events = withCutToolCall(thinkMarkup ? withoutLeadingThinkMarkup(fed, thinkMarkup) : fed, options.maxOutputTokens);
       return renderer.render(events, chunk);
     },
-    keepAlive: () => renderer.keepAlive?.() ?? null,
+    ...(renderKeepAlive ? { keepAlive: () => renderKeepAlive() } : {}),
   };
 }
 

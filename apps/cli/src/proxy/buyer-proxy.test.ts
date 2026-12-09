@@ -4967,6 +4967,42 @@ test('a translated stream whose seller sends its opening event with the headers 
   assert.equal(names.at(-1), 'response.completed')
 })
 
+test('a translated stream flushes HTTP headers on start even before the seller sends its first event', async () => {
+  const peer = makePeer('a', ['openai'])
+  peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }
+  const proxy = makeBuyerProxyWithPeers([peer], [peer], null, undefined, undefined, undefined, { streamKeepAliveMs: 100 })
+  let flushedBeforeFirstChunk = false
+  let flushed = false
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('not buffered') }
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: { requestId: string },
+    callbacks: { onResponseStart: (...args: unknown[]) => void; onResponseChunk: (chunk: unknown) => void },
+  ) => {
+    const headers = { 'content-type': 'text/event-stream' }
+    callbacks.onResponseStart({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    flushedBeforeFirstChunk = flushed
+    const frame = (delta: Record<string, unknown>, finish: string | null = null) => Buffer.from(`data: ${JSON.stringify({
+      id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'model-a', choices: [{ index: 0, delta, finish_reason: finish }],
+    })}\n\n`)
+    callbacks.onResponseChunk({ requestId: request.requestId, data: frame({ role: 'assistant', content: 'Hi' }), done: false })
+    callbacks.onResponseChunk({ requestId: request.requestId, data: frame({}, 'stop'), done: false })
+    callbacks.onResponseChunk({ requestId: request.requestId, data: Buffer.from('data: [DONE]\n\n'), done: true })
+    return { requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }
+  }
+
+  const res = makeProxyResponse() as ReturnType<typeof makeProxyResponse> & { flushHeaders?: () => void }
+  res.flushHeaders = () => { flushed = true }
+  await (proxy as any)._handleRequest(makeProxyRequest({
+    path: '/v1/responses',
+    headers: { 'x-antseed-pin-peer': peer.peerId },
+    body: { model: 'model-a', stream: true, input: 'hi' },
+  }), res)
+
+  assert.equal(res.statusCode, 200)
+  assert.equal(flushedBeforeFirstChunk, true)
+})
+
 test('a tool call the output cap cut is reported cut, even when a chat seller calls it finished', async () => {
   const peer = makePeer('a', ['openai'])
   peer.providerServiceApiProtocols = { openai: { services: { 'model-a': ['openai-chat-completions'] } } }

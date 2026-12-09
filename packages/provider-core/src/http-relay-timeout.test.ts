@@ -306,6 +306,64 @@ describe('HttpRelay response-body deadlines', () => {
       expect(relay.getActiveCount()).toBe(0);
     });
   });
+
+  it('allows an open SSE stream to pause for 15 minutes under default timeouts while bounding headers at 5 minutes and SSE silence at 20 minutes', async () => {
+    vi.useFakeTimers();
+    const defaultConfig: RelayConfig = {
+      baseUrl: 'https://upstream.invalid',
+      authHeaderName: 'authorization',
+      authHeaderValue: 'Bearer test-only',
+      allowedServices: ['test-model'],
+      maxConcurrency: 2,
+    };
+
+    // 1. Open SSE stream survives a 15-minute silence between chunks.
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => new Response(new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c;
+        init?.signal?.addEventListener('abort', () => c.error(init.signal?.reason));
+      },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } })));
+
+    const chunks: SerializedHttpResponseChunk[] = [];
+    const relay = new HttpRelay(defaultConfig, {
+      onResponse: () => undefined,
+      onResponseChunk: (chunk) => { chunks.push(chunk); },
+    });
+    const alive = relay.handleRequest(request('slow-sse'));
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    controller.enqueue(new TextEncoder().encode('data: {"ok":true}\n\n'));
+    controller.close();
+    await alive;
+    const aliveText = chunks.map((c) => new TextDecoder().decode(c.data)).join('');
+    expect(aliveText).toContain('"ok":true');
+    expect(aliveText).not.toContain('timed out');
+
+    // 2. Open SSE stream silent for 20 minutes times out.
+    const stalledChunks: SerializedHttpResponseChunk[] = [];
+    const relay2 = new HttpRelay(defaultConfig, {
+      onResponse: () => undefined,
+      onResponseChunk: (chunk) => { stalledChunks.push(chunk); },
+    });
+    const stalled = relay2.handleRequest(request('stalled-sse'));
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    await stalled;
+    const stalledText = stalledChunks.map((c) => new TextDecoder().decode(c.data)).join('');
+    expect(stalledText).toContain('timed out after 1200000ms');
+
+    // 3. Headers that never arrive still time out after 5 minutes.
+    vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+    })));
+    const headerResponses: SerializedHttpResponse[] = [];
+    const relay3 = new HttpRelay(defaultConfig, { onResponse: (res) => { headerResponses.push(res); } });
+    const stalledHeaders = relay3.handleRequest(request('stalled-headers'));
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    await stalledHeaders;
+    expect(headerResponses[0]?.statusCode).toBe(502);
+    expect(new TextDecoder().decode(headerResponses[0]?.body)).toContain('timed out after 300000ms');
+  });
 });
 
 describe('HttpRelay redirects', () => {

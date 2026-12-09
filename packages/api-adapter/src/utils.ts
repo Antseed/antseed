@@ -766,6 +766,7 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
   if (value === 'stop') return 'end_turn';
   if (value === 'length') return 'max_tokens';
   if (value === 'tool_calls' || value === 'function_call') return 'tool_use';
+  if (value === 'content_filter') return 'refusal';
   return value;
 }
 
@@ -901,6 +902,8 @@ export function createChatStreamParser(
   const streamDecoder = new TextDecoder();
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
+  let seenId = false;
+  let seenModel = false;
   let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
@@ -958,8 +961,14 @@ export function createChatStreamParser(
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
         const p = parsed as Record<string, unknown>;
 
-        if (typeof p.id === 'string' && p.id.length > 0) id = p.id;
-        if (typeof p.model === 'string' && p.model.length > 0) model = p.model;
+        if (typeof p.id === 'string' && p.id.length > 0) {
+          id = p.id;
+          seenId = true;
+        }
+        if (typeof p.model === 'string' && p.model.length > 0) {
+          model = p.model;
+          seenModel = true;
+        }
 
         if (p.usage && typeof p.usage === 'object') {
           usage = extractReportedUsage(p, 'openai-chat-completions');
@@ -968,7 +977,7 @@ export function createChatStreamParser(
         const choices = Array.isArray(p.choices) ? p.choices : [];
         const firstChoice = choices[0] && typeof choices[0] === 'object'
           ? choices[0] as Record<string, unknown> : null;
-        if (firstChoice) callbacks.onChoice?.();
+        if (firstChoice && seenId && seenModel) callbacks.onChoice?.();
         const delta = firstChoice?.delta && typeof firstChoice.delta === 'object'
           ? firstChoice.delta as Record<string, unknown> : null;
 

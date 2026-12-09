@@ -330,4 +330,17 @@ describe('a long think block that does not close', () => {
     expect(pieces.filter((p) => p.kind === 'text').map((p) => p.text).join('')).toBe('Done.');
   });
 
+  it('bounds leading whitespace and scans each whitespace delta once', () => {
+    const filter = createLeadingThinkMarkupFilter();
+    const pieces = [];
+    const started = performance.now();
+    for (let i = 0; i < 40_000; i++) pieces.push(...filter.push(' '));
+    // Flushes as text once the leading-whitespace bound is crossed, without waiting for end().
+    expect(pieces.length).toBeGreaterThan(0);
+    expect(performance.now() - started).toBeLessThan(500);
+    pieces.push(...filter.push('Hello'), ...filter.end(true));
+    expect(pieces.every((p) => p.kind === 'text')).toBe(true);
+    expect(pieces.map((p) => p.text).join('')).toBe(`${' '.repeat(40_000)}Hello`);
+  });
+
 });

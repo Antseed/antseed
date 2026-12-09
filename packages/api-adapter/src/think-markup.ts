@@ -33,6 +33,12 @@ export interface LeadingThinkMarkupFilter {
 const LEADING_WHITESPACE = /^\s*/;
 
 /**
+ * How much leading whitespace is held while waiting for a possible leaked think tag. Past this bound the
+ * stream is plain text, so whitespace flushes instead of buffering unboundedly.
+ */
+export const MAX_LEADING_WHITESPACE_CHARS = 1_024;
+
+/**
  * How much of an open block is held before it is settled as reasoning. A leaked block this long is the model
  * thinking, not an answer that names the tag; holding it any longer would only delay the client.
  */
@@ -50,6 +56,8 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
   let blockOpening = '';
   // How much of `held` has been searched for the closing tag: each delta is read once, not the block again.
   let searched = 0;
+  // How many leading whitespace characters in `held` have already been scanned while in `start`.
+  let leadingWs = 0;
 
   const afterTag = (rest: string, pieces: ThinkMarkupPiece[]): void => {
     state = 'afterTag';
@@ -86,29 +94,36 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
   };
 
   const atStart = (pieces: ThinkMarkupPiece[]): void => {
-    const start = held.slice(held.match(LEADING_WHITESPACE)![0].length);
+    const start = held.slice(leadingWs);
     for (const tag of THINK_TAGS) {
       if (start.startsWith(`</${tag}>`)) {
         held = '';
         searched = 0;
+        leadingWs = 0;
         afterTag(start.slice(tag.length + 3), pieces);
         return;
       }
       if (start.startsWith(`<${tag}>`)) {
         state = 'block';
         closeTag = `</${tag}>`;
-        blockOpening = held.slice(0, held.length - start.length + tag.length + 2);
+        blockOpening = held.slice(0, leadingWs + tag.length + 2);
         held = start.slice(tag.length + 2);
         searched = 0;
+        leadingWs = 0;
         inBlock(pieces);
         return;
       }
     }
-    if (start.length === 0 || THINK_TAGS.some((tag) => `<${tag}>`.startsWith(start) || `</${tag}>`.startsWith(start))) return;
+    if (start.length === 0) {
+      if (held.length <= MAX_LEADING_WHITESPACE_CHARS) return;
+    } else if (THINK_TAGS.some((tag) => `<${tag}>`.startsWith(start) || `</${tag}>`.startsWith(start))) {
+      return;
+    }
     state = 'text';
     pieces.push({ kind: 'text', text: held });
     held = '';
     searched = 0;
+    leadingWs = 0;
   };
 
   return {
@@ -119,6 +134,9 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       if (state === 'afterTag') {
         afterTag(delta, pieces);
         return pieces;
+      }
+      if (state === 'start' && leadingWs === held.length) {
+        leadingWs += delta.match(LEADING_WHITESPACE)![0].length;
       }
       held += delta;
       if (state === 'block' || state === 'thinking') inBlock(pieces);
@@ -138,6 +156,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       const text = held;
       held = '';
       searched = 0;
+      leadingWs = 0;
       return [{ kind: 'text', text }];
     },
     end(turnEnded) {
@@ -146,6 +165,7 @@ export function createLeadingThinkMarkupFilter(): LeadingThinkMarkupFilter {
       const rest = asText ? blockOpening + held : held;
       held = '';
       searched = 0;
+      leadingWs = 0;
       blockOpening = '';
       if (rest.length === 0) return [];
       return [{ kind: open && !asText ? 'reasoning' : 'text', text: rest }];

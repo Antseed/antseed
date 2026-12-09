@@ -799,4 +799,53 @@ describe('BuyerRequestHandler seller timing', () => {
     expect(removeListener).toHaveBeenCalledWith('abort', expect.any(Function));
     expect(connection.off).toHaveBeenCalledWith('stateChange', expect.any(Function));
   });
+
+  it('keeps an open stream alive through a 15-minute seller pause and times it out after 20 minutes of silence', async () => {
+    vi.useFakeTimers();
+    const { negotiator, connection } = makeHandler([]);
+    let deliverChunk: ((chunk: { requestId: string; data: Uint8Array; done: boolean }) => void) | null = null;
+    const cancelProxyRequest = vi.fn();
+    const sendProxyRequest = vi.fn((
+      req: SerializedHttpRequest,
+      onResponse: ProxyAnswer,
+      onChunk?: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void,
+    ) => {
+      onResponse({ requestId: req.requestId, statusCode: 200, headers: { 'content-type': 'text/event-stream' }, body: new Uint8Array() }, { streamingStart: true });
+      deliverChunk = onChunk ?? null;
+    });
+    const handler = new BuyerRequestHandler({ requestTimeoutMs: 5 * 60_000 }, {
+      localPeerId: toPeerId('4'.repeat(40)),
+      negotiator: negotiator as never,
+      verificationStorage: null,
+      verificationSampler: null,
+      getConnection: async () => connection as never,
+      getMux: () => ({ sendProxyRequest, cancelProxyRequest, activeRequestCount: () => 1 } as never),
+      getVerificationMux: () => ({ waitForResponseAuth: vi.fn(() => new Promise(() => {})) } as never),
+      registerPaymentMux: vi.fn(),
+    });
+    const peer: BuyerPeerView = {
+      peerId: toPeerId('6'.repeat(40)),
+      providers: ['openai'],
+      providerServiceApiProtocols: { openai: { services: { 'gpt-4o': ['openai-chat-completions'] } } },
+    };
+    const req: SerializedHttpRequest = {
+      requestId: 'slow-stream-1',
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ model: 'gpt-4o', stream: true, messages: [] })),
+    };
+
+    const finished = handler.sendRequest(peer, req, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
+    deliverChunk!({ requestId: req.requestId, data: Buffer.from('data: [DONE]\n\n'), done: true });
+    expect((await finished).statusCode).toBe(200);
+
+    // A stream silent for the full 20-minute ceiling still times out.
+    const stalled = handler.sendRequest(peer, { ...req, requestId: 'slow-stream-2' }, { onResponseStart: () => {}, onResponseChunk: () => {} });
+    const stalledRejection = expect(stalled).rejects.toThrow(/timed out/);
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    await stalledRejection;
+    expect(cancelProxyRequest).toHaveBeenCalledWith('slow-stream-2');
+  });
 });

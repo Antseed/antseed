@@ -6406,7 +6406,7 @@ export class BuyerProxy {
           if (bytes.length === 0) return
           res.write(Buffer.from(bytes))
           clientTracker?.feed(bytes)
-          keepAlive?.touch()
+          keepAlive?.clientWrite()
         }
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
@@ -6433,14 +6433,22 @@ export class BuyerProxy {
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
             if (streamResponseAdapter) clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
             res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
-            writeToClient(adaptedStartResponse.body)
+            let wroteStartBytes = false
+            if (adaptedStartResponse.body.length > 0) {
+              writeToClient(adaptedStartResponse.body)
+              wroteStartBytes = true
+            }
             // A seller's first SSE bytes can come with the start response (a Messages seller's message_start).
             // A translated stream reads them like any chunk, so its client stream opens now, not at the next chunk.
             if (streamResponseAdapter && startResponse.body.length > 0) {
               for (const adaptedChunk of streamResponseAdapter.adaptChunk({ requestId: startResponse.requestId, data: startResponse.body, done: false })) {
-                writeToClient(adaptedChunk.data)
+                if (adaptedChunk.data.length > 0) {
+                  writeToClient(adaptedChunk.data)
+                  wroteStartBytes = true
+                }
               }
             }
+            if (!wroteStartBytes) res.flushHeaders?.()
             tracker.feed(startResponse.body)
             const adapterKeepAlive = streamResponseAdapter?.keepAlive?.bind(streamResponseAdapter)
             if (adapterKeepAlive) {
@@ -6455,6 +6463,7 @@ export class BuyerProxy {
             const started = stream.start
             if (!started) return
             this._markModelActivity()
+            if (chunk.data.length > 0) keepAlive?.sellerActivity()
             if (!streamResponseAdapter) {
               writeToClient(chunk.data)
             } else {

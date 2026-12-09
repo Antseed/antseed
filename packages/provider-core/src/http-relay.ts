@@ -8,6 +8,8 @@ import { pinnedUpstreamModel } from './pinned-upstream-model.js';
 import { serviceAliasKey } from './service-alias.js';
 
 export const DEFAULT_HTTP_TIMEOUT_MS = 5 * 60_000;
+/** Idle timeout between SSE chunks once an upstream stream has started, aligned with buyer stream keep-alive. */
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 20 * 60_000;
 
 /** OpenAI Chat Completions or legacy Completions, at whatever prefix an upstream serves them. */
 const COMPLETIONS_PATH = /^[^?]*\/(?:chat\/)?completions\/?(?:\?|$)/i;
@@ -28,6 +30,8 @@ export interface RelayConfig {
   allowedServices: string[];
   /** Timeout awaiting upstream headers or further response-body data, not a total stream-duration limit. */
   timeoutMs?: number;
+  /** Idle timeout between SSE chunks once a stream has started. Defaults to `timeoutMs` when configured, or `DEFAULT_STREAM_IDLE_TIMEOUT_MS`. */
+  streamIdleTimeoutMs?: number;
   /** Lowercase header-name prefixes to strip before forwarding upstream. */
   stripHeaderPrefixes?: string[];
   /** Optional lowercase map: announced service -> upstream service. */
@@ -609,12 +613,21 @@ export class HttpRelay {
     const doFetch = async (headers: Record<string, string>): Promise<UpstreamAttempt> => {
       const controller = new AbortController();
       let paused = false;
-      const timeout = setTimeout(() => {
-        if (!paused) controller.abort(new Error(`Upstream request timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      const refreshTimeout = () => {
+      let activeTimeoutMs = timeoutMs;
+      const armTimeout = () => setTimeout(() => {
+        if (!paused) controller.abort(new Error(`Upstream request timed out after ${activeTimeoutMs}ms`));
+      }, activeTimeoutMs);
+      let timeout = armTimeout();
+      const refreshTimeout = (nextMs?: number) => {
         paused = false;
-        if (!controller.signal.aborted) timeout.refresh();
+        if (controller.signal.aborted) return;
+        if (nextMs !== undefined && nextMs !== activeTimeoutMs) {
+          activeTimeoutMs = nextMs;
+          clearTimeout(timeout);
+          timeout = armTimeout();
+          return;
+        }
+        timeout.refresh();
       };
       try {
         const response = await fetch(url, {
@@ -737,6 +750,8 @@ export class HttpRelay {
     const responseHeaders = stripRelayResponseHeaders(fetchResponse);
 
     if (isSSE && fetchResponse.body) {
+      const streamIdleTimeoutMs = this._config.streamIdleTimeoutMs ?? (this._config.timeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS);
+      attempt.refreshTimeout(streamIdleTimeoutMs);
       responseHeaders[ANTSEED_STREAMING_RESPONSE_HEADER] = '1';
       this._callbacks.onResponse({
         requestId: request.requestId,
@@ -811,7 +826,7 @@ interface UpstreamAttempt {
   url: string;
   signal: AbortSignal;
   /** Activity resets the body timeout without capping a healthy stream's duration. */
-  refreshTimeout: () => void;
+  refreshTimeout: (nextMs?: number) => void;
   /** Stop the body timeout until the next `refreshTimeout`, while nothing is being read from the upstream. */
   pauseTimeout: () => void;
   /** Clear the deadline and abort any unread response body before discarding it. */
