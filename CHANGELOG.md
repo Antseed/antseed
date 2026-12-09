@@ -14,6 +14,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - Verifier (`@antseed/antseed-verifier`): raise the minimum `@phala/dcap-qvl` version to `0.5.4` to fix [GHSA-hm75-537v-xx2c](https://github.com/Phala-Network/dcap-qvl/security/advisories/GHSA-hm75-537v-xx2c) in TDX quote verification.
+- CLI (and the desktop and gateway through it): on a busy buyer, a chat's spend, token and request totals (`/_antseed/conversations`) could miss the cost of a long request, once 512 newer requests had been tracked while it ran. The buyer now keeps each request's chat while the request runs and for up to an hour after it ends.
 - CLI: a seller that answers 429 with a `retry-after` of more than 10 seconds, such as a usage limit for this buyer or a used-up free allowance, is no longer asked again two more times, 2 seconds apart, which added about 4 seconds before the request went to the next seller; as the only seller left, its 429 comes back at once. A shorter `retry-after` is retried as before. When a seller asks for more than the buyer waits (2 seconds), automatic routing also remembers the `retry-after` for that buyer identity, the seller's provider and the service, and tries the seller after the others until it passes (at most an hour). A `retry-after` given as an HTTP date is read too. The buyer never waits it out.
 
 ## 2026-12-08 — CLI 0.1.278, Node 0.2.203, Desktop 0.2.110
