@@ -329,4 +329,113 @@ describe('a whole chat answer streamed to a Responses client', () => {
       expect(out).toContain('lookup');
     }
   });
+
+  it('does not duplicate a streamed Responses tool call when terminal output indices shift', () => {
+    const shifted = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_shift', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', id: 'fc_call_1', call_id: 'call_1', name: 'lookup', arguments: '' } })}\n\n`
+      + `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"q":"a"}' })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_shift', model: 'example-model', status: 'completed', output: [{ type: 'function_call', id: 'fc_call_1', call_id: 'call_1', name: 'lookup', arguments: '{"q":"a"}' }], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+
+    const msgAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+    const msgOut = [
+      ...msgAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(shifted), done: false }),
+      ...msgAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    const msgStarts = parseSseBuffer(msgOut).events.filter((e) => e.event === 'content_block_start');
+    expect(msgStarts).toHaveLength(1);
+
+    const chatAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'openai-chat-completions', fallbackModel: 'example-model' })!;
+    const chatOut = [
+      ...chatAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(shifted), done: false }),
+      ...chatAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    const chatToolStarts = parseSseBuffer(chatOut).events
+      .filter((e) => e.data !== '[DONE]')
+      .map((e) => JSON.parse(e.data))
+      .filter((chunk) => chunk.choices?.[0]?.delta?.tool_calls?.[0]?.id);
+    expect(chatToolStarts).toHaveLength(1);
+  });
+
+  it('does not duplicate a whitespace-only message delta before a tool call', () => {
+    const wsBeforeTool = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_ws', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', output_index: 0, delta: '\n' })}\n\n`
+      + `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '' } })}\n\n`
+      + `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ type: 'response.function_call_arguments.delta', output_index: 1, delta: '{}' })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_ws', model: 'example-model', status: 'completed', output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: '\n' }] }, { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{}' }], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+
+    const msgAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+    const msgOut = [
+      ...msgAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(wsBeforeTool), done: false }),
+      ...msgAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    const blockTypes = parseSseBuffer(msgOut).events
+      .filter((e) => e.event === 'content_block_start')
+      .map((e) => JSON.parse(e.data).content_block.type);
+    expect(blockTypes).toEqual(['text', 'tool_use']);
+  });
+
+  it('recovers Responses tool arguments from done events and handles multi-message done-only streams', () => {
+    const argsOnlyInDone = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_args', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '' } })}\n\n`
+      + `event: response.function_call_arguments.done\ndata: ${JSON.stringify({ type: 'response.function_call_arguments.done', output_index: 0, arguments: '{"q":"done"}' })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_args', model: 'example-model', status: 'completed', output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{"q":"done"}' }], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+
+    for (const to of ['anthropic-messages', 'openai-chat-completions'] as const) {
+      const adapter = createStreamingAdapter({ from: 'openai-responses', to, fallbackModel: 'example-model' })!;
+      const out = [
+        ...adapter.adaptChunk({ requestId: 'r', data: encoder.encode(argsOnlyInDone), done: false }),
+        ...adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+      ].map((c) => decoder.decode(c.data)).join('');
+      expect(adapter.outcome!()).toBe('completed');
+      expect(out.match(/\\"q\\":\\"done\\"/g) ?? []).toHaveLength(1);
+    }
+
+    const doneOnlyTool = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_dot', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', id: 'fc_2', call_id: 'call_2', name: 'fetch', arguments: '{"id":2}' } })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_dot', model: 'example-model', status: 'completed', output: [], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+    for (const to of ['anthropic-messages', 'openai-chat-completions'] as const) {
+      const adapter = createStreamingAdapter({ from: 'openai-responses', to, fallbackModel: 'example-model' })!;
+      const out = [
+        ...adapter.adaptChunk({ requestId: 'r', data: encoder.encode(doneOnlyTool), done: false }),
+        ...adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+      ].map((c) => decoder.decode(c.data)).join('');
+      expect(adapter.outcome!()).toBe('completed');
+      expect(out).toContain('fetch');
+      expect(out).toContain('\\"id\\":2');
+    }
+
+    const multiDoneMessages = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_multi', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: { type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'First.' }] } })}\n\n`
+      + `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: 1, item: { type: 'message', id: 'msg_2', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'Second.' }] } })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_multi', model: 'example-model', status: 'completed', output: [], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+    const multiAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+    const multiOut = [
+      ...multiAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(multiDoneMessages), done: false }),
+      ...multiAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    expect(multiAdapter.outcome!()).toBe('completed');
+    expect(multiOut).toContain('First.\\nSecond.');
+
+    const refusalDoneOnly = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_rd', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.refusal.done\ndata: ${JSON.stringify({ type: 'response.refusal.done', output_index: 0, refusal: 'No can do.' })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_rd', model: 'example-model', status: 'completed', output: [], usage: { input_tokens: 5, output_tokens: 3 } } })}\n\n`;
+    const rdAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'openai-chat-completions', fallbackModel: 'example-model' })!;
+    const rdOut = [
+      ...rdAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(refusalDoneOnly), done: false }),
+      ...rdAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    expect(rdAdapter.outcome!()).toBe('completed');
+    expect(rdOut).toContain('No can do.');
+
+    const incompleteWithoutStatus = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_inc', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'Partial' })}\n\n`
+      + `event: response.incomplete\ndata: ${JSON.stringify({ type: 'response.incomplete', response: { id: 'resp_inc', model: 'example-model', incomplete_details: { reason: 'max_output_tokens' }, output: [], usage: { input_tokens: 5, output_tokens: 3 } } })}\n\n`;
+    const incAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+    const incOut = [
+      ...incAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(incompleteWithoutStatus), done: false }),
+      ...incAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    expect(incAdapter.outcome!()).toBe('incomplete');
+    expect(incOut).toContain('"stop_reason":"max_tokens"');
+  });
 });
