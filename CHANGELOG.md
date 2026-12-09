@@ -14,6 +14,7 @@ This project uses selective package publishing. Each release entry lists the pub
 ### Fixed
 
 - Verifier (`@antseed/antseed-verifier`): raise the minimum `@phala/dcap-qvl` version to `0.5.4` to fix [GHSA-hm75-537v-xx2c](https://github.com/Phala-Network/dcap-qvl/security/advisories/GHSA-hm75-537v-xx2c) in TDX quote verification.
+- CLI (and the desktop and gateway through it): on a busy buyer, a chat's spend, token and request totals (`/_antseed/conversations`) could miss the cost of a long request, once 512 newer requests had been tracked while it ran. The buyer now keeps each request's chat while the request runs and for up to an hour after it ends.
 
 ## 2026-12-08 — CLI 0.1.278, Node 0.2.203, Desktop 0.2.110
 
