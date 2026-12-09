@@ -2243,16 +2243,9 @@ export class BuyerProxy {
     // when they all fail. Previews and listings carry no buyer identity of
     // their own, so they show the order without these marks.
     const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
-    const rateLimitedByCandidate = new Map<(typeof ranked)[number], boolean>()
-    const isRateLimited = (candidate: (typeof ranked)[number]): boolean => {
-      if (input.deterministic) return false
-      let limited = rateLimitedByCandidate.get(candidate)
-      if (limited === undefined) {
-        limited = this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)
-        rateLimitedByCandidate.set(candidate, limited)
-      }
-      return limited
-    }
+    const isRateLimited = (candidate: (typeof ranked)[number]): boolean =>
+      !input.deterministic
+      && this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)
     const openChannels = input.openChannels ? input.openChannels() : this._openChannelPeers(request.headers[BUYER_IDENTITY_HEADER])
     // Among the sellers the buyer's limits allow, rank by what this buyer has
     // seen them do: expected cost of a successful answer, spread across the
@@ -2416,7 +2409,6 @@ export class BuyerProxy {
    * `provider`, for this advertised service, and that time has not come.
    */
   private _isRateLimited(buyerIdentity: string | undefined, peerId: string, provider: string, serviceId: string | null, now: number): boolean {
-    if (this._rateLimitedUntil.size === 0) return false
     return this._rateLimitEntry(rateLimitedSellerKey(buyerIdentity, peerId, provider, serviceId), now) !== undefined
   }
 
@@ -5566,8 +5558,9 @@ export class BuyerProxy {
         const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
         // Sellers that asked this buyer to retry later are ordered last and
         // are no fallback to time this one against: it keeps the full timeout.
+        const now = this._now()
         const unmarkedAfter = candidates.slice(index + 1).some((candidate) =>
-          !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, this._now()))
+          !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
         for (let peerAttempt = 0; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
           // A long retry-after from an earlier attempt marks this seller; its answer ends that mark.
           const markAtDispatch = this._rateLimitEntry(rateLimitKey, this._now())
