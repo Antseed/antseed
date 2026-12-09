@@ -47,7 +47,7 @@ export class EmptyAnswerMemory {
     const sellers = this._activeEntry(key, now) ?? new Map<string, number>()
     sellers.delete(seller)
     sellers.set(seller, now)
-    while (sellers.size > MAX_EMPTY_ANSWER_SELLERS_PER_CONVERSATION) {
+    if (sellers.size > MAX_EMPTY_ANSWER_SELLERS_PER_CONVERSATION) {
       const oldest = sellers.keys().next().value
       if (oldest !== undefined) sellers.delete(oldest)
     }

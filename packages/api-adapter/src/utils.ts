@@ -727,7 +727,7 @@ export function openAIResponsesStopReason(
       : {};
     if (details.reason === 'max_output_tokens') return 'length';
     if (details.reason === 'content_filter') return 'content_filter';
-    return null;
+    return typeof details.reason === 'string' && details.reason.length > 0 ? details.reason : null;
   }
 
   return hasToolCalls ? 'tool_calls' : 'stop';

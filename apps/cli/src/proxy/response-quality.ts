@@ -102,7 +102,7 @@ class AnswerContent {
         || hasItems(part['tool_calls']) || asObject(part['audio']) || hasItems(part['images'])) this.answered = true
       if (Array.isArray(part['content']) && part['content'].some((block) => hasText(asObject(block)?.['text']))) this.answered = true
     }
-    if (choice['finish_reason'] === 'length') this.truncated = true
+    this.stopReason(choice['finish_reason'])
   }
 
   /** Anthropic content block (full message or `content_block_start`/`content_block_delta`). */
@@ -125,8 +125,8 @@ class AnswerContent {
 
   stopReason(reason: unknown): void {
     if (reason === 'max_tokens' || reason === 'model_context_window_exceeded' || reason === 'length' || reason === 'max_output_tokens') this.truncated = true
-    // A refusal is the model's answer, even when it carries no text.
-    if (reason === 'refusal') this.answered = true
+    // Explicit non-empty stops (refusal, content filter, stop sequence, pause) are the model's own outcome.
+    if (reason === 'refusal' || reason === 'content_filter' || reason === 'stop_sequence' || reason === 'pause_turn') this.answered = true
   }
 
   feed(event: Json): void {

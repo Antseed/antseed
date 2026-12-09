@@ -34,7 +34,7 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
-import { ConversationStore } from './conversation-store.js'
+import { ConversationStore, conversationId } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
 import { findFailingServiceOffers, resolvePeerRoutePlan } from './routing.js'
@@ -8519,22 +8519,37 @@ test('buffered and streamed non-normal empty stops agree across translated targe
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
   assert.equal((proxy as any)._emptyAnswerSellers.size, 0)
 
-  // Streamed Chat content_filter (empty) to Messages agrees with buffered: seller success, not avoided.
+  // Streamed Chat content_filter (empty) to Messages agrees with buffered: seller success, clears prior avoidance, updates conversation route.
+  const streamFilterSessionId = '88888888-aaaa-4bbb-8ccc-dddddddddddd'
+  const filterConvId = conversationId('claude-code', streamFilterSessionId)
+  const emptyChatStop = `data: ${JSON.stringify({ id: 'chatcmpl-empty', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`
+    + `data: ${JSON.stringify({ id: 'chatcmpl-empty', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`
+    + 'data: [DONE]\n\n'
   const streamedFilterBody = `data: ${JSON.stringify({ id: 'chatcmpl-filter', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`
     + `data: ${JSON.stringify({ id: 'chatcmpl-filter', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: {}, finish_reason: 'content_filter' }] })}\n\n`
     + 'data: [DONE]\n\n'
   attempts.length = 0
-  ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () => streamedFilterBody)
+  let filterTurn = 0
+  ;(proxy as any)._node.sendRequestStream = streamingSellers(attempts, () => (filterTurn++ === 0 ? emptyChatStop : streamedFilterBody))
+  await invokeProxy(proxy, makeProxyRequest({
+    path: '/v1/messages',
+    headers: { accept: 'text/event-stream', 'anthropic-version': '2023-06-01', 'x-claude-code-session-id': streamFilterSessionId, 'x-antseed-pin-peer': cheap.peerId },
+    body: { model: 'gpt-5', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'hi' }] },
+  }))
+  assert.equal((proxy as any)._emptyAnswerSellers.size, 1)
+  const filterSuccessesBefore = sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0
+  attempts.length = 0
   const streamedFilter = await invokeProxy(proxy, makeProxyRequest({
     path: '/v1/messages',
-    headers: { accept: 'text/event-stream', 'anthropic-version': '2023-06-01', 'x-claude-code-session-id': '99999999-aaaa-4bbb-8ccc-dddddddddddd' },
+    headers: { accept: 'text/event-stream', 'anthropic-version': '2023-06-01', 'x-claude-code-session-id': streamFilterSessionId, 'x-antseed-pin-peer': cheap.peerId },
     body: { model: 'gpt-5', max_tokens: 100, stream: true, messages: [{ role: 'user', content: 'hi' }] },
   }))
   assert.equal(streamedFilter.statusCode, 200)
   assert.deepEqual(attempts, [cheap.peerId])
-  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, 2)
+  assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.successes ?? 0, filterSuccessesBefore + 1)
   assert.equal(sellerHealthOf(proxy, cheap, clock.now())?.failures ?? 0, 0)
   assert.equal((proxy as any)._emptyAnswerSellers.size, 0)
+  assert.equal((proxy as any)._conversations.lastAnsweredBy(filterConvId), `${cheap.peerId}@gpt-5`)
 
   // Anthropic stop_sequence (empty) to Chat: buffered and streamed both treat it as a normal stop, not empty failure.
   const { cheap: anthCheap, pricier: anthPricier } = makeModelSellers()
@@ -8560,20 +8575,74 @@ test('buffered and streamed non-normal empty stops agree across translated targe
   assert.equal(sellerHealthOf(anthProxy, anthCheap, clock.now())?.failures ?? 0, 0)
   assert.equal((anthProxy as any)._emptyAnswerSellers.size, 0)
 
+  const streamedAnthEmpty = `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_e', type: 'message', role: 'assistant', model: 'gpt-5', content: [], usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`
+    + `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 0 } })}\n\n`
+    + 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
   const streamedStopSeq = `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_stop', type: 'message', role: 'assistant', model: 'gpt-5', content: [], usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`
     + `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'stop_sequence', stop_sequence: 'END' }, usage: { output_tokens: 0 } })}\n\n`
     + 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
   anthAttempts.length = 0
-  ;(anthProxy as any)._node.sendRequestStream = streamingSellers(anthAttempts, () => streamedStopSeq)
+  let anthTurn = 0
+  ;(anthProxy as any)._node.sendRequestStream = streamingSellers(anthAttempts, () => (anthTurn++ === 0 ? streamedAnthEmpty : streamedStopSeq))
+  await invokeProxy(anthProxy, makeProxyRequest({
+    path: '/v1/chat/completions',
+    headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': anthCheap.peerId },
+    body: { model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }], prompt_cache_key: 'stop-seq-conv' },
+  }))
+  assert.equal((anthProxy as any)._emptyAnswerSellers.size, 1)
+  const anthSuccessesBefore = sellerHealthOf(anthProxy, anthCheap, clock.now())?.successes ?? 0
+  anthAttempts.length = 0
   const streamedStopSeqRes = await invokeProxy(anthProxy, makeProxyRequest({
     path: '/v1/chat/completions',
-    headers: { accept: 'text/event-stream' },
+    headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': anthCheap.peerId },
     body: { model: 'gpt-5', stream: true, messages: [{ role: 'user', content: 'hi' }], prompt_cache_key: 'stop-seq-conv' },
   }))
   assert.equal(streamedStopSeqRes.statusCode, 200)
   assert.deepEqual(anthAttempts, [anthCheap.peerId])
-  assert.equal(sellerHealthOf(anthProxy, anthCheap, clock.now())?.successes ?? 0, 2)
+  assert.equal(sellerHealthOf(anthProxy, anthCheap, clock.now())?.successes ?? 0, anthSuccessesBefore + 1)
   assert.equal(sellerHealthOf(anthProxy, anthCheap, clock.now())?.failures ?? 0, 0)
+  assert.equal((anthProxy as any)._emptyAnswerSellers.size, 0)
+})
+
+test('a post-terminal Responses empty stream remembers the seller once and symmetrically during outage suppression', async () => {
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  // Trigger buyer outage suppression so suppressedUntil > 0.
+  ;(proxy as any)._attribution.classify({ peerId: '1'.repeat(40), reasonEscalates: true, fault: 'unknown', now: clock.now() })
+  ;(proxy as any)._attribution.classify({ peerId: '2'.repeat(40), reasonEscalates: true, fault: 'unknown', now: clock.now() })
+  ;(proxy as any)._attribution.classify({ peerId: '3'.repeat(40), reasonEscalates: true, fault: 'unknown', now: clock.now() })
+  assert.ok((proxy as any)._attribution.snapshot(clock.now()).suppressedUntil > 0)
+
+  const emptyFinishedFrames = `data: ${JSON.stringify({ id: 'chatcmpl-x', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`
+    + `data: ${JSON.stringify({ id: 'chatcmpl-x', object: 'chat.completion.chunk', model: 'gpt-5', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`
+  ;(proxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    const headers = { 'content-type': 'text/event-stream' }
+    callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(emptyFinishedFrames), done: false })
+    throw new Error('ECONNRESET')
+  }
+  assert.equal(await turnEnd(proxy, { key: 'resp-reset-suppressed' }), 'response.failed')
+  assert.equal((proxy as any)._emptyAnswerSellers.size, 1)
+
+  // Once remembered on the terminal chunk, a rollback before `done: true` is not re-inserted by `done: true`.
+  const anthCheap = makeModelSellers().cheap
+  anthCheap.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['anthropic-messages'] } } }
+  const anthProxy = makeBuyerProxyWithPeers([anthCheap], [anthCheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const anthEmpty = `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_e', type: 'message', role: 'assistant', model: 'gpt-5', content: [], usage: { input_tokens: 1, output_tokens: 0 } } })}\n\n`
+    + `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 0 } })}\n\n`
+    + 'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+  ;(anthProxy as any)._node.sendRequestStream = async (_peer: PeerInfo, request: SerializedHttpRequest, callbacks: RequestStreamCallbacks) => {
+    const headers = { 'content-type': 'text/event-stream' }
+    callbacks.onResponseStart?.({ requestId: request.requestId, statusCode: 200, headers, body: new Uint8Array() }, { streaming: true })
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: Buffer.from(anthEmpty), done: false })
+    // Simulate a suspend/outage rollback clearing the avoidance before the final `done: true` chunk arrives.
+    ;(anthProxy as any)._emptyAnswerSellers.rollback([anthCheap.peerId], 0)
+    assert.equal((anthProxy as any)._emptyAnswerSellers.size, 0)
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: new Uint8Array(), done: true })
+    return { requestId: request.requestId, statusCode: 200, headers, body: Buffer.from(anthEmpty) }
+  }
+  assert.equal(await turnEnd(anthProxy, { key: 'resp-once-guard' }), 'response.failed')
   assert.equal((anthProxy as any)._emptyAnswerSellers.size, 0)
 })
 

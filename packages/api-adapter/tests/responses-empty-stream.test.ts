@@ -344,4 +344,49 @@ describe('a whole chat answer streamed to a Responses client', () => {
     expect(incAdapter.outcome!()).toBe('incomplete');
     expect(incOut).toContain('"stop_reason":"max_tokens"');
   });
+
+  it('reports event: response.failed with non-JSON or empty data as an error, not a cutoff', () => {
+    for (const raw of ['event: response.failed\ndata: upstream failed\n\n', 'event: response.failed\ndata: \n\n']) {
+      const adapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+      const out = [
+        ...adapter.adaptChunk({ requestId: 'r', data: encoder.encode(raw), done: false }),
+        ...adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+      ].map((c) => decoder.decode(c.data)).join('');
+      expect(adapter.outcome!()).toBe('error');
+      const events = parseSseBuffer(out).events;
+      expect(events.map((e) => e.event)).toContain('error');
+      expect(events.map((e) => e.event)).not.toContain('message_stop');
+      if (raw.includes('upstream failed')) {
+        expect(out).toContain('upstream failed');
+      }
+    }
+  });
+
+  it('preserves unknown incomplete_details.reason so an empty response.incomplete is not treated as no_answer', () => {
+    const buffered = transformResponseWithOutcome(
+      {
+        requestId: 'r',
+        statusCode: 200,
+        headers: { 'content-type': 'application/json' },
+        body: encoder.encode(JSON.stringify({
+          id: 'resp_custom',
+          object: 'response',
+          model: 'example-model',
+          status: 'incomplete',
+          incomplete_details: { reason: 'turn_limit' },
+          output: [],
+          usage: { input_tokens: 5, output_tokens: 0 },
+        })),
+      },
+      { from: 'openai-responses', to: 'anthropic-messages', streamRequested: false, fallbackModel: 'example-model' },
+    )!;
+    expect(buffered.noAnswer).toBe(false);
+
+    const streamed = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_custom', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.incomplete\ndata: ${JSON.stringify({ type: 'response.incomplete', response: { id: 'resp_custom', model: 'example-model', status: 'incomplete', incomplete_details: { reason: 'turn_limit' }, output: [], usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`;
+    const adapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+    adapter.adaptChunk({ requestId: 'r', data: encoder.encode(streamed), done: false });
+    adapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true });
+    expect(adapter.outcome!()).not.toBe('no_answer');
+  });
 });

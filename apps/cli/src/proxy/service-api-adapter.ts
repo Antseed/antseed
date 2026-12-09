@@ -22,5 +22,6 @@ export type {
   SerializedHttpResponseChunk,
   ServiceApiProtocol,
   StreamingResponseAdapter,
+  StreamingResponseOutcome,
   TargetProtocolSelection,
 } from '@antseed/api-adapter'

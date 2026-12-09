@@ -53,6 +53,13 @@ test('a refusal is an answer', () => {
   assert.equal(isEmptyAnswer(SSE_TYPE, sse({ type: 'response.refusal.delta', delta: 'No.' })), false)
   assert.equal(isEmptyAnswer(JSON_TYPE, json({ type: 'message', content: [], stop_reason: 'refusal' })), false)
   assert.equal(isEmptyAnswer(SSE_TYPE, sse({ type: 'message_start', message: {} }, { type: 'message_delta', delta: { stop_reason: 'refusal' } })), false)
+  assert.equal(isEmptyAnswer(SSE_TYPE, sse({ choices: [{ delta: {}, finish_reason: 'refusal' }] }, '[DONE]')), false)
+  assert.equal(isEmptyAnswer(SSE_TYPE, sse({ choices: [{ delta: {}, finish_reason: 'content_filter' }] }, '[DONE]')), false)
+  assert.equal(isEmptyAnswer(SSE_TYPE, sse({ choices: [{ delta: {}, finish_reason: 'stop_sequence' }] }, '[DONE]')), false)
+  assert.equal(isEmptyAnswer(SSE_TYPE, sse({ choices: [{ delta: {}, finish_reason: 'pause_turn' }] }, '[DONE]')), false)
+  assert.equal(isEmptyAnswer(SSE_TYPE, sse({ type: 'message_start', message: {} }, { type: 'message_delta', delta: { stop_reason: 'stop_sequence' } }, { type: 'message_stop' })), false)
+  assert.equal(isEmptyAnswer(SSE_TYPE, sse({ type: 'message_start', message: {} }, { type: 'message_delta', delta: { stop_reason: 'pause_turn' } }, { type: 'message_stop' })), false)
+  assert.equal(isEmptyAnswer(SSE_TYPE, sse({ type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'content_filter' }, output: [] } })), false)
 })
 
 test('legacy completions and legacy function calls are answers', () => {

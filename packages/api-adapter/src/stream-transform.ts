@@ -156,6 +156,7 @@ export function createStreamingAdapter(
       // A seller may send the stream's first events in its opening frame: they are part of the answer.
       if (response.body.length === 0) return start;
       const parts = adaptChunk({ requestId: response.requestId, data: response.body, done: false }).map((part) => part.data);
+      if (parts.length <= 1) return parts.length === 1 ? { ...start, body: parts[0]! } : start;
       const body = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
       let offset = 0;
       for (const part of parts) {
@@ -447,7 +448,10 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           emitted.push(responseError(parsed));
           continue;
         }
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          if (event.event === 'response.failed') emitted.push(responseError(parsed));
+          continue;
+        }
         const data = parsed as Record<string, unknown>;
         const type = typeof data.type === 'string' ? data.type : event.event;
 

@@ -83,6 +83,7 @@ import {
   type ServiceApiProtocol,
   type ServiceApiResponseTransformResult,
   type StreamingResponseAdapter,
+  type StreamingResponseOutcome,
   transformRequest,
   transformResponseWithOutcome,
   withoutAdapterReasoningItems,
@@ -179,7 +180,7 @@ import {
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
 import { EmptyAnswerMemory } from './empty-answer-memory.js'
-import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, SseStreamTracker, summarizeStreamedReply } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, SseStreamTracker, summarizeStreamedReply, type SellerStreamVerdict } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
@@ -948,6 +949,15 @@ function streamContentType(value: string | undefined): string {
 /** How a seller failure reads when its stream broke, or ended without its end signal. */
 function streamFailureDescription(reason: 'stream-error' | 'missing-end-signal'): string {
   return reason === 'missing-end-signal' ? 'stream ended unfinished' : 'stream interrupted'
+}
+
+/** Maps a translated stream's adapter outcome onto `SellerStreamVerdict`, matching `classifySellerStream`'s precedence. */
+function classifyAdaptedStream(outcome: StreamingResponseOutcome, clientAborted: boolean): SellerStreamVerdict {
+  if (outcome === 'error') return 'error'
+  if (clientAborted) return 'other'
+  if (outcome === 'cut_off') return 'unfinished'
+  if (outcome === 'no_answer') return 'empty'
+  return 'other'
 }
 
 function isBuyerFault(result: DispatchFailure): boolean {
@@ -2328,15 +2338,14 @@ export class BuyerProxy {
     // Conversation affinity is a soft preference: it only reorders sellers the
     // policy already allows, and yields to an explicit per-model route.
     const hasExplicitModelRoute = Boolean(findModelRoute(effectivePolicy, requestedService))
+    const isReady = (candidate: (typeof candidates)[number]): boolean =>
+      !isCooling(candidate) && !healthOf(candidate).unhealthy && !isRateLimited(candidate)
     const avoidPeerIds = input.avoidPeerIds
     const preferredPeerId = input.preferredPeerId && avoidPeerIds?.has(input.preferredPeerId.toLowerCase()) ? null : input.preferredPeerId
     let conversationFirst = false
     if (preferredPeerId && !hasExplicitModelRoute) {
       const preferredIndex = candidates.findIndex((candidate) => (
-        candidate.peer.peerId.toLowerCase() === preferredPeerId
-        && !isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now)
-        && !healthOf(candidate).unhealthy
-        && !isRateLimited(candidate)
+        candidate.peer.peerId.toLowerCase() === preferredPeerId && isReady(candidate)
       ))
       if (preferredIndex > 0) {
         const [preferred] = candidates.splice(preferredIndex, 1)
@@ -2350,8 +2359,6 @@ export class BuyerProxy {
     // Like affinity, this yields to an explicit per-model route.
     const movedBack = new Set<(typeof candidates)[number]>()
     if (avoidPeerIds?.size && !hasExplicitModelRoute) {
-      const isReady = (candidate: (typeof candidates)[number]): boolean =>
-        !isCooling(candidate) && !healthOf(candidate).unhealthy && !isRateLimited(candidate)
       for (const candidate of candidates) {
         if (avoidPeerIds.has(candidate.peer.peerId.toLowerCase()) && isReady(candidate)) movedBack.add(candidate)
       }
@@ -5372,7 +5379,6 @@ export class BuyerProxy {
     let serializedReq = request
     const { requiredParameters, requestPolicy, signal, effectivePinnedPeer,
       preferredConversationPeerId, routingConversationKey, emptyAnswerKey } = context
-    const emptyAnswerSellers = this._emptyAnswerSellers.activeSellers(emptyAnswerKey, this._now())
     // The client got no answer from this seller: its next requests try others first.
     const onNoAnswer = (peerId: string): void => this._emptyAnswerSellers.remember(emptyAnswerKey, peerId, this._now())
     // Afterwards: a complete answer takes the seller back.
@@ -5515,7 +5521,7 @@ export class BuyerProxy {
         requestPolicy,
         preferredPeerId: preferredConversationPeerId,
         affinityKey,
-        avoidPeerIds: emptyAnswerSellers,
+        avoidPeerIds: this._emptyAnswerSellers.activeSellers(emptyAnswerKey, this._now()),
         ...(deterministic ? { deterministic } : {}),
       })
       let plan = planRoutes(selection)
@@ -6491,7 +6497,13 @@ export class BuyerProxy {
     // A Responses client's adapter judges the answer: its verdict is noted
     // before the end it chose is written, as the client may ask again at once.
     // Non-2xx streams and client-cancelled requests never count against the seller.
+    let notedNoAnswer = false
     let streamedStatusCode = 0
+    const rememberNoAnswer = (): void => {
+      if (notedNoAnswer) return
+      notedNoAnswer = true
+      onNoAnswer()
+    }
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
     let clientTracker = null as SseStreamTracker | null
@@ -6501,8 +6513,8 @@ export class BuyerProxy {
       clientTracker?.feed(bytes)
     }
     const noteNoAnswer = (): void => {
-      if (!streamResponseAdapter?.noAnswer || streamedStatusCode <= 0 || streamedStatusCode >= 300 || requestSignal.aborted) return
-      if (streamResponseAdapter.noAnswer()) onNoAnswer()
+      if (notedNoAnswer || !streamResponseAdapter?.noAnswer || streamedStatusCode <= 0 || streamedStatusCode >= 300 || requestSignal.aborted) return
+      if (streamResponseAdapter.noAnswer()) rememberNoAnswer()
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
@@ -6621,11 +6633,7 @@ export class BuyerProxy {
         // the seller, while an explicit upstream error still counts even after cancellation.
         const adapterOutcome = streamedOk ? (streamResponseAdapter?.outcome?.() ?? null) : null
         const sellerStream = adapterOutcome !== null
-          ? (adapterOutcome === 'error' ? 'error'
-            : requestSignal.aborted ? 'other'
-              : adapterOutcome === 'cut_off' ? 'unfinished'
-                : adapterOutcome === 'no_answer' ? 'empty'
-                  : 'other')
+          ? classifyAdaptedStream(adapterOutcome, requestSignal.aborted)
           : (streamedOk && sellerSummary ? classifySellerStream(sellerSummary, requestSignal.aborted) : 'other')
         // Only a completion streamed with a success status is checked further.
         const checked = streamedOk && isCompletionRequestPath(requestForPeer.path) && sellerSummary && clientSummary
@@ -6656,8 +6664,8 @@ export class BuyerProxy {
         }
 
         if (started) {
-          // An empty answer moves its seller back (a Responses client's adapter noted it as it came).
-          if (!requestSignal.aborted && sellerStream === 'empty' && !streamResponseAdapter?.noAnswer) onNoAnswer()
+          // An empty answer moves its seller back (once-guarded if a Responses adapter already noted it).
+          if (!requestSignal.aborted && sellerStream === 'empty') rememberNoAnswer()
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
           if (streamResult.outcome === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
@@ -6844,7 +6852,7 @@ export class BuyerProxy {
           )
         }
         if (adapterOutcome === 'no_answer') {
-          if (!streamResponseAdapter?.noAnswer) onNoAnswer()
+          rememberNoAnswer()
           if (!pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
           return { done: true, outcome: 'empty' }
         }
