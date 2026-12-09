@@ -662,6 +662,14 @@ test('ResponsesSseNormalizer: passes a frame it cannot name through unchanged', 
   assert.equal(output, input)
 })
 
+test('ResponsesSseNormalizer: strips a trailing CR when flushing the final block on done', () => {
+  const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
+  const input = 'data:{"type":"a","n":1}\revent:a\r'
+
+  const output = normalizer.feed(Buffer.from(input), true).map((chunk) => chunk.toString('utf8')).join('')
+  assert.equal(output, 'event: a\ndata: {"n":1}\n\n')
+})
+
 // ── Integration tests ─────────────────────────────────────────────────────────
 // Tests connect directly to the inner TLS server (innerTlsPort), bypassing the
 // CONNECT tunnel. This keeps tests reliable while covering the critical

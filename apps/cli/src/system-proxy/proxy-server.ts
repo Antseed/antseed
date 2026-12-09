@@ -878,7 +878,7 @@ export class ResponsesSseNormalizer {
     }
 
     if (done && this.buffer.trim().length > 0) {
-      out.push(Buffer.from(this.normalizeBlock(this.buffer), 'utf8'))
+      out.push(Buffer.from(this.normalizeBlock(this.buffer.replace(/\r$/, '')), 'utf8'))
       this.buffer = ''
     }
 
