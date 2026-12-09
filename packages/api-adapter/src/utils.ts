@@ -731,12 +731,12 @@ export function responsesTerminalStatus(
 /** The canonical finish reason of a Responses reply (a body, or a stream's terminal `response`). */
 export function responsesFinishReason(status: unknown, incompleteDetails: unknown, hasToolCalls: boolean): string {
   if (status === 'incomplete') {
-    const details = incompleteDetails && typeof incompleteDetails === 'object'
-      ? incompleteDetails as Record<string, unknown>
-      : {};
+    const reason = incompleteDetails && typeof incompleteDetails === 'object'
+      ? (incompleteDetails as Record<string, unknown>).reason
+      : undefined;
     // The reason is optional, and may be one this adapter doesn't know: the reply is still cut,
     // never finished, so a client must not take a cut tool call for a whole one.
-    return details.reason === 'content_filter' ? 'content_filter' : 'length';
+    return reason === 'content_filter' ? 'content_filter' : 'length';
   }
   return hasToolCalls ? 'tool_calls' : 'stop';
 }

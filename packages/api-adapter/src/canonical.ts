@@ -1,7 +1,7 @@
 import {
   adapterThinkingSignature,
-  anthropicStopReasonToCanonical,
   adapterThinkingTextFor,
+  anthropicStopReasonToCanonical,
   chatReasoningText,
   extractReportedUsage,
   hasReasoningText,
@@ -13,8 +13,8 @@ import {
   reasoningUsageFields,
   responsesEndTurn,
   responsesFinishReason,
-  responsesTerminalStatus,
   responsesReasoningTextFor,
+  responsesTerminalStatus,
   toStringContent,
   type ReportedUsage,
 } from './utils.js';
@@ -839,11 +839,9 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'text' }> => item.type === 'text');
   const text = textItems.map((item) => item.text).join('');
   const phase = textItems.find((item) => item.phase)?.phase;
-  // A reply cut at its output limit, or by a content filter, is incomplete, as a Responses seller reports it.
   // Messages and function calls inherit the response status: we cannot tell
   // which answer item was cut, so none should be marked completed.
   const terminal = responsesTerminalStatus(response.stopReason);
-  const { status } = terminal;
 
   if (response.reasoning) {
     output.push(openAIResponsesReasoningItem(response.id, response.reasoning, response.reasoningModel ?? response.model));
@@ -854,7 +852,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       type: 'message',
       id: openAIResponsesMessageId(response.id),
       role: 'assistant',
-      status,
+      status: terminal.status,
       content: [{ type: 'output_text', text, annotations: [] }],
       ...(phase ? { phase } : {}),
     });
@@ -868,7 +866,7 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
       call_id: item.id,
       name: item.name,
       arguments: stringifyToolArguments(item.arguments),
-      status,
+      status: terminal.status,
     });
   }
 

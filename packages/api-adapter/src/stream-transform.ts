@@ -403,7 +403,7 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           continue;
         }
 
-        // A Responses seller ends a reply cut at its output limit with `response.incomplete` instead.
+        // A Responses seller ends a cut or content-filtered reply with `response.incomplete` instead.
         if (type === 'response.completed' || type === 'response.incomplete') {
           const response = objectValue(data.response);
           if (typeof response.id === 'string') responseId = response.id;
@@ -971,8 +971,6 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 
         if (event.type === 'response_done') {
           ensureResponseCreated(emitted, null);
-          // A reply cut at its output limit, or by a content filter, ends as a Responses seller ends one:
-          // `response.incomplete` with the reason, its items incomplete, never as a completed answer.
           // Messages and function calls inherit the response status: we cannot tell
           // which answer item was cut, so none should be marked completed.
           const terminal = responsesTerminalStatus(event.finishReason);

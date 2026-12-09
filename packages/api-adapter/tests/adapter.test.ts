@@ -2477,56 +2477,6 @@ describe('cut and filtered replies', () => {
     const response = JSON.parse(events.find((event) => event.event === 'response.incomplete')!.data).response;
     expect([response.status, response.incomplete_details]).toEqual(['incomplete', { reason: responses }]);
   });
-});
-
-describe('createStreamingAdapter chat to responses', () => {
-  it('converts openai chat deltas into responses SSE frames incrementally', () => {
-    const adapter = createStreamAdapterForTest('openai-chat-completions', 'openai-responses', '');
-    const start = adapter.adaptStart(makeOpenAIResponse({
-      headers: { 'content-type': 'text/event-stream' },
-      body: new Uint8Array(0),
-    }));
-    expect(start.headers['content-type']).toBe('text/event-stream');
-
-    const chunks = adapter.adaptChunk({
-      requestId: 'req-resp-1',
-      data: new TextEncoder().encode(
-        'data: {"id":"chatcmpl-stream","model":"gpt-4.1","choices":[{"delta":{"content":"Hello"},"finish_reason":null}]}\n\n'
-        + 'data: {"choices":[{"delta":{"content":" world"},"finish_reason":"stop"}]}\n\n'
-        + 'data: [DONE]\n\n',
-      ),
-      done: true,
-    });
-
-    const sseText = chunks.map((chunk) => new TextDecoder().decode(chunk.data)).join('');
-    expect(sseText).toContain('event: response.created');
-    expect(sseText).toContain('event: response.output_text.delta');
-    expect(sseText).toContain('"delta":"Hello"');
-    expect(sseText).toContain('"delta":" world"');
-    expect(sseText).toContain('event: response.completed');
-    expect(sseText).toContain('data: [DONE]');
-  });
-
-  it('converts streamed tool call deltas into responses function_call events', () => {
-    const adapter = createStreamAdapterForTest('openai-chat-completions', 'openai-responses', '');
-    const chunks = adapter.adaptChunk({
-      requestId: 'req-tool',
-      data: new TextEncoder().encode(
-        'data: {"id":"chatcmpl-tool","model":"gpt-4.1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write","arguments":"{\\"path\\""}}]},"finish_reason":null}]}\n\n'
-        + 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":":\\"hello.txt\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n'
-        + 'data: [DONE]\n\n',
-      ),
-      done: true,
-    });
-
-    const sseText = chunks.map((chunk) => new TextDecoder().decode(chunk.data)).join('');
-    expect(sseText).toContain('event: response.output_item.added');
-    expect(sseText).toContain('"type":"function_call"');
-    expect(sseText).toContain('event: response.function_call_arguments.delta');
-    expect(sseText).toContain('event: response.function_call_arguments.done');
-    expect(sseText).toContain('"name":"write"');
-    expect(sseText).toContain('hello.txt');
-  });
 
   it('ends a responses stream cut at the output limit as incomplete, never as a completed tool call', () => {
     const sse = (from: ServiceApiProtocol, body: string): Array<{ event: string | null; data: string }> => {
@@ -2570,28 +2520,29 @@ describe('createStreamingAdapter chat to responses', () => {
     expect([created.status, created.incomplete_details]).toEqual(['in_progress', null]);
   });
 
-  it('reads a responses stream that ends with response.incomplete as cut at the output limit', () => {
-    // With the status repeated in the record, and without it: the event alone says the reply is incomplete.
-    // And with no reason at all: `incomplete_details.reason` is optional, and the reply is still cut.
-    for (const status of [{ status: 'incomplete' }, {}, { status: 'incomplete', incomplete_details: null }, { incomplete_details: { reason: 'a_reason_added_later' } }]) {
-      const adapter = createStreamAdapterForTest('openai-responses', 'openai-chat-completions', '');
-      const events = [
-        { type: 'response.created', response: { id: 'resp_cut', model: 'gpt-5', status: 'in_progress' } },
-        { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'write', arguments: '' } },
-        { type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_1', delta: '{"path":"big.txt","content":"the first' },
-        { type: 'response.incomplete', response: { id: 'resp_cut', model: 'gpt-5', incomplete_details: { reason: 'max_output_tokens' }, ...status, usage: { input_tokens: 5, output_tokens: 4096, total_tokens: 4101 } } },
-      ];
-      const chunks = adapter.adaptChunk({
-        requestId: 'req-incomplete',
-        data: new TextEncoder().encode(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')),
-        done: true,
-      });
-      const records = parseSseEvents(chunks.map((chunk) => new TextDecoder().decode(chunk.data)).join(''))
-        .filter((event) => event.data.startsWith('{'))
-        .map((event) => JSON.parse(event.data) as { choices?: Array<{ finish_reason?: string | null }>; usage?: { completion_tokens?: number } });
-      expect(records.flatMap((record) => (record.choices ?? []).map((choice) => choice.finish_reason)).filter(Boolean)).toEqual(['length']);
-      expect(records.some((record) => record.usage?.completion_tokens === 4096)).toBe(true);
-    }
+  it.each([
+    { label: 'status incomplete', overrides: { status: 'incomplete' } },
+    { label: 'omitted status', overrides: {} },
+    { label: 'null details', overrides: { status: 'incomplete', incomplete_details: null } },
+    { label: 'unknown reason', overrides: { incomplete_details: { reason: 'a_reason_added_later' } } },
+  ])('reads a responses stream ending with response.incomplete ($label) as chat length', ({ overrides }) => {
+    const adapter = createStreamAdapterForTest('openai-responses', 'openai-chat-completions', '');
+    const events = [
+      { type: 'response.created', response: { id: 'resp_cut', model: 'gpt-5', status: 'in_progress' } },
+      { type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'write', arguments: '' } },
+      { type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_1', delta: '{"path":"big.txt","content":"the first' },
+      { type: 'response.incomplete', response: { id: 'resp_cut', model: 'gpt-5', incomplete_details: { reason: 'max_output_tokens' }, ...overrides, usage: { input_tokens: 5, output_tokens: 4096, total_tokens: 4101 } } },
+    ];
+    const chunks = adapter.adaptChunk({
+      requestId: 'req-incomplete',
+      data: new TextEncoder().encode(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')),
+      done: true,
+    });
+    const records = parseSseEvents(chunks.map((chunk) => new TextDecoder().decode(chunk.data)).join(''))
+      .filter((event) => event.data.startsWith('{'))
+      .map((event) => JSON.parse(event.data) as { choices?: Array<{ finish_reason?: string | null }>; usage?: { completion_tokens?: number } });
+    expect(records.flatMap((record) => (record.choices ?? []).map((choice) => choice.finish_reason)).filter(Boolean)).toEqual(['length']);
+    expect(records.some((record) => record.usage?.completion_tokens === 4096)).toBe(true);
   });
 
   it('ends a buffered reply cut at the output limit as incomplete when the client streams Responses', () => {
@@ -2644,7 +2595,59 @@ describe('createStreamingAdapter chat to responses', () => {
     });
     const messageDelta = parseSseEvents(chunks.map((chunk) => new TextDecoder().decode(chunk.data)).join(''))
       .find((event) => event.event === 'message_delta');
-    expect(JSON.parse(messageDelta!.data).delta.stop_reason).toBe(expectedStopReason);
+    const parsed = JSON.parse(messageDelta!.data) as { delta: { stop_reason: string }; usage: { output_tokens: number } };
+    expect(parsed.delta.stop_reason).toBe(expectedStopReason);
+    expect(parsed.usage.output_tokens).toBe(4096);
+  });
+});
+
+describe('createStreamingAdapter chat to responses', () => {
+  it('converts openai chat deltas into responses SSE frames incrementally', () => {
+    const adapter = createStreamAdapterForTest('openai-chat-completions', 'openai-responses', '');
+    const start = adapter.adaptStart(makeOpenAIResponse({
+      headers: { 'content-type': 'text/event-stream' },
+      body: new Uint8Array(0),
+    }));
+    expect(start.headers['content-type']).toBe('text/event-stream');
+
+    const chunks = adapter.adaptChunk({
+      requestId: 'req-resp-1',
+      data: new TextEncoder().encode(
+        'data: {"id":"chatcmpl-stream","model":"gpt-4.1","choices":[{"delta":{"content":"Hello"},"finish_reason":null}]}\n\n'
+        + 'data: {"choices":[{"delta":{"content":" world"},"finish_reason":"stop"}]}\n\n'
+        + 'data: [DONE]\n\n',
+      ),
+      done: true,
+    });
+
+    const sseText = chunks.map((chunk) => new TextDecoder().decode(chunk.data)).join('');
+    expect(sseText).toContain('event: response.created');
+    expect(sseText).toContain('event: response.output_text.delta');
+    expect(sseText).toContain('"delta":"Hello"');
+    expect(sseText).toContain('"delta":" world"');
+    expect(sseText).toContain('event: response.completed');
+    expect(sseText).toContain('data: [DONE]');
+  });
+
+  it('converts streamed tool call deltas into responses function_call events', () => {
+    const adapter = createStreamAdapterForTest('openai-chat-completions', 'openai-responses', '');
+    const chunks = adapter.adaptChunk({
+      requestId: 'req-tool',
+      data: new TextEncoder().encode(
+        'data: {"id":"chatcmpl-tool","model":"gpt-4.1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write","arguments":"{\\"path\\""}}]},"finish_reason":null}]}\n\n'
+        + 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":":\\"hello.txt\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n'
+        + 'data: [DONE]\n\n',
+      ),
+      done: true,
+    });
+
+    const sseText = chunks.map((chunk) => new TextDecoder().decode(chunk.data)).join('');
+    expect(sseText).toContain('event: response.output_item.added');
+    expect(sseText).toContain('"type":"function_call"');
+    expect(sseText).toContain('event: response.function_call_arguments.delta');
+    expect(sseText).toContain('event: response.function_call_arguments.done');
+    expect(sseText).toContain('"name":"write"');
+    expect(sseText).toContain('hello.txt');
   });
 
   it('marks streamed text as commentary when accompanied by tool calls', () => {
