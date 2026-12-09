@@ -434,6 +434,20 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     });
   };
 
+  const findExistingToolCallIndex = (outputIndex: number, explicitId: string | null): number | undefined => {
+    if (explicitId) {
+      for (const [existingIndex, existingCall] of toolCalls) {
+        if (existingCall.id === explicitId) return existingIndex;
+      }
+    }
+    const mapped = toolOutputIndexes.get(outputIndex);
+    if (mapped !== undefined) {
+      const existing = toolCalls.get(mapped);
+      if (!explicitId || !existing?.id || existing.id === explicitId) return mapped;
+    }
+    return undefined;
+  };
+
   const upsertCompletedToolCall = (
     outputIndex: number,
     rawCallId: unknown,
@@ -444,24 +458,15 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
     const explicitId = typeof rawCallId === 'string' && rawCallId.length > 0
       ? responseToolCallId(rawCallId, 0)
       : null;
-    let index: number | undefined;
-    if (explicitId) {
-      for (const [existingIndex, existingCall] of toolCalls) {
-        if (existingCall.id === explicitId) {
-          index = existingIndex;
-          break;
-        }
-      }
-    }
-    if (index === undefined) index = toolOutputIndexes.get(outputIndex);
+    let index = findExistingToolCallIndex(outputIndex, explicitId);
     if (index === undefined) {
       index = toolCalls.size;
-      toolOutputIndexes.set(outputIndex, index);
+      if (!toolOutputIndexes.has(outputIndex)) toolOutputIndexes.set(outputIndex, index);
     }
     const existing = toolCalls.get(index);
     const call: CanonicalStreamToolCall = {
       index,
-      id: explicitId ?? existing?.id ?? responseToolCallId(rawCallId, index),
+      id: existing?.id || explicitId || responseToolCallId(rawCallId, index),
       name: typeof rawName === 'string' && rawName.length > 0 ? rawName : existing?.name ?? 'tool',
       arguments: typeof rawArguments === 'string' && rawArguments.length > 0
         ? rawArguments
@@ -529,9 +534,18 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
         }
 
         if (type === 'response.function_call_arguments.done') {
-          const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
           if (typeof data.arguments === 'string' && data.arguments.length > 0) {
-            upsertCompletedToolCall(outputIndex, data.call_id ?? data.item_id, data.name, data.arguments, emitted);
+            const outputIndex = typeof data.output_index === 'number' ? data.output_index : 0;
+            const explicitCallId = typeof data.call_id === 'string' && data.call_id.length > 0
+              ? responseToolCallId(data.call_id, 0)
+              : null;
+            const index = findExistingToolCallIndex(outputIndex, explicitCallId);
+            const existing = index !== undefined ? toolCalls.get(index) : undefined;
+            if (existing && existing.arguments.length === 0) {
+              toolCalls.set(existing.index, { ...existing, arguments: data.arguments });
+              emitStart(emitted);
+              emitted.push({ type: 'tool_call_delta', index: existing.index, argumentsDelta: data.arguments });
+            }
           }
           continue;
         }

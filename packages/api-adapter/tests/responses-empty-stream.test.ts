@@ -438,4 +438,49 @@ describe('a whole chat answer streamed to a Responses client', () => {
     expect(incAdapter.outcome!()).toBe('incomplete');
     expect(incOut).toContain('"stop_reason":"max_tokens"');
   });
+
+  it('keeps call_id across function_call_arguments.done with item_id and defers creation until full tool item arrives', () => {
+    const shiftedWithArgsDone = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_done_id', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', id: 'fc_xyz', call_id: 'call_abc', name: 'lookup', arguments: '' } })}\n\n`
+      + `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"q":"a"}' })}\n\n`
+      + `event: response.function_call_arguments.done\ndata: ${JSON.stringify({ type: 'response.function_call_arguments.done', output_index: 1, item_id: 'fc_xyz', arguments: '{"q":"a"}' })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_done_id', model: 'example-model', status: 'completed', output: [{ type: 'function_call', id: 'fc_xyz', call_id: 'call_abc', name: 'lookup', arguments: '{"q":"a"}' }], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+
+    const msgAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+    const msgOut = [
+      ...msgAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(shiftedWithArgsDone), done: false }),
+      ...msgAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    const msgStarts = parseSseBuffer(msgOut).events.filter((e) => e.event === 'content_block_start').map((e) => JSON.parse(e.data).content_block);
+    expect(msgStarts).toHaveLength(1);
+    expect(msgStarts[0]).toMatchObject({ type: 'tool_use', id: 'call_abc', name: 'lookup' });
+
+    const chatAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'openai-chat-completions', fallbackModel: 'example-model' })!;
+    const chatOut = [
+      ...chatAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(shiftedWithArgsDone), done: false }),
+      ...chatAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    const chatToolStarts = parseSseBuffer(chatOut).events
+      .filter((e) => e.data !== '[DONE]')
+      .map((e) => JSON.parse(e.data))
+      .flatMap((chunk) => chunk.choices?.[0]?.delta?.tool_calls ?? [])
+      .filter((tc: { id?: string }) => tc.id);
+    expect(chatToolStarts).toHaveLength(1);
+    expect(chatToolStarts[0]).toMatchObject({ id: 'call_abc', function: { name: 'lookup' } });
+
+    const argsDoneWithoutAdded = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_no_add', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.function_call_arguments.done\ndata: ${JSON.stringify({ type: 'response.function_call_arguments.done', output_index: 0, item_id: 'fc_1', arguments: '{"q":"a"}' })}\n\n`
+      + `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{"q":"a"}' } })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_no_add', model: 'example-model', status: 'completed', output: [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'lookup', arguments: '{"q":"a"}' }], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+
+    const noAddMsg = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+    const noAddOut = [
+      ...noAddMsg.adaptChunk({ requestId: 'r', data: encoder.encode(argsDoneWithoutAdded), done: false }),
+      ...noAddMsg.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    const noAddStarts = parseSseBuffer(noAddOut).events.filter((e) => e.event === 'content_block_start').map((e) => JSON.parse(e.data).content_block);
+    expect(noAddStarts).toHaveLength(1);
+    expect(noAddStarts[0]).toMatchObject({ type: 'tool_use', id: 'call_1', name: 'lookup' });
+    expect(noAddOut).toContain('\\"q\\":\\"a\\"');
+  });
 });
