@@ -8416,21 +8416,26 @@ for (const { name, frames, headers, failures, successes, routerSuccess } of pinn
   })
 }
 
+/** Seeds `peer` in `proxy`'s peer-health map as actively cooling down after three failures. */
+function seedCoolingPeer(proxy: BuyerProxy, peer: PeerInfo, now: number): void {
+  ;(proxy as any)._peerHealth.set(peer.peerId, {
+    failureStreak: 3,
+    windowStartedAt: now,
+    episodeStartedAt: now,
+    cooldownUntil: now + 60_000,
+    lastFailureAt: now,
+    lastSuccessAt: 0,
+    lastReason: 'request-failed',
+  })
+}
+
 test('a line-delimited stream with an error and no blank line before it fails, and keeps a cooling seller cooling', async (t) => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
   const routerResults: boolean[] = []
   const router = { allowsPeerForPolicy: () => true, onResult: (_peer: PeerInfo, result: { success: boolean }) => { routerResults.push(result.success) } }
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], router, clock.now, priceAndTrustPreferences)
-  ;(proxy as any)._peerHealth.set(cheap.peerId, {
-    failureStreak: 3,
-    windowStartedAt: clock.now(),
-    episodeStartedAt: clock.now(),
-    cooldownUntil: clock.now() + 60_000,
-    lastFailureAt: clock.now(),
-    lastSuccessAt: 0,
-    lastReason: 'request-failed',
-  })
+  seedCoolingPeer(proxy, cheap, clock.now())
   const results = spyOnDispatch(t, proxy)
   ;(proxy as any)._node.sendRequestStream = streamingSeller([
     ROLE_FRAME,
@@ -8450,15 +8455,7 @@ test('a cooling seller whose stream is cut off or carries an error was reached, 
   const { cheap, pricier } = makeModelSellers()
   const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
   ;(proxy as any)._cachedPeers = [cheap, pricier]
-  ;(proxy as any)._peerHealth.set(cheap.peerId, {
-    failureStreak: 3,
-    windowStartedAt: clock.now(),
-    episodeStartedAt: clock.now(),
-    cooldownUntil: clock.now() + 60_000,
-    lastFailureAt: clock.now(),
-    lastSuccessAt: 0,
-    lastReason: 'request-failed',
-  })
+  seedCoolingPeer(proxy, cheap, clock.now())
   const send = (frames: string[]) => {
     clock.advance(1_000)
     ;(proxy as any)._node.sendRequestStream = streamingSeller(frames)

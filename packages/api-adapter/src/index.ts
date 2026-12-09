@@ -45,6 +45,7 @@ export {
   parseJsonObject,
   isStreamError,
   isStreamErrorType,
+  SseLineScanner,
   parseMultipartFormFields,
   isDeliveredImageOutput,
   isImageEditPath,

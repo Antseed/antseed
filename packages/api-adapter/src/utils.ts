@@ -129,6 +129,42 @@ export function isStreamError(event: Record<string, unknown>): boolean {
   return isStreamErrorType(event.type) || (Boolean(error) && typeof error === 'object' && !Array.isArray(error));
 }
 
+/**
+ * Splits streamed SSE text into line fragments across chunk boundaries,
+ * handling LF (`\n`), bare CR (`\r`), and CRLF (`\r\n`) split across chunks.
+ * Calls `onFragment(start, end, endsLine)` for each slice `text.slice(start, end)`
+ * without its line terminator; `endsLine` is true when a line break ended it.
+ * Empty input is a no-op so an empty chunk between `\r` and `\n` keeps them one break.
+ */
+export class SseLineScanner {
+  private _pendingCr = false;
+
+  push(text: string, onFragment: (start: number, end: number, endsLine: boolean) => void): void {
+    if (text.length === 0) return;
+    let i = 0;
+    if (this._pendingCr) {
+      this._pendingCr = false;
+      if (text.charCodeAt(0) === 0x0a) i = 1;
+    }
+    while (i < text.length) {
+      let end = i;
+      while (end < text.length) {
+        const code = text.charCodeAt(end);
+        if (code === 0x0a || code === 0x0d) break;
+        end += 1;
+      }
+      const endsLine = end < text.length;
+      onFragment(i, end, endsLine);
+      if (!endsLine) return;
+      if (text.charCodeAt(end) === 0x0d) {
+        if (end + 1 === text.length) this._pendingCr = true;
+        else if (text.charCodeAt(end + 1) === 0x0a) end += 1;
+      }
+      i = end + 1;
+    }
+  }
+}
+
 export function parseJsonSafe(raw: string): unknown {
   try {
     return JSON.parse(raw) as unknown;

@@ -9,7 +9,7 @@
  * A stream is read once, as it arrives, by `SseStreamTracker`, in memory that
  * does not grow with the stream: every check of a stream reads its summary.
  */
-import { isStreamError, isStreamErrorType, parseJsonObject } from '@antseed/api-adapter'
+import { isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter'
 import type { FinishReason } from '../telemetry/buyer.js'
 
 type Json = Record<string, unknown>
@@ -53,6 +53,18 @@ function hasItems(value: unknown): boolean {
 
 function isAsciiWhitespace(code: number): boolean {
   return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d
+}
+
+/**
+ * Extracts `text.slice(start, end)`, copying small slices of much larger chunks
+ * so V8 `SlicedString` retention cannot pin megabytes of comments or whitespace
+ * across chunks while an SSE event stays open.
+ */
+function detachSlice(text: string, start: number, end: number): string {
+  const len = end - start
+  if (len === 0) return ''
+  const slice = start === 0 && end === text.length ? text : text.slice(start, end)
+  return text.length >= 1024 && len * 4 < text.length ? Buffer.from(slice).toString() : slice
 }
 
 /** Accumulates what an answer contained, from a full JSON body or from stream events. */
@@ -344,26 +356,20 @@ class BoundedText {
   text = ''
   overflowed = false
 
-  append(chunk: string): void {
-    if (this.overflowed || chunk.length === 0) return
-    let start = 0
+  append(source: string, start = 0, end = source.length): void {
+    if (this.overflowed || start >= end) return
+    let from = start
     // Skip leading whitespace while empty so whitespace-padded payloads (e.g. `[DONE]`) do not consume the cap.
     if (this.text.length === 0) {
-      while (start < chunk.length && isAsciiWhitespace(chunk.charCodeAt(start))) start += 1
-      if (start === chunk.length) return
+      while (from < end && isAsciiWhitespace(source.charCodeAt(from))) from += 1
+      if (from === end) return
     }
-    const slice = start === 0 ? chunk : chunk.slice(start)
-    if (this.text.length + slice.length > MAX_SSE_EVENT_CHARS) {
+    if (this.text.length + (end - from) > MAX_SSE_EVENT_CHARS) {
       this.text = ''
       this.overflowed = true
       return
     }
-    this.text += slice
-  }
-
-  markOverflowed(): void {
-    this.text = ''
-    this.overflowed = true
+    this.text += detachSlice(source, from, end)
   }
 
   reset(): void {
@@ -379,8 +385,14 @@ class BoundedText {
  * lines do not join into one object.
  */
 type LineReading = {
+  /** How the first `data:` line read on its own: standalone JSON, over the cap, or a non-JSON fragment (such as `{` of a pretty-printed object). */
+  firstLineStatus: 'parsed' | 'overflowed' | 'other'
   /** At least one `data:` line parsed as a standalone JSON object. */
   parsedAny: boolean
+  /** At least one completed non-empty, non-`[DONE]` line after the first failed to parse as JSON (distinguishes pretty-printed closing lines from line-delimited streams). */
+  hasNonJsonLine: boolean
+  /** One of them was the `[DONE]` marker. */
+  sawDone: boolean
   /** One of them reports a failure. */
   error: boolean
   /** One of them was too large to buffer: unread content counts as present. */
@@ -401,6 +413,7 @@ type LineReading = {
 export class SseStreamTracker {
   private readonly sse: boolean
   private readonly decoder = new TextDecoder('utf-8', { fatal: false })
+  private readonly lineScanner = new SseLineScanner()
   private readonly choices = new ChatChoices()
   /** What the complete events contained. */
   private readonly content = new AnswerContent(this.choices)
@@ -413,8 +426,6 @@ export class SseStreamTracker {
   private hasError = false
   private finishReason: FinishReason | null = null
   private sawResponsesToolCall = false
-  // Line framing: a `\r` that ended the last text, so a `\n` opening the next is the same line break.
-  private pendingCr = false
   private lineState: 'start' | 'event' | 'data' | 'ignore' = 'start'
   private fieldName = ''
   private expectOptionalSpace = false
@@ -422,8 +433,6 @@ export class SseStreamTracker {
   private eventName = ''
   /** Its `data:` lines so far. */
   private dataLineCount = 0
-  /** Total characters spanned by the current open event once `data:` has started (bounds V8 string slice retention). */
-  private eventSpanChars = 0
   /** Their text, joined. */
   private readonly data = new BoundedText()
   /** The current `data:` line after the first, while it is read on its own. */
@@ -451,22 +460,11 @@ export class SseStreamTracker {
     // A last event cut off before its blank line did not arrive whole, but what it carried did.
     const name = this.eventName.trim()
     if (isStreamErrorType(name)) this.hasError = true
-    this.finishCurrentDataLine()
-    const pending = this.readPendingData()
-    if (this.pendingPayloadHasError(pending, name)) this.hasError = true
-    this.takeLines(pending, name)
-    if (pending?.kind === 'json') {
-      const event = typedEvent(pending.event, name)
-      this.loose.feed(event)
-      this.finishReason = finishReasonOfEvent(event) ?? this.finishReason
-    } else if (pending?.kind === 'overflow' && !this.linesStandAlone(pending, name)) {
-      // Too large to read: what was not read is never taken as absent.
-      this.loose.answered = true
-    }
+    this.finishCurrentDataLine(false)
+    this.consumePendingEvent(name, false)
     this.data.reset()
     this.line.reset()
     this.lines = null
-    this.eventSpanChars = 0
     const all = new AnswerContent()
     all.merge(this.content)
     all.merge(this.loose)
@@ -487,31 +485,10 @@ export class SseStreamTracker {
   }
 
   private feedText(text: string): void {
-    let i = 0
-    if (this.pendingCr) {
-      this.pendingCr = false
-      if (text.charCodeAt(0) === 0x0a) i = 1
-    }
-    while (i < text.length) {
-      let end = i
-      while (end < text.length) {
-        const code = text.charCodeAt(end)
-        if (code === 0x0a || code === 0x0d) break
-        end += 1
-      }
-      this.lineText(text, i, end)
-      if (this.dataLineCount > 0 && !this.data.overflowed) {
-        this.eventSpanChars += end - i + 1
-        if (this.eventSpanChars > MAX_SSE_EVENT_CHARS) this.data.markOverflowed()
-      }
-      if (end === text.length) return
-      this.endLine()
-      if (text.charCodeAt(end) === 0x0d) {
-        if (end + 1 === text.length) this.pendingCr = true
-        else if (text.charCodeAt(end + 1) === 0x0a) end += 1
-      }
-      i = end + 1
-    }
+    this.lineScanner.push(text, (start, end, endsLine) => {
+      if (start < end) this.lineText(text, start, end)
+      if (endsLine) this.endLine()
+    })
   }
 
   /** `text[start, end)`: part of the current line, with no line break in it. */
@@ -522,7 +499,7 @@ export class SseStreamTracker {
       if (this.lineState === 'start') {
         let stop = i
         while (stop < end && text.charCodeAt(stop) !== 0x3a /* : */ && this.fieldName.length + (stop - i) <= MAX_FIELD_NAME_CHARS) stop += 1
-        this.fieldName += text.slice(i, stop)
+        this.fieldName += detachSlice(text, i, stop)
         if (this.fieldName.length > MAX_FIELD_NAME_CHARS) {
           this.lineState = 'ignore'
           return
@@ -540,13 +517,15 @@ export class SseStreamTracker {
         }
       }
       if (this.lineState === 'event') {
+        if (this.eventName.length === 0) {
+          while (i < end && isAsciiWhitespace(text.charCodeAt(i))) i += 1
+        }
         const room = MAX_EVENT_NAME_CHARS - this.eventName.length
-        if (room > 0) this.eventName += text.slice(i, Math.min(end, i + room))
+        if (room > 0 && i < end) this.eventName += detachSlice(text, i, Math.min(end, i + room))
         return
       }
-      const slice = text.slice(i, end)
-      this.data.append(slice)
-      if (this.readingLine) this.line.append(slice)
+      this.data.append(text, i, end)
+      if (this.readingLine) this.line.append(text, i, end)
       return
     }
   }
@@ -557,8 +536,17 @@ export class SseStreamTracker {
       this.expectOptionalSpace = true
       // The first line is read on its own once a second one shows the event has several.
       if (this.dataLineCount === 1) {
-        this.lines = { parsedAny: false, error: false, unread: false, content: new AnswerContent(), finishReason: null }
-        this.readLine(this.data)
+        this.lines = {
+          firstLineStatus: 'other',
+          parsedAny: false,
+          hasNonJsonLine: false,
+          sawDone: false,
+          error: false,
+          unread: false,
+          content: new AnswerContent(),
+          finishReason: null,
+        }
+        this.readFirstLine(this.data)
       }
       if (this.dataLineCount > 0) this.data.append('\n')
       this.dataLineCount += 1
@@ -576,7 +564,7 @@ export class SseStreamTracker {
   private endLine(): void {
     if (this.lineState === 'start' && this.fieldName === '') this.dispatch()
     else if (this.lineState === 'event' && isStreamErrorType(this.eventName.trim())) this.hasError = true
-    else if (this.lineState === 'data') this.finishCurrentDataLine()
+    else if (this.lineState === 'data') this.finishCurrentDataLine(true)
     this.lineState = 'start'
     this.fieldName = ''
     this.expectOptionalSpace = false
@@ -594,66 +582,120 @@ export class SseStreamTracker {
 
   /** A blank line: the event read so far is complete. */
   private dispatch(): void {
-    const pending = this.readPendingData()
-    const name = this.eventName.trim()
-    if (this.pendingPayloadHasError(pending, name)) this.hasError = true
-    if (pending?.kind === 'done') this.ended = true
-    // Data that parses as one event is read as one: a line of it that parsed on its own is part of it.
-    else if (pending?.kind === 'json') this.feedEvent(pending.event, name)
-    else if (pending?.kind === 'overflow' && !this.linesStandAlone(pending, name)) this.dispatchOverflow(name)
-    this.takeLines(pending, name)
+    this.consumePendingEvent(this.eventName.trim(), true)
     this.eventName = ''
     this.dataLineCount = 0
-    this.eventSpanChars = 0
     this.readingLine = false
     this.lines = null
     this.data.reset()
-  }
-
-  /** The event's lines, each read on its own, count when the event did not parse as one whole object. */
-  private linesStandAlone(pending: PendingData, eventName: string): boolean {
-    return pending === null || (pending.kind === 'overflow' && typeFromEventName(eventName) === null && Boolean(this.lines?.parsedAny))
-  }
-
-  /** Whether the event being read reports a failure in its data (an `event:` name is checked on its own). */
-  private pendingPayloadHasError(pending: PendingData, eventName: string): boolean {
-    if (this.lines?.error && this.linesStandAlone(pending, eventName)) return true
-    return pending?.kind === 'json' && isStreamError(pending.event)
-  }
-
-  /** Keeps the text and finish reason the event's lines carried, when they count. */
-  private takeLines(pending: PendingData, eventName: string): void {
-    const lines = this.lines
-    if (!lines || !this.linesStandAlone(pending, eventName)) return
-    this.loose.merge(lines.content)
-    if (lines.unread) this.loose.answered = true
-    this.finishReason = lines.finishReason ?? this.finishReason
-  }
-
-  /** The current `data:` line has ended: read it on its own and release its buffer. */
-  private finishCurrentDataLine(): void {
-    if (!this.readingLine) return
-    this.readingLine = false
-    this.readLine(this.line)
     this.line.reset()
   }
 
-  /** One `data:` line of an event with several, read on its own as one JSON object. */
-  private readLine(line: BoundedText): void {
+  /**
+   * Resolves the event buffered so far: complete when `closed` (ended by a blank
+   * line), trailing at EOF otherwise. Complete events drive end-signal and
+   * stream-state checks; trailing/line-delimited events still contribute errors,
+   * text presence, and finish reasons.
+   */
+  private consumePendingEvent(name: string, closed: boolean): void {
+    const pending = this.readPendingData()
+    if (pending?.kind === 'json') {
+      if (isStreamError(pending.event)) this.hasError = true
+      if (closed) {
+        this.feedEvent(pending.event, name)
+      } else {
+        const event = typedEvent(pending.event, name)
+        this.loose.feed(event)
+        this.finishReason = finishReasonOfEvent(event) ?? this.finishReason
+      }
+      return
+    }
+    if (pending?.kind === 'done') {
+      if (closed) this.ended = true
+      return
+    }
+    if (this.linesStandAlone(pending, name)) {
+      const lines = this.lines
+      if (!lines) return
+      if (lines.error) this.hasError = true
+      if (closed && lines.sawDone) this.ended = true
+      this.loose.merge(lines.content)
+      if (lines.unread) this.loose.answered = true
+      this.finishReason = lines.finishReason ?? this.finishReason
+      return
+    }
+    if (pending?.kind === 'overflow') {
+      if (closed) this.dispatchOverflow(name)
+      else this.loose.answered = true
+    }
+  }
+
+  /**
+   * The event's lines, each read on its own, count when the event did not parse
+   * as one whole object. On an overflowed unnamed event, require that line 1
+   * itself was standalone JSON or overflowed (with no completed non-JSON closing
+   * line like `]}`), so an oversized pretty-printed multiline JSON object never
+   * mistakes a nested `{"error":...}` line for a top-level stream error.
+   */
+  private linesStandAlone(pending: PendingData, eventName: string): boolean {
+    if (pending === null) return true
+    if (pending.kind !== 'overflow' || typeFromEventName(eventName) !== null) return false
+    const lines = this.lines
+    if (!lines || !lines.parsedAny) return false
+    if (lines.firstLineStatus === 'parsed') return true
+    return lines.firstLineStatus === 'overflowed' && !lines.hasNonJsonLine
+  }
+
+  /** The current `data:` line has ended: read it on its own and release its buffer. */
+  private finishCurrentDataLine(completedLine: boolean): void {
+    if (!this.readingLine) return
+    this.readingLine = false
+    this.readLine(this.line, completedLine)
+    this.line.reset()
+  }
+
+  /** Reads the event's first `data:` line on its own and records whether it parsed, overflowed, or was a fragment. */
+  private readFirstLine(line: BoundedText): void {
     const lines = this.lines
     if (!lines) return
     if (line.overflowed) {
+      lines.firstLineStatus = 'overflowed'
       lines.unread = true
       return
     }
+    lines.firstLineStatus = this.readLine(line, false) ? 'parsed' : 'other'
+  }
+
+  /**
+   * One `data:` line of an event with several, read on its own as one JSON
+   * object (or `[DONE]`). Lines over `MAX_SSE_EVENT_CHARS` are intentionally
+   * left unread (matching the 4 MiB cap on single events and whole JSON bodies)
+   * so assistant text inside an oversized line cannot forge a finish reason or error.
+   */
+  private readLine(line: BoundedText, trackNonJson: boolean): boolean {
+    const lines = this.lines
+    if (!lines) return false
+    if (line.overflowed) {
+      lines.unread = true
+      return false
+    }
     const text = line.text.trim()
+    if (text === '') return false
+    if (text === '[DONE]') {
+      lines.sawDone = true
+      return false
+    }
     // Not a whole JSON object on its own: part of one event spread over lines.
     const event = text.startsWith('{') ? parseJsonObject(text) : null
-    if (!event) return
+    if (!event) {
+      if (trackNonJson) lines.hasNonJsonLine = true
+      return false
+    }
     lines.parsedAny = true
     if (isStreamError(event)) lines.error = true
     lines.content.feed(event)
     lines.finishReason = finishReasonOfEvent(event) ?? lines.finishReason
+    return true
   }
 
   /** One parsed event of the stream. */

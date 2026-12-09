@@ -256,10 +256,77 @@ test('a large single event under 4 MiB (e.g. big logprobs or JSON-looking text) 
 
 test('padded [DONE] ends the stream while padded lookalikes do not', () => {
   const body = chatFrame({ role: 'assistant', content: '' }) + chatFrame({ content: 'hi' })
-  // Leading whitespace padding (even >4 MiB) is skipped before buffering, so [DONE] still matches.
+  const empty = chatFrame({ role: 'assistant', content: '' })
+  // Leading whitespace padding (even >4 MiB) is skipped before buffering, so [DONE] still matches
+  // without triggering overflow fail-open on empty streams, lookalikes, or errors.
   assert.equal(summarize(body + `data: ${' '.repeat(100 * 1024)}[DONE]\n\n`).streamState, 'answered')
   assert.equal(summarize(body + `data: ${' '.repeat(5 * 1024 * 1024)}[DONE]\n\n`).streamState, 'answered')
+  assert.equal(summarize(empty + `data: ${' '.repeat(5 * 1024 * 1024)}[DONE]\n\n`).streamState, 'empty')
   assert.equal(summarize(body + `data: ${' '.repeat(100 * 1024)}[ D O N E ]\n\n`).streamState, 'unfinished')
+  assert.equal(summarize(body + `data: ${' '.repeat(5 * 1024 * 1024)}[ D O N E ]\n\n`).streamState, 'unfinished')
+  assert.equal(summarize(body + `data: ${' '.repeat(5 * 1024 * 1024)}{"error":{"message":"boom"}}\n\n`).hasError, true)
+  // Padded or unpadded [DONE] in a multi-line batch after an earlier complete event still closes the stream.
+  assert.equal(summarize(body + chatLine({ content: '!' }) + `data: ${' '.repeat(5 * 1024 * 1024)}[DONE]\n\n`).streamState, 'answered')
+  assert.equal(summarize(body + chatLine({ content: '!' }, 'stop') + 'data: [DONE]\n\n').streamState, 'answered')
+  // Leading whitespace on an `event:` name does not exhaust its length cap.
+  assert.equal(summarize(`event:${' '.repeat(200)}error\ndata: {}\n\n`).hasError, true)
+})
+
+test('the 4 MiB event cap is independent of chunk boundaries and ignored comments', () => {
+  const nearCapText = 'a'.repeat(4 * 1024 * 1024 - 1024)
+  const nearCapUnfinished = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: nearCapText }, finish_reason: null }] })}\n\n`
+  assert.deepEqual(summarize(nearCapUnfinished, 1024), summarize(nearCapUnfinished))
+  assert.equal(summarize(nearCapUnfinished, 1024).streamState, 'unfinished')
+
+  // Even 1-byte chunks do not shrink the effective cap to ~2 MiB.
+  const overHalfCap = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'a'.repeat(2 * 1024 * 1024 + 500) }, finish_reason: null }] })}\n\n`
+  assert.equal(summarize(overHalfCap, 1).streamState, 'unfinished')
+
+  // Near-cap error and near-cap empty response.completed stay deterministic across chunk sizes.
+  const nearCapError = `data: ${JSON.stringify({ error: { message: nearCapText } })}\n\n`
+  assert.equal(summarize(nearCapError, 1024).hasError, true)
+  const nearCapEmpty = `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed', output: [], instructions: nearCapText } })}\n\n`
+  assert.equal(summarize(nearCapEmpty, 1024).streamState, 'empty')
+
+  // Near-cap first line in a line-delimited batch preserves its finish reason across chunking.
+  const nearCapLine = chatLine({ content: nearCapText }, 'length') + chatLine({ content: 'tail' }) + '\n'
+  assert.equal(summarize(nearCapLine, 1024).finishReason, 'length')
+
+  // Keepalive comments inside an open event never overflow or wipe the buffered data payload.
+  const commentFlood = chatLine({ role: 'assistant', content: '' }) + ': keepalive\n'.repeat(400_000) + '\n'
+  assert.equal(summarize(commentFlood).streamState, 'unfinished')
+})
+
+test('oversized data-only pretty-printed JSON never triggers false errors while line-delimited streams still do', () => {
+  const big = 'y'.repeat(5 * 1024 * 1024)
+  const respDelta = `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'hi' })}\n\n`
+
+  // Data-only >4 MiB pretty-printed object with `{` on line 1 and a nested error-shaped line.
+  const prettyOpenBrace = 'data: {\n'
+    + `data:   "choices": [{"index":0,"delta":{"content":"${big}"},"finish_reason":"stop"}],\n`
+    + 'data:   "items": [\n'
+    + 'data:     {"error": {"message": "not top-level"}}\n'
+    + 'data:   ]\n'
+    + 'data: }\n\n'
+  const openBraceSummary = summarize(prettyOpenBrace)
+  assert.equal(openBraceSummary.hasError, false)
+  assert.equal(openBraceSummary.streamState, 'answered')
+
+  // Data-only >4 MiB pretty-printed object where line 1 itself overflows and closes with `]}`.
+  const prettyBigFirstLine = `data: {"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"${big}"}]},\n`
+    + 'data: {"type":"reasoning","summary":[]},\n'
+    + 'data: {"error":{"message":"not top-level"}}\n'
+    + 'data: ]}}\n\n'
+  const bigFirstSummary = summarize(respDelta + prettyBigFirstLine)
+  assert.equal(bigFirstSummary.hasError, false)
+  assert.equal(bigFirstSummary.streamState, 'answered')
+
+  // True line-delimited stream whose first line exceeds 4 MiB still detects a later standalone error,
+  // even when EOF cuts a trailing line mid-JSON.
+  const hugeFirstLine = `data: {"choices":[{"index":0,"delta":{"content":"${big}"}}]}\n`
+  const errLine = 'data: {"error":{"message":"boom"}}\n'
+  assert.equal(summarize(hugeFirstLine + errLine + '\n').hasError, true)
+  assert.equal(summarize(hugeFirstLine + errLine + 'data: {"choices":[{"delta":{"content":"cut').hasError, true)
 })
 
 test('a stream in a format this does not read counts as an answer, whatever its length', () => {

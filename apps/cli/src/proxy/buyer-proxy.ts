@@ -6386,12 +6386,8 @@ export class BuyerProxy {
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
     try {
       if (wantsStreaming) {
-        let streamed = false
-        let firstFrameAt = 0
-        let streamStartBody: Uint8Array = new Uint8Array()
-        // The seller's own stream, read as it arrives for every check of it
-        // (an error event, its end signal, an empty answer, its finish reason).
-        let sellerTracker = null as SseStreamTracker | null
+        // Set once the seller starts streaming: when the first frame arrived, its body, and its tracker.
+        const stream: { start: { at: number; body: Uint8Array; tracker: SseStreamTracker } | null } = { start: null }
         // What the client got, read to tell whether it got a whole answer: only
         // when the adapter rewrites the stream, otherwise it is the seller's own.
         let clientTracker = null as SseStreamTracker | null
@@ -6405,12 +6401,11 @@ export class BuyerProxy {
             if (!metadata.streaming) return
             // The seller is answering: from here a slow answer is still an answer.
             sellerClock.stopDeadline()
-            streamed = true
-            firstFrameAt = Date.now()
-            traceFor(res)?.noteFirstByte(firstFrameAt)
-            streamStartBody = startResponse.body
+            const at = Date.now()
+            traceFor(res)?.noteFirstByte(at)
             // A stream the upstream sent without a content type is read as SSE, as it is served.
-            sellerTracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']))
+            const tracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']))
+            stream.start = { at, body: startResponse.body, tracker }
             const adaptedStartResponse = streamResponseAdapter
               ? streamResponseAdapter.adaptStart(startResponse)
               : startResponse
@@ -6418,7 +6413,7 @@ export class BuyerProxy {
               adaptedStartResponse.headers,
               selectedPeer,
               requestForPeer,
-              firstFrameAt - startTime,
+              at - startTime,
             )
             // Ensure content-type is set for SSE — some upstream APIs (e.g. Codex)
             // omit it, which can cause the client's fetch body reader to not
@@ -6427,10 +6422,11 @@ export class BuyerProxy {
             if (streamResponseAdapter) clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
             res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
             writeToClient(adaptedStartResponse.body)
-            sellerTracker.feed(startResponse.body)
+            tracker.feed(startResponse.body)
           },
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
-            if (!streamed) return
+            const started = stream.start
+            if (!started) return
             this._markModelActivity()
             if (!streamResponseAdapter) {
               writeToClient(chunk.data)
@@ -6439,9 +6435,12 @@ export class BuyerProxy {
                 writeToClient(adaptedChunk.data)
               }
             }
-            sellerTracker?.feed(chunk.data)
+            started.tracker.feed(chunk.data)
           },
         }, nodeRequestOptions)
+
+        const started = stream.start
+        const streamed = started !== null
 
         recordRouterUsage(this._modelRoutingClient, routingConversationKey, requestForPeer, response, selectedPeer, requestSignal)
 
@@ -6479,12 +6478,12 @@ export class BuyerProxy {
         const telemetry = computeResponseTelemetry(requestForPeer, response, selectedPeer)
         // All the seller sent: a stream's first frame comes apart from the rest.
         let wholeBody: Uint8Array | undefined
-        const fullBody = (): Uint8Array => (wholeBody ??= streamed && streamStartBody.length > 0
-          ? Buffer.concat([streamStartBody, response.body])
+        const fullBody = (): Uint8Array => (wholeBody ??= started && started.body.length > 0
+          ? Buffer.concat([started.body, response.body])
           : response.body)
         // What the seller's stream amounted to, and what the client got of it.
-        const trackedSummary = streamed ? sellerTracker?.finish() ?? null : null
-        const fullBodyByteLength = (streamed ? streamStartBody.length : 0) + response.body.length
+        const trackedSummary = started?.tracker.finish() ?? null
+        const fullBodyByteLength = (started?.body.length ?? 0) + response.body.length
         const sellerSummary = trackedSummary && summarizeStreamedReply(
           response.headers['content-type'],
           trackedSummary,
@@ -6495,7 +6494,7 @@ export class BuyerProxy {
         if (usageTrace) {
           // A stream's first frame (Anthropic's message_start) can carry the
           // input and cache counts, so its usage is read from the whole body.
-          const fullTelemetry = streamed && streamStartBody.length > 0
+          const fullTelemetry = started && started.body.length > 0
             ? computeResponseTelemetry(requestForPeer, { ...response, body: fullBody() }, selectedPeer)
             : telemetry
           usageTrace.noteUsage(fullTelemetry.usage)
@@ -6541,7 +6540,7 @@ export class BuyerProxy {
           )
         }
 
-        if (streamed) {
+        if (started) {
           // Already sent, so there is nothing to compare against: an empty
           // answer counts against an automatically chosen seller by itself.
           if (streamResult.outcome === 'empty' && !pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
@@ -6554,8 +6553,8 @@ export class BuyerProxy {
           } else if (responseForClient.statusCode < 400) {
             // An answer that could not be timed still gives its speed, from the first frame to the end.
             this._recordSellerSuccess(selectedPeer.peerId, latencyServiceId, {
-              firstTokenMs: sellerClock.elapsedAt(firstFrameAt),
-              streamMs: finishedAt - firstFrameAt,
+              firstTokenMs: sellerClock.elapsedAt(started.at),
+              streamMs: finishedAt - started.at,
               outputTokens: telemetry.usage.outputTokens,
               streamed: true,
             })

@@ -1,7 +1,9 @@
-import { isStreamError, isStreamErrorType, parseJsonObject } from '@antseed/api-adapter';
+import { isStreamError, isStreamErrorType, parseJsonObject, SseLineScanner } from '@antseed/api-adapter';
 
 /** The most characters of one SSE event kept while joining multiline `data:` payloads (matches buyer tracker). */
 const MAX_EVENT_CHARS = 4 * 1024 * 1024;
+/** The most characters retained for an `event:` name (matches buyer tracker). */
+const MAX_EVENT_NAME_CHARS = 128;
 
 /**
  * Watches a streamed answer as it passes through the seller: when the first
@@ -16,6 +18,7 @@ export class StreamOutcome {
   /** The stream reported an error after it started (an upstream error event, or the relay's own when the upstream dropped). */
   failed = false;
   private readonly _decoder = new TextDecoder();
+  private readonly _lineScanner = new SseLineScanner();
   private _partial = '';
   private _partialOverflowed = false;
   private _partialIsData = false;
@@ -25,11 +28,11 @@ export class StreamOutcome {
   private _firstDataLineNow = 0;
   private _lastDataLineNow = 0;
   private _dataOverflowed = false;
-  private _firstLineStandalone = false;
+  private _firstLineStatus: 'none' | 'parsed' | 'overflowed' | 'other' = 'none';
+  private _parsedAnyLine = false;
+  private _hasNonJsonLine = false;
   private _lineFailed = false;
   private _lineFirstTokenAt: number | null = null;
-  /** The last chunk ended with `\r`: a `\n` opening the next is the same line break. */
-  private _pendingCr = false;
 
   observe(data: Uint8Array, now = Date.now()): void {
     if (data.length === 0 || (this.failed && this.firstTokenAt !== null)) return;
@@ -42,100 +45,87 @@ export class StreamOutcome {
     if (this.failed && this.firstTokenAt !== null) return;
     const rest = this._decoder.decode();
     if (rest.length > 0) this._feedText(rest, now);
-    if (this._partialOverflowed) {
-      if (this._partialIsData) this._markDataOverflowed(now);
-    } else if (this._partial.length > 0) {
-      this._line(this._partial, now);
+    if (this._partialOverflowed || this._partial.length > 0) {
+      this._flushPartial(now, false);
     }
-    this._partial = '';
-    this._partialOverflowed = false;
-    this._partialIsData = false;
-    this._dispatch(this._dataLines > 0 ? this._lastDataLineNow : now);
+    this._dispatch();
   }
 
   private _feedText(decoded: string, now: number): void {
-    let text = decoded;
-    if (this._pendingCr) {
-      this._pendingCr = false;
-      if (text.charCodeAt(0) === 0x0a) text = text.slice(1);
-    }
-    if (text.length === 0) return;
-    // SSE lines end with `\r\n`, `\n` or `\r`.
-    this._pendingCr = text.charCodeAt(text.length - 1) === 0x0d;
-    const lines = text.split(/\r\n|\r|\n/);
-    const last = lines.pop() ?? '';
-    if (lines.length === 0) {
-      this._appendPartial(last);
-      return;
-    }
-    const first = lines[0]!;
-    if (this._partialOverflowed) {
-      if (this._partialIsData) this._markDataOverflowed(now);
-    } else if (this._partial.length + first.length > MAX_EVENT_CHARS) {
-      const isData = this._partial.length >= 5
-        ? this._partial.startsWith('data:')
-        : (this._partial + first.slice(0, 5 - this._partial.length)).startsWith('data:');
-      if (isData) this._markDataOverflowed(now);
-    } else {
-      this._line(this._partial + first, now);
-    }
-    this._partial = '';
-    this._partialOverflowed = false;
-    this._partialIsData = false;
-    for (let i = 1; i < lines.length; i += 1) {
-      this._line(lines[i]!, now);
-    }
-    this._appendPartial(last);
+    this._lineScanner.push(decoded, (start, end, endsLine) => {
+      if (this.failed && this.firstTokenAt !== null) return;
+      if (start < end) this._appendPartial(decoded, start, end, !endsLine);
+      if (endsLine) this._flushPartial(now, true);
+    });
   }
 
-  private _appendPartial(text: string): void {
-    if (this._partialOverflowed || text.length === 0) return;
-    if (this._partial.length + text.length > MAX_EVENT_CHARS) {
+  private _appendPartial(source: string, start: number, end: number, detach: boolean): void {
+    if (this._partialOverflowed || start >= end) return;
+    const len = end - start;
+    if (this._partial.length + len > MAX_EVENT_CHARS) {
       this._partialIsData = this._partial.length >= 5
         ? this._partial.startsWith('data:')
-        : (this._partial + text.slice(0, 5 - this._partial.length)).startsWith('data:');
+        : (this._partial + source.slice(start, Math.min(end, start + 5 - this._partial.length))).startsWith('data:');
       this._partial = '';
       this._partialOverflowed = true;
       return;
     }
-    this._partial += text;
+    const slice = start === 0 && end === source.length ? source : source.slice(start, end);
+    const fragment = detach && source.length >= 1024 && len * 4 < source.length
+      ? Buffer.from(slice).toString()
+      : slice;
+    this._partial = this._partial.length === 0 ? fragment : this._partial + fragment;
+  }
+
+  private _flushPartial(now: number, completedLine: boolean): void {
+    if (this._partialOverflowed) {
+      if (this._partialIsData) this._markDataOverflowed(now);
+    } else {
+      this._line(this._partial, now, completedLine);
+    }
+    this._partial = '';
+    this._partialOverflowed = false;
+    this._partialIsData = false;
   }
 
   private _markDataOverflowed(now: number): void {
-    if (this._dataLines === 0) this._firstDataLineNow = now;
+    if (this._dataLines === 0) {
+      this._firstDataLineNow = now;
+      this._firstLineStatus = 'overflowed';
+    } else if (this._dataLines === 1 && !this._dataOverflowed) {
+      // Inspect the pending first line before discarding it so an oversized second line
+      // does not erase an earlier token or hide a later standalone error.
+      this._inspectFirstLine();
+    }
     this._lastDataLineNow = now;
     this._data = '';
     this._dataOverflowed = true;
     this._dataLines += 1;
   }
 
-  private _line(line: string, now: number): void {
+  private _line(line: string, now: number, completedLine: boolean): void {
     if (this.failed && this.firstTokenAt !== null) return;
     if (line === '') {
-      this._dispatch(now);
+      this._dispatch();
       return;
     }
     if (line.startsWith('event:')) {
-      this._event = line.slice(6).trim();
+      this._event = line.slice(6).trim().slice(0, MAX_EVENT_NAME_CHARS);
       if (isStreamErrorType(this._event)) this.failed = true;
       return;
     }
     if (!line.startsWith('data:')) return;
-    if (line.length > MAX_EVENT_CHARS) {
-      this._markDataOverflowed(now);
-      return;
-    }
     const raw = line.slice(5);
     const payload = raw.startsWith(' ') ? raw.slice(1) : raw;
     // Once an event has a second `data:` line, inspect standalone lines too so
     // line-delimited streams without blank separators still report errors and TTFT.
     if (this._dataLines === 0) {
       this._firstDataLineNow = now;
-    } else if (this._dataLines === 1 && !this._dataOverflowed) {
-      this._firstLineStandalone = this._inspectStandaloneLine(this._data, this._firstDataLineNow, true);
-    }
-    if (this._dataLines >= 1) {
-      this._inspectStandaloneLine(payload, now, false);
+    } else {
+      if (this._dataLines === 1 && !this._dataOverflowed) {
+        this._inspectFirstLine();
+      }
+      this._inspectStandaloneLine(payload, now, false, completedLine);
     }
     this._lastDataLineNow = now;
     if (!this._dataOverflowed) {
@@ -150,11 +140,26 @@ export class StreamOutcome {
     this._dataLines += 1;
   }
 
-  private _inspectStandaloneLine(line: string, now: number, forceParse: boolean): boolean {
+  private _inspectFirstLine(): void {
+    this._firstLineStatus = this._inspectStandaloneLine(this._data, this._firstDataLineNow, true, false)
+      ? 'parsed'
+      : 'other';
+  }
+
+  private _inspectStandaloneLine(line: string, now: number, forceParse: boolean, trackNonJson: boolean): boolean {
+    const trimmed = line.trim();
+    if (trimmed === '' || trimmed === '[DONE]') return false;
     const hasFirstToken = this.firstTokenAt !== null || this._lineFirstTokenAt !== null;
-    if (!forceParse && this._lineFailed && hasFirstToken) return false;
-    const event = this._parseEvent(line, forceParse ? false : hasFirstToken);
-    if (!event) return false;
+    // When line 1 overflowed, still verify whether later completed lines are valid JSON
+    // so a pretty-printed closing line (`]}`) rules out line-delimited fallback.
+    const trackStructure = trackNonJson && this._firstLineStatus === 'overflowed' && !this._hasNonJsonLine;
+    if (!forceParse && !trackStructure && this._lineFailed && hasFirstToken) return false;
+    const event = this._parseEvent(trimmed, forceParse || trackStructure ? false : hasFirstToken);
+    if (!event) {
+      if (trackNonJson) this._hasNonJsonLine = true;
+      return false;
+    }
+    this._parsedAnyLine = true;
     if (isStreamError(event)) this._lineFailed = true;
     else if (!hasFirstToken && carriesGeneratedOutput(event)) {
       this._lineFirstTokenAt = now;
@@ -162,13 +167,20 @@ export class StreamOutcome {
     return true;
   }
 
-  private _dispatch(now: number): void {
+  private _linesStandAlone(): boolean {
+    if (!this._dataOverflowed) return true;
+    if (!this._parsedAnyLine) return false;
+    if (this._firstLineStatus === 'parsed') return true;
+    return this._firstLineStatus === 'overflowed' && !this._hasNonJsonLine;
+  }
+
+  private _dispatch(): void {
     if (this._dataLines > 0 && !isStreamErrorType(this._event)) {
       const event = this._dataOverflowed ? null : this._parseEvent(this._data, this.firstTokenAt !== null);
       if (event) {
         if (isStreamError(event)) this.failed = true;
-        else if (this.firstTokenAt === null && carriesGeneratedOutput(event)) this.firstTokenAt = now;
-      } else if (!this._dataOverflowed || this._firstLineStandalone) {
+        else if (this.firstTokenAt === null && carriesGeneratedOutput(event)) this.firstTokenAt = this._lastDataLineNow;
+      } else if (this._linesStandAlone()) {
         if (this._lineFailed) this.failed = true;
         if (this.firstTokenAt === null && this._lineFirstTokenAt !== null) this.firstTokenAt = this._lineFirstTokenAt;
       }
@@ -179,7 +191,9 @@ export class StreamOutcome {
     this._firstDataLineNow = 0;
     this._lastDataLineNow = 0;
     this._dataOverflowed = false;
-    this._firstLineStandalone = false;
+    this._firstLineStatus = 'none';
+    this._parsedAnyLine = false;
+    this._hasNonJsonLine = false;
     this._lineFailed = false;
     this._lineFirstTokenAt = null;
   }

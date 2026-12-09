@@ -217,6 +217,73 @@ describe('StreamOutcome', () => {
       expect(ldOutcome.failed, `ld chunkSize=${chunkSize}`).toBe(true);
     }
   });
+
+  it('stamps firstTokenAt from data arrival time even when the blank separator arrives later', () => {
+    const delayedBlank = new StreamOutcome();
+    delayedBlank.observe(sse('data: {"choices":[{"delta":{"content":"hi"}}]}\n'), 100);
+    delayedBlank.observe(sse('\n'), 900);
+    expect(delayedBlank.firstTokenAt).toBe(100);
+    expect(delayedBlank.failed).toBe(false);
+
+    const multilineDelayedBlank = new StreamOutcome();
+    multilineDelayedBlank.observe(sse('data: {\n'), 100);
+    multilineDelayedBlank.observe(sse('data: "choices":[{"delta":{"content":"hi"}}]\n'), 150);
+    multilineDelayedBlank.observe(sse('data: }\n'), 200);
+    multilineDelayedBlank.observe(sse('\n'), 900);
+    expect(multilineDelayedBlank.firstTokenAt).toBe(200);
+    expect(multilineDelayedBlank.failed).toBe(false);
+  });
+
+  it('preserves standalone tokens and errors across oversized lines without false positives on pretty-printed JSON', () => {
+    const huge = 'x'.repeat(4 * 1024 * 1024 + 100);
+    const tokenLine = 'data: {"choices":[{"delta":{"content":"hi"}}]}\n';
+    const hugeLine = `data: {"choices":[{"delta":{"content":"${huge}"}}]}\n`;
+    const errorLine = 'data: {"error":{"message":"boom"}}\n';
+
+    // Normal line 1, oversized line 2, small error line 3 (whole and chunked).
+    for (const step of [undefined, 64 * 1024]) {
+      const outcome = new StreamOutcome();
+      const feedChunked = (text: string, now: number) => {
+        const bytes = sse(text);
+        const size = step ?? bytes.length;
+        for (let i = 0; i < bytes.length; i += size) outcome.observe(bytes.subarray(i, i + size), now);
+      };
+      feedChunked(tokenLine, 100);
+      feedChunked(hugeLine, 200);
+      feedChunked(errorLine, 300);
+      outcome.finish(400);
+      expect(outcome.firstTokenAt, `step=${step}`).toBe(100);
+      expect(outcome.failed, `step=${step}`).toBe(true);
+    }
+
+    // Oversized line 1 followed by error line 2.
+    const hugeFirstErr = new StreamOutcome();
+    hugeFirstErr.observe(sse(hugeLine), 100);
+    hugeFirstErr.observe(sse(errorLine), 200);
+    hugeFirstErr.finish(300);
+    expect(hugeFirstErr.failed).toBe(true);
+
+    // Oversized line 1 followed by token line 2 and error line 3 (even with a truncated tail line).
+    const hugeFirstTokenErr = new StreamOutcome();
+    hugeFirstTokenErr.observe(sse(hugeLine), 100);
+    hugeFirstTokenErr.observe(sse(tokenLine), 200);
+    hugeFirstTokenErr.observe(sse(errorLine), 300);
+    hugeFirstTokenErr.observe(sse('data: {"choices":[{"delta":{"content":"cut'), 350);
+    hugeFirstTokenErr.finish(400);
+    expect(hugeFirstTokenErr.firstTokenAt).toBe(200);
+    expect(hugeFirstTokenErr.failed).toBe(true);
+
+    // Pretty-printed >4 MiB JSON with a nested error object does not falsely mark failed.
+    const prettyOpen = new StreamOutcome();
+    prettyOpen.observe(sse(`data: {\ndata: "content":"${huge}",\ndata: "items":[\ndata: {"error":{"message":"not top-level"}}\ndata: ]\ndata: }\n\n`), 100);
+    prettyOpen.finish(200);
+    expect(prettyOpen.failed).toBe(false);
+
+    const prettyHugeFirst = new StreamOutcome();
+    prettyHugeFirst.observe(sse(`data: {"content":"${huge}","items":[\ndata: {"error":{"message":"not top-level"}}\ndata: ]}\n\n`), 100);
+    prettyHugeFirst.finish(200);
+    expect(prettyHugeFirst.failed).toBe(false);
+  });
 });
 
 function metadata(version: number, servicePerformance?: ProviderAnnouncement['servicePerformance']): PeerMetadata {

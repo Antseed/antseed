@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isStreamError, isStreamErrorType } from '../src/index.js';
+import { isStreamError, isStreamErrorType, SseLineScanner } from '../src/index.js';
 
 describe('stream errors', () => {
   it('names an Anthropic error event and a failed OpenAI Responses event', () => {
@@ -17,5 +17,48 @@ describe('stream errors', () => {
     expect(isStreamError({ error: 'a string is no error object' })).toBe(false);
     expect(isStreamError({ error: [] })).toBe(false);
     expect(isStreamError({ type: 'response.completed' })).toBe(false);
+  });
+});
+
+describe('SseLineScanner', () => {
+  function collectLines(chunks: string[]): { lines: string[]; trailing: string } {
+    const scanner = new SseLineScanner();
+    const lines: string[] = [];
+    let partial = '';
+    for (const chunk of chunks) {
+      scanner.push(chunk, (start, end, endsLine) => {
+        partial += chunk.slice(start, end);
+        if (endsLine) {
+          lines.push(partial);
+          partial = '';
+        }
+      });
+    }
+    return { lines, trailing: partial };
+  }
+
+  it('splits LF, bare CR, and CRLF identically across arbitrary chunk boundaries', () => {
+    const body = 'event: msg\ndata: one\n\ndata: two\ntrailing';
+    for (const variant of [body, body.replace(/\n/g, '\r\n'), body.replace(/\n/g, '\r')]) {
+      for (const step of [variant.length, 1, 2, 5]) {
+        const chunks: string[] = [];
+        for (let i = 0; i < variant.length; i += step) chunks.push(variant.slice(i, i + step));
+        expect(collectLines(chunks)).toEqual({
+          lines: ['event: msg', 'data: one', '', 'data: two'],
+          trailing: 'trailing',
+        });
+      }
+    }
+  });
+
+  it('keeps a CRLF split by an empty chunk as one line break, while CR+CR produces a blank line', () => {
+    expect(collectLines(['a\r', '', '\nb\r', '', '\n\r', '', '\nc'])).toEqual({
+      lines: ['a', 'b', ''],
+      trailing: 'c',
+    });
+    expect(collectLines(['a\r', '\r', 'b'])).toEqual({
+      lines: ['a', ''],
+      trailing: 'b',
+    });
   });
 });
