@@ -11,6 +11,32 @@ This project uses selective package publishing. Each release entry lists the pub
 - Source builds: building from source needs pnpm 12 (`packageManager` pins 12.26.0; pnpm 9 no longer gets fixes). The settings that were in `package.json#pnpm` and `.npmrc` now live in `pnpm-workspace.yaml`, and the dependencies allowed to run install scripts are the ones set to `true` under its `allowBuilds`. The Nix flake builds the same pnpm release.
 - PR guard: the `PR guard` check now also fails, for authors outside the team, on a change to a workspace setting other than `packages`, `catalog` and `catalogs`, on a pnpm settings file, lockfile, `.npmrc`, pnpmfile or `binding.gyp` anywhere but the root workspace file and lockfile, on a change to the pnpm version or a runtime in a `package.json` or in the lockfile, on an added or changed install script pnpm 12 runs, and on YAML in the workspace file that pnpm could read differently. For every author, it fails on a package in `pnpm-lock.yaml`, or in the npm lockfiles of the guard and the TEE seller image, that does not come from the npm registry under its own name and version.
 
+## 2026-12-08 — CLI 0.1.278, Node 0.2.203, Desktop 0.2.110
+
+### Packages
+
+- `@antseed/cli@0.1.278`
+- `@antseed/node@0.2.203`
+- `@antseed/ants@0.1.89`
+- `@antseed/api-adapter@0.1.74`
+- `@antseed/buyer-core@0.1.64`
+- `@antseed/payments@0.1.130`
+- `@antseed/provider-alibaba-video@0.1.23`
+- `@antseed/provider-fal-image@0.1.19`
+- `@antseed/provider-fal-video@0.1.35`
+- `@antseed/provider-runware-image@0.1.5`
+- `@antseed/provider-runware-video@0.1.4`
+- `@antseed/provider-venice-video@0.1.36`
+- `@antseed/web-sdk@0.1.58`
+
+### Desktop
+
+- `@antseed/desktop@0.2.110`
+
+### Fixed
+
+- Gateway, CLI buyer: an API key with a $0 spend limit (on the key, its member or its workspace) can use free sellers again. Every request was refused with `402 spend_limit_reached` before it reached the buyer, free models included. The gateway now holds such a key to free sellers only (every price cap at $0) and, on a verified connection to a buyer advertising `free-only-routing`, admits its non-video requests without holding room under the limit; a key whose routing policy already caps every price at $0 is admitted the same way, even once its budget is spent. If the buyer cannot apply routing policies or predates free-only enforcement, these requests fail closed instead of routing unrestricted. Video creates keep normal spend-limit checks and already-committed video jobs remain retrievable after a limit is lowered to $0. Under free-only price caps the buyer also allows verified zero-cost speech offers, and refuses paid or unknown routing services, image sellers with token charges, and paid unit billing on the protocol a request uses.
+
 ## 2026-12-08 — CLI 0.1.277, Desktop 0.2.109
 
 ### Packages
