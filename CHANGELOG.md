@@ -6,6 +6,8 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+- Epoch wash-trading registry (contracts): `AntseedEpochWashTradingRegistry` accepts proof-carrying wash-trading results for one protocol epoch at a time. The block range of an epoch is derived on-chain from block headers checked against the blockhash store, submission is permissionless, and results are kept per seller per epoch against immutable thresholds. The existing wash-trading points policy can be deployed against it. This change does not deploy or register anything.
+
 ## 2026-12-08 — CLI 0.1.278, Node 0.2.203, Desktop 0.2.110
 
 ### Packages
