@@ -1,6 +1,19 @@
-.gateway {
+.cta {
   display: flex; align-items: center; height: 36px; padding: 0 15px; border-radius: var(--site-radius-control);
   background: var(--site-fill); color: white; font: 500 14px/20px var(--site-font-ui); text-decoration: none; white-space: nowrap;
 }
-.gateway:hover { background: color-mix(in srgb, var(--site-fill) 88%, black); color: white; text-decoration: none; }
-.gateway:focus-visible { outline: 2px solid var(--site-ink); outline-offset: 2px; }
+.cta:hover { background: color-mix(in srgb, var(--site-fill) 88%, black); color: white; text-decoration: none; }
+.cta:focus-visible { outline: 2px solid var(--site-ink); outline-offset: 2px; }
+
+/* a phone or tablet with the wide bar (no burger: the exact opposite of its query in PhoneMenu.module.css, so a fractional width
+   between 1079px and 1080px gets one or the other): Antseed Desktop's setup takes the Gateway button's place, as it leads in the
+   phone menu; the hero's Set Up Gateway tab still leads to the gateway. The bar has no room for both at 1080px */
+.cta.getStarted { display: none; }
+/* a phone: the bar has no Gateway button, the phone menu carries it (PhoneMenu.module.css) */
+@media (max-width: 760px) {
+  .cta.gateway { display: none; }
+}
+@media not all and (max-width: 1079px) {
+  :global(html[data-mobile-device]) .cta.getStarted { display: flex; }
+  :global(html[data-mobile-device]) .cta.gateway { display: none; }
+}

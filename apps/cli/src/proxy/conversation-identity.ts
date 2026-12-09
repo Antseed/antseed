@@ -42,11 +42,8 @@ export type ConversationIdentity = {
   isUserThread: boolean
 }
 
-/* Snippets are labels, not previews — keep them short. */
-const SNIPPET_MAX_CHARS = 80
-
-/** Machine-generated context wrappers that must not become a chat label.
-    Skipped in favor of a later genuine prompt, but usable as a fallback. */
+/** Machine-generated context wrappers, which are not a user's prompt: skipped
+    when looking for a chat's first genuine turn. */
 const NON_PROMPT_PREFIXES = [
   '<system-reminder',
   '<environment_context',
@@ -60,9 +57,7 @@ const NON_PROMPT_PREFIXES = [
 /** Tool-injected title/summary instructions (OpenCode fires a same-session
     "Generate a title for this conversation:" request concurrently with the
     first real turn; Claude Code sends "Please write a 5-10 word title...").
-    These must NEVER become a label — not even as a fallback — otherwise the
-    title request racing ahead of the real first turn names the chat
-    "Generate a title for this conversation:". */
+    These are housekeeping, never a chat's first turn. */
 const TITLE_REQUEST_PREFIXES = [
   'generate a title',
   'generate a brief title',
@@ -86,8 +81,8 @@ const TITLE_REQUEST_INSTRUCTION_MARKERS = [
 
 /** Injected project-doc blobs — Codex sends AGENTS.md / CLAUDE.md contents
     as a user message ("# AGENTS.md instructions for <cwd> ..."). Like title
-    requests these must never label a chat, not even as a fallback; matched
-    against the tag-stripped text so a wrapper can't hide the doc header. */
+    requests these are never a chat's first turn; matched against the
+    tag-stripped text so a wrapper can't hide the doc header. */
 const INSTRUCTION_DOC_PATTERN = /^#*\s*(agents|claude|gemini)\.md\b/i
 const RECOMMENDED_PLUGINS_PATTERN = /^here is a list of plugins that are available but not installed\b/i
 
@@ -210,17 +205,13 @@ function syntheticSessionKeyFromBody(body: Record<string, unknown> | null): stri
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue
       const record = item as Record<string, unknown>
       if (record['role'] !== 'user') continue
-      const texts = textFromContent(record['content'] ?? record['text'])
-        .map(normalizeConversationText)
-        .filter((text) => text.length > 0)
-      const genuineText = texts.find((text) => {
-        const normalized = normalizeSnippet(text)
-        return normalized.length > 0
-          && !looksLikeMachineContext(text)
-          && !looksLikeTitleRequest(text)
-          && !INSTRUCTION_DOC_PATTERN.test(normalized)
+      const isGenuineTurn = textFromContent(record['content'] ?? record['text']).some((raw) => {
+        const text = normalizeConversationText(raw)
+        if (!text || looksLikeMachineContext(text) || looksLikeTitleRequest(text)) return false
+        const stripped = stripMarkup(text)
+        return stripped.length > 0 && !INSTRUCTION_DOC_PATTERN.test(stripped)
       })
-      if (!genuineText) continue
+      if (!isGenuineTurn) continue
       const stablePrefix = JSON.stringify(candidate.slice(0, index + 1))
       return `synthetic-${createHash('sha256').update(stablePrefix).digest('hex').slice(0, 32)}`
     }
@@ -304,10 +295,6 @@ function looksLikeCursorEnvironment(text: string): boolean {
     && normalized.includes(' shell:')
 }
 
-export function isCursorEnvironmentSnippet(text: string): boolean {
-  return looksLikeCursorEnvironment(text)
-}
-
 function normalizeConversationText(text: string): string {
   if (isDiscardedConversationContext(text)) return ''
   const cursorQuery = /<user_query(?:\s[^>]*)?>([\s\S]*?)<\/user_query>/i.exec(text)?.[1]
@@ -336,15 +323,10 @@ function containsKnownTitleInstructionMarker(text: string): boolean {
   return TITLE_REQUEST_INSTRUCTION_MARKERS.some((marker) => normalized.includes(marker))
 }
 
-/** Strip XML-ish tags (prompts often open with wrappers like `<session>`),
-    collapse whitespace, and truncate to label length. */
-function normalizeSnippet(text: string): string {
-  const collapsed = text
-    .replace(/<\/?[a-zA-Z][^<>]{0,120}>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (collapsed.length <= SNIPPET_MAX_CHARS) return collapsed
-  return `${collapsed.slice(0, SNIPPET_MAX_CHARS - 1).trimEnd()}…`
+/** Strip XML-ish tags (prompts often open with wrappers like `<session>`)
+    and the whitespace around the text. */
+function stripMarkup(text: string): string {
+  return text.replace(/<\/?[a-zA-Z][^<>]{0,120}>/g, ' ').trim()
 }
 
 function textFromContent(content: unknown): string[] {
@@ -386,37 +368,6 @@ function instructionTextsFromMessageList(list: unknown): string[] {
 }
 
 /**
- * Best-effort label for a new conversation: the first genuine user prompt in
- * the request, skipping machine-generated context wrappers (system reminders,
- * environment context, tool instructions). Handles Anthropic `messages`,
- * OpenAI chat `messages`, and Responses `input` (string or item list).
- */
-export function extractFirstUserSnippet(parsedBody: Record<string, unknown> | null): string | null {
-  if (!parsedBody) return null
-  const candidates: string[] = []
-  candidates.push(...userTextsFromMessageList(parsedBody['messages']))
-  const input = parsedBody['input']
-  if (typeof input === 'string') candidates.push(input)
-  else candidates.push(...userTextsFromMessageList(input))
-
-  // Title-request instructions are dropped entirely; OpenCode embeds the
-  // real conversation after its instruction, so the genuine prompt still
-  // surfaces. A request that is ONLY a title instruction yields null — the
-  // conversation stays unlabeled until a real turn arrives. Genuine prompts
-  // are preferred over machine-context wrappers, and candidates that strip
-  // down to nothing (pure markup) are passed over.
-  const usable = candidates
-    .map(normalizeConversationText)
-    .filter((text) => text.trim().length > 0 && !looksLikeTitleRequest(text))
-  const genuine = usable.filter((text) => !looksLikeMachineContext(text))
-  for (const text of [...genuine, ...usable]) {
-    const normalized = normalizeSnippet(text)
-    if (normalized.length > 0 && !INSTRUCTION_DOC_PATTERN.test(normalized)) return normalized
-  }
-  return null
-}
-
-/**
  * True when the request is a tool's title/summary housekeeping turn rather
  * than a chat turn. Exact known helper markers may appear in instruction
  * roles; generic title phrasing must be the *leading* user message.
@@ -454,22 +405,29 @@ export function isTitleGenerationRequest(
   return first !== undefined && looksLikeTitleRequest(first)
 }
 
-/**
- * Re-clean a snippet that was persisted by an older version of this pipeline:
- * stored title-request instructions are dropped (empty snippets get upgraded
- * by the next real turn), everything else goes through the current
- * tag-stripping/normalizing rules.
- */
-export function sanitizeStoredSnippet(text: string): string {
-  if (!text) return ''
-  if (looksLikeTitleRequest(text) || isDiscardedConversationContext(text)) return ''
-  const normalized = normalizeSnippet(text)
-  // Stored labels from before the instruction-doc rule heal to empty so the
-  // next real turn names the chat.
-  return INSTRUCTION_DOC_PATTERN.test(normalized) ? '' : normalized
+/** The session a request's chat is tracked under: a subagent's requests roll up into the parent chat. */
+export function trackedSessionKey(identity: ConversationIdentity): string {
+  return identity.parentSessionKey ?? identity.sessionKey
 }
 
-/** Convenience: parse a raw body for identity/snippet extraction. */
+/**
+ * True when the request carries earlier turns of its conversation: a
+ * `previous_response_id`, or an assistant message or tool call in Anthropic or
+ * OpenAI `messages` or Responses `input` that something follows. A trailing
+ * assistant message is a prefill of this turn's answer, not an earlier turn.
+ */
+export function hasEarlierTurns(parsedBody: Record<string, unknown> | null): boolean {
+  if (!parsedBody) return false
+  const previousResponseId = parsedBody['previous_response_id']
+  if (typeof previousResponseId === 'string' && previousResponseId.length > 0) return true
+  return [parsedBody['messages'], parsedBody['input']].some((list) => Array.isArray(list) && list.some((item, index) => {
+    if (index === list.length - 1 || !item || typeof item !== 'object') return false
+    const { role, type } = item as Record<string, unknown>
+    return role === 'assistant' || type === 'function_call' || type === 'function_call_output'
+  }))
+}
+
+/** Convenience: parse a raw body for identity extraction. */
 export function parseRequestBodyObject(body: Uint8Array, headers: Record<string, string>): Record<string, unknown> | null {
   if (!getHeader(headers, 'content-type').toLowerCase().includes('application/json') || body.length === 0) {
     return null

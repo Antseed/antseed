@@ -93,6 +93,12 @@ test('image services get the short protocol-specific question set', async () => 
   assert.equal(rl.remaining(), 0);
 });
 
+test('video services are asked only for their inputs, so the plugin\'s own parameters and output stay', async () => {
+  const rl = scriptedPrompt(['y', 'text,image']);
+  assert.deepEqual(await promptServiceCapabilities(rl, 'video'), { inputs: ['text', 'image'] });
+  assert.equal(rl.remaining(), 0);
+});
+
 test('pasting JSON at the opening question keeps the old path working', async () => {
   const rl = scriptedPrompt(['{"outputs":["image"],"supportedParameters":["size","quality"]}']);
   const caps = await promptServiceCapabilities(rl);

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ChatBubble } from './ChatBubble';
+import type { ContentBlock } from './chat-shared';
 
 const LINE = '[Studio: Shot 1 "Wanted" (anchor a1) · image stills/shot1-v2.png · aspect 16:9]';
 
@@ -34,4 +35,14 @@ test('Studio\'s chat says the agent is working while a command runs, and never s
   assert.match(thinking, /Shot 3 is next\./);
   // The Chat page keeps them.
   assert.match(renderToStaticMarkup(<ChatBubble message={{ role: 'assistant', content: [tool('success')] } as never} />), /Executed 1 command/);
+});
+
+test('a write that failed is shown as failed, never as a file written', () => {
+  const write = (id: string, status: ContentBlock['status']): ContentBlock => ({ type: 'tool_use', id, name: 'write', input: { path: `${id}.txt`, content: 'partial' }, status, content: status === 'error' ? 'Not run: the reply reached its output limit' : 'Successfully wrote 7 bytes' });
+  const failed = renderToStaticMarkup(<ChatBubble message={{ role: 'assistant', content: [write('a', 'error')] }} />);
+  assert.match(failed, /1 tool failed/);
+  assert.ok(!failed.includes('Wrote'), 'no file was written');
+  assert.ok(!/\+1</.test(failed), 'its input is not shown as an added line');
+  const mixed = renderToStaticMarkup(<ChatBubble message={{ role: 'assistant', content: [write('a', 'success'), write('b', 'error')] }} />);
+  assert.match(mixed, /Wrote 1 file, 1 tool failed/);
 });

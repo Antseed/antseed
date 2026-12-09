@@ -308,6 +308,7 @@ export class BuyerIdentityContext {
       sendPing: (payload: Uint8Array) => {
         if (isOpen()) conn.trySend(encodeFrame({ type: MessageType.Ping, messageId: 0, payload }));
       },
+      receivedBytes: () => conn.receivedBytes,
       onDead: () => {
         if (!isOpen()) return;
         debugWarn(`[Node:${this.name}] Keepalive timeout for ${peerId.slice(0, 12)}...`);

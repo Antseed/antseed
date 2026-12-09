@@ -35,6 +35,7 @@ export interface RouteContext {
   originBuyer: string;
   browserSigning?: import('./browser-signer.js').BrowserSigning;
   onAuthorize?: () => Promise<void>;
+  /** Never throws: failures are logged, so a confirmed step is never failed by bookkeeping. */
   rememberTransaction?: (hash: string) => Promise<void>;
 }
 
@@ -138,12 +139,8 @@ export function registerRoutes(app: FastifyInstance, context: RouteContext): voi
             return await run((request.body ?? {}) as Body, async (label, hash) => {
               if (hash) ctx.invalidate();
               await report(label, hash);
-              // Local position history is best-effort bookkeeping: an RPC hiccup or a
-              // full disk must not abort a multi-transaction action whose step already confirmed.
-              if (hash) {
-                try { await context.rememberTransaction?.(hash); }
-                catch (error) { console.warn(`[ants] could not record transaction ${hash}: ${describeError(error)}`); }
-              }
+              // Local position history is best-effort: the recorder logs its own failures.
+              if (hash) await context.rememberTransaction?.(hash);
             });
           } finally {
             ctx.invalidate();

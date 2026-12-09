@@ -7,7 +7,7 @@ The seller's path from a plugin to its upstream: `HttpRelay`, `BaseProvider` aro
 - `src/http-relay.ts` — `HttpRelay`: auth swap, body and path rewrites, retries, fallback upstreams with cooldown, SSE or buffered delivery.
 - `src/base-provider.ts` — `BaseProvider`, the node's `Provider` over one relay.
 - `src/token-providers.ts` — static and OAuth tokens. `src/config-utils.ts` — parsers for the `ANTSEED_*_JSON` env vars the CLI writes for a plugin; a new plugin config parser goes here.
-- `src/video-download.ts`, `src/fal.ts` — shared video and fal helpers.
+- `src/video-download.ts`, `src/video-request.ts`, `src/fal.ts` — shared video and fal helpers.
 - A new shared helper is exported from `src/index.ts`, or plugins can't import it.
 
 | Rule | Enforced by |
