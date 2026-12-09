@@ -163,7 +163,7 @@ import {
 import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
-import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag } from './spend-attribution.js'
+import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
 import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher } from './deposit-watcher.js'
 import { DepositLog, type DepositLogEntry } from './deposit-log.js'
 import {
@@ -206,6 +206,7 @@ import { TeeControl } from './tee-control.js'
 import { ChainReadCache } from './chain-read-cache.js'
 import { isClientCredentialHeader } from './credential-headers.js'
 import { nonLocalRequestReason } from './local-request-guard.js'
+import { parseRetryAfter } from './retry-after.js'
 import { loadConfig } from '../config/loader.js'
 import { DEFAULT_BUYER_MAX_VIDEO_DOWNLOADS } from '../config/defaults.js'
 import { InvalidRouterOptionsError, ModelRoutingClient, routingClientAdapter, routingProtocolOfTarget, validateRouterOptions, type ModelRoutingClientApi } from '@antseed/router-core'
@@ -635,16 +636,39 @@ function createSellerAttemptClock(startTime: number, requestSignal: AbortSignal,
 const MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER = 3
 const MODEL_RATE_LIMIT_RETRY_DELAYS_MS = [250, 750] as const
 const MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS = 2_000
+/**
+ * A retry-after up to this long is still retried on the same seller (at most
+ * MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS apart), as before: a seller's short hold
+ * often lifts that soon. After a longer one the buyer goes to the next seller
+ * at once, or returns the 429 when none is left.
+ */
+const MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS = 10_000
+/** How long a seller's "retry later" to one buyer identity is remembered at most. */
+const RATE_LIMITED_SELLER_MAX_MEMORY_MS = 60 * 60_000
+/** Bound on remembered (buyer identity, seller, provider, service) "retry later" marks. */
+const MAX_RATE_LIMITED_SELLERS = 1_024
 
-function rateLimitRetryDelayMs(headers: Record<string, string>, retryIndex: number): number {
-  const retryAfter = headers['retry-after'] ?? headers['Retry-After']
-  if (retryAfter) {
-    const seconds = Number(retryAfter)
-    if (Number.isFinite(seconds) && seconds >= 0) {
-      return Math.min(MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS, Math.round(seconds * 1_000))
-    }
-  }
+/**
+ * A 429's `retry-after` in milliseconds from `now`, given in seconds or as an
+ * HTTP date. A date not in the future gives none, so the usual short pauses
+ * apply.
+ */
+function retryAfterMs(headers: Record<string, string>, now: number): number | null {
+  const retryAfter = (headers['retry-after'] ?? headers['Retry-After'])?.trim()
+  if (!retryAfter) return null
+  const parsed = parseRetryAfter(retryAfter)
+  if (!parsed) return null
+  if (parsed.kind === 'seconds') return parsed.seconds >= 0 ? Math.round(parsed.seconds * 1_000) : null
+  return parsed.at > now ? parsed.at - now : null
+}
+
+function rateLimitRetryDelayMs(askedMs: number | null, retryIndex: number): number {
+  if (askedMs !== null) return Math.min(MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS, askedMs)
   return MODEL_RATE_LIMIT_RETRY_DELAYS_MS[retryIndex] ?? MODEL_RATE_LIMIT_RETRY_DELAYS_MS.at(-1)!
+}
+
+function rateLimitedSellerKey(buyerIdentity: string | undefined, peerId: string, provider: string, serviceId: string | null): string {
+  return `${buyerIdentity ?? ''}\u0000${peerId.toLowerCase()}\u0000${provider.toLowerCase()}\u0000${serviceId ?? ''}`
 }
 
 async function waitForRetry(delayMs: number, signal: AbortSignal): Promise<boolean> {
@@ -800,11 +824,19 @@ const PEER_CATALOG_FIELDS = [
   'providerServicePerformance',
 ] as const satisfies readonly (keyof PeerInfo)[]
 /**
- * Requests kept in the spend-attribution map. Entries outlive their request on
- * purpose (a seller-initiated auth can land after the response), so this is
- * sized for in-flight plus recently-finished traffic, not for concurrency.
+ * How long a request stays in the spend-attribution map after it ended. Spend
+ * can be signed after the response (a seller-initiated auth), so an entry
+ * outlives its request. A request still running is kept whatever its age: a
+ * cap on the count alone would drop the spend of requests still running
+ * whenever traffic outgrows it.
  */
-const MAX_TRACKED_REQUEST_CONVERSATIONS = 512
+const REQUEST_CONVERSATION_RETENTION_MS = 60 * 60_000
+/**
+ * Entries the map holds before ended ones go early, oldest-ended first, so a
+ * flood of requests (even ones no seller is asked for) cannot grow it without
+ * end. Running entries are never dropped.
+ */
+const MAX_REQUEST_CONVERSATIONS = 100_000
 /** Why a speech seller is not a route: it does not list the voice the request asks for. */
 const UNSUPPORTED_VOICE_REASON = 'does not offer the requested voice'
 
@@ -890,6 +922,8 @@ type BuyerDispatchContext = {
   routingConversationKey: string | null
   /** Gateway spend tag of the client request; router purchases and attempts get new IDs and inherit it. */
   spendAttributionTag: string | null
+  /** Request IDs tracked for chat spend while this client request runs; ended when it is done. */
+  trackedRequestIds: string[]
 }
 
 type PeerDispatchResult =
@@ -1629,6 +1663,15 @@ export class BuyerProxy {
   private _sellerHealth = new SellerHealthBook()
   /** Requests in flight per seller, to stop sending a seller more than it says it can take at once. */
   private readonly _inFlightBySeller = new Map<string, number>()
+  /**
+   * Until when a seller asked a buyer identity to come back for a service (a
+   * 429 whose retry-after is longer than the buyer waits), keyed by identity,
+   * seller, provider and advertised service: a seller's limits are per service
+   * or provider. Automatic routing tries such a seller after the others until
+   * then. Each mark is a new entry, so an answer clears only the entry that
+   * was already there when its request went out.
+   */
+  private readonly _rateLimitedUntil = new Map<string, { until: number }>()
   private _peerStatePersistTimer: ReturnType<typeof setTimeout> | null = null
   /** performance.now() when the last peer state write was queued, so a wall-clock jump can't stretch the interval. */
   private _lastPeerStateQueuedAt: number | null = null
@@ -1670,10 +1713,20 @@ export class BuyerProxy {
    * spend events can be attributed to a chat. Only the proxy knows this
    * mapping; the payment layer sees a seller and a request id.
    *
-   * `counted` guards requestCount: one request can produce several spend
-   * deltas (buyer- and seller-initiated auth both advance the cumulative).
+   * `turn.counted` guards requestCount: one request can produce several spend
+   * deltas (buyer- and seller-initiated auth both advance the cumulative), and
+   * a router's attempts share their turn.
    */
-  private readonly _requestConversations = new Map<string, { convId: string; counted: boolean; purpose?: 'routing' }>()
+  private readonly _requestConversations = new Map<string, {
+    convId: string
+    purpose?: SpendPurpose
+    turn: { counted: boolean }
+  }>()
+  /**
+   * When each ended request of _requestConversations ended, in the order they
+   * ended. A request still running is not here, so pruning never visits it.
+   */
+  private readonly _endedRequestConversations = new Map<string, number>()
   /** Signed spend for requests a local gateway tagged, polled over the control plane. */
   private readonly _spendAttribution: SpendAttributionFeed
 
@@ -1811,9 +1864,9 @@ export class BuyerProxy {
         cachedInputTokens: event.cachedInputTokens,
         outputTokens: event.outputTokens,
       },
-      !routing && !entry.counted,
+      !routing && !entry.turn.counted,
     )
-    if (!routing) entry.counted = true
+    if (!routing) entry.turn.counted = true
   }
 
   /**
@@ -2254,6 +2307,15 @@ export class BuyerProxy {
       candidates = this._readyFirst(ranked, verdicts, now, { advance: !input.deterministic, key: requestedService })
     }
     const isCooling = (candidate: (typeof ranked)[number]): boolean => isModelRouteCoolingDown(candidate, now)
+    // A seller that asked this buyer to come back later, through this
+    // provider, for this service goes after the others until then: it draws
+    // no traffic and is not probed, but stays eligible, so it is still tried
+    // when they all fail. Previews and listings carry no buyer identity of
+    // their own, so they show the order without these marks.
+    const buyerIdentity = request.headers[BUYER_IDENTITY_HEADER]
+    const isRateLimited = (candidate: (typeof ranked)[number]): boolean =>
+      !input.deterministic
+      && this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now)
     const openChannels = input.openChannels ? input.openChannels() : this._openChannelPeers(request.headers[BUYER_IDENTITY_HEADER])
     // Among the sellers the buyer's limits allow, rank by what this buyer has
     // seen them do: expected cost of a successful answer, spread across the
@@ -2267,7 +2329,7 @@ export class BuyerProxy {
       requestUsd: candidate.speechUsdPerCharacter != null && speechCharacters !== null
         ? candidate.speechUsdPerCharacter * speechCharacters
         : candidate.minImageUsdPerImage,
-      coolingDown: isCooling(candidate),
+      coolingDown: isCooling(candidate) || isRateLimited(candidate),
       ...(openChannels ? { channelOpen: modelRouteTotalPrice(candidate) === 0 || openChannels.has(candidate.peerId.toLowerCase()) } : {}),
       saturated: typeof candidate.peer.maxConcurrency === 'number' && candidate.peer.maxConcurrency > 0
         && (this._inFlightBySeller.get(candidate.peerId.toLowerCase()) ?? 0) >= candidate.peer.maxConcurrency,
@@ -2308,6 +2370,11 @@ export class BuyerProxy {
       candidates = ordering.ordered
       chainPosition = ordering.chainPosition
     }
+    // The policy's own order may put a marked seller first again.
+    const rateLimited = candidates.filter(isRateLimited)
+    if (rateLimited.length > 0) {
+      candidates = [...candidates.filter((candidate) => !isRateLimited(candidate)), ...rateLimited]
+    }
     // Conversation affinity is a soft preference: it only reorders sellers the
     // policy already allows, and yields to an explicit per-model route.
     const preferredPeerId = input.preferredPeerId
@@ -2317,6 +2384,7 @@ export class BuyerProxy {
         candidate.peer.peerId.toLowerCase() === preferredPeerId
         && !isCoolingDown(this._peerHealth.get(candidate.peer.peerId), now)
         && !healthOf(candidate).unhealthy
+        && !isRateLimited(candidate)
       ))
       if (preferredIndex > 0) {
         const [preferred] = candidates.splice(preferredIndex, 1)
@@ -2329,6 +2397,7 @@ export class BuyerProxy {
     const policySort = effectivePolicy?.sort && effectivePolicy.sort !== 'balanced' ? effectivePolicy.sort : null
     const selectionOrdering: RouteSelection['ordering'] = policySort ?? (routingPreferences ? 'expected-cost' : 'trust')
     const spreads = selectionOrdering === 'expected-cost' && !chainPosition?.size
+    // A seller tried last shares no traffic: the planner left it out of the pool.
     const pool = spreads ? adaptive.pool : []
     const poolWeight = (candidate: (typeof ranked)[number]): number => 1 / Math.max(healthOf(candidate).score, 1e-9) ** 2
     const poolTotal = pool.reduce((sum, candidate) => sum + poolWeight(candidate), 0)
@@ -2403,6 +2472,43 @@ export class BuyerProxy {
       else if (first === adaptive.ordered[0] && pool.includes(first)) firstPick = pool.length > 1 ? 'spread' : 'best'
     }
     return { candidates, verdicts: [...verdicts.values()], effectivePolicy, explored: adaptive.explored, selections, firstPick }
+  }
+
+  /**
+   * Whether `peerId` asked this buyer identity to retry later, through
+   * `provider`, for this advertised service, and that time has not come.
+   */
+  private _isRateLimited(buyerIdentity: string | undefined, peerId: string, provider: string, serviceId: string | null, now: number): boolean {
+    return this._rateLimitEntry(rateLimitedSellerKey(buyerIdentity, peerId, provider, serviceId), now) !== undefined
+  }
+
+  /** The mark under `key` that has not run out yet; one that has is dropped. */
+  private _rateLimitEntry(key: string, now: number): { until: number } | undefined {
+    if (this._rateLimitedUntil.size === 0) return undefined
+    const entry = this._rateLimitedUntil.get(key)
+    if (entry === undefined || entry.until > now) return entry
+    this._rateLimitedUntil.delete(key)
+    return undefined
+  }
+
+  /**
+   * Remember a seller's "retry after" under `key` (buyer identity, seller,
+   * provider and advertised service), for automatic routing.
+   */
+  private _rememberRateLimited(key: string, waitMs: number): void {
+    const now = this._now()
+    // Set again at the end, so the bound below drops the marks set longest ago.
+    this._rateLimitedUntil.delete(key)
+    this._rateLimitedUntil.set(key, { until: now + Math.min(waitMs, RATE_LIMITED_SELLER_MAX_MEMORY_MS) })
+    if (this._rateLimitedUntil.size <= MAX_RATE_LIMITED_SELLERS) return
+    for (const [other, entry] of this._rateLimitedUntil) {
+      if (entry.until <= now) this._rateLimitedUntil.delete(other)
+    }
+    while (this._rateLimitedUntil.size > MAX_RATE_LIMITED_SELLERS) {
+      const oldest = this._rateLimitedUntil.keys().next()
+      if (oldest.done) break
+      this._rateLimitedUntil.delete(oldest.value)
+    }
   }
 
   /**
@@ -2651,19 +2757,55 @@ export class BuyerProxy {
   }
 
   /**
-   * Remember which chat a request belongs to for the life of the request plus
-   * a grace window — the seller-initiated auth path can land just after the
-   * response is returned. Bounded so a leaked id can't grow the map forever.
+   * Remember which chat a request belongs to while the client request runs and
+   * for REQUEST_CONVERSATION_RETENTION_MS after it ends — the seller-initiated
+   * auth path can land after the response is returned. `trackedIds` collects
+   * the IDs so the dispatch can end them (_endRequestConversations): an ID
+   * never ended never expires, so every caller passes its request's list.
    */
-  private _trackRequestConversation(requestId: string, convId: string, parentRequestId?: string, purpose?: 'routing'): void {
+  private _trackRequestConversation(
+    requestId: string,
+    convId: string,
+    trackedIds: string[],
+    options: { parentRequestId?: string; purpose?: SpendPurpose } = {},
+  ): void {
+    const { parentRequestId, purpose } = options
+    // Expired entries go first, so an expired ID can be used again; room is
+    // made only once this one is in, so a refused ID drops nothing.
+    this._pruneRequestConversations(Number.POSITIVE_INFINITY)
     if (this._requestConversations.has(requestId)) throw new Error('Request ID already tracked')
     // Inference retries share one turn counter; recommendation purchases have their own cost entry.
     const parent = !purpose && parentRequestId ? this._requestConversations.get(parentRequestId) : undefined
-    this._requestConversations.set(requestId, parent?.convId === convId ? parent : { convId, counted: false, purpose })
-    while (this._requestConversations.size > MAX_TRACKED_REQUEST_CONVERSATIONS) {
-      const oldest = this._requestConversations.keys().next().value
-      if (oldest === undefined) break
-      this._requestConversations.delete(oldest)
+    const turn = parent?.convId === convId ? parent.turn : { counted: false }
+    this._requestConversations.set(requestId, { convId, purpose, turn })
+    trackedIds.push(requestId)
+    this._pruneRequestConversations(MAX_REQUEST_CONVERSATIONS)
+  }
+
+  /** The client request is done: its entries now expire, counted from now. */
+  private _endRequestConversations(requestIds: readonly string[]): void {
+    const endedAt = this._now()
+    for (const requestId of requestIds) {
+      if (!this._requestConversations.has(requestId)) continue
+      // Moved to the end, so ended entries stay in the order they ended.
+      this._endedRequestConversations.delete(requestId)
+      this._endedRequestConversations.set(requestId, endedAt)
+    }
+  }
+
+  /**
+   * Drop entries that ended more than REQUEST_CONVERSATION_RETENTION_MS ago,
+   * then the oldest-ended while the map holds more than `maxSize`; running
+   * ones stay.
+   */
+  private _pruneRequestConversations(maxSize: number): void {
+    const now = this._now()
+    let excess = this._requestConversations.size - maxSize
+    for (const [requestId, endedAt] of this._endedRequestConversations) {
+      if (excess <= 0 && now - endedAt < REQUEST_CONVERSATION_RETENTION_MS) break
+      this._endedRequestConversations.delete(requestId)
+      this._requestConversations.delete(requestId)
+      excess -= 1
     }
   }
 
@@ -5126,26 +5268,32 @@ export class BuyerProxy {
       // Cache-reuse observations only feed a router, so skip them when none is configured.
       routingConversationKey: activeSelection ? routingConversationKey : null,
       spendAttributionTag,
+      trackedRequestIds: [],
     }
 
     const trace = traceFor(res)
     if (trace && activeSelection && useModelRouter) trace.routeMode = 'router'
     // Both paths return an inference answer; only the router path buys a recommendation first.
+    // Set only when the request goes through the router and passed its checks.
+    let routerPeers: PeerInfo[] | null = null
     if (activeSelection && useModelRouter) {
       if (invalidRouting) {
         sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'invalid_routing', message: invalidRouting, param: 'routing' } })
         return
       }
-      const routerPeers = await this._getPeers()
+      routerPeers = await this._getPeers()
       const refusal = this._routerRefusal(activeSelection, requestPolicy, routerPeers)
       if (refusal) {
         log(`Routing service refused before ranking: ${refusal.error.message}`)
         sendJson(res, 403, refusal)
         return
       }
-      await this._dispatchViaModelRouter(res, context, activeSelection, routerPeers)
-    } else {
-      await this._dispatchDirectModelRequest(res, context)
+    }
+    try {
+      if (activeSelection && routerPeers) await this._dispatchViaModelRouter(res, context, activeSelection, routerPeers)
+      else await this._dispatchDirectModelRequest(res, context)
+    } finally {
+      this._endRequestConversations(context.trackedRequestIds)
     }
   }
 
@@ -5196,7 +5344,7 @@ export class BuyerProxy {
         signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
         onRoutingRequest: requestId => {
           if (spendAttributionTag) this._spendAttribution.track(requestId, spendAttributionTag, 'routing')
-          if (conversationId) this._trackRequestConversation(requestId, conversationId, undefined, 'routing')
+          if (conversationId) this._trackRequestConversation(requestId, conversationId, context.trackedRequestIds, { purpose: 'routing' })
         },
       })
     } catch (error) {
@@ -5224,7 +5372,7 @@ export class BuyerProxy {
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
-      if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, request.requestId)
+      if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
       const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
       if (result.done) return
       lastFailure = result
@@ -5333,7 +5481,7 @@ export class BuyerProxy {
       lastModel: null,
     })
     // Inference attempts link to this ID so fallbacks count as one chat turn.
-    this._trackRequestConversation(request.requestId, id)
+    this._trackRequestConversation(request.requestId, id, context.trackedRequestIds)
     return id
   }
 
@@ -5424,7 +5572,7 @@ export class BuyerProxy {
         trackedConversationId = tracked.id
         // Bind the request to the chat so its cost can be attributed when the
         // payment layer signs for it (see _attributeSpend).
-        this._trackRequestConversation(serializedReq.requestId, tracked.id)
+        this._trackRequestConversation(serializedReq.requestId, tracked.id, context.trackedRequestIds)
       }
     }
     return { request: serializedReq, conversationId: trackedConversationId }
@@ -5764,10 +5912,10 @@ export class BuyerProxy {
           if (trace && selected.peerId.toLowerCase() === trace.previousSeller) trace.previousSkipped = 'needs_funds'
           continue
         }
+        const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
         // A passing TEE check on a required route pins the request to the attested connection.
         let teeBinding: string | null = null
         if (this._verifier || requireTee) {
-          const buyerIdentity = serializedReq.headers[BUYER_IDENTITY_HEADER]
           const outcome = await this._verifyPeer(selected.peer, signal, { requireVerified, requireTee, buyerIdentity })
           teeBinding = outcome.boundTo ?? null
           if (!outcome.ok) {
@@ -5789,7 +5937,15 @@ export class BuyerProxy {
             pick: index === 0 ? firstPick : failedSellers.size > 0 || lastRetry !== null ? 'failover' : 'order',
           }))
         }
+        const rateLimitKey = rateLimitedSellerKey(buyerIdentity, selected.peer.peerId, selected.offer.provider, selected.serviceId)
+        // Sellers that asked this buyer to retry later are ordered last and
+        // are no fallback to time this one against: it keeps the full timeout.
+        const now = this._now()
+        const unmarkedAfter = candidates.slice(index + 1).some((candidate) =>
+          !this._isRateLimited(buyerIdentity, candidate.peerId, candidate.offer.provider, candidate.serviceId, now))
         for (let peerAttempt = 0; peerAttempt < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER; peerAttempt += 1) {
+          // A long retry-after from an earlier attempt marks this seller; its answer ends that mark.
+          const markAtDispatch = this._rateLimitEntry(rateLimitKey, this._now())
           log(
             `Auto-selected peer ${selected.peer.peerId.slice(0, 12)}... for model="${requestedService}" `
             + `service="${selected.serviceId}" reputation=${selected.reputation} `
@@ -5821,7 +5977,7 @@ export class BuyerProxy {
               // this one usually takes; the last seller gets the full timeout. A
               // probe of a seller with no recent data waits no longer than the
               // seller it stands in for would.
-              attemptTimeoutMs: index + 1 < candidates.length && !nativeVideo
+              attemptTimeoutMs: unmarkedAfter && !nativeVideo
                 ? this._attemptTimeoutMs(selected === explored ? candidates[index + 1]! : selected, serializedReq)
                 : null,
               teeBinding,
@@ -5840,6 +5996,11 @@ export class BuyerProxy {
               })
             }
             const answered = isDispatchAnswer(result, res.statusCode)
+            // It ends the mark that was there when it went out; a newer one,
+            // set by a request refused while this one was under way, stays.
+            if (answered && markAtDispatch && this._rateLimitEntry(rateLimitKey, this._now()) === markAtDispatch) {
+              this._rateLimitedUntil.delete(rateLimitKey)
+            }
             countFailures(answered ? selected.peer.peerId : null)
             // Only a seller that answered becomes the chat's route: an error
             // must not pin later turns to it.
@@ -5872,10 +6033,22 @@ export class BuyerProxy {
             countFailures(null)
             return result
           }
-          const retrySamePeer = result.statusCode === 429
-            && peerAttempt + 1 < MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER
-          if (!retrySamePeer) break
-          const delayMs = rateLimitRetryDelayMs(result.responseHeaders, peerAttempt)
+          // A seller that asks for longer than the buyer waits goes last for
+          // later requests until then. One that asks for more than 10 seconds
+          // is not asked again for this request.
+          if (result.statusCode !== 429) break
+          const askedMs = retryAfterMs(result.responseHeaders, this._now())
+          if (askedMs !== null && askedMs > MODEL_RATE_LIMIT_MAX_RETRY_AFTER_MS) {
+            this._rememberRateLimited(rateLimitKey, askedMs)
+            const tooLong = askedMs > MODEL_RATE_LIMIT_SAME_SELLER_MAX_RETRY_AFTER_MS
+            log(
+              `Peer ${selected.peer.peerId.slice(0, 12)}... asked to retry in ${Math.ceil(askedMs / 1000)}s; `
+              + `${tooLong ? 'not asking it again for this request, and ' : ''}trying it after other sellers until then.`,
+            )
+            if (tooLong) break
+          }
+          if (peerAttempt + 1 >= MODEL_RATE_LIMIT_MAX_ATTEMPTS_PER_PEER) break
+          const delayMs = rateLimitRetryDelayMs(askedMs, peerAttempt)
           log(`Peer ${selected.peer.peerId.slice(0, 12)}... is rate-limited; retrying in ${delayMs}ms.`)
           if (!await waitForRetry(delayMs, signal)) return { done: true }
         }

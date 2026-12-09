@@ -6,9 +6,16 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Source builds: building from source needs pnpm 12 (`packageManager` pins 12.26.0; pnpm 9 no longer gets fixes). The settings that were in `package.json#pnpm` and `.npmrc` now live in `pnpm-workspace.yaml`, and the dependencies allowed to run install scripts are the ones set to `true` under its `allowBuilds`. The Nix flake builds the same pnpm release.
+- PR guard: the `PR guard` check now also fails, for authors outside the team, on a change to a workspace setting other than `packages`, `catalog` and `catalogs`, on a pnpm settings file, lockfile, `.npmrc`, pnpmfile or `binding.gyp` anywhere but the root workspace file and lockfile, on a change to the pnpm version or a runtime in a `package.json` or in the lockfile, on an added or changed install script pnpm 12 runs, and on YAML in the workspace file that pnpm could read differently. For every author, it fails on a package in `pnpm-lock.yaml`, or in the npm lockfiles of the guard and the TEE seller image, that does not come from the npm registry under its own name and version.
+
 ### Fixed
 
 - Verifier (`@antseed/antseed-verifier`): raise the minimum `@phala/dcap-qvl` version to `0.5.4` to fix [GHSA-hm75-537v-xx2c](https://github.com/Phala-Network/dcap-qvl/security/advisories/GHSA-hm75-537v-xx2c) in TDX quote verification.
+- CLI (and the desktop and gateway through it): on a busy buyer, a chat's spend, token and request totals (`/_antseed/conversations`) could miss the cost of a long request, once 512 newer requests had been tracked while it ran. The buyer now keeps each request's chat while the request runs and for up to an hour after it ends.
+- CLI: a seller that answers 429 with a `retry-after` of more than 10 seconds, such as a usage limit for this buyer or a used-up free allowance, is no longer asked again two more times, 2 seconds apart, which added about 4 seconds before the request went to the next seller; as the only seller left, its 429 comes back at once. A shorter `retry-after` is retried as before. When a seller asks for more than the buyer waits (2 seconds), automatic routing also remembers the `retry-after` for that buyer identity, the seller's provider and the service, and tries the seller after the others until it passes (at most an hour). A `retry-after` given as an HTTP date is read too. The buyer never waits it out.
 - Node, CLI: the buyer proxy now checks local network interfaces and probes live DHT routing-table nodes on transport failures when it has no fresh proof of connectivity, so a buyer internet drop stops cooling down healthy sellers even in one- or two-seller pools or on pinned routes (without rolling back seller 5xx cooldowns), and a genuinely unreachable seller still cools down after the buyer has been idle for more than ten minutes.
 
 ## 2026-12-08 — CLI 0.1.278, Node 0.2.203, Desktop 0.2.110

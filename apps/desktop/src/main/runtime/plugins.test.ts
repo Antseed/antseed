@@ -14,7 +14,7 @@ process.env['HOME'] = homeDir;
 process.env['USERPROFILE'] = homeDir;
 Object.defineProperty(process, 'resourcesPath', { value: resourcesDir, configurable: true });
 
-const { installPluginFromBundle, windowsNpmInvocation } = await import('./plugins.js');
+const { installPluginFromBundle, resolveNpmInvocation, windowsNpmInvocation } = await import('./plugins.js');
 
 const pluginsDir = path.join(homeDir, '.antseed', 'plugins');
 const bundleRoot = path.join(resourcesDir, 'bundled-plugins');
@@ -78,4 +78,22 @@ test('an npm.cmd without node.exe beside it runs npm-cli.js on this runtime; wit
   assert.equal(viaRuntime.bin, process.execPath);
   assert.deepEqual(viaRuntime.leadingArgs, [globalCli]);
   assert.deepEqual(windowsNpmInvocation(`${global}\\npm.cmd`, () => false), { bin: `${global}\\npm.cmd`, leadingArgs: [], shell: true });
+});
+
+test('a package manager executable in npm_execpath is not run as npm', () => {
+  // pnpm 12 sets npm_execpath to its own native executable for the commands it runs, such as `pnpm exec electron`.
+  const pnpm = path.join(tempRoot, 'pnpm-home', 'pnpm');
+  mkdirSync(path.dirname(pnpm), { recursive: true });
+  writeFileSync(pnpm, '');
+  const npm = resolveNpmInvocation(pnpm);
+  assert.ok(npm.bin !== pnpm && !npm.leadingArgs.includes(pnpm), `runs ${npm.bin} ${npm.leadingArgs.join(' ')}`);
+});
+
+test('npm_execpath that names npm-cli.js runs on this runtime', () => {
+  const npmCli = path.join(tempRoot, 'npm-home', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  mkdirSync(path.dirname(npmCli), { recursive: true });
+  writeFileSync(npmCli, '');
+  const npm = resolveNpmInvocation(npmCli);
+  assert.equal(npm.bin, process.execPath);
+  assert.deepEqual(npm.leadingArgs, [npmCli]);
 });
