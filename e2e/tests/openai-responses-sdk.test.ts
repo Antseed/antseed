@@ -160,14 +160,20 @@ describe('OpenAI SDK integration: Responses API over buyer proxy', () => {
     });
 
     const eventTypes: string[] = [];
+    let openedMessageContent: unknown;
     for await (const event of stream) {
       eventTypes.push(event.type);
+      if (event.type === 'response.output_item.added' && event.item.type === 'message') {
+        openedMessageContent = structuredClone(event.item.content);
+      }
     }
     const finalResponse = await stream.finalResponse();
 
     expect(finalResponse.output_text).toBe('Hello from OpenAI stream mock!');
+    expect(openedMessageContent).toEqual([]);
     expect(eventTypes).toContain('response.created');
     expect(eventTypes).toContain('response.output_item.added');
+    expect(eventTypes).toContain('response.content_part.added');
     expect(eventTypes).toContain('response.output_text.done');
     expect(eventTypes).toContain('response.completed');
     expect(provider.requestCount).toBe(1);
@@ -185,8 +191,20 @@ describe('OpenAI SDK integration: Responses API over buyer proxy', () => {
       defaultHeaders: { 'x-antseed-pin-peer': discoveredSeller.peerId },
     });
 
-    const finalResponse = await client.responses.stream({ model: 'gpt-4.1', input: 'Say hello' }).finalResponse();
+    const stream = client.responses.stream({ model: 'gpt-4.1', input: 'Say hello' });
+    let openedMessageContent: unknown;
+    const addedParts: Array<{ outputIndex: number; contentIndex: number }> = [];
+    for await (const event of stream) {
+      if (event.type === 'response.output_item.added' && event.item.type === 'message') {
+        openedMessageContent = structuredClone(event.item.content);
+      } else if (event.type === 'response.content_part.added') {
+        addedParts.push({ outputIndex: event.output_index, contentIndex: event.content_index });
+      }
+    }
+    const finalResponse = await stream.finalResponse();
 
+    expect(openedMessageContent).toEqual([]);
+    expect(addedParts).toEqual([{ outputIndex: 0, contentIndex: 0 }]);
     expect(finalResponse.output_text).toBe('Hello world');
     expect(finalResponse.output).toMatchObject([
       { type: 'message', content: [{ type: 'output_text', text: 'Hello world' }] },
