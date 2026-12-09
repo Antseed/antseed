@@ -160,7 +160,7 @@ import {
 import { ConversationStore, conversationId, removeLegacyConversationFiles, type ConversationRouterSelection, type StoredConversation } from './conversation-store.js'
 import { eligibleRouterCandidates, executeRouterSelection, NoEligibleCandidatesError, requestForRecommendation, RoutingModelsCache } from './router-execution.js'
 import { recordRouterUsage } from './routing-usage.js'
-import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag } from './spend-attribution.js'
+import { ATTRIBUTED_SPEND_PATH, CAPABILITIES_ONLY_PARAM, SPEND_ATTRIBUTION_DB_FILE, SPEND_ATTRIBUTION_HEADER, SpendAttributionFeed, parseSpendAttributionTag, type SpendPurpose } from './spend-attribution.js'
 import { DEPOSIT_WATCH_ACTIVE_TTL_MS, supersedesSweepReceipt, type AttributedSweepReceipt, type DepositWatcher } from './deposit-watcher.js'
 import { DepositLog, type DepositLogEntry } from './deposit-log.js'
 import {
@@ -1635,15 +1635,18 @@ export class BuyerProxy {
    *
    * `turn.counted` guards requestCount: one request can produce several spend
    * deltas (buyer- and seller-initiated auth both advance the cumulative), and
-   * a router's attempts share their turn. `endedAt` is unset while the client
-   * request runs; the map keeps ended entries in the order they ended.
+   * a router's attempts share their turn.
    */
   private readonly _requestConversations = new Map<string, {
     convId: string
-    purpose?: 'routing'
+    purpose?: SpendPurpose
     turn: { counted: boolean }
-    endedAt?: number
   }>()
+  /**
+   * When each ended request of _requestConversations ended, in the order they
+   * ended. A request still running is not here, so pruning never visits it.
+   */
+  private readonly _endedRequestConversations = new Map<string, number>()
   /** Signed spend for requests a local gateway tagged, polled over the control plane. */
   private readonly _spendAttribution: SpendAttributionFeed
 
@@ -2624,39 +2627,47 @@ export class BuyerProxy {
    * the IDs so the dispatch can end them (_endRequestConversations): an ID
    * never ended never expires, so every caller passes its request's list.
    */
-  private _trackRequestConversation(requestId: string, convId: string, trackedIds: string[], parentRequestId?: string, purpose?: 'routing'): void {
-    this._pruneRequestConversations()
+  private _trackRequestConversation(
+    requestId: string,
+    convId: string,
+    trackedIds: string[],
+    options: { parentRequestId?: string; purpose?: SpendPurpose } = {},
+  ): void {
+    const { parentRequestId, purpose } = options
+    // Expired entries go first, so an expired ID can be used again; room is
+    // made only once this one is in, so a refused ID drops nothing.
+    this._pruneRequestConversations(Number.POSITIVE_INFINITY)
     if (this._requestConversations.has(requestId)) throw new Error('Request ID already tracked')
     // Inference retries share one turn counter; recommendation purchases have their own cost entry.
     const parent = !purpose && parentRequestId ? this._requestConversations.get(parentRequestId) : undefined
     const turn = parent?.convId === convId ? parent.turn : { counted: false }
     this._requestConversations.set(requestId, { convId, purpose, turn })
     trackedIds.push(requestId)
+    this._pruneRequestConversations(MAX_REQUEST_CONVERSATIONS)
   }
 
   /** The client request is done: its entries now expire, counted from now. */
   private _endRequestConversations(requestIds: readonly string[]): void {
     const endedAt = this._now()
     for (const requestId of requestIds) {
-      const entry = this._requestConversations.get(requestId)
-      if (!entry) continue
+      if (!this._requestConversations.has(requestId)) continue
       // Moved to the end, so ended entries stay in the order they ended.
-      this._requestConversations.delete(requestId)
-      this._requestConversations.set(requestId, { ...entry, endedAt })
+      this._endedRequestConversations.delete(requestId)
+      this._endedRequestConversations.set(requestId, endedAt)
     }
   }
 
   /**
    * Drop entries that ended more than REQUEST_CONVERSATION_RETENTION_MS ago,
-   * and the oldest-ended beyond MAX_REQUEST_CONVERSATIONS (room is left for
-   * the one about to be tracked); running ones stay.
+   * then the oldest-ended while the map holds more than `maxSize`; running
+   * ones stay.
    */
-  private _pruneRequestConversations(): void {
+  private _pruneRequestConversations(maxSize: number): void {
     const now = this._now()
-    let excess = this._requestConversations.size - MAX_REQUEST_CONVERSATIONS + 1
-    for (const [requestId, entry] of this._requestConversations) {
-      if (entry.endedAt === undefined) continue
-      if (excess <= 0 && now - entry.endedAt < REQUEST_CONVERSATION_RETENTION_MS) break
+    let excess = this._requestConversations.size - maxSize
+    for (const [requestId, endedAt] of this._endedRequestConversations) {
+      if (excess <= 0 && now - endedAt < REQUEST_CONVERSATION_RETENTION_MS) break
+      this._endedRequestConversations.delete(requestId)
       this._requestConversations.delete(requestId)
       excess -= 1
     }
@@ -4927,7 +4938,7 @@ export class BuyerProxy {
         signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
         onRoutingRequest: requestId => {
           if (spendAttributionTag) this._spendAttribution.track(requestId, spendAttributionTag, 'routing')
-          if (conversationId) this._trackRequestConversation(requestId, conversationId, context.trackedRequestIds, undefined, 'routing')
+          if (conversationId) this._trackRequestConversation(requestId, conversationId, context.trackedRequestIds, { purpose: 'routing' })
         },
       })
     } catch (error) {
@@ -4955,7 +4966,7 @@ export class BuyerProxy {
       // Each attempt has its own billing ID, but all attempts count as one chat turn.
       const attempt = requestForRecommendation(request, recommendation, randomUUID())
       if (spendAttributionTag) this._spendAttribution.track(attempt.requestId, spendAttributionTag)
-      if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, request.requestId)
+      if (conversationId) this._trackRequestConversation(attempt.requestId, conversationId, context.trackedRequestIds, { parentRequestId: request.requestId })
       const result = await this._dispatchInference(res, context, attempt, conversationId, 'recommendation')
       if (result.done) return
       lastFailure = result

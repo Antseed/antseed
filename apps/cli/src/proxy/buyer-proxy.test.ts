@@ -1449,9 +1449,9 @@ test('model and routing requests use the same duplicate tracking guard', () => {
   const proxy = makeBuyerProxyWithPeers([]) as any
   for (const purpose of [undefined, 'routing']) {
     const requestId = randomUUID()
-    proxy._trackRequestConversation(requestId, 'first-chat', [], undefined, purpose)
+    proxy._trackRequestConversation(requestId, 'first-chat', [], { purpose })
     const original = proxy._requestConversations.get(requestId)
-    assert.throws(() => proxy._trackRequestConversation(requestId, 'other-chat', [], undefined, purpose), /Request ID already tracked/)
+    assert.throws(() => proxy._trackRequestConversation(requestId, 'other-chat', [], { purpose }), /Request ID already tracked/)
     assert.equal(proxy._requestConversations.get(requestId), original)
     assert.equal(original.convId, 'first-chat')
   }
@@ -8046,47 +8046,44 @@ test('a seller a routing service named, whose stream ends unfinished, does not b
   assert.equal(store.get('vpr:chat-a')?.pinnedModel, `${peers[0]!.peerId}@model-a`, 'a whole answer from it does make it the route')
 })
 
-test('a request still in flight keeps its chat spend past 512 newer requests', async () => {
+/**
+ * A chat request whose spend the buyer signs while it still runs, once
+ * `whileInFlight` has run: that spend must reach the request's chat.
+ */
+async function assertInFlightSpendRetained(whileInFlight: (proxy: any) => void) {
   const { cheap, pricier } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences) as any
   const session = randomUUID()
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
-    // While this request runs, a busy buyer starts 512 other requests in ten
-    // other chats (fewer than the chats the buyer keeps, so this one stays).
-    for (let i = 0; i < 512; i += 1) {
-      const other = (proxy as any)._conversations.touch({ tool: 'vpr', sessionKey: `other-${i % 10}`, lastModel: null })
-      ;(proxy as any)._trackRequestConversation(randomUUID(), other.id, [])
-    }
-    // Then the buyer signs this request's spend.
-    ;(proxy as any)._attributeSpend({ sellerPeerId: peer.peerId, requestId: request.requestId, amountUsdc: '1000',
+  proxy._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    whileInFlight(proxy)
+    proxy._attributeSpend({ sellerPeerId: peer.peerId, requestId: request.requestId, amountUsdc: '1000',
       inputTokens: '10', cachedInputTokens: '0', outputTokens: '5', outputImages: '0' })
     return jsonResponse(request.requestId, 200, answer())
   }
   const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-vpr-session-id': session },
     body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hello' }] } }))
   assert.equal(response.statusCode, 200, response.body)
-  const conversation = (proxy as any)._conversations.get(`vpr:${session}`)
-  assert.ok(conversation, 'the chat exists')
-  assert.equal(conversation.spentUsdc, '1000', 'the in-flight request\'s spend reaches its chat')
+  assert.equal(proxy._conversations.get(`vpr:${session}`)?.spentUsdc, '1000', 'the in-flight request\'s spend reaches its chat')
+}
+
+test('a request still in flight keeps its chat spend past 512 newer requests', async () => {
+  await assertInFlightSpendRetained((proxy) => {
+    // A busy buyer starts 512 other requests in ten other chats (fewer than
+    // the chats the buyer keeps, so this one stays).
+    for (let i = 0; i < 512; i += 1) {
+      const other = proxy._conversations.touch({ tool: 'vpr', sessionKey: `other-${i % 10}`, lastModel: null })
+      proxy._trackRequestConversation(randomUUID(), other.id, [])
+    }
+  })
 })
 
 test('a request still running keeps its chat spend past the retention', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
-  const { cheap, pricier } = makeModelSellers()
-  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences)
-  const session = randomUUID()
-  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+  await assertInFlightSpendRetained((proxy) => {
     // A stream longer than the retention, with another request started near its end.
     t.mock.timers.tick(90 * 60_000)
-    ;(proxy as any)._trackRequestConversation(randomUUID(), 'vpr:other', [])
-    ;(proxy as any)._attributeSpend({ sellerPeerId: peer.peerId, requestId: request.requestId, amountUsdc: '1000',
-      inputTokens: '10', cachedInputTokens: '0', outputTokens: '5', outputImages: '0' })
-    return jsonResponse(request.requestId, 200, answer())
-  }
-  const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-vpr-session-id': session },
-    body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hello' }] } }))
-  assert.equal(response.statusCode, 200, response.body)
-  assert.equal((proxy as any)._conversations.get(`vpr:${session}`)?.spentUsdc, '1000', 'the running request\'s spend reaches its chat')
+    proxy._trackRequestConversation(randomUUID(), 'vpr:other', [])
+  })
 })
 
 test('a finished request is forgotten an hour after it ended', async (t) => {
@@ -8120,7 +8117,7 @@ test('a request ID can be used again once its entry has expired', async (t) => {
   proxy._endRequestConversations([requestId])
   t.mock.timers.tick(61 * 60_000)
   proxy._trackRequestConversation(requestId, 'chat', [])
-  assert.equal(proxy._requestConversations.get(requestId).endedAt, undefined, 'tracked again as a new request')
+  assert.ok(proxy._requestConversations.has(requestId) && !proxy._endedRequestConversations.has(requestId), 'tracked again as a new request')
 })
 
 test('a router request\'s purchase and attempts end with it and still count as one turn', async (t) => {
@@ -8130,9 +8127,10 @@ test('a router request\'s purchase and attempts end with it and still count as o
   const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-vpr-session-id': session },
     body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] } }))
   assert.equal(response.statusCode, 200, response.body)
-  const entries = [...(proxy as any)._requestConversations.entries()] as Array<[string, { purpose?: string; endedAt?: number }]>
+  const entries = [...(proxy as any)._requestConversations.entries()] as Array<[string, { purpose?: string }]>
   assert.equal(entries.length, 4, 'the chat request, the ranking purchase and two attempts')
-  assert.ok(entries.every(([, entry]) => entry.endedAt === 1_000_000), 'each ends when the client request does')
+  const ended = (proxy as any)._endedRequestConversations as Map<string, number>
+  assert.ok(entries.every(([requestId]) => ended.get(requestId) === 1_000_000), 'each ends when the client request does')
   // Late spend on every inference entry, the refused attempt's too, adds no turn.
   for (const [requestId, entry] of entries) if (!entry.purpose) spend(requestId, '1', '0')
   assert.equal((proxy as any)._conversations.get(`vpr:${session}`).requestCount, 1)
@@ -8172,12 +8170,27 @@ test('a map over the ceiling drops as many ended entries as it must', (t) => {
   const MAX_REQUEST_CONVERSATIONS = 100_000 // the buyer's ceiling
   t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
   const proxy = makeBuyerProxyWithPeers([]) as any
-  // Over the ceiling, as after more requests ran at once than it allows and then ended.
-  for (let i = 0; i < MAX_REQUEST_CONVERSATIONS + 2; i += 1) {
-    proxy._requestConversations.set(`ended-${i}`, { convId: 'chat', turn: { counted: false }, endedAt: 1_000_000 })
-  }
+  // Over the ceiling: more requests ran at once than it allows, then ended.
+  const ids = Array.from({ length: MAX_REQUEST_CONVERSATIONS + 2 }, (_, i) => `ended-${i}`)
+  for (const id of ids) proxy._trackRequestConversation(id, 'chat', [])
+  assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS + 2, 'running entries are never dropped')
+  proxy._endRequestConversations(ids)
   proxy._trackRequestConversation('new', 'chat', [])
   assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS)
   assert.deepEqual(['ended-0', 'ended-1', 'ended-2', 'ended-3'].map((id) => proxy._requestConversations.has(id)), [false, false, false, true])
   assert.ok(proxy._requestConversations.has('new'))
+})
+
+test('a duplicate request ID at the ceiling drops no other chat\'s entry', (t) => {
+  const MAX_REQUEST_CONVERSATIONS = 100_000 // the buyer's ceiling
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const proxy = makeBuyerProxyWithPeers([]) as any
+  proxy._trackRequestConversation('running', 'chat', [])
+  for (let i = 0; i < MAX_REQUEST_CONVERSATIONS - 1; i += 1) {
+    proxy._trackRequestConversation(`ended-${i}`, 'chat', [])
+    proxy._endRequestConversations([`ended-${i}`])
+  }
+  assert.throws(() => proxy._trackRequestConversation('running', 'chat', []), /already tracked/)
+  assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS, 'the refused ID adds nothing and drops nothing')
+  assert.ok(proxy._requestConversations.has('ended-0'), 'the oldest-ended entry, still within its hour, stays')
 })
