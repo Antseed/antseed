@@ -1,7 +1,7 @@
 import { runAll } from '../../lib/stress.mjs';
 
 export const meta = {
-  description: 'A client whose streamed request is translated learns when the upstream is cut off mid-answer: a Messages client gets an error event and no message_stop, a Responses client gets response.failed and no response.completed, while whole answers still end normally. The mock upstream speaks only Chat Completions, so both clients go through the translation. The fault-mode payment oracle then checks that the whole answers were paid, settlement matches what was signed and recorded, and total settlement stays within the mock ledger\'s started-request bound.',
+  description: 'A client whose streamed request is translated learns when the upstream is cut off mid-answer: a Messages client gets an error event and no message_stop, a Responses client gets response.failed and no response.completed, while whole answers still end normally. The mock upstream speaks only Chat Completions, so both clients go through the translation. The payment checks verify that settlement matches the two whole answers exactly (the two cut streams that ended with event: error cost nothing and never settle at full cost) and matches what was signed and recorded.',
   targets: ['local', 'fork'],
   requires: ['mockControl'],
 };
@@ -83,13 +83,24 @@ export async function run(tb) {
       tb.check('a cut answer reaches a Responses client as response.failed', cut.responses.at(-1)?.event === 'response.failed' && cut.responses.at(-1)?.json?.response?.status === 'failed', tail(cut.responses));
       tb.check('a cut answer never reaches a Responses client as finished', only(endings(cut.responses, RESPONSES_ENDINGS), 'response.failed') && !cut.responses.some((frame) => frame.data === '[DONE]'), tail(cut.responses));
     },
-    // Payment reads the seller's raw stream, so translating the failure changes nothing it settles. Run the
-    // aggregate fault-mode oracle: the whole answers are paid, settlement matches signed and seller-recorded
-    // amounts, and total settlement stays within the mock ledger's bound for started requests.
-    () => tb.assertDeliveredWorkPaid({
-      before,
-      results: [{ tag: 'whole-messages' }, { tag: 'whole-responses' }, { tag: 'cut-messages', error: 'cut' }, { tag: 'cut-responses', error: 'cut' }],
-      injected: { disconnectRate: 1 },
-    }),
+    // Payment reads the seller's raw stream, so translating the failure changes nothing it settles.
+    // The relay emits `event: error` on the mid-stream disconnect, so billing charges nothing for the
+    // two cut streams (`usageForBilling` ignores error streams) and settles only the two whole answers
+    // — strictly below the mock ledger's started-request full-cost bound.
+    async () => {
+      const analysis = await tb.assertDeliveredWorkPaid({
+        before,
+        results: [{ tag: 'whole-messages' }, { tag: 'whole-responses' }, { tag: 'cut-messages', error: 'cut' }, { tag: 'cut-responses', error: 'cut' }],
+        injected: { disconnectRate: 1 },
+      });
+      const settled = BigInt(analysis.money.onchainSettled);
+      const wholeCost = BigInt(analysis.money.clientReceivedCost);
+      const fullStartedCost = BigInt(analysis.money.upstreamDeliveredAtMost);
+      tb.check(
+        'only the two whole answers were billed; the two cut streams (ended with event: error) cost nothing',
+        settled === wholeCost && settled < fullStartedCost,
+        { settled: settled.toString(), wholeCost: wholeCost.toString(), fullStartedCost: fullStartedCost.toString() },
+      );
+    },
   ]);
 }
