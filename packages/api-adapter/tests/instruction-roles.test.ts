@@ -32,16 +32,14 @@ const developerItem = (text: string) => ({ type: 'message', role: 'developer', c
 const assistantItem = (text: string) => ({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
 
 describe('instructions sent as Chat Completions messages', () => {
-  const developer = {
-    model: 'm',
-    messages: [
-      { role: 'developer', content: 'Answer in French.' },
-      { role: 'user', content: 'hi' },
-    ],
-  };
-
   it('become the system prompt of a Messages request', () => {
-    const body = translate(CHAT, MESSAGES, developer);
+    const body = translate(CHAT, MESSAGES, {
+      model: 'm',
+      messages: [
+        { role: 'developer', content: 'Answer in French.' },
+        { role: 'user', content: 'hi' },
+      ],
+    });
 
     expect(body.system).toBe('Answer in French.');
     expect(body.messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'hi' }] }]);
@@ -272,19 +270,35 @@ describe('instructions sent as Responses input items', () => {
   });
 
   it.each([
-    ['after an assistant turn', [userItem('one'), assistantItem('two'), userItem(''), developerItem('Summarize.')], [
-      { role: 'user', content: [{ type: 'text', text: 'one' }] },
-      { role: 'assistant', content: [{ type: 'text', text: 'two' }] },
-      { role: 'user', content: [{ type: 'text', text: 'Summarize.' }] },
+    ['after an assistant turn', [userItem('one'), assistantItem('two'), userItem('   '), developerItem('Summarize.')], [
+      { role: 'user', content: 'one' },
+      { role: 'assistant', content: 'two' },
+      { role: 'user', content: 'Summarize.' },
     ]],
     ['in a request with nothing else', [developerItem('Write a greeting.'), userItem('')], [
-      { role: 'user', content: [{ type: 'text', text: 'Write a greeting.' }] },
+      { role: 'user', content: 'Write a greeting.' },
     ]],
-  ])('count an empty message as no turn (%s)', (_, input, messages) => {
-    const body = translate(RESPONSES, MESSAGES, { model: 'm', input });
+  ])('count an empty or blank message as no turn and drop it (%s)', (_, input, chatMessages) => {
+    const msgBody = translate(RESPONSES, MESSAGES, { model: 'm', input });
+    expect(msgBody.system).toBeUndefined();
+    expect(msgBody.messages).toEqual(chatMessages.map(({ role, content }) => ({ role, content: [{ type: 'text', text: content }] })));
 
-    expect(body.system).toBeUndefined();
-    expect(body.messages).toEqual(messages);
+    const chatBody = translate(RESPONSES, CHAT, { model: 'm', input });
+    expect(chatBody.messages).toEqual(chatMessages);
+  });
+
+  it('drop a blank trailing assistant turn when an instruction joins the head', () => {
+    const input = [userItem('one'), assistantItem('   '), developerItem('Be brief.')];
+
+    const msgBody = translate(RESPONSES, MESSAGES, { model: 'm', input });
+    expect(msgBody.system).toBe('Be brief.');
+    expect(msgBody.messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'one' }] }]);
+
+    const chatBody = translate(RESPONSES, CHAT, { model: 'm', input });
+    expect(chatBody.messages).toEqual([
+      { role: 'system', content: 'Be brief.' },
+      { role: 'user', content: 'one' },
+    ]);
   });
 
   it.each([

@@ -997,10 +997,14 @@ interface InstructionMessage {
  * empty message is no turn to answer.
  */
 function placeInstructionMessages(request: CanonicalLlmRequest, messages: InstructionMessage[]): void {
+  if (messages.length === 0) return;
   let end = request.input.length;
   while (end > 0 && isEmptyMessage(request.input[end - 1])) end -= 1;
   const last = request.input[end - 1];
   const answerable = last?.type === 'function_call_output' || (last?.type === 'message' && last.role === 'user');
+  if (end < request.input.length && messages.some((m) => m.itemsBefore >= end && m.content.some(carriesContent))) {
+    request.input.length = end;
+  }
   for (const { itemsBefore, content } of messages) {
     if (itemsBefore < end || answerable) {
       appendInstructions(request, textFromCanonicalContent(content));
