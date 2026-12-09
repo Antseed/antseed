@@ -304,6 +304,31 @@ describe('a whole chat answer streamed to a Responses client', () => {
     }
   });
 
+  it('does not duplicate a streamed Responses tool call when terminal output indices shift', () => {
+    const shifted = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_shift', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
+      + `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', id: 'fc_call_1', call_id: 'call_1', name: 'lookup', arguments: '' } })}\n\n`
+      + `event: response.function_call_arguments.delta\ndata: ${JSON.stringify({ type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"q":"a"}' })}\n\n`
+      + `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_shift', model: 'example-model', status: 'completed', output: [{ type: 'function_call', id: 'fc_call_1', call_id: 'call_1', name: 'lookup', arguments: '{"q":"a"}' }], usage: { input_tokens: 5, output_tokens: 4 } } })}\n\n`;
+
+    const msgAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'anthropic-messages', fallbackModel: 'example-model' })!;
+    const msgOut = [
+      ...msgAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(shifted), done: false }),
+      ...msgAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    expect(parseSseBuffer(msgOut).events.filter((e) => e.event === 'content_block_start')).toHaveLength(1);
+
+    const chatAdapter = createStreamingAdapter({ from: 'openai-responses', to: 'openai-chat-completions', fallbackModel: 'example-model' })!;
+    const chatOut = [
+      ...chatAdapter.adaptChunk({ requestId: 'r', data: encoder.encode(shifted), done: false }),
+      ...chatAdapter.adaptChunk({ requestId: 'r', data: new Uint8Array(0), done: true }),
+    ].map((c) => decoder.decode(c.data)).join('');
+    const chatToolStarts = parseSseBuffer(chatOut).events
+      .filter((e) => e.data !== '[DONE]')
+      .map((e) => JSON.parse(e.data))
+      .filter((chunk) => chunk.choices?.[0]?.delta?.tool_calls?.[0]?.id);
+    expect(chatToolStarts).toHaveLength(1);
+  });
+
   it('does not duplicate a whitespace-only message delta before a tool call', () => {
     const wsBeforeTool = `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_ws', model: 'example-model', status: 'in_progress', output: [] } })}\n\n`
       + `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', output_index: 0, delta: '\n' })}\n\n`
