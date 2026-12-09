@@ -6641,7 +6641,7 @@ export class BuyerProxy {
     const selectedPeerHost = peerPublicHost(selectedPeer)
     const recordDispatchHealth = (
       dispatchResponse: SerializedHttpResponse,
-      responseFault: ReturnType<typeof responseFaultAttribution>,
+      responseFault: FaultAttribution,
     ): void => {
       if (responseFault === 'buyer') {
         this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')

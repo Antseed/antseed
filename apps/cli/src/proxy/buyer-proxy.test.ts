@@ -8967,6 +8967,10 @@ test('loopback HTTP 503 and 408 failures still accumulate cooldown during remote
     probeConnectivity: probe.probeConnectivity,
   })
 
+  // Seed remote corroboration (>10s ago) so remote suppression below is enforced by connectivity-probe-offline, not Gate 1a.
+  ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
+  clock.advance(60_000)
+
   // Corroborate the loopback domain via another loopback peer.
   ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
     jsonResponse(request.requestId, 200, answer())

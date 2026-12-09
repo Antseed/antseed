@@ -476,3 +476,46 @@ test('overlapping remote and loopback suppressions stay independent in both orde
     { escalate: false, suppressedBy: 'suspend-detected' },
   )
 })
+
+test('outage longer than CORRELATION_SUPPRESSION_MS re-trips from trailing quarantine marks while remote recovery clears outage-era marks', () => {
+  const L1 = '1'.repeat(40)
+  const L2 = '2'.repeat(40)
+  const L3 = '3'.repeat(40)
+  const R1 = '4'.repeat(40)
+  const R2 = '5'.repeat(40)
+  const R3 = '6'.repeat(40)
+  const R4 = '7'.repeat(40)
+
+  // (a) A correlated outage lasting past the 60s quarantine re-trips on the first failure after lapse.
+  const trackerA = new PeerAttributionTracker()
+  trackerA.recordSuccess(D, 1_000_000)
+  assert.deepEqual(fail(trackerA, R1, 1_001_000).verdict, { escalate: true })
+  assert.deepEqual(fail(trackerA, R2, 1_001_100).verdict, { escalate: true })
+  assert.deepEqual(fail(trackerA, R3, 1_001_200).verdict, { escalate: false, suppressedBy: 'correlated-failure' })
+
+  // Failures land during the quarantine (at +40s, inside the 60s correlation window after lapse).
+  assert.deepEqual(fail(trackerA, R1, 1_041_000).verdict, { escalate: false, suppressedBy: 'correlated-failure' })
+  assert.deepEqual(fail(trackerA, R2, 1_041_100).verdict, { escalate: false, suppressedBy: 'correlated-failure' })
+
+  // Immediately after the 60s quarantine lapses, R3 re-trips Gate 1b instead of escalating.
+  const afterLapse = fail(trackerA, R3, 1_061_300)
+  assert.deepEqual(afterLapse.verdict, { escalate: false, suppressedBy: 'correlated-failure' })
+
+  // (b) When a remote external outage recovers via recordSuccess, outage-era remote marks are cleared
+  // so a single dead remote peer afterwards escalates, while snapshot reports the active loopback reason.
+  const trackerB = new PeerAttributionTracker()
+  trackerB.recordSuccess(D, 2_000_000)
+  trackerB.classify({ peerId: L1, reasonEscalates: true, fault: 'unknown', loopback: true, now: 2_001_000 })
+  trackerB.classify({ peerId: L2, reasonEscalates: true, fault: 'unknown', loopback: true, now: 2_001_100 })
+  trackerB.classify({ peerId: L3, reasonEscalates: true, fault: 'unknown', loopback: true, now: 2_001_200 })
+
+  trackerB.recordConnectivityOutage(2_002_000, 'connectivity-probe-offline', 2_002_000)
+  assert.deepEqual(fail(trackerB, R1, 2_002_100).verdict, { escalate: false, suppressedBy: 'connectivity-probe-offline' })
+  assert.deepEqual(fail(trackerB, R2, 2_002_200).verdict, { escalate: false, suppressedBy: 'connectivity-probe-offline' })
+  assert.deepEqual(fail(trackerB, R3, 2_002_300).verdict, { escalate: false, suppressedBy: 'connectivity-probe-offline' })
+
+  trackerB.recordSuccess(D, 2_003_000)
+  assert.equal(trackerB.snapshot(2_003_100).lastSuppressedBy, 'correlated-failure')
+  assert.ok(trackerB.snapshot(2_003_100).suppressedUntil > 2_003_100)
+  assert.deepEqual(fail(trackerB, R4, 2_003_200).verdict, { escalate: true })
+})

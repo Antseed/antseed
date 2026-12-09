@@ -262,6 +262,7 @@ export class PeerAttributionTracker {
 
     const transport = fault !== 'peer'
     this._pruneFailures(now)
+    this._recentFailures.push({ peerId, at: now, transport, loopback })
 
     // Gate 1c: the machine slept. Nothing recorded around the wake-up is
     // trustworthy, including failures that landed just before we noticed.
@@ -281,8 +282,6 @@ export class PeerAttributionTracker {
         rollbackPeerIds: [],
       }
     }
-
-    this._recentFailures.push({ peerId, at: now, transport, loopback })
 
     // Gate 1b: several distinct peers failing at once in the same network domain
     // means the common factor is us. Only transport failures count here — an
@@ -361,28 +360,29 @@ export class PeerAttributionTracker {
   }
 
   snapshot(now: number): AttributionSnapshot {
+    const active = this._activeSuppression(now)
     return {
       lastAnySuccessAt: this._lastAnySuccessAt,
-      suppressedUntil: this._activeSuppressedUntil(now),
-      lastSuppressedBy: this._lastSuppressedBy,
+      suppressedUntil: active ? active.until : 0,
+      lastSuppressedBy: active ? active.reason : this._lastSuppressedBy,
     }
   }
 
   /** Whether the buyer currently has evidence it is healthy at all. */
   isBuyerHealthy(now: number): boolean {
-    return this._activeSuppressedUntil(now) === 0
+    return this._activeSuppression(now) === null
       && this._lastAnySuccessAt > 0
       && now - this._lastAnySuccessAt <= CORROBORATION_WINDOW_MS
   }
 
-  private _activeSuppressedUntil(now: number): number {
-    let until = 0
+  private _activeSuppression(now: number): SuppressionRecord<AttributionSuppressionReason> | null {
+    let active: SuppressionRecord<AttributionSuppressionReason> | null = null
     for (const record of [this._suspendSuppression, this._remoteSuppression, this._loopbackSuppression]) {
-      if (record && now < record.until && record.until > until) {
-        until = record.until
+      if (record && now < record.until && (!active || record.until > active.until)) {
+        active = record
       }
     }
-    return until
+    return active
   }
 
   private _recordConnectivitySuccess(now: number, clearsExternalOutage: boolean): void {
@@ -393,6 +393,7 @@ export class PeerAttributionTracker {
       && isExternalOutageReason(this._remoteSuppression.reason)
     ) {
       this._remoteSuppression = null
+      this._recentFailures = this._recentFailures.filter((m) => !(m.transport && !m.loopback))
     }
   }
 
