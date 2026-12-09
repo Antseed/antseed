@@ -411,12 +411,13 @@ function createResponsesStreamNormalizer(options: StreamTransformInternals): Pro
           usage = mergeUsage(usage, extractReportedUsage({ usage: response.usage }, 'openai-responses'));
           emitCompletedResponseOutput(response.output, toolCalls, toolOutputIndexes);
           emitStart(emitted);
+          // The event says the reply is incomplete, whether its record repeats the status or not.
+          const status = type === 'response.incomplete' ? 'incomplete' : response.status;
           emitted.push({
             type: 'response_done',
             id: responseId,
             model: responseModel,
-            // The event says the reply is incomplete, whether its record repeats the status or not.
-            finishReason: responsesFinishReason(type === 'response.incomplete' ? { ...response, status: 'incomplete' } : response, toolCalls.size > 0),
+            finishReason: responsesFinishReason(status, response.incomplete_details, toolCalls.size > 0),
             usage,
             toolCalls: sortedToolCalls(toolCalls),
           });
@@ -812,7 +813,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   type ItemStatus = 'completed' | 'incomplete';
   type AnswerItem =
     | { type: 'message'; id: string; role: 'assistant'; status: ItemStatus; content: Array<{ type: 'output_text'; text: string; annotations: unknown[] }>; phase?: 'commentary' }
-    | { type: 'function_call'; outputIndex: number; id: string; call_id: string; name: string; arguments: string; status: ItemStatus };
+    | { type: 'function_call'; id: string; call_id: string; name: string; arguments: string; status: ItemStatus };
   const answerItems = (status: ItemStatus): Array<{ index: number; item: AnswerItem }> => {
     const phase = toolCalls.size > 0 ? { phase: 'commentary' as const } : {};
     const items: Array<{ index: number; item: AnswerItem }> = [];
@@ -823,10 +824,9 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       });
     }
     for (const toolCall of sortedToolCalls(toolCalls)) {
-      const outputIndex = getToolOutputIndex(toolCall.index);
       items.push({
-        index: outputIndex,
-        item: { type: 'function_call', outputIndex, id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, arguments: toolCall.arguments, status },
+        index: getToolOutputIndex(toolCall.index),
+        item: { type: 'function_call', id: openAIResponsesFunctionCallId(toolCall.id), call_id: toolCall.id, name: toolCall.name, arguments: toolCall.arguments, status },
       });
     }
     return items.sort((a, b) => a.index - b.index);
@@ -973,40 +973,40 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           ensureResponseCreated(emitted, null);
           // A reply cut at its output limit, or by a content filter, ends as a Responses seller ends one:
           // `response.incomplete` with the reason, its items incomplete, never as a completed answer.
-          // Every item is marked incomplete: which one was cut is not known, and none may pass for finished.
+          // Messages and function calls inherit the response status: we cannot tell
+          // which answer item was cut, so none should be marked completed.
           const terminal = responsesTerminalStatus(event.finishReason);
           const items = answerItems(terminal.status);
           if (!outputDone) {
             outputDone = true;
             const msgId = getMessageId();
             closeReasoning(emitted);
-            for (const { item } of items) {
+            for (const { index: outputIndex, item } of items) {
               if (item.type === 'message') {
                 pushEvent(emitted, 'response.output_text.done', {
-                  output_index: getMessageOutputIndex(),
+                  output_index: outputIndex,
                   item_id: msgId,
                   content_index: 0,
                   text: textBuffer,
                   logprobs: [],
                 });
                 pushEvent(emitted, 'response.content_part.done', {
-                  output_index: getMessageOutputIndex(),
+                  output_index: outputIndex,
                   item_id: msgId,
                   content_index: 0,
                   part: { type: 'output_text', text: textBuffer, annotations: [] },
                 });
-                pushEvent(emitted, 'response.output_item.done', { output_index: getMessageOutputIndex(), item });
+                pushEvent(emitted, 'response.output_item.done', { output_index: outputIndex, item });
                 continue;
               }
               pushEvent(emitted, 'response.function_call_arguments.done', {
-                output_index: item.outputIndex,
+                output_index: outputIndex,
                 item_id: item.id,
                 call_id: item.call_id,
                 name: item.name,
                 arguments: item.arguments,
               });
-              const { outputIndex, ...functionCall } = item;
-              pushEvent(emitted, 'response.output_item.done', { output_index: outputIndex, item: functionCall });
+              pushEvent(emitted, 'response.output_item.done', { output_index: outputIndex, item });
             }
           }
 
@@ -1019,11 +1019,7 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
               created_at: createdAt,
               output: [
                 ...(reasoning === 'none' ? [] : [getReasoningItem()]),
-                ...items.map(({ item }) => {
-                  if (item.type === 'message') return item;
-                  const { outputIndex: _outputIndex, ...functionCall } = item;
-                  return functionCall;
-                }),
+                ...items.map(({ item }) => item),
               ],
               output_text: textBuffer,
               ...(event.endTurn !== undefined ? { end_turn: event.endTurn } : {}),

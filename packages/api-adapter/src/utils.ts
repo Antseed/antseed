@@ -703,6 +703,7 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
   if (value === 'stop') return 'end_turn';
   if (value === 'length') return 'max_tokens';
   if (value === 'tool_calls' || value === 'function_call') return 'tool_use';
+  if (value === 'content_filter') return 'refusal';
   return value;
 }
 
@@ -718,30 +719,24 @@ export function anthropicStopReasonToCanonical(stopReason: unknown): string | nu
   return stopReason;
 }
 
-/** The `incomplete_details.reason` of a Responses reply that ended with the canonical `finishReason`, or null for a finished reply. */
-function responsesIncompleteReason(finishReason: unknown): 'max_output_tokens' | 'content_filter' | null {
-  if (finishReason === 'length') return 'max_output_tokens';
-  if (finishReason === 'content_filter') return 'content_filter';
-  return null;
-}
-
 /** The terminal fields of a Responses reply that ended with the canonical `finishReason`: `status`, and `incomplete_details` when it ended early. */
-export function responsesTerminalStatus(finishReason: unknown): { status: 'completed'; incomplete_details: null } | { status: 'incomplete'; incomplete_details: { reason: 'max_output_tokens' | 'content_filter' } } {
-  const reason = responsesIncompleteReason(finishReason);
-  return reason ? { status: 'incomplete', incomplete_details: { reason } } : { status: 'completed', incomplete_details: null };
+export function responsesTerminalStatus(
+  finishReason: unknown,
+): { status: 'completed'; incomplete_details: null } | { status: 'incomplete'; incomplete_details: { reason: 'max_output_tokens' | 'content_filter' } } {
+  if (finishReason === 'length') return { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } };
+  if (finishReason === 'content_filter') return { status: 'incomplete', incomplete_details: { reason: 'content_filter' } };
+  return { status: 'completed', incomplete_details: null };
 }
 
 /** The canonical finish reason of a Responses reply (a body, or a stream's terminal `response`). */
-export function responsesFinishReason(response: Record<string, unknown>, hasToolCalls: boolean): string {
-  if (response.status === 'incomplete') {
-    const details = response.incomplete_details && typeof response.incomplete_details === 'object'
-      ? response.incomplete_details as Record<string, unknown>
+export function responsesFinishReason(status: unknown, incompleteDetails: unknown, hasToolCalls: boolean): string {
+  if (status === 'incomplete') {
+    const details = incompleteDetails && typeof incompleteDetails === 'object'
+      ? incompleteDetails as Record<string, unknown>
       : {};
-    if (details.reason === 'max_output_tokens') return 'length';
-    if (details.reason === 'content_filter') return 'content_filter';
     // The reason is optional, and may be one this adapter doesn't know: the reply is still cut,
     // never finished, so a client must not take a cut tool call for a whole one.
-    return 'length';
+    return details.reason === 'content_filter' ? 'content_filter' : 'length';
   }
   return hasToolCalls ? 'tool_calls' : 'stop';
 }

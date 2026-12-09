@@ -744,7 +744,11 @@ export function normalizeOpenAIResponsesResponseBody(
   }
 
   const usage = extractReportedUsage(body, 'openai-responses');
-  const stopReason = responsesFinishReason(body, output.some((item) => item.type === 'function_call'));
+  const stopReason = responsesFinishReason(
+    body.status,
+    body.incomplete_details,
+    output.some((item) => item.type === 'function_call'),
+  );
   return { id, model, output, stopReason, usage };
 }
 
@@ -836,7 +840,8 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
   const text = textItems.map((item) => item.text).join('');
   const phase = textItems.find((item) => item.phase)?.phase;
   // A reply cut at its output limit, or by a content filter, is incomplete, as a Responses seller reports it.
-  // Every item is marked incomplete: which one was cut is not known, and none may pass for finished.
+  // Messages and function calls inherit the response status: we cannot tell
+  // which answer item was cut, so none should be marked completed.
   const terminal = responsesTerminalStatus(response.stopReason);
   const { status } = terminal;
 
