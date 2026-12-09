@@ -146,6 +146,77 @@ describe('StreamOutcome', () => {
       expect([split.failed, split.firstTokenAt], chunks.join('|')).toEqual([whole.failed, whole.firstTokenAt]);
     }
   });
+
+  it('joins multiline SSE data lines before classifying failures, while keeping standalone JSON lines', () => {
+    // Multiline response.failed split across data: lines and across chunks, with no event: line.
+    const multiline = new StreamOutcome();
+    multiline.observe(sse('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'), 1);
+    multiline.observe(sse('data: {\n'), 2);
+    multiline.observe(sse('data:   "type": "response.failed",\n'), 3);
+    multiline.observe(sse('data:   "response": {"status": "failed"}\n'), 4);
+    multiline.observe(sse('data: }\n\n'), 5);
+    expect(multiline.firstTokenAt).toBe(1);
+    expect(multiline.failed).toBe(true);
+
+    // A pretty-printed multiline object carrying a nested error-shaped line is not a top-level error.
+    const nested = new StreamOutcome();
+    nested.observe(sse(
+      'data: {"choices":[{"delta":{"content":"hi"}}],"items":[\n'
+      + 'data: {"error":{"message":"not top-level"}}\n'
+      + 'data: ]}\n\n',
+    ), 1);
+    expect(nested.firstTokenAt).toBe(1);
+    expect(nested.failed).toBe(false);
+
+    // A line-delimited stream without blank lines still reports standalone errors and TTFT on finish.
+    const lineDelimited = new StreamOutcome();
+    lineDelimited.observe(sse(
+      'data: {"choices":[{"delta":{"content":"partial"}}]}\n'
+      + 'data: {"error":{"message":"boom"}}\n',
+    ), 1);
+    lineDelimited.finish(2);
+    expect(lineDelimited.firstTokenAt).toBe(1);
+    expect(lineDelimited.failed).toBe(true);
+
+    // Single-line event without trailing blank line preserves arrival timestamp on finish().
+    const singleNoBlank = new StreamOutcome();
+    singleNoBlank.observe(sse('data: {"choices":[{"delta":{"content":"early"}}]}\n'), 100);
+    singleNoBlank.finish(5_000);
+    expect(singleNoBlank.firstTokenAt).toBe(100);
+    expect(singleNoBlank.failed).toBe(false);
+  });
+
+  it('handles >64 KiB errors and first-token events consistently whole or chunked', () => {
+    const big = 'x'.repeat(100 * 1024);
+    const bigToken = `data: {"choices":[{"delta":{"content":"${big}"}}]}\n\n`;
+    const bigError = `data: {"error":{"message":"${big}"}}\n\n`;
+    const lineDelimitedBigError = `data: {"choices":[{"delta":{"content":"ok"}}]}\ndata: {"error":{"message":"${big}"}}\n`;
+
+    for (const chunkSize of [undefined, 16 * 1024]) {
+      const feed = (text: string, now: number, outcome: StreamOutcome) => {
+        const bytes = sse(text);
+        const step = chunkSize ?? bytes.length;
+        for (let i = 0; i < bytes.length; i += step) {
+          outcome.observe(bytes.subarray(i, i + step), now);
+        }
+      };
+
+      const tokenOutcome = new StreamOutcome();
+      feed(bigToken, 42, tokenOutcome);
+      expect(tokenOutcome.firstTokenAt, `token chunkSize=${chunkSize}`).toBe(42);
+      expect(tokenOutcome.failed, `token chunkSize=${chunkSize}`).toBe(false);
+
+      const errorOutcome = new StreamOutcome();
+      feed(bigError, 42, errorOutcome);
+      expect(errorOutcome.failed, `error chunkSize=${chunkSize}`).toBe(true);
+
+      const ldOutcome = new StreamOutcome();
+      feed(lineDelimitedBigError, 42, ldOutcome);
+      ldOutcome.finish(99);
+      expect(ldOutcome.firstTokenAt, `ld chunkSize=${chunkSize}`).toBe(42);
+      expect(ldOutcome.failed, `ld chunkSize=${chunkSize}`).toBe(true);
+    }
+  });
 });
 
 function metadata(version: number, servicePerformance?: ProviderAnnouncement['servicePerformance']): PeerMetadata {

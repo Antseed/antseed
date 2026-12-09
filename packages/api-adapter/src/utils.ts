@@ -16,9 +16,9 @@ export interface ParsedSseEvent {
   data: string;
 }
 
-export function parseJsonObject(body: Uint8Array): Record<string, unknown> | null {
+export function parseJsonObject(body: Uint8Array | string): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(decoder.decode(body)) as unknown;
+    const parsed = JSON.parse(typeof body === 'string' ? body : decoder.decode(body)) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return null;
     }

@@ -974,12 +974,21 @@ test('finish reason: read from a stream longer than 4 MiB, to its end', () => {
   const frame = (event: object) => `data: ${JSON.stringify(event)}\n\n`
   const chat = repeatSseFrameBeyondInspectionLimit(frame({ choices: [{ delta: { content: 'x'.repeat(1000) } }] }))
   assert.equal(finishReasonFromBody('text/event-stream', Buffer.from(chat + frame({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + 'data: [DONE]\n\n')), 'stop')
-  // The Responses API's last event repeats the whole answer: itself longer than 4 MiB.
-  const output = [{ type: 'message', content: [{ type: 'output_text', text: 'y'.repeat(5 * 1024 * 1024) }] }]
-  const responses = (last: object) => Buffer.from(repeatSseFrameBeyondInspectionLimit(frame({ type: 'response.output_text.delta', delta: 'x'.repeat(1000) })) + `event: ${(last as { type: string }).type}\n` + frame(last))
-  assert.equal(finishReasonFromBody('text/event-stream', responses({ type: 'response.completed', response: { status: 'completed', output } })), 'stop')
-  assert.equal(finishReasonFromBody('text/event-stream', responses({ type: 'response.completed', response: { status: 'completed', output: [...output, { type: 'function_call', name: 'f', arguments: '{}' }] } })), 'tool_call')
-  assert.equal(finishReasonFromBody('text/event-stream', responses({ type: 'response.incomplete', response: { status: 'incomplete', output, incomplete_details: { reason: 'max_output_tokens' } } })), 'length')
+  // A >4 MiB Responses stream whose final event fits under the 4 MiB per-event cap reads every field natively.
+  const largeOutput = [{ type: 'message', content: [{ type: 'output_text', text: 'y'.repeat(100 * 1024) }] }]
+  const responses = (extra: string, last: object) => Buffer.from(
+    repeatSseFrameBeyondInspectionLimit(frame({ type: 'response.output_text.delta', delta: 'x'.repeat(1000) }))
+    + extra
+    + `event: ${(last as { type: string }).type}\n` + frame(last),
+  )
+  assert.equal(finishReasonFromBody('text/event-stream', responses('', { type: 'response.completed', response: { status: 'completed', output: largeOutput } })), 'stop')
+  assert.equal(finishReasonFromBody('text/event-stream', responses('', { type: 'response.incomplete', response: { status: 'incomplete', output: largeOutput, incomplete_details: { reason: 'max_output_tokens' } } })), 'length')
+  // When the single final event itself exceeds 4 MiB, its event name and previously streamed tool calls still set the finish reason.
+  const hugeOutput = [{ type: 'message', content: [{ type: 'output_text', text: 'y'.repeat(5 * 1024 * 1024) }] }]
+  const toolItem = { type: 'function_call', name: 'f', arguments: '{}' }
+  assert.equal(finishReasonFromBody('text/event-stream', responses('', { type: 'response.completed', response: { status: 'completed', output: hugeOutput } })), 'stop')
+  assert.equal(finishReasonFromBody('text/event-stream', responses(frame({ type: 'response.output_item.added', item: toolItem }), { type: 'response.completed', response: { status: 'completed', output: [...hugeOutput, toolItem] } })), 'tool_call')
+  assert.equal(finishReasonFromBody('text/event-stream', responses('', { type: 'response.incomplete', response: { status: 'incomplete', output: hugeOutput, incomplete_details: { reason: 'max_output_tokens' } } })), 'other')
 })
 
 test('retry memory: a repeat of a request that did not succeed is a retry; a repeat after success is not', () => {

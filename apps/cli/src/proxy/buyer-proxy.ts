@@ -177,7 +177,7 @@ import {
   type PeerHealthEntry,
 } from './peer-health.js'
 import { PeerAttributionTracker, HEARTBEAT_MS } from './peer-attribution.js'
-import { isEmptyAnswer, isSellerVerificationFailure, SseStreamTracker, summarizeStreamedReply } from './response-quality.js'
+import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, SseStreamTracker, summarizeStreamedReply } from './response-quality.js'
 import { completedStreamDispatch, dispatchInterruption, type CompletedPeerDispatch } from './dispatch-result.js'
 import { estimateAnthropicPromptTokens, isCountTokensPath } from './count-tokens.js'
 import { runVerifier, selectVerifier, verifierSupportFingerprint, type VerifierPolicy, type SellerReach, type VerifyOutcome } from '../plugins/verifier.js'
@@ -6223,8 +6223,9 @@ export class BuyerProxy {
         // when the adapter rewrites the stream, otherwise it is the seller's own.
         let clientTracker = null as SseStreamTracker | null
         const writeToClient = (bytes: Uint8Array): void => {
+          if (bytes.length === 0) return
           res.write(Buffer.from(bytes))
-          if (bytes.length > 0) clientTracker?.feed(bytes)
+          clientTracker?.feed(bytes)
         }
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
@@ -6237,7 +6238,6 @@ export class BuyerProxy {
             streamStartBody = startResponse.body
             // A stream the upstream sent without a content type is read as SSE, as it is served.
             sellerTracker = new SseStreamTracker(streamContentType(startResponse.headers['content-type']))
-            if (startResponse.body.length > 0) sellerTracker.feed(startResponse.body)
             const adaptedStartResponse = streamResponseAdapter
               ? streamResponseAdapter.adaptStart(startResponse)
               : startResponse
@@ -6253,22 +6253,20 @@ export class BuyerProxy {
             streamingHeaders['content-type'] = streamContentType(streamingHeaders['content-type'])
             if (streamResponseAdapter) clientTracker = new SseStreamTracker(streamingHeaders['content-type'])
             res.writeHead(adaptedStartResponse.statusCode, streamingHeaders)
-            if (adaptedStartResponse.body.length > 0) {
-              writeToClient(adaptedStartResponse.body)
-            }
+            writeToClient(adaptedStartResponse.body)
+            sellerTracker.feed(startResponse.body)
           },
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
             if (!streamed) return
             this._markModelActivity()
-            if (chunk.data.length > 0) sellerTracker?.feed(chunk.data)
-            const adaptedChunks = streamResponseAdapter
-              ? streamResponseAdapter.adaptChunk(chunk)
-              : [chunk]
-            for (const adaptedChunk of adaptedChunks) {
-              if (adaptedChunk.data.length > 0) {
+            if (!streamResponseAdapter) {
+              writeToClient(chunk.data)
+            } else {
+              for (const adaptedChunk of streamResponseAdapter.adaptChunk(chunk)) {
                 writeToClient(adaptedChunk.data)
               }
             }
+            sellerTracker?.feed(chunk.data)
           },
         }, nodeRequestOptions)
 
@@ -6313,7 +6311,12 @@ export class BuyerProxy {
           : response.body)
         // What the seller's stream amounted to, and what the client got of it.
         const trackedSummary = streamed ? sellerTracker?.finish() ?? null : null
-        const sellerSummary = trackedSummary && summarizeStreamedReply(response.headers['content-type'], trackedSummary, fullBody)
+        const fullBodyByteLength = (streamed ? streamStartBody.length : 0) + response.body.length
+        const sellerSummary = trackedSummary && summarizeStreamedReply(
+          response.headers['content-type'],
+          trackedSummary,
+          { byteLength: fullBodyByteLength, read: fullBody },
+        )
         const clientSummary = clientTracker?.finish() ?? sellerSummary
         const usageTrace = responseForClient.statusCode < 400 ? traceFor(res) : undefined
         if (usageTrace) {
@@ -6339,7 +6342,7 @@ export class BuyerProxy {
         const streamedOk = streamed && responseForClient.statusCode < 300
         // What that stream amounts to. A cut-off answer is a failure like an
         // error event, unless the client left first.
-        const sellerStream = streamedOk && sellerSummary ? sellerSummary.classifySeller(requestSignal.aborted) : 'other'
+        const sellerStream = streamedOk && sellerSummary ? classifySellerStream(sellerSummary, requestSignal.aborted) : 'other'
         // Only a completion streamed with a success status is checked further.
         const checked = streamedOk && isCompletionRequestPath(requestForPeer.path) && sellerSummary && clientSummary
         const streamResult = completedStreamDispatch(

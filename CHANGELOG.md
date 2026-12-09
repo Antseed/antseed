@@ -14,7 +14,7 @@ This project uses selective package publishing. Each release entry lists the pub
 
 - Verifier (`@antseed/antseed-verifier`): raise the minimum `@phala/dcap-qvl` version to `0.5.4` to fix [GHSA-hm75-537v-xx2c](https://github.com/Phala-Network/dcap-qvl/security/advisories/GHSA-hm75-537v-xx2c) in TDX quote verification.
 - CLI: a chat answer made only of audio or images, and a Responses answer whose only output is a call to a built-in or hosted tool (such as `computer_call` or `local_shell_call`) or an approval request, no longer count as empty answers against their seller. Telemetry records the finish reason of a Responses answer that hands a tool call to the client (`computer_call`, `local_shell_call`, `shell_call`, `apply_patch_call`) as a tool call, as it did for a function call.
-- Sellers (`@antseed/node`): a streamed answer whose failure is named only by its `event: response.failed` line, with no type in its data, now counts as a failed stream in the seller's own performance stats, as an `event: error` line already did. A stream whose lines end in a carriage return alone is now read too, instead of counting as a success with no first-token time.
+- Sellers (`@antseed/node`): a streamed answer whose failure is named only by its `event: response.failed` line, with no type in its data, or whose JSON error payload is spread across multiple `data:` lines, now counts as a failed stream in the seller's own performance stats, as an `event: error` line already did. A stream whose lines end in a carriage return alone is now read too, instead of counting as a success with no first-token time.
 
 ## 2026-12-08 — CLI 0.1.278, Node 0.2.203, Desktop 0.2.110
 

@@ -41,7 +41,7 @@ export function dispatchInterruption(result: CompletedPeerDispatch): 'seller' | 
 
 /**
  * How a dispatch whose seller started streaming with a success status
- * finished, from the seller's verdict (`SseStreamSummary.classifySeller`) and
+ * finished, from the seller's verdict (`classifySellerStream`) and
  * what each side's stream amounted to. `states` is null when the answer is
  * not checked further (not a completion, or not a stream that started well).
  */
