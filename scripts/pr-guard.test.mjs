@@ -23,6 +23,12 @@ const reader = (refs) => (ref, path) => {
   return /\.ya?ml$/.test(path) ? YAML.stringify(value) : JSON.stringify(value);
 };
 const reviewAs = (external, files, refs) => review({ files, read: reader(refs), yaml: YAML, base: 'base', head: 'head', external });
+function assertOutsideFailureAndTeamWarning(files, refs, expected, label) {
+  assert.deepEqual(reviewAs(true, files, refs).failures, [expected], label);
+  const team = reviewAs(false, files, refs);
+  assert.deepEqual(team.failures, [], label);
+  assert.ok(team.warnings.some((w) => w.path === expected.path && w.message === expected.message), label);
+}
 const messages = (findings) => findings.map((f) => f.message);
 const changed = (path, status = 'modified') => ({ path, status, added: [] });
 
@@ -235,10 +241,7 @@ test('a workspace file the guard cannot read fails for outside authors and warns
     [[{ ...changed('pnpm-workspace.yaml'), symlink: true }], 'packages: []\n'],  // a symlink
   ]) {
     const refs = { base: { 'pnpm-workspace.yaml': 'packages: []\n' }, head: { 'pnpm-workspace.yaml': head } };
-    assert.deepEqual(messages(reviewAs(true, files, refs).failures), [message]);
-    const team = reviewAs(false, files, refs);
-    assert.deepEqual(team.failures, []);
-    assert.ok(messages(team.warnings).includes(message));
+    assertOutsideFailureAndTeamWarning(files, refs, { path: 'pnpm-workspace.yaml', message }, head);
   }
 });
 
@@ -256,10 +259,7 @@ test('pnpm files anywhere but the root workspace file and lockfile fail for outs
     [{ ...changed('docs/old-workspace.yaml'), previousPath: 'apps/x/pnpm-workspace.yaml' }, 'renames away a pnpm workspace file'],
   ]) {
     const path = file.previousPath ?? file.path;
-    assert.deepEqual(reviewAs(true, [file], {}).failures, [{ path, message }], file.path);
-    const team = reviewAs(false, [file], {});
-    assert.deepEqual(team.failures, [], file.path);
-    assert.ok(team.warnings.some((w) => w.path === path && w.message === message), file.path);
+    assertOutsideFailureAndTeamWarning([file], {}, { path, message }, file.path);
   }
 });
 
@@ -271,28 +271,18 @@ test('a binding.gyp or a changed gypfile fails for outside authors and warns for
     [{ ...changed('apps/cli/binding.gyp'), previousPath: 'docs/build.txt' }, { path: 'apps/cli/binding.gyp', message: `changes ${message}` }],
     [{ ...changed('docs/build.txt'), previousPath: 'apps/cli/binding.gyp' }, { path: 'apps/cli/binding.gyp', message: `renames away ${message}` }],
   ]) {
-    assert.deepEqual(reviewAs(true, [file], {}).failures, [expected], file.path);
-    const team = reviewAs(false, [file], {});
-    assert.deepEqual(team.failures, [], file.path);
-    assert.ok(team.warnings.some((w) => w.path === expected.path && w.message === expected.message), file.path);
+    assertOutsideFailureAndTeamWarning([file], {}, expected, file.path);
   }
   const files = [changed('apps/cli/package.json')];
   const refs = { base: { 'apps/cli/package.json': { name: 'cli', gypfile: false } }, head: { 'apps/cli/package.json': { name: 'cli' } } };
-  const gypfile = { path: 'apps/cli/package.json', message: 'changes "gypfile" from false to unset' };
-  assert.deepEqual(reviewAs(true, files, refs).failures, [gypfile]);
-  const team = reviewAs(false, files, refs);
-  assert.deepEqual(team.failures, []);
-  assert.ok(team.warnings.some((w) => w.message === gypfile.message));
+  assertOutsideFailureAndTeamWarning(files, refs, { path: 'apps/cli/package.json', message: 'changes "gypfile" from false to unset' });
 });
 
 test('a package.json deleted or renamed away unsets what it pinned', () => {
   const base = { 'package.json': { name: 'root', packageManager: 'pnpm@12.26.0' } };
   const finding = { path: 'package.json', message: 'changes "packageManager" from "pnpm@12.26.0" to unset' };
   for (const file of [changed('package.json', 'deleted'), { ...changed('package.json.bak'), previousPath: 'package.json' }]) {
-    assert.deepEqual(reviewAs(true, [file], { base }).failures, [finding], file.path);
-    const team = reviewAs(false, [file], { base });
-    assert.deepEqual(team.failures, [], file.path);
-    assert.ok(team.warnings.some((w) => w.path === finding.path && w.message === finding.message), file.path);
+    assertOutsideFailureAndTeamWarning([file], { base }, finding, file.path);
   }
   const renamed = reviewAs(false, [{ ...changed('package.json.bak'), previousPath: 'package.json' }], { base });
   assert.ok(renamed.warnings.some((w) => w.path === 'package.json' && w.message === 'renames away package manifest'));
@@ -305,12 +295,7 @@ test('pnpmfile changes fail for outside authors and warn for the team', () => {
     ['.pnpmfile.cjs', 'deleted'],
     ['apps/cli/.pnpmfile.cjs', 'added'],
   ]) {
-    const files = [{ path, status, added: [] }];
-    const findings = [{ path, message: 'changes a pnpm install hook' }];
-    assert.deepEqual(reviewAs(true, files, {}).failures, findings);
-    const team = reviewAs(false, files, {});
-    assert.deepEqual(team.failures, []);
-    assert.ok(team.warnings.some((w) => w.path === path && w.message === findings[0].message));
+    assertOutsideFailureAndTeamWarning([changed(path, status)], {}, { path, message: 'changes a pnpm install hook' }, path);
   }
 });
 
@@ -327,10 +312,7 @@ test('changes to the pnpm version or a runtime pnpm downloads fail for outside a
   ]) {
     const files = [changed('package.json')];
     const refs = { base: { 'package.json': before }, head: { 'package.json': after } };
-    assert.deepEqual(reviewAs(true, files, refs).failures, [{ path: 'package.json', message }]);
-    const team = reviewAs(false, files, refs);
-    assert.deepEqual(team.failures, []);
-    assert.ok(team.warnings.some((w) => w.message === message), message);
+    assertOutsideFailureAndTeamWarning(files, refs, { path: 'package.json', message }, message);
   }
 });
 

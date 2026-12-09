@@ -382,6 +382,41 @@ function lockfileFindings({ before, after }) {
   return { failures, install };
 }
 
+/** Checks pnpm hooks, pnpm-managed files, the root workspace file, and the root lockfile for one diff entry. */
+function checkPnpmFiles(file, renamedFrom, { read, yaml, base, head, failures, installFindings }) {
+  const readYamlAt = (ref, path) => {
+    const source = read(ref, path);
+    return source === null ? null : readYaml(source, yaml);
+  };
+  // A root pnpm file at both ends: before is what the base branch has; after is absent if the file left this path,
+  // and null if it can't be checked (a symlink, or a file that can't be parsed).
+  const readYamlChange = (path) => {
+    const before = file.status === 'added' ? NO_FILE() : readYamlAt(base, path);
+    let after;
+    if (file.status === 'deleted' || file.path !== path) after = NO_FILE();
+    else if (file.symlink) after = null;
+    else after = readYamlAt(head, path);
+    return { before, after };
+  };
+  const verb = ({ added: 'adds', deleted: 'deletes' })[file.status] ?? 'changes';
+  const paths = [file.path, renamedFrom].filter(Boolean);
+
+  if (paths.some((path) => PNPMFILE.test(path))) {
+    installFindings.push({ path: file.path, message: 'changes a pnpm install hook' });
+  }
+  for (const path of paths) {
+    if (path === WORKSPACE || path === LOCKFILE) continue;
+    const kind = PNPM_FILES.find(([pattern]) => pattern.test(path))?.[1];
+    if (kind) installFindings.push({ path, message: `${path === file.path ? verb : 'renames away'} ${kind}` });
+  }
+  if (paths.includes(WORKSPACE)) installFindings.push(...workspaceFindings(readYamlChange(WORKSPACE)));
+  if (paths.includes(LOCKFILE)) {
+    const lockfile = lockfileFindings(readYamlChange(LOCKFILE));
+    failures.push(...lockfile.failures);
+    installFindings.push(...lockfile.install);
+  }
+}
+
 /** Everything the guard reports for one PR: { failures, warnings }. `read(ref, path)` returns a file's text at a ref,
  * or null; `yaml` is the `yaml` package. */
 export function review({ files, read, yaml, base, head, external }) {
@@ -389,30 +424,9 @@ export function review({ files, read, yaml, base, head, external }) {
   const warnings = [];
   const installFindings = external ? failures : warnings;   // fail for outside authors, warn for the team
   const readJson = (ref, path) => { try { return JSON.parse(read(ref, path)); } catch { return null; } };
-  const readYamlAt = (ref, path) => { const source = read(ref, path); return source === null ? null : readYaml(source, yaml); };
-  // A root pnpm file at both ends: before is what the base branch has; after is nothing if the file left this path,
-  // and null if it can't be checked (a symlink, or a file that can't be parsed).
-  const readYamlChange = (file, path) => ({
-    before: file.status === 'added' ? NO_FILE() : readYamlAt(base, path),
-    after: file.status === 'deleted' || file.path !== path ? NO_FILE() : file.symlink ? null : readYamlAt(head, path),
-  });
-  const verb = (file) => ({ added: 'adds', deleted: 'deletes' })[file.status] ?? 'changes';
   for (const file of files) {
     const renamedFrom = file.previousPath && file.previousPath !== file.path ? file.previousPath : undefined;
-    const paths = [file.path, renamedFrom].filter(Boolean);
-    if (paths.some((path) => PNPMFILE.test(path))) installFindings.push({ path: file.path, message: 'changes a pnpm install hook' });
-    for (const path of paths) {
-      if (path === WORKSPACE || path === LOCKFILE) continue;
-      const kind = PNPM_FILES.find(([pattern]) => pattern.test(path))?.[1];
-      if (kind) installFindings.push({ path, message: `${path === file.path ? verb(file) : 'renames away'} ${kind}` });
-    }
-
-    if (paths.includes(WORKSPACE)) installFindings.push(...workspaceFindings(readYamlChange(file, WORKSPACE)));
-    if (paths.includes(LOCKFILE)) {
-      const lockfile = lockfileFindings(readYamlChange(file, LOCKFILE));
-      failures.push(...lockfile.failures);
-      installFindings.push(...lockfile.install);
-    }
+    checkPnpmFiles(file, renamedFrom, { read, yaml, base, head, failures, installFindings });
 
     // A package.json deleted or renamed away no longer pins anything at its path.
     const gone = file.status === 'deleted' ? file.path : renamedFrom;

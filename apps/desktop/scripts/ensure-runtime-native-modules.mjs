@@ -5,7 +5,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveNpmCli } from '../../../packages/node/scripts/resolve-npm-cli.mjs';
+import { rebuildNativeModule } from '../../../packages/node/scripts/resolve-npm-cli.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -107,24 +107,7 @@ function rebuildModule(check) {
     }
   }
 
-  const npmCli = resolveNpmCli();
-  if (!existsSync(npmCli)) {
-    throw new Error(`Unable to locate npm-cli.js for runtime ${process.execPath}`);
-  }
-
-  execFileSync(
-    process.execPath,
-    [npmCli, 'rebuild', check.moduleName, '--build-from-source'],
-    {
-      cwd: check.packageDir,
-      stdio: 'inherit',
-      env: {
-        ...process.env,
-        npm_config_arch: process.arch,
-        npm_config_build_from_source: 'true',
-      },
-    },
-  );
+  rebuildNativeModule(check.packageDir, check.moduleName);
 }
 
 const marker = readMarker();

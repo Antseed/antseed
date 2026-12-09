@@ -1,11 +1,10 @@
 #!/usr/bin/env node
 
-import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveNpmCli } from './resolve-npm-cli.mjs';
+import { rebuildNativeModule } from './resolve-npm-cli.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -57,27 +56,6 @@ function loadBetterSqlite3() {
   }
 }
 
-function rebuildBetterSqlite3() {
-  const npmCli = resolveNpmCli();
-  if (!existsSync(npmCli)) {
-    throw new Error(`Unable to locate npm-cli.js for runtime ${process.execPath}`);
-  }
-
-  execFileSync(
-    process.execPath,
-    [npmCli, 'rebuild', 'better-sqlite3', '--build-from-source'],
-    {
-      cwd: nodePackageDir,
-      stdio: 'inherit',
-      env: {
-        ...process.env,
-        npm_config_arch: process.arch,
-        npm_config_build_from_source: 'true',
-      },
-    },
-  );
-}
-
 if (!existsSync(path.resolve(nodePackageDir, 'node_modules', 'better-sqlite3'))) {
   console.log('[native] better-sqlite3 not installed; skipping.');
   process.exit(0);
@@ -95,7 +73,7 @@ if (markerMatches(marker)) {
 const before = loadBetterSqlite3();
 if (!before.ok) {
   console.log(`[native] rebuilding better-sqlite3 for Node ${runtime.nodeVersion} (${runtime.nodeArch})...`);
-  rebuildBetterSqlite3();
+  rebuildNativeModule(nodePackageDir, 'better-sqlite3');
 }
 
 const after = loadBetterSqlite3();
