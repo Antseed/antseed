@@ -80,8 +80,6 @@ interface ProtocolStreamNormalizer {
 
 interface ProtocolStreamRenderer {
   render(events: CanonicalStreamEvent[], chunk: SerializedHttpResponseChunk): SerializedHttpResponseChunk[];
-  /** Whether the stream ended with no answer, for a renderer that judges it (see StreamingResponseAdapter). */
-  noAnswer?(): boolean;
 }
 
 const ZERO_USAGE: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
@@ -168,7 +166,10 @@ export function createStreamingAdapter(
     },
     adaptChunk,
     outcome: () => ending,
-    ...(renderer.noAnswer ? { noAnswer: () => renderer.noAnswer!() } : {}),
+    ...(options.to === 'openai-responses' ? {
+      noAnswer: () => ending === 'no_answer'
+        || ((ending === 'error' || ending === 'cut_off') && !sawText && !sawToolCall),
+    } : {}),
   };
 }
 
@@ -889,8 +890,6 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
   let sequenceNumber = 0;
   let responseCreated = false;
   let outputStarted = false;
-  // Set once the stream ends with no answer (see StreamingResponseAdapter.noAnswer).
-  let noAnswer = false;
   let textBuffer = '';
   // Reasoning the model writes before its answer: the first output item, streamed as it comes
   // (a long think would otherwise leave the client's stream silent) and closed when the answer starts.
@@ -1148,7 +1147,6 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
           // done, while `failed` lets the client retry, as it does any upstream failure. Items already
           // streamed are left unfinished, as for any failure: the client retries the response whole.
           if (endedWithoutAnswer(textBuffer.trim().length > 0, toolCalls.size > 0, event.finishReason)) {
-            noAnswer = true;
             pushFailed(emitted, NO_ANSWER_ERROR, openAIResponsesUsage(event.usage));
             continue;
           }
@@ -1207,7 +1205,6 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
 
         if (event.type === 'response_error') {
           ensureResponseCreated(emitted, null);
-          noAnswer = textBuffer.trim().length === 0 && toolCalls.size === 0;
           // No `.done` events: the partial items never finished, and the client has their deltas.
           pushFailed(emitted, { code: RESPONSES_ERROR_CODES.get(event.code ?? '') ?? 'server_error', message: event.message }, null);
         }
@@ -1221,7 +1218,6 @@ function createResponsesStreamRenderer(options: StreamTransformInternals): Proto
       }
       return [];
     },
-    noAnswer: () => noAnswer,
   };
 }
 

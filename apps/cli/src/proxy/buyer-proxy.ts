@@ -5625,7 +5625,7 @@ export class BuyerProxy {
         }))
       }
 
-      let lastRetry: DispatchFailure | null = null
+      let lastRetry: PeerDispatchResult | null = null
       let lastVerificationError: string | null = null
       // Set once a seller refused for lack of deposits: every other paid
       // seller would too, so only free ones are still worth trying.
@@ -6491,7 +6491,6 @@ export class BuyerProxy {
     // A Responses client's adapter judges the answer: its verdict is noted
     // before the end it chose is written, as the client may ask again at once.
     // Non-2xx streams and client-cancelled requests never count against the seller.
-    let noAnswer = false
     let streamedStatusCode = 0
     // What the client got, read to tell whether it got a whole answer: only
     // when the adapter rewrites the stream, otherwise it is the seller's own.
@@ -6502,9 +6501,8 @@ export class BuyerProxy {
       clientTracker?.feed(bytes)
     }
     const noteNoAnswer = (): void => {
-      if (noAnswer || !streamResponseAdapter?.noAnswer || streamedStatusCode <= 0 || streamedStatusCode >= 300 || requestSignal.aborted) return
-      noAnswer = streamResponseAdapter.noAnswer()
-      if (noAnswer) onNoAnswer()
+      if (!streamResponseAdapter?.noAnswer || streamedStatusCode <= 0 || streamedStatusCode >= 300 || requestSignal.aborted) return
+      if (streamResponseAdapter.noAnswer()) onNoAnswer()
     }
     const sellerKey = selectedPeer.peerId.toLowerCase()
     this._inFlightBySeller.set(sellerKey, (this._inFlightBySeller.get(sellerKey) ?? 0) + 1)
@@ -6830,7 +6828,9 @@ export class BuyerProxy {
         }
         // A transport fault after the adapter already delivered a terminal answer (`completed`,
         // `incomplete`, or `no_answer`) did not interrupt what the client received: skip
-        // transport-failure bookkeeping and judge the outcome the adapter delivered.
+        // transport-failure bookkeeping and judge the outcome the adapter delivered. Usage and
+        // speed telemetry are omitted for this narrow post-terminal reset (billing still reads
+        // the seller's raw stream in the node).
         const adapterOutcome = fault !== 'buyer' && streamedStatusCode > 0 && streamedStatusCode < 300
           ? (streamResponseAdapter?.outcome?.() ?? null)
           : null
@@ -6844,7 +6844,7 @@ export class BuyerProxy {
           )
         }
         if (adapterOutcome === 'no_answer') {
-          if (!streamResponseAdapter?.noAnswer && this._attribution.snapshot(this._now()).suppressedUntil === 0) onNoAnswer()
+          if (!streamResponseAdapter?.noAnswer) onNoAnswer()
           if (!pinned) this._recordSellerFailure(selectedPeer.peerId, latencyServiceId, 'streamed an answer with no text or tool call')
           return { done: true, outcome: 'empty' }
         }
