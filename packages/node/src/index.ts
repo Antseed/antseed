@@ -11,6 +11,7 @@ export {
   type BuyerUsageServicePoint,
   type BuyerChannelSummary,
   type NodeRequestOptions,
+  type ConnectivityProbeOptions,
   type BuyerIdentitySummary,
   type ResponseAuthEvent,
 } from './node.js';

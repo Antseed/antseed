@@ -389,3 +389,90 @@ test('Gate 1b correlated-failure counting, suppression, and rollback are scoped 
     { escalate: true },
   )
 })
+
+test('overlapping remote and loopback suppressions stay independent in both orders while suspend remains global', () => {
+  const L1 = '1'.repeat(40)
+  const L2 = '2'.repeat(40)
+  const L3 = '3'.repeat(40)
+  const L4 = '4'.repeat(40)
+  const R1 = '5'.repeat(40)
+  const R2 = '6'.repeat(40)
+
+  // Order 1: external remote outage first, then loopback Gate 1b trips.
+  const tracker1 = new PeerAttributionTracker()
+  tracker1.recordSuccess(D, 1_000_000)
+  tracker1.recordConnectivityOutage(1_001_000, 'connectivity-probe-offline', 1_001_000)
+
+  assert.deepEqual(
+    tracker1.classify({ peerId: L1, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_001_100 }).verdict,
+    { escalate: true },
+  )
+  assert.deepEqual(
+    tracker1.classify({ peerId: L2, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_001_200 }).verdict,
+    { escalate: true },
+  )
+  const localTrip1 = tracker1.classify({ peerId: L3, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_001_300 })
+  assert.deepEqual(localTrip1.verdict, { escalate: false, suppressedBy: 'correlated-failure' })
+
+  // Remote failure must still see the active external outage, and loopback must still see correlated-failure.
+  assert.deepEqual(
+    tracker1.classify({ peerId: R1, reasonEscalates: true, fault: 'unknown', loopback: false, now: 1_002_000 }).verdict,
+    { escalate: false, suppressedBy: 'connectivity-probe-offline' },
+  )
+  assert.deepEqual(
+    tracker1.classify({ peerId: L4, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_002_100 }).verdict,
+    { escalate: false, suppressedBy: 'correlated-failure' },
+  )
+
+  // A remote success clears only the remote external outage, leaving loopback correlation active.
+  tracker1.recordSuccess(D, 1_002_500)
+  assert.deepEqual(
+    tracker1.classify({ peerId: R2, reasonEscalates: true, fault: 'unknown', loopback: false, now: 1_002_600 }).verdict,
+    { escalate: true },
+  )
+  assert.deepEqual(
+    tracker1.classify({ peerId: L4, reasonEscalates: true, fault: 'unknown', loopback: true, now: 1_002_700 }).verdict,
+    { escalate: false, suppressedBy: 'correlated-failure' },
+  )
+
+  // Order 2: loopback Gate 1b trips first, then remote external outage occurs.
+  const tracker2 = new PeerAttributionTracker()
+  tracker2.recordSuccess(D, 2_000_000)
+  assert.deepEqual(
+    tracker2.classify({ peerId: L1, reasonEscalates: true, fault: 'unknown', loopback: true, now: 2_001_100 }).verdict,
+    { escalate: true },
+  )
+  assert.deepEqual(
+    tracker2.classify({ peerId: L2, reasonEscalates: true, fault: 'unknown', loopback: true, now: 2_001_200 }).verdict,
+    { escalate: true },
+  )
+  assert.deepEqual(
+    tracker2.classify({ peerId: L3, reasonEscalates: true, fault: 'unknown', loopback: true, now: 2_001_300 }).verdict,
+    { escalate: false, suppressedBy: 'correlated-failure' },
+  )
+
+  tracker2.recordConnectivityOutage(2_002_000, 'connectivity-probe-offline', 2_002_000)
+
+  // Loopback correlation timer must survive the external outage, and remote outage must suppress remote failures.
+  assert.deepEqual(
+    tracker2.classify({ peerId: L4, reasonEscalates: true, fault: 'unknown', loopback: true, now: 2_002_500 }).verdict,
+    { escalate: false, suppressedBy: 'correlated-failure' },
+  )
+  assert.deepEqual(
+    tracker2.classify({ peerId: R1, reasonEscalates: true, fault: 'unknown', loopback: false, now: 2_002_600 }).verdict,
+    { escalate: false, suppressedBy: 'connectivity-probe-offline' },
+  )
+
+  // Suspend quarantine overrides both domains globally.
+  assert.equal(tracker2.onHeartbeat(2_003_000), null)
+  const wake = 2_003_000 + HEARTBEAT_MS + SUSPEND_JUMP_MS + 1_000
+  assert.ok(tracker2.onHeartbeat(wake))
+  assert.deepEqual(
+    tracker2.classify({ peerId: L4, reasonEscalates: true, fault: 'unknown', loopback: true, now: wake + 100 }).verdict,
+    { escalate: false, suppressedBy: 'suspend-detected' },
+  )
+  assert.deepEqual(
+    tracker2.classify({ peerId: R2, reasonEscalates: true, fault: 'unknown', loopback: false, now: wake + 200 }).verdict,
+    { escalate: false, suppressedBy: 'suspend-detected' },
+  )
+})

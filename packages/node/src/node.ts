@@ -30,6 +30,7 @@ import {
   DHTNode,
   DEFAULT_DHT_CONFIG,
   SUBNET_COUNT,
+  normalizeProbeTimeoutMs,
   type ConnectivityProbeResult,
   type DHTNodeConfig,
   type DHTPeerEndpoint,
@@ -215,6 +216,17 @@ export type { Router };
 export type { BuyerPaymentConfig };
 export type { SellerSessionSnapshot };
 export type { RequestStreamCallbacks, RequestStreamResponseMetadata, RequestExecutionOptions };
+
+export interface ConnectivityProbeOptions extends DHTProbeReachabilityOptions {
+  /**
+   * Optional peer TCP endpoints to test when UDP DHT pings all time out.
+   * Distinguishes a UDP-blocked network (where TCP to other peers still works)
+   * from a full buyer internet drop without contacting any external URL.
+   * When omitted or empty after validation, a UDP-only `'offline'` result
+   * degrades to `'indeterminate'` rather than confirming a full outage.
+   */
+  fallbackTcpEndpoints?: readonly DHTPeerEndpoint[];
+}
 
 export type BuyerChannelSummary = {
   channelId: string;
@@ -798,12 +810,24 @@ export class AntseedNode extends EventEmitter {
    * falling back to direct TCP handshakes against optional other discovered
    * peers when UDP DHT pings time out (distinguishing UDP-blocked networks
    * from a full buyer outage without contacting any external URL).
+   *
+   * `timeoutMs` applies per stage (up to `timeoutMs` for UDP DHT pings, and up
+   * to `timeoutMs` for TCP fallback when UDP times out). When UDP pings all
+   * time out and no usable TCP fallback endpoints are supplied, returns
+   * `'indeterminate'` so a UDP-only block is never mistaken for a full outage.
    */
-  async probeConnectivity(options?: DHTProbeReachabilityOptions): Promise<ConnectivityProbeResult> {
+  async probeConnectivity(options?: ConnectivityProbeOptions): Promise<ConnectivityProbeResult> {
     if (this._stopping || !this._dht) {
       return "indeterminate";
     }
-    const dhtResult = await this._dht.probeReachability(options);
+    const dhtOptions: DHTProbeReachabilityOptions | undefined = options
+      ? {
+          ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+          ...(options.sampleSize !== undefined ? { sampleSize: options.sampleSize } : {}),
+          ...(options.excludeHost !== undefined ? { excludeHost: options.excludeHost } : {}),
+        }
+      : undefined;
+    const dhtResult = await this._dht.probeReachability(dhtOptions);
     if (this._stopping) {
       return "indeterminate";
     }
@@ -812,11 +836,9 @@ export class AntseedNode extends EventEmitter {
     }
     const fallbackTcp = options?.fallbackTcpEndpoints;
     if (!fallbackTcp || fallbackTcp.length === 0) {
-      return "offline";
+      return "indeterminate";
     }
-    const timeoutMs = typeof options?.timeoutMs === "number" && Number.isFinite(options.timeoutMs)
-      ? Math.max(1, options.timeoutMs)
-      : 2_000;
+    const timeoutMs = normalizeProbeTimeoutMs(options?.timeoutMs);
     return this._probeTcpFallback(fallbackTcp, timeoutMs);
   }
 
@@ -830,18 +852,19 @@ export class AntseedNode extends EventEmitter {
 
     const unique = new Map<string, DHTPeerEndpoint>();
     for (const ep of endpoints) {
-      const host = ep.host?.trim();
+      const host = ep.host?.trim().replace(/^\[|\]$/g, "");
       if (!host || !Number.isInteger(ep.port) || ep.port < 1 || ep.port > 65535) continue;
       unique.set(`${host}:${ep.port}`, { host, port: ep.port });
     }
     const targets = [...unique.values()];
     if (targets.length === 0) {
-      return Promise.resolve("offline");
+      return Promise.resolve("indeterminate");
     }
 
     return new Promise<ConnectivityProbeResult>((resolve) => {
       let settled = false;
       let remaining = targets.length;
+      let attempted = 0;
       const sockets = new Set<Socket>();
 
       const finish = (result: ConnectivityProbeResult): void => {
@@ -870,6 +893,7 @@ export class AntseedNode extends EventEmitter {
           const socket = createTcpConnection({ host: target.host, port: target.port });
           socket.unref?.();
           sockets.add(socket);
+          attempted += 1;
           socket.once("connect", () => finish("online"));
           socket.once("error", () => {
             sockets.delete(socket);
@@ -885,7 +909,7 @@ export class AntseedNode extends EventEmitter {
         }
       }
       if (!settled && remaining <= 0) {
-        finish("offline");
+        finish(attempted === 0 ? "indeterminate" : "offline");
       }
     });
   }

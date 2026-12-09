@@ -148,14 +148,20 @@ const MAX_TRACKED_SUCCESS_PEERS = 512
  */
 type SuccessMark = { at: number; loopback: boolean }
 
+type SuppressionRecord<Reason extends AttributionSuppressionReason> = {
+  until: number
+  reason: Reason
+}
+
 export class PeerAttributionTracker {
   private _lastAnySuccessAt = 0
   private _lastProbeSuccessAt = 0
   private readonly _lastSuccessByPeer = new Map<string, SuccessMark>()
   private _recentFailures: FailureMark[] = []
-  private _suppressedUntil = 0
+  private _suspendSuppression: SuppressionRecord<'suspend-detected'> | null = null
+  private _remoteSuppression: SuppressionRecord<ExternalOutageReason | 'correlated-failure'> | null = null
+  private _loopbackSuppression: SuppressionRecord<'correlated-failure'> | null = null
   private _lastSuppressedBy: AttributionSuppressionReason | null = null
-  private _correlatedSuppressionLoopback: boolean | null = null
   private _lastHeartbeatAt: number | null = null
 
   /**
@@ -210,12 +216,11 @@ export class PeerAttributionTracker {
     outageStartedAt = now,
   ): { rollbackPeerIds: string[]; rollbackFrom: number } {
     const untrustedFrom = Math.min(outageStartedAt, now) - ROLLBACK_LOOKBACK_MS
-    if (now < this._suppressedUntil && this._lastSuppressedBy === 'suspend-detected') {
+    if (this._suspendSuppression && now < this._suspendSuppression.until) {
       return { rollbackPeerIds: [], rollbackFrom: untrustedFrom }
     }
-    this._suppressedUntil = now + CORRELATION_SUPPRESSION_MS
+    this._remoteSuppression = { until: now + CORRELATION_SUPPRESSION_MS, reason }
     this._lastSuppressedBy = reason
-    this._correlatedSuppressionLoopback = null
 
     const rollbackSet = new Set<string>()
     const kept: FailureMark[] = []
@@ -257,16 +262,27 @@ export class PeerAttributionTracker {
 
     const transport = fault !== 'peer'
     this._pruneFailures(now)
-    this._recentFailures.push({ peerId, at: now, transport, loopback })
 
     // Gate 1c: the machine slept. Nothing recorded around the wake-up is
     // trustworthy, including failures that landed just before we noticed.
-    if (now < this._suppressedUntil && this._lastSuppressedBy === 'suspend-detected') {
+    if (this._suspendSuppression && now < this._suspendSuppression.until) {
       return {
-        verdict: { escalate: false, suppressedBy: 'suspend-detected' },
+        verdict: { escalate: false, suppressedBy: this._suspendSuppression.reason },
         rollbackPeerIds: [],
       }
     }
+
+    // Active domain-scoped quarantine: loopback and remote domains keep
+    // independent suppression timers so one never overwrites or leaks into the other.
+    const domainSuppression = loopback ? this._loopbackSuppression : this._remoteSuppression
+    if (domainSuppression && now < domainSuppression.until) {
+      return {
+        verdict: { escalate: false, suppressedBy: domainSuppression.reason },
+        rollbackPeerIds: [],
+      }
+    }
+
+    this._recentFailures.push({ peerId, at: now, transport, loopback })
 
     // Gate 1b: several distinct peers failing at once in the same network domain
     // means the common factor is us. Only transport failures count here — an
@@ -281,25 +297,20 @@ export class PeerAttributionTracker {
         }
       }
       if (distinctTransportPeers.size >= CORRELATED_DISTINCT_PEERS) {
-        this._suppressedUntil = now + CORRELATION_SUPPRESSION_MS
+        const record: SuppressionRecord<'correlated-failure'> = {
+          until: now + CORRELATION_SUPPRESSION_MS,
+          reason: 'correlated-failure',
+        }
+        if (loopback) {
+          this._loopbackSuppression = record
+        } else {
+          this._remoteSuppression = record
+        }
         this._lastSuppressedBy = 'correlated-failure'
-        this._correlatedSuppressionLoopback = loopback
         return {
           verdict: { escalate: false, suppressedBy: 'correlated-failure' },
           rollbackPeerIds: [...distinctTransportPeers],
           rollbackFrom: now - CORRELATION_WINDOW_MS,
-        }
-      }
-    }
-    if (now < this._suppressedUntil) {
-      const skipExternalOutage = loopback && isExternalOutageReason(this._lastSuppressedBy)
-      const skipOtherCorrelatedDomain = this._lastSuppressedBy === 'correlated-failure'
-        && this._correlatedSuppressionLoopback !== null
-        && this._correlatedSuppressionLoopback !== loopback
-      if (!skipExternalOutage && !skipOtherCorrelatedDomain) {
-        return {
-          verdict: { escalate: false, suppressedBy: this._lastSuppressedBy ?? 'correlated-failure' },
-          rollbackPeerIds: [],
         }
       }
     }
@@ -332,9 +343,8 @@ export class PeerAttributionTracker {
     const elapsed = now - previous
     if (elapsed <= HEARTBEAT_MS + SUSPEND_JUMP_MS) return null
 
-    this._suppressedUntil = now + SUSPEND_QUARANTINE_MS
+    this._suspendSuppression = { until: now + SUSPEND_QUARANTINE_MS, reason: 'suspend-detected' }
     this._lastSuppressedBy = 'suspend-detected'
-    this._correlatedSuppressionLoopback = null
 
     // Everything recorded since the last trustworthy tick is suspect: the
     // suspend itself is what killed those requests, not the peers.
@@ -353,22 +363,36 @@ export class PeerAttributionTracker {
   snapshot(now: number): AttributionSnapshot {
     return {
       lastAnySuccessAt: this._lastAnySuccessAt,
-      suppressedUntil: now < this._suppressedUntil ? this._suppressedUntil : 0,
+      suppressedUntil: this._activeSuppressedUntil(now),
       lastSuppressedBy: this._lastSuppressedBy,
     }
   }
 
   /** Whether the buyer currently has evidence it is healthy at all. */
   isBuyerHealthy(now: number): boolean {
-    return now >= this._suppressedUntil
+    return this._activeSuppressedUntil(now) === 0
       && this._lastAnySuccessAt > 0
       && now - this._lastAnySuccessAt <= CORROBORATION_WINDOW_MS
   }
 
+  private _activeSuppressedUntil(now: number): number {
+    let until = 0
+    for (const record of [this._suspendSuppression, this._remoteSuppression, this._loopbackSuppression]) {
+      if (record && now < record.until && record.until > until) {
+        until = record.until
+      }
+    }
+    return until
+  }
+
   private _recordConnectivitySuccess(now: number, clearsExternalOutage: boolean): void {
     if (now > this._lastAnySuccessAt) this._lastAnySuccessAt = now
-    if (clearsExternalOutage && isExternalOutageReason(this._lastSuppressedBy)) {
-      this._suppressedUntil = 0
+    if (
+      clearsExternalOutage
+      && this._remoteSuppression
+      && isExternalOutageReason(this._remoteSuppression.reason)
+    ) {
+      this._remoteSuppression = null
     }
   }
 

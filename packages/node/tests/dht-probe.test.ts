@@ -117,9 +117,11 @@ describe('DHTNode.probeReachability', () => {
       // Reachable TCP fallback peer proves buyer TCP connectivity is up even when UDP DHT timed out.
       const online = await node.probeConnectivity({
         timeoutMs: 500,
+        excludeHost: '203.0.113.10',
         fallbackTcpEndpoints: [{ host: '127.0.0.1', port }],
       });
       expect(online).toBe('online');
+      expect(probeReachability).toHaveBeenCalledWith({ timeoutMs: 500, excludeHost: '203.0.113.10' });
 
       // Once all TCP fallback peers are closed/unreachable, returns offline.
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -133,5 +135,18 @@ describe('DHTNode.probeReachability', () => {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
     }
+  });
+
+  it('AntseedNode.probeConnectivity returns indeterminate when UDP DHT is offline without usable TCP fallback endpoints', async () => {
+    const node = new AntseedNode({ role: 'buyer' });
+    const probeReachability = vi.fn(async () => 'offline' as const);
+    (node as any)._dht = { probeReachability };
+
+    expect(await node.probeConnectivity({ timeoutMs: 250 })).toBe('indeterminate');
+    expect(await node.probeConnectivity({ timeoutMs: 250, fallbackTcpEndpoints: [] })).toBe('indeterminate');
+    expect(await node.probeConnectivity({
+      timeoutMs: 250,
+      fallbackTcpEndpoints: [{ host: '', port: 0 }],
+    })).toBe('indeterminate');
   });
 });

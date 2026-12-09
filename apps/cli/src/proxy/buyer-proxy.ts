@@ -55,8 +55,8 @@ import {
   type ResponseAuthEvent,
   type AdaptiveRouteScore,
   parsePublicAddress,
+  type ConnectivityProbeOptions,
   type ConnectivityProbeResult,
-  type DHTProbeReachabilityOptions,
   type SellerSuccessSample,
   type RouteRequestShape,
   type PeerInfo,
@@ -173,6 +173,7 @@ import {
   markPeerAnswered,
   resetPeerFailureStreak,
   isWithinPeerFailureWindow,
+  didFailureEpisodeChange,
   isCoolingDown,
   parsePersistedPeerHealth,
   prunePeerHealth,
@@ -191,6 +192,7 @@ import {
   hasExternalNetworkInterface,
   isExternalOutageReason,
   isLoopbackHost,
+  type ExternalOutageReason,
 } from './peer-attribution.js'
 import { classifySellerStream, isEmptyAnswer, isSellerVerificationFailure, MAX_INSPECTED_ANSWER_BYTES, streamAnswerState } from './response-quality.js'
 import type { CompletedPeerDispatch } from './dispatch-result.js'
@@ -331,7 +333,7 @@ export interface BuyerProxyConfig {
   /** OS external network interface check. Injectable for tests; defaults to `os.networkInterfaces()`. */
   hasExternalNetworkInterface?: () => boolean
   /** Active P2P/DHT reachability probe. Injectable for tests; defaults to `node.probeConnectivity()`. */
-  probeConnectivity?: (options?: Pick<DHTProbeReachabilityOptions, 'timeoutMs' | 'excludeHost' | 'fallbackTcpEndpoints'>) => Promise<ConnectivityProbeResult>
+  probeConnectivity?: (options?: Pick<ConnectivityProbeOptions, 'timeoutMs' | 'excludeHost' | 'fallbackTcpEndpoints'>) => Promise<ConnectivityProbeResult>
 }
 
 /** The DepositsClient reads `GET /_antseed/balances` needs. */
@@ -1544,6 +1546,10 @@ function buyerIdentityName(value: string | undefined): string {
 
 function sendUnknownBuyerIdentity(res: ServerResponse): void {
   sendJson(res, 404, { ok: false, error: 'Unknown buyer identity' })
+}
+
+function peerPublicHost(peer: Pick<PeerInfo, 'publicAddress'> | undefined): string | undefined {
+  return peer?.publicAddress ? parsePublicAddress(peer.publicAddress)?.host : undefined
 }
 
 export class BuyerProxy {
@@ -3226,9 +3232,7 @@ export class BuyerProxy {
   }
 
   private _peerHost(peerId: string): string | undefined {
-    const cached = this._cachedPeers.find((p) => p.peerId === peerId)
-    if (!cached?.publicAddress) return undefined
-    return parsePublicAddress(cached.publicAddress)?.host
+    return peerPublicHost(this._cachedPeers.find((p) => p.peerId === peerId))
   }
 
   private _recordTransportEscalation(
@@ -3325,6 +3329,22 @@ export class BuyerProxy {
       })
   }
 
+  private _applyConnectivityOutage(
+    now: number,
+    reason: ExternalOutageReason,
+    startedAt: number,
+    why: string,
+  ): void {
+    const { rollbackPeerIds, rollbackFrom } = this._attribution.recordConnectivityOutage(
+      now,
+      reason,
+      startedAt,
+    )
+    if (rollbackPeerIds.length > 0) {
+      this._rollbackPeerHealth(rollbackPeerIds, why, { rollbackFrom })
+    }
+  }
+
   private _settleConnectivityProbe(result: ConnectivityProbeResult, probeStartedAt: number): void {
     if (this._stopped) {
       this._pendingProbeReplay.clear()
@@ -3340,14 +3360,12 @@ export class BuyerProxy {
 
     this._pendingProbeReplay.clear()
     if (result === 'offline') {
-      const { rollbackPeerIds, rollbackFrom } = this._attribution.recordConnectivityOutage(
+      this._applyConnectivityOutage(
         now,
         'connectivity-probe-offline',
         probeStartedAt,
+        'buyer connectivity probe failed',
       )
-      if (rollbackPeerIds.length > 0) {
-        this._rollbackPeerHealth(rollbackPeerIds, 'buyer connectivity probe failed', { rollbackFrom })
-      }
     }
   }
 
@@ -3383,8 +3401,9 @@ export class BuyerProxy {
     const now = this._now()
     const canEscalate = reasonEscalates(reason)
     const isTransportFailure = fault !== 'peer' && canEscalate
-    const excludeHost = isTransportFailure ? (peerHost ?? this._peerHost(peerId)) : undefined
-    const isLoopback = isTransportFailure && isLoopbackHost(excludeHost)
+    const resolvedHost = peerHost ?? this._peerHost(peerId)
+    const isLoopback = isLoopbackHost(resolvedHost)
+    const excludeHost = isTransportFailure ? resolvedHost : undefined
     const networkOffline = isTransportFailure && !isLoopback && !this._hasExternalNetworkInterface()
 
     const { verdict, rollbackPeerIds, rollbackFrom } = this._attribution.classify({
@@ -3403,23 +3422,13 @@ export class BuyerProxy {
       this._pendingProbeReplay.delete(peerId)
       if (fault === 'peer') {
         this._transportEscalations.delete(peerId)
-      } else if (
-        previous === undefined
-        || entry.failureStreak !== previous.failureStreak
-        || entry.cooldownUntil !== previous.cooldownUntil
-        || entry.episodeStartedAt !== previous.episodeStartedAt
-      ) {
+      } else if (didFailureEpisodeChange(previous, entry)) {
         this._recordTransportEscalation(peerId, previous, now)
       }
     }
 
     if (networkOffline) {
-      const outage = this._attribution.recordConnectivityOutage(now, 'network-interface-down', now)
-      if (outage.rollbackPeerIds.length > 0) {
-        this._rollbackPeerHealth(outage.rollbackPeerIds, 'network interface down', {
-          rollbackFrom: outage.rollbackFrom,
-        })
-      }
+      this._applyConnectivityOutage(now, 'network-interface-down', now, 'network interface down')
     } else if (rollbackPeerIds.length > 0) {
       this._rollbackPeerHealth(rollbackPeerIds, 'buyer-side outage detected', { rollbackFrom })
     }
@@ -3570,12 +3579,7 @@ export class BuyerProxy {
           ...preEpisode,
           lastSuccessAt: Math.max(preEpisode.lastSuccessAt, entry.lastSuccessAt),
         }
-        if (
-          restored.failureStreak !== entry.failureStreak
-          || restored.cooldownUntil !== entry.cooldownUntil
-          || restored.episodeStartedAt !== entry.episodeStartedAt
-          || restored.lastReason !== entry.lastReason
-        ) {
+        if (didFailureEpisodeChange(entry, restored) || restored.lastReason !== entry.lastReason) {
           this._peerHealth.set(peerId, restored)
           changed = true
         }
@@ -3652,7 +3656,7 @@ export class BuyerProxy {
    */
   private _rememberReachedPeer(peerId: string, now: number, peerHost?: string): void {
     const cached = this._cachedPeers.find((p) => p.peerId === peerId)
-    const host = peerHost ?? (cached?.publicAddress ? parsePublicAddress(cached.publicAddress)?.host : undefined)
+    const host = peerHost ?? peerPublicHost(cached)
     const loopback = isLoopbackHost(host)
     this._attribution.recordSuccess(peerId, now, { loopback })
     if (this._activeConnectivityProbe && !loopback) {
@@ -6461,6 +6465,23 @@ export class BuyerProxy {
     log(`Routing to peer ${selectedPeer.peerId.slice(0, 12)}...`)
     this._markModelActivity()
 
+    const selectedPeerHost = peerPublicHost(selectedPeer)
+    const recordDispatchHealth = (
+      dispatchResponse: SerializedHttpResponse,
+      responseFault: ReturnType<typeof responseFaultAttribution>,
+    ): void => {
+      if (responseFault === 'buyer') {
+        this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
+      } else {
+        this._recordPeerResponseHealth(
+          selectedPeer.peerId,
+          healthStatusFor(dispatchResponse),
+          requestForPeer.path,
+          selectedPeerHost,
+        )
+      }
+    }
+
     // Forward through P2P
     const videoRoute = nativeVideoRoute(requestForPeer)
     // Video responses are JSON job objects or a streamed MP4, never SSE.
@@ -6475,10 +6496,23 @@ export class BuyerProxy {
           res.end(JSON.stringify({ error: { code: 'video_route_not_found', message: 'Unknown video job' } }))
           return
         }
+        let videoStreamProvesReachability = false
         await downloadVideo(requestForPeer, res, (request, callbacks, signal) => this._node.sendRequestStream(selectedPeer, request, {
           ...callbacks,
+          onResponseStart: (start, metadata) => {
+            if (responseFaultAttribution(start) !== 'buyer') {
+              videoStreamProvesReachability = true
+              this._rememberReachedPeer(selectedPeer.peerId, this._now(), selectedPeerHost)
+            }
+            return callbacks.onResponseStart?.(start, metadata)
+          },
           onResponseChunk: (chunk) => {
-            if (chunk.data.length) traceFor(res)?.noteFirstByte(Date.now())
+            if (chunk.data.length) {
+              if (videoStreamProvesReachability) {
+                this._rememberReachedPeer(selectedPeer.peerId, this._now(), selectedPeerHost)
+              }
+              traceFor(res)?.noteFirstByte(Date.now())
+            }
             return callbacks.onResponseChunk?.(chunk)
           },
         }, {
@@ -6516,6 +6550,7 @@ export class BuyerProxy {
     try {
       if (wantsStreaming) {
         let streamed = false
+        let streamProvesReachability = false
         let firstFrameAt = 0
         let streamStartBody: Uint8Array = new Uint8Array()
         // What the client got, read to tell whether it got a whole answer. Kept
@@ -6535,6 +6570,10 @@ export class BuyerProxy {
         }
         const response = await this._node.sendRequestStream(selectedPeer, requestForPeer, {
           onResponseStart: (startResponse: SerializedHttpResponse, metadata: RequestStreamResponseMetadata) => {
+            if (responseFaultAttribution(startResponse) !== 'buyer') {
+              streamProvesReachability = true
+              this._rememberReachedPeer(selectedPeer.peerId, this._now(), selectedPeerHost)
+            }
             if (!metadata.streaming) return
             // The seller is answering: from here a slow answer is still an answer.
             sellerClock.stopDeadline()
@@ -6564,6 +6603,9 @@ export class BuyerProxy {
           onResponseChunk: (chunk: SerializedHttpResponseChunk) => {
             if (!streamed) return
             this._markModelActivity()
+            if (streamProvesReachability) {
+              this._rememberReachedPeer(selectedPeer.peerId, this._now(), selectedPeerHost)
+            }
             const adaptedChunks = streamResponseAdapter
               ? streamResponseAdapter.adaptChunk(chunk)
               : [chunk]
@@ -6661,16 +6703,7 @@ export class BuyerProxy {
           })
         }
 
-        if (responseFault === 'buyer') {
-          this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
-        } else {
-          this._recordPeerResponseHealth(
-            selectedPeer.peerId,
-            healthStatusFor(responseForClient),
-            requestForPeer.path,
-            selectedPeer.publicAddress ? parsePublicAddress(selectedPeer.publicAddress)?.host : undefined,
-          )
-        }
+        recordDispatchHealth(responseForClient, responseFault)
 
         if (streamed) {
           // Already sent, so there is nothing to compare against: an empty
@@ -6803,16 +6836,7 @@ export class BuyerProxy {
           })
         }
 
-        if (responseFault === 'buyer') {
-          this._recordPeerFailure(selectedPeer.peerId, 'buyer-local', 'buyer')
-        } else {
-          this._recordPeerResponseHealth(
-            selectedPeer.peerId,
-            healthStatusFor(response),
-            requestForPeer.path,
-            selectedPeer.publicAddress ? parsePublicAddress(selectedPeer.publicAddress)?.host : undefined,
-          )
-        }
+        recordDispatchHealth(response, responseFault)
 
         return finishBufferedResponse(response, {
           telemetry, latencyMs, sellerMs: sellerClock.elapsedAt(answeredAt), modelNotFound, responseFault, isVideo: Boolean(videoRoute),
@@ -6864,9 +6888,7 @@ export class BuyerProxy {
       // gates decide.
       const fault = faultAttributionOf(err)
       const faultCode = faultCodeOf(err)
-      const peerHost = fault === 'unknown' && selectedPeer.publicAddress
-        ? parsePublicAddress(selectedPeer.publicAddress)?.host
-        : undefined
+      const peerHost = fault !== 'buyer' ? selectedPeerHost : undefined
       this._recordPeerFailure(
         selectedPeer.peerId,
         fault === 'buyer' ? 'buyer-local' : 'request-failed',

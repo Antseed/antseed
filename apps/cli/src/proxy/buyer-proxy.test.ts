@@ -17,6 +17,7 @@ import {
   CONNECTION_CAPABILITY_COOPERATIVE_CLOSE_V1,
   CONNECTION_CAPABILITY_RELAYS_SWEEPS_V1,
   adaptPeerFaultErrorResponse,
+  AntseedNode,
   buyerFault,
   computeTrustScore,
   requestBodyService,
@@ -29,8 +30,8 @@ import {
   type RequestStreamCallbacks,
   type NodeRequestOptions,
   type SellerSuccessSample,
+  type ConnectivityProbeOptions,
   type ConnectivityProbeResult,
-  type DHTProbeReachabilityOptions,
 } from '@antseed/node'
 import { parseRetailPrices } from '@antseed/node/retail-prices'
 
@@ -8077,13 +8078,13 @@ function makeControlledProbe() {
   let resolveCurrent: ((result: ConnectivityProbeResult) => void) | null = null
   let callCount = 0
   const recordedOptions: Array<
-    Pick<DHTProbeReachabilityOptions, 'timeoutMs' | 'excludeHost' | 'fallbackTcpEndpoints'> | undefined
+    Pick<ConnectivityProbeOptions, 'timeoutMs' | 'excludeHost' | 'fallbackTcpEndpoints'> | undefined
   > = []
   return {
     get calls() { return callCount },
     get options() { return recordedOptions },
     probeConnectivity: (
-      options?: Pick<DHTProbeReachabilityOptions, 'timeoutMs' | 'excludeHost' | 'fallbackTcpEndpoints'>,
+      options?: Pick<ConnectivityProbeOptions, 'timeoutMs' | 'excludeHost' | 'fallbackTcpEndpoints'>,
     ) => {
       callCount += 1
       recordedOptions.push(options)
@@ -8575,4 +8576,164 @@ test('loopback peer answer does not short-circuit an external probe online or cl
     (proxy as any)._attribution.snapshot(clock.now()).suppressedUntil > clock.now(),
     'loopback reply must not clear external connectivity-probe-offline suppression',
   )
+})
+
+test('stream response headers count as remote reachability while the stream is still open', async () => {
+  const clock = makeTestClock()
+  const a = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const b = makeConnectivityPeer('b', '203.0.113.11:6881', 90)
+  const probe = makeControlledProbe()
+  const proxy = makeConnectivityProxy([a, b], clock, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: probe.probeConnectivity,
+  })
+  // Corroboration >10s ago (inside 10m window, outside 10s fresh proof-of-life).
+  ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
+  clock.advance(60_000)
+
+  // Seller B already has a verified 503 cooldown; receiving stream headers alone must not clear it.
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
+    jsonResponse(request.requestId, 503, { error: { message: 'upstream broken' } })
+  await failRepeatedly(proxy, b, clock, 3)
+  const bCooldownUntil = healthOf(proxy, b)?.cooldownUntil ?? 0
+  assert.ok(bCooldownUntil > clock.now(), 'B should start with a 503 cooldown')
+
+  // Advance past fresh proof-of-life (11s after B's 3rd 503) while staying inside B's 30s cooldown.
+  clock.advance(6_000)
+
+  // Seller A fails with a transport timeout -> escalates A to streak 1 and starts an in-flight probe.
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': a.peerId } }))
+  assert.equal(probe.calls, 1)
+  assert.equal(healthOf(proxy, a)?.failureStreak, 1)
+
+  // While the probe is still in flight, Seller B starts streaming response headers and holds the stream open.
+  let releaseStream!: () => void
+  const streamOpen = new Promise<void>((resolve) => { releaseStream = resolve })
+  let headersForwarded!: () => void
+  const headersReady = new Promise<void>((resolve) => { headersForwarded = resolve })
+
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: { requestId: string },
+    callbacks: {
+      onResponseStart?: (res: SerializedHttpResponse, meta: { streaming: boolean }) => void
+      onResponseChunk?: (chunk: { requestId: string; data: Uint8Array; done: boolean }) => void
+    },
+  ) => {
+    const start: SerializedHttpResponse = {
+      requestId: request.requestId,
+      statusCode: 200,
+      headers: { 'content-type': 'text/event-stream' },
+      body: new Uint8Array(),
+    }
+    callbacks.onResponseStart?.(start, { streaming: true })
+    headersForwarded()
+    await streamOpen
+    const body = Buffer.from(COMPLETE_FRAMES.join(''))
+    callbacks.onResponseChunk?.({ requestId: request.requestId, data: body, done: true })
+    return { ...start, body }
+  }
+
+  const streamPromise = invokeProxy(proxy, makeProxyRequest({
+    headers: { accept: 'text/event-stream', 'x-antseed-pin-peer': b.peerId },
+    body: { model: 'gpt-5', messages: [], stream: true },
+  }))
+  await headersReady
+
+  // Stream headers alone must NOT have wiped B's cooldown before the response finishes.
+  assert.equal(healthOf(proxy, b)?.cooldownUntil, bCooldownUntil, 'stream headers must not clear B cooldown early')
+
+  // Probe now resolves 'offline' while B's remote stream is still open.
+  await probe.finish('offline')
+
+  // Live remote stream headers must have short-circuited the probe online:
+  // A's penalty stays intact and remote-outage suppression is not activated.
+  assert.equal(healthOf(proxy, a)?.failureStreak, 1, 'live remote stream must prevent offline probe rollback of A')
+  assert.equal((proxy as any)._attribution.snapshot(clock.now()).suppressedUntil, 0, 'remote-outage suppression must not activate during a live stream')
+  assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, null)
+
+  releaseStream()
+  const streamRes = await streamPromise
+  assert.equal(streamRes.statusCode, 200)
+})
+
+test('loopback HTTP 503 and 408 failures still accumulate cooldown during remote-outage suppression', async () => {
+  const clock = makeTestClock()
+  const remote = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const localFailing = makeConnectivityPeer('b', '127.0.0.1:6882', 90)
+  const localHealthy = makeConnectivityPeer('c', '127.0.0.1:6883', 85)
+  const probe = makeControlledProbe()
+  const proxy = makeConnectivityProxy([remote, localFailing, localHealthy], clock, {
+    hasExternalNetworkInterface: () => true,
+    probeConnectivity: probe.probeConnectivity,
+  })
+
+  // Corroborate the loopback domain via another loopback peer.
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) =>
+    jsonResponse(request.requestId, 200, answer())
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': localHealthy.peerId } }))
+
+  // Trigger a remote-outage suppression via an offline probe.
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': remote.peerId } }))
+  assert.equal(probe.calls, 1)
+  await probe.finish('offline')
+  assert.equal((proxy as any)._attribution.snapshot(clock.now()).lastSuppressedBy, 'connectivity-probe-offline')
+
+  // During active remote-outage suppression, loopback peer answers HTTP 503 / 408.
+  let localAttempts = 0
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }) => {
+    if (peer.peerId === localFailing.peerId) {
+      localAttempts += 1
+      const status = localAttempts === 2 ? 408 : 503
+      return jsonResponse(request.requestId, status, { error: { message: 'local seller failed' } })
+    }
+    throw new Error('Request timed out')
+  }
+  await failRepeatedly(proxy, localFailing, clock, 3)
+
+  assert.equal(healthOf(proxy, localFailing)?.failureStreak, 3, 'loopback HTTP 503/408 must accumulate streak during remote outage')
+  assert.ok((healthOf(proxy, localFailing)?.cooldownUntil ?? 0) > clock.now(), 'loopback peer must cool down after 3 HTTP errors')
+  assert.equal(probe.calls, 1, 'loopback HTTP errors must not trigger a connectivity probe')
+
+  // Remote outage suppression must remain active for remote peers.
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': remote.peerId } }))
+  assert.equal(healthOf(proxy, remote)?.failureStreak ?? 0, 0, 'remote failures must stay suppressed during remote outage')
+})
+
+test('sparse peer cache without TCP fallback endpoints treats UDP-only DHT offline as indeterminate without rolling back penalties', async () => {
+  const clock = makeTestClock()
+  const onlyRemote = makeConnectivityPeer('a', '203.0.113.10:6881', 95)
+  const local = makeConnectivityPeer('b', '127.0.0.1:6882', 90)
+  const node = new AntseedNode({ role: 'buyer' })
+  node.setRouter(permissiveRouter() as any)
+  let dhtCalls = 0
+  ;(node as any)._dht = {
+    probeReachability: async () => {
+      dhtCalls += 1
+      return 'offline' as const
+    },
+  }
+  const proxy = new BuyerProxy({
+    adaptiveRouting: { spreadTolerance: 0, explorationRate: 0 },
+    port: 0,
+    dataDir: '/tmp/antseed-sparse-probe-test',
+    hasExternalNetworkInterface: () => true,
+    node,
+    now: clock.now,
+  })
+  ;(proxy as any)._getPeers = async () => [onlyRemote, local]
+  ;(proxy as any)._cachedPeers = [onlyRemote, local]
+  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+  ;(proxy as any)._rememberSuccessfulPeer('f'.repeat(40))
+  clock.advance(60_000)
+
+  ;(proxy as any)._node.sendRequest = async () => { throw new Error('Request timed out') }
+  await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-antseed-pin-peer': onlyRemote.peerId } }))
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.equal(dhtCalls, 1, 'DHT probe should run for the remote transport failure')
+  assert.equal(healthOf(proxy, onlyRemote)?.failureStreak, 1, 'UDP-only offline without TCP fallback must not roll back valid penalty')
+  assert.equal((proxy as any)._attribution.snapshot(clock.now()).suppressedUntil, 0, 'UDP-only offline without TCP fallback must not activate remote-outage suppression')
 })

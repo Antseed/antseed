@@ -164,6 +164,17 @@ export function isWithinPeerFailureWindow(at: number, now: number): boolean {
   return at > 0 && at <= now && now - at <= PEER_HEALTH_WINDOW_MS
 }
 
+/** Whether a failure update changed a peer's streak, cooldown, or episode start. */
+export function didFailureEpisodeChange(
+  previous: PeerHealthEntry | undefined,
+  next: PeerHealthEntry,
+): boolean {
+  return !previous
+    || previous.failureStreak !== next.failureStreak
+    || previous.cooldownUntil !== next.cooldownUntil
+    || previous.episodeStartedAt !== next.episodeStartedAt
+}
+
 export function isCoolingDown(entry: PeerHealthEntry | undefined, now: number): boolean {
   if (!entry || entry.cooldownUntil <= now) return false
   // A corrupt or clock-skewed future value must not hold a peer hostage.

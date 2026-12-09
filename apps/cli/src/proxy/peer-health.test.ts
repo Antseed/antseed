@@ -4,6 +4,7 @@ import {
   recordPeerFailureEntry,
   markPeerAnswered,
   clearPeerHealthEntry,
+  didFailureEpisodeChange,
   isCoolingDown,
   parsePersistedPeerHealth,
   prunePeerHealth,
@@ -278,4 +279,18 @@ test('prunePeerHealth caps the map keeping the most recently active peers', () =
   // The freshest peer survives; the stalest is evicted.
   assert.ok(pruned.has((total - 1).toString(16).padStart(40, '0')))
   assert.equal(pruned.has((0).toString(16).padStart(40, '0')), false)
+})
+
+test('didFailureEpisodeChange tracks streak, cooldown, and episode-start changes', () => {
+  const first = recordPeerFailureEntry(undefined, 'request-failed', NOW, true)
+  assert.equal(didFailureEpisodeChange(undefined, first), true)
+
+  const coalesced = recordPeerFailureEntry(first, 'request-failed', NOW + 100, true)
+  assert.equal(didFailureEpisodeChange(first, coalesced), false)
+
+  const diagnosticOnly = { ...first, lastReason: 'seller-5xx' as const, lastFailureAt: NOW + 5_000 }
+  assert.equal(didFailureEpisodeChange(first, diagnosticOnly), false)
+
+  const nextEpisode = recordPeerFailureEntry(first, 'request-failed', NOW + 2_000, true)
+  assert.equal(didFailureEpisodeChange(first, nextEpisode), true)
 })

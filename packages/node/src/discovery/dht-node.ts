@@ -25,12 +25,15 @@ export interface DHTProbeReachabilityOptions {
   sampleSize?: number;
   /** Host IP to skip when sampling (e.g. the failed seller's own IP). */
   excludeHost?: string;
-  /**
-   * Optional peer TCP endpoints to test when UDP DHT pings all time out.
-   * Distinguishes a UDP-blocked network (where TCP to other peers still works)
-   * from a full buyer internet drop without contacting any external URL.
-   */
-  fallbackTcpEndpoints?: readonly DHTPeerEndpoint[];
+}
+
+export function normalizeProbeTimeoutMs(
+  timeoutMs: number | undefined,
+  defaultMs = 2_000,
+): number {
+  return typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
+    ? Math.max(1, timeoutMs)
+    : defaultMs;
 }
 
 export interface DHTNodeConfig {
@@ -584,9 +587,7 @@ export class DHTNode {
       return Promise.resolve("indeterminate");
     }
 
-    const timeoutMs = typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs)
-      ? Math.max(1, options.timeoutMs)
-      : 2_000;
+    const timeoutMs = normalizeProbeTimeoutMs(options.timeoutMs);
     const sampleSize = typeof options.sampleSize === "number" && Number.isFinite(options.sampleSize)
       ? Math.max(1, Math.trunc(options.sampleSize))
       : 4;
