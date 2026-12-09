@@ -707,24 +707,54 @@ export function mapFinishReasonToAnthropicStopReason(value: unknown): string | n
 }
 
 /**
- * Splits the decoded text of an SSE stream so far (the decoder removes a byte
- * order mark) into its complete blocks, each with LF line ends, as the WHATWG
- * standard frames them. `remainder` goes in front of the next chunk.
+ * Splits decoded SSE text pushed chunk by chunk into complete blocks (LF line
+ * ends) using `SseLineScanner`, matching WHATWG EventSource line-end rules.
  */
-export function splitSseBlocks(buffer: string): { blocks: string[]; remainder: string } {
-  // A line ends at CRLF, LF or CR.
-  const blocks = buffer.replace(/\r\n?/g, '\n').split('\n\n');
-  const tail = blocks.pop() ?? '';
-  // A CR at the very end has ended its line, but it may be half of a CRLF whose
-  // LF is in the next chunk, so it stays a CR until that chunk arrives.
-  return { blocks, remainder: buffer.endsWith('\r') ? `${tail.slice(0, -1)}\r` : tail };
+export class SseBlockScanner {
+  private readonly _lines = new SseLineScanner();
+  private _partial = '';
+  private _block: string[] = [];
+
+  push(text: string): string[] {
+    const blocks: string[] = [];
+    this._lines.push(text, (start, end, endsLine) => {
+      const fragment = text.slice(start, end);
+      if (!endsLine) {
+        this._partial += fragment;
+        return;
+      }
+      const line = this._partial.length > 0 ? this._partial + fragment : fragment;
+      this._partial = '';
+      if (line.length === 0) {
+        if (this._block.length > 0) {
+          blocks.push(this._block.join('\n'));
+          this._block = [];
+        }
+      } else {
+        this._block.push(line);
+      }
+    });
+    return blocks;
+  }
+
+  /** Returns any unfinished block at EOF (LF-joined, with no trailing line break), or null if empty. */
+  flush(): string | null {
+    if (this._partial.length > 0) {
+      this._block.push(this._partial);
+      this._partial = '';
+    }
+    if (this._block.length === 0) return null;
+    const block = this._block.join('\n');
+    this._block = [];
+    return block;
+  }
 }
 
 /** Reads one block's fields as the WHATWG standard defines them; null for a block with no data, which is no event. */
 export function parseSseBlock(block: string): ParsedSseEvent | null {
   let event: string | null = null;
   const dataLines: string[] = [];
-  for (const line of block.split('\n')) {
+  for (const line of block.split(/\r\n?|\n/)) {
     // The name ends at the first colon, and one space after the colon is not
     // part of the value. A line with no colon is a name with an empty value.
     // A comment has an empty name, so like `id` and `retry` it is not read.
@@ -741,8 +771,9 @@ export function parseSseBlock(block: string): ParsedSseEvent | null {
 }
 
 export function parseSseBuffer(buffer: string): { events: ParsedSseEvent[]; remainder: string } {
-  const { blocks, remainder } = splitSseBlocks(buffer);
-  return { events: blocks.flatMap((block) => parseSseBlock(block) ?? []), remainder };
+  const scanner = new SseBlockScanner();
+  const events = scanner.push(buffer).flatMap((block) => parseSseBlock(block) ?? []);
+  return { events, remainder: scanner.flush() ?? '' };
 }
 
 export function encodeSseEvents(events: Array<{ event?: string; data: unknown | string }>): Uint8Array {
@@ -844,7 +875,7 @@ export function createChatStreamParser(
   callbacks: ChatStreamCallbacks,
   fallbacks?: { id?: string; model?: string },
 ): ChatStreamParser {
-  let rawBuffer = '';
+  const sseBlocks = new SseBlockScanner();
   const streamDecoder = new TextDecoder();
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
@@ -891,13 +922,11 @@ export function createChatStreamParser(
     getId: () => id,
     getModel: () => model,
     feed(data, done) {
-      if (data.length > 0) {
-        rawBuffer += streamDecoder.decode(data, { stream: !done });
-      }
-      const { events, remainder } = parseSseBuffer(rawBuffer);
-      rawBuffer = remainder;
+      const decoded = data.length > 0 ? streamDecoder.decode(data, { stream: !done }) : '';
 
-      for (const event of events) {
+      for (const block of sseBlocks.push(decoded)) {
+        const event = parseSseBlock(block);
+        if (!event) continue;
         if (event.data === '[DONE]') continue;
         const parsed = parseJsonSafe(event.data);
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;

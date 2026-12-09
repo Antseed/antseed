@@ -3,7 +3,7 @@ import * as https from 'node:https'
 import * as net from 'node:net'
 import * as tls from 'node:tls'
 import { randomUUID } from 'node:crypto'
-import { parseSseBlock, splitSseBlocks } from '@antseed/api-adapter'
+import { parseSseBlock, SseBlockScanner } from '@antseed/api-adapter'
 import { SYSTEM_PROXY_SOURCE_HEADER, SYSTEM_ROUTED_MODEL_HEADER } from '../proxy/request-utils.js'
 import type { CertCache } from './cert-cache.js'
 import type {
@@ -739,7 +739,7 @@ export function transformRequestBody(
 }
 
 export class ConversationSseAdapter {
-  private buffer = ''
+  private readonly scanner = new SseBlockScanner()
   private readonly decoder = new TextDecoder()
   private text = ''
   private done = false
@@ -751,11 +751,9 @@ export class ConversationSseAdapter {
 
   feed(chunk: Buffer, done: boolean): Buffer[] {
     const out: Buffer[] = []
-    this.buffer += this.decoder.decode(chunk, { stream: !done })
-    const { blocks, remainder } = splitSseBlocks(this.buffer)
-    this.buffer = remainder
+    const text = this.decoder.decode(chunk, { stream: !done })
 
-    for (const block of blocks) {
+    for (const block of this.scanner.push(text)) {
       const data = parseSseBlock(block)?.data
       if (!data) continue
       if (data === '[DONE]') {
@@ -857,7 +855,7 @@ export class ConversationSseAdapter {
 }
 
 export class ResponsesSseNormalizer {
-  private buffer = ''
+  private readonly scanner = new SseBlockScanner()
   private readonly decoder = new TextDecoder()
   private responseId: string | null = null
   private messageItemId: string | null = null
@@ -868,18 +866,17 @@ export class ResponsesSseNormalizer {
 
   feed(chunk: Buffer, done: boolean): Buffer[] {
     const out: Buffer[] = []
-    this.buffer += this.decoder.decode(chunk, { stream: !done })
+    const text = this.decoder.decode(chunk, { stream: !done })
 
-    const { blocks, remainder } = splitSseBlocks(this.buffer)
-    this.buffer = remainder
-
-    for (const block of blocks) {
+    for (const block of this.scanner.push(text)) {
       out.push(Buffer.from(this.normalizeBlock(block), 'utf8'))
     }
 
-    if (done && this.buffer.trim().length > 0) {
-      out.push(Buffer.from(this.normalizeBlock(this.buffer.replace(/\r$/, '')), 'utf8'))
-      this.buffer = ''
+    if (done) {
+      const trailing = this.scanner.flush()
+      if (trailing && trailing.trim().length > 0) {
+        out.push(Buffer.from(this.normalizeBlock(trailing), 'utf8'))
+      }
     }
 
     return out

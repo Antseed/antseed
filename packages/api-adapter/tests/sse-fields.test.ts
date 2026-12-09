@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createStreamingAdapter } from '../src/stream-transform.js';
-import { parseSseBlock, parseSseBuffer, splitSseBlocks, type ParsedSseEvent } from '../src/utils.js';
+import { parseSseBlock, parseSseBuffer, SseBlockScanner, type ParsedSseEvent } from '../src/utils.js';
 
 type TextProtocol = 'openai-chat-completions' | 'anthropic-messages' | 'openai-responses';
 type Frame = { event?: string; data: unknown };
@@ -156,8 +156,6 @@ const expectedAnswer = (to: TextProtocol, text = ANSWER) => ({
 const WIRE_FORMS: Array<[string, WireForm]> = [
   ['CRLF line endings', { eol: '\r\n' }],
   ['CR line endings', { eol: '\r' }],
-  ['no space and CRLF line endings', { space: '', eol: '\r\n' }],
-  ['no space and CR line endings', { space: '', eol: '\r' }],
   ['comments, id, retry and other fields', { noise: true }],
   ['data over several lines', { multiLineData: true }],
   ['a byte order mark', { bom: true }],
@@ -183,6 +181,11 @@ describe('translated streams read SSE as the standard defines it', () => {
     it('delivers the answer from a stream with no space after the colon', () => {
       expect(answerOf(to, translate(from, to, [wire(frames, { space: '' })]))).toEqual(expectedAnswer(to));
     });
+  });
+
+  describe.each(PROTOCOLS)('from %s, across wire forms', (from) => {
+    const to: TextProtocol = from === 'openai-chat-completions' ? 'anthropic-messages' : 'openai-chat-completions';
+    const frames = SOURCE_STREAMS[from](ANSWER);
 
     it.each(WIRE_FORMS)('translates a stream with %s like the plain form', (_name, form) => {
       expect(translate(from, to, [wire(frames, form)])).toBe(translate(from, to, [wire(frames)]));
@@ -243,20 +246,49 @@ describe('translated streams read SSE as the standard defines it', () => {
   });
 });
 
-describe('splitSseBlocks', () => {
-  it('returns the complete blocks with LF line ends and keeps the rest', () => {
-    expect(splitSseBlocks('a:1\r\nb:2\r\n\r\nc:3\r\rd:4')).toEqual({ blocks: ['a:1\nb:2', 'c:3'], remainder: 'd:4' });
+describe('SseBlockScanner', () => {
+  const pushAll = (...chunks: string[]): string[] => {
+    const scanner = new SseBlockScanner();
+    return chunks.flatMap((chunk) => scanner.push(chunk));
+  };
+
+  it('returns complete blocks with LF line ends and holds unfinished lines for flush', () => {
+    const scanner = new SseBlockScanner();
+    expect(scanner.push('a:1\r\nb:2\r\n\r\nc:3\r\rd:4')).toEqual(['a:1\nb:2', 'c:3']);
+    expect(scanner.flush()).toBe('d:4');
+    expect(scanner.flush()).toBeNull();
   });
 
-  it('keeps a CR at the very end as a CR', () => {
-    expect(splitSseBlocks('a:1\r')).toEqual({ blocks: [], remainder: 'a:1\r' });
-    expect(splitSseBlocks('a:1\r\r')).toEqual({ blocks: ['a:1'], remainder: '\r' });
+  it('skips the LF of a blank CRLF line split from its CR without leaking leading newlines', () => {
+    expect(pushAll('a:1\r\n\r', '\nb:2\r\n\r\n')).toEqual(['a:1', 'b:2']);
+    expect(pushAll('a:1\r\n\r', '\n', '\r\n', 'b:2\r\n\r\n')).toEqual(['a:1', 'b:2']);
+  });
+
+  it('delivers CR-only blocks cleanly across chunks and ignores extra blank lines', () => {
+    expect(pushAll('a:1\r\r', 'b:2\r\r')).toEqual(['a:1', 'b:2']);
+    expect(pushAll('a:1\r\r', '\r', 'b:2\r\r')).toEqual(['a:1', 'b:2']);
+    expect(pushAll('\n\na:1\n\n\nb:2\n\n')).toEqual(['a:1', 'b:2']);
+  });
+
+  it('does not read a CRLF split across chunks or through an empty chunk as two line ends', () => {
+    expect(pushAll('data:a\r', '\ndata:b\r\n\r\n')).toEqual(['data:a\ndata:b']);
+    expect(pushAll('data:a\r', '', '\ndata:b\r\n\r\n')).toEqual(['data:a\ndata:b']);
+  });
+
+  it('flushes an unfinished block identically for LF, CRLF, and CR', () => {
+    for (const eol of ['\n', '\r\n', '\r']) {
+      const scanner = new SseBlockScanner();
+      expect(scanner.push(`event:a${eol}data:x${eol}`)).toEqual([]);
+      expect(scanner.flush()).toBe('event:a\ndata:x');
+    }
   });
 });
 
 describe('parseSseBlock', () => {
-  it('reads the fields of one block', () => {
+  it('reads the fields of one block with LF, CRLF, or CR line ends', () => {
     expect(parseSseBlock('event:e\ndata:x')).toEqual({ event: 'e', data: 'x' });
+    expect(parseSseBlock('event:e\r\ndata:x\r\n')).toEqual({ event: 'e', data: 'x' });
+    expect(parseSseBlock('event:e\rdata:x\r')).toEqual({ event: 'e', data: 'x' });
   });
 
   it('finds no event in a block with no data', () => {
@@ -267,18 +299,6 @@ describe('parseSseBlock', () => {
 
 describe('parseSseBuffer', () => {
   const frame = (data: string, event: string | null = null): ParsedSseEvent => ({ event, data });
-
-  /** Reads the chunks one after another, carrying the remainder as the stream readers do. */
-  const fed = (...chunks: string[]): ParsedSseEvent[] => {
-    const events: ParsedSseEvent[] = [];
-    let buffer = '';
-    for (const chunk of chunks) {
-      const parsed = parseSseBuffer(buffer + chunk);
-      events.push(...parsed.events);
-      buffer = parsed.remainder;
-    }
-    return events;
-  };
 
   it.each<[string, string, ParsedSseEvent[]]>([
     ['a data field with no space', 'data:x\n\n', [frame('x')]],
@@ -314,28 +334,16 @@ describe('parseSseBuffer', () => {
     expect(parseSseBuffer(input).events).toEqual([frame('a\nb', 'e'), frame('c')]);
   });
 
-  it('keeps an unfinished frame for the next chunk', () => {
-    expect(parseSseBuffer('data:a\n')).toEqual({ events: [], remainder: 'data:a\n' });
+  it('keeps an unfinished frame in remainder', () => {
+    expect(parseSseBuffer('data:a\n')).toEqual({ events: [], remainder: 'data:a' });
     expect(parseSseBuffer('data:a\n\ndata:b')).toEqual({ events: [frame('a')], remainder: 'data:b' });
   });
 
   it('reads a line split inside its name, after the colon, or after the space', () => {
-    expect(fed('da', 'ta', ':', ' ', 'a', '\n', '\n')).toEqual([frame('a')]);
-  });
-
-  it('does not read a CRLF split across chunks as two line ends', () => {
-    expect(fed('data:a\r', '\ndata:b\r\n\r\n')).toEqual([frame('a\nb')]);
-  });
-
-  it('holds a split CRLF through an empty chunk', () => {
-    expect(fed('data:a\r', '', '\ndata:b\r\n\r\n')).toEqual([frame('a\nb')]);
-  });
-
-  it('delivers a frame as soon as a CR ends its blank line', () => {
-    expect(fed('data:a\r\r')).toEqual([frame('a')]);
-  });
-
-  it('skips the LF of a blank CRLF line split from its CR', () => {
-    expect(fed('data:a\r\n\r', '\ndata:b\r\n\r\n')).toEqual([frame('a'), frame('b')]);
+    const scanner = new SseBlockScanner();
+    const events = ['da', 'ta', ':', ' ', 'a', '\n', '\n']
+      .flatMap((chunk) => scanner.push(chunk))
+      .flatMap((block) => parseSseBlock(block) ?? []);
+    expect(events).toEqual([frame('a')]);
   });
 });

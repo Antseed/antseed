@@ -592,6 +592,32 @@ test('ResponsesSseNormalizer: strips a trailing CR when flushing the final block
   assert.equal(output, 'event: a\ndata: {"n":1}\n\n')
 })
 
+test('ResponsesSseNormalizer: keeps a passthrough frame clean after a CRLF blank line split across chunks', () => {
+  const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
+  const out = [
+    ...normalizer.feed(Buffer.from('event: a\r\ndata: {"type":"a","n":1}\r\n\r'), false),
+    ...normalizer.feed(Buffer.from('\ndata: [DONE]\r\n\r\n'), true),
+  ].map((chunk) => chunk.toString('utf8')).join('')
+  assert.equal(out, 'event: a\ndata: {"n":1}\n\ndata: [DONE]\n\n')
+})
+
+test('ResponsesSseNormalizer: keeps a passthrough frame clean after a CR-only frame', () => {
+  const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
+  const out = [
+    ...normalizer.feed(Buffer.from('event: a\rdata: {"type":"a","n":1}\r\r'), false),
+    ...normalizer.feed(Buffer.from(': keep-alive\r\r'), true),
+  ].map((chunk) => chunk.toString('utf8')).join('')
+  assert.equal(out, 'event: a\ndata: {"n":1}\n\n: keep-alive\n\n')
+})
+
+test('ResponsesSseNormalizer: flushes an unfinished passthrough block identically for LF, CRLF, and CR', () => {
+  for (const eol of ['\n', '\r\n', '\r']) {
+    const normalizer = new ResponsesSseNormalizer({ kind: 'responses-sse', stripDataType: true })
+    const out = normalizer.feed(Buffer.from(`: keep-alive${eol}`), true).map((chunk) => chunk.toString('utf8')).join('')
+    assert.equal(out, ': keep-alive\n\n', `eol=${JSON.stringify(eol)}`)
+  }
+})
+
 // ── Integration tests ─────────────────────────────────────────────────────────
 // Tests connect directly to the inner TLS server (innerTlsPort), bypassing the
 // CONNECT tunnel. This keeps tests reliable while covering the critical
