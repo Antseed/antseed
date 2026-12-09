@@ -73,7 +73,7 @@ When a save would leave no provider able to serve, or asks for more than the lev
 
 The result appears at once:
 
-- the providers that would serve the request, in the order they are tried, with the numbers routing ranks them by;
+- the providers that would serve the request, in the order they are tried, with the numbers routing ranks them by. This is the ranking before any seller's remembered 429 `Retry-After`: a request moves a seller that asked to retry later after the others until then;
 - with **All**, each filtered-out provider with its reason, and the level whose rule keeps it out, for example **Gateway default** blocks it, or **Buyer config** requires trust 60+ (it has 55).
 
 After you try a model, each level in **Rules that apply** says how many of its providers that level keeps out.

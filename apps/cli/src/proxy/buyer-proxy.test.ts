@@ -1449,9 +1449,9 @@ test('model and routing requests use the same duplicate tracking guard', () => {
   const proxy = makeBuyerProxyWithPeers([]) as any
   for (const purpose of [undefined, 'routing']) {
     const requestId = randomUUID()
-    proxy._trackRequestConversation(requestId, 'first-chat', undefined, purpose)
+    proxy._trackRequestConversation(requestId, 'first-chat', [], { purpose })
     const original = proxy._requestConversations.get(requestId)
-    assert.throws(() => proxy._trackRequestConversation(requestId, 'other-chat', undefined, purpose), /Request ID already tracked/)
+    assert.throws(() => proxy._trackRequestConversation(requestId, 'other-chat', [], { purpose }), /Request ID already tracked/)
     assert.equal(proxy._requestConversations.get(requestId), original)
     assert.equal(original.convId, 'first-chat')
   }
@@ -7163,6 +7163,142 @@ test('a seller that rejects a request another seller serves loses its place to a
   assert.match(entry?.lastFailureReason ?? '', /HTTP 422/)
 })
 
+test('peer health lists the speed a seller proved beside the one measured on its streams', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  // 60 tokens in 600 ms without a stream: at least 100 tokens a second, and no speed measured on a stream.
+  proxy['_recordSellerSuccess'](cheap.peerId, 'gpt-5', { firstTokenMs: 600, outputTokens: 60, streamed: false })
+
+  const health = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/peer-health' }))
+  const entry = JSON.parse(health.body).sellerHealth.find((row: { peerId: string }) => row.peerId === cheap.peerId)
+  assert.equal(entry?.provenTokensPerSecond, 100)
+  assert.equal(entry?.tokensPerSecond, null)
+  assert.equal(entry?.streamFirstTokenMs, null)
+
+  proxy['_recordSellerSuccess'](cheap.peerId, 'gpt-5', { firstTokenMs: 500, streamMs: 1_000, outputTokens: 50, streamed: true })
+  const afterStream = await invokeProxy(proxy, makeProxyRequest({ method: 'GET', path: '/_antseed/peer-health' }))
+  const updated = JSON.parse(afterStream.body).sellerHealth.find((row: { peerId: string }) => row.peerId === cheap.peerId)
+  assert.equal(updated?.streamFirstTokenMs, 500)
+})
+
+/** The route plan for a `gpt-5` chat request, streamed or not, as dispatch makes it (without spreading or probing). */
+function planGpt5Routes(proxy: BuyerProxy, modelPeers: PeerInfo[], stream: boolean, requestPolicy: { sort: 'latency' } | null) {
+  const request: SerializedHttpRequest = {
+    requestId: stream ? 'req-streamed' : 'req-buffered',
+    method: 'POST',
+    path: '/v1/chat/completions',
+    headers: { 'content-type': 'application/json' },
+    body: new TextEncoder().encode(JSON.stringify({ model: 'gpt-5', stream, messages: [{ role: 'user', content: 'hi' }] })),
+  }
+  return proxy['_planModelRoutes']({
+    modelPeers,
+    modelPlans: new Map(),
+    request,
+    shape: { inputTokens: Math.round(request.body.length / 4), outputTokens: 400, streamed: stream },
+    requestProtocol: 'openai-chat-completions',
+    requestedService: 'gpt-5',
+    explicitProvider: null,
+    requiredParameters: [],
+    requestPolicy,
+    preferredPeerId: null,
+    deterministic: true,
+  })
+}
+
+test('latency policy sorting and route explanations use measured streaming start time for streaming requests', async () => {
+  const clock = makeTestClock()
+  const { cheap: fastStreamer, pricier: slowStreamer } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([fastStreamer, slowStreamer], [fastStreamer, slowStreamer], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  // fastStreamer starts streams in 0.5 s, then serves five long buffered replies (6,000 tokens in 60 s each),
+  // each counted as starting after 1 s: its blended firstTokenMs rises to 0.92 s. slowStreamer starts streams in 0.7 s.
+  proxy['_recordSellerSuccess'](fastStreamer.peerId, 'gpt-5', { firstTokenMs: 500, streamMs: 1_000, outputTokens: 50, streamed: true })
+  for (let i = 0; i < 5; i += 1) {
+    proxy['_recordSellerSuccess'](fastStreamer.peerId, 'gpt-5', { firstTokenMs: 60_000, outputTokens: 6_000, streamed: false })
+  }
+  for (let i = 0; i < 6; i += 1) {
+    proxy['_recordSellerSuccess'](slowStreamer.peerId, 'gpt-5', { firstTokenMs: 700, streamMs: 1_000, outputTokens: 50, streamed: true })
+  }
+
+  const planned = planGpt5Routes(proxy, [fastStreamer, slowStreamer], true, { sort: 'latency' })
+  assert.equal(planned.candidates[0]?.peerId, fastStreamer.peerId)
+  const fastVerdict = planned.verdicts.find((v) => v.peer.peerId === fastStreamer.peerId)
+  assert.equal(fastVerdict?.selection?.firstTokenMs, 500)
+  assert.ok(fastVerdict?.reasons.includes('first token ~500ms'))
+
+  // Route preview always plans in streaming mode and matches deterministic streaming dispatch.
+  const preview = await proxy['_routePreview']('gpt-5', { sort: 'latency' })
+  assert.deepEqual(preview.map((c) => c.peerId), planned.candidates.map((c) => c.peerId))
+  assert.equal(preview[0]?.selection?.firstTokenMs, 500)
+  assert.equal(preview[0]?.selection?.tokensPerSecond, 50)
+
+  // A buffered request still uses and displays the higher proven throughput for fastStreamer.
+  const plannedBuffered = planGpt5Routes(proxy, [fastStreamer, slowStreamer], false, { sort: 'latency' })
+  assert.equal(plannedBuffered.candidates[0]?.peerId, slowStreamer.peerId)
+  const fastBuffered = plannedBuffered.verdicts.find((v) => v.peer.peerId === fastStreamer.peerId)
+  assert.ok((fastBuffered?.selection?.tokensPerSecond ?? 0) > 50)
+})
+
+test('a route explanation gives a speed of the buyer\'s own only where routing counted it', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  // pricier streams at 80 tokens a second: the typical speed among measured sellers, counted for one with none.
+  // cheap never streams, and 60 tokens in 1 s prove 60: less than the 80 routing counts for it.
+  for (let i = 0; i < 3; i += 1) {
+    proxy['_recordSellerSuccess'](pricier.peerId, 'gpt-5', { firstTokenMs: 500, streamMs: 1_000, outputTokens: 80, streamed: true })
+    proxy['_recordSellerSuccess'](cheap.peerId, 'gpt-5', { firstTokenMs: 1_000, outputTokens: 60, streamed: false })
+  }
+  const verdictOf = (peer: PeerInfo) => planGpt5Routes(proxy, [cheap, pricier], false, null).verdicts.find((v) => v.peer.peerId === peer.peerId)
+  assert.equal(verdictOf(cheap)?.selection?.tokensPerSecond, null)
+  assert.ok(!verdictOf(cheap)?.reasons.some((reason) => reason.includes('tok/s')), 'no speed of its own to give')
+  assert.equal(verdictOf(pricier)?.selection?.tokensPerSecond, 80)
+
+  // 60 tokens in 300 ms prove 200, up to twice the speed counted before each answer: now above the 80.
+  for (let i = 0; i < 30; i += 1) {
+    proxy['_recordSellerSuccess'](cheap.peerId, 'gpt-5', { firstTokenMs: 300, outputTokens: 60, streamed: false })
+  }
+  assert.equal(Math.round(verdictOf(cheap)?.selection?.tokensPerSecond ?? 0), 200)
+  assert.ok(verdictOf(cheap)?.reasons.includes('~200 tok/s'))
+})
+
+test('a request is planned and timed with its own output limit and delivery mode', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: { requestId: string }) => jsonResponse(request.requestId, 200, answer())
+  ;(proxy as any)._node.sendRequestStream = async (
+    _peer: PeerInfo,
+    request: SerializedHttpRequest,
+    callbacks: { onResponseStart: (response: SerializedHttpResponse, metadata: { streaming: boolean }) => void },
+  ) => {
+    const response = jsonResponse(request.requestId, 200, answer())
+    callbacks.onResponseStart(response, { streaming: false })
+    return response
+  }
+  const planned: Array<{ outputTokens: number; streamed?: boolean }> = []
+  const timed: unknown[] = []
+  const plan = (proxy as any)._planModelRoutes.bind(proxy)
+  ;(proxy as any)._planModelRoutes = (input: { shape: { outputTokens: number; streamed?: boolean } }) => {
+    planned.push(input.shape)
+    return plan(input)
+  }
+  const timeout = (proxy as any)._attemptTimeoutMs.bind(proxy)
+  ;(proxy as any)._attemptTimeoutMs = (timedLike: unknown, shape: unknown) => {
+    timed.push(shape)
+    return timeout(timedLike, shape)
+  }
+
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], max_tokens: 64 } }))).statusCode, 200)
+  assert.equal((await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [], max_tokens: 96, stream: true } }))).statusCode, 200)
+  assert.deepEqual(planned.map(({ outputTokens, streamed }) => ({ outputTokens, streamed })), [
+    { outputTokens: 64, streamed: false },
+    { outputTokens: 96, streamed: true },
+  ])
+  // The seller tried first, with another one left to try, is timed for the request that was planned.
+  assert.deepEqual(timed, planned)
+})
+
 test('a stream that breaks after its headers does not prove an earlier rejection, and counts against the broken seller', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()
@@ -7598,7 +7734,7 @@ test('seller health survives a restart', async () => {
     await (first as any).stop()
     const second = new BuyerProxy({ port: 0, dataDir, node: { router: null } as any, now: clock.now })
     await (second as any)._hydratePeersFromStateFile()
-    assert.equal((second as any)._peerLatency('a'.repeat(40), 'gpt-5'), null)
+    assert.equal((second as any)._sellerHealth.stats('a'.repeat(40), (second as any)._healthServiceKey('gpt-5'), clock.now())?.firstTokenMs ?? null, null)
     assert.equal((second as any)._sellerHealth.stats('a'.repeat(40), (second as any)._healthServiceKey('gpt-5'), clock.now()).failures, 1)
   } finally {
     await rm(dataDir, { recursive: true, force: true })
@@ -7711,6 +7847,304 @@ test('a seller that answers on its own retry after a 429 is not counted against'
   const health = sellerHealthOf(proxy, cheap, clock.now())
   assert.equal(health.successes, 1)
   assert.equal(health.failures, 0)
+})
+
+/** A seller's 429 asking to retry after `retryAfter`: by default its usage limit for this buyer. */
+const tooManyRequests = (requestId: string, retryAfter: string, code = 'buyer_usage_limited') => {
+  const response = jsonResponse(requestId, 429, { error: { code, message: 'retry later' } })
+  return { ...response, headers: { ...response.headers, 'retry-after': retryAfter } }
+}
+
+test('a seller\'s 429 with a retry-after of more than 10 seconds is not retried while another seller is left', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'pricier')
+    if (peer.peerId === cheap.peerId) return tooManyRequests(request.requestId, '900')
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const startedAt = Date.now()
+  assert.equal((await invokeOnSellerDeadlineClock(t, proxy)).statusCode, 200)
+  assert.deepEqual({ attempts, slowerThan3s: Date.now() - startedAt > 3_000 }, { attempts: ['cheap', 'pricier'], slowerThan3s: false })
+})
+
+test('a seller\'s long retry-after is remembered per buyer identity, until it passes', async () => {
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  ;(proxy as any)._mayUseBuyerIdentity = () => true
+  ;(proxy as any)._resolveBuyerIdentity = async (name: string | undefined) => name ?? null
+  const attempts: string[] = []
+  let limited = true
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest, options: { buyerIdentity?: string }) => {
+    const identity = options?.buyerIdentity ?? 'none'
+    attempts.push(`${identity}:${peer.peerId === cheap.peerId ? 'cheap' : 'extra'}`)
+    if (peer.peerId === cheap.peerId && identity === 'team-a' && limited) return tooManyRequests(request.requestId, '900')
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const ask = async (identity: string) => {
+    const res = await invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [] }, headers: { 'x-antseed-buyer-identity': identity } }))
+    assert.equal(res.statusCode, 200, res.body)
+  }
+  const phase = async (run: () => Promise<void>) => { attempts.length = 0; await run(); return [...attempts] }
+
+  // The limited seller is ten times cheaper, so price alone would put it first.
+  const limitedNow = await phase(() => ask('team-a'))
+  clock.advance(60_000)
+  const minuteLater = await phase(async () => { await ask('team-a'); await ask('team-b') })
+  limited = false
+  clock.advance(900_000)
+  const afterRetryAfter = await phase(() => ask('team-a'))
+  assert.deepEqual({ limitedNow, minuteLater, afterRetryAfter }, {
+    limitedNow: ['team-a:cheap', 'team-a:extra'],
+    minuteLater: ['team-a:extra', 'team-b:cheap'],
+    afterRetryAfter: ['team-a:cheap'],
+  })
+})
+
+// A long retry-after moves the seller back only for the service asked for:
+// not for its other models, also when it is the seller's usage limit for this
+// buyer (that limit also refuses a request too large for what is left, while a
+// smaller one would still fit), and not for its unrestricted offer of a model
+// when it was its coding-only offer that asked.
+for (const scope of [
+  { name: 'a seller\'s long retry-after for one model does not move it back for its other models', code: 'rate_limited', limitedService: 'gpt-5', otherService: 'gpt-5-mini' },
+  { name: 'a seller\'s usage limit for this buyer for one model does not move it back for its other models', code: 'buyer_usage_limited', limitedService: 'gpt-5', otherService: 'gpt-5-mini' },
+  { name: 'a seller\'s long retry-after for a coding-only offer does not move back its unrestricted offer of the model', code: 'rate_limited', limitedService: 'opus-5-coding-only', otherService: 'opus-5' },
+]) {
+  test(scope.name, async () => {
+    const clock = makeTestClock()
+    const { cheap, extra } = makeModelSellers()
+    for (const peer of [cheap, extra]) {
+      const prices = peer.providerPricing!.openai!.services!['gpt-5']!
+      peer.providerPricing!.openai!.services = { [scope.limitedService]: prices, [scope.otherService]: prices }
+      peer.providerServiceApiProtocols = { openai: { services: { [scope.limitedService]: ['openai-chat-completions'], [scope.otherService]: ['openai-chat-completions'] } } }
+    }
+    const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+    const attempts: string[] = []
+    ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+      const model = JSON.parse(Buffer.from(request.body).toString('utf8')).model as string
+      attempts.push(`${model}:${peer.peerId === cheap.peerId ? 'cheap' : 'extra'}`)
+      if (peer.peerId === cheap.peerId && model === scope.limitedService) return tooManyRequests(request.requestId, '900', scope.code)
+      return jsonResponse(request.requestId, 200, answer())
+    }
+    const ask = (model: string) => invokeProxy(proxy, makeProxyRequest({ body: { model, messages: [] } }))
+    assert.equal((await ask(scope.limitedService)).statusCode, 200)
+    clock.advance(60_000)
+    assert.equal((await ask(scope.otherService)).statusCode, 200)
+    assert.deepEqual(attempts, [`${scope.limitedService}:cheap`, `${scope.limitedService}:extra`, `${scope.otherService}:cheap`])
+  })
+}
+
+test('a seller\'s long retry-after through one provider does not move it back through another', async () => {
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  for (const peer of [cheap, extra]) {
+    peer.providers = ['openai', 'other']
+    peer.providerPricing!.other = peer.providerPricing!.openai!
+    peer.providerServiceApiProtocols = { openai: peer.providerServiceApiProtocols!.openai!, other: peer.providerServiceApiProtocols!.openai! }
+  }
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    const provider = request.headers['x-antseed-provider']
+    attempts.push(`${provider}:${peer.peerId === cheap.peerId ? 'cheap' : 'extra'}`)
+    if (peer.peerId === cheap.peerId && provider === 'openai') return tooManyRequests(request.requestId, '900')
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const ask = (provider: string) => invokeProxy(proxy, makeProxyRequest({ body: { model: 'gpt-5', messages: [] }, headers: { 'x-antseed-provider': provider } }))
+  assert.equal((await ask('openai')).statusCode, 200)
+  clock.advance(60_000)
+  assert.equal((await ask('other')).statusCode, 200)
+  assert.deepEqual(attempts, ['openai:cheap', 'openai:extra', 'other:cheap'])
+})
+
+test('a seller\'s retry-after given as an HTTP date is followed like one in seconds', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  const until = new Date(clock.now() + 900_000).toUTCString()
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+    if (peer.peerId === cheap.peerId && clock.now() < Date.parse(until)) return tooManyRequests(request.requestId, until)
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const startedAt = Date.now()
+  assert.equal((await invokeOnSellerDeadlineClock(t, proxy)).statusCode, 200)
+  const slowerThan3s = Date.now() - startedAt > 3_000
+  clock.advance(60_000)
+  assert.equal((await invokeOnSellerDeadlineClock(t, proxy)).statusCode, 200)
+  clock.advance(900_000)
+  assert.equal((await invokeOnSellerDeadlineClock(t, proxy)).statusCode, 200)
+  assert.deepEqual({ attempts, slowerThan3s }, { attempts: ['cheap', 'extra', 'extra', 'cheap'], slowerThan3s: false })
+})
+
+test('a seller drawn to share traffic but asked to retry later leaves the draw to the other seller with an open channel', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier } = makeModelSellers()
+  const middle = makePeer('d', ['openai'])
+  middle.reputationScore = 80
+  middle.providerPricing = { openai: { defaults: { inputUsdPerMillion: 1, outputUsdPerMillion: 2.2 }, services: { 'gpt-5': { inputUsdPerMillion: 1, outputUsdPerMillion: 2.2 } } } }
+  middle.providerServiceApiProtocols = { openai: { services: { 'gpt-5': ['openai-chat-completions'] } } }
+  const proxy = new BuyerProxy({
+    // The draw always takes the pool's first seller: the best one with an open channel.
+    adaptiveRouting: { random: () => 0, explorationRate: 0, spreadTolerance: 100 },
+    port: 0, dataDir: '/tmp/antseed-test',
+    node: { router: permissiveRouter(), getActiveBuyerChannels: () => [{ peerId: middle.peerId }, { peerId: pricier.peerId }] } as any,
+    now: clock.now, routingPreferences: priceAndTrustPreferences,
+  })
+  ;(proxy as any)._getPeers = async () => [cheap, middle, pricier]
+  ;(proxy as any)._cacheLastUpdatedAtMs = Date.now()
+  const name = (peer: PeerInfo) => peer.peerId === cheap.peerId ? 'cheap (new channel)' : peer.peerId === middle.peerId ? 'middle' : 'pricier'
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(name(peer))
+    if (peer.peerId === middle.peerId) return tooManyRequests(request.requestId, '900')
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  // The sellers with an open channel have been slow and the other one fast,
+  // so the one that needs a new channel still leads the order despite the
+  // wait to reserve on it.
+  const openChannelsSlow = () => {
+    for (const peer of [cheap, middle, pricier]) {
+      (proxy as any)._sellerHealth.forget(peer.peerId)
+      ;(proxy as any)._sellerHealth.recordSuccess(peer.peerId, (proxy as any)._healthServiceKey('gpt-5'), clock.now(),
+        { firstTokenMs: peer === cheap ? 1_000 : 30_000, streamed: false })
+    }
+  }
+  openChannelsSlow()
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  const first = [...attempts]
+  // Only the retry-after should change the order: reset what this request taught seller health.
+  openChannelsSlow()
+  attempts.length = 0
+  clock.advance(60_000)
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  assert.deepEqual({ first, second: attempts }, { first: ['middle', 'cheap (new channel)'], second: ['pricier'] })
+})
+
+test('an answer to a request sent before a seller asked to retry later leaves that mark', async () => {
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  let cheapCalls = 0
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+    if (peer.peerId === extra.peerId) return jsonResponse(request.requestId, 200, answer())
+    cheapCalls += 1
+    if (cheapCalls > 1) return tooManyRequests(request.requestId, '900', 'rate_limited')
+    await held
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  // The first request is under way on the seller when the second is refused for 15 minutes.
+  const earlier = invokeProxy(proxy, modelRequest())
+  while (attempts.length === 0) await new Promise((resolve) => setImmediate(resolve))
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  release()
+  assert.equal((await earlier).statusCode, 200)
+  attempts.length = 0
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  assert.deepEqual(attempts, ['extra'])
+})
+
+test('a seller tried last for its retry-after still serves when the others fail, and is first again once it answers', async () => {
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  let cheapLimited = true
+  let extraDown = false
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+    if (peer.peerId === cheap.peerId && cheapLimited) return tooManyRequests(request.requestId, '900')
+    if (peer.peerId === extra.peerId && extraDown) return jsonResponse(request.requestId, 503, { error: { message: 'upstream down' } })
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  clock.advance(60_000)
+  cheapLimited = false
+  extraDown = true
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  clock.advance(60_000)
+  extraDown = false
+  assert.equal((await invokeProxy(proxy, modelRequest())).statusCode, 200)
+  assert.deepEqual(attempts, ['cheap', 'extra', 'extra', 'cheap', 'cheap'])
+})
+
+test('a seller asking to retry in 10 seconds or less is asked again as before while another seller is left', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+    return attempts.length === 1 ? tooManyRequests(request.requestId, '5', 'rate_limited') : jsonResponse(request.requestId, 200, answer())
+  }
+  const res = await invokeOnSellerDeadlineClock(t, proxy)
+  // Its answer to the retry ends the mark its 429 set, so it is first again.
+  const next = await invokeOnSellerDeadlineClock(t, proxy)
+  assert.deepEqual(
+    { status: res.statusCode, next: next.statusCode, attempts },
+    { status: 200, next: 200, attempts: ['cheap', 'cheap', 'cheap'] },
+  )
+})
+
+test('the last seller not asked to retry later keeps the full timeout when only such a seller follows it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const clock = makeTestClock()
+  const { cheap, extra } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, extra], [cheap, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  // The seller tried instead usually starts in a second: its own deadline is 30 s.
+  for (let i = 0; i < 3; i += 1) {
+    (proxy as any)._recordSellerSuccess(extra.peerId, 'gpt-5', { firstTokenMs: 1_000, streamMs: 1_000, outputTokens: 1_000_000, streamed: true })
+  }
+  const attempts: string[] = []
+  ;(proxy as any)._node.sendRequest = async (peer: PeerInfo, request: { requestId: string }, options: DeadlineSendOptions) => {
+    attempts.push(peer.peerId === cheap.peerId ? 'cheap' : 'extra')
+    options.onSellerStart?.(Date.now())
+    if (peer.peerId === cheap.peerId) return tooManyRequests(request.requestId, '900', 'rate_limited')
+    // On the second request, past its own 30 s deadline, within the full timeout.
+    if (attempts.length > 2) await abortableSleep(35_000, options.signal)
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const first = await invokeOnSellerDeadlineClock(t, proxy)
+  const second = await invokeOnSellerDeadlineClock(t, proxy)
+  assert.deepEqual(
+    { first: first.statusCode, second: second.statusCode, attempts },
+    { first: 200, second: 200, attempts: ['cheap', 'extra', 'extra'] },
+  )
+})
+
+test('the only seller is asked again for a short retry-after, and not for a long one', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 })
+  const clock = makeTestClock()
+  const { cheap } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap], [cheap], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  let retryAfter = '900'
+  let attempts = 0
+  ;(proxy as any)._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts += 1
+    return tooManyRequests(request.requestId, retryAfter)
+  }
+  const long = await invokeOnSellerDeadlineClock(t, proxy)
+  const longAttempts = attempts
+  attempts = 0
+  retryAfter = '3'
+  clock.advance(60_000)
+  const short = await invokeOnSellerDeadlineClock(t, proxy)
+  assert.deepEqual(
+    { long: { status: long.statusCode, retryAfter: long.headers['retry-after'], attempts: longAttempts }, short: { status: short.statusCode, attempts } },
+    { long: { status: 429, retryAfter: '900', attempts: 1 }, short: { status: 429, attempts: 3 } },
+  )
 })
 
 test('requests from other sites never reach the paid or control routes', async () => {
@@ -8044,4 +8478,153 @@ test('a seller a routing service named, whose stream ends unfinished, does not b
   assert.equal(store.get('vpr:chat-a')?.pinnedModel, priorRoute, 'the chat keeps its route')
   assert.equal((await turn(COMPLETE_FRAMES)).statusCode, 200)
   assert.equal(store.get('vpr:chat-a')?.pinnedModel, `${peers[0]!.peerId}@model-a`, 'a whole answer from it does make it the route')
+})
+
+/**
+ * A chat request whose spend the buyer signs while it still runs, once
+ * `whileInFlight` has run: that spend must reach the request's chat.
+ */
+async function assertInFlightSpendRetained(whileInFlight: (proxy: any) => void) {
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences) as any
+  const session = randomUUID()
+  proxy._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    whileInFlight(proxy)
+    proxy._attributeSpend({ sellerPeerId: peer.peerId, requestId: request.requestId, amountUsdc: '1000',
+      inputTokens: '10', cachedInputTokens: '0', outputTokens: '5', outputImages: '0' })
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-vpr-session-id': session },
+    body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hello' }] } }))
+  assert.equal(response.statusCode, 200, response.body)
+  assert.equal(proxy._conversations.get(`vpr:${session}`)?.spentUsdc, '1000', 'the in-flight request\'s spend reaches its chat')
+}
+
+test('a request still in flight keeps its chat spend past 512 newer requests', async () => {
+  await assertInFlightSpendRetained((proxy) => {
+    // A busy buyer starts 512 other requests in ten other chats (fewer than
+    // the chats the buyer keeps, so this one stays).
+    for (let i = 0; i < 512; i += 1) {
+      const other = proxy._conversations.touch({ tool: 'vpr', sessionKey: `other-${i % 10}`, lastModel: null })
+      proxy._trackRequestConversation(randomUUID(), other.id, [])
+    }
+  })
+})
+
+test('a request still running keeps its chat spend past the retention', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  await assertInFlightSpendRetained((proxy) => {
+    // A stream longer than the retention, with another request started near its end.
+    t.mock.timers.tick(90 * 60_000)
+    proxy._trackRequestConversation(randomUUID(), 'vpr:other', [])
+  })
+})
+
+test('a finished request is forgotten an hour after it ended', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const { cheap, pricier } = makeModelSellers()
+  const proxy = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), undefined, priceAndTrustPreferences) as any
+  let finished = ''
+  proxy._node.sendRequest = async (_peer: PeerInfo, request: SerializedHttpRequest) => {
+    finished = request.requestId
+    t.mock.timers.tick(20 * 60_000)
+    return jsonResponse(request.requestId, 200, answer())
+  }
+  const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-vpr-session-id': randomUUID() },
+    body: { model: 'gpt-5', messages: [{ role: 'user', content: 'Hello' }] } }))
+  assert.equal(response.statusCode, 200, response.body)
+  // Counted from the end of the request, not from its start 20 minutes before.
+  t.mock.timers.tick(59 * 60_000)
+  proxy._trackRequestConversation(randomUUID(), 'vpr:other', [])
+  assert.ok(proxy._requestConversations.has(finished), 'kept within the hour after it ended')
+  t.mock.timers.tick(2 * 60_000)
+  proxy._trackRequestConversation(randomUUID(), 'vpr:other', [])
+  assert.ok(!proxy._requestConversations.has(finished), 'forgotten after the hour')
+})
+
+test('a request ID can be used again once its entry has expired', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const proxy = makeBuyerProxyWithPeers([]) as any
+  const requestId = randomUUID()
+  proxy._trackRequestConversation(requestId, 'chat', [])
+  assert.throws(() => proxy._trackRequestConversation(requestId, 'chat', []), /already tracked/, 'refused while its request runs')
+  proxy._endRequestConversations([requestId])
+  t.mock.timers.tick(61 * 60_000)
+  proxy._trackRequestConversation(requestId, 'chat', [])
+  assert.ok(proxy._requestConversations.has(requestId) && !proxy._endedRequestConversations.has(requestId), 'tracked again as a new request')
+})
+
+test('a router request\'s purchase and attempts end with it and still count as one turn', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const { proxy, spend } = makeRoutingSpendFixture({ inferenceStatuses: [503, 200] })
+  const session = randomUUID()
+  const response = await invokeProxy(proxy, makeProxyRequest({ headers: { 'x-vpr-session-id': session },
+    body: { model: 'antseed', messages: [{ role: 'user', content: 'Hello' }] } }))
+  assert.equal(response.statusCode, 200, response.body)
+  const entries = [...(proxy as any)._requestConversations.entries()] as Array<[string, { purpose?: string }]>
+  assert.equal(entries.length, 4, 'the chat request, the ranking purchase and two attempts')
+  const ended = (proxy as any)._endedRequestConversations as Map<string, number>
+  assert.ok(entries.every(([requestId]) => ended.get(requestId) === 1_000_000), 'each ends when the client request does')
+  // Late spend on every inference entry, the refused attempt's too, adds no turn.
+  for (const [requestId, entry] of entries) if (!entry.purpose) spend(requestId, '1', '0')
+  assert.equal((proxy as any)._conversations.get(`vpr:${session}`).requestCount, 1)
+})
+
+test('an expired entry goes even behind one still running', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const proxy = makeBuyerProxyWithPeers([]) as any
+  proxy._trackRequestConversation('long', 'chat', [])
+  proxy._trackRequestConversation('short', 'chat', [])
+  proxy._endRequestConversations(['short'])
+  t.mock.timers.tick(61 * 60_000)
+  proxy._trackRequestConversation('next', 'chat', [])
+  assert.ok(proxy._requestConversations.has('long'), 'the running request stays')
+  assert.ok(!proxy._requestConversations.has('short'), 'the one that ended behind it goes')
+})
+
+test('past the ceiling the oldest-ended entries go early, never a running one', (t) => {
+  const MAX_REQUEST_CONVERSATIONS = 100_000 // the buyer's ceiling
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const proxy = makeBuyerProxyWithPeers([]) as any
+  proxy._trackRequestConversation('running', 'chat', [])
+  for (let i = 0; i < MAX_REQUEST_CONVERSATIONS - 1; i += 1) {
+    proxy._trackRequestConversation(`ended-${i}`, 'chat', [])
+    proxy._endRequestConversations([`ended-${i}`])
+  }
+  assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS)
+  proxy._trackRequestConversation('new', 'chat', [])
+  assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS, 'one ended entry made room')
+  assert.ok(!proxy._requestConversations.has('ended-0'), 'the oldest-ended went')
+  assert.ok(proxy._requestConversations.has('ended-1'))
+  assert.ok(proxy._requestConversations.has('running'), 'the running one stays, though older')
+  assert.ok(proxy._requestConversations.has('new'))
+})
+
+test('a map over the ceiling drops as many ended entries as it must', (t) => {
+  const MAX_REQUEST_CONVERSATIONS = 100_000 // the buyer's ceiling
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const proxy = makeBuyerProxyWithPeers([]) as any
+  // Over the ceiling: more requests ran at once than it allows, then ended.
+  const ids = Array.from({ length: MAX_REQUEST_CONVERSATIONS + 2 }, (_, i) => `ended-${i}`)
+  for (const id of ids) proxy._trackRequestConversation(id, 'chat', [])
+  assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS + 2, 'running entries are never dropped')
+  proxy._endRequestConversations(ids)
+  proxy._trackRequestConversation('new', 'chat', [])
+  assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS)
+  assert.deepEqual(['ended-0', 'ended-1', 'ended-2', 'ended-3'].map((id) => proxy._requestConversations.has(id)), [false, false, false, true])
+  assert.ok(proxy._requestConversations.has('new'))
+})
+
+test('a duplicate request ID at the ceiling drops no other chat\'s entry', (t) => {
+  const MAX_REQUEST_CONVERSATIONS = 100_000 // the buyer's ceiling
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const proxy = makeBuyerProxyWithPeers([]) as any
+  proxy._trackRequestConversation('running', 'chat', [])
+  for (let i = 0; i < MAX_REQUEST_CONVERSATIONS - 1; i += 1) {
+    proxy._trackRequestConversation(`ended-${i}`, 'chat', [])
+    proxy._endRequestConversations([`ended-${i}`])
+  }
+  assert.throws(() => proxy._trackRequestConversation('running', 'chat', []), /already tracked/)
+  assert.equal(proxy._requestConversations.size, MAX_REQUEST_CONVERSATIONS, 'the refused ID adds nothing and drops nothing')
+  assert.ok(proxy._requestConversations.has('ended-0'), 'the oldest-ended entry, still within its hour, stays')
 })
