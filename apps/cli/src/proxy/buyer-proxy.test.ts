@@ -6,7 +6,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { deferred, invokeProxy, makeProxyRequest, makeProxyResponse, repeatSseFrameBeyondInspectionLimit, streamingSellerStub } from './proxy-test-support.js'
+import { deferred, invokeProxy, makeProxyRequest, makeProxyResponse, repeatSseFrameBeyondInspectionLimit, seedConversation, streamingSellerStub } from './proxy-test-support.js'
 import test, { type TestContext } from 'node:test'
 import localPlugin from '@antseed/router-local'
 import type { ModelRoutingClientApi } from '@antseed/router-core'
@@ -34,14 +34,7 @@ import { parseRetailPrices } from '@antseed/node/retail-prices'
 
 import { DEFAULT_BUYER_PEER_REFRESH_INTERVAL_MS } from '../config/defaults.js'
 import { TeeVerification } from './tee-verification.js'
-import {
-  ConversationStore,
-  MAX_CONVERSATION_KEY_LENGTH,
-  MAX_IDLE_MS,
-  MAX_LISTED_CONVERSATIONS,
-  conversationId,
-  type StoredConversation,
-} from './conversation-store.js'
+import { ConversationStore, MAX_CONVERSATION_KEY_LENGTH, MAX_IDLE_MS, MAX_LISTED_CONVERSATIONS } from './conversation-store.js'
 import { isCoolingDown } from './peer-health.js'
 import { SseStreamTracker, type SseStreamSummary } from './response-quality.js'
 import { SPEND_ATTRIBUTION_HEADER } from './spend-attribution.js'
@@ -71,16 +64,6 @@ import {
 /** The proxy's conversation store, typed, without widening the proxy's API. */
 function conversationStoreForTest(proxy: BuyerProxy): ConversationStore {
   return proxy['_conversations']
-}
-
-function seedConversation(
-  store: ConversationStore,
-  input: { tool: string; sessionKey: string; lastModel?: string | null },
-): StoredConversation {
-  const turn = store.beginTurn(conversationId(input.tool, input.sessionKey))
-  const record = store.touchTurn(turn, input)
-  assert.ok(record, `expected conversation ${turn.id} to be seeded`)
-  return record
 }
 
 /** Peer ids in the discovered peer list a buyer saved to `dir`. */
@@ -3472,6 +3455,22 @@ test('a genuine title-like prompt carrying an explicit seller switch saves the n
     assert.equal(conversationStoreForTest(proxy).get(`vpr:${session}`)?.pinnedModel, `${other.peerId}@kimi-k3`)
     assert.equal(await turn(session, {}, 'antseed'), other.peerId)
   }
+
+  // A bare-model continuation whose opening prompt used ambiguous title phrasing is still tracked as a real turn.
+  const { proxy, ranked } = makeTwoSellerChatProxy()
+  const continuation = await invokeProxy(proxy, makeProxyRequest({
+    headers: { 'x-vpr-session-id': 'title-heuristic-cont' },
+    body: {
+      model: 'kimi-k3',
+      messages: [
+        { role: 'user', content: 'Write a short title for this post' },
+        { role: 'assistant', content: 'Here is a draft title.' },
+        { role: 'user', content: 'Make it punchier' },
+      ],
+    },
+  }))
+  assert.equal(continuation.statusCode, 200, continuation.body)
+  assert.equal(conversationStoreForTest(proxy).get('vpr:title-heuristic-cont')?.pinnedModel, `${ranked.peerId}@kimi-k3`)
 })
 
 test('a known title envelope with embedded assistant history does not create or steer the chat', async () => {
@@ -3605,6 +3604,7 @@ test('oversized conversation ids still forward inference and gateway spend witho
     },
   }))
   assert.equal(routedRes.statusCode, 200, routedRes.body)
+  assert.equal(routed.calls.routing, 1)
   assert.equal(routed.calls.requests.length, 1)
   assert.equal(conversationStoreForTest(routed.proxy).get(`codex-exec:${oversizedKey}`), null)
   assert.equal((routed.proxy as any)._requestConversations.size, 0)

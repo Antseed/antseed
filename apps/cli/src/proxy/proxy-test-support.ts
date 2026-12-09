@@ -1,7 +1,9 @@
 /** Test-only: a request and a response to hand the buyer proxy's handler, without a socket. */
+import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
 import type { AntseedNode } from '@antseed/node'
 import type { BuyerProxy } from './buyer-proxy.js'
+import { conversationId, type ConversationStore, type StoredConversation } from './conversation-store.js'
 
 /**
  * A seller's `sendRequestStream` that streams `chunks` as its whole answer, with
@@ -109,11 +111,23 @@ export async function invokeProxy(proxy: BuyerProxy, req: Readable): Promise<Ret
   await (proxy as any)._handleRequest(req, res)
   return res
 }
+
 /** A manually resolved promise pair for deterministic async coordination in tests. */
 export function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void
   const promise = new Promise<T>((r) => { resolve = r })
   return { promise, resolve }
+}
+
+/** Seed or refresh a conversation through the turn-scoped store API. */
+export function seedConversation(
+  store: ConversationStore,
+  input: { tool: string; sessionKey: string; lastModel?: string | null },
+): StoredConversation {
+  const turn = store.beginTurn(conversationId(input.tool, input.sessionKey))
+  const record = store.touchTurn(turn, input)
+  assert.ok(record, `expected conversation ${turn.id} to be seeded`)
+  return record
 }
 
 /** About 5 MiB of one SSE frame, repeated: longer than any body the proxy once read whole (4 MiB). */

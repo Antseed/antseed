@@ -1,5 +1,4 @@
-import { nativeVideoRoute, type NativeVideoProtocol } from '@antseed/api-adapter'
-import { jsonObject } from '@antseed/provider-core'
+import { nativeVideoRoute, parseJsonObject, type NativeVideoProtocol } from '@antseed/api-adapter'
 import { ResourceRoutes } from './resource-routes.js'
 import { prepareVideoRequest, recordVideoAcceptance } from './native-video-proxy.js'
 import { downloadVideo, VideoDownloadSlots } from './video-download.js'
@@ -1575,10 +1574,6 @@ function sendUnknownConversation(res: ServerResponse): void {
   sendJson(res, 404, { ok: false, error: 'Unknown conversation' })
 }
 
-function controlPlaneIdentityParam(path: string, bodyIdentity?: string): string | undefined {
-  return bodyIdentity ?? new URL(path, 'http://localhost').searchParams.get('identity') ?? undefined
-}
-
 /** A tracked chat's turn plus the pin it was routed under (a chat switched mid-flight keeps the new route). */
 type TrackedTurn = {
   turn: ConversationTurn
@@ -1590,11 +1585,6 @@ type RequestConversation = {
   purpose?: SpendPurpose
   /** Shared across attempts of the same routed turn so retries count as one request. */
   counter: { counted: boolean }
-}
-
-type TrackRequestOptions = {
-  parentRequestId?: string
-  purpose?: SpendPurpose
 }
 
 export class BuyerProxy {
@@ -1897,7 +1887,8 @@ export class BuyerProxy {
    * wins); undefined when it names no stored identity.
    */
   private async _controlPlaneIdentity(path: string, bodyIdentity?: string): Promise<string | null | undefined> {
-    return this._resolveBuyerIdentity(controlPlaneIdentityParam(path, bodyIdentity))
+    const param = bodyIdentity ?? new URL(path, 'http://localhost').searchParams.get('identity') ?? undefined
+    return this._resolveBuyerIdentity(param)
   }
 
   /**
@@ -2757,7 +2748,7 @@ export class BuyerProxy {
     requestId: string,
     turn: ConversationTurn,
     trackedIds: string[],
-    options: TrackRequestOptions = {},
+    options: { parentRequestId?: string; purpose?: SpendPurpose } = {},
   ): void {
     const { parentRequestId, purpose } = options
     // Expired entries go first, so an expired ID can be used again; room is
@@ -4212,7 +4203,7 @@ export class BuyerProxy {
     // Hot-wallet deposit watcher (auto-sweep). The desktop and `antseed
     // deposit` drive the daemon's single watcher through these instead of
     // running a second signer against the same wallet.
-    const controlPathname = path.split('?')[0] ?? path
+    const controlPathname = path.split('?')[0]
     if (controlPathname === '/_antseed/deposits/status' && method === 'GET') {
       const identity = await this._controlPlaneIdentity(path)
       if (identity === undefined) return sendUnknownBuyerIdentity(res)
@@ -5153,7 +5144,7 @@ export class BuyerProxy {
       sendJson(res, 413, { ok: false, error: 'Request body too large' })
       return
     }
-    const parsed = jsonObject(rawBody)
+    const parsed = parseJsonObject(rawBody)
     if (!parsed) return sendJson(res, 400, { ok: false, error: 'Invalid JSON body' })
     const id = typeof parsed.id === 'string' ? parsed.id : ''
     if (!id) {
@@ -5196,13 +5187,13 @@ export class BuyerProxy {
       // 'user' marks a seller the user chose for this specific chat — the
       // desktop's re-point sweep skips those; everything else stays 'auto'.
       const peerSource = parsed.peerSource === 'user' ? 'user' : 'auto'
-      conversation = this._conversations.setPinnedModel(id, pin.length > 0 ? pin : null, peerSource, { expectedTurn: target })
+      conversation = this._conversations.setPinnedModel(id, pin.length > 0 ? pin : null, peerSource)
       if (!conversation) return sendUnknownConversation(res)
       log(`Conversation ${id.slice(0, 40)} pin: ${pin || 'cleared'}${pin ? ` (${peerSource})` : ''}`)
     }
     if ('label' in parsed) {
       const label = typeof parsed.label === 'string' ? parsed.label : null
-      conversation = this._conversations.setLabel(id, label, { expectedTurn: target })
+      conversation = this._conversations.setLabel(id, label)
       if (!conversation) return sendUnknownConversation(res)
     }
     sendJson(res, 200, { ok: true, conversation })
@@ -5216,7 +5207,7 @@ export class BuyerProxy {
   private _trackConversation(
     context: BuyerDispatchContext,
     requestId: string,
-    direct?: { rewrite: { source: 'alias' | 'chat-pin'; model: string | null } | null },
+    direct?: { resolvedModel: string | null; viaAlias: boolean },
   ): ConversationTurn | null {
     const { chatPinnedModel, systemRoutedModel,
       conversationIdentity, requestedPeerModel, isTitleTurn, conversationTurn } = context
@@ -5226,7 +5217,7 @@ export class BuyerProxy {
     // Some tools (T3/Claude/OpenCode) fire title-only requests when a new chat opens.
     // Route them normally, but do not create a blank row until the first genuine turn arrives.
     if (isTitleTurn && !this._conversations.get(conversationTurn.id)) return null
-    const resolvedModel = direct ? (direct.rewrite ? direct.rewrite.model : requestedPeerModel) : null
+    const resolvedModel = direct?.resolvedModel ?? null
     const touched = this._conversations.touchTurn(conversationTurn, {
       tool: conversationIdentity.tool,
       sessionKey: trackedSessionKey(conversationIdentity),
@@ -5239,7 +5230,7 @@ export class BuyerProxy {
       // advancing pin ordering, so an earlier explicit seller choice waiting in preflight still wins.
       const explicitPeerPin = !systemRoutedModel && requestedPeerModel !== null
       const inheritedPeerPin = !explicitPeerPin && !chatPinnedModel
-        && (direct.rewrite?.source === 'alias' || systemRoutedModel)
+        && (direct.viaAlias || systemRoutedModel)
         && parsePeerPinnedService(resolvedModel) !== null
       if (explicitPeerPin || inheritedPeerPin) {
         this._conversations.setTurnPinnedModel(conversationTurn, resolvedModel, { explicit: explicitPeerPin })
@@ -5277,10 +5268,12 @@ export class BuyerProxy {
       }))
       return null
     }
-    let rewrite: { source: 'alias' | 'chat-pin'; model: string | null } | null = null
+    let resolvedModel = context.requestedPeerModel
+    let viaAlias = false
     if (aliasResult.substituted) {
       serializedReq = { ...serializedReq, body: aliasResult.body, headers: aliasResult.headers }
-      rewrite = { source: 'alias', model: effectiveRoutedModel }
+      resolvedModel = effectiveRoutedModel
+      viaAlias = true
       log(`Model alias applied: ${ROUTED_MODEL_ALIAS} -> ${effectiveRoutedModel}${chatPinnedModel ? ' (chat pin)' : ''}`)
     }
 
@@ -5293,12 +5286,12 @@ export class BuyerProxy {
       const pinOverride = overrideRoutedModelInBody(serializedReq.body, serializedReq.headers, chatPinnedModel)
       if (pinOverride.overridden) {
         serializedReq = { ...serializedReq, body: pinOverride.body, headers: pinOverride.headers }
-        rewrite = { source: 'chat-pin', model: chatPinnedModel }
+        resolvedModel = chatPinnedModel
         log(`Chat pin applied to system-routed model: -> ${chatPinnedModel}`)
       }
     }
 
-    const trackedChat = this._trackConversation(context, serializedReq.requestId, { rewrite })
+    const trackedChat = this._trackConversation(context, serializedReq.requestId, { resolvedModel, viaAlias })
     return { request: serializedReq, chat: trackedChat }
   }
 

@@ -11,18 +11,8 @@ import {
   MAX_LISTED_CONVERSATIONS,
   conversationId,
   removeLegacyConversationFiles,
-  type StoredConversation,
 } from './conversation-store.js'
-
-function seedConversation(
-  store: ConversationStore,
-  input: { tool: string; sessionKey: string; lastModel?: string | null },
-): StoredConversation {
-  const turn = store.beginTurn(conversationId(input.tool, input.sessionKey))
-  const record = store.touchTurn(turn, input)
-  assert.ok(record, `expected conversation ${turn.id} to be seeded`)
-  return record
-}
+import { seedConversation } from './proxy-test-support.js'
 
 test('conversation router settings are kept per chat, clone inputs and clear back to inheritance', () => {
   const store = new ConversationStore()

@@ -369,7 +369,7 @@ function* messageTexts(list: unknown, roleMatches: (role: unknown) => boolean): 
 }
 
 /** How strongly a request matches a tool's title/summary housekeeping turn. */
-export type TitleGenerationRequestKind = 'envelope' | 'heuristic'
+type TitleGenerationRequestKind = 'envelope' | 'heuristic'
 
 /**
  * Classify whether the request is a tool's title/summary housekeeping turn:

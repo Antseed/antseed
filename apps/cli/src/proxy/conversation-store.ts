@@ -570,8 +570,8 @@ export class ConversationStore {
     return this._entries.get(id)?.lastAnsweredBy ?? null
   }
 
-  setLabel(id: string, label: string | null, options: ControlWriteOptions = {}): StoredConversation | null {
-    const entry = this._resolveControlEntry(id, options)
+  setLabel(id: string, label: string | null): StoredConversation | null {
+    const entry = this._resolveControlEntry(id, {})
     if (!entry) return null
     const clean = label?.replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL_CHARS) || null
     const record = { ...entry.record, label: clean }
@@ -583,9 +583,8 @@ export class ConversationStore {
     id: string,
     pinnedModel: string | null,
     peerSource: 'auto' | 'user' = 'auto',
-    options: ControlWriteOptions = {},
   ): StoredConversation | null {
-    const entry = this._resolveControlEntry(id, options)
+    const entry = this._resolveControlEntry(id, {})
     if (!entry) return null
     const existing = entry.record
     if (pinnedModel && pinnedModel.length > MAX_ROUTE_LENGTH) return existing
