@@ -128,3 +128,33 @@ test('the apps are told the window, reply limit and image input the sellers anno
   assert.deepEqual(byId['half-known'], { id: 'half-known', label: 'half-known', images: false });
   assert.deepEqual(byId['quiet'], { id: 'quiet', label: 'quiet' });
 });
+
+test('an empty input list is an announcement, and no announcement leaves image input to the app', () => {
+  const endpoint = { mode: 'local', origin: 'http://127.0.0.1:1', apiKey: 'key' } as GatewayEndpoint;
+  const entries: GatewayModelEntry[] = [
+    { id: 'says-nothing-taken', type: 'text', peers: [seller('a', { ...trusted, ...paid, capabilities: { inputs: [] } })] },
+    { id: 'says-nothing', type: 'text', peers: [seller('b', { ...trusted, ...paid, capabilities: {} })] },
+  ];
+  const byId = Object.fromEntries(patchTarget(endpoint, appModelsFromEntries(entries)).models.map((model) => [model.id, model]));
+  assert.equal(byId['says-nothing-taken']?.images, false);
+  assert.equal('images' in (byId['says-nothing'] ?? {}), false);
+});
+
+test('the apps are asked for the reply limit the chat asks for: at most 32,000, and 16,384 while a quiet seller may answer', () => {
+  const endpoint = { mode: 'local', origin: 'http://127.0.0.1:1', apiKey: 'key' } as GatewayEndpoint;
+  const entries: GatewayModelEntry[] = [
+    // Every seller announces: the lowest, capped at the chat's ceiling.
+    { id: 'long-replies', type: 'text', max_output_tokens: 64_000, peers: [seller('a', { ...trusted, ...paid, capabilities: { maxOutputTokens: 64_000 } })] },
+    // One seller announces 64,000, the other nothing: the quiet one may answer, so the chat's default.
+    {
+      id: 'mixed', type: 'text',
+      peers: [seller('b', { ...trusted, ...paid, capabilities: { maxOutputTokens: 64_000 } }), seller('c', { ...trusted, ...paid })],
+    },
+    // Below both caps: as announced.
+    { id: 'short', type: 'text', max_output_tokens: 4_096, peers: [seller('d', { ...trusted, ...paid, capabilities: { maxOutputTokens: 4_096 } })] },
+  ];
+  const byId = Object.fromEntries(patchTarget(endpoint, appModelsFromEntries(entries)).models.map((model) => [model.id, model]));
+  assert.equal(byId['long-replies']?.maxOutputTokens, 32_000);
+  assert.equal(byId['mixed']?.maxOutputTokens, 16_384);
+  assert.equal(byId['short']?.maxOutputTokens, 4_096);
+});

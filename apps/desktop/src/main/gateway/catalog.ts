@@ -220,6 +220,39 @@ function sellerTokenLimits(listed: unknown[], peers: Array<Record<string, unknow
   return { ...(lowest !== undefined ? { lowest } : {}), bySeller, unannounced: gatewayLowest === undefined && quiet };
 }
 
+/**
+ * What an entry's sellers announce about its limits and inputs, read once for
+ * the chat (`toChatModel`) and the connected apps (`toAppModel`).
+ */
+export type EntryCapabilities = {
+  /** The context window: the lowest any seller announces, each seller's, and whether one announces none. */
+  context: ReturnType<typeof sellerTokenLimits>;
+  /** The reply limit, read the same way. */
+  output: ReturnType<typeof sellerTokenLimits>;
+  /** Whether every seller the gateway may route to takes images. */
+  supportsImages: boolean;
+  /**
+   * Whether the gateway or a seller says what the model takes as input at all:
+   * an input list, empty included, or the `multimodal` category. Without one,
+   * `supportsImages` false means nobody said, not that images are refused.
+   */
+  announcesInputs: boolean;
+  /** The sellers that take image input. */
+  imageInputSellerIds: string[];
+};
+
+export function readEntryCapabilities(entry: GatewayModelEntry, peers = records(entry['peers'])): EntryCapabilities {
+  return {
+    // The gateway lists `context_length` and `max_output_tokens` only when every seller announces one.
+    context: sellerTokenLimits([entry['context_length'], entry['context_window']], peers, 'contextWindow'),
+    output: sellerTokenLimits([entry['max_output_tokens']], peers, 'maxOutputTokens'),
+    supportsImages: entrySupportsImages(entry, peers),
+    announcesInputs: Array.isArray(record(entry['architecture'])['input_modalities'])
+      || peers.some((peer) => Array.isArray(record(peer['capabilities'])['inputs']) || strings(peer['categories']).includes('multimodal')),
+    imageInputSellerIds: imageInputSellerIds(peers),
+  };
+}
+
 /** The offer summary the picker shows, worked out like the gateway console's chat. */
 function entryOfferSummary(entry: GatewayModelEntry, peers: Array<Record<string, unknown>>, options: CatalogOptions = {}): Pick<ChatModel, 'sellers' | 'free' | 'minImageUsd' | 'freeSellerId' | 'freeForStakers' | 'stakersOnlyFreeSellerIds' | 'tee' | 'teeEndToEnd' | 'toolUse' | 'reasoning' | 'inputUsdPerMillion' | 'outputUsdPerMillion'> {
   const declared = record(entry['capabilities']);
@@ -300,12 +333,9 @@ export function toChatModel(entry: GatewayModelEntry, options: CatalogOptions = 
   const protocols = entryProtocols(entry, peers);
   const type = entryType(entry, protocols);
   const name = typeof entry['name'] === 'string' && entry['name'].trim() ? entry['name'].trim() : entry.id;
-  // The gateway lists `context_length` and `max_output_tokens` only when every seller announces one.
-  const context = sellerTokenLimits([entry['context_length'], entry['context_window']], peers, 'contextWindow');
-  const output = sellerTokenLimits([entry['max_output_tokens']], peers, 'maxOutputTokens');
+  const { context, output, supportsImages, imageInputSellerIds: imageSellers } = readEntryCapabilities(entry, peers);
   const contextWindow = context.lowest;
   const maxOutputTokens = output.lowest;
-  const imageSellers = imageInputSellerIds(peers);
   const reasoningSellers = sellerIds(peers, peerReasons);
   const imagePrices = type === 'image' ? imageUsdBySeller(peers) : {};
   const videoPrice = type === 'video' ? minVideoPrice(peers) : null;
@@ -315,7 +345,7 @@ export function toChatModel(entry: GatewayModelEntry, options: CatalogOptions = 
     label: name,
     type,
     protocol: type === 'text' ? resolveEntryProtocol(entry, protocols, peers, options.sellerPeerId ?? null) : null,
-    supportsImages: entrySupportsImages(entry, peers),
+    supportsImages,
     ...(imageSellers.length > 0 ? { imageInputSellerIds: imageSellers } : {}),
     ...(contextWindow ? { contextWindow } : {}),
     ...(Object.keys(context.bySeller).length > 0 ? { contextWindowBySeller: context.bySeller } : {}),

@@ -3,22 +3,26 @@
  * its key's `/v1/models`.
  */
 import { APP_MODEL_MIN_TRUST, fetchGatewayModelEntries, toGatewayModel, type GatewayModel, type GatewayModelEntry } from '../../gateway/models.js';
-import { recommendAppModels, toChatModel, toTrustedChatModels, type ChatModel } from '../../gateway/catalog.js';
-import { record } from '../../gateway/response-fields.js';
+import { readEntryCapabilities, recommendAppModels, toTrustedChatModels, type ChatModel } from '../../gateway/catalog.js';
+import { cappedMaxOutputTokens } from '../../chat/gateway-model.js';
 import { listedModels } from '../../../shared/chat-model-ranking.js';
 import type { ConfigPatchModel, ConfigPatchTarget } from '@antseed/connected-apps/config-patch';
 import type { GatewayEndpoint } from '../../gateway/service.js';
 import { oncePerGatewayKey } from './once-per-key.js';
 
 /**
- * A model as the apps list it: what the gateway reports for it, as the chat
- * reads it (`toChatModel`), so an app is told the same window, reply limit and
- * image input the chat uses for that model.
+ * A model as the apps list it: what the gateway reports for it, read as the
+ * chat reads it (`readEntryCapabilities`), so an app is told the same window,
+ * reply limit and image input the chat uses for that model.
  */
 export type AppModel = GatewayModel & {
   /** The lowest window its sellers announce; unset when none does. */
   contextWindow?: number;
-  /** The lowest reply limit its sellers announce; unset when none does. */
+  /**
+   * The reply limit the chat asks for in Auto (`cappedMaxOutputTokens`): the
+   * lowest its sellers announce, at most the chat's ceiling, and at most its
+   * default while a seller that announces none may answer. Unset when none does.
+   */
   maxOutputTokens?: number;
   /**
    * Whether every seller it may be routed to takes images. Unset when no
@@ -27,24 +31,13 @@ export type AppModel = GatewayModel & {
   images?: boolean;
 };
 
-/**
- * Whether the gateway or a seller says what the model takes as input: an
- * input list, or the `multimodal` category the chat also reads as images.
- */
-function announcesInputs(entry: GatewayModelEntry): boolean {
-  if (Array.isArray(record(entry['architecture'])['input_modalities'])) return true;
-  const peers = Array.isArray(entry['peers']) ? entry['peers'] : [];
-  return peers.some((peer) => Array.isArray(record(record(peer)['capabilities'])['inputs'])
-    || (Array.isArray(record(peer)['categories']) && (record(peer)['categories'] as unknown[]).includes('multimodal')));
-}
-
 function toAppModel(entry: GatewayModelEntry): AppModel {
-  const { contextWindow, maxOutputTokens, supportsImages } = toChatModel(entry);
+  const { context, output, supportsImages, announcesInputs } = readEntryCapabilities(entry);
   return {
     ...toGatewayModel(entry),
-    ...(contextWindow ? { contextWindow } : {}),
-    ...(maxOutputTokens ? { maxOutputTokens } : {}),
-    ...(announcesInputs(entry) ? { images: supportsImages } : {}),
+    ...(context.lowest ? { contextWindow: context.lowest } : {}),
+    ...(output.lowest ? { maxOutputTokens: cappedMaxOutputTokens(output.lowest, output.unannounced) } : {}),
+    ...(announcesInputs ? { images: supportsImages } : {}),
   };
 }
 

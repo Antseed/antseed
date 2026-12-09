@@ -22,7 +22,6 @@ import {
   forgetSelection,
   modelContextWindow,
   modelMaxOutputTokens,
-  modelTakesImages,
   parseJsoncObject,
   pickModel,
   pickModels,
@@ -57,6 +56,7 @@ import {
 
 export { ROUTED_MODEL_ALIAS, parseJsoncObject, stripJsoncComments, stripJsoncTrailingCommas };
 export type { ConfigPatchModel };
+export { writtenModelCapabilities } from './config-patch-files.js';
 export { unescapeTomlBasicString } from './config-patch/codex.js';
 
 const ROUTED_MODEL_ALIAS_LABEL = 'Antseed Auto';
@@ -823,13 +823,17 @@ function applyOpencodeProviderToFile(filePath: string, patch: OpencodeConfigPatc
       apiKey: t.apiKey,
     },
     models: t.modelsLoaded
-      ? Object.fromEntries(pick.models.map((model) => [model.id, {
-        name: modelLabel(model),
-        attachment: modelTakesImages(model),
-        modalities: { input: modelTakesImages(model) ? ['text', 'image'] : ['text'], output: ['text'] },
-        ...(model.reasoning ? { reasoning: true } : {}),
-        limit: { context: modelContextWindow(model), output: modelMaxOutputTokens(model) },
-      }]))
+      ? Object.fromEntries(pick.models.map((model) => {
+        // OpenCode reads image input from both fields: one value keeps them in step.
+        const attachment = model.images ?? true;
+        return [model.id, {
+          name: modelLabel(model),
+          attachment,
+          modalities: { input: attachment ? ['text', 'image'] : ['text'], output: ['text'] },
+          ...(model.reasoning ? { reasoning: true } : {}),
+          limit: { context: modelContextWindow(model), output: modelMaxOutputTokens(model) },
+        }];
+      }))
       : asObject(asObject(providers[patch.providerKey])['models']),
   };
   config['provider'] = providers;

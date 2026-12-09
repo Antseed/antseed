@@ -6,7 +6,7 @@
  * that failed before writing changes nothing.
  */
 import { createHash } from 'node:crypto';
-import type { ConfigPatchTarget, WrittenModels } from '@antseed/connected-apps/config-patch';
+import { writtenModelCapabilities, type ConfigPatchTarget, type WrittenModels } from '@antseed/connected-apps/config-patch';
 
 /** The target's model fields; the rest is its connection (gateway, key). */
 const MODEL_LIST_FIELDS = new Set(['models', 'unlistedModels', 'defaultModel', 'modelsLoaded']);
@@ -33,18 +33,35 @@ function normalize(value: unknown): unknown {
 }
 
 /**
+ * The models the config got, each with the window, reply limit and image
+ * input written for it, defaults applied: a limit left unset and the same
+ * limit spelled out are one config to the app. An id the target doesn't
+ * carry (none should) counts by its id alone.
+ */
+function writtenModels(target: ConfigPatchTarget, modelIds: readonly string[]): unknown[] {
+  // A listed model wins over an unlisted one of the same id, as in the writers.
+  const byId = new Map([...(target.unlistedModels ?? []), ...target.models].map((model) => [model.id, model]));
+  return modelIds.map((id) => {
+    const model = byId.get(id);
+    return model ? { id, ...writtenModelCapabilities(model) } : { id };
+  });
+}
+
+/**
  * What a patch writes, as the connection's and the model list's fingerprints.
  * The model list is what the app's config got (`modelIds`), not the target's:
- * the app lists only the unlisted model it is on. `chosen` is the selection
- * Antseed last made for the app where it had none it could keep (the
- * target's default): a selection the user made in the app isn't Antseed's
- * change, so it isn't part of the fingerprint.
+ * the app lists only the unlisted model it is on, and a capability of a model
+ * it doesn't list changes nothing for it. A model whose window, reply limit
+ * or image input changed under the same id is a change. `chosen` is the
+ * selection Antseed last made for the app where it had none it could keep
+ * (the target's default): a selection the user made in the app isn't
+ * Antseed's change, so it isn't part of the fingerprint.
  */
 function configPatchFingerprint(target: ConfigPatchTarget, modelIds: readonly string[], chosen: readonly string[]): { connection: string; models: string } {
   const fields = Object.entries(target as Record<string, unknown>);
   return {
     connection: fingerprint(Object.fromEntries(fields.filter(([key]) => !MODEL_LIST_FIELDS.has(key)))),
-    models: fingerprint({ modelIds: [...modelIds].sort(), chosen: [...chosen].sort() }),
+    models: fingerprint({ models: writtenModels(target, modelIds), chosen: [...chosen].sort() }),
   };
 }
 

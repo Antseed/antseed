@@ -69,6 +69,45 @@ test('a model list the gateway could not return leaves the app\'s list as it was
   assert.equal(record(log, 'codex', target({ models: [], modelsLoaded: true, apiKey: 'key-two', defaultModel: undefined })), true);
 });
 
+test('a model whose window, reply limit or image input changed under the same id is a change, and a running app restarts', () => {
+  const time = clock();
+  const log = createConfigChangeLog(time.now);
+  const small = { id: 'model-a', label: 'Model A', contextWindow: 128_000, maxOutputTokens: 8_192, images: true };
+  record(log, 'opencode', target({ models: [small] }));
+  time.advance(1_000);
+  const managed = { launchedAt: time.now() };
+  const running = { running: true };
+  for (const changed of [
+    { ...small, contextWindow: 32_768 },
+    { ...small, contextWindow: 32_768, maxOutputTokens: 4_096 },
+    { ...small, contextWindow: 32_768, maxOutputTokens: 4_096, images: false },
+  ]) {
+    time.advance(1_000);
+    assert.equal(record(log, 'opencode', target({ models: [changed] })), true, JSON.stringify(changed));
+    assert.equal(runningAppNeedsRestart(running, managed, log.changedAt()['opencode'] ?? null), true);
+  }
+});
+
+test('a limit left unset and the same default spelled out are one config', () => {
+  const log = createConfigChangeLog(clock().now);
+  record(log, 'opencode', target({ models: [{ id: 'model-a', label: 'Model A' }] }));
+  // The writers fill in 280,000 / 8,192 / image input for a model that announces nothing.
+  assert.equal(record(log, 'opencode', target({ models: [{ id: 'model-a', label: 'Model A', contextWindow: 280_000, maxOutputTokens: 8_192, images: true }] })), false);
+});
+
+test('a capability of a model the app does not list, or a list that could not be read, changes nothing', () => {
+  const time = clock();
+  const log = createConfigChangeLog(time.now);
+  const unlisted = { id: 'model-c', label: 'Model C', contextWindow: 64_000 };
+  const write = (t: ConfigPatchTarget) => log.recordWrite('opencode', t, { modelIds: ['model-a', 'model-b'], defaulted: [] });
+  write(target({ unlistedModels: [unlisted] }));
+  time.advance(1_000);
+  // The app isn't on model-c, so its config doesn't carry it.
+  assert.equal(write(target({ unlistedModels: [{ ...unlisted, contextWindow: 16_000 }] })), false);
+  // Unread: the app keeps the list written last, so the fingerprint stays too.
+  assert.equal(log.recordWrite('opencode', target({ models: [], modelsLoaded: false, defaultModel: undefined }), { modelIds: ['model-a', 'model-b'], defaulted: [] }), false);
+});
+
 test('an app connected again after a disconnect has a changed config', () => {
   const log = createConfigChangeLog(clock().now);
   record(log, 'codex', target());

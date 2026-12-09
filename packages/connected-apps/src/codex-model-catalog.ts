@@ -56,8 +56,9 @@ function codexReasoningFields(model: ConfigPatchModel): JsonObject {
 }
 
 /**
- * The catalog for `models`. Entries take their instructions and limits from
- * the installed Codex's bundled models. Null when Codex can't be asked.
+ * The catalog for `models`. Entries take base instructions and truncation
+ * policy from the installed Codex's bundled model, and context windows from
+ * modelContextWindow. Returns null when Codex can't be asked.
  */
 export async function buildCodexModelCatalog(configPath: string, models: ReadonlyArray<ConfigPatchModel>): Promise<string | null> {
   try {

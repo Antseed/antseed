@@ -61,9 +61,14 @@ export function modelMaxOutputTokens(model: ConfigPatchModel): number {
   return Math.max(1, Math.min(output, Math.floor(modelContextWindow(model) / 2)));
 }
 
-/** Whether an app may send the model images. */
-export function modelTakesImages(model: ConfigPatchModel): boolean {
-  return model.images ?? true;
+/**
+ * What the writers put in an app's config for the model, defaults applied:
+ * its window, reply limit and whether it takes images. A caller that compares
+ * two writes (the desktop's restart check) compares these, so a value left
+ * unset and its default count as the same.
+ */
+export function writtenModelCapabilities(model: ConfigPatchModel): { contextWindow: number; maxOutputTokens: number; images: boolean } {
+  return { contextWindow: modelContextWindow(model), maxOutputTokens: modelMaxOutputTokens(model), images: model.images ?? true };
 }
 
 /** Effort levels offered for a reasoning model, where an app lets its config name them. */
