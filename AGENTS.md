@@ -99,6 +99,10 @@ Some values live in more than one file and no compiler links them. Change every 
 | Gateway console API types | `apps/cli/src/gateway/console-api/types.ts`, imported by `apps/gateway-console` by relative path |
 | Private source packages | `packages/ui` and `packages/wallet-config` are compiled into gateway-console, payments, ants and the desktop. `scripts/npm-publish-plan.mjs` skips private packages, so a change there ships only when those apps are released; say which in the PR. |
 | Service protocol ids | `packages/protocol`; the separate list in `packages/api-adapter/src/types.ts`. No test checks they match. |
+| Runware's video models and base URL rule (https, or plain http only to this machine) | `RUNWARE_VIDEO_MODELS` in `plugins/provider-runware-video/src/translate.ts` (exported as `KNOWN_UPSTREAM_MODELS`) and the plugin's base URL check (`isSecureVideoBaseUrl`); `knownModels` and `httpsOnly` of `runware-video` in `apps/cli/src/plugins/registry.ts`. The plugin's `index.test.ts` checks the model lists match and that the registry marks it `httpsOnly`; the URL rule itself is tested on each side (the plugin's and `apps/cli/src/config/loader.test.ts`) |
+| Runware image's base URL rule (the same) | the base URL check (`isSecureUpstreamUrl`) in `plugins/provider-runware-image/src/index.ts`; `httpsOnly` of `runware-image` in `apps/cli/src/plugins/registry.ts`. `apps/cli/src/plugins/registry.test.ts` checks the registry marks it; the plugin's `index.test.ts` checks the rule |
+| The inline image answer cap and the encrypted TCP frame | `MAX_IMAGE_ANSWER_BYTES` in `packages/provider-core/src/image-request.ts`; `MAX_FRAME_PLAINTEXT_BYTES` in `packages/node/src/p2p/secure-channel.ts`. `image-request.test.ts` checks the largest answer fits a frame of that size, from its own copy of the number |
+| Unit-pricing protocol of media plugins | `unitBillingProtocol` in `apps/cli/src/plugins/registry.ts`; the `PROTOCOL` each plugin passes to `parseRequiredUnitPricing`; `apps/cli/src/plugins/registry.test.ts` checks they match |
 | The video download busy code | `VIDEO_DOWNLOAD_BUSY_CODE` in `packages/node/src/health/self-health-error.ts` and `packages/provider-core/src/video-download.ts`; `packages/provider-core/src/video-download.test.ts` checks they match |
 | Telemetry rules | `packages/telemetry` (CLI and gateway); the desktop's own copy in `apps/desktop/src/main/telemetry/`, including the host env names and `TELEMETRY_SCHEMA_VERSION`; `docs/telemetry.md` |
 
@@ -145,6 +149,6 @@ Dependency direction: `protocol` and `api-adapter` ← `buyer-core` ← `node` �
 - **Commands.** `pnpm install`, then `pnpm run build`, `test`, `typecheck` and `clean`. `build` runs the tiers in `package.json` in dependency order.
 - **Toolchain.** Node 24 (`.nvmrc`, Volta), TypeScript strict, ES modules and pnpm workspaces. Libraries build with tsc, and web apps and the renderer with Vite. Tests use vitest or `node --test`, as each package's `test` script shows.
 - **Native modules.** better-sqlite3 and node-datachannel, in `packages/node`. The desktop rebuilds them for Electron's Node.
-- **Install scripts.** Only the dependencies in `pnpm.onlyBuiltDependencies` (root `package.json`) may run install scripts. A dependency that needs one is added there on purpose, in its own reviewed change.
+- **Install scripts.** Only dependencies set to `true` under `allowBuilds` in `pnpm-workspace.yaml` may run install scripts. A dependency that needs one is added there on purpose, in its own reviewed change.
 - **Contracts.** `cd packages/contracts && forge build && forge test`.
 - **Nix.** `nix develop` gives a dev shell, and `nix build .#` builds the CLI. Update the prebuild hashes in `flake.nix` when those native dependencies change in `pnpm-lock.yaml`.

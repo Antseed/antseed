@@ -48,6 +48,11 @@ describe('alibabaRequestProblem', () => {
     expect(alibabaRequestProblem({ prompt: 'x' })).toContain('duration is required');
     expect(alibabaRequestProblem({ prompt: 'x', duration: null })).toContain('duration is required');
     expect(alibabaRequestProblem({ prompt: 'x', duration: 5 })).toBeNull();
+    expect(alibabaRequestProblem({ prompt: 'x', duration: '5s' })).toBeNull();
+  });
+
+  it.each(['5.0', 5.5, 'five', 0])('refuses a duration of %s it would otherwise leave out of the task', (duration) => {
+    expect(alibabaRequestProblem({ prompt: 'x', duration })).toBe('duration must be a whole number of seconds');
   });
 
   it.each(['video_url', 'audio_url', 'reference_video_urls'])('refuses %s', (field) => {
@@ -189,14 +194,14 @@ describe('retrieve', () => {
     expect(JSON.stringify(fetchMock.mock.calls[1]![1]?.headers)).not.toContain('seller-secret');
   });
 
-  it('limits concurrent downloads', async () => {
+  it('limits concurrent downloads to ANTSEED_MAX_VIDEO_DOWNLOADS', async () => {
     let release = () => {};
     const blocked = new Promise<void>(resolve => { release = resolve; });
     const started: Array<() => void> = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string) => url.includes('/api/v1/tasks/')
       ? task({ task_status: 'SUCCEEDED', video_url: 'https://result.example/video.mp4' })
       : new Response(new ReadableStream({ async pull(controller) { await blocked; controller.close(); } }), { status: 200, headers: { 'content-type': 'video/mp4' } })));
-    const p = provider();
+    const p = provider({ ANTSEED_MAX_VIDEO_DOWNLOADS: '2' });
     const opened = () => new Promise<void>(resolve => { started.push(resolve); });
     const first = opened();
     const second = opened();

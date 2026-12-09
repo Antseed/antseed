@@ -45,6 +45,7 @@ import {
   estimateTokensFromBytesSampled,
 } from './payments/pricing.js';
 import { debugLog, debugWarn, isContentFreeLogging } from './utils/debug.js';
+import { formatRpcErrorForLog } from './payments/rpc-error-log.js';
 import {
   CONNECTION_CAPABILITY_RESPONSE_AUTH_V1,
   DEFAULT_FIRST_SIGN_CAP,
@@ -66,6 +67,7 @@ import { captureUnitBillingContext, computeFinalUnitBilling, estimateUnitRequest
 import { nativeVideoAcceptance, nativeVideoDelivered, nativeVideoRoute, requestService, type NativeVideoRoute } from '@antseed/api-adapter';
 import type { PendingResourceCharge, ResourceOwnershipStore } from './resources/resource-ownership-store.js';
 import type { ServiceApiProtocol } from './types/service-api.js';
+import type { ServiceCapabilities } from './discovery/peer-metadata.js';
 import { announcedProviderId } from './discovery/provider-id.js';
 import { isNativeVideoProtocol } from '@antseed/protocol/service-api';
 import { speechVoiceProblem } from '@antseed/protocol/peer-metadata';
@@ -79,7 +81,7 @@ import { ExposedSseStream, exposedJsonBody, type SellerCost } from './utils/resp
 import { usageForBilling } from '@antseed/buyer-core';
 import { isCanonicalRequestPath } from './proxy/request-path.js';
 import { SERVICE_REQUIRED, billedRequestBody, requestedMaxOutputTokens, type BilledRequestBody } from './requested-service.js';
-import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy } from './health/self-health-error.js';
+import { buildSelfHealthErrorResponse, buildUpstreamRateLimitedResponse, buildUpstreamUnavailableResponse, describeUpstreamError, isUpstreamAccountError, isUpstreamFailureStatus, isVideoDownloadBusy, upstreamBotBlock } from './health/self-health-error.js';
 import type { ServicePerformanceTracker } from './health/service-performance.js';
 import { StreamOutcome } from './health/stream-outcome.js';
 import { routingProtocolForPath, routingProtocolOf, routingRequestOf, routingWireProtocol, ROUTING_PROTOCOLS, type RoutingProtocol } from '@antseed/protocol/routing';
@@ -107,6 +109,11 @@ export function assertSingleRoutingService(providers: readonly Provider[]): void
   }
 }
 
+/** The key under which the same-name check groups one provider's service: the name, case-insensitive, and the service. */
+export function sameNameServiceKey(providerName: string, service: string): string {
+  return `${providerName.toLowerCase()}\u0000${service}`;
+}
+
 /**
  * Upstreams sharing a provider name must announce a service they both list
  * with the same terms: price, API protocols, unit billing models and
@@ -124,9 +131,9 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
         pricing: provider.pricing.services?.[service] ?? provider.pricing.defaults,
         protocols: [...(provider.serviceApiProtocols?.[service] ?? [])].sort(),
         unitBilling: provider.serviceUnitBillingModels?.[service] ?? null,
-        capabilities: provider.serviceCapabilities?.[service] ?? null,
+        capabilities: comparableCapabilities(provider.serviceCapabilities?.[service]),
       });
-      const key = `${provider.name.toLowerCase()}\u0000${service}`;
+      const key = sameNameServiceKey(provider.name, service);
       const first = terms.get(key);
       if (!first) {
         terms.set(key, { provider, terms: announced });
@@ -143,6 +150,20 @@ export function assertSameNameUpstreamsAgree(providers: readonly Provider[]): vo
       }
     }
   }
+}
+
+/**
+ * How the same-name check compares one service's capabilities: JSON with object
+ * keys sorted, and `reasoningEfforts` as a set (signed metadata sorts it too).
+ * Absent and empty lists stay different, and every other array keeps its order.
+ */
+export function sameNameCapabilitiesKey(capabilities: ServiceCapabilities | undefined): string {
+  return canonicalJson(comparableCapabilities(capabilities));
+}
+
+function comparableCapabilities(capabilities: ServiceCapabilities | undefined): ServiceCapabilities | null {
+  const efforts = capabilities?.reasoningEfforts;
+  return efforts ? { ...capabilities, reasoningEfforts: [...efforts].sort() } : capabilities ?? null;
 }
 
 /** JSON with object keys sorted, so equal values compare equal. */
@@ -700,12 +721,19 @@ export class SellerRequestHandler {
           });
           return;
         }
-        if (spm.getReserveMax(oneOff.sessionId) < estimatedRequestCost) {
+        // The opening reserve plus the top-up held for this channel, which is sent once the create is accepted.
+        if (!spm.oneOffChannelCovers(oneOff.sessionId, estimatedRequestCost)) {
           this._sendJsonError(mux, request.requestId, 409, 'one_off_channel_mismatch', 'The payment channel opened for this video does not cover its price');
           return;
         }
         if (!spm.claimOneOffChannel(oneOff.sessionId)) {
           this._sendJsonError(mux, request.requestId, 409, 'one_off_channel_used', 'The payment channel opened for this video was already used');
+          return;
+        }
+        // The rest of the price is locked only once the create is accepted: the buyer's deposits must still cover it.
+        if (!(await spm.fundOneOffCreate(oneOff.sessionId))) {
+          this._closeOneOffBestEffort(oneOff.sessionId, 'deposits do not cover the price');
+          this._sendJsonError(mux, request.requestId, 409, 'one_off_channel_unfunded', 'Your deposits no longer cover the price of this video');
           return;
         }
         oneOffChannelId = oneOff.sessionId;
@@ -1155,11 +1183,12 @@ export class SellerRequestHandler {
           const upstreamError = statusCode >= 400 ? new TextDecoder().decode(upstreamBody.slice(0, 2_000)) : '';
           this._deps.emit('provider:response', { provider, service: requestedModel, statusCode, body: upstreamError, billable: videoRoute?.action !== 'retrieve' });
           const upstreamStatusCode = statusCode;
-          let maskedAs: 'account' | 'self-health' | null = null;
+          let maskedAs: 'account' | 'blocked' | 'self-health' | null = null;
           if (!streamedResponseStarted && isUpstreamAccountError(statusCode, upstreamError)) {
+            // A Cloudflare block is masked too: it refused the seller's request, and its page names the upstream.
+            maskedAs = upstreamBotBlock(statusCode, upstreamError) ? 'blocked' : 'account';
             response = buildUpstreamUnavailableResponse(request.requestId, requestedModel);
             statusCode = response.statusCode;
-            maskedAs = 'account';
           } else if (!streamedResponseStarted && statusCode === 429 && !isVideoDownloadBusy(statusCode, upstreamError)) {
             response = buildUpstreamRateLimitedResponse(request.requestId, requestedModel, takeHeader({ ...response.headers }, 'retry-after'));
           }
@@ -1292,6 +1321,7 @@ export class SellerRequestHandler {
         const latencyMs = finishedAt - startTime;
         // Video jobs are polled and downloaded on their own schedule: their timing says nothing about the model.
         if (!videoRoute && requestedModel !== 'unknown') {
+          streamOutcome.finish(finishedAt);
           const { firstTokenAt } = streamOutcome;
           this._deps.servicePerformance?.record(provider.name, requestedModel, {
             ok: failureMessage === null && !streamOutcome.failed && !isUpstreamFailureStatus(statusCode),
@@ -1503,9 +1533,10 @@ export class SellerRequestHandler {
    * After a video create, save the job's owner and its price (charged later,
    * when the buyer downloads the video) against the job's one-off channel.
    * Returns the reply to send: the provider's reply, or a 503 if the job could
-   * not be saved, so no job is handed out that could never be charged. When
-   * no job was accepted, the one-off channel is closed at once so the buyer
-   * gets back everything but the already-settled serious fee.
+   * not be saved, so no job is handed out that could never be charged. Only
+   * an accepted, recorded job tops up its one-off channel (settling the
+   * serious fee); when no job was accepted, the channel is closed at once at
+   * 0, so the buyer gets back the whole reserve.
    */
   private _acceptVideoCreate(
     route: NativeVideoRoute,
@@ -1530,6 +1561,16 @@ export class SellerRequestHandler {
     const charge: PendingResourceCharge | undefined = billing && channelId && billing.costUsdc > 0n
       ? { channelId, service, amount: billing.costUsdc, billingUsage: billing.billingUsage, ...(durationSeconds ? { durationSeconds } : {}) }
       : undefined;
+    // A channel closed under the running create (a restart, a close elsewhere) could never charge this job.
+    if (charge && this._deps.sellerPaymentManager && !this._deps.sellerPaymentManager.oneOffCreateAcceptable(charge.channelId)) {
+      debugWarn(`[SellerHandler] Video job ${resourceId} accepted on a one-off channel that is no longer open; not handing it out`);
+      return {
+        requestId: request.requestId,
+        statusCode: 503,
+        headers: { 'content-type': 'application/json' },
+        body: new TextEncoder().encode(JSON.stringify({ error: { code: 'one_off_channel_closed', message: 'The payment channel for this video closed before the job started' } })),
+      };
+    }
     try {
       this._deps.resourceOwnershipStore?.recordAcceptedCreate(route.protocol, resourceId, buyerPeerId.toLowerCase(), charge);
       if (charge) this._deps.sellerPaymentManager?.markOneOffCreateAccepted(charge.channelId);
@@ -1944,13 +1985,13 @@ export class SellerRequestHandler {
       const cap = await channelsClient?.getFirstSignCap();
       if (cap != null && cap > 0n) firstSignCap = cap;
     } catch (err) {
-      debugWarn(`[SellerHandler] Failed to read first-sign cap; using ${firstSignCap}: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[SellerHandler] Failed to read first-sign cap; using ${firstSignCap}: ${formatRpcErrorForLog(err)}`);
     }
     try {
       const configured = await channelsClient?.getTopUpSettledThresholdBps();
       if (configured != null && configured > 0n && configured <= 10_000n) thresholdBps = configured;
     } catch (err) {
-      debugWarn(`[SellerHandler] Failed to read top-up threshold; using ${thresholdBps}: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[SellerHandler] Failed to read top-up threshold; using ${thresholdBps}: ${formatRpcErrorForLog(err)}`);
     }
     return computeOneOffChannelPlan(requestCost, firstSignCap, thresholdBps);
   }

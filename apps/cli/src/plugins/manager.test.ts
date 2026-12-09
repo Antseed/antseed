@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { normalizePluginInstallError, npmCommand, npmInvocation } from './manager.js'
+import { normalizePluginInstallError, npmCommand, npmInvocation, pluginInstallArgs } from './manager.js'
+import { hostPeerInstallSpecs } from './bundled-versions.js'
 
 test('normalizePluginInstallError explains when npm is unavailable', () => {
   const error = Object.assign(new Error('spawn npm ENOENT'), { code: 'ENOENT' })
@@ -45,4 +46,21 @@ test('a package spec reaches npm exactly as given', () => {
     file: npm.file,
     args: [...npm.leadingArgs, 'install', '--ignore-scripts', spec],
   })
+})
+
+test('a plugin install names the CLI\'s own @antseed/node so npm cannot resolve the open peer range to the newest release', () => {
+  assert.deepEqual(
+    pluginInstallArgs('@antseed/router-local@latest', hostPeerInstallSpecs('0.2.124')),
+    ['install', '--ignore-scripts', '@antseed/router-local@latest', '@antseed/node@0.2.124'],
+  )
+})
+
+test('a plugin install falls back to npm peer resolution when the CLI\'s node version is unknown', () => {
+  assert.deepEqual(hostPeerInstallSpecs(null), [])
+  assert.deepEqual(pluginInstallArgs('@antseed/router-local@latest', hostPeerInstallSpecs(null)), ['install', '--ignore-scripts', '@antseed/router-local@latest'])
+})
+
+test('the CLI reads its own bundled @antseed/node version for plugin installs', () => {
+  const [spec] = hostPeerInstallSpecs()
+  assert.match(spec ?? '', /^@antseed\/node@\d+\.\d+\.\d+/)
 })
