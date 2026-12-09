@@ -414,9 +414,8 @@ test('the repository\'s own workspace file and lockfiles pass the YAML and regis
 
 test('the npm lockfiles CI installs from must fetch registry packages by their own name and version, for every author', () => {
   const path = 'scripts/pr-guard/package-lock.json';
-  const lock = (entry) => JSON.stringify({ lockfileVersion: 3, packages: { '': { dependencies: { yaml: '2.9.1' } }, ...entry } });
+  const lock = (entry) => ({ lockfileVersion: 3, packages: { '': { dependencies: { yaml: '2.9.1' } }, ...entry } });
   const yaml = { version: '2.9.1', resolved: 'https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz', integrity: 'sha512-y' };
-  const base = lock({ 'node_modules/yaml': yaml });
   const wrongTarball = "does not fetch yaml@2.9.1 from the registry's https://registry.npmjs.org/yaml/-/yaml-2.9.1.tgz";
   for (const [head, message] of [
     [lock({ 'node_modules/yaml': { ...yaml, resolved: 'https://mirror.example/yaml-2.9.1.tgz' } }), wrongTarball],
@@ -428,7 +427,7 @@ test('the npm lockfiles CI installs from must fetch registry packages by their o
     ['{ not json', "can't be read, so where its packages come from can't be checked"],
   ]) {
     const files = [changed(path)];
-    const refs = { base: { [path]: base }, head: { [path]: head } };
+    const refs = { head: { [path]: head } };
     for (const external of [true, false]) assert.deepEqual(messages(reviewAs(external, files, refs).failures), [message], `${message} (external: ${external})`);
   }
   const mirrored = lock({ 'node_modules/yaml': { ...yaml, resolved: 'https://mirror.example/yaml-2.9.1.tgz' } });
@@ -439,7 +438,7 @@ test('the npm lockfiles CI installs from must fetch registry packages by their o
     }
   }
   const scoped = { version: '1.0.0', resolved: 'https://registry.npmjs.org/@scope/b/-/b-1.0.0.tgz', integrity: 'sha512-b' };
-  assert.deepEqual(npmLockfileEntries(path, JSON.parse(lock({ 'node_modules/yaml': yaml, 'node_modules/yaml/node_modules/@scope/b': scoped }))), []);
+  assert.deepEqual(npmLockfileEntries(path, lock({ 'node_modules/yaml': yaml, 'node_modules/yaml/node_modules/@scope/b': scoped })), []);
 });
 
 test('rejected lockfile URLs and package keys are omitted from annotations and the job summary', () => {

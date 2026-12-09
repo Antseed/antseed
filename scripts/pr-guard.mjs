@@ -175,6 +175,9 @@ export function hiddenCharacters(file) {
     .map(({ line }) => ({ path: file.path, line, message: 'adds a bidirectional or zero-width Unicode character' }));
 }
 
+/** A YAML file that can't be read or parsed: no documents, nothing in it to read differently. */
+const unreadableYaml = () => ({ documents: null, problems: [] });
+
 /** The documents of a YAML file, with Maps for mappings, and what in it another YAML parser, such as pnpm's, could
  * read differently: { documents, problems }. `documents` is null when the file can't be parsed. */
 export function readYaml(source, YAML) {
@@ -187,12 +190,12 @@ export function readYaml(source, YAML) {
     const documents = [];
     const stream = YAML.parseAllDocuments(source, { uniqueKeys: true, merge: false });
     // With no document in it, the stream itself carries the parse errors.
-    if (stream.errors?.length || stream.warnings?.length) return { documents: null, problems: [] };
+    if (stream.errors?.length || stream.warnings?.length) return unreadableYaml();
     for (const doc of stream) {
       for (const error of [...doc.errors, ...doc.warnings]) {
         // pnpm reads a key longer than YAML's 1024-character limit as written, and so does this parser.
         if (error.code === 'KEY_OVER_1024_CHARS') continue;
-        if (error.code !== 'DUPLICATE_KEY') return { documents: null, problems: [] };
+        if (error.code !== 'DUPLICATE_KEY') return unreadableYaml();
         problems.add('a duplicate key');
       }
       YAML.visit(doc, {
@@ -210,7 +213,7 @@ export function readYaml(source, YAML) {
     }
     return { documents, problems: [...problems] };
   } catch {
-    return { documents: null, problems: [] };
+    return unreadableYaml();
   }
 }
 
@@ -225,9 +228,9 @@ export function workspaceSettingChanges(before, after) {
 const registryTarball = (name, version) => `${ALLOWED_REGISTRY}${name}/-/${name.split('/').pop()}-${version}.tgz`;
 
 /** Why a tarball URL does not match the registry's canonical URL for a package, or undefined. */
-function tarballProblem(id, match, actual) {
-  const expected = registryTarball(match[1], match[2]);
-  return actual !== expected ? `does not fetch ${id} from the registry's ${expected}` : undefined;
+function tarballProblem([, name, version], actual) {
+  const expected = registryTarball(name, version);
+  return actual !== expected ? `does not fetch ${name}@${version} from the registry's ${expected}` : undefined;
 }
 
 /** Why a lockfile integrity field is missing or empty, or undefined. */
@@ -245,7 +248,7 @@ function registryEntryProblem(id, entry) {
   if (integrityError) return integrityError;
   const tarball = resolution.get('tarball');
   if (tarball === undefined) return undefined;
-  return tarballProblem(id, match, tarball);
+  return tarballProblem(match, tarball);
 }
 
 /** Lockfile packages that don't come from the npm registry by their own name and version. pnpm fetches a package
@@ -275,7 +278,7 @@ export function npmLockfileEntries(path, lock) {
     const id = `${key.replace(/^(.*\/)?node_modules\//, '')}@${entry?.version}`;
     const match = key.startsWith('node_modules/') ? id.match(REGISTRY_KEY) : null;
     if (!match) { out.push({ path, message: 'has an entry that is not a registry package name and version' }); continue; }
-    const problem = tarballProblem(id, match, entry.resolved) ?? integrityProblem(id, entry.integrity);
+    const problem = tarballProblem(match, entry.resolved) ?? integrityProblem(id, entry.integrity);
     if (problem) out.push({ path, message: problem });
   }
   return out;
@@ -356,7 +359,7 @@ function yamlInterpretationFinding(path, { problems }, extraProblem) {
 function workspaceFindings({ before, after }) {
   // The settings mapping: empty for a missing or empty file, null for one that isn't a mapping or can't be parsed.
   const settings = (parsed) => {
-    if (!parsed?.documents) return null;
+    if (!parsed.documents) return null;
     const [doc] = parsed.documents;
     if (doc === undefined || doc === null) return new Map();
     return doc instanceof Map ? doc : null;
@@ -375,7 +378,7 @@ function workspaceFindings({ before, after }) {
  * pnpm and config dependencies. */
 function lockfileFindings({ before, after }) {
   // A lockfile that is there must be readable: at least one document, and every document a mapping.
-  const unusable = (parsed) => !parsed?.documents
+  const unusable = (parsed) => !parsed.documents
     || (!parsed.absent && (!parsed.documents.length || parsed.documents.some((doc) => !(doc instanceof Map))));
   if (unusable(after)) return { failures: [{ path: LOCKFILE, message: "can't be read, so where its packages come from can't be checked" }], install: [] };
   const failures = [];
@@ -384,22 +387,22 @@ function lockfileFindings({ before, after }) {
   failures.push(...lockfileEntries(LOCKFILE, after.documents));
   // Every document but the last pins the pnpm version and config dependencies; the last is the dependency tree.
   const pinned = (parsed) => parsed.documents.slice(0, -1);
-  const install = before?.documents && isDeepStrictEqual(pinned(before), pinned(after)) ? []
+  const install = before.documents && isDeepStrictEqual(pinned(before), pinned(after)) ? []
     : [{ path: LOCKFILE, message: 'changes its first document, which pins the pnpm version and config dependencies' }];
   return { failures, install };
 }
 
 /** A root pnpm YAML file at both ends: before is what the base branch has; after is absent if the file left this path,
- * and null if it can't be checked (a symlink, or a file that can't be parsed). */
+ * and unreadable if it can't be checked (a symlink, or a file that can't be parsed). */
 function readYamlChange(file, path, { read, yaml, base, head }) {
   const readYamlAt = (ref) => {
     const source = read(ref, path);
-    return source === null ? null : readYaml(source, yaml);
+    return source === null ? unreadableYaml() : readYaml(source, yaml);
   };
   const before = file.status === 'added' ? NO_FILE() : readYamlAt(base);
   let after;
   if (file.status === 'deleted' || file.path !== path) after = NO_FILE();
-  else if (file.symlink) after = null;
+  else if (file.symlink) after = unreadableYaml();
   else after = readYamlAt(head);
   return { before, after };
 }
@@ -442,19 +445,16 @@ export function review({ files, read, yaml, base, head, external }) {
     installFindings.push(...pnpm.install);
 
     // A package.json deleted or renamed away no longer pins anything at its path.
-    const gone = file.status === 'deleted' ? file.path : renamedFrom;
-    if (gone && PACKAGE_JSON.test(gone)) {
-      installFindings.push(...packageManagerChanges(gone, readJson(base, gone), null));
+    const deleted = file.status === 'deleted';
+    const removedPath = deleted ? file.path : renamedFrom;
+    if (removedPath) {
+      if (PACKAGE_JSON.test(removedPath)) {
+        installFindings.push(...packageManagerChanges(removedPath, readJson(base, removedPath), null));
+      }
+      const area = sensitiveArea(removedPath);
+      if (area) warnings.push({ path: removedPath, message: `${deleted ? 'deletes' : 'renames away'} ${area}` });
     }
-    if (renamedFrom) {
-      const area = sensitiveArea(renamedFrom);
-      if (area) warnings.push({ path: renamedFrom, message: `renames away ${area}` });
-    }
-    if (file.status === 'deleted') {
-      const area = sensitiveArea(file.path);
-      if (area) warnings.push({ path: file.path, message: `deletes ${area}` });
-      continue;
-    }
+    if (deleted) continue;
     failures.push(...hiddenCharacters(file));
     if (NPM_LOCKFILES.test(file.path)) failures.push(...npmLockfileEntries(file.path, readJson(head, file.path)));
     if (PACKAGE_JSON.test(file.path)) {
