@@ -8146,6 +8146,73 @@ test('when two sellers answer buffered empty in one request, both are remembered
   assert.deepEqual(attempts, [extra.peerId])
 })
 
+test('empty-answer avoidance keeps a seller ahead of a rate-limited seller', async () => {
+  const clock = makeTestClock()
+  const { cheap, pricier, extra } = makeModelSellers()
+  // Case 1: three sellers — cheap gets a long retry-after, pricier answers conversation-1 empty,
+  // extra is ready. Order on the next turn must be [extra, pricier, cheap], never pushing
+  // pricier behind rate-limited cheap.
+  const proxy3 = makeBuyerProxyWithPeers([cheap, pricier, extra], [cheap, pricier, extra], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts3: string[] = []
+  let failAll3 = false
+  ;(proxy3 as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts3.push(peer.peerId)
+    if (failAll3) return jsonResponse(request.requestId, 503, { error: { message: 'busy' } })
+    if (peer.peerId === cheap.peerId) return tooManyRequests(request.requestId, '600')
+    return jsonResponse(request.requestId, 200, answer('ok'))
+  }
+  assert.equal((await invokeProxy(proxy3, makeProxyRequest({
+    path: '/v1/chat/completions',
+    body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] },
+  }))).statusCode, 200)
+  assert.deepEqual(attempts3, [cheap.peerId, pricier.peerId])
+
+  attempts3.length = 0
+  ;(proxy3 as any)._node.sendRequestStream = streamingSellers(attempts3, () => emptyChatStream())
+  assert.equal(await turnEnd(proxy3, { key: 'conversation-1' }), 'response.failed')
+  assert.deepEqual(attempts3, [pricier.peerId])
+
+  attempts3.length = 0
+  failAll3 = true
+  clock.advance(1_000)
+  await invokeProxy(proxy3, makeProxyRequest({
+    path: '/v1/chat/completions',
+    body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }], prompt_cache_key: 'conversation-1' },
+  }))
+  assert.deepEqual(attempts3, [extra.peerId, pricier.peerId, cheap.peerId])
+
+  // Case 2: two sellers — cheap gets a long retry-after, pricier answers conversation-1 empty.
+  // No other ready seller exists, so pricier stays ahead of rate-limited cheap.
+  const proxy2 = makeBuyerProxyWithPeers([cheap, pricier], [cheap, pricier], permissiveRouter(), clock.now, priceAndTrustPreferences)
+  const attempts2: string[] = []
+  let failAll2 = false
+  ;(proxy2 as any)._node.sendRequest = async (peer: PeerInfo, request: SerializedHttpRequest) => {
+    attempts2.push(peer.peerId)
+    if (failAll2) return jsonResponse(request.requestId, 503, { error: { message: 'busy' } })
+    if (peer.peerId === cheap.peerId) return tooManyRequests(request.requestId, '600')
+    return jsonResponse(request.requestId, 200, answer('ok'))
+  }
+  assert.equal((await invokeProxy(proxy2, makeProxyRequest({
+    path: '/v1/chat/completions',
+    body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }] },
+  }))).statusCode, 200)
+  assert.deepEqual(attempts2, [cheap.peerId, pricier.peerId])
+
+  attempts2.length = 0
+  ;(proxy2 as any)._node.sendRequestStream = streamingSellers(attempts2, () => emptyChatStream())
+  assert.equal(await turnEnd(proxy2, { key: 'conversation-1' }), 'response.failed')
+  assert.deepEqual(attempts2, [pricier.peerId])
+
+  attempts2.length = 0
+  failAll2 = true
+  clock.advance(1_000)
+  await invokeProxy(proxy2, makeProxyRequest({
+    path: '/v1/chat/completions',
+    body: { model: 'gpt-5', messages: [{ role: 'user', content: 'hi' }], prompt_cache_key: 'conversation-1' },
+  }))
+  assert.deepEqual(attempts2, [pricier.peerId, cheap.peerId])
+})
+
 test('a buffered Chat reply with empty choices translated to Messages fails over to the next seller', async () => {
   const clock = makeTestClock()
   const { cheap, pricier } = makeModelSellers()

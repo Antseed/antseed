@@ -2361,11 +2361,12 @@ export class BuyerProxy {
     }
     // The client is likely asking again because these sellers just answered it
     // with nothing; affinity would send the retry straight back to one. They go
-    // after the other ready sellers (before any cooling down or failing). Like
-    // affinity, this yields to an explicit per-model route.
+    // after the other ready sellers (before any cooling down, rate-limited or failing).
+    // Like affinity, this yields to an explicit per-model route.
     const movedBack = new Set<(typeof candidates)[number]>()
     if (avoidPeerIds?.size && !hasExplicitModelRoute) {
-      const isReady = (candidate: (typeof candidates)[number]): boolean => !isCooling(candidate) && !healthOf(candidate).unhealthy
+      const isReady = (candidate: (typeof candidates)[number]): boolean =>
+        !isCooling(candidate) && !healthOf(candidate).unhealthy && !isRateLimited(candidate)
       for (const candidate of candidates) {
         if (avoidPeerIds.has(candidate.peer.peerId.toLowerCase()) && isReady(candidate)) movedBack.add(candidate)
       }
