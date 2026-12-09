@@ -147,6 +147,7 @@ test('markPeerAnswered stamps lastSuccessAt without clearing the streak or coold
   assert.equal(reached.lastSuccessAt, answeredAt)
   assert.equal(reached.failureStreak, cooling.failureStreak)
   assert.equal(reached.cooldownUntil, cooling.cooldownUntil)
+  assert.equal(isCoolingDown(reached, answeredAt), true)
 })
 
 test('a failure during a cooldown that outlasts the window continues the streak', () => {
