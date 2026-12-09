@@ -18,7 +18,6 @@ export function isResponsesToolCallType(type: unknown): boolean {
 }
 /** What ends a run of plain string characters: the closing quote, an escape, or a control character (no JSON string has one raw). */
 const STRING_SPECIAL = /["\\\u0000-\u001f]/g
-const NON_WHITESPACE = /\S/g
 /** A JSON escape. */
 const JSON_ESCAPE = /^\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})$/
 const JSON_LITERALS = new Set(['true', 'false', 'null'])
@@ -82,7 +81,9 @@ function decodeJsonEscape(escape: string): string {
 
 /** The containers an oversized event is followed into: deep enough for a choice, a Responses output item and their fields. */
 const MAX_TRACKED_DEPTH = 4
-/** The most raw characters of a key or of a string value read for `OverflowEventFields`; a longer one matches nothing. */
+/** The deepest container nesting `JsonGrammar` validates; deeper JSON is marked unreadable so memory stays bounded. */
+const MAX_GRAMMAR_DEPTH = 4096
+/** The most decoded characters of a key or of a string value read for `OverflowEventFields`; a longer one matches nothing. */
 const MAX_FIELD_VALUE_CHARS = 64
 /** The most characters of a number or literal kept: enough for a choice's `index` and for any literal. */
 const MAX_SCALAR_CHARS = 32
@@ -149,7 +150,7 @@ type Expected = 'value' | 'value-or-close' | 'key-or-close' | 'key' | 'colon' | 
 /**
  * JSON's grammar, checked a token at a time: which token may follow which, in
  * which container. Each method takes one token and says whether it may come
- * there. Its memory grows only with how deep the text nests, a bit a level.
+ * there. Its memory grows a bit a level up to `MAX_GRAMMAR_DEPTH` (512 bytes).
  */
 class JsonGrammar {
   private expected: Expected = 'value'
@@ -174,10 +175,10 @@ class JsonGrammar {
   }
 
   open(object: boolean): boolean {
-    if (!this.valueDue()) return false
+    if (!this.valueDue() || this.depth >= MAX_GRAMMAR_DEPTH) return false
     const at = this.depth
     if (at >> 3 === this.kinds.length) {
-      const grown = new Uint8Array(this.kinds.length * 2)
+      const grown = new Uint8Array(Math.min(this.kinds.length * 2, MAX_GRAMMAR_DEPTH >> 3))
       grown.set(this.kinds)
       this.kinds = grown
     }
@@ -226,8 +227,7 @@ class JsonGrammar {
 
 /**
  * The data of one SSE event too long to keep whole (a Responses API last
- * event repeats the whole answer), read to its end in memory that does not
- * grow with its length (only with how deep it nests, a bit a level), in one
+ * event repeats the whole answer), read to its end in bounded memory, in one
  * pass:
  *
  * - `output` is the same JSON with every string cut to its first
@@ -267,7 +267,7 @@ export class OverflowJsonCompactor {
   private keptHasNonWhitespace = false
   private discardedHasNonWhitespace = false
   private lastKeptHighSurrogate = false
-  /** The current string, raw, while it may be a key or value `fields` reads; null past `MAX_FIELD_VALUE_CHARS` or when none is. */
+  /** The current string, decoded, while it may be a key or value `fields` reads; null past `MAX_FIELD_VALUE_CHARS`, on invalid syntax, or when none is. */
   private stringHead: string | null = null
   /** The open containers down to `MAX_TRACKED_DEPTH`; deeper ones are only counted. */
   private readonly frames: Frame[] = []
@@ -295,7 +295,9 @@ export class OverflowJsonCompactor {
         this.escape += text[i]!
         i += 1
         if ((this.escape.length === 2 && this.escape[1] !== 'u') || this.escape.length === 6) {
-          this.check(JSON_ESCAPE.test(this.escape))
+          const valid = JSON_ESCAPE.test(this.escape)
+          this.check(valid)
+          if (!valid) this.stringHead = null
           this.stringUnit(this.escape, decodeJsonEscape(this.escape))
           this.escape = ''
         }
@@ -310,7 +312,10 @@ export class OverflowJsonCompactor {
       i = stop + 1
       if (special[0] === '"') this.closeString()
       else if (special[0] === '\\') this.escape = '\\'
-      else this.fail()
+      else {
+        this.fail()
+        this.stringHead = null
+      }
     }
   }
 
@@ -495,18 +500,10 @@ export class OverflowJsonCompactor {
     if (!this.keptHasNonWhitespace && this.discardedHasNonWhitespace) this.emit('x')
     this.emit('"')
     this.inString = false
-    const head = this.stringHead
+    const value = this.stringHead
     this.stringHead = null
     const frame = this.tracked()
     if (!frame) return
-    let value: string | null = null
-    if (head !== null) {
-      try {
-        value = JSON.parse(`"${head}"`) as string
-      } catch {
-        // Not a valid string: it matches nothing.
-      }
-    }
     if (frame.object && frame.expectKey) {
       frame.key = value ?? UNREAD_KEY
       frame.expectKey = false
@@ -546,7 +543,7 @@ export class OverflowJsonCompactor {
     return this.frames.length === 4 && this.inResponseOutput() && this.frames[3]!.object
   }
 
-  /** Raw characters of the current string, kept for `fields` while short. */
+  /** Decoded characters of the current string, kept for `fields` while short. */
   private headText(text: string): void {
     if (this.stringHead === null) return
     this.stringHead = this.stringHead.length + text.length <= MAX_FIELD_VALUE_CHARS ? this.stringHead + text : null
@@ -555,6 +552,7 @@ export class OverflowJsonCompactor {
   /** `text[start, stop)`: plain string characters. */
   private stringRun(text: string, start: number, stop: number): void {
     if (this.stringHead !== null) this.headText(text.slice(start, Math.min(stop, start + MAX_FIELD_VALUE_CHARS + 1)))
+    if (this.overflowed || this.skipDepth !== null) return
     let keepEnd = Math.min(stop, start + Math.max(0, MAX_COMPACT_STRING_CHARS - this.kept))
     // Never split a surrogate pair at the cut.
     const pairOpen = keepEnd > start ? isHighSurrogate(text.charCodeAt(keepEnd - 1)) : this.lastKeptHighSurrogate
@@ -568,18 +566,16 @@ export class OverflowJsonCompactor {
     }
     if (keepEnd < stop) {
       this.lastKeptHighSurrogate = false
-      if (!this.keptHasNonWhitespace && !this.discardedHasNonWhitespace) {
-        // The quote or backslash at `stop` is not whitespace, so this never reads past it.
-        NON_WHITESPACE.lastIndex = keepEnd
-        const found = NON_WHITESPACE.exec(text)
-        if (found && found.index < stop) this.discardedHasNonWhitespace = true
+      if (!this.keptHasNonWhitespace && !this.discardedHasNonWhitespace && /\S/.test(text.slice(keepEnd, stop))) {
+        this.discardedHasNonWhitespace = true
       }
     }
   }
 
   /** One escape in a string, kept whole or not at all. */
   private stringUnit(escape: string, decoded: string): void {
-    this.headText(escape)
+    this.headText(decoded)
+    if (this.overflowed || this.skipDepth !== null) return
     const code = decoded.charCodeAt(0)
     const visible = !/\s/.test(decoded)
     if (this.kept < MAX_COMPACT_STRING_CHARS || (this.lastKeptHighSurrogate && isLowSurrogate(code))) {

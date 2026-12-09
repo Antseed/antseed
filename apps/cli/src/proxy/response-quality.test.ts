@@ -751,3 +751,44 @@ test('a reply sent over the streaming transport that is one JSON body is read as
   assert.equal(lines.isEmpty, true)
   assert.equal(lines.finishReason, 'stop')
 })
+
+test('an oversized string with raw whitespace control characters is scanned in linear time', () => {
+  const deltas = namedFrame({ type: 'response.output_text.delta', delta: 'hi' })
+  for (const control of ['\t', '\v', '\f']) {
+    const body = deltas + `data: {"type":"response.completed","pad":"${' '.repeat(200)}${(` ${control}`).repeat(100_000)}","response":{"status":"completed","output":[]}}\n\n`
+    const startedAt = performance.now()
+    const summary = summarize(body)
+    const elapsedMs = performance.now() - startedAt
+    assert.equal(summary.streamState, 'unfinished', `control 0x${control.charCodeAt(0).toString(16)}`)
+    assert.ok(elapsedMs < 1_000, `expected linear scan (<1000 ms), took ${elapsedMs.toFixed(1)} ms`)
+  }
+})
+
+test('an oversized event decodes Unicode-escaped keys and terminal types before capping their length', () => {
+  const escapeAll = (text: string) => [...text].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`).join('')
+  const deltas = namedFrame({ type: 'response.output_text.delta', delta: 'hi' })
+  const output = JSON.stringify(extraMeta(20_000))
+  const completed = `{"${escapeAll('type')}":"${escapeAll('response.completed')}","response":{"status":"completed","output":${output}}}`
+  const summary = summarize(deltas + `data: ${completed}\n\n`)
+  assert.equal(summary.streamState, 'answered')
+  assert.equal(summary.finishReason, 'stop')
+  const failed = `{"${escapeAll('type')}":"${escapeAll('response.failed')}","response":{"status":"failed","output":${output}}}`
+  assert.equal(summarize(deltas + `data: ${failed}\n\n`).hasError, true)
+})
+
+test('an oversized event deeper than the nesting cap does not end the stream', () => {
+  const deltas = namedFrame({ type: 'response.output_text.delta', delta: 'hi' })
+  const depth = 5_000
+  const deep = `{"type":"response.completed","deep":${'['.repeat(depth)}${']'.repeat(depth)},"response":{"status":"completed","output":${JSON.stringify(extraMeta(20_000))}}}`
+  const summary = summarize(deltas + `data: ${deep}\n\n`, 4096)
+  assert.equal(summary.streamState, 'unfinished')
+  assert.equal(summary.finishReason, 'unknown')
+})
+
+test('an oversized non-object or malformed key does not fake an end signal or error', () => {
+  const deltas = namedFrame({ type: 'response.output_text.delta', delta: 'hi' })
+  const paddedDone = deltas + `data: ${' '.repeat(70 * 1024)}[ D O N E ]\n\n`
+  assert.equal(summarize(paddedDone).streamState, 'unfinished')
+  const brokenKey = deltas + `data: {"er\u0001ror":{"message":"boom"},"pad":"${'x'.repeat(70 * 1024)}"}\n\n`
+  assert.equal(summarize(brokenKey).hasError, false)
+})

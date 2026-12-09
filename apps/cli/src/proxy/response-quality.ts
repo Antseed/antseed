@@ -582,7 +582,7 @@ export class SseStreamTracker {
     // A compacted object that is not one whole object (cut off, not valid JSON, or with more after it) is not JSON.
     if (compactor?.fields.isObject && !compactor.fields.closedObject) return null
     const payload = (compactor ? compactor.output : this.data.text).trim()
-    if (payload === '[DONE]') return { kind: 'done' }
+    if (!compactor && payload === '[DONE]') return { kind: 'done' }
     // Not JSON: judge on the rest.
     const event = parseObject(payload)
     return event ? { kind: 'json', event } : null
