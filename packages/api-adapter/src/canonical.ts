@@ -267,6 +267,18 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
 ): Record<string, unknown> {
   const input: unknown[] = [];
 
+  // A translated system prompt opens `input` as a developer message, the way Codex sends one, not as
+  // `instructions`: a Responses backend may leave `instructions` out of the prompt it caches (the
+  // Codex backend does on newer models), and then no turn after the first ever reads from the cache.
+  // Any Responses endpoint reads a leading developer message as the system prompt.
+  if (request.instructions !== undefined && request.instructions.length > 0) {
+    input.push({
+      type: 'message',
+      role: 'developer',
+      content: renderCanonicalContentToOpenAIResponses([{ type: 'text', text: request.instructions }], 'developer'),
+    });
+  }
+
   for (const item of request.input) {
     if (item.type === 'message') {
       input.push({
@@ -298,7 +310,6 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   const body: Record<string, unknown> = {
     ...(request.model ? { model: request.model } : {}),
     input,
-    ...(request.instructions !== undefined ? { instructions: request.instructions } : {}),
     stream: request.stream,
   };
   if (typeof request.maxOutputTokens === 'number') body.max_output_tokens = request.maxOutputTokens;
@@ -993,7 +1004,7 @@ function renderCanonicalContentToOpenAIChat(content: CanonicalContentPart[]): st
   return rendered;
 }
 
-function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[], role: 'user' | 'assistant'): unknown[] {
+function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[], role: 'user' | 'assistant' | 'developer'): unknown[] {
   const textType = role === 'assistant' ? 'output_text' : 'input_text';
   const rendered: unknown[] = [];
   for (const part of content) {

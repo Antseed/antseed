@@ -35,7 +35,10 @@ if [ -z "$got" ]; then
   exit 1
 fi
 
-perl -0pi -e 's/hash = "sha256-[A-Za-z0-9+\/=]+";/hash = "'"$got"'";/' "$FLAKE"
+# Pass the hash through the environment: SRI hashes are base64 and may contain "/",
+# which would end the s/// replacement if it were interpolated into the perl source.
+GOT="$got" perl -0pi -e 's/hash = "sha256-[A-Za-z0-9+\/=]+";/hash = "$ENV{GOT}";/' "$FLAKE"
+grep -qF "hash = \"$got\";" "$FLAKE" || { echo "error: could not write the hash into $FLAKE" >&2; exit 1; }
 echo "Updated pnpmDeps hash in $FLAKE: $got"
 
 echo "Verifying with a full build..."

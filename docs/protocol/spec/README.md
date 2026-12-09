@@ -1,6 +1,6 @@
 # Antseed Network Protocol Specification
 
-**Version:** 1.9 (current discovery metadata format uses `METADATA_VERSION = 12`)
+**Version:** 1.9 (current discovery metadata format: [`METADATA_VERSION`](01-discovery.md#metadata-version))
 
 ## Overview
 

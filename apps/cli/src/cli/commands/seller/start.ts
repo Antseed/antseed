@@ -30,17 +30,21 @@ import {
   type Prover,
   type ConfigField,
   type ReserveFailure,
+  type SweepRelayFailure,
   resolveChainConfig,
   loadOrCreateIdentity,
 } from '@antseed/node'
 import type { PaymentConfig } from '@antseed/node/payments'
-import { checkSellerReadiness, DEFAULT_MIN_SETTLE_DELTA_STR, probeRpcEndpoint } from '@antseed/node/payments'
+import { checkSellerReadiness, DEFAULT_MIN_SETTLE_DELTA_STR, probeRpcEndpoint, redactRpcUrls } from '@antseed/node/payments'
 import {
   ANTSEED_BASE_RPC_URL_ENV,
   createIdentityClient,
   createStakingClient,
+  parseUsdcToBaseUnits,
   requireCryptoConfig,
+  resolveBaseFallbackRpcUrls,
   resolveBaseRpcUrlOverride,
+  type CryptoConfigOverrides,
 } from '../../payment-utils.js'
 import type { AntseedConfig, SellerCLIConfig, SellerProviderConfig } from '../../../config/types.js'
 import { ANTSEED_VERIFIER_SDKS_ENV, buildVerifierCapabilities, normalizeVerifierIds } from '../../../plugins/verifier.js'
@@ -56,7 +60,8 @@ import { UNIT_BILLING_MODELS_CONFIG_FIELD } from '@antseed/provider-core'
 import { AntAgentProvider, loadAntAgent, type AntAgentDefinition } from '@antseed/ant-agent'
 import { resolvePluginPackage } from '../../../plugins/registry.js'
 import { startupReachabilityWarning } from './reachability.js'
-import { initializeProvider } from './provider-init.js'
+import { fillProviders, initializeProvider } from './provider-init.js'
+import { restoreDivergedCapabilities } from './same-name-capabilities.js'
 import { redact, redactUrlsIn, sharedChainProvider } from '../../../proxy/chain-rpc.js'
 import { rpcUsage, withRpcSource } from '../../../proxy/rpc-sources.js'
 import { DEFAULT_LOW_BALANCE_USD, SellerAlerts } from '../../../seller-alerts/alerts.js'
@@ -147,6 +152,16 @@ export function describeBaseRpc(rpcUrl: string, source: 'runtime override' | 'co
   return lines
 }
 
+/** What the unreachable-RPC failure shows: the primary's redacted origin and the number of fallbacks, never a fallback, which can be a secret. */
+export interface UnreachableRpcSummary {
+  primaryDisplay: string
+  fallbackCount: number
+}
+
+export function summarizeUnreachableRpc(urls: string[]): UnreachableRpcSummary {
+  return { primaryDisplay: redact(urls[0] ?? ''), fallbackCount: Math.max(0, urls.length - 1) }
+}
+
 /**
  * Gate `antseed seller start` on required prerequisites:
  *   1. At least one service is configured for the selected provider.
@@ -165,9 +180,9 @@ export async function assertSellerPrerequisites(input: {
   paymentsEnabled: boolean
   runtimePricingOverride: boolean
   skipChainChecks: boolean
-  baseRpcUrlOverride?: string
+  rpcOverrides?: CryptoConfigOverrides
   /** Set when the startup probe got no answer from any RPC: the chain checks fail without querying. */
-  unreachableRpc?: { urls: string[]; pricedServiceIds: string[] }
+  unreachableRpc?: UnreachableRpcSummary & { pricedServiceIds: string[] }
 }): Promise<void> {
   const {
     dataDir,
@@ -177,7 +192,7 @@ export async function assertSellerPrerequisites(input: {
     paymentsEnabled,
     runtimePricingOverride,
     skipChainChecks,
-    baseRpcUrlOverride,
+    rpcOverrides,
     unreachableRpc,
   } = input
 
@@ -207,19 +222,22 @@ export async function assertSellerPrerequisites(input: {
   }
 
   // 3. On-chain readiness — only when payments are actually on.
-  if (paymentsEnabled && config.payments.crypto && !skipChainChecks && unreachableRpc) {
+  const shouldCheckChain = paymentsEnabled && Boolean(config.payments.crypto) && !skipChainChecks
+  if (shouldCheckChain && unreachableRpc) {
     // A priced seller must not fall back to serving for free: fail closed.
+    const { primaryDisplay, fallbackCount } = unreachableRpc
+    const fallbackSummary = fallbackCount > 0 ? ` and ${fallbackCount} fallback${fallbackCount === 1 ? '' : 's'}` : ''
     failures.push({
       title: 'Base RPC unreachable',
-      detail: `No answer from ${unreachableRpc.urls.map(redact).join(', ')} after ${RPC_PROBE_ATTEMPTS} tries (${RPC_PROBE_TIMEOUT_MS / 1000} s each). `
+      detail: `No answer from ${primaryDisplay}${fallbackSummary} after ${RPC_PROBE_ATTEMPTS} tries (${RPC_PROBE_TIMEOUT_MS / 1000} s each). `
         + `This seller charges for ${unreachableRpc.pricedServiceIds.join(', ')}, so it needs the chain to check registration and gas and to settle payments. `
         + 'Check the network, or set a working RPC with --base-rpc-url or payments.crypto.rpcUrl. To run without payments (local testing only), set ANTSEED_ENABLE_SETTLEMENT=false.',
     })
-  } else if (paymentsEnabled && config.payments.crypto && !skipChainChecks) {
+  } else if (shouldCheckChain) {
     try {
       const identity = await loadOrCreateIdentity(dataDir)
-      const identityClient = createIdentityClient(config, { rpcUrl: baseRpcUrlOverride })
-      const stakingClient = createStakingClient(config, { rpcUrl: baseRpcUrlOverride })
+      const identityClient = createIdentityClient(config, rpcOverrides)
+      const stakingClient = createStakingClient(config, rpcOverrides)
       const sellerContract = config.payments.sellerContract?.address
       const checks = await checkSellerReadiness(identity, identityClient, stakingClient, sellerContract)
       for (const check of checks) {
@@ -236,7 +254,8 @@ export async function assertSellerPrerequisites(input: {
       // silently skipping — that's what broke testnet-together earlier today.
       failures.push({
         title: 'On-chain readiness check failed',
-        detail: `Could not query the configured chain (${redactUrlsIn((err as Error).message)}). Set payments.crypto.rpcUrl or pass --skip-prereq-check to bypass.`,
+        // No URL, not even an origin: the failing endpoint may be a secret fallback.
+        detail: `Could not query the configured chain (${redactRpcUrls((err as Error).message)}). Set payments.crypto.rpcUrl or pass --skip-prereq-check to bypass.`,
       })
     }
   }
@@ -252,7 +271,7 @@ export async function assertSellerPrerequisites(input: {
     }
     console.error('')
   }
-  console.error(chalk.dim('Run `antseed seller setup` for a guided walkthrough, or pass --skip-prereq-check to bypass all checks (not recommended).'))
+  console.error(chalk.dim('Run `antseed seller setup` for a guided walkthrough, or pass --skip-prereq-check to skip the on-chain readiness checks (gas balance, registration, and stake; not recommended, service checks still apply).'))
   throw new Error('seller prerequisites not met')
 }
 
@@ -269,18 +288,19 @@ const RPC_PROBE_RETRY_DELAY_MS = 1_000
  */
 export async function probeRpcUrls(
   rpcUrls: readonly string[],
-  options: { timeoutMs?: number; attempts?: number; retryDelayMs?: number } = {},
+  options: { timeoutMs?: number; attempts?: number; retryDelayMs?: number; expectedChainId?: number } = {},
 ): Promise<boolean> {
   const {
     timeoutMs = RPC_PROBE_TIMEOUT_MS,
     attempts = RPC_PROBE_ATTEMPTS,
     retryDelayMs = RPC_PROBE_RETRY_DELAY_MS,
+    expectedChainId,
   } = options
   const urls = [...new Set(rpcUrls.filter((url) => url.length > 0))]
   if (urls.length === 0) return false
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     const answered = await Promise.any(urls.map(async (url) => {
-      if (await probeRpcEndpoint(url, timeoutMs)) return true
+      if (await probeRpcEndpoint(url, timeoutMs, expectedChainId)) return true
       throw new Error('no answer')
     })).catch(() => false)
     if (answered) return true
@@ -301,13 +321,15 @@ export async function resolveSellerPaymentsAfterRpcProbe(input: {
   settlementEnv: boolean | null
   rpcUrls: readonly string[]
   pricedServiceIds: readonly string[]
-  probe?: (rpcUrls: readonly string[]) => Promise<boolean>
+  /** The chain an answering RPC must be on. */
+  expectedChainId?: number | undefined
+  probe?: (rpcUrls: readonly string[], options: { expectedChainId?: number }) => Promise<boolean>
 }): Promise<{ paymentsEnabled: boolean; rpcReachable: boolean | null }> {
-  const { paymentsEnabled, settlementEnv, rpcUrls, pricedServiceIds, probe = probeRpcUrls } = input
+  const { paymentsEnabled, settlementEnv, rpcUrls, pricedServiceIds, expectedChainId, probe = probeRpcUrls } = input
   if (!paymentsEnabled || settlementEnv !== null || rpcUrls.length === 0) {
     return { paymentsEnabled, rpcReachable: null }
   }
-  if (await probe(rpcUrls)) return { paymentsEnabled: true, rpcReachable: true }
+  if (await probe(rpcUrls, expectedChainId === undefined ? {} : { expectedChainId })) return { paymentsEnabled: true, rpcReachable: true }
   return { paymentsEnabled: pricedServiceIds.length > 0, rpcReachable: false }
 }
 
@@ -335,6 +357,16 @@ function toUSDCBaseUnits(value: string | undefined, fallbackBaseUnits: string): 
   const parsed = Number.parseFloat(value.trim())
   if (!Number.isFinite(parsed) || parsed <= 0) return fallbackBaseUnits
   return String(Math.round(parsed * 1_000_000))
+}
+
+/**
+ * Convert a positive --min-settle-delta value from decimal USDC to base units without rounding;
+ * reject values with more than six decimal places. If the flag is omitted, use the config's
+ * base-unit string or the node default.
+ */
+export function resolveMinSettleDelta(flag: string | undefined, configured: string | undefined): string {
+  if (flag === undefined) return configured ?? DEFAULT_MIN_SETTLE_DELTA_STR
+  return parseUsdcToBaseUnits(flag).toString()
 }
 
 /** A whole number from an env var, 0 included (it turns a setting off); undefined when unset or malformed. */
@@ -576,7 +608,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
     .option('--signaling-port <number>', 'TCP port for P2P signaling (default: 6882)', parseInt)
     .option('--min-settle-delta <usdc>', 'minimum unsettled delta (USDC decimal, e.g. 0.002) before idle settle submits a tx')
     .option('--base-rpc-url <url>', `runtime-only Base JSON-RPC URL override (also ${ANTSEED_BASE_RPC_URL_ENV})`)
-    .option('--skip-prereq-check', 'skip pre-flight checks (services configured, on-chain registration + stake). Use only for local testing.')
+    .option('--skip-prereq-check', 'skip on-chain readiness checks (gas balance, registration, and stake); service checks still apply. Use only for local testing.')
     .option('--no-dashboard', 'do not serve the local seller dashboard (on by default, 127.0.0.1 only)')
     .option('--dashboard-port <port>', `seller dashboard port (default: ${DEFAULT_SELLER_DASHBOARD_PORT}; another free port if taken)`, parseInt)
     .option('--verifiers <ids>', `comma-separated verifier SDK ids this seller supports (first is default; also ${ANTSEED_VERIFIER_SDKS_ENV})`)
@@ -610,6 +642,13 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         })
       } catch (err) {
         console.error(chalk.red(`Error: ${(err as Error).message}`))
+        process.exit(1)
+      }
+      let minSettleDelta: string
+      try {
+        minSettleDelta = resolveMinSettleDelta(options.minSettleDelta as string | undefined, config.payments.minSettleDelta)
+      } catch (err) {
+        console.error(chalk.red(`Error: --min-settle-delta: ${(err as Error).message}`))
         process.exit(1)
       }
 
@@ -659,7 +698,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       )
       await ensurePluginsUpToDate(selectedProviderPackages)
 
-      const providers: Provider[] = []
+      const started: { name: string; provider: Provider; ready: boolean }[] = []
       for (const providerName of selectedProviderNames) {
         const providerCfg = effectiveSellerConfig.providers[providerName]!
         const packageName = resolvePluginPackage(providerCfg.plugin)
@@ -684,20 +723,32 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
             ANTSEED_DATA_DIR: globalOpts.dataDir,
           }
           const provider = await plugin.createProvider(pluginConfig)
+          let ready = true
           if (provider.init) {
             spinner.text = `Validating credentials for "${providerName}"...`
-            const ready = await initializeProvider(provider, effectiveSellerConfig.healthCheck?.enabled !== false)
+            ready = await initializeProvider(provider, effectiveSellerConfig.healthCheck?.enabled !== false)
             if (!ready) {
               spinner.warn(chalk.yellow(`Provider "${providerName}" OAuth unavailable; services hidden until health checks recover`))
             }
           }
-          providers.push(provider)
+          started.push({ name: providerName, provider, ready })
           spinner.succeed(chalk.green(`Provider "${providerName}" loaded via ${packageName}`))
         } catch (err) {
           spinner.fail(chalk.red(`Failed to load provider "${providerName}": ${(err as Error).message}`))
           process.exit(1)
         }
       }
+      // Every ready provider fills what the config left unset from its upstream, all at the same time.
+      const fillSpinner = ora('Reading capabilities from the upstreams...')
+      if (started.some(({ provider, ready }) => ready && provider.fillCapabilities)) fillSpinner.start()
+      const filled = await fillProviders(started)
+      for (const [index, { fillFailure }] of filled.entries()) {
+        if (fillFailure) fillSpinner.warn(chalk.yellow(`Provider "${started[index]!.name}": ${fillFailure}`))
+      }
+      fillSpinner.stop()
+      // Same-name providers whose upstreams filled a shared service differently announce what the config sets.
+      for (const warning of restoreDivergedCapabilities(filled)) console.log(chalk.yellow(`  ${warning}`))
+      const providers = filled.map(({ provider }) => provider)
 
       const bootstrapNodes = config.network.bootstrapNodes.length > 0
         ? toBootstrapConfig(parseBootstrapList(config.network.bootstrapNodes))
@@ -711,7 +762,9 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       const sellerWalletAddress = process.env['ANTSEED_SELLER_WALLET_ADDRESS']
 
       let paymentConfig: PaymentConfig | null = null
+      let evmChainId: number | undefined
       let depositRelayAddress: string | undefined
+      let ethUsdPriceFeedAddress: string | undefined
       let sellerPoolsAddress: string | undefined
       if (preferredMethod === 'crypto') {
         const cc = resolveChainConfig({
@@ -728,7 +781,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           depositRelayAddress: config.payments.crypto?.depositRelayAddress,
           sellerPoolsAddress: config.payments.crypto?.sellerPoolsAddress,
         })
+        const fallbackRpcUrls = resolveBaseFallbackRpcUrls(cc)
+        evmChainId = cc.evmChainId
         depositRelayAddress = cc.depositRelayAddress
+        ethUsdPriceFeedAddress = cc.ethUsdPriceFeedAddress
         sellerPoolsAddress = cc.sellerPoolsAddress || undefined
         const defaultLockAmountUSDCBaseUnits = toUSDCBaseUnits(
           config.payments.crypto?.defaultLockAmountUSDC ?? defaultDepositAmountUSDC,
@@ -737,7 +793,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         const cryptoConfig: NonNullable<PaymentConfig['crypto']> = {
           chainId: cc.chainId,
           rpcUrl: cc.rpcUrl,
-          ...(cc.fallbackRpcUrls ? { fallbackRpcUrls: cc.fallbackRpcUrls } : {}),
+          ...(fallbackRpcUrls ? { fallbackRpcUrls } : {}),
           depositsContractAddress: cc.depositsContractAddress,
           channelsContractAddress: cc.channelsContractAddress,
           ...(cc.freeUsageContractAddress ? { freeUsageContractAddress: cc.freeUsageContractAddress } : {}),
@@ -752,13 +808,16 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
 
       const settlementEnv = parseOptionalBoolEnv(process.env['ANTSEED_ENABLE_SETTLEMENT'])
       const cryptoRpcUrl = paymentConfig?.crypto?.rpcUrl
-      const rpcUrls = cryptoRpcUrl ? [cryptoRpcUrl, ...(paymentConfig?.crypto?.fallbackRpcUrls ?? [])] : []
+      const fallbackRpcUrls = paymentConfig?.crypto?.fallbackRpcUrls
+      const rpcUrls = cryptoRpcUrl ? [cryptoRpcUrl, ...(fallbackRpcUrls ?? [])] : []
+      const rpcOverrides = { rpcUrl: baseRpcUrlOverride, fallbackRpcUrls }
       const pricedServiceIds = announcedPricedServices(effectiveSellerConfig, selectedProviderNames, providers)
       const rpcProbe = await resolveSellerPaymentsAfterRpcProbe({
         paymentsEnabled: settlementEnv ?? paymentConfig !== null,
         settlementEnv,
         rpcUrls,
         pricedServiceIds,
+        expectedChainId: evmChainId,
       })
       const paymentsEnabled = rpcProbe.paymentsEnabled
       if (rpcProbe.rpcReachable === false && !paymentsEnabled) {
@@ -783,8 +842,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
           paymentsEnabled,
           runtimePricingOverride: forcePricingOverride,
           skipChainChecks: Boolean(options.skipPrereqCheck),
-          baseRpcUrlOverride,
-          ...(rpcProbe.rpcReachable === false ? { unreachableRpc: { urls: rpcUrls, pricedServiceIds } } : {}),
+          rpcOverrides,
+          ...(rpcProbe.rpcReachable === false ? { unreachableRpc: { ...summarizeUnreachableRpc(rpcUrls), pricedServiceIds } } : {}),
         })
       } catch {
         process.exit(1)
@@ -854,11 +913,6 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       if (paymentConfig?.crypto?.rpcUrl) {
         for (const line of describeBaseRpc(paymentConfig.crypto.rpcUrl, baseRpcUrlOverride ? 'runtime override' : 'config/default')) console.log(line)
       }
-      // CLI flag (decimal USDC) overrides config JSON (base-unit string).
-      const minSettleDeltaFlag = options.minSettleDelta as string | undefined
-      const minSettleDelta = minSettleDeltaFlag !== undefined
-        ? toUSDCBaseUnits(minSettleDeltaFlag, DEFAULT_MIN_SETTLE_DELTA_STR)
-        : (config.payments.minSettleDelta ?? DEFAULT_MIN_SETTLE_DELTA_STR)
       console.log(chalk.dim(`  min settle delta: ${minSettleDelta} base units`))
       if (config.payments.serveWhileClosePending) {
         console.log(chalk.yellow('  Warning: serveWhileClosePending is enabled. Channels whose buyer already requested close on-chain will still be served, and their withdraw timer may already have matured — work served on them can become uncollectible.'))
@@ -926,6 +980,10 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
       const maxInboundConnectionsPerIp = effectiveSellerConfig.maxInboundConnectionsPerIp
       if (maxInboundConnectionsPerIp !== undefined) {
         console.log(chalk.dim(`  max inbound connections per IP: ${maxInboundConnectionsPerIp}`))
+      }
+      const metadataRequestsPerIpPerMinute = effectiveSellerConfig.metadataRequestsPerIpPerMinute
+      if (metadataRequestsPerIpPerMinute !== undefined) {
+        console.log(chalk.dim(`  metadata requests per IP per minute: ${metadataRequestsPerIpPerMinute || 'no limit'}`))
       }
       const announceProviderIds = effectiveSellerConfig.announceProviderIds === true
       if (announceProviderIds) {
@@ -1003,6 +1061,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         ...(blockedBuyers.length > 0 ? { blockedBuyers } : {}),
         ...(maxInboundConnections !== undefined ? { maxInboundConnections } : {}),
         ...(maxInboundConnectionsPerIp !== undefined ? { maxInboundConnectionsPerIp } : {}),
+        ...(metadataRequestsPerIpPerMinute !== undefined ? { metadataRequestsPerIpPerMinute } : {}),
         ...(announceProviderIds ? { announceProviderIds } : {}),
         ...(inboundIdleTimeoutMs !== undefined ? { inboundIdleTimeoutMs } : {}),
         ...(sellerFreeTier ? { freeTier: sellerFreeTier } : {}),
@@ -1036,6 +1095,7 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
             chainId: resolveChainConfig({ chainId: paymentConfig.crypto.chainId }).evmChainId,
             ...(sellerPoolsAddress ? { sellerPoolsAddress } : {}),
             ...(depositRelayAddress ? { depositRelayAddress } : {}),
+            ...(ethUsdPriceFeedAddress ? { ethUsdPriceFeedAddress } : {}),
           } : {}),
         },
         ...(config.relayer ? { relayer: config.relayer } : {}),
@@ -1359,6 +1419,13 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         const reason = redactUrlsIn(error).replace(/\s+/g, ' ').slice(0, 300)
         console.log(chalk.yellow(`Could not open a payment channel on-chain for buyer ${buyerPeerId.slice(0, 12)}… (channel ${channelId.slice(0, 10)}…): ${reason}`))
       })
+      // Relaying buyer deposits needs ETH for gas; without this line a dry wallet only shows up as buyers' stuck top-ups.
+      node.on('sweep:relay-failed', ({ buyer, reason, detail }: SweepRelayFailure) => {
+        const text = redactUrlsIn(detail).replace(/\s+/g, ' ').slice(0, 300)
+        console.log(chalk.yellow(reason === 'insufficient-gas'
+          ? `Declined to relay a deposit for buyer wallet ${buyer.slice(0, 10)}…: ${text}. Add ETH on Base to this seller's wallet to relay deposits.`
+          : `Could not send a relayed deposit for buyer wallet ${buyer.slice(0, 10)}…: ${text}`))
+      })
       node.on('connection', scheduleDaemonStateWrite)
       node.on('session:updated', scheduleDaemonStateWrite)
       node.on('session:finalized', scheduleDaemonStateWrite)
@@ -1381,8 +1448,8 @@ export function registerSellerStartCommand(sellerCmd: Command): void {
         const gasWalletAddress = node.identity.wallet.address
         try {
           // Balance reads go through the process's shared provider (coalescing, back-off), tagged for the RPC counters.
-          const gasCrypto = requireCryptoConfig(config, { rpcUrl: baseRpcUrlOverride })
-          const gasProvider = sharedChainProvider({ rpcUrl: gasCrypto.rpcUrl, evmChainId: gasCrypto.evmChainId, ...(gasCrypto.fallbackRpcUrls ? { fallbackRpcUrls: gasCrypto.fallbackRpcUrls } : {}) })
+          const gasCrypto = requireCryptoConfig(config, rpcOverrides)
+          const gasProvider = sharedChainProvider(gasCrypto)
           // Auto-refuel: swap some of the wallet's USDC earnings for ETH before it runs dry (Base mainnet only).
           const usdcAddress = gasCrypto.usdcContractAddress
           const swapDeployment = usdcEthSwapDeployment(resolveChainConfig({ chainId: gasCrypto.chainId }), { evmChainId: gasCrypto.evmChainId, usdcAddress })
