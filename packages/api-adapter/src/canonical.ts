@@ -1,15 +1,20 @@
 import {
-  extractUsage,
+  adapterThinkingSignature,
+  adapterThinkingTextFor,
+  chatReasoningText,
+  extractReportedUsage,
+  hasReasoningText,
   mapFinishReasonToAnthropicStopReason,
   openAIResponsesFunctionCallId,
   openAIResponsesMessageId,
+  openAIResponsesReasoningItem,
   parseJsonSafe,
-  RESPONSES_FINAL_ANSWER_TOOL,
+  reasoningUsageFields,
+  responsesEndTurn,
+  responsesReasoningTextFor,
   toStringContent,
-  type TokenUsage,
+  type ReportedUsage,
 } from './utils.js';
-
-const RESPONSES_FINAL_ANSWER_TOOL_RE = /(?:^|\n\s*)tool\s+final_answer\s*\{\s*\}\s*(?:\n|$)/g;
 
 export interface CanonicalFunctionTool {
   name: string;
@@ -26,6 +31,54 @@ export type CanonicalToolChoice =
 // Anthropic requires max_tokens; the OpenAI protocols treat it as optional.
 export const DEFAULT_ANTHROPIC_MAX_TOKENS = 16_384;
 
+/**
+ * An effort is a word copied between protocols as the client wrote it, as it is between Chat
+ * Completions and Responses: no list of words is kept here, so a new one works the day a vendor
+ * adds it, and which words a model takes is the upstream's to answer. Two words of the OpenAI
+ * protocols need care, because the Messages API says them differently or not at all.
+ */
+/** "Do not reason": an effort in the OpenAI protocols, the `thinking` switch in the Messages API. */
+const REASONING_OFF = 'none';
+/**
+ * The OpenAI protocols' lowest effort, for which the Messages API has no word, and the Messages
+ * API's own lowest, sent in its place. This is the one word that is replaced: left out, the model
+ * would run at its default, the most reasoning where the client asked for the least.
+ */
+const OPENAI_LOWEST_EFFORT = 'minimal';
+const MESSAGES_LOWEST_EFFORT = 'low';
+
+/**
+ * The reasoning effort a Messages request names. A thinking budget names no effort, and none is
+ * made up from it.
+ *
+ * With thinking switched off, no effort is carried at all. Off is the Messages default, which a
+ * client may only be restating, so it is not turned into the OpenAI protocols' `none`: that is a
+ * level of its own, which a model without it refuses. And an effort set beside it is not sent
+ * either, since the one field the OpenAI protocols have would switch reasoning on.
+ */
+function reasoningEffortFromAnthropic(body: Record<string, unknown>): string | undefined {
+  const thinking = body.thinking;
+  if (thinking && typeof thinking === 'object' && (thinking as Record<string, unknown>).type === 'disabled') {
+    return undefined;
+  }
+  const config = body.output_config;
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return undefined;
+  const effort = (config as Record<string, unknown>).effort;
+  return typeof effort === 'string' && effort.length > 0 ? effort : undefined;
+}
+
+/**
+ * An OpenAI protocols' reasoning effort in the Messages API's own fields: the members a request
+ * translated for a Messages seller carries for it, and nothing else. `none` is always a client's
+ * explicit choice in the OpenAI protocols, so it is carried as the Messages switch for it.
+ * `minimal` is sent as the Messages API's lowest effort. The verifier reads a seller's signed
+ * request with this, so what it accepts is what this adapter writes.
+ */
+export function anthropicReasoningEffortFields(effort: string): Record<string, unknown> {
+  if (effort === REASONING_OFF) return { thinking: { type: 'disabled' } };
+  return { output_config: { effort: effort === OPENAI_LOWEST_EFFORT ? MESSAGES_LOWEST_EFFORT : effort } };
+}
+
 export type CanonicalContentPart =
   | { type: 'text'; text: string }
   | { type: 'image'; url?: string; mediaType?: string; data?: string };
@@ -38,8 +91,10 @@ export type CanonicalInputItem =
     role: 'user' | 'assistant';
     content: CanonicalContentPart[];
     phase?: CanonicalResponseMessagePhase;
+    /** The model's reasoning for this assistant turn, as a chat model returned it. */
+    reasoning?: string;
   }
-  | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string }
+  | { type: 'function_call'; id: string; name: string; arguments: Record<string, unknown> | string; reasoning?: string }
   | { type: 'function_call_output'; callId: string; output: string };
 
 /**
@@ -98,7 +153,11 @@ export interface CanonicalLlmResponse {
   output: CanonicalOutputItem[];
   stopReason: string | null;
   endTurn?: boolean;
-  usage: TokenUsage;
+  /** The model's reasoning beside its answer: a chat model's `reasoning_content`, or a Messages model's `thinking`. */
+  reasoning?: string;
+  /** The model the reasoning's tag names: the one the request asked for, else the seller's label. */
+  reasoningModel?: string;
+  usage: ReportedUsage;
 }
 
 function responseFunctionCallId(id: string): string {
@@ -120,15 +179,14 @@ export function renderCanonicalRequestToOpenAIChatBody(
   options: {
     toolCallContent?: '' | null;
     groupAssistantToolCallsWithPreviousMessage?: boolean;
-    preserveResponsesAgentSemantics?: boolean;
+    /** Send an assistant turn's reasoning back as `reasoning_content`, as chat models that write it read it. */
+    reasoningContent?: boolean;
   } = {},
 ): Record<string, unknown> {
   const messages: unknown[] = [];
-  const instructions = options.preserveResponsesAgentSemantics && request.tools?.length
-    ? appendResponsesChatCompatibilityInstructions(request.instructions)
-    : request.instructions;
-  if (instructions !== undefined && instructions.length > 0) {
-    messages.push({ role: 'system', content: instructions });
+  const reasoningOf = (item: { reasoning?: string }): string | undefined => (options.reasoningContent ? item.reasoning : undefined);
+  if (request.instructions !== undefined && request.instructions.length > 0) {
+    messages.push({ role: 'system', content: request.instructions });
   }
 
   for (const item of request.input) {
@@ -139,15 +197,14 @@ export function renderCanonicalRequestToOpenAIChatBody(
         if (isAssistantMessageWithToolCalls(previous)) {
           const existingContent = typeof previous.content === 'string' ? previous.content : '';
           previous.content = existingContent.length > 0 && text.length > 0 ? `${existingContent}\n${text}` : existingContent || text;
+          addReasoningContent(previous, reasoningOf(item));
           continue;
         }
       }
       messages.push({
         role: item.role,
         content: renderCanonicalContentToOpenAIChat(item.content),
-        ...(options.preserveResponsesAgentSemantics && item.role === 'assistant' && item.phase
-          ? { name: item.phase }
-          : {}),
+        ...(item.role === 'assistant' && reasoningOf(item) ? { reasoning_content: item.reasoning } : {}),
       });
       continue;
     }
@@ -164,11 +221,13 @@ export function renderCanonicalRequestToOpenAIChatBody(
         && (options.groupAssistantToolCallsWithPreviousMessage || Array.isArray(previous.tool_calls))) {
         const toolCalls = Array.isArray(previous.tool_calls) ? previous.tool_calls : [];
         previous.tool_calls = [...toolCalls, toolCall];
+        addReasoningContent(previous, reasoningOf(item));
         continue;
       }
       messages.push({
         role: 'assistant',
         content: options.toolCallContent !== undefined ? options.toolCallContent : '',
+        ...(reasoningOf(item) ? { reasoning_content: item.reasoning } : {}),
         tool_calls: [toolCall],
       });
       continue;
@@ -187,11 +246,7 @@ export function renderCanonicalRequestToOpenAIChatBody(
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop = request.stop;
-  const tools = renderCanonicalToolsToOpenAIChat(
-    options.preserveResponsesAgentSemantics && request.tools?.length
-      ? [...request.tools, { name: RESPONSES_FINAL_ANSWER_TOOL, parameters: { type: 'object', properties: {} } }]
-      : request.tools,
-  );
+  const tools = renderCanonicalToolsToOpenAIChat(request.tools);
   const toolChoice = renderCanonicalToolChoiceToOpenAIChat(request.toolChoice);
   assignToolsAndToolChoice(body, tools, toolChoice);
   if (request.metadata) body.metadata = request.metadata;
@@ -208,6 +263,18 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   options: { includeMetadata?: boolean; includeUser?: boolean } = {},
 ): Record<string, unknown> {
   const input: unknown[] = [];
+
+  // A translated system prompt opens `input` as a developer message, the way Codex sends one, not as
+  // `instructions`: a Responses backend may leave `instructions` out of the prompt it caches (the
+  // Codex backend does on newer models), and then no turn after the first ever reads from the cache.
+  // Any Responses endpoint reads a leading developer message as the system prompt.
+  if (request.instructions !== undefined && request.instructions.length > 0) {
+    input.push({
+      type: 'message',
+      role: 'developer',
+      content: renderCanonicalContentToOpenAIResponses([{ type: 'text', text: request.instructions }], 'developer'),
+    });
+  }
 
   for (const item of request.input) {
     if (item.type === 'message') {
@@ -240,7 +307,6 @@ export function renderCanonicalRequestToOpenAIResponsesBody(
   const body: Record<string, unknown> = {
     ...(request.model ? { model: request.model } : {}),
     input,
-    ...(request.instructions !== undefined ? { instructions: request.instructions } : {}),
     stream: request.stream,
   };
   if (typeof request.maxOutputTokens === 'number') body.max_output_tokens = request.maxOutputTokens;
@@ -351,6 +417,7 @@ export function renderCanonicalRequestToAnthropicMessagesBody(request: Canonical
   body.max_tokens = typeof request.maxOutputTokens === 'number'
     ? request.maxOutputTokens
     : DEFAULT_ANTHROPIC_MAX_TOKENS;
+  if (request.reasoningEffort !== undefined) Object.assign(body, anthropicReasoningEffortFields(request.reasoningEffort));
   if (typeof request.temperature === 'number') body.temperature = request.temperature;
   if (typeof request.topP === 'number') body.top_p = request.topP;
   if (request.stop !== undefined) body.stop_sequences = Array.isArray(request.stop) ? request.stop : [request.stop];
@@ -388,7 +455,7 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
     const role = message.role === 'assistant' ? 'assistant' : 'user';
 
     if (Array.isArray(message.content)) {
-      const cached = appendAnthropicContentBlocks(request.input, role, message.content);
+      const cached = appendAnthropicContentBlocks(request.input, role, message.content, request.model);
       // Blocks coalesce into items, so the marker lands on the item the
       // message ends with — the position a client's breakpoint means.
       if (cached && request.input.length > 0) breakpoints.inputIndices.push(request.input.length - 1);
@@ -409,6 +476,8 @@ export function normalizeAnthropicMessagesRequestBody(body: Record<string, unkno
     request.cacheBreakpoints = breakpoints;
   }
   if (typeof body.max_tokens === 'number') request.maxOutputTokens = body.max_tokens;
+  const reasoningEffort = reasoningEffortFromAnthropic(body);
+  if (reasoningEffort !== undefined) request.reasoningEffort = reasoningEffort;
   if (typeof body.temperature === 'number') request.temperature = body.temperature;
   if (typeof body.top_p === 'number') request.topP = body.top_p;
   if (Array.isArray(body.stop_sequences)) request.stop = body.stop_sequences as string[];
@@ -514,34 +583,23 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
   }
 
   const input = body.input;
-  const normalizedInput = Array.isArray(input)
-    ? input.map((item) => {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
-      const msg = item as Record<string, unknown>;
-      if (msg.type !== 'message' || msg.role !== 'assistant' || !Array.isArray(msg.content)) return item;
-      const text = msg.content.map((part) => {
-        if (!part || typeof part !== 'object') return '';
-        const value = (part as Record<string, unknown>).text;
-        return typeof value === 'string' ? value : '';
-      }).join('');
-      if (!RESPONSES_FINAL_ANSWER_TOOL_RE.test(text)) return item;
-      return {
-        ...msg,
-        content: [{
-          type: 'output_text',
-          text: text.replace(RESPONSES_FINAL_ANSWER_TOOL_RE, '').trim(),
-          ...(Array.isArray(msg.annotations) ? { annotations: msg.annotations } : {}),
-        }],
-      };
-    })
-    : input;
   if (typeof input === 'string') {
     request.input.push({ type: 'message', role: 'user', content: [{ type: 'text', text: input }] });
-  } else if (Array.isArray(normalizedInput)) {
-    for (const item of normalizedInput) {
+  } else if (Array.isArray(input)) {
+    // A Responses client sends a reasoning item back before the message and calls it led to. When the
+    // requested model wrote it, its text rides on that assistant output; reasoning nothing follows is dropped.
+    const reasoning = pendingReasoning();
+    for (const item of input) {
       if (!item || typeof item !== 'object') continue;
       const msg = item as Record<string, unknown>;
       const type = typeof msg.type === 'string' ? msg.type : '';
+
+      if (type === 'reasoning') {
+        reasoning.add(responsesReasoningTextFor(msg, request.model));
+        continue;
+      }
+      // Any other item without a role (a tool output, a built-in tool call) ends the reasoning's turn.
+      if (type !== 'function_call' && typeof msg.role !== 'string') reasoning.take();
 
       if (type === 'function_call_output') {
         request.input.push({
@@ -559,6 +617,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
             ? msg.call_id : (typeof msg.id === 'string' ? msg.id : ''),
           name: typeof msg.name === 'string' ? msg.name : '',
           arguments: typeof msg.arguments === 'string' ? msg.arguments : JSON.stringify(msg.arguments ?? {}),
+          ...reasoning.take(),
         });
         continue;
       }
@@ -574,7 +633,8 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
       // text — dropping them avoids injecting empty user messages mid-history.
       if (type !== 'message' && textFromCanonicalContent(content).length === 0) continue;
       const phase = role === 'assistant' ? normalizeResponseMessagePhase(msg.phase) : undefined;
-      request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}) });
+      const turnReasoning = reasoning.take();
+      request.input.push({ type: 'message', role, content, ...(phase ? { phase } : {}), ...(role === 'assistant' ? turnReasoning : {}) });
     }
   }
 
@@ -603,7 +663,7 @@ export function normalizeOpenAIResponsesRequestBody(body: Record<string, unknown
 
 export function normalizeOpenAIChatResponseBody(
   body: Record<string, unknown>,
-  fallbacks: { id: string; model: string },
+  fallbacks: { id: string; model: string; requestedModel?: string | null },
 ): CanonicalLlmResponse {
   const id = typeof body.id === 'string' && body.id.length > 0 ? body.id : fallbacks.id;
   const model = typeof body.model === 'string' && body.model.length > 0 ? body.model : fallbacks.model;
@@ -616,6 +676,7 @@ export function normalizeOpenAIChatResponseBody(
     : {};
 
   const text = toStringContent(message.content);
+  const reasoning = chatReasoningText(message);
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   const output: CanonicalOutputItem[] = [];
   if (text.length > 0) {
@@ -627,7 +688,6 @@ export function normalizeOpenAIChatResponseBody(
     const fn = toolCall.function && typeof toolCall.function === 'object'
       ? toolCall.function as Record<string, unknown>
       : {};
-    if (fn.name === RESPONSES_FINAL_ANSWER_TOOL) continue;
     output.push({
       type: 'function_call',
       id: typeof toolCall.id === 'string' && toolCall.id.length > 0 ? toolCall.id : `call_${index + 1}`,
@@ -636,21 +696,15 @@ export function normalizeOpenAIChatResponseBody(
     });
   }
 
-  const usage = extractUsage(body);
+  const usage = extractReportedUsage(body, 'openai-chat-completions');
   const stopReason = typeof firstChoice.finish_reason === 'string' ? firstChoice.finish_reason : null;
   return {
     id,
     model,
     output,
     stopReason,
-    endTurn: toolCalls.some((toolCall) => {
-      const fn = toolCall.function && typeof toolCall.function === 'object'
-        ? toolCall.function as Record<string, unknown>
-        : {};
-      return fn.name === RESPONSES_FINAL_ANSWER_TOOL;
-    })
-      ? true
-      : false,
+    endTurn: responsesEndTurn(output.filter((item) => item.type === 'function_call').length),
+    ...(hasReasoningText(reasoning) ? { reasoning, reasoningModel: fallbacks.requestedModel || model } : {}),
     usage,
   };
 }
@@ -686,7 +740,7 @@ export function normalizeOpenAIResponsesResponseBody(
     }
   }
 
-  const usage = extractUsage(body);
+  const usage = extractReportedUsage(body, 'openai-responses');
   const stopReason = openAIResponsesStopReason(body, output);
   return { id, model, output, stopReason, usage };
 }
@@ -709,16 +763,23 @@ function openAIResponsesStopReason(
 
 export function normalizeAnthropicMessagesResponseBody(
   body: Record<string, unknown>,
-  fallbacks: { id: string; model: string },
+  fallbacks: { id: string; model: string; requestedModel?: string | null },
 ): CanonicalLlmResponse {
   const id = typeof body.id === 'string' && body.id.length > 0 ? body.id : fallbacks.id;
   const model = typeof body.model === 'string' && body.model.length > 0 ? body.model : fallbacks.model;
   const output: CanonicalOutputItem[] = [];
+  const thoughts: string[] = [];
 
   const content = Array.isArray(body.content) ? body.content : [];
   for (const blockRaw of content) {
     if (!blockRaw || typeof blockRaw !== 'object') continue;
     const block = blockRaw as Record<string, unknown>;
+    // A `redacted_thinking` block is opaque by design: there is nothing in it to translate.
+    if (block.type === 'thinking') {
+      // Thoughts after the answer began are dropped, as a stream drops them, never moved ahead of it.
+      if (output.length === 0 && typeof block.thinking === 'string' && hasReasoningText(block.thinking)) thoughts.push(block.thinking);
+      continue;
+    }
     if (block.type === 'text') {
       const text = typeof block.text === 'string' ? block.text : '';
       if (text.length > 0) output.push({ type: 'text', text });
@@ -736,9 +797,17 @@ export function normalizeAnthropicMessagesResponseBody(
     }
   }
 
-  const usage = extractUsage(body);
+  const usage = extractReportedUsage(body, 'anthropic-messages');
   const stopReason = anthropicStopReasonToOpenAI(body.stop_reason);
-  return { id, model, output, stopReason, usage };
+  const reasoning = thoughts.join('\n');
+  return {
+    id,
+    model,
+    output,
+    stopReason,
+    ...(reasoning.length > 0 ? { reasoning, reasoningModel: fallbacks.requestedModel || model } : {}),
+    usage,
+  };
 }
 
 export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmResponse): Record<string, unknown> {
@@ -764,6 +833,7 @@ export function renderCanonicalResponseToOpenAIChatBody(response: CanonicalLlmRe
       message: {
         role: 'assistant',
         content: text.length > 0 ? text : null,
+        ...(response.reasoning ? { reasoning_content: response.reasoning } : {}),
         ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
       },
       finish_reason: response.stopReason ?? (toolCalls.length > 0 ? 'tool_calls' : 'stop'),
@@ -778,6 +848,10 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
     .filter((item): item is Extract<CanonicalOutputItem, { type: 'text' }> => item.type === 'text');
   const text = textItems.map((item) => item.text).join('');
   const phase = textItems.find((item) => item.phase)?.phase;
+
+  if (response.reasoning) {
+    output.push(openAIResponsesReasoningItem(response.id, response.reasoning, response.reasoningModel ?? response.model));
+  }
 
   if (text.length > 0) {
     output.push({
@@ -816,15 +890,23 @@ export function renderCanonicalResponseToOpenAIResponsesBody(response: Canonical
 }
 
 export function renderCanonicalResponseToAnthropicMessagesBody(response: CanonicalLlmResponse): Record<string, unknown> {
-  const content = response.output.map((item) => {
-    if (item.type === 'text') return { type: 'text', text: item.text };
-    return {
+  const content: Record<string, unknown>[] = [];
+  if (response.reasoning) {
+    const signature = adapterThinkingSignature(response.reasoningModel ?? response.model, response.id);
+    content.push({ type: 'thinking', thinking: response.reasoning, signature });
+  }
+  for (const item of response.output) {
+    if (item.type === 'text') {
+      content.push({ type: 'text', text: item.text });
+      continue;
+    }
+    content.push({
       type: 'tool_use',
       id: item.id,
       name: item.name || 'tool',
       input: parseToolArguments(item.arguments),
-    };
-  });
+    });
+  }
 
   return {
     id: response.id,
@@ -838,7 +920,7 @@ export function renderCanonicalResponseToAnthropicMessagesBody(response: Canonic
   };
 }
 
-function openAIChatUsage(usage: TokenUsage): Record<string, unknown> {
+function openAIChatUsage(usage: ReportedUsage): Record<string, unknown> {
   return {
     prompt_tokens: usage.inputTokens,
     completion_tokens: usage.outputTokens,
@@ -846,10 +928,11 @@ function openAIChatUsage(usage: TokenUsage): Record<string, unknown> {
     ...(usage.cachedInputTokens > 0
       ? { prompt_tokens_details: { cached_tokens: usage.cachedInputTokens } }
       : {}),
+    ...reasoningUsageFields(usage, 'openai-chat-completions'),
   };
 }
 
-function openAIResponsesUsage(usage: TokenUsage): Record<string, unknown> {
+function openAIResponsesUsage(usage: ReportedUsage): Record<string, unknown> {
   return {
     input_tokens: usage.inputTokens,
     output_tokens: usage.outputTokens,
@@ -857,14 +940,16 @@ function openAIResponsesUsage(usage: TokenUsage): Record<string, unknown> {
     ...(usage.cachedInputTokens > 0
       ? { input_tokens_details: { cached_tokens: usage.cachedInputTokens } }
       : {}),
+    ...reasoningUsageFields(usage, 'openai-responses'),
   };
 }
 
-function anthropicUsage(usage: TokenUsage): Record<string, unknown> {
+function anthropicUsage(usage: ReportedUsage): Record<string, unknown> {
   return {
     input_tokens: usage.freshInputTokens,
     output_tokens: usage.outputTokens,
     ...(usage.cachedInputTokens > 0 ? { cache_read_input_tokens: usage.cachedInputTokens } : {}),
+    ...reasoningUsageFields(usage, 'anthropic-messages'),
   };
 }
 
@@ -889,14 +974,11 @@ function normalizeResponseMessagePhase(value: unknown): CanonicalResponseMessage
   return value === 'commentary' || value === 'final_answer' ? value : undefined;
 }
 
-function appendResponsesChatCompatibilityInstructions(instructions: string | undefined): string {
-  const compatibility = [
-    'Chat Completions compatibility requirement:',
-    '- Assistant messages named "commentary" are interim progress updates, not final answers.',
-    '- If more work remains, do not end with commentary alone; include the next tool call in the same response.',
-    '- Return text without a tool call only when it is the final answer to the user.',
-  ].join('\n');
-  return instructions ? `${instructions}\n\n${compatibility}` : compatibility;
+/** Chat Completions holds one reasoning per assistant message; reasoning for items grouped into it joins. */
+function addReasoningContent(message: Record<string, unknown>, reasoning: string | undefined): void {
+  if (!reasoning) return;
+  const existing = typeof message.reasoning_content === 'string' ? message.reasoning_content : '';
+  message.reasoning_content = existing.length > 0 ? `${existing}\n${reasoning}` : reasoning;
 }
 
 function isAssistantMessage(value: unknown): value is Record<string, unknown> {
@@ -931,7 +1013,7 @@ function renderCanonicalContentToOpenAIChat(content: CanonicalContentPart[]): st
   return rendered;
 }
 
-function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[], role: 'user' | 'assistant'): unknown[] {
+function renderCanonicalContentToOpenAIResponses(content: CanonicalContentPart[], role: 'user' | 'assistant' | 'developer'): unknown[] {
   const textType = role === 'assistant' ? 'output_text' : 'input_text';
   const rendered: unknown[] = [];
   for (const part of content) {
@@ -1053,17 +1135,39 @@ function hasAnthropicCacheControl(value: unknown): boolean {
   ));
 }
 
+/**
+ * Replayed thoughts waiting for the text or call they led to: `add` joins them on a new line, and
+ * `take` hands them to one item (or drops them) and starts over.
+ */
+function pendingReasoning(): { add(text: string): void; take(): { reasoning?: string } } {
+  let reasoning = '';
+  return {
+    add(text) {
+      if (text.length > 0) reasoning = reasoning.length > 0 ? `${reasoning}\n${text}` : text;
+    },
+    take() {
+      const taken = reasoning;
+      reasoning = '';
+      return taken.length > 0 ? { reasoning: taken } : {};
+    },
+  };
+}
+
 /** Returns whether the message declared a cache breakpoint on any of its blocks. */
 function appendAnthropicContentBlocks(
   input: CanonicalInputItem[],
   role: 'user' | 'assistant',
   blocks: unknown[],
+  model: string | null,
 ): boolean {
   const startLength = input.length;
   let contentParts: CanonicalContentPart[] = [];
+  // Thoughts the adapter made for this model ride on the text or call they led to; thoughts nothing
+  // follows in the message are dropped (see normalizeOpenAIResponsesRequestBody).
+  const reasoning = pendingReasoning();
   const flushMessage = (): void => {
     if (contentParts.length === 0) return;
-    input.push({ type: 'message', role, content: contentParts });
+    input.push({ type: 'message', role, content: contentParts, ...reasoning.take() });
     contentParts = [];
   };
 
@@ -1071,10 +1175,16 @@ function appendAnthropicContentBlocks(
     if (!blockRaw || typeof blockRaw !== 'object') continue;
     const block = blockRaw as Record<string, unknown>;
 
+    if (block.type === 'thinking' || block.type === 'redacted_thinking') {
+      if (role === 'assistant') reasoning.add(adapterThinkingTextFor(block, model));
+      continue;
+    }
+
     if (role === 'assistant' && block.type === 'tool_use') {
       flushMessage();
       input.push({
         type: 'function_call',
+        ...reasoning.take(),
         id: typeof block.id === 'string' && block.id.length > 0 ? block.id : `call_${input.length + 1}`,
         name: typeof block.name === 'string' && block.name.length > 0 ? block.name : 'tool',
         arguments: block.input && typeof block.input === 'object' && !Array.isArray(block.input)

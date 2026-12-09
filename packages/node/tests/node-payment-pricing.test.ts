@@ -408,6 +408,11 @@ function oneOffSpmMock(options: { opened?: boolean; reserve?: bigint } = {}) {
     getReserveMax(channelId: string) {
       return byId(channelId)?.reserve ?? 1_000_000n;
     },
+    oneOffChannelCovers(channelId: string, amount: bigint) {
+      return (byId(channelId)?.reserve ?? 1_000_000n) >= amount;
+    },
+    fundOneOffCreate: vi.fn(async () => true),
+    oneOffCreateAcceptable: (channelId: string) => byId(channelId) != null,
   };
 }
 
@@ -1443,11 +1448,27 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(handler.matchProvider(request)).toBe(recorded);
   });
 
+  /**
+   * A load change also refreshes the announced metadata, after a short debounce: run that timer
+   * here, on a fake clock, so it never fires after the test has ended.
+   */
+  function expectLoadReported(adjust: () => void, refreshMetadata: ReturnType<typeof vi.fn>): void {
+    vi.useFakeTimers();
+    try {
+      adjust();
+      vi.runOnlyPendingTimers();
+      expect(refreshMetadata).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
   it('routes by the provider ID it announces, keeps the provider name working, and reports load under the ID', () => {
     const venice = makeProvider(0, 0, { name: 'venice', services: ['m'] });
     const other = makeProvider(0, 0, { name: 'other', services: ['m'] });
     const updateLoad = vi.fn();
-    const handler = makeSellerRequestHandler({ providers: [venice, other], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: { updateLoad } as any, announceProviderIds: true, emit: () => false });
+    const refreshMetadata = vi.fn(async () => {});
+    const handler = makeSellerRequestHandler({ providers: [venice, other], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: { updateLoad, refreshMetadata } as any, announceProviderIds: true, emit: () => false });
     const otherId = handler.announcedProviderId('other');
     expect(otherId).toMatch(/^[0-9a-f]{12}$/);
     expect(otherId).not.toBe(handler.announcedProviderId('venice'));
@@ -1455,15 +1476,16 @@ describe('SellerRequestHandler payment pricing selection', () => {
     expect(handler.matchProvider(request)).toBe(other);
     request.headers['x-antseed-provider'] = 'OTHER';
     expect(handler.matchProvider(request)).toBe(other);
-    handler.adjustProviderLoad('other', 1);
+    expectLoadReported(() => handler.adjustProviderLoad('other', 1), refreshMetadata);
     expect(updateLoad).toHaveBeenCalledWith(otherId, 1);
   });
 
   it('announces and reports load under the provider name unless provider IDs are on', () => {
     const updateLoad = vi.fn();
-    const handler = makeSellerRequestHandler({ providers: [makeProvider(0, 0, { name: 'venice', services: ['m'] })], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: { updateLoad } as any, emit: () => false });
+    const refreshMetadata = vi.fn(async () => {});
+    const handler = makeSellerRequestHandler({ providers: [makeProvider(0, 0, { name: 'venice', services: ['m'] })], sellerPaymentManager: null, sessionTracker: null, channelsClient: null, announcer: { updateLoad, refreshMetadata } as any, emit: () => false });
     expect(handler.announcedProviderName('venice')).toBe('venice');
-    handler.adjustProviderLoad('venice', 1);
+    expectLoadReported(() => handler.adjustProviderLoad('venice', 1), refreshMetadata);
     expect(updateLoad).toHaveBeenCalledWith('venice', 1);
   });
 

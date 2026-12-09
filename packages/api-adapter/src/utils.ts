@@ -1,4 +1,5 @@
 import { estimateTokenCount } from 'tokenx';
+import { sameCanonicalModel } from '@antseed/protocol';
 import type { SerializedHttpResponse, SerializedHttpResponseChunk } from './types.js';
 import { isSpeechAudio } from './speech-audio.js';
 
@@ -15,9 +16,9 @@ export interface ParsedSseEvent {
   data: string;
 }
 
-export function parseJsonObject(body: Uint8Array): Record<string, unknown> | null {
+export function parseJsonObject(body: Uint8Array | string): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(decoder.decode(body)) as unknown;
+    const parsed = JSON.parse(typeof body === 'string' ? body : decoder.decode(body)) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return null;
     }
@@ -39,8 +40,129 @@ export function openAIResponsesMessageId(responseId: string): string {
   return `msg_${responseId}_1`;
 }
 
+/**
+ * Marks reasoning this adapter made from a chat model's reasoning: a Responses `reasoning` item's
+ * `encrypted_content` and a Messages `thinking` block's `signature`, which a client keeps and sends
+ * back unchanged. Both hold the marker and the model the request asked for (the seller's label only
+ * when the request named none): the reasoning goes back only to a request for that model.
+ */
+export const ADAPTER_REASONING_TAG = 'antseed.reasoning.v1:';
+
+/**
+ * The `signature` of a `thinking` block this adapter made: the tag, the model, and after a `#` the
+ * answer's id, so that no two blocks share one. Model ids hold `:` and `/`, so the id comes last.
+ * The `.`, `:` and `#` keep it from reading as base64, the form of a real Messages signature.
+ */
+export function adapterThinkingSignature(model: string, responseId: string): string {
+  return `${ADAPTER_REASONING_TAG}${model}#${responseId}`;
+}
+
+/**
+ * The thoughts of a Messages history `thinking` block, when this adapter made the block for a
+ * request for `model` (see `adapterThinkingSignature`). Any other block gives nothing: one with no
+ * signature or another provider's, thoughts for another model (by `sameCanonicalModel`, as for
+ * Responses items), sealed reasoning, and `redacted_thinking`. The model is what stands before the
+ * last `#`, so a response id that itself holds a `#` reads as another model: that block never goes back,
+ * and `withoutAdapterThinkingBlocks` still removes it.
+ */
+export function adapterThinkingTextFor(block: Record<string, unknown>, model: string | null): string {
+  if (block.type !== 'thinking' || typeof block.thinking !== 'string' || model === null) return '';
+  if (typeof block.signature !== 'string' || !block.signature.startsWith(ADAPTER_REASONING_TAG)) return '';
+  const tagged = block.signature.slice(ADAPTER_REASONING_TAG.length);
+  const idStart = tagged.lastIndexOf('#');
+  if (idStart <= 0 || !sameCanonicalModel(tagged.slice(0, idStart), model)) return '';
+  return isEncryptedReasoning(block, block.thinking) ? '' : block.thinking;
+}
+
+/**
+ * A chat model's reasoning as a Responses `reasoning` item: the text as `reasoning_text` content,
+ * which a Responses client keeps in its history and sends back, tagged with `model` (see the tag).
+ */
+export function openAIResponsesReasoningItem(responseId: string, text: string, model: string): Record<string, unknown> {
+  return {
+    type: 'reasoning',
+    id: `rs_${responseId}_0`,
+    summary: [],
+    content: [{ type: 'reasoning_text', text }],
+    encrypted_content: `${ADAPTER_REASONING_TAG}${model}`,
+  };
+}
+
+/** Whether a Responses input item is a reasoning item this adapter made (see `openAIResponsesReasoningItem`). */
+export function isAdapterReasoningItem(item: Record<string, unknown>): boolean {
+  return item.type === 'reasoning'
+    && typeof item.encrypted_content === 'string'
+    && item.encrypted_content.startsWith(ADAPTER_REASONING_TAG);
+}
+
+/**
+ * The reasoning text of a Responses input `reasoning` item, when this adapter made the item for a
+ * request for `model`. Reasoning for another model, and any item the adapter did not make (a
+ * summary, another provider's encrypted state), gives nothing: a model gets back only its own.
+ *
+ * "The same model" is the rule routing uses (`sameCanonicalModel`): sellers spell one model
+ * `kimi-k3.1-pro`, `kimi-k3-1-pro` or `moonshotai/Kimi-K3.1-Pro`, and a thread can move between them.
+ */
+export function responsesReasoningTextFor(item: Record<string, unknown>, model: string | null): string {
+  if (!isAdapterReasoningItem(item) || !Array.isArray(item.content) || model === null) return '';
+  const author = (item.encrypted_content as string).slice(ADAPTER_REASONING_TAG.length);
+  if (!sameCanonicalModel(author, model)) return '';
+  return item.content
+    .filter((part): part is Record<string, unknown> => Boolean(part) && typeof part === 'object')
+    .filter((part) => part.type === 'reasoning_text' && typeof part.text === 'string')
+    .map((part) => part.text as string)
+    .join('');
+}
+
 export function openAIResponsesFunctionCallId(callId: string): string {
   return callId.startsWith('fc_') ? callId : `fc_${callId}`;
+}
+
+/** Whether an SSE event type or name reports a failure: an Anthropic `error` or an OpenAI Responses `response.failed`. */
+export function isStreamErrorType(type: unknown): boolean {
+  return type === 'error' || type === 'response.failed';
+}
+
+/** Whether a parsed stream event reports a failure: an error event in the OpenAI chat, OpenAI Responses or Anthropic Messages stream. */
+export function isStreamError(event: Record<string, unknown>): boolean {
+  const error = event.error;
+  return isStreamErrorType(event.type) || (Boolean(error) && typeof error === 'object' && !Array.isArray(error));
+}
+
+/**
+ * Splits streamed SSE text into line fragments across chunk boundaries,
+ * handling LF (`\n`), bare CR (`\r`), and CRLF (`\r\n`) split across chunks.
+ * Calls `onFragment(start, end, endsLine)` for each slice `text.slice(start, end)`
+ * without its line terminator; `endsLine` is true when a line break ended it.
+ * Empty input is a no-op so an empty chunk between `\r` and `\n` keeps them one break.
+ */
+export class SseLineScanner {
+  private _pendingCr = false;
+
+  push(text: string, onFragment: (start: number, end: number, endsLine: boolean) => void): void {
+    if (text.length === 0) return;
+    let i = 0;
+    if (this._pendingCr) {
+      this._pendingCr = false;
+      if (text.charCodeAt(0) === 0x0a) i = 1;
+    }
+    while (i < text.length) {
+      let end = i;
+      while (end < text.length) {
+        const code = text.charCodeAt(end);
+        if (code === 0x0a || code === 0x0d) break;
+        end += 1;
+      }
+      const endsLine = end < text.length;
+      onFragment(i, end, endsLine);
+      if (!endsLine) return;
+      if (text.charCodeAt(end) === 0x0d) {
+        if (end + 1 === text.length) this._pendingCr = true;
+        else if (text.charCodeAt(end + 1) === 0x0a) end += 1;
+      }
+      i = end + 1;
+    }
+  }
 }
 
 export function parseJsonSafe(raw: string): unknown {
@@ -69,7 +191,66 @@ export interface TokenUsage {
   cachedInputTokens: number;
 }
 
-export const RESPONSES_FINAL_ANSWER_TOOL = 'final_answer';
+/**
+ * A reply's usage as translation carries it: the counts billing reads, plus how many of the output
+ * tokens were reasoning when the reply itemises that. Billing reads `TokenUsage` (`extractUsage`)
+ * and never this.
+ */
+export interface ReportedUsage extends TokenUsage {
+  /** Reasoning tokens, a part of `outputTokens`. A reported 0 is kept; absent when the reply itemises none. */
+  reasoningTokens?: number;
+}
+
+/** Where each API itemises reasoning inside its usage object: `[details, count]`. */
+const REASONING_TOKEN_FIELDS = {
+  'openai-chat-completions': ['completion_tokens_details', 'reasoning_tokens'],
+  'openai-responses': ['output_tokens_details', 'reasoning_tokens'],
+  'anthropic-messages': ['output_tokens_details', 'thinking_tokens'],
+} as const;
+
+/** The usage object of a reply or stream event, wherever its API puts it (see `extractUsage`). */
+function usageObjectOf(parsed: Record<string, unknown>): Record<string, unknown> {
+  for (const holder of [parsed, parsed.response, parsed.message]) {
+    if (!holder || typeof holder !== 'object') continue;
+    const usage = (holder as Record<string, unknown>).usage;
+    if (usage && typeof usage === 'object') return usage as Record<string, unknown>;
+  }
+  return {};
+}
+
+/** A protocol whose usage itemises reasoning. */
+export type ReasoningUsageProtocol = keyof typeof REASONING_TOKEN_FIELDS;
+
+/**
+ * `extractUsage`, with the reasoning token count when the reply itemises one where `protocol`,
+ * the reply's own, puts it. Another protocol's field in the same usage object is not read.
+ */
+export function extractReportedUsage(parsed: Record<string, unknown>, protocol: ReasoningUsageProtocol): ReportedUsage {
+  const [detailsField, countField] = REASONING_TOKEN_FIELDS[protocol];
+  const details = usageObjectOf(parsed)[detailsField];
+  const count = details && typeof details === 'object' ? (details as Record<string, unknown>)[countField] : undefined;
+  return typeof count === 'number' && Number.isFinite(count) && count >= 0
+    ? { ...extractUsage(parsed), reasoningTokens: Math.floor(count) }
+    : extractUsage(parsed);
+}
+
+/** The reasoning token count as `protocol` itemises it in a usage object; nothing when the reply reported none. */
+export function reasoningUsageFields(
+  usage: ReportedUsage,
+  protocol: ReasoningUsageProtocol,
+): Record<string, unknown> {
+  if (usage.reasoningTokens === undefined) return {};
+  const [detailsField, countField] = REASONING_TOKEN_FIELDS[protocol];
+  return { [detailsField]: { [countField]: usage.reasoningTokens } };
+}
+
+/**
+ * `end_turn` for a chat answer translated to Responses: the turn ends exactly when the answer
+ * makes no tool call. Whether text is a finished answer is the model's to say, not the adapter's.
+ */
+export function responsesEndTurn(toolCallCount: number): boolean {
+  return toolCallCount === 0;
+}
 
 /** Plain API-shape facts parsed from image generation requests. */
 export interface ImageRequestFacts {
@@ -310,7 +491,7 @@ export function isImageEditPath(path: string): boolean {
   return path.split('?')[0]?.toLowerCase() === '/v1/images/edits';
 }
 
-interface MultipartPart {
+export interface MultipartPart {
   name: string;
   /** Whether the part names a filename (a file part). */
   isFile: boolean;
@@ -320,7 +501,7 @@ interface MultipartPart {
 }
 
 /** Calls `visit` for each part of a multipart/form-data body; false when the content type names no boundary. */
-function forEachMultipartPart(
+export function forEachMultipartPart(
   body: Uint8Array,
   contentType: string | undefined,
   visit: (part: MultipartPart) => void,
@@ -462,6 +643,45 @@ function toStringContentBlock(block: Record<string, unknown>): string {
   return '';
 }
 
+/** Whether reasoning has anything to show: whitespace alone makes no thinking block or reasoning item. */
+export function hasReasoningText(text: string): boolean {
+  return text.trim().length > 0;
+}
+
+/**
+ * The reasoning a Chat Completions message or stream delta carries. Kimi, DeepSeek and most
+ * OpenAI-compatible servers name it `reasoning_content`; some relays name it `reasoning`. A server
+ * that sends both sends the same text twice, so only one is read.
+ */
+export function chatReasoningText(message: Record<string, unknown>): string {
+  const field = chatReasoningField(message);
+  return isEncryptedReasoning(message, field) ? '' : field;
+}
+
+function chatReasoningField(message: Record<string, unknown>): string {
+  if (typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0) return message.reasoning_content;
+  return typeof message.reasoning === 'string' ? message.reasoning : '';
+}
+
+/** How a relay marks an encrypted reasoning item it passes in a chat reasoning field. */
+const ENCRYPTED_REASONING_PREFIX = '__ENCRYPTED_REASONING__';
+
+/**
+ * Whether a chat message or delta's reasoning `field` holds an encrypted reasoning item instead of
+ * text: the relay marks it `reasoning_encrypted: true` or prefixes it `__ENCRYPTED_REASONING__`.
+ */
+export function isEncryptedReasoning(message: Record<string, unknown>, field: unknown): boolean {
+  return message.reasoning_encrypted === true || (typeof field === 'string' && field.includes(ENCRYPTED_REASONING_PREFIX));
+}
+
+/** How many characters at the end of `text` could be the start of the encrypted-reasoning marker. */
+function possibleMarkerStartLength(text: string): number {
+  for (let length = Math.min(text.length, ENCRYPTED_REASONING_PREFIX.length - 1); length > 0; length--) {
+    if (ENCRYPTED_REASONING_PREFIX.startsWith(text.slice(text.length - length))) return length;
+  }
+  return 0;
+}
+
 export function toStringContent(value: unknown): string {
   if (typeof value === 'string') return value;
   if (value === null || value === undefined) return '';
@@ -601,13 +821,14 @@ export function parseChatCompletionResponse(
 export interface ChatStreamFinishInfo {
   id: string;
   model: string;
-  usage: TokenUsage;
+  usage: ReportedUsage;
   finishReason: string | null;
   toolCalls: Array<{ index: number; id: string; name: string; arguments: string }>;
 }
 
 export interface ChatStreamCallbacks {
   onText(delta: string): void;
+  onReasoning?(delta: string): void;
   onToolCallStart(index: number, id: string, name: string): void;
   onToolCallDelta(index: number, id: string, argumentsDelta: string): void;
   onFinish(info: ChatStreamFinishInfo): void;
@@ -627,7 +848,7 @@ export function createChatStreamParser(
   const streamDecoder = new TextDecoder();
   let id = fallbacks?.id ?? '';
   let model = fallbacks?.model ?? 'unknown';
-  let usage: TokenUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
+  let usage: ReportedUsage = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cachedInputTokens: 0 };
   let finishReason: string | null = null;
   const toolCalls = new Map<number, { id: string; name: string; arguments: string }>();
   // Upstream `index` -> our tool call slot. Some OpenAI-compatible upstreams
@@ -637,6 +858,34 @@ export function createChatStreamParser(
   const slotByIndex = new Map<number, number>();
   const slotById = new Map<string, number>();
   let lastSlot: number | null = null;
+  // Once any reasoning is encrypted, the rest of this answer's reasoning is dropped: an encrypted
+  // item continues in later deltas without its marker. Text that may be the start of the marker
+  // (`__ENCRYPTED_` with `REASONING__…` in the next delta) is held back until the next delta decides.
+  let reasoningEncrypted = false;
+  let heldReasoning = '';
+  const flushHeldReasoning = () => {
+    if (heldReasoning.length > 0 && !reasoningEncrypted) callbacks.onReasoning?.(heldReasoning);
+    heldReasoning = '';
+  };
+  const onReasoningDelta = (deltaFields: Record<string, unknown>, reasoningDelta: string) => {
+    if (reasoningEncrypted) return;
+    if (deltaFields.reasoning_encrypted === true) {
+      reasoningEncrypted = true;
+      heldReasoning = '';
+      return;
+    }
+    const text = heldReasoning + reasoningDelta;
+    const marker = text.indexOf(ENCRYPTED_REASONING_PREFIX);
+    if (marker >= 0) {
+      reasoningEncrypted = true;
+      heldReasoning = '';
+      if (marker > 0) callbacks.onReasoning?.(text.slice(0, marker));
+      return;
+    }
+    const held = possibleMarkerStartLength(text);
+    heldReasoning = text.slice(text.length - held);
+    if (text.length > held) callbacks.onReasoning?.(text.slice(0, text.length - held));
+  };
 
   return {
     getId: () => id,
@@ -658,7 +907,7 @@ export function createChatStreamParser(
         if (typeof p.model === 'string' && p.model.length > 0) model = p.model;
 
         if (p.usage && typeof p.usage === 'object') {
-          usage = extractUsage(p);
+          usage = extractReportedUsage(p, 'openai-chat-completions');
         }
 
         const choices = Array.isArray(p.choices) ? p.choices : [];
@@ -671,12 +920,18 @@ export function createChatStreamParser(
           finishReason = firstChoice.finish_reason;
         }
 
+        if (delta) {
+          const reasoningDelta = chatReasoningField(delta);
+          if (reasoningDelta.length > 0 || delta.reasoning_encrypted === true) onReasoningDelta(delta, reasoningDelta);
+        }
+
         const textDelta = typeof delta?.content === 'string' ? delta.content : '';
+        const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
+        if (textDelta.length > 0 || deltaToolCalls.length > 0) flushHeldReasoning();
         if (textDelta.length > 0) {
           callbacks.onText(textDelta);
         }
 
-        const deltaToolCalls = Array.isArray(delta?.tool_calls) ? delta.tool_calls : [];
         for (const tcRaw of deltaToolCalls) {
           if (!tcRaw || typeof tcRaw !== 'object') continue;
           const tc = tcRaw as Record<string, unknown>;
@@ -719,6 +974,7 @@ export function createChatStreamParser(
       }
 
       if (done) {
+        flushHeldReasoning();
         const sorted = [...toolCalls.entries()]
           .sort((a, b) => a[0] - b[0])
           .map(([index, tc]) => ({ index, ...tc }));

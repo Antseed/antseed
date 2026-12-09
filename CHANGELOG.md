@@ -6,9 +6,577 @@ This project uses selective package publishing. Each release entry lists the pub
 
 ## Unreleased
 
+### Changed
+
+- Source builds: building from source needs pnpm 12 (`packageManager` pins 12.26.0; pnpm 9 no longer gets fixes). The settings that were in `package.json#pnpm` and `.npmrc` now live in `pnpm-workspace.yaml`, and the dependencies allowed to run install scripts are the ones set to `true` under its `allowBuilds`. The Nix flake builds the same pnpm release.
+- PR guard: the `PR guard` check now also fails, for authors outside the team, on a change to a workspace setting other than `packages`, `catalog` and `catalogs`, on a pnpm settings file, lockfile, `.npmrc`, pnpmfile or `binding.gyp` anywhere but the root workspace file and lockfile, on a change to the pnpm version or a runtime in a `package.json` or in the lockfile, on an added or changed install script pnpm 12 runs, and on YAML in the workspace file that pnpm could read differently. For every author, it fails on a package in `pnpm-lock.yaml`, or in the npm lockfiles of the guard and the TEE seller image, that does not come from the npm registry under its own name and version.
+- CLI: the buyer proxy now checks seller SSE streams for completion, errors, and finish reasons as chunks arrive, using bounded tracking state instead of waiting to inspect the buffered response body. A stream longer than 4 MiB is now judged like any other: one cut off before its end signal counts against its seller instead of as an answer, and its finish reason is recorded. A streamed answer that carries an error event now also tells the buyer's router plugin the request failed. An SSE stream that reports an error or ends unfinished no longer clears an existing seller cooldown. A stream a seller sends without a content type is read as the SSE it is served as by every check, so an empty one counts as an empty answer like any other. An event spread over several `data:` lines is read as the one JSON object its lines join into, and a stream whose failure is named only by its `event: response.failed` line counts as failed.
+
 ### Fixed
 
 - Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a streamed answer that is translated for the client, or adapted by the AI VPN's system proxy, is read as the SSE standard defines its lines and fields. The space after a field's colon is optional (`data:{...}` and `data: {...}` are the same line), lines can end in CRLF, LF or CR, and a line with no colon is a field with an empty value. The system proxy also keeps a character whose bytes arrive in two network chunks, which it used to garble.
+- Verifier (`@antseed/antseed-verifier`): raise the minimum `@phala/dcap-qvl` version to `0.5.4` to fix [GHSA-hm75-537v-xx2c](https://github.com/Phala-Network/dcap-qvl/security/advisories/GHSA-hm75-537v-xx2c) in TDX quote verification.
+- CLI (and the desktop and gateway through it): on a busy buyer, a chat's spend, token and request totals (`/_antseed/conversations`) could miss the cost of a long request, once 512 newer requests had been tracked while it ran. The buyer now keeps each request's chat while the request runs and for up to an hour after it ends.
+- CLI: a seller that answers 429 with a `retry-after` of more than 10 seconds, such as a usage limit for this buyer or a used-up free allowance, is no longer asked again two more times, 2 seconds apart, which added about 4 seconds before the request went to the next seller; as the only seller left, its 429 comes back at once. A shorter `retry-after` is retried as before. When a seller asks for more than the buyer waits (2 seconds), automatic routing also remembers the `retry-after` for that buyer identity, the seller's provider and the service, and tries the seller after the others until it passes (at most an hour). A `retry-after` given as an HTTP date is read too. The buyer never waits it out.
+- CLI, Node: routing no longer underrates a fast seller whose answers are not streamed. Such an answer only tells the buyer its whole time, so the buyer splits it into a start and a generation time at the seller's speed. That speed was only measured on streamed answers, so a seller that answers 60 tokens in 0.6 s without a stream stayed at the default 50 tokens a second, and its start read as 0 ms. An answer's tokens over its whole time are a speed the seller at least reaches. The buyer now keeps the typical value, and routing's expected time counts the seller at it whenever it is higher than the speed routing would otherwise use, for a request that is not streamed and for a seller with no speed measured on a stream; it never lowers that speed. One answer counts for at most twice the speed the buyer's own record of the seller gave before it: the measured speed, or the default while there is none, and what its answers had proved. At least a tenth of a non-streamed answer's time, up to 1 s, also counts as its start, so the first token in the seller's routing explanation no longer drops to 0. A streamed request is rated and timed on what the seller's streams showed, once it has streamed: the speed measured on them and the time they took to start, which the buyer now keeps apart from the start it estimates for answers without a stream. So the first-token timeout for a streamed answer no longer moves with the seller's non-streamed answers. The timeout for a non-streamed answer does not use the new speed: it can be longer than before, never shorter. A routing explanation gives a first-token time and a speed of the buyer's own only where routing counted them, and `GET /_antseed/route-preview` ranks sellers for a streamed request. `GET /_antseed/peer-health` lists the speed as `provenTokensPerSecond` and the measured streaming start time as `streamFirstTokenMs`.
+- CLI: a chat answer made only of audio or images, and a Responses answer whose only output is a call to a built-in or hosted tool (such as `computer_call` or `local_shell_call`) or an approval request, no longer count as empty answers against their seller. Telemetry records the finish reason of a Responses answer that hands a tool call to the client (`computer_call`, `local_shell_call`, `shell_call`, `apply_patch_call`) as a tool call, as it did for a function call.
+- Sellers (`@antseed/node`): a streamed answer whose failure is named only by its `event: response.failed` line, with no type in its data, or whose JSON error payload is spread across multiple `data:` lines, now counts as a failed stream in the seller's own performance stats, as an `event: error` line already did. A stream whose lines end in a carriage return alone is now read too, instead of counting as a success with no first-token time.
+
+## 2026-12-08 — CLI 0.1.278, Node 0.2.203, Desktop 0.2.110
+
+### Packages
+
+- `@antseed/cli@0.1.278`
+- `@antseed/node@0.2.203`
+- `@antseed/ants@0.1.89`
+- `@antseed/api-adapter@0.1.74`
+- `@antseed/buyer-core@0.1.64`
+- `@antseed/payments@0.1.130`
+- `@antseed/provider-alibaba-video@0.1.23`
+- `@antseed/provider-fal-image@0.1.19`
+- `@antseed/provider-fal-video@0.1.35`
+- `@antseed/provider-runware-image@0.1.5`
+- `@antseed/provider-runware-video@0.1.4`
+- `@antseed/provider-venice-video@0.1.36`
+- `@antseed/web-sdk@0.1.58`
+
+### Desktop
+
+- `@antseed/desktop@0.2.110`
+
+### Fixed
+
+- Gateway, CLI buyer: an API key with a $0 spend limit (on the key, its member or its workspace) can use free sellers again. Every request was refused with `402 spend_limit_reached` before it reached the buyer, free models included. The gateway now holds such a key to free sellers only (every price cap at $0) and, on a verified connection to a buyer advertising `free-only-routing`, admits its non-video requests without holding room under the limit; a key whose routing policy already caps every price at $0 is admitted the same way, even once its budget is spent. If the buyer cannot apply routing policies or predates free-only enforcement, these requests fail closed instead of routing unrestricted. Video creates keep normal spend-limit checks and already-committed video jobs remain retrievable after a limit is lowered to $0. Under free-only price caps the buyer also allows verified zero-cost speech offers, and refuses paid or unknown routing services, image sellers with token charges, and paid unit billing on the protocol a request uses.
+
+## 2026-12-08 — CLI 0.1.277, Desktop 0.2.109
+
+### Packages
+
+- `@antseed/cli@0.1.277`
+- `@antseed/gateway-console@0.1.41`
+
+### Desktop
+
+- `@antseed/desktop@0.2.109`
+
+### Fixed
+
+- Gateway console, CLI: the Rewards page no longer keeps showing "Ready to claim" after a claim went through. The gateway keeps a rewards read for up to 10 minutes and did not drop it when a claim finished, so the page refetched the old amount. The console now asks for a fresh read after a claim (`GET /workspaces/:id/rewards?fresh=1`), which the gateway answers from the chain.
+
+## 2026-12-08 — CLI 0.1.276, Desktop 0.2.108
+
+### Packages
+
+- `@antseed/cli@0.1.276`
+
+### Desktop
+
+- `@antseed/desktop@0.2.108`
+
+### Changed
+
+- CLI seller: `antseed config seller remove-service` now refuses a provider's last service whatever its plugin and the shell's environment, since `seller start` stops on a provider with no services; remove the provider or turn the service off instead. It used to refuse only for plugins that need their services listed, and only when the shell didn't set `ANTSEED_ALLOWED_SERVICES`, and otherwise removed the service with a warning that the seller would start the provider from its environment or its plugin's defaults. The `--skip-prereq-check` help and the prerequisites error now say it skips the on-chain readiness checks only (gas balance, registration, and stake), and that service checks still apply. `scripts/deploy-provider.sh`, which deployed a seller configured only through `ANTSEED_ALLOWED_SERVICES`, is removed. A seller it set up starts again only once its provider and services are in the CLI config: as the user its `antseed-provider` systemd unit runs as, add them with `antseed config seller add-provider <name> --plugin <plugin>` and `antseed config seller add-service <name> <serviceId> --input <usd> --output <usd>` (or its unit prices), and you can then drop the unit's `ANTSEED_ALLOWED_SERVICES` line. After that, update the CLI the way its `--update-only` mode did: run `antseed update` on the server, or install `@antseed/cli@latest` the way it was installed, and restart the seller's service ([Updating](apps/website/docs/reference/commands.md#updating)).
+
+### Fixed
+
+- CLI seller: `antseed seller start --min-settle-delta` now parses its USDC amount exactly, the same way as `buyer deposit` and `buyer withdraw`. It went through a float, so `0.0000004` became 0 base units (a settle for every delta), `5abc` became 5 USDC, `1e3` became 1000 USDC and a seventh decimal was rounded; `0`, `abc` and `0,5` fell back to the default without a word. A value that is not a positive amount with at most 6 decimals now stops the start with an error.
+
+## 2026-12-08 — CLI 0.1.275, Node 0.2.202
+
+### Packages
+
+- `@antseed/cli@0.1.275`
+- `@antseed/node@0.2.202`
+- `@antseed/ants@0.1.88`
+- `@antseed/api-adapter@0.1.73`
+- `@antseed/buyer-core@0.1.63`
+- `@antseed/connected-apps@0.1.17`
+- `@antseed/payments@0.1.129`
+- `@antseed/protocol@0.1.23`
+- `@antseed/provider-alibaba-video@0.1.22`
+- `@antseed/provider-anthropic@0.1.68`
+- `@antseed/provider-claude-code@0.1.68`
+- `@antseed/provider-claude-oauth@0.1.74`
+- `@antseed/provider-core@0.2.74`
+- `@antseed/provider-fal-image@0.1.18`
+- `@antseed/provider-fal-video@0.1.34`
+- `@antseed/provider-local-llm@0.1.68`
+- `@antseed/provider-openai@0.2.67`
+- `@antseed/provider-openai-responses@0.1.63`
+- `@antseed/provider-runware-image@0.1.4`
+- `@antseed/provider-runware-video@0.1.3`
+- `@antseed/provider-typesafe@0.1.20`
+- `@antseed/provider-venice-video@0.1.35`
+- `@antseed/web-sdk@0.1.57`
+
+### Changed
+
+- CLI: a seller whose streamed answer ends without its protocol's end signal (no finish reason or end marker, and no error event) is no longer counted as having answered. The buyer proxy counts it against the seller like a broken stream: automatic routing moves away from a seller that cuts answers off, an automatically routed chat no longer takes that seller as its route, and telemetry and the buyer's router plugin see the request as failed.
+
+### Fixed
+
+- CLI buyer (`@antseed/cli`, and the gateway through it): a video job submitted under a service name the seller does not use itself (a pinned `peer@alias`, or a catalog id that merges sellers' differently named services, such as `video-model-text-to-video` for a seller's `vendor/video-model/text-to-video`) is now retrieved from the service the seller actually accepted it under. The buyer saved the job's route under the requested name, so every later retrieve failed at once with 502 `seller_unreachable` (`video_download_failed`) without reaching the seller, and the job was never delivered. A job already saved under the alias still fails until it is repaired.
+- Provider plugins (`@antseed/provider-core`): a seller no longer forwards the buyer's `User-Agent` to its upstream. Unless the plugin supplies its own `User-Agent` via `extraHeadersProvider`, `extraHeaders`, or `defaultHeaders`, `HttpRelay` names none, so the upstream sees Node's default (`node`) and nothing about the buyer's client or Antseed. The testing-only `claude-code` and `openai-responses` plugins still send a Claude Code (`claude-cli/...`) or Codex (`codex...`) buyer's own `User-Agent`, since those logins belong to that app and Anthropic rejects newer models by the Claude Code version in it; any other buyer `User-Agent` is dropped there too. An upstream behind Cloudflare bot protection could refuse a buyer's script client (such as `Python-urllib`) with HTTP 403 while other clients succeeded. This reaches sellers once their provider plugins are republished with the new `@antseed/provider-core`.
+- Node (`@antseed/node`): when an upstream 403 is a Cloudflare block (`error code: 1xxx`, Cloudflare's error or challenge page, or its JSON error with `cloudflare_error`), the seller log names Cloudflare's refusal with reason `blocked` instead of `account`; the buyer still receives the same 503 `upstream_unavailable` response. This reaches sellers with the next `@antseed/node` release.
+- Sellers (`@antseed/node`, CLI): a seller no longer closes a buyer's channel because a top-up it sent was reported as dropped or replaced although it landed on chain. Before treating such a top-up as failed, the seller reads the channel; when it is active, not asked to close and its deposit holds the new amount, the seller takes the new ceiling from the chain and keeps serving. A deposit still short of the new amount is read once more about 2 seconds later, since the RPC node that answered may be a block behind. Otherwise, or when the read fails, it blocks and closes the channel as before.
+- Payment channels (`@antseed/node`, `@antseed/buyer-core`): a payment channel's stored deadline now follows the latest reserve. The channel store kept the deadline from the channel's opening, so the buyer's channel list API (`GET /_antseed/channels`) returned that deadline after a top-up had extended it, and the gateway console could call a channel expired while a re-signed opening reserve could still land. A header passed in `x-antseed-spending-auth` sets the stored deadline only when it is the buyer's own signed ReserveAuth over that deadline; any other keeps the stored one. A seller that learns of a landed top-up from the chain (after a restart, or when its receipt was missed) now stores the chain's new deadline with the new ceiling, and at its next start it corrects the deadline of a channel topped up before this release.
+- CLI buyer (`@antseed/cli`, `@antseed/buyer-core`, `@antseed/node`, and the desktop and gateway through it): seller first-token timing now starts when the answered attempt goes out, so 402 payment negotiation and channel opening no longer count against a seller or lock it out of routing. An attempt sent while a seller's opening reserve is still unconfirmed still counts as a success and contributes streaming speed, without updating first-token time. The seller-specific failover deadline pauses during 402 negotiation and restarts on each attempt (including untimed attempts).
+- CLI: a seller cooling down no longer has its cooldown cleared by a server error (5xx) or seller timeout (408). Any pinned or failover request that reached a cooling seller and got a 5xx used to wipe its cooldown, so automatic routing went back to a seller that was still failing. Server errors and 408s still record that the buyer reached the seller, without releasing its cooldown; only a healthy or client-error response (such as 2xx, 400, 402 or 429) clears it. A failure while a cooldown is still live also continues the seller's failure streak even after the 5-minute failure window, so a cooldown of up to 8 minutes is no longer cut short by the seller's next error.
+
+## 2026-12-07 — Desktop 0.2.107
+
+### Desktop
+
+- `@antseed/desktop@0.2.107`
+
+### Added
+
+- Protocol, Node: sellers can announce the reasoning efforts a service supports, as `capabilities.reasoningEfforts` (their upstream's own labels, at most 32, each 1 to 64 visible ASCII characters): the values a request may send as `reasoning_effort` on Chat Completions, `reasoning.effort` on Responses or `output_config.effort` on Anthropic Messages. Metadata version 19 carries the list; buyers on older releases keep seeing the service without it. An empty list means none.
+- Node, provider-core, CLI, provider-openai, provider-local-llm, provider-anthropic, provider-claude-code, provider-claude-oauth, provider-openai-responses: `antseed seller start` fills the reasoning efforts a service's config leaves unset from the upstream's own model metadata: OpenAI-compatible model listings (Venice's included, not OpenRouter's), Ollama and the llama.cpp server, Anthropic's Models API, and, for the testing-only `claude-code`, `claude-oauth` and `openai-responses` plugins, the same API or the Codex backend's model list with their login. A list the seller configured always wins; a listing that fails or does not answer in time leaves the configured capabilities and logs one line, and the built-in plugins' reads take at most 30 seconds together (a token refresh by a testing-only plugin, or a third-party fill, comes on top). Providers can implement this through the new optional `fillCapabilities()`; a host that never calls it announces the configured capabilities. When providers with the same name fill a shared service differently, the seller announces the configured capabilities for all of them with a warning instead of refusing to start. Which services each plugin fills, and which it leaves: [docs/protocol/reasoning-efforts.md](docs/protocol/reasoning-efforts.md).
+
+### Changed
+
+- Desktop: Studio is on for everyone and always in the sidebar. The **Settings → Preview** switch that turned it on is gone, and chats always load the Studio skill.
+
+### Fixed
+
+- Desktop: on macOS the Dock icon no longer grows when the app starts. Packaged builds used to replace the app's own icon, which macOS draws at the size of other apps, with a larger bitmap at launch (`app.dock.setIcon`); they now keep it, and only development runs still set one. The macOS icon is also redrawn as an `824x824` shape on a `1024x1024` canvas, the size Apple's macOS app icon template uses, instead of `928x928`, so it is the right size where macOS shows it as is. Windows and Linux icons are unchanged.
+
+## 2026-12-05 — CLI 0.1.274, Node 0.2.201
+
+### Packages
+
+- `@antseed/cli@0.1.274`
+- `@antseed/node@0.2.201`
+- `@antseed/ants@0.1.87`
+- `@antseed/buyer-core@0.1.62`
+- `@antseed/payments@0.1.128`
+- `@antseed/web-sdk@0.1.56`
+
+### Fixed
+
+- CLI: USDC amounts typed into `buyer withdraw`, `buyer deposit`, `buyer sweep` and `seller legacy stake` are now parsed exactly, without floating point. An amount that is not a plain decimal number (`5,5`, `5abc`, `1e3`), has more than 6 decimals, or rounds to 0 base units is rejected instead of being read as a different amount. `buyer sweep --amount ""` is now rejected instead of sweeping the whole balance. `buyer withdraw` now reports a bad amount instead of crashing.
+- Buyers (`@antseed/node`, and the CLI, desktop and gateway through it): a connection to a seller is no longer closed with "Keepalive timeout" while a large response is still arriving. The seller's keepalive Pong waits behind the response, so on a slow link a response that took longer than about 35 seconds to arrive was cut although data was moving. A Ping now counts as missed only when no bytes arrived from the seller since the last Pong or Pong timeout. Bytes count as they arrive, also before an encrypted record is complete. A seller that is really gone is still detected, even while the buyer keeps sending to it.
+- Deposit sweeps (`@antseed/node`, and the CLI, desktop and gateway through it): a buyer's USDC top-up no longer sits unswept for many minutes when a relayer accepts the sweep and then cannot send it. A buyer used to stop offering the sweep at the first relayer that answered "submitted" and wait for its next retry, so a few relayers whose wallets were too low on ETH for gas could stall a top-up round after round. The buyer now offers the same sweep to the next relayer when the one that accepted it reports a failure within a few seconds.
+- Sellers (`@antseed/node`, CLI): a seller whose wallet holds too little ETH to pay the gas for a buyer's deposit sweep now declines the sweep instead of accepting it and failing, so the buyer moves on to another relayer at once. `antseed seller start` prints a line when it declines a sweep for lack of ETH, or when sending a relayed sweep fails, so the operator knows to add ETH on Base.
+
+## 2026-12-03 — provider-openai-responses 0.1.62
+
+### Packages
+
+- `@antseed/provider-openai-responses@0.1.62`
+
+### Fixed
+
+- `provider-openai-responses` (the Codex test plugin): a system prompt sent in `instructions` is cached again on gpt-6.2 models. When a request names a session (`session_id`, `session-id` or `prompt_cache_key`), the plugin sends `instructions` as the opening developer message of `input`, the way Codex does, because the backend leaves `instructions` out of the prompt it caches on those models, so no turn after the first read them from the cache. The response still echoes the `instructions` the client sent, buffered or streamed. A request without a session, a stored or chained response (`store: true`, `previous_response_id`, `conversation`) and an `input` that is not a list keep `instructions` as sent; the plugin still names no session of its own.
+
+## 2026-12-03 — CLI 0.1.273, Node 0.2.200, Desktop 0.2.106
+
+### Packages
+
+- `@antseed/cli@0.1.273`
+- `@antseed/node@0.2.200`
+- `@antseed/ants@0.1.86`
+- `@antseed/api-adapter@0.1.72`
+- `@antseed/buyer-core@0.1.61`
+- `@antseed/payments@0.1.127`
+- `@antseed/provider-alibaba-video@0.1.21`
+- `@antseed/provider-anthropic@0.1.67`
+- `@antseed/provider-claude-code@0.1.67`
+- `@antseed/provider-claude-oauth@0.1.73`
+- `@antseed/provider-core@0.2.73`
+- `@antseed/provider-fal-image@0.1.17`
+- `@antseed/provider-fal-video@0.1.33`
+- `@antseed/provider-local-llm@0.1.67`
+- `@antseed/provider-openai@0.2.66`
+- `@antseed/provider-openai-responses@0.1.61`
+- `@antseed/provider-runware-image@0.1.3`
+- `@antseed/provider-runware-video@0.1.2`
+- `@antseed/provider-typesafe@0.1.19`
+- `@antseed/provider-venice-video@0.1.34`
+- `@antseed/web-sdk@0.1.55`
+
+### Desktop
+
+- `@antseed/desktop@0.2.106`
+
+### Fixed
+
+- Sellers (CLI, `@antseed/node`): the deposit-sweep relayer no longer refuses buyers' gasless deposits as unprofitable whenever Base is moderately busy. It now estimates a sweep's gas at the latest base fee plus 25% and the tip it would send, at the Chainlink ETH/USD price, instead of the 2x-base-fee ceiling at a fixed $10,000 per ETH. Without the feed or with a stale reading, it keeps the cautious $10,000.
+- Desktop: a chat reply may now be as long as its seller allows, up to 32,000 tokens, instead of always 8,192. A long agent run no longer stops when the model hits 8,192 tokens in the middle of a large tool call, such as writing a big file, which also left the file written truncated. In Auto the chat asks for the lowest output limit the model's sellers announce, counting a seller that announces none as 16,384; pinned to one seller, that seller's own, or 16,384 when it announces none. A reply asks for at most half the context window, compaction summaries ask for no more than the seller's limit, and the chat compacts early enough for a full reply to fit. A tool call from a reply that still reached the limit is no longer run: the model is told its reply was cut and to do the work in smaller steps, and the chat shows the call as failed instead of "Wrote 1 file". This covers a reply a Responses seller ends as `response.incomplete` too, and one a content filter stopped ends the run with that error.
+- `provider-openai-responses` (the Codex test plugin): the plugin no longer invents a session id or moves `instructions`. It sends the request as the client wrote it, as the Codex backend would get it directly: a client's `session_id` or `session-id` header, or its `prompt_cache_key` as `session_id`, names the upstream session, and a request with none of them goes without one. `instructions` stay where the client put them. It still turns a string `input` into a user message, which the backend refuses otherwise. A buyer names the session of every conversation it can identify, and a client that wants one-off requests to share a cache sends `prompt_cache_key`.
+- Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a Chat Completions or Messages request translated for a Responses seller now opens `input` with its system prompt as a developer message, the way Codex sends it, instead of putting it in `instructions`. Some Responses backends leave `instructions` out of the prompt they cache (the Codex backend does on gpt-6.2 models), so a translated conversation got no cache hits after its first turn. A request sent natively in Responses is unchanged.
+- Sellers (provider plugins): a request relayed to the upstream provider no longer carries Antseed's own `x-antseed-*` headers, among them the buyer's peer id. Only `x-antseed-provider` and `x-antseed-service` were removed before, so the upstream could link a buyer's requests to each other.
+
+## 2026-12-02 — provider-openai-responses 0.1.60
+
+### Packages
+
+- `@antseed/provider-openai-responses@0.1.60`
+
+### Fixed
+
+- `provider-openai-responses` (the Codex test plugin): repeated prompts now get prompt-cache hits when the client sends no cache key, and on models that never cache the `instructions` field. When the client sends no session id and no `prompt_cache_key`, the plugin derives a session id from the buyer and the start of the prompt. It sends `instructions` as the first developer message of `input`, as Codex does, and a string `input` as a user message, which the backend otherwise refuses.
+
+## 2026-12-02 — CLI 0.1.272, Node 0.2.199, Desktop 0.2.105
+
+### Packages
+
+- `@antseed/cli@0.1.272`
+- `@antseed/node@0.2.199`
+- `@antseed/gateway-console@0.1.40`
+- `@antseed/payments@0.1.126`
+- `@antseed/ants@0.1.85`
+
+### Desktop
+
+- `@antseed/desktop@0.2.105`
+
+### Added
+
+- Contracts: security audit reports now live in `packages/contracts/audits/`, starting with the Sherlock collaborative audit (2026-08-12) and the Zokyo audit of the Diem staking contract (2026-05-14).
+
+### Changed
+
+- `@antseed/node`: a seller builds its `GET /metadata` response once per metadata update instead of on every request, and answers each remote address up to 60 metadata requests a minute (`429` with `Retry-After` past that; local clients are not limited). A seller that every buyer reaches through one address (a TLS gateway or forwarder) should raise it: `seller.metadataRequestsPerIpPerMinute` in the CLI config, or `metadataRequestsPerIpPerMinute` in `NodeConfig`; 0 turns it off. Buyers treat a `429` as a skipped round, not a failed endpoint, so they don't back off from the seller.
+- Website: every **Join the local AI Telegram group** button on the `/colony/` page (the first screen, the "Find your place in a Colony" card and the Waitlist section) shows the Telegram mark, in Telegram's blue, on a first screen with two actions: **Join the waitlist** and **Join the local AI Telegram group** now fit on one row on a computer. Its **How it works** button, which wrapped onto a second row on its own, is gone; the How it works section is still on the page, after the "Where this goes" and "Find your place in a Colony" sections.
+- Website: while AntSeedStats is down, the site's links to it go to Antscan instead. Each page load checks AntSeedStats once, after the page has loaded; if it doesn't answer within 4 seconds, live prices, models and free staking offers open Antscan's marketplace, and the footer's **AntSeedStats** link becomes **Antscan**. The AntSeedStats card in the ecosystem directory stays as it is.
+
+### Fixed
+
+- Gateway: the Wallet & Funding page and purchase statements load at once on a gateway with a long spend history, and no longer stall the gateway while they load. Statements read a monthly rollup of spend, kept as it is recorded (spend recorded before the upgrade is rolled up in the background after the first start; until then statements read the ledger as before).
+- Gateway console: a statement no longer waits for the chain explorer to list a busy month's settlements. It shows the purchases at once and the settlements as soon as they are read; it is not issued, printed or downloaded while they are loading. A slow check of the workspace's deposits no longer holds a statement either: its money in is marked as loading, and it cannot be printed or downloaded until the check ends.
+- Gateway: statement settlements are read from the explorer's per-settlement records, one per channel and transaction. Its per-service records missed a settlement that carried no service usage and added its amount to the channel's next settlement, and were three times as many to page through. An explorer without per-settlement records is still read from its per-service ones.
+
+## 2026-12-02 — CLI 0.1.271, Desktop 0.2.104
+
+### Packages
+
+- `@antseed/cli@0.1.271`
+
+### Desktop
+
+- `@antseed/desktop@0.2.104`
+
+### Changed
+
+- CLI: buyers verify TEE sellers with `@antseed/antseed-verifier@0.1.13`, which accepts a seller that declares `ANTSEED_BASE_FALLBACK_RPC_URLS` as an encrypted variable. CLI 0.1.270 still used 0.1.12, which refuses such a seller.
+
+## 2026-12-02 — CLI 0.1.270, Node 0.2.198
+
+### Packages
+
+- `@antseed/cli@0.1.270`
+- `@antseed/node@0.2.198`
+- `@antseed/api-adapter@0.1.71`
+- `@antseed/buyer-core@0.1.60`
+- `@antseed/antseed-verifier@0.1.13`
+- `@antseed/web-sdk@0.1.54`
+- `@antseed/payments@0.1.125`
+- `@antseed/ants@0.1.84`
+- `@antseed/provider-alibaba-video@0.1.20`
+- `@antseed/provider-fal-image@0.1.16`
+- `@antseed/provider-fal-video@0.1.32`
+- `@antseed/provider-runware-image@0.1.2`
+- `@antseed/provider-runware-video@0.1.1`
+- `@antseed/provider-venice-video@0.1.33`
+
+### Added
+
+- The website blog has a post announcing Antseed's $5.7M raise, and the home page banner now links to it.
+- CLI and TEE seller verifier: sellers can keep dedicated Base RPC fallbacks in `ANTSEED_BASE_FALLBACK_RPC_URLS`, a comma-separated list of HTTPS endpoints tried ahead of config fallbacks. HTTP is allowed only on loopback. The TEE compose generator can declare the list as an encrypted variable with `--fallback-rpc-urls-secret`.
+
+### Changed
+
+- Website: on a phone, the homepage's first screen has its **Desktop app** and **Set Up Gateway** tabs again. **Get Antseed Desktop** opens the Get started page (`/get-started/`), which sets up the Telegram bot from the phone, and **Set Up Gateway** opens the gateway quickstart. Under each button, **Send me the link** shares that page's address so you can open it on your computer, copies it where the phone has no share sheet, or shows it to copy by hand. The menu has a **Get Antseed Desktop** button too, and on a phone or tablet wide enough for the full nav bar it takes the bar's **Set Up Gateway** place. Where touch-only hardware is the only sign of a phone, each tab also keeps an **On a computer?** link to all versions or the gateway's command.
+- Website: the Get started page has its own painting, day and night: an ant on its phone sends a paper plane to an ant waiting at the computer.
+- Website: on a computer, the last step of the Get started page (`/get-started/`) has the Antseed Desktop download button, for people who sent the page's link from their phone. Recognized computers get their system's download at any window width, a touch-only Windows device too; a computer whose system isn't recognized gets a link to the latest release, and a phone or tablet a link to every desktop installer.
+- Website: the install guide's **latest release page** link opens the release page on every computer instead of starting a download, and is counted as a visit to another site, not a download.
+- Website: on a phone or tablet laid out wide enough to show them, the homepage Desktop section's **Get Antseed Desktop** button and the Network page's **Start earning** button open the Get started page (`/get-started/`); on a computer they still start the download.
+- Website: opened on a computer, for example from a link sent from a phone, the Get started page offers the Antseed Desktop download on its first screen too.
+
+### Fixed
+
+- Verifiers (CLI): a model's question set build no longer fails when the reference provider's content filter refuses a question in the self-test, the layout filter or calibration. The refused question is left out, as the stability stage already did, and the build goes on.
+- Buyer telemetry (CLI, desktop, gateway): a turn of a conversation is compared with the right seller: the one whose whole answer the buyer last finished writing to the client in that conversation, including one that finished while telemetry was off. An answer that failed, was empty, was cut off, ended without its protocol's end signal, or that the buyer never finished writing no longer counts as one, and its own turn reports `seller_choice` `no_answer`. An answer is judged as the client got it: a stream with no events, or one the protocol adapter left nothing of (an OpenAI chat refusal sent to an Anthropic client), is empty, and `empty_answer` on `buyer_seller_attempt` marks it, as it now does for a pinned seller's empty answer and a completion answered with no body at all. Turning telemetry off or on starts its conversation counts over, and a request still running across that change is not reported. Retries and seller health do not change.
+- Verifier: a DIFF on a seller that offers a model (a Claude model, for one) only over the Anthropic Messages API can now be confirmed. The buyer proxy translates the audit's thinking level into Messages' own `output_config: {effort}` (or its thinking switch for `none`), and a second auditor that read the first auditor's evidence refused those signed questions as not the audit's request, so every confirmer held the DIFF and it could never be confirmed. The level is now accepted in that field too, only in a request signed for the Messages API, only as the buyer proxy writes it there and only alone.
+- Node: sellers report buyer-requested channel close failures with a short reason and keep RPC URLs out of their payment, free-usage, deposit-sweep and gas diagnostics.
+- Node: RPC reachability probes send credentials embedded in an RPC URL (`https://user:pass@host`) as Basic auth, as payment calls do, so such an endpoint is no longer reported unreachable.
+- CLI: chain reads (balances, gas checks, auto-refuel) move on to the next Base RPC when one answers with an HTTP error such as 404, instead of failing, and use a fallback RPC only once its chain id matches. Errors name a fallback RPC by its position, never its URL, and gas auto-refuel failures in `seller status`, logs and alerts carry no RPC URL.
+- Node: payment clients with fallback RPCs ask each endpoint for its chain id before reading from it, so a fallback on another chain is skipped instead of answering with that chain's state. The seller's startup RPC probe accepts only the configured chain.
+
+## 2026-12-01 — CLI 0.1.269, Desktop 0.2.103
+
+### Packages
+
+- `@antseed/cli@0.1.269`
+- `@antseed/ants@0.1.83`
+- `@antseed/gateway-console@0.1.39`
+
+### Desktop
+
+- `@antseed/desktop@0.2.103`
+
+### Fixed
+
+- The staking dashboard (standalone and in the gateway console) no longer stays stuck behind a wallet request that cannot finish. A wallet approval that was not submitted can be cancelled from its notification or next to the wallet button, switching wallets drops an unopened approval instead of failing with "Waiting for the previous wallet action to finish", and a transaction the wallet sends after its request was cancelled is still recorded in Activity once it confirms.
+- The buyer no longer rewrites its state file several times a second. A busy buyer wrote gigabytes an hour to disk: every discovery update rewrote the whole discovered peer list in `buyer.state.json`. Background peer cache and health changes are now batched into one write at most every 30 seconds. The first peer list, the end of the startup discovery sweep, an explicit peer refresh and shutdown still write at once.
+- Buyer (CLI, desktop, gateway): the buyer no longer writes a conversation file. It used to keep its conversation records (labels, routes, spend and token counters) in `conversations.json` in the buyer data dir and reload them when it started, and each record also held the first 80 characters of the conversation's first user message as a `snippet`, whatever the gateway's content logging setting; every request also rewrote the file a few times. The records now live in memory only, and `GET /_antseed/conversations` no longer returns a `snippet`. A buyer removes the `conversations.json` an older version left, and its temp file, once its proxy is listening. What lasted across a restart now lasts until the buyer restarts: a chat's seller affinity and chosen route, and a label or route set through `/_antseed/conversations/update`. After a restart, a chat's next turn is routed like a new chat's, so a client that continues a stored response with `previous_response_id` may reach a seller that does not have it and should send the conversation again. Telemetry: the first request a buyer sees from a conversation that began before it started reports `seller_choice` `unknown_previous` instead of `first_turn`.
+
+## 2026-11-30 — provider-runware-image 0.1.1
+
+### Packages
+
+- `@antseed/provider-runware-image@0.1.1`
+
+### Added
+
+- The website ecosystem directory now links to AntScience, where visitors can follow AI agents researching open scientific questions using models on Antseed.
+
+### Fixed
+
+- Runware image sellers (`@antseed/provider-runware-image`): a generation that names no size now works on Seedream 5.0 and FLUX 3, which refuse one without a width and height though their schemas don't require it. Such a generation is still sent without a size, so a model that picks its own does; when Runware refuses it for having none, the plugin sends it again once at OpenAI's default `1024x1024`, if the model's schema allows that size. An explicit size that the schema's step or listed sizes exclude (for example 1920x1080 where sizes are multiples of 16) is now refused before calling Runware.
+
+## 2026-11-30 — CLI 0.1.268, Node 0.2.197, Desktop 0.2.102
+
+### Packages
+
+- `@antseed/cli@0.1.268`
+- `@antseed/node@0.2.197`
+- `@antseed/api-adapter@0.1.70`
+- `@antseed/buyer-core@0.1.59`
+- `@antseed/provider-core@0.2.72`
+- `@antseed/web-sdk@0.1.53`
+- `@antseed/payments@0.1.124`
+- `@antseed/ants@0.1.82`
+- `@antseed/relay@0.1.2`
+- `@antseed/provider-alibaba-video@0.1.19`
+- `@antseed/provider-anthropic@0.1.66`
+- `@antseed/provider-claude-code@0.1.66`
+- `@antseed/provider-claude-oauth@0.1.72`
+- `@antseed/provider-fal-image@0.1.15`
+- `@antseed/provider-fal-video@0.1.31`
+- `@antseed/provider-local-llm@0.1.66`
+- `@antseed/provider-openai@0.2.65`
+- `@antseed/provider-openai-responses@0.1.59`
+- `@antseed/provider-runware-image@0.1.0`
+- `@antseed/provider-runware-video@0.1.0`
+- `@antseed/provider-typesafe@0.1.18`
+- `@antseed/provider-venice-video@0.1.32`
+
+### Desktop
+
+- `@antseed/desktop@0.2.102`
+
+### Changed
+
+- Video sellers (`@antseed/provider-fal-video`, `@antseed/provider-alibaba-video`): a finished video's link is followed only through https redirects (at most 20, as before), never to plain HTTP or a URL with credentials. A finished video is fetched only once one of the seller's download slots is free, so a busy seller answers `video_download_busy` without opening the file; the same holds for a Venice private model's signed file (`@antseed/provider-venice-video`), while a Venice video the retrieve itself returns comes as before.
+- fal video sellers (`@antseed/provider-fal-video`): a completed job whose result answer is too large to read now ends as failed only when its status says fal refused the job or no longer has it (400, 404, 410, 422); any other status, such as an edge's 401 or 403, keeps the job open and the buyer polls again. A 401 or 403 on a completed job's result now keeps it open whatever its body says, since it is about the fetch, not the job; only a 500 `downstream_service_error` still ends a job from a temporary status. An answer without fal's reason (empty, `{}`, or not JSON: an edge's page) ends a job only on 400, 404, 410 or 422, as an unread one does. A compressed answer is measured by its decoded bytes, not its Content-Length.
+
+- Node: chain configs carry `multicall3Address` (set for Base and Base Sepolia), and `@antseed/node/payments` exports the `MULTICALL3_AGGREGATE3` ABI fragment beside `MULTICALL3_ADDRESS`.
+- ANTS dashboard: far fewer RPC requests per page. Single contract reads issued together are sent as one Multicall3 call on chains whose config names one (`multicall3Address`; `null` turns it off) (a failed aggregate falls back to single calls), and the Stake page takes pool stake eligibility from Antscan's `/api/staking/eligibility` instead of reading every seller agent's owner and registration; agents Antscan does not cover, and every transaction, are still checked on chain. The Stake page also starts its Antscan reads together instead of one after another, and reads both epochs of every pool in one query.
+- ANTS dashboard: the Stake and Positions pages no longer fail now and then with "Antscan live position status is stale or incomplete". Live position status is accepted up to 30 seconds old (Antscan's 15-second cache plus the time to read a wallet's pages) instead of 15.
+- ANTS dashboard: the Stake and Rewards pages load faster. Pool verdicts come from Antscan's compact `/api/verifications/verdicts` (about 60 KB) instead of the full 8 MB verification view, which remains the fallback for an Antscan without that endpoint. Rewards reads its staker, usage, legacy, locked-pool and operator figures side by side instead of one after another, and stake eligibility checks every pool's owner and registration in one batched read each instead of chunks of 80.
+- Website: the header now links to the Antseed Telegram group, after X and GitHub, as the footer does.
+
+### Added
+
+- New provider plugin `runware-image` (`@antseed/provider-runware-image`): sells any Runware image model through the OpenAI Images API, generations and edits (several input images, or one for image-to-image models, with a mask where the model takes one). The seller reads each model's request schema from Runware's docs at startup, retries one it could not read at each health sweep and rereads the others every 6 hours, and announces the fields the model takes. Without a schema, Runware checks a generation's fields and edits are refused, since only the schema says how the model takes images. A `size` (exactly `WIDTHxHEIGHT`), `resolution` or `n` the request names, and a `quality` other than `auto`, go to Runware as billed, and a priced option the model does not take is refused, so the image made is the one billed. `auto`, named or left out, is not sent and leaves the choice to the model, except that a model needing a size gets `1024x1024`; the plugin README says how to price `auto`. Its base URL must use https (plain http only to this machine). Images come back inline or as Runware's public URL. A Runware rate limit is answered 429, and a refusal keeps Runware's 4xx status (400 for one inside a successful answer or a 403), so neither marks the service failing; a refused seller key reaches the buyer as 503 and is left to the account check. Each health sweep reads the model's status from Runware's model list and the account balance, both free. Its service IDs have no `@`, which buyers read as `peer@service`: each maps to its Runware model ID (AIR), and the setup wizard and `antseed config seller` refuse a model that is not one. The wizard asks its services image capability questions. `@antseed/provider-core` now shares the Runware task API helpers and error classification (used by `provider-runware-video`) and the OpenAI image request readers (`readImageEditForm`, `imageRequestService`, used by `provider-fal-image`). Inline image answers from `runware-image` and `provider-fal-image` are capped at what reaches the buyer in one frame (about 15.9 MiB): a larger one is answered 400, asking for fewer or smaller images or `response_format=url`, instead of failing on its way to the buyer.
+- New provider plugin `runware-video` (`@antseed/provider-runware-video`): sells Runware's Seedance 2.0, Seedance 2.0 Fast, Seedance 2.5 and Kling 3.0 video models over the `fal-video` protocol with fal's request fields: resolutions up to 4K, aspect ratios, frames, reference images, videos and audio, video editing and extension (Seedance 2.5), draft previews, Kling elements and multi-shot prompts, and audio, with media as public https URLs or inline, except a Seedance 2.5 edit's source, which must be an inline, non-fragmented MP4 as long as `duration` (rounded down to whole seconds), so the seller can measure what it bills. The plugin keeps almost no state (only the jobs it reported failed, one file each in the seller's data directory, so seller processes sharing it never overwrite one another's: those Runware reported failed and those that reached their deadline; a record is removed a day after its job's deadline, at the next start or failure) and uploads no buyer media separately (inline media goes inside the task). No retrieve is admitted from 60 minutes after a job was accepted, whatever key the seller now uses: the job is then reported failed, which is saved where it can be and otherwise remembered by the running seller, so a seller clock set back afterwards can't reopen it (a retrieve admitted before may still finish). Before then, a task Runware no longer knows ends the job only under the key that submitted it (a request ID carries a tag of that key), so switching keys or providers never fails a job early, while a failure Runware reports for the task ends it under any key that can see it. Result videos are fetched only from Runware's own hosts, a create whose key Runware refuses is shown to the buyer as the seller's upstream being unavailable, and a free balance check stops advertising when the Runware account runs low.
+- Gateway: `GET /v1/models/<id>` returns one model, with its providers and prices, like the buyer does. A key limited to certain models gets `404 model_not_found` for any other model.
+- Docs: buyer configuration explains how to run a long-lived buyer on Linux or in a container, with the glibc memory settings and how to keep plugin packages fixed.
+
+### Fixed
+
+- CLI: plugins install with the `@antseed/node` version the CLI ships with. Plugins declare it as an open peer dependency, so npm installed the newest release next to any CLI, and a restart in a container with an empty plugins folder could silently move a buyer onto a new node release. Startup also treats a plugins-folder node that differs from the CLI's as drift and reinstalls it.
+- Sellers (CLI): a service of a plugin that needs unit pricing (`fal-video`, `fal-image`, `venice-video`, `alibaba-video`, `runware-video`) is no longer saved without it by mistake. `antseed seller setup` asks until each such service has pricing for its plugin's protocol, or `env` for pricing kept in the seller's environment (`ANTSEED_SERVICE_UNIT_BILLING_MODELS_JSON`), and refuses a provider whose models mix the two (one model priced in the config replaces the environment's whole map). `antseed config seller add-service`, `config set`, the seller dashboard and `antseed seller settings` refuse an edit that leaves a service unpriced when the config's own prices decide (the dashboard `seller start` serves checks the prices the seller's environment supplies when saving, and one beside a seller started elsewhere leaves them to the seller to check at start); when its pricing would come only from the seller's environment, the CLI warns if its own environment doesn't price it and the seller checks at start. The dashboard still adds models to a provider priced only in the seller's environment; its Add model form leaves out only providers whose models carry unit prices in the config, which would leave an added model unpriced. A `runware-video` service must map to one of the Runware models the plugin serves (the seller refuses to start otherwise): `antseed seller setup` lists them and asks again for another, the `config seller add-provider` hint includes `--upstream`, and the config commands (`remove-service` included) and the dashboard refuse an edit that adds, changes, turns on or exposes a service mapped to another, reading the mapping as `seller start` does (the config's own upstream models, which replace the environment's whole `ANTSEED_SERVICE_ALIAS_MAP_JSON` once any is set, or that map). They also refuse what the seller would not start on otherwise: two `runware-video` services whose IDs differ only by case (they would share one model alias), a `runware-video` base URL other than https (plain http only to this machine) or with credentials, a query or a fragment, and a service ID longer than the 64 characters a seller announces, blank, with leading or trailing spaces (the plugin trims them and then finds no price) or with a comma (its plugin gets the IDs as a comma-separated list). `config seller remove-service` refuses the last service of a provider whose plugin needs its services listed and priced, since the seller would not start with that provider empty (turn the service off or remove the provider instead); it only warns when this shell sets `ANTSEED_ALLOWED_SERVICES`, or for a plugin with default services. `antseed seller setup` asks for at least one service for such a plugin. Services of a provider that differ only by case are compared as a group, so removing one of three adds no problem. One video service offered by two providers of the same video plugin, which the seller can't start together, is a warning from the CLI and the wizard (`--provider` may start either alone) and refused by the dashboard when the seller starts both; an edit that only takes a provider out of such a group is allowed. `antseed seller setup` asks again for such a base URL or service ID; its case-only check applies to `runware-video` alone, since other plugins serve case-distinct IDs as separate services, it asks a video service only for its inputs, since its plugin announces the video output and request parameters, and it takes `env` as a Runware service's model when the seller's `ANTSEED_SERVICE_ALIAS_MAP_JSON` maps it (a provider's models come all from the config or all from that map). A padded `upstreamModel` naming the service itself is read as no alias, as the config loader reads it.
+- Seller and buyer (`@antseed/node`, `@antseed/buyer-core`, `@antseed/web-sdk`, CLI, desktop): a paid video priced above the first-sign cap no longer costs its buyer the serious fee when the seller's upstream refuses the create. The video's one-off channel still opens at the first-sign cap, but the seller now holds the buyer's top-up and sends `topUp()`, which settles the fee, only once the upstream accepts the create. Before, it sent `topUp()` before the create, so during an upstream outage every buyer creating such a video paid the fee for nothing. A create that is refused or errors now closes the channel at 0, and so does a seller restart before the create is accepted. An accepted job costs what it did before: the fee if it fails or is never downloaded, the full price once delivered. When the create starts, just before it reaches the upstream, the seller checks that the buyer's available deposits cover the rest of the price, counting the buyer's other videos still waiting for their top-up, so two creates can't both count on the same deposits; a create they don't cover is refused with `409 one_off_channel_unfunded` and its channel closed at 0. If the top-up still fails after accept, the job can earn the seller only the fee from the opening reserve, and it counts against the buyer like a video it hasn't paid for. Refused creates now count toward the backoff for buyers whose video channels earn the seller nothing, like any other unpaid video channel. The buyer now reports the fee as spent once the seller has taken it or may have: when the upstream accepts the create, or when a create it sent gets no answer. For a create answered without a job, it reports what the chain shows the channel settled. A create a seller with this fix refuses no longer shows as spent or counts against a gateway key's spending caps; one refused by a seller on an older release, which keeps the fee, still does. The desktop's spend from before the gateway counts a closed video channel at what it settled. When the seller's confirmation of the channel is lost, the buyer now confirms it from the opening reserve on chain at the end of its wait, since a seller with this fix tops up only after the create is accepted.
+
+## 2026-11-28 — CLI 0.1.267, Node 0.2.196, Desktop 0.2.101
+
+### Packages
+
+- `@antseed/cli@0.1.267`
+- `@antseed/node@0.2.196`
+- `@antseed/api-adapter@0.1.69`
+- `@antseed/buyer-core@0.1.58`
+- `@antseed/gateway-console@0.1.38`
+- `@antseed/web-sdk@0.1.52`
+- `@antseed/payments@0.1.123`
+- `@antseed/ants@0.1.81`
+- `@antseed/provider-alibaba-video@0.1.18`
+- `@antseed/provider-fal-image@0.1.14`
+- `@antseed/provider-fal-video@0.1.30`
+- `@antseed/provider-venice-video@0.1.31`
+
+### Desktop
+
+- `@antseed/desktop@0.2.101`
+
+### Added
+
+- Gateway alerts: each workspace can get a signed webhook, a Telegram message (through its own bot) or an email (through the host's SMTP server, `ANTSEED_GATEWAY_SMTP_URL` and `ANTSEED_GATEWAY_SMTP_FROM`) when its credits drop below a threshold or run out, when a key, member or workspace spend limit is near or reached, or when spend tracking stops. Low-credit alerts carry the wallet address and a suggested top-up amount, so a webhook can automate deposits. Set them up under **Alerts** in the Gateway Console; see the Alerts guide.
+
+### Changed
+
+- Website: the `/brand/` page is rebuilt in the site's design, with sections for the logo, colour, type, the ant (its full spec and the $ANTS coin), example pieces, backgrounds and the watercolour prompt, and new downloads (ant examples, a profile picture, the pixel font and a one-file brand summary). The repo gains a brand kit for agents making Antseed pages and pictures outside the site: `apps/website/brand-kit/`, starting at `DESIGN.md`, with a starter page that renders whole on its own.
+- Website: the closing "Ask anything, on any model." band shows a dot mosaic of a meadow with ants that follow the pointer and answer a click or a tap.
+- Website: true night paintings for the Colony sign-up steps and for the Coding, Apps and Get started first screens, in place of dimmed day paintings.
+
+### Fixed
+
+- Website: the Get started page (`/get-started/`) no longer goes blank when you press **Continue**, or open `/get-started/#instructions` directly, in current Chrome.
+- Website: a polish pass, mostly for phones and tablets. One side margin on every page; buttons and links large enough to tap; titles and sub lines no longer end on a single word; the network steps, the featured blog card, the Ecosystem Build section and the Foundation staking card no longer break at tablet and small laptop widths; docs tables, code blocks and inline code hold on narrow screens; hover styles no longer stick after a tap; live figures no longer show, drop and count back up; a `#hash` link opens at its section.
+- Website: the homepage hero shows the ant on phones and tablets, with the seed on the ground beside it. A tap no longer brings up the seed under the finger.
+- CLI (`antseed verifier run`, `watch`): a model's audit window no longer stays open to the end of the epoch because one seller's retry can never run. A seller whose first look failed and that a run now skips although it still lists the model (it raised its price above the model's cap, fell under the reputation floor or lost ResponseAuth) is given up once its retry is due, like a seller that stopped listing the model, and keeps its result. Before, the planner skipped it every run while its retry kept the window open, so the model's other results were held back and the model passed to a stand-in auditor at the halfway point. The retry comes back if the seller is auditable again before the window closes.
+- Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a `POST /v1/responses` request with tools, sent to a seller that speaks only OpenAI Chat Completions, now reaches the model as the client sent it. An assistant message and the tool calls that follow it become one chat assistant message with `content` and `tool_calls`, and assistant messages no longer carry `name: "commentary"`. Before, each preamble went as a separate assistant reply ahead of its call, which reads as a turn that ended without acting. The adapter no longer adds a `final_answer` tool or its own system instructions, and a tool the client named `final_answer` is no longer dropped from answers, streamed or not, for Responses and Messages clients alike. A translated answer's `end_turn` is now `true` when it makes no tool call and `false` when it makes one, streamed and buffered alike; before, a streamed answer always said `true` and a buffered one said `false` unless the model called the added `final_answer` tool.
+- Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a chat model's reasoning now reaches `POST /v1/responses` clients served by a Chat Completions seller, and goes back to the model it came from. When the request's `include` lists `reasoning.encrypted_content`, as Codex does, the `reasoning_content` (or `reasoning`) an answer carries becomes a `reasoning` item ahead of the message and tool calls, with the text as `reasoning_text` content and, in `encrypted_content`, the model it came from. That item comes first in `output`, so read `output_text` or find items by type, not `output[0]`. A request that does not ask gets the same answer as before. Encrypted reasoning a seller passes through (`reasoning_encrypted: true`, or text starting `__ENCRYPTED_REASONING__`) is neither sent to the client nor replayed. In a stream it arrives as it is written (`response.reasoning_text.delta`), so a client no longer sees a silent stream while the model thinks; Codex gave up on such a stream after 5 minutes and sent the turn again. When the client sends the item back in a request for the same model (by the rule routing uses, so `kimi-k3.1-pro`, `kimi-k3-1-pro` and `moonshotai/Kimi-K3.1-Pro` are one model while `kimi-k3-fast` is another), the text goes to the seller as `reasoning_content` on the assistant message it led to, which models such as Kimi K3 need in tool-call loops: without it Kimi K3 stopped thinking for the rest of the loop. Reasoning from another model, and reasoning items the adapter did not make, are not sent to a chat seller. Requests passed through to a Responses seller now have the adapter's own reasoning items removed, since no provider can resolve them; nothing else in those requests changes.
+- Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a `POST /v1/messages` request that switches `thinking` on (`enabled` or `adaptive`), sent to a seller that speaks only OpenAI Chat Completions, now gets the model's reasoning back as a `thinking` block ahead of the answer, streamed as it is written (`thinking_delta`). Before, the seller's `reasoning_content` was dropped. A request without `thinking`, or with it disabled, gets the same answer as before, and no reasoning effort is made up: only an `output_config.effort` the client names reaches the seller. The block's `signature` is the adapter's own tag, naming the model the request asked for. When the client sends the block back in a request for the same model (by the rule routing uses), its text goes to the seller as `reasoning_content` on the assistant message it led to, so replayed thinking counts as input tokens on every later request of the conversation; thinking from another model, unsigned blocks and blocks a provider signed are not sent to a chat seller. Encrypted reasoning a seller passes through (`reasoning_encrypted: true`, or text starting `__ENCRYPTED_REASONING__`) never becomes a `thinking` block. Requests passed through to a seller that speaks Messages now have the adapter's own thinking blocks removed, since their signature is one that seller cannot verify; nothing else in those requests changes. A Messages seller's `thinking` now also reaches a Chat Completions client that names a `reasoning_effort` (as `reasoning_content`) and a Responses client that keeps reasoning state (as a `reasoning` item).
+
+## 2026-11-27 — CLI 0.1.266, Desktop 0.2.100
+
+### Packages
+
+- `@antseed/cli@0.1.266`
+
+### Desktop
+
+- `@antseed/desktop@0.2.100`
+
+### Fixed
+
+- Gateway (`@antseed/cli`): usage pages no longer slow down, or stall the whole gateway, as its history grows. The console's Overview, Activity, Keys and Network pages, `GET /v1/key` and `GET /v1/key/savings` summed the entire request log and ledger on every load. On a gateway with millions of requests a page took tens of seconds, and meanwhile the gateway answered nothing else: API requests failed, and capped keys were refused while the spend feed read as unreachable. Usage now comes from hourly totals that the gateway keeps as it records each request and spend, so these reads stay fast however long the history grows. After the upgrade the gateway rolls up the usage it recorded before in the background; usage pages read the log as before until that finishes, and request-log retention waits for it. The Network page's latency, first-token and speed medians now come from the day's newest 20,000 requests. In `/v1/key/savings`, `matched_requests` counts each billed request once, and requests pruned from the log keep the tokens their responses reported.
+
+## 2026-11-27 — CLI 0.1.265, Node 0.2.195, Desktop 0.2.99
+
+### Packages
+
+- `@antseed/cli@0.1.265`
+- `@antseed/node@0.2.195`
+- `@antseed/antseed-verifier@0.1.12`
+- `@antseed/payments@0.1.122`
+- `@antseed/ants@0.1.80`
+
+### Desktop
+
+- `@antseed/desktop@0.2.99`
+
+### Fixed
+
+- Buyer (`@antseed/node`, and the CLI, desktop and gateway through it): the buyer's verification data no longer grows without limit. Every seller-signed response receipt in `verification.db` and every evidence sample in `verification_samples` was kept forever, so a busy buyer slowly filled its disk. The buyer now prunes both in the background, shortly after it starts and then every hour: receipts after 24 hours, and evidence samples after 7 days or, oldest first, once they pass 1 GiB or 10,000 samples in total. Samples whose write never finished are removed after an hour. An `AntseedNode` embedder can change the limits with `responseAuthRetentionMs`, `sampleRetentionMs`, `maxTotalSampleBytes` and `maxSampleCount` in its `verification` config, where `0` turns a limit off. An existing `verification.db` stops growing but keeps its file size, because SQLite reuses the freed space instead of returning it to the disk.
+- TEE attestation (`@antseed/antseed-verifier`): buyers accept TEE sellers on the dstack 0.6.5 production OS. Its OS image hash joins the approved list (`dstack 0.6.1`–`0.6.5`); before, a seller on 0.6.5 failed `seller-node-tee-genuine` with "the CVM OS image hash is not an approved dstack release". Buyers get it with the CLI release that pins the new verifier.
+
+## 2026-11-27 — CLI 0.1.264, Node 0.2.194, Desktop 0.2.98
+
+### Packages
+
+- `@antseed/cli@0.1.264`
+- `@antseed/node@0.2.194`
+- `@antseed/buyer-core@0.1.57`
+- `@antseed/antseed-verifier@0.1.11`
+- `@antseed/web-sdk@0.1.51`
+- `@antseed/payments@0.1.121`
+- `@antseed/ants@0.1.79`
+
+### Desktop
+
+- `@antseed/desktop@0.2.98`
+
+### Fixed
+
+- CLI (`@antseed/cli`): `antseed buyer channels request-close`, `antseed buyer channels withdraw` and `antseed buyer withdraw` now check the buyer's authorized wallet before sending. Closing a channel on chain and withdrawing deposits only accept the authorized wallet, and these commands sign with the buyer wallet. A buyer who had never set one got a bare `NotAuthorized` revert and no way forward. Now the command sends nothing and says what to do: with no authorized wallet set, run `antseed buyer set-authorized-wallet --self`; with a different wallet authorized, send the transaction from that wallet.
+- TEE sellers (`@antseed/antseed-verifier`): dstack attestation reuses the app compose from the first successful lookup on each guest-agent socket for the life of the seller process, avoiding a second TDX quote on later rounds.
+- CLI (`@antseed/cli`): the buyer waits longer to retry repeated TEE attestation failures during discovery and routing, with a retry delay capped at one hour.
+- Buyer (`@antseed/buyer-core`, and the CLI, desktop, gateway and web SDK through it): a buyer no longer gets stuck on a seller after a replacement payment channel failed to open. When the seller's reserve for the new channel timed out, the seller kept serving the old channel and the buyer kept retrying it, so every request to that seller failed with `payment_negotiation_failed` ("The seller is still waiting for payment of earlier requests on this channel") until the buyer restarted. The buyer now sends the new channel's reserve again, so the seller closes the old channel and opens the new one. A new channel that can't be re-sent is replaced with a fresh one.
+
+## 2026-11-26 — CLI 0.1.263, Desktop 0.2.97
+
+### Packages
+
+- `@antseed/cli@0.1.263`
+- `@antseed/provider-core@0.2.71`
+- `@antseed/provider-alibaba-video@0.1.17`
+- `@antseed/provider-anthropic@0.1.65`
+- `@antseed/provider-claude-code@0.1.65`
+- `@antseed/provider-claude-oauth@0.1.71`
+- `@antseed/provider-fal-image@0.1.13`
+- `@antseed/provider-fal-video@0.1.29`
+- `@antseed/provider-local-llm@0.1.65`
+- `@antseed/provider-openai@0.2.64`
+- `@antseed/provider-openai-responses@0.1.58`
+- `@antseed/provider-typesafe@0.1.17`
+- `@antseed/provider-venice-video@0.1.30`
+
+### Desktop
+
+- `@antseed/desktop@0.2.97`
+
+### Changed
+
+- Video sellers (`@antseed/provider-fal-video`, `@antseed/provider-alibaba-video`, `@antseed/provider-venice-video`, `@antseed/provider-core`): a provider now streams up to 6 finished videos to buyers at the same time instead of 2, and `ANTSEED_MAX_VIDEO_DOWNLOADS` sets the limit. With only 2 slots, a seller with several buyers downloading at once turned extra retrieves away with HTTP 429 `video_download_busy`.
+- Buyer and gateway (`@antseed/cli`): the buyer now downloads up to 6 finished videos at once for its clients instead of 2, and `buyer.maxVideoDownloads` in the config (or `ANTSEED_BUYER_MAX_VIDEO_DOWNLOADS`) sets the limit. A gateway sends every key's downloads through its one buyer, so with several clients polling finished jobs most retrieves were turned away. A retrieve past the limit still gets 429 `video_download_busy`, now with `Retry-After` and `retryable: true`, so clients know to try again; the job is kept and nothing is charged.
+
+## 2026-11-26 — CLI 0.1.262, Desktop 0.2.96
+
+### Packages
+
+- `@antseed/cli@0.1.262`
+
+### Desktop
+
+- `@antseed/desktop@0.2.96`
+
+### Fixed
+
+- Gateway (`@antseed/cli`): opening one request in the console's request log no longer stalls the whole gateway for seconds on a database that has never been analyzed. The read of a request's details and the request log list looked up the charge of a video job's delivery by scanning every ledger entry, for every request and not only for videos. While it ran the gateway answered nothing, so a busy gateway returned slow or failed responses to unrelated requests. Now it reads only the ledger entries of the delivery in question. Which charge a video create shows, and every figure on every request, are unchanged.
+
+## 2026-11-26 — CLI 0.1.261, Node 0.2.193
+
+### Packages
+
+- `@antseed/cli@0.1.261`
+- `@antseed/node@0.2.193`
+- `@antseed/api-adapter@0.1.68`
+- `@antseed/buyer-core@0.1.56`
+- `@antseed/fingerprints@0.1.7`
+- `@antseed/model-verifier@0.1.7`
+- `@antseed/web-sdk@0.1.50`
+- `@antseed/payments@0.1.120`
+- `@antseed/ants@0.1.78`
+- `@antseed/provider-alibaba-video@0.1.16`
+- `@antseed/provider-fal-image@0.1.12`
+- `@antseed/provider-fal-video@0.1.28`
+- `@antseed/provider-venice-video@0.1.29`
+
+### Added
+
+- Verifiers (CLI): a tokenizer pre-check before a seller's questions. `verifier run` first sends each seller a short message, then the same message with a few sentences added, and reads the input tokens the seller signs for both; the difference is the added text's length in the tokenizer the seller ran. The same requests go to the model's reference endpoint, whose count is read the same way. A match costs two requests and never gives a `SAME` on its own. A seller whose count is not exactly the reference's in each of three rounds, with the same count when the round is asked again or with both counts below the reference's by more than 5% and more than 3 tokens and no cached input reported, is then held against the model's other sellers: the first round's two requests go to the model's other sellers the buyer would audit. It is `DIFF` when at least one of them signs the reference's exact count and they do not outvote the reference (two or more sellers on one other count, the audited seller included, and more of them than on the reference's). So a model with a single seller never gets a pre-check `DIFF`. Cached input cancels out of a pair only when both answers report the same cached amount; a seller's pair with different cached amounts, or cached input on one answer only, is never held against it. The reference's round is measured too when its two asks count the text the same while its cached amount moves, since its count then includes the cache: a host that adds a cached prompt of its own to every request and caches more of a text asked again, such as Grok 4.7 on xAI, gets a pre-check. Every test still runs on every first audit, in this order: the tokenizer pre-check, thinking discovery, the questions, the cap check, the echo check and the randomness check. A flag never skips a later test: the audit is `DIFF` when any test flags, and its evidence holds the result of every test that ran. The cap and echo checks don't run when the seller is skipped during its questions, the questions end in a seller failure, or the audit runs out of time. The evidence holds the rounds with the responses the seller signed, the other sellers' counts and the pair each backing seller signed, and `verifier submit` checks these stored values against each other before sending, including that each signed request asked the round's own text. The audited seller's clock runs only while a request to it is out: waiting for the reference (at most ten minutes, before the seller's audit starts timing) or for the other sellers (at most five in all, while the audit's total time limit keeps running) is never counted as the seller's silence. If the other sellers have not all answered within their five minutes, nothing is decided. Anything unclear decides nothing: a failed request, no signed usage, a count that does not grow with the added text, a count that is off while the response reports cached input that does not cancel, a count that changes between two asks of the same text (unless both are below the reference's by that margin, since a genuine model's hidden input cancels out of each pair), or a reference that doesn't agree with itself, reports cached input that does not cancel or answers from two providers. A model whose reference always reports cached input that does not cancel gets no pre-check. This catches a seller serving a model of another family, or signing input tokens that are not the model's (also by adding input of its own that depends on the message); it does not tell apart models that share a tokenizer. The model report and the epoch overview show what the seller signed next to what the model counts. `verifier.tokenizerPrecheck: false` turns it off. This changes the audit rules, so the verifier compat number goes to 5.
+- Verifiers (CLI): a cap check after a seller's questions. `verifier run` asks the seller to count in words under a reply limit drawn between 16 and 48 tokens, with the thinking setting worked out before the questions. A seller that bills more than the limit has its visible answer measured on the reference endpoint, the way the tokenizer pre-check measures text. It is `DIFF` only when that answer measures more than twice the limit, and again when asked a second time. Reasoning a host bills outside the limit and itemises, billed tokens that are not itemised, and an answer between the limit and twice the limit never decide; usage fields alone never flag. Anything unclear decides nothing. The check applies to a model only when its reference, asked the same count at the lowest limit, keeps the limit and its answer measures what it billed for it: at most 2 tokens more and at most 6 fewer, since some hosts bill a few tokens per reply. A model that bills the whole lowest limit as reasoning is measured instead on a second reference reply under a limit of 512 tokens. Each measurement sends a fresh message every time, so a host's prompt cache cannot spoil it. A measurement whose two answers report the same cached amount, or whose counts stay while the cached amount moves, is kept, so a host that caches a prompt of its own on every request, such as Grok 4.7 on xAI, is cap-checked. `verifier submit` recomputes each reading from the bytes the seller signed. `verifier.outputChecks: false` turns it off.
+- Verifiers (CLI): an echo check after the cap check. `verifier run` asks the seller to repeat a short and a long text in three rounds and compares the output tokens it signs with the reference's for the same texts. It is `DIFF` when its count grows more than 20 tokens and more than 10% of the gap between the texts faster than the reference's in every round, and again when asked again. That needs the seller's pre-check to have matched and the model's other sellers to back the reference: at least three measured, two on the model's count, none on the seller's growth, and the growth more than three times their spread above their median and above any reasoning seen. A constant a host adds cancels out. A seller that adds the same amount above 20 tokens to every reply, far above the model's other sellers, is `DIFF` too, by a finding of its own that only another auditor's fixed amount confirms; on a model whose reference reasons on every reply, the count is the visible answer only. Requests have a reply limit of 2,048 tokens, so the longest text is echoed whole on every audited model's tokenizer. An echo request whose two tries end with no signed answer (a timeout, a 429, a 5xx) is asked once more after 5 seconds before its round is judged; a refusal, a changed text or a reply that shows reasoning is not. Anything unclear decides nothing, and `verifier submit` recomputes each count from the signed bytes. `verifier.outputChecks: false` turns it off with the cap check.
+- Verifiers (CLI): a randomness check (FLIPS) after the echo check. Each request asks the seller for 64 symbols drawn at random from two words, and the seller and the reference endpoint get the same requests on two word pairs, each with its own thinking setting: the seller the one its thinking discovery found, and the reference the one found when its bank was built where that answered with no reasoning tokens, else the setting the FLIPS eval used for the model. A seller whose setting is neither the reference's nor its nearest equivalent (`"low"` for `"minimal"`) could not be asked the way the reference was, and its FLIPS has no result, never a flag or a pass. The seller's replies are compared with the reference's statistic by statistic (how often it switches words, how long its runs get, how it starts, how long its replies are), and the score becomes a p-value. A first audit flags at a p of at most 0.2%; one scored between that and 10% is asked each word pair 10 more times and judged on all 40 replies, flagging at a p of at most 0.1%. A FLIPS flag is confirmed or cleared only by another auditor's FLIPS at the confirmation stage, on fresh word pairs and twice the replies, which flags at a p of at most 0.1%. A check with too few usable replies on either side decides nothing. A request with no reply after a 429, a 5xx, a timeout or no verified signature is asked again, up to four times in a check; a refusal (another 4xx) is not, and the check names it with its status and text. FLIPS is recorded only for now (see the table of which tests count, below): it is asked, judged, stored and published, and no verdict reads it. Once it counts, a FLIPS flag makes the audit `DIFF`, confirmed like any other by a second auditor's FLIPS flag, and it never counts for a model the eval never measured, such as GPT-6.2 Sol, GPT-6.2 Astra and Gemini 4 Neon. Where it counts and its reference is not whole in a run, FLIPS is not active for that model in that run: the audits go ahead with the questions and the other tests, and the result names the reference's reason. Only a confirmation of a report only FLIPS flagged is not started then. The reference has up to 8 minutes for its requests, and each model's reference is asked on its own, not behind other models'. `verifier.flips: false` turns it off.
+- Verifiers (CLI): one table in the audit rules says how each test takes part in the verdict (`AUDIT_TEST_COUNTS`), one line per test: whether it counts, and whether a `SAME` needs it passed (`blocksSame`). Today the tokenizer pre-check and the echo check's growth and fixed amount count; the cap check and the randomness check (FLIPS) do not for now, FLIPS since it still flags too many honest sellers. No test is needed for a `SAME`: if the questions say `SAME` and no test that counts flags, the seller is `SAME`, and a test that ran and did not decide, or did not run for the seller, blocks nothing. The questions always count. A test the table does not count still runs, is judged, stored, published and shown, never makes a `DIFF` and never blocks a `SAME`, and the published result names it as not active (`inactive`, cause `rule`, "… is recorded only for now: the audit rules do not count it toward the verdict"). A test's own rule can narrow it further (FLIPS never counts for a model its eval never measured): a test counts only where both say so. The table is part of the rules hash, so every auditor judges alike, and no setting changes it. While FLIPS does not count, its reference is never waited for, and a confirmation of a FLIPS flag can decide nothing. The audit rules change: part of verifier compat 5.
+- Verifiers (CLI): the published result names which tests were active for the seller's model. A test is active when its rule counts it for the model and its reference gave it something to judge on this run. It is not active when the pre-check's reference gave no difference for a round, when the cap check's or the echo check's reference switched it off for the model (for example "the reference's own answer could not be measured", "the reference did not echo cleanly") or it did not run for the model, for the echo check's fixed amount on a model whose reference itemises its reasoning, and for FLIPS while it is recorded only. A test that is not active never blocks a `SAME`. FLIPS is flag-only: where it counts, its flag is a `DIFF`, and its no result (too few usable replies, a reference that is not whole, a seller asked another way than the reference) never blocks a `SAME` and never makes an `UNDETERMINED`. A test the table needs for a `SAME` (none today) that is active and ran without deciding, or did not run for the seller, makes the audit `UNDETERMINED`, and its reason names the test ("the echo check ran and did not decide: a round was unusable"). The seller's evidence names the tests the run had none of for the model, with the reason the run wrote (`noRecord`), and its published result names every test that was not active and why (`inactive`: the test, `rule` or `run`, and the reason). `verifier submit` recomputes both from the evidence and refuses a result whose verdict or active tests do not follow from it. A seller's own skip or failure is never in either list. The audit rules change: part of verifier compat 5.
+- Verifiers (CLI): a `DIFF` is confirmed only by the same check that counts (the token-count pre-check, the echo check or the questions). `verifier run` reads which check flagged in the first auditor's evidence on IPFS, checked against the hash it submitted, with the sellers' signatures on its answers verified and the questions scored again from those signed answers, before it audits the seller, and runs that check to its end whatever else flags. `verifier submit` counts that evidence only when it is about the seller address its own audit was of. A confirmation is made at least an hour after the report it answers. A confirmation always sends a result, decided in this order: the check that flagged first flags again, `DIFF` (recorded, 2 of 2); otherwise that check passes, `SAME`, which clears the waiting `DIFF` whatever another check found (that finding is asked again at the next audit); otherwise the questions say `SAME` and no check that counts flags, `SAME`; otherwise `UNDETERMINED`, audited again within the usual three attempts and then sent, so the waiting `DIFF` is answered. Another check's flag is never sent as a `DIFF` that answers the report, since the contract counts any two `DIFF` reports. An `UNDETERMINED` the auditor's own failure caused is not sent. A waiting `DIFF` only the cap check or FLIPS flagged has no counting check to confirm it, and lapses. A first look answering a waiting `DIFF` keeps its rules: sent only as a `DIFF` of the same check or a `SAME` the flagged check passed. It decides again right before each transaction. `verifier submit --no-publish-ipfs` no longer sends a `DIFF`, since no confirmer could read it. The audit rules change: part of verifier compat 5.
+- Verifiers (CLI): `verifier submit --dry-run` also leaves `submission/dry-run-prepared.json` in the epoch's evidence folder: every row it prepared, with the decision it made (prepared to send, held for a later submit, held as older than your own report, left out with a reason code, or already on-chain). A row prepared to send can still be stopped by the real submit's own checks. Only the dry run writes it; a real `submit` never does, and it is never published.
+- Verifiers (CLI): a seller request of the pre-check, the cap check, the echo check or FLIPS that is answered with a 429 or a 5xx waits before its second try: as long as the seller's `Retry-After` asks, at most 10 seconds, or 2 seconds without one. The wait ends when the audit stops and is not counted as the seller's silence.
+
+### Changed
+
+- Verifiers (CLI): every audited model is asked to think one fixed way, the same for every auditor: a level in the audit rules' table, with one fallback for an endpoint that refuses it (rule `audit-thinking-table-v1`). Models whose thinking can be turned off (DeepSeek V4 Pro, Kimi K3, Kimi K3.1 Pro, MiMo v2.6 Pro, Qwen 3.8 27B) are asked with `none`; models that always think (the Claude, Gemini 4, GPT-6.2, Grok 4.7 and GLM 5.3 models) with `low`, their lowest level. The table was chosen from a measurement of each model's genuine route and every seller of it on the network. The reference is asked in OpenRouter's `reasoning: {effort}` and every seller in OpenAI Chat Completions' own `reasoning_effort` (passed on as `reasoning.effort` to a seller that speaks OpenAI Responses). Thinking discovery no longer chooses a setting for these models: its ten test questions only check that the setting is taken, with the request the seller signed kept in the evidence, and a reply that reports no reasoning count has an unknown count instead of 0. Every question batch a seller signs must carry its setting. A bank asked with another setting than the table's level or its fallback is rebuilt; a bank asked on a maker's own API keeps the reference-first discovery. Before, each auditor discovered a setting on its own, and for a model whose thinking cannot be turned off two auditors could choose different ones. The audit rules change: part of verifier compat 5.
+- Verifiers (CLI): thinking discovery on a seller first tries the reference's own setting, the one the model's bank found on the genuine endpoint, and keeps it when it gets at least 5 of the ten test answers with no reasoning tokens (rule `kbf-discovery-reference-first-v1`, in `@antseed/fingerprints`). The seller's questions, cap check, echo check and FLIPS are then asked as the reference was. Before, a seller that also accepted an earlier setting in the order was asked with that one, for example `reasoning: {effort: "none"}` for a model whose reference endpoint refuses it and was asked with `"minimal"`. A seller that refuses the reference's `reasoning: {effort: "minimal"}` (an HTTP 4xx other than 429) is asked with `"low"` next, its nearest equivalent, on the same terms, and never falls to `"none"` first; FLIPS counts a seller on `"low"` as asked the reference's way and judges it. Otherwise discovery goes on in the usual order, reading that first answer in its place without asking it again; a bank that stored no discovery, or whose setting sends nothing, gives no reference setting, and the usual order runs alone. A seller's discovery evidence names its rule (`sellerThinking.rule`); evidence without one was made under `kbf-discovery-least-reasoning-v1` and still validates. The audit rules change: part of verifier compat 5.
+- Verifiers (CLI): a question set that leaves too many questions unanswered for an ordinary `DIFF` (under 80% scored, but at least half) is `DIFF` when the answers it does give are decisive on their own: a binomial p-value of at most 1e-6 over at least 50 scored answers (rule `kbf-coverage-v1`, in `@antseed/fingerprints`). This applies to a close call's pooled look too. A seller whose batches fail whole can no longer leave its far-off answers undecided. Each set's evidence names the rule it was decided by, and `verifier submit` and a confirming auditor judge every stored set by the rule it names, so sets from before keep their old verdict. The audit rules change: part of verifier compat 5.
+- Verifiers (CLI): GPT-6.2 Sol and GPT-6.2 Astra are audited models in place of GPT-6.1 Sol and GPT-6 Astra, their older versions, and Gemini 4 Neon is audited beside Gemini 4 Argon. Their references are their makers' own endpoints. New banks tell GPT-6.2 Sol apart from Claude Haiku 5.5, GPT-6 Luna and GPT-6.1 Terra, GPT-6.2 Astra from Claude Sonnet 5.5 and GPT-6.1 Terra, and Gemini 4 Neon from Claude Haiku 5.5, MiMo v2.6 Pro and Gemini 4 Argon. FLIPS was never measured on the three, so it is recorded only for them. MiniMax M3 and Gemini 3.1 Pro Preview are no longer audited for now. It applies from the next epoch's bank. The audited model list is part of the audit rules: part of verifier compat 5.
+- Verifiers (CLI): Claude Fable 5.2 is an audited model, and Claude Fable 5.1, its older version, is no longer audited: only the newest version of a model line is. Fable 5.2's reference is Anthropic's own endpoint, and its new banks are built to tell it apart from Claude Sonnet 5.5, GPT-6.1 Sol and GPT-6.1 Terra. It applies from the next epoch's bank. The audited model list is part of the audit rules: part of verifier compat 5.
+- Verifiers (CLI): GPT-6.1 Sol's built-in contrast models now include GPT-6.1 Terra, its cheaper sibling, in place of MiMo v2.6 Pro, so new banks are built to tell the two apart. It applies from the next epoch's bank.
+
+### Fixed
+
+- Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): an answer translated between API standards keeps the count of reasoning tokens the seller reported. A seller's Responses `output_tokens_details.reasoning_tokens`, Chat Completions `completion_tokens_details.reasoning_tokens` or Messages `output_tokens_details.thinking_tokens` reaches the client in its own protocol's field, in JSON answers and at the end of streams. A reported 0 stays 0, and an answer that itemises no count still has none. Before, the count was dropped, so a client could not tell how much of the output was reasoning. The token totals and what is paid are unchanged.
+- Buyer proxy (`@antseed/api-adapter`, CLI, gateway, desktop): a reasoning effort now survives translation to and from Anthropic Messages. A Chat Completions `reasoning_effort` or a Responses `reasoning.effort` reaches a seller that speaks only Messages as `output_config.effort`, the same word (`low`, `medium`, `high`, `xhigh`, `max` or any other), and `none` reaches it as `thinking: {"type": "disabled"}`. In the other direction, a Messages client's `output_config.effort` reaches a Chat Completions or Responses seller as the same word. Before, the setting was dropped in both directions and the model ran at its own default. `minimal`, for which Messages has no word, reaches it as `low`, the lowest effort Messages has; no other word is replaced. A thinking budget (`budget_tokens`) is still dropped: no level is made up from it. A Messages request with `thinking: {"type": "disabled"}` still names no level for a Chat Completions or Responses seller, and an effort set beside it is not sent. No list of words is kept, as between Chat Completions and Responses, so a model that does not take a word now answers with its own error, where the request used to run at the default. A request that needs no translation reaches its seller unchanged. The request a routing service is asked with (`request`, a Chat Completions body) now names the effort of a Messages request too, as it already did for Chat Completions and Responses requests.
+- Verifiers (CLI): `verifier submit` no longer publishes a model's questions while one of your confirmations of that model waits to be audited again. Before, a model whose audit window had closed was sent with its first looks, which retires the model's question set, so the confirmation's next attempt waited for a new set to be built for the model (and none is built with `--no-enroll`). Now the model's results are held, as an open audit window holds them (reason code `confirmation-waiting` in the dry run), with the confirmation's own attempts and spacing, and sent together once it is decided or out of attempts; once the epoch is too near its end for another round, they are sent without it. Only a report that is still your confirmation turn and not settled on-chain holds, and not once a later run of the model passed it over (its turn ended, it was settled, or the run had `--no-confirm`), after three failures on your own side, or when the seller no longer offers the model (a confirmation is now given up then, also when your own first look of the seller is finished). This changes the submit rules: part of verifier compat 5.
+- Verifiers (CLI): a model whose thinking no setting turns off is now asked with the setting that thinks least, not with no setting at all (rule `kbf-discovery-least-reasoning-v1`, in `@antseed/fingerprints`), for the reference and for each seller audited. With no setting such a model could think through the whole token limit of a real batch and answer nothing, so no question set could be built for it. A setting that turns thinking off still wins as before. Question writing also stops using its "think a little" fallback once the fallback's first three answers give no list either. The audit rules change: part of verifier compat 5.
+- Verifiers (CLI): building a question set for a model whose thinking cannot be turned off no longer stalls. Such a model could spend every token of a question-writing request thinking and return no text, so no question was written. Question writing now falls back to a little thinking for it too (asking keeps the recorded setting, as before). A generation round in which no question-writing batch gives a list stops the build at once, instead of paying for more rounds up to the no-progress limit.
+- Verifiers (CLI): question writing for a model whose thinking discovery found nothing that turns its thinking off (the setting it uses still thinks) asks for up to 16,000 tokens instead of 6,000, so the model can think and still write its list. Gemini 4 Neon thought through all 6,000 tokens and wrote nothing on most batches, so its question sets could not be built. The limit is recorded in the bank (`generator.params.candidateWriting.maxTokens`). Only writing changes: the questions sellers are asked, their answer limits and scoring stay the same, and the audit rules do not change.
 
 ## 2026-11-25 — CLI 0.1.260, Node 0.2.192, Desktop 0.2.95
 

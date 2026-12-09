@@ -1,17 +1,15 @@
-import { readFileSync } from 'node:fs'
-import { mkdir, rename, writeFile } from 'node:fs/promises'
+import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isRoutingSelection, type RoutingSelection, type RoutingServiceTarget } from '@antseed/node'
-import { isCursorEnvironmentSnippet, sanitizeStoredSnippet } from './conversation-identity.js'
 
 /**
- * File-backed store for tool conversations seen by the buyer proxy.
+ * In-memory store for tool conversations seen by the buyer proxy.
  *
  * Each record maps one tool chat session (identified on the wire — see
- * conversation-identity.ts) to a display label and an optional per-chat
- * routed-model affinity. Persists as `conversations.json` in the buyer data dir,
- * written atomically (tmp + rename) with writes serialized behind a queue,
- * mirroring how buyer.state.json is handled. No database involved.
+ * conversation-identity.ts) to an optional user-assigned label, a per-chat
+ * routed-model affinity and spend counters, for as long as the buyer runs.
+ * A record never holds request or response content, and nothing is written
+ * to disk.
  */
 
 export type ConversationRouterSelection = Extract<RoutingSelection, { kind: 'router' }> & { service: RoutingServiceTarget }
@@ -22,9 +20,7 @@ export type StoredConversation = {
   id: string
   tool: string
   sessionKey: string
-  /** First genuine user prompt, captured when the conversation is first seen. */
-  snippet: string
-  /** User-assigned name; overrides the snippet for display when set. */
+  /** User-assigned name, for display. */
   label: string | null
   /** Per-chat route as `<peerId>@<service>`. Automatic routes are soft
       affinity; user-selected routes are hard pins. Null only until the
@@ -55,118 +51,35 @@ export type StoredConversation = {
   lastActiveAt: number
 }
 
-export const CONVERSATIONS_FILE = 'conversations.json'
+/** What older versions kept in the buyer data dir: the store, and the temp file of its writes. */
+const LEGACY_FILES = ['conversations.json', 'conversations.json.tmp']
 /** LRU cap — oldest by lastActiveAt beyond this are pruned. */
 const MAX_CONVERSATIONS = 50
 /** Conversations idle longer than this are pruned. */
 const MAX_IDLE_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_LABEL_CHARS = 120
-const LEGACY_DROID_TITLE_MAX_INPUT_TOKENS = 1_500n
-const LEGACY_DROID_CHAT_MIN_INPUT_TOKENS = 5_000n
 
 export function conversationId(tool: string, sessionKey: string): string {
   return `${tool}:${sessionKey}`
 }
 
-/** Reads a persisted bigint-as-string counter, healing anything unparseable to '0'. */
-function sanitizeCounter(value: unknown): string {
-  if (typeof value !== 'string') return '0'
-  try {
-    const parsed = BigInt(value)
-    return parsed > 0n ? parsed.toString() : '0'
-  } catch {
-    return '0'
+/**
+ * Removes the conversation store older versions kept in the buyer data dir.
+ * Its records held the start of each chat's first prompt.
+ */
+export async function removeLegacyConversationFiles(dataDir: string): Promise<void> {
+  for (const name of LEGACY_FILES) {
+    await rm(join(dataDir, name), { force: true }).catch((error: unknown) => {
+      // The file name and error code only: never anything from the file.
+      console.warn(`[buyer-proxy] Could not remove ${name}: ${(error as NodeJS.ErrnoException).code ?? 'unknown error'}`)
+    })
   }
-}
-
-function sanitizeRecord(value: unknown): StoredConversation | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-  const record = value as Record<string, unknown>
-  const tool = typeof record.tool === 'string' ? record.tool : ''
-  const sessionKey = typeof record.sessionKey === 'string' ? record.sessionKey : ''
-  if (!tool || !sessionKey) return null
-  const rawSnippet = typeof record.snippet === 'string' ? record.snippet : ''
-  const normalizedTool = tool === 'public-tunnel' && isCursorEnvironmentSnippet(rawSnippet) ? 'cursor' : tool
-  return {
-    id: conversationId(normalizedTool, sessionKey),
-    tool: normalizedTool,
-    sessionKey,
-    // Persisted snippets are re-cleaned so rows written by older extraction
-    // rules (raw XML wrappers, title-request text) heal on reload.
-    snippet: sanitizeStoredSnippet(rawSnippet),
-    label: typeof record.label === 'string' && record.label.length > 0 ? record.label : null,
-    pinnedModel: typeof record.pinnedModel === 'string' && record.pinnedModel.length > 0 ? record.pinnedModel : null,
-    peerSource: record.peerSource === 'user' ? 'user' : 'auto',
-    routingSelection: record.peerSource !== 'user' && isRoutingSelection(record.routingSelection)
-      && record.routingSelection.kind === 'router' && record.routingSelection.service
-      ? structuredClone(record.routingSelection) as ConversationRouterSelection : null,
-    lastModel: typeof record.lastModel === 'string' && record.lastModel.length > 0 ? record.lastModel : null,
-    lastRouter: typeof record.lastRouter === 'string' && record.lastRouter.length > 0 ? record.lastRouter : null,
-    spentUsdc: sanitizeCounter(record.spentUsdc),
-    inputTokens: sanitizeCounter(record.inputTokens),
-    cachedInputTokens: sanitizeCounter(record.cachedInputTokens),
-    outputTokens: sanitizeCounter(record.outputTokens),
-    requestCount: typeof record.requestCount === 'number' && record.requestCount > 0 ? record.requestCount : 0,
-    createdAt: typeof record.createdAt === 'number' ? record.createdAt : Date.now(),
-    lastActiveAt: typeof record.lastActiveAt === 'number' ? record.lastActiveAt : Date.now(),
-  }
-}
-
-/** Droid used to send its title helper under a separate synthetic session,
-    leaving two persisted rows with the same snippet. Its body-derived helper
-    key is reused across launches, so the two records may have distant creation
-    times even though both are reactivated together.
-    New requests are filtered before storage; this only heals those legacy
-    pairs, using the captured helper/full-prompt average token sizes to avoid merging
-    genuine chats that happen to start with the same text. */
-function removeLegacyDroidTitleDuplicates(records: StoredConversation[]): StoredConversation[] {
-  const duplicateIds = new Set<string>()
-  for (const candidate of records) {
-    if (candidate.tool !== 'droid' || !candidate.snippet || candidate.label) continue
-    const candidateRequests = BigInt(Math.max(candidate.requestCount, 1))
-    if (BigInt(candidate.inputTokens) > LEGACY_DROID_TITLE_MAX_INPUT_TOKENS * candidateRequests) continue
-    const matchingChat = records.some((record) => (
-      record.id !== candidate.id
-      && record.tool === 'droid'
-      && record.snippet === candidate.snippet
-      && BigInt(record.inputTokens) >= LEGACY_DROID_CHAT_MIN_INPUT_TOKENS * BigInt(Math.max(record.requestCount, 1))
-    ))
-    if (matchingChat) duplicateIds.add(candidate.id)
-  }
-  return duplicateIds.size === 0 ? records : records.filter((record) => !duplicateIds.has(record.id))
 }
 
 export class ConversationStore {
-  private readonly _dir: string
-  private readonly _file: string
   private readonly _byId = new Map<string, StoredConversation>()
-  private _writeQueue: Promise<void> = Promise.resolve()
-
-  constructor(dataDir: string) {
-    this._dir = dataDir
-    this._file = join(dataDir, CONVERSATIONS_FILE)
-    this._loadSync()
-  }
-
-  private _loadSync(): void {
-    let raw: string
-    try {
-      raw = readFileSync(this._file, 'utf8')
-    } catch {
-      return // first run — no file yet
-    }
-    try {
-      const parsed = JSON.parse(raw) as { conversations?: unknown[] }
-      const records = removeLegacyDroidTitleDuplicates((parsed.conversations ?? [])
-        .map(sanitizeRecord)
-        .filter((record): record is StoredConversation => record !== null)
-        .sort((a, b) => a.lastActiveAt - b.lastActiveAt)) // map order tracks recency
-      for (const record of records) {
-        this._byId.set(record.id, record)
-      }
-    } catch { /* corrupted file — start clean, next write repairs it */ }
-    this._prune()
-  }
+  /** The route (`<peerId>@<service>`) that last answered each chat. `lastModel` is set before an answer too. */
+  private readonly _answeredBy = new Map<string, string>()
 
   /* The map's insertion order tracks recency (touch() re-inserts), so ties
      on lastActiveAt — e.g. many chats touched in the same millisecond —
@@ -174,41 +87,23 @@ export class ConversationStore {
   private _prune(): void {
     const cutoff = Date.now() - MAX_IDLE_MS
     for (const [id, record] of this._byId) {
-      if (record.lastActiveAt < cutoff) this._byId.delete(id)
+      if (record.lastActiveAt < cutoff) this.remove(id)
     }
     while (this._byId.size > MAX_CONVERSATIONS) {
       const oldest = this._byId.keys().next().value
       if (oldest === undefined) break
-      this._byId.delete(oldest)
+      this.remove(oldest)
     }
   }
 
-  /** Serialized atomic write; returns the queued write promise. */
-  private _persist(): Promise<void> {
-    this._writeQueue = this._writeQueue.then(async () => {
-      const payload = JSON.stringify({ conversations: [...this._byId.values()] }, null, 2)
-      await mkdir(this._dir, { recursive: true })
-      const tmp = `${this._file}.tmp`
-      await writeFile(tmp, payload, 'utf8')
-      await rename(tmp, this._file)
-    }).catch(() => { /* keep the queue alive after a failed write */ })
-    return this._writeQueue
-  }
-
-  /** Wait for pending writes (tests / shutdown). */
-  flush(): Promise<void> {
-    return this._writeQueue
-  }
-
   /**
-   * Record activity for a conversation, creating it on first sight. The
-   * snippet only sticks at creation — later turns keep the original label.
+   * Record activity for a conversation, creating it on first sight.
    *
    * The first model that actually serves the chat becomes its pin: the
    * session default only steers chats that haven't resolved a request yet,
    * so changing the default never re-routes an existing conversation.
    */
-  touch(input: { tool: string; sessionKey: string; snippet?: string | null; lastModel?: string | null }): StoredConversation {
+  touch(input: { tool: string; sessionKey: string; lastModel?: string | null }): StoredConversation {
     const id = conversationId(input.tool, input.sessionKey)
     const existing = this._byId.get(id)
     const now = Date.now()
@@ -219,14 +114,12 @@ export class ConversationStore {
         lastActiveAt: now,
         lastModel: input.lastModel ?? existing.lastModel,
         pinnedModel: existing.pinnedModel ?? input.lastModel ?? null,
-        snippet: existing.snippet || (input.snippet ?? ''),
       }
     } else {
       record = {
         id,
         tool: input.tool,
         sessionKey: input.sessionKey,
-        snippet: input.snippet ?? '',
         label: null,
         pinnedModel: input.lastModel ?? null,
         peerSource: 'auto',
@@ -245,7 +138,6 @@ export class ConversationStore {
     this._byId.delete(id) // re-insert so map order tracks recency
     this._byId.set(id, record)
     this._prune()
-    void this._persist()
     return record
   }
 
@@ -256,10 +148,6 @@ export class ConversationStore {
    * A single request can produce several deltas (the buyer- and seller-driven
    * auth paths both advance the cumulative), so `countRequest` is the caller's
    * to decide: it knows which delta was the first for a given request id.
-   *
-   * Not persisted immediately: touch() already rewrites the file on every
-   * turn, so the counters ride along with the next write. At most the last
-   * request's cost is lost on a hard kill.
    */
   addSpend(
     id: string,
@@ -308,16 +196,15 @@ export class ConversationStore {
     return this._byId.get(conversationId(tool, sessionKey))?.pinnedModel ?? null
   }
 
-  /** `pinAtRouting`: the chat's pin when the request was routed. If it has
-      changed since (switched mid-flight), the newer pin is kept. */
   /** Record which routing service chose this turn's model, or null for a turn with no router. */
   setLastRouter(id: string, router: string | null): void {
     const existing = this._byId.get(id)
     if (!existing || existing.lastRouter === router) return
     this._byId.set(id, { ...existing, lastRouter: router })
-    void this._persist()
   }
 
+  /** `pinAtRouting`: the chat's pin when the request was routed. If it has
+      changed since (switched mid-flight), the newer pin is kept. */
   recordRoutedModel(id: string, routedModel: string, pinAtRouting?: string | null): StoredConversation | null {
     const existing = this._byId.get(id)
     if (!existing) return null
@@ -331,8 +218,17 @@ export class ConversationStore {
       lastActiveAt: Date.now(),
     }
     this._byId.set(id, record)
-    void this._persist()
     return record
+  }
+
+  /** Remembers the route whose whole answer the buyer last finished writing to the client. No-ops for unknown ids. */
+  recordAnswer(id: string, route: string): void {
+    if (this._byId.has(id)) this._answeredBy.set(id, route)
+  }
+
+  /** The route that last answered the chat while this buyer ran, or null. */
+  lastAnsweredBy(id: string): string | null {
+    return this._answeredBy.get(id) ?? null
   }
 
   setLabel(id: string, label: string | null): StoredConversation | null {
@@ -341,7 +237,6 @@ export class ConversationStore {
     const clean = label?.replace(/\s+/g, ' ').trim().slice(0, MAX_LABEL_CHARS) || null
     const record = { ...existing, label: clean }
     this._byId.set(id, record)
-    void this._persist()
     return record
   }
 
@@ -356,7 +251,6 @@ export class ConversationStore {
       routingSelection: pinnedModel && peerSource === 'user' ? null : existing.routingSelection,
     }
     this._byId.set(id, record)
-    void this._persist()
     return record
   }
 
@@ -370,13 +264,11 @@ export class ConversationStore {
       ...existing, routingSelection: structuredClone(selection), pinnedModel: null, peerSource: 'auto',
     }
     this._byId.set(id, record)
-    void this._persist()
     return record
   }
 
   remove(id: string): boolean {
-    const removed = this._byId.delete(id)
-    if (removed) void this._persist()
-    return removed
+    this._answeredBy.delete(id)
+    return this._byId.delete(id)
   }
 }

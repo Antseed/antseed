@@ -1,11 +1,13 @@
 export { createMp4Inspector, type Mp4Facts } from './mp4.js';
 export { isSpeechAudio, inlineAudioSeconds } from './speech-audio.js';
 export { base64Bytes } from './data-url.js';
-export { detectNativeVideoProtocol, nativeVideoRoute, nativeVideoAcceptance, nativeVideoDelivered, nativeVideoFacts, videoSourceLengthProblem, audioSourceLengthProblem, VIDEO_MIN_DURATION_RATIO, sendsReferenceVideo, referenceVideoPriceProblem, nativeVideoAttributes, REFERENCE_VIDEO_FIELDS, VIDEO_CREATE_FIELDS, VIDEO_SOURCE_FIELDS, type NativeVideoPricedOptions, requestService, type NativeVideoRoute, type NativeVideoFacts } from './native-video.js';
+export { detectNativeVideoProtocol, nativeVideoRoute, nativeVideoAcceptance, nativeVideoDelivered, nativeVideoFacts, videoSourceLengthProblem, audioSourceLengthProblem, falVideoAudio, videoDurationSeconds, VIDEO_MIN_DURATION_RATIO, sendsReferenceVideo, referenceVideoPriceProblem, referenceVideoAttributesPriceProblem, nativeVideoAttributes, REFERENCE_VIDEO_FIELDS, VIDEO_CREATE_FIELDS, VIDEO_SOURCE_FIELDS, type NativeVideoPricedOptions, requestService, retrieveService, type NativeVideoRoute, type NativeVideoFacts } from './native-video.js';
 
 export {
   renderRequestBodyAsOpenAIChat,
   transformRequest,
+  withoutAdapterReasoningItems,
+  withoutAdapterThinkingBlocks,
   type ServiceApiRequestTransformOptions,
   type ServiceApiRequestTransformResult,
 } from './request-transform.js';
@@ -22,6 +24,7 @@ export {
 
 export {
   DEFAULT_ANTHROPIC_MAX_TOKENS,
+  anthropicReasoningEffortFields,
 } from './canonical.js';
 
 export {
@@ -40,6 +43,9 @@ export {
   type TokenUsage,
   extractRequestBodyFields,
   parseJsonObject,
+  isStreamError,
+  isStreamErrorType,
+  SseLineScanner,
   parseMultipartFormFields,
   parseSseBlock,
   splitSseBlocks,
@@ -49,6 +55,8 @@ export {
   isMultipartFormData,
   parseMultipartForm,
   parseFormDataDisposition,
+  forEachMultipartPart,
+  type MultipartPart,
   IMAGE_EDIT_FILE_FIELDS,
   headerValue,
   IMAGE_PRICE_ATTRIBUTES,
@@ -59,6 +67,7 @@ export {
   speechAudioDelivered,
   type SpeechRequestFacts,
   toNonNegativeInt,
+  isEncryptedReasoning,
   type StreamingResponseAdapter,
 } from './utils.js';
 

@@ -199,6 +199,8 @@ describe('topology', () => {
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'Bad Id' }] }, source), /Invalid seller id/);
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { latencyMs: -1 } }] }, source), /latencyMs/);
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { compactSse: 'yes' } }] }, source), /compactSse/);
+    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { reasoningEfforts: ['high'] } }] }, source), /mock.reasoningEfforts must map model ids/);
+    assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', mock: { reasoningEfforts: { m: [] } } }] }, source), /mock.reasoningEfforts.m must be a non-empty list/);
     assert.throws(() => normalizeTopology({ buyer: { peerRefreshIntervalMs: 500 } }, source), /peerRefreshIntervalMs must be 1000-3600000/);
     assert.throws(() => normalizeTopology({ buyer: { peerRefreshIntervalMs: '60000' } }, source), /peerRefreshIntervalMs/);
     assert.throws(() => normalizeTopology({ sellers: [{ id: 'a', providers: { p: { plugin: 'openai', apiKey: 'sk', services: { m: {} } } } }] }, source), /inline secret/);
@@ -230,6 +232,7 @@ describe('topology', () => {
       'sellers.0.mock.latencyMs': { sellers: [{ id: 'seller', mock: { latencyMs: 250 } }] },
       'sellers.0.mock.fault500Rate': { sellers: [{ id: 'seller', mock: { fault500Rate: 0.1 } }] },
       'sellers.0.mock.compactSse': { sellers: [{ id: 'seller', mock: { compactSse: true } }] },
+      'sellers.0.mock.reasoningEfforts': { sellers: [{ id: 'seller', mock: { reasoningEfforts: { m: ['high'] } } }] },
       'sellers.0.env': { sellers: [{ id: 'seller', env: { ANTSEED_DEBUG: '1' } }] },
     };
     for (const [path, topology] of Object.entries(variants)) {
@@ -238,6 +241,7 @@ describe('topology', () => {
       assert.ok(topologyDifferences(normalizeTopology({}, source), other).some((entry) => entry.startsWith(path)), `${path} is named: ${topologyDifferences(normalizeTopology({}, source), other)}`);
     }
     assert.equal(topologySummary(normalizeTopology({ buyer: { depositUsdc: '3' } }, source)), topologySummary(normalizeTopology({}, source)), 'the summary stays short');
+    assert.equal(Object.hasOwn(normalizeTopology({}, source).sellers[0].mock, 'reasoningEfforts'), false, 'an unset mock.reasoningEfforts leaves older fingerprints unchanged');
   });
 
   it('reuses a running testbench only with the upstream the command asked for', () => {

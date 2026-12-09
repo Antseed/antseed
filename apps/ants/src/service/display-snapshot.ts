@@ -28,7 +28,8 @@ export interface DisplayData {
   source: DisplaySource;
 }
 
-const PAGE_SIZE = 100;
+/** Ponder's GraphQL maximum, so both epochs of every pool usually come back in one request. */
+const PAGE_SIZE = 1000;
 const MAX_PAGES = 100;
 const MAX_AGE_SECONDS = 120;
 type Row = Record<string, unknown>;

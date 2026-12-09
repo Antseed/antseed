@@ -1,5 +1,5 @@
 import type {
-  AdminToken, ApiKey, ApiKeyInput, AuditEntry, AuthConfig, BillingProfile, BillingProfileInput, BuyerLimits, BuyerSettingsInput, Channel, ChainInfo, DepositConfirmation, DepositWatch, Enrollment,
+  AdminToken, AlertDelivery, AlertDestination, AlertDestinationCreated, AlertDestinationInput, AlertsConfig, AlertSettings, AlertSettingsInput, AlertTestResult, ApiKey, ApiKeyInput, AuditEntry, AuthConfig, BillingProfile, BillingProfileInput, BuyerLimits, BuyerSettingsInput, Channel, ChainInfo, DepositConfirmation, DepositWatch, Enrollment,
   GatewayStatus, GatewayUpdate, Invite, InviteInput, Member, MemberInput, MeResponse, ObservabilitySettings, OperatorAuthorization, OperatorState, WorkspaceOperatorSummary, ChatContext, ChatModel, ChatThread, ChatThreadDetail, FavoriteModels, NetworkModel, NetworkRouter, Peer, PeerList, Preset,
   FreeTierSharing, FreeTierStake, PurchaseStatement, RequestDetail, RequestLogEntry, Rewards, RoutePreview, RoutingPolicy, SellerAlertSettings, SellerAlertsPatch, SellerEventView, SellerLogDetail, SellerLogPage, SellerLogQuery, SellerMarket, SellerPromote, SellerReputation, SellerRestartView, SellerSettings, SellerVerificationsInput, SellerSettingsPatch, SellerStatus, SellerUsage, Settings, TelegramChat, SpendLimits, StatementSummary, UsageGroupBy, UsageReport, Wallet, Workspace,
   WorkspaceInput, WorkspaceRole,
@@ -185,6 +185,18 @@ export function createApiClient(fetchImpl: FetchLike = (input, init) => fetch(in
       rotate: (keyId: string) => post<{ key: ApiKey; secret: string }>(`/keys/${id(keyId)}/rotate`),
       revoke: (keyId: string) => post<ApiKey>(`/keys/${id(keyId)}/revoke`),
     },
+    alerts: {
+      get: (workspaceId: string) => get<AlertsConfig>(`/workspaces/${id(workspaceId)}/alerts`),
+      saveSettings: (workspaceId: string, settings: AlertSettingsInput) => put<AlertSettings>(`/workspaces/${id(workspaceId)}/alerts/settings`, settings),
+      createDestination: (workspaceId: string, input: AlertDestinationInput) => post<AlertDestinationCreated>(`/workspaces/${id(workspaceId)}/alerts/destinations`, input),
+      updateDestination: (workspaceId: string, destinationId: string, changes: Partial<AlertDestinationInput>) =>
+        patch<AlertDestination>(`/workspaces/${id(workspaceId)}/alerts/destinations/${id(destinationId)}`, changes),
+      /** Webhooks: a new signing secret, shown once; the old one stops verifying. */
+      rotateSecret: (workspaceId: string, destinationId: string) => post<AlertDestinationCreated>(`/workspaces/${id(workspaceId)}/alerts/destinations/${id(destinationId)}/rotate-secret`),
+      test: (workspaceId: string, destinationId: string) => post<AlertTestResult>(`/workspaces/${id(workspaceId)}/alerts/destinations/${id(destinationId)}/test`),
+      deleteDestination: (workspaceId: string, destinationId: string) => request<{ ok: true }>('DELETE', `/workspaces/${id(workspaceId)}/alerts/destinations/${id(destinationId)}`),
+      deliveries: (workspaceId: string) => get<AlertDelivery[]>(`/workspaces/${id(workspaceId)}/alerts/deliveries`),
+    },
     adminTokens: {
       list: () => get<AdminToken[]>('/admin-tokens'),
       /** `expiresInDays` defaults to 90 on the gateway; null (never) is owners only. */
@@ -243,7 +255,9 @@ export function createApiClient(fetchImpl: FetchLike = (input, init) => fetch(in
       channels: (workspaceId: string, all = false, fresh = false) =>
         get<Channel[]>(`/workspaces/${id(workspaceId)}/channels`, { all: all ? 1 : undefined, fresh: fresh ? 1 : undefined }),
       closeChannel: (workspaceId: string, peerId: string, channelId: string) => post<{ ok: true }>(`/workspaces/${id(workspaceId)}/channels/close`, { peerId, channelId }),
-      rewards: (workspaceId: string) => get<Rewards>(`/workspaces/${id(workspaceId)}/rewards`),
+      /** `fresh` re-reads the rewards from the chain now (after a claim). */
+      rewards: (workspaceId: string, fresh = false) =>
+        get<Rewards>(`/workspaces/${id(workspaceId)}/rewards`, { fresh: fresh ? 1 : undefined }),
       /** Stakers sharing their stake with the workspace buyer for staked free-tier allowances. */
       freeTier: (workspaceId: string) => get<FreeTierSharing>(`/workspaces/${id(workspaceId)}/free-tier`),
       freeTierStake: (workspaceId: string) => get<FreeTierStake>(`/workspaces/${id(workspaceId)}/free-tier/stake`),
