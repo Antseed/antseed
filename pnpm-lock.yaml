@@ -879,8 +879,8 @@ importers:
         specifier: ^2.2.0
         version: 2.4.0
       '@phala/dcap-qvl':
-        specifier: ^0.5.2
-        version: 0.5.3(encoding@0.1.13)
+        specifier: ^0.5.4
+        version: 0.5.4(encoding@0.1.13)
       '@phala/dstack-verifier-wasm':
         specifier: 0.1.0
         version: 0.1.0
@@ -4701,8 +4701,8 @@ packages:
     resolution: {integrity: sha512-r10lkuy6BNfRmyYdRAfgu6dq0HOmyIV2OLhXWE3gDEPBdX1b8miztJVyX/UxWhLwemNyDP3CLZHpDxDwSY0xaA==}
     engines: {node: '>=20.0.0'}
 
-  '@phala/dcap-qvl@0.5.3':
-    resolution: {integrity: sha512-M7t2AD6MzsL8sh1XYFTXMFo6jzCE+5LBCsQ5lkgay9AcWzcavbAWr38YK1qGFJ/eMzF0BZWyRIFRPW6J+XOS0Q==}
+  '@phala/dcap-qvl@0.5.4':
+    resolution: {integrity: sha512-PZghChHobABSo9KqmzxFSjXTTjh7cR7Q0j/fOqbo0EMPCqtYbnmH+0RXnp60+voaCj2oHtFQgyifuvnp/8e5Mw==}
     engines: {node: '>=14.0.0'}
     hasBin: true
 
@@ -19833,7 +19833,7 @@ snapshots:
       tslib: 2.8.1
       tsyringe: 4.10.0
 
-  '@phala/dcap-qvl@0.5.3(encoding@0.1.13)':
+  '@phala/dcap-qvl@0.5.4(encoding@0.1.13)':
     dependencies:
       '@peculiar/asn1-schema': 2.6.0
       '@peculiar/asn1-x509': 2.6.1
