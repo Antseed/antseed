@@ -148,109 +148,6 @@ function parseSseEvents(sseText: string): Array<{ event: string | null; data: st
     });
 }
 
-interface ResponsesStreamPart {
-  type: string;
-  text: string;
-}
-
-interface ResponsesStreamItem {
-  type: string;
-  id: string;
-  status: string;
-  content?: ResponsesStreamPart[];
-  arguments?: string;
-}
-
-interface ResponsesStreamEvent {
-  type: string;
-  output_index: number;
-  content_index: number;
-  item_id: string;
-  item: ResponsesStreamItem;
-  part: ResponsesStreamPart;
-  delta: string;
-  text: string;
-  arguments: string;
-  response: { output: ResponsesStreamItem[]; output_text: string };
-}
-
-/**
- * Rebuilds a response from a Responses stream under the rules of the OpenAI SDK's `responses.stream()`: an item or
- * part is added only at the next free index, and every later event names an item and a part that exist. Returns
- * the items as they were opened, the items as they ended, and the closing event.
- */
-function replayResponsesStream(sseText: string): {
-  opened: ResponsesStreamItem[];
-  output: ResponsesStreamItem[];
-  completed: ResponsesStreamEvent;
-} {
-  const events = parseSseEvents(sseText)
-    .filter((event) => event.data !== '[DONE]')
-    .map((event) => JSON.parse(event.data) as ResponsesStreamEvent);
-  const opened: ResponsesStreamItem[] = [];
-  const output: ResponsesStreamItem[] = [];
-
-  const append = <T>(list: T[], index: number, value: T, kind: string): void => {
-    if (index !== list.length) throw new Error(`missing ${kind} at index ${index}`);
-    list.push(value);
-  };
-  const itemOf = (event: ResponsesStreamEvent): ResponsesStreamItem => {
-    const item = output[event.output_index];
-    if (!item) throw new Error(`missing output at index ${event.output_index}`);
-    if (item.id !== event.item_id) throw new Error(`expected item_id '${item.id}', got '${event.item_id}'`);
-    return item;
-  };
-  const contentOf = (event: ResponsesStreamEvent): ResponsesStreamPart[] => {
-    const { content } = itemOf(event);
-    if (!content) throw new Error(`missing content at index ${event.content_index}`);
-    return content;
-  };
-  const partOf = (event: ResponsesStreamEvent): ResponsesStreamPart => {
-    const part = contentOf(event)[event.content_index];
-    if (!part) throw new Error(`missing content at index ${event.content_index}`);
-    return part;
-  };
-
-  expect(events[0]?.type).toBe('response.created');
-  for (const event of events.slice(1, -1)) {
-    switch (event.type) {
-      case 'response.output_item.added':
-        opened.push(structuredClone(event.item));
-        append(output, event.output_index, structuredClone(event.item), 'output');
-        break;
-      case 'response.content_part.added':
-        append(contentOf(event), event.content_index, structuredClone(event.part), 'content');
-        break;
-      case 'response.output_text.delta':
-        partOf(event).text += event.delta;
-        break;
-      case 'response.output_text.done':
-        expect(partOf(event).text).toBe(event.text);
-        break;
-      case 'response.content_part.done':
-        expect(partOf(event)).toEqual(event.part);
-        break;
-      case 'response.function_call_arguments.delta':
-        itemOf(event).arguments += event.delta;
-        break;
-      case 'response.function_call_arguments.done':
-        expect(itemOf(event).arguments).toBe(event.arguments);
-        break;
-      case 'response.output_item.done':
-        expect(event.item).toMatchObject({ ...output[event.output_index], status: 'completed' });
-        output[event.output_index] = event.item;
-        break;
-      default:
-        throw new Error(`unexpected event ${event.type}`);
-    }
-  }
-
-  const completed = events.at(-1)!;
-  expect(completed.type).toBe('response.completed');
-  expect(completed.response.output).toEqual(output);
-  return { opened, output, completed };
-}
-
 describe('detectRequestServiceApiProtocol', () => {
   it('identifies model routing independently from TypeSafe and the local routing endpoint', () => {
     expect(detectRequestServiceApiProtocol(makeRequest({ path: '/v1/routing/rank', headers: {} }))).toBe('irp-suggest');
@@ -2633,6 +2530,115 @@ describe('createStreamingAdapter chat to responses', () => {
 });
 
 describe('translated Responses streams', () => {
+  interface ResponsesStreamPart {
+    type: string;
+    text: string;
+  }
+
+  interface ResponsesStreamItem {
+    type: string;
+    id: string;
+    status: string;
+    content?: ResponsesStreamPart[];
+    arguments?: string;
+  }
+
+  interface ResponsesStreamEvent {
+    type: string;
+    output_index: number;
+    content_index: number;
+    item_id: string;
+    item: ResponsesStreamItem;
+    part: ResponsesStreamPart;
+    delta: string;
+    text: string;
+    arguments: string;
+    response: { output: ResponsesStreamItem[]; output_text: string };
+  }
+
+  /**
+   * Rebuilds a response from a Responses stream under the rules of the OpenAI SDK's `responses.stream()`: an item or
+   * part is added only at the next free index, and every later event names an item and a part that exist. Returns
+   * the items as they were opened, the items as they ended, and the closing event.
+   */
+  const replayResponsesStream = (sseText: string): {
+    opened: ResponsesStreamItem[];
+    output: ResponsesStreamItem[];
+    completed: ResponsesStreamEvent;
+  } => {
+    const events = parseSseEvents(sseText)
+      .filter((event) => event.data !== '[DONE]')
+      .map((event) => JSON.parse(event.data) as ResponsesStreamEvent);
+    const opened: ResponsesStreamItem[] = [];
+    const output: ResponsesStreamItem[] = [];
+
+    const append = <T>(list: T[], index: number, value: T, kind: string): void => {
+      if (index !== list.length) throw new Error(`missing ${kind} at index ${index}`);
+      list.push(value);
+    };
+    const itemOf = (event: ResponsesStreamEvent): ResponsesStreamItem => {
+      const item = output[event.output_index];
+      if (!item) throw new Error(`missing output at index ${event.output_index}`);
+      if (item.id !== event.item_id) throw new Error(`expected item_id '${item.id}', got '${event.item_id}'`);
+      return item;
+    };
+    const contentOf = (event: ResponsesStreamEvent): ResponsesStreamPart[] => {
+      const { content } = itemOf(event);
+      if (!content) throw new Error(`missing content at index ${event.content_index}`);
+      return content;
+    };
+    const partOf = (event: ResponsesStreamEvent): ResponsesStreamPart => {
+      const part = contentOf(event)[event.content_index];
+      if (!part) throw new Error(`missing content at index ${event.content_index}`);
+      return part;
+    };
+
+    expect(events[0]?.type).toBe('response.created');
+    for (const event of events.slice(1, -1)) {
+      switch (event.type) {
+        case 'response.output_item.added':
+          opened.push(structuredClone(event.item));
+          append(output, event.output_index, structuredClone(event.item), 'output');
+          break;
+        case 'response.content_part.added':
+          append(contentOf(event), event.content_index, structuredClone(event.part), 'content');
+          break;
+        case 'response.output_text.delta':
+          partOf(event).text += event.delta;
+          break;
+        case 'response.output_text.done':
+          expect(partOf(event).text).toBe(event.text);
+          break;
+        case 'response.content_part.done':
+          expect(partOf(event)).toEqual(event.part);
+          break;
+        case 'response.function_call_arguments.delta': {
+          const item = itemOf(event);
+          if (typeof item.arguments !== 'string') throw new Error(`missing arguments at index ${event.output_index}`);
+          item.arguments += event.delta;
+          break;
+        }
+        case 'response.function_call_arguments.done':
+          expect(itemOf(event).arguments).toBe(event.arguments);
+          break;
+        case 'response.output_item.done': {
+          const existing = output[event.output_index];
+          if (!existing) throw new Error(`missing output at index ${event.output_index}`);
+          expect(event.item).toMatchObject({ ...existing, status: 'completed' });
+          output[event.output_index] = event.item;
+          break;
+        }
+        default:
+          throw new Error(`unexpected event ${event.type}`);
+      }
+    }
+
+    const completed = events.at(-1)!;
+    expect(completed.type).toBe('response.completed');
+    expect(completed.response.output).toEqual(output);
+    return { opened, output, completed };
+  };
+
   const encode = (text: string): Uint8Array => new TextEncoder().encode(text);
   const decode = (data: Uint8Array): string => new TextDecoder().decode(data);
 

@@ -159,18 +159,20 @@ describe('OpenAI SDK integration: Responses API over buyer proxy', () => {
       input: 'Say hello',
     });
 
+    // Copy synchronously before the SDK mutates item.content on content_part.added.
+    const openedMessages: unknown[] = [];
+    stream.on('response.output_item.added', (event) => {
+      if (event.item.type === 'message') openedMessages.push(structuredClone(event.item.content));
+    });
+
     const eventTypes: string[] = [];
-    let openedMessageContent: unknown;
     for await (const event of stream) {
       eventTypes.push(event.type);
-      if (event.type === 'response.output_item.added' && event.item.type === 'message') {
-        openedMessageContent = structuredClone(event.item.content);
-      }
     }
     const finalResponse = await stream.finalResponse();
 
     expect(finalResponse.output_text).toBe('Hello from OpenAI stream mock!');
-    expect(openedMessageContent).toEqual([]);
+    expect(openedMessages).toEqual([[]]);
     expect(eventTypes).toContain('response.created');
     expect(eventTypes).toContain('response.output_item.added');
     expect(eventTypes).toContain('response.content_part.added');
@@ -192,18 +194,18 @@ describe('OpenAI SDK integration: Responses API over buyer proxy', () => {
     });
 
     const stream = client.responses.stream({ model: 'gpt-4.1', input: 'Say hello' });
-    let openedMessageContent: unknown;
+    const openedMessages: unknown[] = [];
     const addedParts: Array<{ outputIndex: number; contentIndex: number }> = [];
-    for await (const event of stream) {
-      if (event.type === 'response.output_item.added' && event.item.type === 'message') {
-        openedMessageContent = structuredClone(event.item.content);
-      } else if (event.type === 'response.content_part.added') {
-        addedParts.push({ outputIndex: event.output_index, contentIndex: event.content_index });
-      }
-    }
+    // Copy synchronously before the SDK mutates item.content on content_part.added.
+    stream.on('response.output_item.added', (event) => {
+      if (event.item.type === 'message') openedMessages.push(structuredClone(event.item.content));
+    });
+    stream.on('response.content_part.added', (event) => {
+      addedParts.push({ outputIndex: event.output_index, contentIndex: event.content_index });
+    });
     const finalResponse = await stream.finalResponse();
 
-    expect(openedMessageContent).toEqual([]);
+    expect(openedMessages).toEqual([[]]);
     expect(addedParts).toEqual([{ outputIndex: 0, contentIndex: 0 }]);
     expect(finalResponse.output_text).toBe('Hello world');
     expect(finalResponse.output).toMatchObject([
