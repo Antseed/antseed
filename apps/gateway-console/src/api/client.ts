@@ -255,7 +255,9 @@ export function createApiClient(fetchImpl: FetchLike = (input, init) => fetch(in
       channels: (workspaceId: string, all = false, fresh = false) =>
         get<Channel[]>(`/workspaces/${id(workspaceId)}/channels`, { all: all ? 1 : undefined, fresh: fresh ? 1 : undefined }),
       closeChannel: (workspaceId: string, peerId: string, channelId: string) => post<{ ok: true }>(`/workspaces/${id(workspaceId)}/channels/close`, { peerId, channelId }),
-      rewards: (workspaceId: string) => get<Rewards>(`/workspaces/${id(workspaceId)}/rewards`),
+      /** `fresh` re-reads the rewards from the chain now (after a claim). */
+      rewards: (workspaceId: string, fresh = false) =>
+        get<Rewards>(`/workspaces/${id(workspaceId)}/rewards`, { fresh: fresh ? 1 : undefined }),
       /** Stakers sharing their stake with the workspace buyer for staked free-tier allowances. */
       freeTier: (workspaceId: string) => get<FreeTierSharing>(`/workspaces/${id(workspaceId)}/free-tier`),
       freeTierStake: (workspaceId: string) => get<FreeTierStake>(`/workspaces/${id(workspaceId)}/free-tier/stake`),

@@ -24,6 +24,7 @@ export {
 
 export {
   DEFAULT_ANTHROPIC_MAX_TOKENS,
+  anthropicReasoningEffortFields,
   type NamespacedToolName,
   type NamespacedToolNames,
 } from './canonical.js';
@@ -44,12 +45,17 @@ export {
   type TokenUsage,
   extractRequestBodyFields,
   parseJsonObject,
+  isStreamError,
+  isStreamErrorType,
+  SseLineScanner,
   parseMultipartFormFields,
   isDeliveredImageOutput,
   isImageEditPath,
   isMultipartFormData,
   parseMultipartForm,
   parseFormDataDisposition,
+  forEachMultipartPart,
+  type MultipartPart,
   IMAGE_EDIT_FILE_FIELDS,
   headerValue,
   IMAGE_PRICE_ATTRIBUTES,

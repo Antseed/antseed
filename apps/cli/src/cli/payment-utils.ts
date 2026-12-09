@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { isIPv4 } from 'node:net';
 import { withEventCache } from '../verifier/event-cache.js';
 import chalk from 'chalk';
 import {
@@ -11,6 +12,7 @@ import {
   resolveChainConfig,
   resolveContractStack,
   resolveLegacyContractAddresses,
+  type ChainConfig,
   type ContractStackResolution,
   type LivePaymentSessions,
 } from '@antseed/node';
@@ -30,6 +32,7 @@ import {
   SellerPoolsRewardsClient,
   SellerRegistryClient,
 } from '@antseed/node/payments';
+import { parseCsv } from '@antseed/provider-core';
 import type { Identity } from '@antseed/node';
 import type { AntseedConfig } from '../config/types.js';
 import { isBuyerProcessAlive } from '../status/node-status.js';
@@ -46,6 +49,8 @@ export interface RpcUrlOverrideInput {
 export interface CryptoConfigOverrides {
   /** Runtime-only RPC URL override. Wins over environment variables and config.json. */
   rpcUrl?: string;
+  /** Runtime-only fallback list. An empty list disables configured and built-in fallbacks. */
+  fallbackRpcUrls?: string[];
   /** Environment to read ANTSEED_BASE_RPC_URL from. Defaults to process.env. */
   env?: NodeJS.ProcessEnv;
 }
@@ -53,10 +58,14 @@ export interface CryptoConfigOverrides {
 export function normalizeHttpRpcUrl(value: string | undefined, label = ANTSEED_BASE_RPC_URL_ENV): string | undefined {
   const trimmed = value?.trim();
   if (!trimmed) return undefined;
+  parseHttpRpcUrl(trimmed, label);
+  return trimmed;
+}
 
+function parseHttpRpcUrl(value: string, label: string): URL {
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(value);
   } catch {
     throw new Error(`${label} must be a valid http(s) URL`);
   }
@@ -64,8 +73,7 @@ export function normalizeHttpRpcUrl(value: string | undefined, label = ANTSEED_B
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`${label} must use http:// or https://`);
   }
-
-  return trimmed;
+  return parsed;
 }
 
 function normalizeRpcUrl(value: string | undefined): string | undefined {
@@ -80,6 +88,27 @@ export function resolveBaseRpcUrlOverride(input: RpcUrlOverrideInput = {}): stri
   return normalizeRpcUrl(
     input.flagValue ?? (input.env ?? process.env)[ANTSEED_BASE_RPC_URL_ENV],
   );
+}
+
+export function resolveBaseFallbackRpcUrls(
+  chain: Pick<ChainConfig, 'rpcUrl' | 'fallbackRpcUrls'>,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] | undefined {
+  const name = 'ANTSEED_BASE_FALLBACK_RPC_URLS';
+  const runtimeUrls = parseCsv(env[name]);
+  if (runtimeUrls.length === 0) return chain.fallbackRpcUrls;
+
+  const parsedUrls = runtimeUrls.map((url) => parseHttpRpcUrl(url, name));
+  for (const { protocol, hostname } of parsedUrls) {
+    const loopback = hostname === 'localhost' || hostname === '[::1]' || (isIPv4(hostname) && hostname.startsWith('127.'));
+    if (protocol !== 'https:' && !loopback) {
+      throw new Error(`${name} must use HTTPS except on loopback`);
+    }
+  }
+
+  const urls = new Set([...runtimeUrls, ...(chain.fallbackRpcUrls ?? [])]);
+  urls.delete(chain.rpcUrl);
+  return [...urls];
 }
 
 /** Format ANTS token amounts (18 decimals) to human-readable string. */
@@ -119,13 +148,15 @@ export function shortId(value: string, len = 10): string {
   return value.length > len ? `${value.slice(0, len)}...` : value;
 }
 
-/** Parse human-readable USDC to base units (6 decimals). */
+/** Parse a positive human-readable USDC amount into 6-decimal base units, without floating point. */
 export function parseUsdcToBaseUnits(amount: string): bigint {
-  const amountFloat = parseFloat(amount);
-  if (isNaN(amountFloat) || amountFloat <= 0) {
-    throw new Error('Amount must be a positive number.');
+  const match = amount.trim().match(/^(\d*)(?:\.(\d{0,6}))?$/);
+  if (!match || (!match[1] && !match[2])) {
+    throw new Error('Amount must be a positive number with at most 6 decimals.');
   }
-  return BigInt(Math.round(amountFloat * 1_000_000));
+  const baseUnits = BigInt(match[1] || '0') * 1_000_000n + BigInt((match[2] ?? '').padEnd(6, '0') || '0');
+  if (baseUnits <= 0n) throw new Error('Amount must be a positive number.');
+  return baseUnits;
 }
 
 export interface CryptoContext {
@@ -198,12 +229,12 @@ export function requireCryptoConfig(
     ...crypto,
     ...(rpcUrlOverride ? { rpcUrl: rpcUrlOverride } : {}),
   });
+  const fallbackRpcUrls = overrides.fallbackRpcUrls
+    ?? (resolved.fallbackRpcUrls?.length ? resolved.fallbackRpcUrls : undefined);
   return {
     ...crypto,
     rpcUrl: rpcUrlOverride || crypto.rpcUrl || resolved.rpcUrl,
-    ...(resolved.fallbackRpcUrls && resolved.fallbackRpcUrls.length > 0
-      ? { fallbackRpcUrls: resolved.fallbackRpcUrls }
-      : {}),
+    ...(fallbackRpcUrls !== undefined ? { fallbackRpcUrls } : {}),
     usdcContractAddress: crypto.usdcContractAddress || resolved.usdcContractAddress,
     depositsContractAddress: crypto.depositsContractAddress || resolved.depositsContractAddress,
     channelsContractAddress: crypto.channelsContractAddress || resolved.channelsContractAddress,

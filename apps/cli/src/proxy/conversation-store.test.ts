@@ -226,6 +226,24 @@ test('records which router chose the latest turn, and clears it for a direct tur
   assert.equal(store.get(id)?.lastRouter, null)
 })
 
+test('only a recorded answer makes a route the one that answered last, and a removed chat forgets it', () => {
+  const store = new ConversationStore()
+  const { id } = store.touch({ tool: 'codex', sessionKey: 's1' })
+  const answered = 'a'.repeat(40) + '@gpt-5'
+  const unanswered = 'b'.repeat(40) + '@gpt-5'
+  store.recordRoutedModel(id, answered)
+  assert.equal(store.lastAnsweredBy(id), null, 'a routed model is not an answer')
+  store.recordAnswer(id, answered)
+  store.recordRoutedModel(id, unanswered)
+  assert.equal(store.get(id)?.lastModel, unanswered)
+  assert.equal(store.lastAnsweredBy(id), answered)
+  store.recordAnswer('codex:unknown', answered)
+  assert.equal(store.lastAnsweredBy('codex:unknown'), null)
+  store.remove(id)
+  store.touch({ tool: 'codex', sessionKey: 's1' })
+  assert.equal(store.lastAnsweredBy(id), null)
+})
+
 test('the conversation store of older versions is removed from the data dir, and nothing else is', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'antseed-conv-'))
   t.after(() => rm(dir, { recursive: true, force: true }))

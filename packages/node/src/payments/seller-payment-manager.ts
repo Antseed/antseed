@@ -10,7 +10,7 @@ import type {
   CloseChannelRejectCode,
 } from '../types/protocol.js';
 import { DEFAULT_TOP_UP_SETTLED_THRESHOLD_BPS, VIDEO_JOB_HOLD_CODES } from '../types/protocol.js';
-import { ChannelsClient } from './evm/channels-client.js';
+import { ChannelsClient, type ChannelInfo } from './evm/channels-client.js';
 import {
   SPENDING_AUTH_TYPES,
   RESERVE_AUTH_TYPES,
@@ -21,9 +21,10 @@ import {
   ZERO_METADATA_HASHES,
 } from './evm/signatures.js';
 import { debugLog, debugWarn } from '../utils/debug.js';
+import { formatRpcErrorForLog } from './rpc-error-log.js';
 import { peerIdToAddress } from '../types/peer.js';
 import { ChannelStore, CHANNEL_KIND, CHANNEL_ROLE, CHANNEL_STATUS, type StoredChannel } from './channel-store.js';
-import { classifyOnChainChannel, matchesChannelParties } from './channel-session-state.js';
+import { classifyOnChainChannel, matchesChannelParties, type OnChainChannelState } from './channel-session-state.js';
 
 export interface SellerPaymentConfig {
   rpcUrl: string;
@@ -109,6 +110,10 @@ const RESERVE_BACKPRESSURE_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000, 4_000] as 
 const CHANNEL_VISIBILITY_RETRY_DELAYS_MS = [500, 1_000, 2_000, 4_000] as const;
 /** `ChannelNotActive()` selector, matched when ethers could not decode the revert. */
 const CHANNEL_NOT_ACTIVE_SELECTOR = '0xac853123';
+/** `CloseAlreadyRequested()` selector, matched when ethers could not decode the revert. */
+const CLOSE_ALREADY_REQUESTED_SELECTOR = '0xb301ef5f';
+/** Wait before reading a failed top-up's channel again when its deposit was still short: about one block. */
+export const LANDED_TOP_UP_RECHECK_MS = 2_000;
 
 /** How long a one-off plan offered in a 402 stays valid for the buyer's opening auth. */
 const ONE_OFF_PLAN_TTL_MS = 2 * 60_000;
@@ -226,12 +231,12 @@ export class SellerPaymentManager {
    *  `channelsContractAddress` is a seller facade (e.g. DiemStakingProxy),
    *  this resolves to the underlying channels contract via the facade's
    *  `channelsAddress()` view. Otherwise equals the configured address. */
-  private _resolvedAddresses: Promise<{
+  private readonly _resolvedAddresses: Promise<{
     /** Underlying AntseedChannels address — used for the EIP-712 domain. */
     channels: string;
     /** On-chain seller address: proxy when behind a facade, wallet otherwise. */
     seller: string;
-  }> | null = null;
+  }>;
   /**
    * In-memory cache of buyer peerIds with an active payment session. Hydrated
    * sessions are included for existing hasSession() semantics; `_hydratedChannelIds`
@@ -462,7 +467,7 @@ export class SellerPaymentManager {
     const activeChannels = this._channelStore.getActiveChannels(CHANNEL_ROLE.SELLER);
     if (activeChannels.length === 0) return;
 
-    const { seller: sellerEvmAddr } = await this._resolvedAddresses!;
+    const { seller: sellerEvmAddr } = await this._resolvedAddresses;
     let evicted = 0;
 
     for (const channel of activeChannels) {
@@ -486,7 +491,7 @@ export class SellerPaymentManager {
 
         // Close requested while this seller was offline — the event poller
         // starts at the current block and would miss it. Handle it as if live.
-        if (onChainState.channel.closeRequestedAt > 0n && !this._serveWhileClosePending) {
+        if (this._mustStopServingForPendingClose(onChainState.channel)) {
           await this.handleCloseRequested(channel.sessionId);
           evicted++;
           continue;
@@ -508,9 +513,9 @@ export class SellerPaymentManager {
             debugLog(`[SellerPayment] Reconciled spent for ${channel.sessionId.slice(0, 18)}...: local=${localSpent} → on-chain=${onChainSettled}`);
           }
         }
-        this._restorePendingTopUp(channel, onChainState.channel.deposit);
+        this._restorePendingTopUp(channel, onChainState.channel.deposit, Number(onChainState.channel.deadline));
       } catch (err) {
-        debugWarn(`[SellerPayment] Failed to validate channel ${channel.sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
+        debugWarn(`[SellerPayment] Failed to validate channel ${channel.sessionId.slice(0, 18)}...: ${this._formatError(err)}`);
         // Keep channel hydrated on RPC failure — periodic check will retry
         if (channel.latestReserveAuthSig) this._topUpRestoreDeferred.add(channel.sessionId);
       }
@@ -839,7 +844,7 @@ export class SellerPaymentManager {
         return 'rejected';
       }
 
-      const { channels: channelsAddr } = await this._resolvedAddresses!;
+      const { channels: channelsAddr } = await this._resolvedAddresses;
       const channelsDomain = makeChannelsDomain(this._config.chainId, channelsAddr);
 
       if (existingCumulative === undefined) {
@@ -915,7 +920,7 @@ export class SellerPaymentManager {
 
         // Store new session (sessionId field stores channelId for backward compat)
         const now = Date.now();
-        const { seller: sellerEvmAddr } = await this._resolvedAddresses!;
+        const { seller: sellerEvmAddr } = await this._resolvedAddresses;
         const session: StoredChannel = {
           sessionId: channelId,
           peerId: buyerPeerId,
@@ -1108,7 +1113,7 @@ export class SellerPaymentManager {
         return 'accepted';
       }
     } catch (err) {
-      debugWarn(`[SellerPayment] Failed to process SpendingAuth: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[SellerPayment] Failed to process SpendingAuth: ${this._formatError(err)}`);
       return 'rejected';
     }
   }
@@ -1366,7 +1371,7 @@ export class SellerPaymentManager {
         debugWarn(`[SellerPayment] Rejecting one-off SpendingAuth: metadataHash mismatch channel=${payload.channelId.slice(0, 18)}...`);
         return 'rejected';
       }
-      const { channels: channelsAddr } = await this._resolvedAddresses!;
+      const { channels: channelsAddr } = await this._resolvedAddresses;
       const channelsDomain = makeChannelsDomain(this._config.chainId, channelsAddr);
       if (this._oneOffChannelIds.has(payload.channelId)) {
         return await this._acceptOneOffSpendingAuth(buyerPeerId, payload, channelsDomain);
@@ -1465,7 +1470,7 @@ export class SellerPaymentManager {
       payload.spendingAuthSig,
     ));
     const now = Date.now();
-    const { seller: sellerEvmAddr } = await this._resolvedAddresses!;
+    const { seller: sellerEvmAddr } = await this._resolvedAddresses;
     // Held before the row is written, so the startup recovery never takes this
     // channel for one whose held top-up a restart lost.
     if (batch) {
@@ -1822,7 +1827,7 @@ export class SellerPaymentManager {
     if (!this._canAcknowledgeRetainedChannel(buyerPeerId, channelId, disconnectMarker)) return false;
     try {
       const state = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
-      const { seller } = await this._resolvedAddresses!;
+      const { seller } = await this._resolvedAddresses;
       return state.exists && state.status === 'active'
         && matchesChannelParties(state.channel, peerIdToAddress(buyerPeerId), seller)
         && (state.channel.closeRequestedAt === 0n || this._serveWhileClosePending)
@@ -1890,8 +1895,7 @@ export class SellerPaymentManager {
         return await submit();
       } catch (err) {
         const delayMs = CHANNEL_VISIBILITY_RETRY_DELAYS_MS[attempt];
-        const text = this._flattenErrorText(err);
-        if (delayMs === undefined || !(text.includes('ChannelNotActive') || text.includes(CHANNEL_NOT_ACTIVE_SELECTOR))) throw err;
+        if (delayMs === undefined || !this._isChannelNotActiveRevert(err)) throw err;
         debugWarn(`[SellerPayment] ${label} for ${channelId.slice(0, 18)}... does not see the reserve yet — retrying in ${delayMs}ms`);
         await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
       }
@@ -1968,13 +1972,12 @@ export class SellerPaymentManager {
    * After a restart: re-queue a stored top-up the chain has not applied, so
    * spend served above the deposit before the stop can still be signed for
    * and settled. Anything at or below the on-chain deposit has landed, and an
-   * expired one would only revert: both are forgotten.
+   * expired one would only revert: both are forgotten. A landed one raised the
+   * on-chain deadline with the deposit, so both are stored.
    */
-  private _restorePendingTopUp(channel: StoredChannel, onChainDeposit: bigint): void {
+  private _restorePendingTopUp(channel: StoredChannel, onChainDeposit: bigint, onChainDeadline: number): void {
     const channelId = channel.sessionId;
-    if (onChainDeposit > (this._reserveMax.get(channelId) ?? 0n)) {
-      this._updateReserveCeiling(channelId, onChainDeposit);
-    }
+    this._syncReserveWithChain(channelId, onChainDeposit, onChainDeadline);
     if (!channel.latestReserveAuthSig) return;
     const newMaxAmount = BigInt(channel.reserveMaxAmount ?? '0');
     const deadline = channel.latestReserveDeadline ?? 0;
@@ -2004,8 +2007,7 @@ export class SellerPaymentManager {
 
   private _formatError(err: unknown): string {
     const text = this._flattenErrorText(err);
-    const formatted = text.length > 0 ? text : String(err);
-    return formatted.length > 500 ? `${formatted.slice(0, 500)}…` : formatted;
+    return formatRpcErrorForLog(text || String(err));
   }
 
   private _classifyTopUpFailure(err: unknown): TopUpFailureKind {
@@ -2020,6 +2022,18 @@ export class SellerPaymentManager {
       return 'insufficient-balance';
     }
     return 'non-retryable';
+  }
+
+  /** A `ChannelNotActive()` revert, by name or, when ethers could not decode it, by selector. */
+  private _isChannelNotActiveRevert(err: unknown): boolean {
+    const text = this._flattenErrorText(err);
+    return text.includes('ChannelNotActive') || text.includes(CHANNEL_NOT_ACTIVE_SELECTOR);
+  }
+
+  /** A `CloseAlreadyRequested()` revert, by name or, when ethers could not decode it, by selector. */
+  private _isCloseAlreadyRequestedRevert(err: unknown): boolean {
+    const text = this._flattenErrorText(err);
+    return text.includes('CloseAlreadyRequested') || text.includes(CLOSE_ALREADY_REQUESTED_SELECTOR);
   }
 
   private _isRetryableTxSubmissionFailure(errOrText: unknown): boolean {
@@ -2082,7 +2096,7 @@ export class SellerPaymentManager {
         const onChain = await this._channelsClient.getSession(channelId);
         onChainSettled = onChain.settled;
       } catch (err) {
-        debugWarn(`[SellerPayment] getSession failed for ${channelId.slice(0, 18)}...: ${err instanceof Error ? err.message : err} — attempting settle anyway`);
+        debugWarn(`[SellerPayment] getSession failed for ${channelId.slice(0, 18)}...: ${this._formatError(err)} — attempting settle anyway`);
         onChainSettled = 0n;
       }
       delta = amount - onChainSettled;
@@ -2108,7 +2122,7 @@ export class SellerPaymentManager {
       this._lastSettledCumulative.set(channelId, amount);
       debugLog(`[SellerPayment] Settled channel ${channelId.slice(0, 18)}... — channel remains open`);
     } catch (err) {
-      debugWarn(`[SellerPayment] Failed to settle channel after ${reason}: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[SellerPayment] Failed to settle channel after ${reason}: ${this._formatError(err)}`);
     }
   }
 
@@ -2280,8 +2294,7 @@ export class SellerPaymentManager {
         BigInt(pendingTopUp.deadline),
         pendingTopUp.reserveAuthSig,
       );
-      this._updateReserveCeiling(channelId, pendingTopUp.newMaxAmount, pendingTopUp.deadline);
-      this._clearPersistedTopUp(channelId, pendingTopUp.newMaxAmount);
+      this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, pendingTopUp.newMaxAmount, pendingTopUp.deadline);
       debugLog(`[SellerPayment] Deferred topUp succeeded: channel=${channelId.slice(0, 18)}... new ceiling=${pendingTopUp.newMaxAmount}`);
       return 'succeeded';
     } catch (retryErr) {
@@ -2295,6 +2308,32 @@ export class SellerPaymentManager {
         this._storePendingTopUp(channelId, pendingTopUp);
         return 'retryable-failure';
       }
+      // A write reported as failed may have landed: the wait can call a mined tx dropped or
+      // replaced, and a resubmission after a restart reverts once the first submission landed.
+      // A channel the contract calls not active is never adopted, nor one it says the buyer asked
+      // to close (unless the seller serves while a close is pending): those reverts block at once,
+      // since a lagging read could still show the channel before the close.
+      // The channel can end during topUp() or the reads (closed when its buyer disconnected, say):
+      // then nothing is left to adopt or close, and an ended channel is not read at all.
+      const stillActive = () => this.getChannelByPeer(buyerPeerId)?.sessionId === channelId;
+      const closeRequested = !this._serveWhileClosePending && this._isCloseAlreadyRequestedRevert(retryErr);
+      if (failureKind === 'non-retryable' && !this._isChannelNotActiveRevert(retryErr) && !closeRequested) {
+        const landed = stillActive() ? await this._landedTopUpChannel(channelId, pendingTopUp.newMaxAmount) : null;
+        if (!stillActive()) {
+          debugLog(`[SellerPayment] Failed topUp's channel ended meanwhile: channel=${channelId.slice(0, 18)}...`);
+          return 'permanent-failure';
+        }
+        if (landed) {
+          const current = this.getReserveMax(channelId);
+          const ceiling = landed.deposit > current ? landed.deposit : current;
+          this._finishLandedTopUp(channelId, pendingTopUp.newMaxAmount, ceiling, Number(landed.deadline));
+          debugWarn(
+            `[SellerPayment] Deferred topUp reported failed but landed on chain: channel=${channelId.slice(0, 18)}... ` +
+            `new ceiling=${ceiling} error=${this._formatError(retryErr)}`,
+          );
+          return 'succeeded';
+        }
+      }
 
       debugWarn(
         `[SellerPayment] Deferred topUp failed permanently: channel=${channelId.slice(0, 18)}... ` +
@@ -2303,7 +2342,7 @@ export class SellerPaymentManager {
       // Stop admitting work at once, but close only after the requests already
       // running on this channel have recorded their spend and been signed for.
       this._blockedChannels.add(channelId);
-      if (this._channelStore.getActiveChannelByPeer(buyerPeerId, CHANNEL_ROLE.SELLER)?.sessionId === channelId) {
+      if (stillActive()) {
         await this.closeSessionWhenIdle(buyerPeerId);
       }
       return 'permanent-failure';
@@ -2320,14 +2359,14 @@ export class SellerPaymentManager {
   ): Promise<boolean> {
     const channelId = payload.channelId;
     const onChainState = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
-    const { seller: sellerEvmAddr } = await this._resolvedAddresses!;
+    const { seller: sellerEvmAddr } = await this._resolvedAddresses;
 
     if (!onChainState.exists || onChainState.status !== 'active') return false;
     if (!matchesChannelParties(onChainState.channel, buyerEvmAddr, sellerEvmAddr)) return false;
     const onChain = onChainState.channel;
 
     // Active status hides a running withdraw timer that may already have matured.
-    if (onChain.closeRequestedAt > 0n && !this._serveWhileClosePending) {
+    if (this._mustStopServingForPendingClose(onChain)) {
       debugWarn(
         `[SellerPayment] Refusing to recover channel ${channelId.slice(0, 18)}... — ` +
         `buyer requested close on-chain at ${onChain.closeRequestedAt}; funds served against it ` +
@@ -2466,7 +2505,7 @@ export class SellerPaymentManager {
     if (channel.latestMetadata) return channel.latestMetadata;
     const sig = channel.latestSpendingAuthSig;
     if (sig) {
-      const { channels: channelsAddr } = await this._resolvedAddresses!;
+      const { channels: channelsAddr } = await this._resolvedAddresses;
       const domain = makeChannelsDomain(this._config.chainId, channelsAddr);
       for (const metadataHash of ZERO_METADATA_HASHES) {
         try {
@@ -2694,7 +2733,7 @@ export class SellerPaymentManager {
         // Fire and forget settlement. Permanent close failures clean up according
         // to cleanupOnFailure; transient tx backpressure keeps channel state for retry.
         this.settleSession(buyerPeerId, { cleanupOnFailure: true }).catch((err) => {
-          debugWarn(`[SellerPayment] Failed to close on disconnect: ${err instanceof Error ? err.message : err}`);
+          debugWarn(`[SellerPayment] Failed to close on disconnect: ${this._formatError(err)}`);
         });
         return;
       }
@@ -2739,7 +2778,7 @@ export class SellerPaymentManager {
           continue;
         }
         if (this._topUpRestoreDeferred.delete(channel.sessionId)) {
-          this._restorePendingTopUp(channel, onChainState.channel.deposit);
+          this._restorePendingTopUp(channel, onChainState.channel.deposit, Number(onChainState.channel.deadline));
         }
 
         const buyerDisconnected = !this._activeBuyers.has(channel.peerId);
@@ -2775,7 +2814,7 @@ export class SellerPaymentManager {
           await this._closeWithoutAuth(channel.sessionId, channel.peerId, onChainState.channel.settled);
         }
       } catch (err) {
-        debugWarn(`[SellerPayment] Failed to process channel ${channel.sessionId.slice(0, 18)}...: ${err instanceof Error ? err.message : err}`);
+        debugWarn(`[SellerPayment] Failed to process channel ${channel.sessionId.slice(0, 18)}...: ${this._formatError(err)}`);
       }
     }
 
@@ -2935,7 +2974,7 @@ export class SellerPaymentManager {
     } catch (err) {
       debugWarn(
         `[SellerPayment] Failed to close superseded channel ${channelId.slice(0, 18)}...: ` +
-        `${err instanceof Error ? err.message : err}`,
+        `${this._formatError(err)}`,
       );
       return false;
     }
@@ -3108,14 +3147,58 @@ export class SellerPaymentManager {
     return refresh;
   }
 
-  /** Raise the ceiling to the on-chain deposit when it is behind. Returns whether the read succeeded. */
+  /** A top-up to `submitted` is on chain: raise the ceiling, and forget the stored top-up up to that amount. */
+  private _finishLandedTopUp(channelId: string, submitted: bigint, ceiling: bigint, deadline: number): void {
+    this._updateReserveCeiling(channelId, ceiling, deadline);
+    this._clearPersistedTopUp(channelId, submitted);
+  }
+
+  /**
+   * The channel as read on chain if a top-up to `newMaxAmount` is there: the channel is active, not
+   * asked to close (unless the seller serves while a close is pending), and its deposit covers the
+   * amount; null otherwise, or if the read fails. A deposit still short of the amount is read once
+   * more after a short wait, since the RPC backend that answered may not have the top-up's block
+   * yet; a stopping seller does not wait. Only reads: the caller adopts the result.
+   */
+  private async _landedTopUpChannel(channelId: string, newMaxAmount: bigint): Promise<ChannelInfo | null> {
+    let channel = await this._readServableChannel(channelId);
+    if (channel && channel.deposit < newMaxAmount && !this._connectionsClosed) {
+      debugWarn(`[SellerPayment] Failed topUp's channel deposit ${channel.deposit} is below ${newMaxAmount}; reading it again: channel=${channelId.slice(0, 18)}...`);
+      await new Promise<void>((resolve) => setTimeout(resolve, LANDED_TOP_UP_RECHECK_MS));
+      channel = await this._readServableChannel(channelId);
+    }
+    return channel && channel.deposit >= newMaxAmount ? channel : null;
+  }
+
+  /** The buyer asked to close the channel and this seller does not serve while a close is pending. */
+  private _mustStopServingForPendingClose(channel: ChannelInfo): boolean {
+    return channel.closeRequestedAt > 0n && !this._serveWhileClosePending;
+  }
+
+  /** The channel as read on chain if it is active and not asked to close (unless the seller serves while a close is pending); null otherwise or if the read fails. */
+  private async _readServableChannel(channelId: string): Promise<ChannelInfo | null> {
+    let state: OnChainChannelState;
+    try {
+      state = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
+    } catch (err) {
+      debugWarn(`[SellerPayment] Could not read a failed topUp's channel: channel=${channelId.slice(0, 18)}... error=${this._formatError(err)}`);
+      return null;
+    }
+    if (!state.exists || state.status !== 'active') return null;
+    if (this._mustStopServingForPendingClose(state.channel)) return null;
+    return state.channel;
+  }
+
+  /** Raise the ceiling (and the deadline, which a top-up raises with it) to the chain's when it is behind. Returns whether the read succeeded. */
   private async _readReserveMaxFromChain(channelId: string): Promise<boolean> {
     try {
       const state = classifyOnChainChannel(await this._channelsClient.getSession(channelId));
       const current = this._reserveMax.get(channelId) ?? 0n;
-      if (state.exists && state.status === 'active' && state.channel.deposit > current) {
-        this._updateReserveCeiling(channelId, state.channel.deposit);
-        debugLog(`[SellerPayment] Reserve ceiling ${current} behind on-chain deposit ${state.channel.deposit}: channel=${channelId.slice(0, 18)}...`);
+      if (state.exists && state.status === 'active') {
+        const ceilingRaised = this._syncReserveWithChain(channelId, state.channel.deposit, Number(state.channel.deadline));
+        if (ceilingRaised) {
+          debugLog(`[SellerPayment] Reserve ceiling ${current} behind on-chain deposit ${state.channel.deposit}: channel=${channelId.slice(0, 18)}...`);
+        }
       }
       return true;
     } catch (err) {
@@ -3124,13 +3207,36 @@ export class SellerPaymentManager {
     }
   }
 
-  /** Set a channel's reserve ceiling in memory and in the store (and its deadline, after a top-up). */
-  private _updateReserveCeiling(channelId: string, reserveMax: bigint, deadline?: number): void {
+  /**
+   * Bring a channel's reserve up to a chain read. A larger deposit means a
+   * top-up landed: store it with its deadline. An equal deposit is the same
+   * reserve (the contract moves the deadline only in a top-up, which raises
+   * the deposit), so a stored deadline that differs is repaired, as for a row
+   * saved before the store kept a top-up's deadline. A smaller one is a
+   * lagging read and changes nothing. Returns whether the ceiling was raised.
+   */
+  private _syncReserveWithChain(channelId: string, onChainDeposit: bigint, onChainDeadline: number): boolean {
+    const current = this._reserveMax.get(channelId) ?? 0n;
+    if (onChainDeposit > current) {
+      this._updateReserveCeiling(channelId, onChainDeposit, onChainDeadline);
+      return true;
+    }
+    if (onChainDeposit === current && onChainDeposit > 0n && onChainDeadline > 0) {
+      const session = this._channelStore.getChannel(channelId);
+      if (session && session.deadline !== onChainDeadline) {
+        this._updateReserveCeiling(channelId, onChainDeposit, onChainDeadline);
+      }
+    }
+    return false;
+  }
+
+  /** Set a channel's reserve ceiling and its deadline, which a top-up raises with it, in memory and in the store. */
+  private _updateReserveCeiling(channelId: string, reserveMax: bigint, deadline: number): void {
     this._reserveMax.set(channelId, reserveMax);
     const session = this._channelStore.getChannel(channelId);
     if (!session) return;
     session.previousConsumption = reserveMax.toString(); // repurposed: stores reserveMax
-    if (deadline !== undefined) session.deadline = deadline;
+    session.deadline = deadline;
     session.updatedAt = Date.now();
     this._channelStore.upsertChannel(session);
   }
@@ -3318,7 +3424,8 @@ export class SellerPaymentManager {
     try {
       onChainSettled = (await this._channelsClient.getSession(channelId)).settled;
     } catch (err) {
-      return reject('close_failed', `could not read on-chain channel state: ${this._formatError(err)}`);
+      debugWarn(`[SellerPayment] Could not read on-chain channel state for close: ${this._formatError(err)}`);
+      return reject('close_failed', 'could not read on-chain channel state');
     }
 
     // Re-check after the awaits above: a request admitted while this handler
@@ -3358,9 +3465,8 @@ export class SellerPaymentManager {
       () => this._channelsClient.close(this._signer, channelId, finalAmount, metadata, sig),
     );
     if (!closeResult.closed) {
-      const message = this._formatError(closeResult.error);
-      debugWarn(`[SellerPayment] Buyer-requested close failed for ${channelId.slice(0, 18)}...: ${message}`);
-      return reject('close_failed', message, {
+      debugWarn(`[SellerPayment] Buyer-requested close failed for ${channelId.slice(0, 18)}...: ${this._formatError(closeResult.error)}`);
+      return reject('close_failed', 'could not submit on-chain close', {
         ...(this._isRetryableTxSubmissionFailure(closeResult.error) ? { retryAfterMs: CLOSE_RETRY_AFTER_MS } : {}),
       });
     }
@@ -3407,7 +3513,10 @@ export class SellerPaymentManager {
       throw new Error('metadataHash does not match metadata');
     }
 
-    const { channels } = await this._resolvedAddresses!;
+    const { channels } = await this._resolvedAddresses.catch((err: unknown) => {
+      debugWarn(`[SellerPayment] Could not resolve contract addresses for close authorization: ${this._formatError(err)}`);
+      throw new Error('could not resolve contract addresses');
+    });
     const channelsDomain = makeChannelsDomain(this._config.chainId, channels);
     const recovered = verifyTypedData(
       channelsDomain,
@@ -3522,7 +3631,7 @@ export class SellerPaymentManager {
 
       return latestBlock + 1;
     } catch (err) {
-      debugWarn(`[SellerPayment] Failed to poll CloseRequested events: ${err instanceof Error ? err.message : err}`);
+      debugWarn(`[SellerPayment] Failed to poll CloseRequested events: ${this._formatError(err)}`);
       return fromBlock; // Retry from same block on next poll
     }
   }

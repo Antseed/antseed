@@ -144,7 +144,7 @@ export class MascotScene {
 
     const [bx0, by0, bx1, by1] = RIG.bounds;
     const cr = card.getBoundingClientRect();
-    const ir = install.getBoundingClientRect();   // none on a phone
+    const ir = install.getBoundingClientRect();
     const tr = title.getBoundingClientRect();
     const inCard = (b: DOMRect) => ({left: b.left - cr.left, top: b.top - cr.top, right: b.right - cr.left, bottom: b.bottom - cr.top});
     const {w, right, shows} = fit({W, H, title: inCard(tr), install: ir.width ? inCard(ir) : null});
