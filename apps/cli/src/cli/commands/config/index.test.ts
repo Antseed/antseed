@@ -184,7 +184,7 @@ test('config seller set refuses a cached-input price above the input price, but 
   assert.equal(services['kimi-k2'].pricing.cachedInputUsdPerMillion, 0.01);
 });
 
-test('remove-service refuses the last service of a provider whose plugin needs its services listed, and only then', () => {
+test('remove-service refuses the last service of any provider, whatever its plugin', () => {
   const perSecond = { version: 1 as const, components: [{ unit: 'video_seconds' as const, priceUsd: 0.27 }] };
   const providers = () => ({
     runware: { plugin: 'runware-video', services: { seedance: { upstreamModel: 'bytedance:seedance@2.5', unitBillingModels: { 'fal-video': perSecond } } } },
@@ -192,14 +192,12 @@ test('remove-service refuses the last service of a provider whose plugin needs i
     openai: { plugin: 'openai', services: { chat: {}, embed: {} } },
   });
   const edited = providers();
-  assert.throws(() => removeSellerService(edited, 'runware', 'seedance', {}), /seedance is the last service of runware[^]*remove-provider runware[^]*providers\.runware\.services\.seedance\.enabled false/);
+  // `seller start` stops on a provider with no services, so the edit is refused and nothing changes.
+  assert.throws(() => removeSellerService(edited, 'runware', 'seedance'), /seedance is the last service of runware[^]*remove-provider runware[^]*providers\.runware\.services\.seedance\.enabled false/);
+  assert.throws(() => removeSellerService(edited, 'router', 'free-router'), /free-router is the last service of router[^]*remove-provider router/);
   assert.deepEqual(Object.keys(edited.runware.services), ['seedance']);
-  // A plugin with its own default services goes back to them.
-  assert.match(removeSellerService(edited, 'router', 'free-router', {}).join('\n'), /router has no services left: its plugin starts with its default services/);
-  assert.deepEqual(edited.router.services, {});
-  // The seller's environment may list the services instead, as this shell's does: a warning.
-  assert.match(removeSellerService(edited, 'runware', 'seedance', { ANTSEED_ALLOWED_SERVICES: 'seedance' }).join('\n'), /runware has no services left: the seller starts it only if its own environment sets ANTSEED_ALLOWED_SERVICES/);
-  assert.deepEqual(removeSellerService(edited, 'openai', 'embed', {}), []);
+  assert.deepEqual(Object.keys(edited.router.services), ['free-router']);
+  removeSellerService(edited, 'openai', 'embed');
   assert.deepEqual(Object.keys(edited.openai.services), ['chat']);
 });
 
