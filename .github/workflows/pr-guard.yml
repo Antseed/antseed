@@ -50,6 +50,14 @@ jobs:
         with:
           node-version: 24
 
+      # The base branch's package-lock.json pins the parser by version and integrity; npm ci fails on any mismatch.
+      # A base from before the guard read YAML has no lockfile there, and its guard needs no parser.
+      - name: Install the guard's YAML parser from its lockfile
+        run: |
+          if [ -f scripts/pr-guard/package-lock.json ]; then
+            npm run setup:pr-guard
+          fi
+
       - name: Check the PR's diff with the base branch's guard
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
